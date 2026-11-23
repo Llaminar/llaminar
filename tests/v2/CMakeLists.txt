@@ -10092,6 +10092,14 @@ add_v2_test(V2_Integration_DeepSeekV4VisionTowerAdmission
             --gtest_filter=DeepSeekV4VisionEncoder.MmprojAdmissionBytesMatchLoadedTower
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Memory;Admission;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+# A BF16 projector was widened to FP32 (2x its file) while admission priced the
+# file bytes, and the workspace counted floats as bytes for eight concurrent
+# images. Matrices now stay 16-bit and the counters match the loaded tower.
+add_v2_test(V2_Integration_DeepSeekV4VisionBF16Residency
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_vision_encoder>
+            --gtest_filter=DeepSeekV4VisionEncoder.BF16MmprojStaysHalfPrecisionAndEncodesExactly
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Memory;Admission;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
 # Note: ArgParser tests removed - replaced by OrchestrationConfigParser tests
 
