@@ -52,7 +52,7 @@ namespace llaminar2::test::native_quantised_transfer_parity_detail
     void expectCPUExpertPacketParity(
         const std::array<ITensorGemm *, 3> &engines,
         const float *hidden, const float *expected,
-        int rows, int d_model, int intermediate)
+        int rows, int d_model, int intermediate, ExpertSwiGLUActivationPolicy activation)
     {
         constexpr int routes = 8;
         const auto count = static_cast<size_t>(rows);
@@ -107,6 +107,7 @@ namespace llaminar2::test::native_quantised_transfer_parity_detail
         params.top_k = routes;
         params.d_model = d_model;
         params.expert_intermediate = intermediate;
+        params.swiglu_activation = activation;
         params.layer_idx = 0;
         params.expert_mask.assign(routes, true);
         params.prepared_gate_gemm.assign(routes, engines[0]);
