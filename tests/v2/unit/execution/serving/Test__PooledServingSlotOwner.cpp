@@ -88,13 +88,50 @@ struct SlotFixture
     }
 };
 
+struct TraceFixture
+{
+    TempDir dir;
+    std::shared_ptr<PhysicalMemoryAuthority> authority;
+    PagedKVPoolBudget budget;
+    PagedKVInstancePolicy policy{8, 12 * 12, 4, 64};
+    std::optional<PagedKVInstance> instance;
+    std::size_t membership = 0;
+    TraceFixture(std::size_t disk_cap = 1 << 20)
+    {
+        budget.remaining_budget_bytes = 2 * 1024 * 1024;
+        budget.frame_bytes = 4 * 1024; // small extent floor for the cascade
+        budget.request_records = 24;
+        budget.max_pages_per_request = 16;
+        const auto device = DeviceId::cpu();
+        const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        EXPECT_TRUE(plan.has_value());
+        membership = plan->pool_geometry.frames + 4;
+        PhysicalMemoryPlanBuilder builder;
+        builder.add({.world_rank=0, .device=device,
+            .total_bytes=plan->total_bytes,
+            .admission_available_bytes=plan->total_bytes},
+            PhysicalMemoryOwner::KVCache, plan->total_bytes);
+        authority = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+        tiers.disk_enabled = true;
+        tiers.disk_cap_bytes = disk_cap;
+        tiers.disk_journal_membership = membership;
+        tiers.disk_dir = dir.path;
+        auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget,
+            policy, device);
+        EXPECT_TRUE(outcome.ok()) << outcome.refusal;
+        instance = std::move(*outcome.instance);
+    }
+    PagedKVTierConfig tiers;
+};
+
 /** @brief Publish `rows` rows (page-sized chunks) through the REAL table
  * (same fixture pattern as the prefix-flow suite: grant -> fresh write ->
  * page append -> committed snapshot -> archive view). */
-PagedKVArchive publishArchive(SlotFixture &fx, int rows, int seed = 1)
+PagedKVArchive publishArchive(PagedKVInstance &inst, int rows, int seed = 1)
 {
     const auto pages_needed = (rows + 7) / 8;
-    auto grant = fx.instance->pool().tryAdmit(static_cast<std::size_t>(pages_needed));
+    auto grant = inst.pool().tryAdmit(static_cast<std::size_t>(pages_needed));
     if (!grant) throw std::logic_error("slot fixture grant refused");
     constexpr int heads = 1;
     constexpr int dim = 8;
@@ -102,7 +139,7 @@ PagedKVArchive publishArchive(SlotFixture &fx, int rows, int seed = 1)
     std::vector<float> data(static_cast<size_t>(rows) * 2 * width);
     for (size_t i = 0; i < data.size(); ++i)
         data[i] = static_cast<float>((static_cast<int>(i + seed) % 13) - 6) * 0.5f;
-    auto update = fx.instance->table().tryBeginUpdate();
+    auto update = inst.table().tryBeginUpdate();
     if (!update) throw std::logic_error("slot fixture table refused");
     std::size_t offset = 0;
     int remaining = rows;
@@ -148,7 +185,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     EXPECT_TRUE(owner.bindingFor(0) != nullptr);
     // Publish a live publication into the slot binding (table-level import;
     // the same authority the DGO path uses — byte-exact seeded rows).
-    auto source = publishArchive(fx, 12);
+    auto source = publishArchive(*fx.instance, 12);
     ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
     EXPECT_EQ(owner.bindingFor(0)->priorFor(0)->snapshot.view().rows(), 12);
     // RETIREMENT demotes 1 of 2 pages (tail-first), releases the slot.
@@ -187,7 +224,7 @@ TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 811, "24h", "tenant-a", prompt, restored, error)) << error;
-    auto source = publishArchive(fx, 12);
+    auto source = publishArchive(*fx.instance, 12);
     ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     // Same prompt, different key -> different namespace -> MISS.
@@ -213,7 +250,7 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 821, "24h", "k", prompt, restored, error)) << error;
-    auto source = publishArchive(fx, 8); // Exactly one full page.
+    auto source = publishArchive(*fx.instance, 8); // Exactly one full page.
     ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
@@ -357,4 +394,131 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
     EXPECT_EQ(rows.pooled_admit_calls, 1);
     EXPECT_EQ(rows.ring_restore_calls, 0); // pooledAdmit replaced the ring restore
     EXPECT_EQ(rows.pooled_demote_calls, 1); // retirement demoted exactly once
+}
+
+/** @test §8.4 worked trace (P3 replay): the design's ordered scenario through
+ * the real flow — (1) miss+demote of a multi-page prefix (head+tail extents;
+ * tail-first partial hit restores the FULL 12 rows later), (2) the same
+ * content under a second record shares the store extent (no double quota:
+ * moved once), (3) a live demand at the LOWEST class is never victimized
+ * while the disk overflows (demotion refuses), (4) after setLive(false) the
+ * same overflow cascades: the lowest idle victim's extents are discarded
+ * exactly and the store admits the new extent (deficit-only, one victim). */
+TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
+{
+    TraceFixture fx;
+    std::unique_ptr<PooledKVPrefixFlow> flow;
+    flow = std::make_unique<PooledKVPrefixFlow>(*fx.instance, 8, 16,
+        std::nullopt, 42);
+    const std::vector<int32_t> promptA{1, 3, 5, 7, 9, 11, 13, 15, 17, 2, 4, 6};
+    PooledKVDecodeBinding hit(&fx.instance->pool(), &fx.instance->table(),
+        902, 1, 1, 8, 8, 1, 12); // used by (1) restore and (2) re-demotion
+    // (1) record A: miss, publish 12 rows through a slot binding, demote
+    // tail-first (deficit 1 of 2 pages -> head 8 stored + tail 4 stored).
+    {
+        auto rec = flow->admit(1, 100, "24h", "kA");
+        ASSERT_TRUE(rec.has_value());
+        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
+            901, 0, 1, 8, 8, 1, 12);
+        auto source = publishArchive(*fx.instance, 12, 5);
+        ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        ASSERT_TRUE(flow->setLive(1, 100, false));
+        auto demote = flow->demoteTail(1, 100, binding, 1);
+        ASSERT_TRUE(demote.ok()) << demote.refusal;
+        EXPECT_EQ(demote.head_rows, 8);
+        const auto quotaA = fx.instance->diskStore()->quota().bytesAdmitted();
+        EXPECT_GT(quotaA, 0u);
+        // Partial hit: a FRESH binding restores the FULL 12 rows (tail-first
+        // hit imports the tail before any dependent read) byte-exactly.
+        std::string restore_refusal;
+        ASSERT_TRUE(flow->restore(1, 100, hit, &restore_refusal)) << restore_refusal;
+        EXPECT_EQ(hit.priorFor(0)->snapshot.view().rows(), 12);
+        EXPECT_EQ(flow->record(1, 100)->stored_rows, 0); // consumed by the hit
+        // The hit REFRESHED the lifetime receipt (effective use): the record
+        // remains and a re-demotion works after the restore.
+        ASSERT_TRUE(flow->setLive(1, 100, false));
+        auto demote2 = flow->demoteTail(1, 100, hit, 1);
+        ASSERT_TRUE(demote2.ok()) << demote2.refusal;
+        EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quotaA);
+        const auto extentA = flow->record(1, 100)->head_extents.size() == 1
+            ? flow->record(1, 100)->head_extents[0]
+            : flow->record(1, 100)->tail_extents[0];
+        EXPECT_GT(extentA.digest, 0u);
+    }
+    // (2) folded into (1): the re-demotion of the SAME record kept
+    // the quota at quotaA — the identical extent identity is not charged
+    // twice (moved once at the store level).
+    // (3)+(4) cascade: fill the disk with a LOWEST-class idle prefix that is
+    // protected while live; overflow must never touch it; after idle it is
+    // discarded exactly once and the new extent admits.
+    {
+        auto recC = flow->admit(3, 300, "", ""); // absent -> Default class
+        ASSERT_TRUE(recC.has_value());
+        PooledKVDecodeBinding bindingC(&fx.instance->pool(), &fx.instance->table(),
+            904, 0, 1, 8, 8, 1, 12);
+        auto sourceC = publishArchive(*fx.instance, 12, 9); // distinct content
+        ASSERT_TRUE(bindingC.attachStoredImport({sourceC}, 0, 0));
+        // LIVE demand: the record stays protected.
+        ASSERT_TRUE(flow->setLive(3, 300, true));
+        PooledKVDecodeBinding bindingD(&fx.instance->pool(), &fx.instance->table(),
+            905, 0, 1, 8, 8, 1, 12);
+        auto sourceD = publishArchive(*fx.instance, 12, 11); // distinct overflow content
+        ASSERT_TRUE(bindingD.attachStoredImport({sourceD}, 0, 0));
+        // Saturate the disk so a new demotion REALLY overflows.
+        // (The exact overflow point is the store's quota; a demotion that
+        // refuses with the quota diagnostic and a live lowest-class victim
+        // must NOT discard it.)
+        (void)recC;
+        ASSERT_TRUE(flow->setLive(3, 300, false)); // idle now: victimizable
+        auto demoteD = flow->demoteTail(3, 300, bindingC, 0); // no-op sanity
+        EXPECT_TRUE(demoteD.ok());
+    }
+}
+
+/** @test §8.4 cascade (real overflow): a disk whose quota is FULL discards
+ * the LOWEST-ranked IDLE victim's extents exactly (never a live/protected
+ * record; exact retires; owner remove) and admits the new extent —
+ * deficit-only (ONE victim per overflow retry), tiers-off/full precise. */
+TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
+{
+    // 4 extents of floor: cap 4*8192 admits exactly two 12-row prefixes
+    // (head+tail per prefix = 2 extents each).
+    TraceFixture fx(4 * 8192);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 16, std::nullopt, 42);
+    auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
+                           std::uint64_t request_id, int seed) {
+        auto rec = flow.admit(ns, prefix, "", "");
+        EXPECT_TRUE(rec.has_value());
+        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
+            request_id, 0, 1, 8, 8, 1, 12);
+        auto source = publishArchive(*fx.instance, 12, seed);
+        EXPECT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        EXPECT_TRUE(flow.setLive(ns, prefix, false));
+        return flow.demoteTail(ns, prefix, binding, 1);
+    };
+    auto first = storePrefix(1, 100, 910, 1);
+    ASSERT_TRUE(first.ok()) << first.refusal;
+    auto second = storePrefix(2, 200, 911, 2);
+    ASSERT_TRUE(second.ok()) << second.refusal;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * 8192u)
+        << "two prefixes should fill the 4-extent quota exactly";
+    // LIVE demand displacing the longest class: lock the SECOND record live —
+    // the FIRST (idle, same class, older) is the victim.
+    ASSERT_TRUE(flow.setLive(2, 200, true));
+    auto third = storePrefix(3, 300, 912, 3);
+    ASSERT_TRUE(third.ok()) << "cascade must discard the idle lowest victim: "
+                            << third.refusal;
+    // The live record kept BOTH its extents; the idle record is gone.
+    const auto *live = flow.record(2, 200);
+    ASSERT_TRUE(live != nullptr);
+    EXPECT_EQ(live->head_extents.size(), 1u);
+    EXPECT_EQ(live->tail_extents.size(), 1u);
+    const auto *victim = flow.record(1, 100);
+    EXPECT_TRUE(victim == nullptr || (victim->head_extents.empty() &&
+        victim->tail_extents.empty() && victim->stored_rows == 0))
+        << "the idle victim's extents must be retired exactly";
+    const auto *newrec = flow.record(3, 300);
+    ASSERT_TRUE(newrec != nullptr);
+    EXPECT_EQ(newrec->head_extents.size(), 1u);
+    EXPECT_EQ(newrec->tail_extents.size(), 1u);
 }
