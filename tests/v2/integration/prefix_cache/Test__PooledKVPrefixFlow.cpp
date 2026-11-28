@@ -338,6 +338,52 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     EXPECT_FALSE(miss.hasLivePublication());
 }
 
+/** @test R54d (plan §5.3 persistence pre-admission): a MULTI-LAYER demotion
+ * whose SECOND head section cannot be put (no legal cascade victim) refuses
+ * with NO persistence residue: quota back to zero, no store file remains,
+ * the record has no extents (content-less, re-admit-able), and the live
+ * binding keeps ALL its rows (the atomic truncate never ran). The demotion
+ * is all-or-none at the persistence boundary, not partial. */
+TEST(PooledKVPrefixFlow, MultiLayerDemoteMidPutRefusalLeavesNoPersistence)
+{
+    // Planner floor 4 KiB -> 8 KiB rounded extents; cap = 3 extents: the
+    // two-layer demotion has FOUR sections (head0/head1/tail0/tail1) so the
+    // third put (tail0) succeeds and the fourth (tail1) overflows mid-way.
+    FlowFixture fx(/*frames=*/12, /*records=*/8,
+                   /*disk_cap=*/3 * (4096 + 4096),
+                   /*frame_bytes=*/4096);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
+    ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
+    ASSERT_TRUE(flow.setLive(3, 99, false));
+    // Two layers, two KV heads: every layer has its own head/tail section.
+    auto source0 = publishArchive(fx, 12, 2, /*heads=*/1, /*dim=*/8);
+    auto source1 = publishArchive(fx, 12, 3, /*heads=*/1, /*dim=*/8);
+    auto binding = fx.binding(830, /*layers=*/2, /*issuances=*/4);
+    ASSERT_TRUE(binding.attachStoredImport({source0, source1}, 0, 0));
+    const auto rows_before = binding.priorFor(0)->snapshot.view().rows();
+    auto outcome = flow.demoteTail(3, 99, binding, 1);
+    ASSERT_FALSE(outcome.ok());
+    EXPECT_NE(outcome.refusal.find("store.put failed"),
+              std::string::npos) << outcome.refusal;
+    // No persistence residue.
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(fx.dir.path, ec),
+             end = std::filesystem::directory_iterator();
+         !ec && it != end; it.increment(ec))
+    {
+        FAIL() << "a refused demotion left a store file: "
+               << it->path().filename().string();
+        break;
+    }
+    const auto *rec = flow.record(3, 99);
+    ASSERT_TRUE(rec != nullptr);
+    EXPECT_TRUE(rec->head_extents.empty() && rec->tail_extents.empty());
+    EXPECT_EQ(rec->stored_rows, 0);
+    // The live binding kept every row (the atomic truncate never ran).
+    EXPECT_EQ(binding.priorFor(0)->snapshot.view().rows(), rows_before);
+}
+
 /** @test P3 (plan §5.3): a PUT whose directory writes fail (permission lost
  * mid-flight) leaves NO partial engine temp file and NO quota admission;
  * after the permission is restored the same put publishes byte-exactly. */
