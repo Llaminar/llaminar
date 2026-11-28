@@ -760,6 +760,86 @@ namespace llaminar2
             }
         }
 
+        void applyPagedKVTiersYamlKey(OrchestrationConfig &config,
+                                      const std::string &key,
+                                      const std::string &value)
+        {
+            // Typed pooled paged-KV tier intents (design §4.3): one parser
+            // owns the pool cap, host retained tier, disk quota and retention
+            // ceiling. The complete typed intent is validated by
+            // PagedKVTierConfig::valid at instance planning/admission — a
+            // Cap without a positive finite byte budget is never admit-able.
+            auto &tiers = config.paged_kv_tiers;
+            if (key == "pool_budget_mode")
+            {
+                if (value == "auto") tiers.pool_budget_mode = PagedKVPoolBudgetMode::Auto;
+                else if (value == "cap") tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+                else throw std::invalid_argument("paged_kv_tiers.pool_budget_mode requires auto or cap");
+            }
+            else if (key == "pool_cap_mb")
+            {
+                tiers.pool_cap_bytes = parseMegabytesToBytes(value, "paged_kv_tiers.pool_cap_mb");
+            }
+            else if (key == "pool_cap_bytes")
+            {
+                tiers.pool_cap_bytes = parseNonNegativeSizeTValue(value, "paged_kv_tiers.pool_cap_bytes");
+            }
+            else if (key == "host_tier_mode")
+            {
+                if (value == "off") tiers.host_tier_mode = PagedKVHostTierMode::Off;
+                else if (value == "auto") tiers.host_tier_mode = PagedKVHostTierMode::Auto;
+                else if (value == "cap") tiers.host_tier_mode = PagedKVHostTierMode::Cap;
+                else throw std::invalid_argument("paged_kv_tiers.host_tier_mode requires off, auto or cap");
+            }
+            else if (key == "host_cap_mb")
+            {
+                tiers.host_cap_bytes = parseMegabytesToBytes(value, "paged_kv_tiers.host_cap_mb");
+            }
+            else if (key == "host_cap_bytes")
+            {
+                tiers.host_cap_bytes = parseNonNegativeSizeTValue(value, "paged_kv_tiers.host_cap_bytes");
+            }
+            else if (key == "disk_enabled" || key == "disk")
+            {
+                tiers.disk_enabled = parseBoolValue(value);
+            }
+            else if (key == "disk_cap_mb")
+            {
+                tiers.disk_cap_bytes = parseMegabytesToBytes(value, "paged_kv_tiers.disk_cap_mb");
+            }
+            else if (key == "disk_cap_bytes")
+            {
+                tiers.disk_cap_bytes = parseNonNegativeSizeTValue(value, "paged_kv_tiers.disk_cap_bytes");
+            }
+            else if (key == "disk_journal_membership")
+            {
+                tiers.disk_journal_membership =
+                    parseNonNegativeSizeTValue(value, "paged_kv_tiers.disk_journal_membership");
+            }
+            else if (key == "disk_dir")
+            {
+                tiers.disk_dir = value;
+            }
+            else if (key == "retention_classes_ceiling")
+            {
+                if (value == "none" || value == "off")
+                {
+                    tiers.retention_classes_ceiling = std::nullopt;
+                }
+                else
+                {
+                    const auto rank = parseNonNegativeSizeTValue(
+                        value, "paged_kv_tiers.retention_classes_ceiling");
+                    if (rank > static_cast<unsigned>(RetentionClass::TieredDay))
+                        throw std::invalid_argument(
+                            "paged_kv_tiers.retention_classes_ceiling is outside the "
+                            "code-owned class map");
+                    tiers.retention_classes_ceiling = static_cast<RetentionClass>(rank);
+                }
+            }
+            else throw std::invalid_argument("unknown paged_kv_tiers field '" + key + "'");
+        }
+
         void applyMTPYamlKey(OrchestrationConfig &config,
                              const std::string &key,
                              const std::string &value)
@@ -1531,6 +1611,117 @@ namespace llaminar2
                 {
                     config.serving_queue_capacity = parseNonNegativeIntValue(
                         value, "--serving-queue-capacity");
+                }),
+        });
+
+        spec.add({
+            .long_name = "--paged-kv-pool-mode",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<auto|cap>",
+            .description = "Resident shared-KV pool intent (design §4.3): auto maximizes after the complete non-pool BOM; cap bounds the same pool by an explicit finite byte budget and opts into pooled serving slots (a Cap is never derived implicitly).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "pool_budget_mode", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-pool-cap-mb",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<mb>",
+            .description = "Explicit finite pool byte budget in megabytes (design §4.3; required for cap).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "pool_cap_mb", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-pool-cap-bytes",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<bytes>",
+            .description = "Explicit finite pool byte budget as an exact byte count (design §4.3; alternative to the MB form).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "pool_cap_bytes", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-host-tier",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<off|auto|cap>",
+            .description = "Host retained tier intent (design §4.3): off, auto (bounded by the remaining admitted host budget), or an explicit finite per-host/NUMA cap.",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "host_tier_mode", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-host-cap-mb",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<mb>",
+            .description = "Explicit finite host retained-tier byte budget in megabytes (required for cap).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "host_cap_mb", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-disk",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<bool>",
+            .description = "Enable the disk retention tier (design §4.3); never an implicit fallback — requires a finite disk cap and directory.",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "disk_enabled", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-disk-cap-mb",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<mb>",
+            .description = "Finite disk extent quota in megabytes (required when disk is enabled).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "disk_cap_mb", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-disk-journal",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<n>",
+            .description = "Admitted extent-record membership of the disk journal (typed journal cap).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "disk_journal_membership", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-disk-dir",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<dir>",
+            .description = "Disk retention directory (required when disk is enabled).",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "disk_dir", value);
+                }),
+        });
+        spec.add({
+            .long_name = "--paged-kv-retention-ceiling",
+            .category = "Paged KV Pool Configuration",
+            .value_label = "<none|class-rank>",
+            .description = "Operator ceiling on accepted retention classes (design §8.4/P0 §4): a request class above the ceiling is refused precisely; none = no ceiling.",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    applyPagedKVTiersYamlKey(config, "retention_classes_ceiling", value);
                 }),
         });
         spec.add({
@@ -3757,6 +3948,11 @@ namespace llaminar2
                 applyPrefixCacheYamlKey(config, normalized_key, value);
                 continue;
             }
+            if (normalized_section == "paged_kv_tiers")
+            {
+                applyPagedKVTiersYamlKey(config, normalized_key, value);
+                continue;
+            }
             if (normalized_section == "mtp")
             {
                 applyMTPYamlKey(config, normalized_key, value);
@@ -3968,6 +4164,10 @@ namespace llaminar2
             else if (normalized_key.rfind("prefix_cache_", 0) == 0)
             {
                 applyPrefixCacheYamlKey(config, normalized_key.substr(std::string("prefix_cache_").size()), value);
+            }
+            else if (normalized_key.rfind("paged_kv_tiers_", 0) == 0)
+            {
+                applyPagedKVTiersYamlKey(config, normalized_key.substr(std::string("paged_kv_tiers_").size()), value);
             }
             else if (normalized_key == "mtp")
             {

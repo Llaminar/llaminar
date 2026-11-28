@@ -46,11 +46,12 @@ namespace llaminar2::test
         }
 
         ServingBatchRequest makeRequest(std::uint64_t id, int prompt_length, int max_new,
-                                        float temperature, unsigned int seed)
+                                        float temperature, unsigned int seed, int salt = -1)
         {
             ServingBatchRequest request;
             request.id = id;
-            request.prompt = promptTokens(prompt_length, static_cast<int>(id));
+            request.prompt = promptTokens(prompt_length,
+                                          salt < 0 ? static_cast<int>(id) : salt);
             request.max_new_tokens = max_new;
             request.sampling.temperature = temperature;
             request.sampling.top_k = temperature == 0.0f ? 1 : 40;
@@ -68,6 +69,8 @@ namespace llaminar2::test
             int cached_prompt_tokens = 0;
             std::vector<std::uint64_t> logit_digests;
             int prefix_matched_blocks = 0;
+            bool pooled_hit = false;
+            std::string pooled_source_tier;
         };
 
         class ContinuousBatchingCPU : public ::testing::Test
@@ -136,6 +139,9 @@ namespace llaminar2::test
                                                                 event.cached_prompt_tokens);
                         outcome.prefix_matched_blocks =
                             std::max(outcome.prefix_matched_blocks, event.prefix_matched_blocks);
+                        outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                        if (outcome.pooled_source_tier.empty())
+                            outcome.pooled_source_tier = event.pooled_source_tier;
                         outcome.logit_digests.insert(outcome.logit_digests.end(),
                                                      event.logit_digests.begin(), event.logit_digests.end());
                         if (event.finished())
@@ -164,6 +170,95 @@ namespace llaminar2::test
 
             std::unique_ptr<IOrchestrationRunner> runner_;
         };
+
+        /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
+         * admits a finite paged-KV pool cap (Cap typed intent), a finished
+         * request's prefix is demoted to the disk retention tier, and a later
+         * request with the SAME prompt content is restored from that tier —
+         * the event carries pooled_hit + the restored-row count and the
+         * storage tier. The ring path is never involved (Auto keeps it; Cap
+         * opts in explicitly). */
+        class PooledCPUBatching : public ContinuousBatchingCPU
+        {
+        protected:
+            void adjust(OrchestrationConfig &config) const override
+            {
+                auto &tiers = config.paged_kv_tiers;
+                tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+                // One GiB pool: seats the whole serve capacity's per-slot
+                // accepted-work envelope (banks = capacity * issuances) plus
+                // headroom for the model's own geometry on fixture models.
+                tiers.pool_cap_bytes = 1024ull * 1024ull * 1024ull;
+                tiers.disk_enabled = true;
+                tiers.disk_cap_bytes = 16ull * 1024ull * 1024ull;
+                tiers.disk_journal_membership = 256;
+                char dir[] = "/tmp/llaminar-cb-pooled-kv-XXXXXX";
+                ASSERT_NE(::mkdtemp(dir), nullptr);
+                tiers.disk_dir = dir;
+            }
+        };
+
+        TEST_F(PooledCPUBatching, PooledServingMissThenSamePrefixHitOnDisk)
+        {
+            // Request A: prefill 64 rows, 6 decode steps, then retire. Its
+            // retirement demotes the whole prefix to the disk tier.
+            const auto first = makeRequest(1, 64, 6, 0.0f, 42, 7);
+            // Request B: the SAME prompt content (same retention/key identity
+            // policy), submitted AFTER A retired; the pooled restore must
+            // hit the stored prefix.
+            const auto second = makeRequest(2, 64, 6, 0.0f, 42, 7);
+            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+            ASSERT_TRUE(runner_->submitServingRequest(first));
+            std::map<std::uint64_t, Outcome> outcomes;
+            bool second_submitted = false;
+            // A retired prefix is store-resident only after A retires; B is
+            // submitted at step 60 (the fixture retires a 6-step request at
+            // most ~10 steps), so B sees the pooled store as a HIT.
+            for (int step = 0; step < 400; ++step)
+            {
+                if (step == 60 && !second_submitted)
+                {
+                    // The first request has retired by now (6 decode steps at
+                    // most with this fixture); its prefix is store-resident.
+                    ASSERT_TRUE(runner_->submitServingRequest(second));
+                    second_submitted = true;
+                }
+                for (const auto &event : runner_->stepServingBatch())
+                {
+                    Outcome &outcome = outcomes[event.id];
+                    if (!event.tokens.empty() && outcome.first_token_step < 0)
+                        outcome.first_token_step = step;
+                    outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                    outcome.cached_prompt_tokens = std::max(outcome.cached_prompt_tokens,
+                                                            event.cached_prompt_tokens);
+                    outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                    if (outcome.pooled_source_tier.empty())
+                        outcome.pooled_source_tier = event.pooled_source_tier;
+                    if (event.finished())
+                    {
+                        EXPECT_TRUE(event.error.empty()) << event.error;
+                        outcome.finish = event.finish;
+                        outcome.finished_at_step = step;
+                    }
+                }
+                if (outcomes.count(1) &&
+                    outcomes[1].finish != ServingFinishReason::None &&
+                    second_submitted && runner_->servingBatchIdle())
+                    break;
+            }
+            runner_->endServingBatch();
+            ASSERT_TRUE(outcomes.count(1));
+            ASSERT_TRUE(outcomes.count(2));
+            EXPECT_FALSE(outcomes[1].pooled_hit);
+            EXPECT_EQ(outcomes[1].cached_prompt_tokens, 0);
+            EXPECT_EQ(outcomes[1].pooled_source_tier, "");
+            EXPECT_TRUE(outcomes[2].pooled_hit);
+            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 64)
+                << "the same 64-row prompt must be fully restored from the pooled store";
+            EXPECT_EQ(outcomes[2].pooled_source_tier, "disk");
+            EXPECT_FALSE(outcomes[2].tokens.empty());
+            EXPECT_EQ(outcomes[2].finish, ServingFinishReason::Stop);
+        }
 
         /** @test P4: production suspend/restore matches an uninterrupted control. */
         TEST_F(ContinuousBatchingCPU, ProductionSuspendRestoreMatchesControl)

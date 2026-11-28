@@ -315,6 +315,100 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
     EXPECT_EQ(config.moe_rebalance.device_max_post_wave_load_spread_per_mille, 100u);
 }
 
+TEST(Test__OrchestrationConfigParser, ParseArgs_PagedKVTiersPoolCapRoundTrip)
+{
+    OrchestrationConfigParser parser;
+    ArgvHelper args{
+        "llaminar2",
+        "--paged-kv-pool-mode", "cap",
+        "--paged-kv-pool-cap-mb", "96",
+        "--paged-kv-disk", "true",
+        "--paged-kv-disk-cap-mb", "1",
+        "--paged-kv-disk-journal", "64",
+        "--paged-kv-disk-dir", "/tmp/paged-kv-test",
+        "--paged-kv-retention-ceiling", "2"};
+    const auto config = parser.parseArgs(args.argc(), args.argv());
+    ASSERT_EQ(config.paged_kv_tiers.pool_budget_mode, PagedKVPoolBudgetMode::Cap);
+    EXPECT_EQ(config.paged_kv_tiers.pool_cap_bytes, 96ull * 1024ull * 1024ull);
+    EXPECT_TRUE(config.paged_kv_tiers.disk_enabled);
+    EXPECT_EQ(config.paged_kv_tiers.disk_cap_bytes, 1ull * 1024ull * 1024ull);
+    EXPECT_EQ(config.paged_kv_tiers.disk_journal_membership, 64ull);
+    EXPECT_EQ(config.paged_kv_tiers.disk_dir, "/tmp/paged-kv-test");
+    ASSERT_TRUE(config.paged_kv_tiers.retention_classes_ceiling.has_value());
+    EXPECT_EQ(*config.paged_kv_tiers.retention_classes_ceiling, RetentionClass::TieredDay);
+    std::string error;
+    EXPECT_TRUE(config.paged_kv_tiers.valid(&error)) << error;
+}
+
+TEST(Test__OrchestrationConfigParser, ParseArgs_PagedKVExactBytesAndHostTier)
+{
+    OrchestrationConfigParser parser;
+    ArgvHelper args{
+        "llaminar2",
+        "--paged-kv-pool-mode", "cap",
+        "--paged-kv-pool-cap-bytes", "16777216",
+        "--paged-kv-host-tier", "cap",
+        "--paged-kv-host-cap-mb", "17"};
+    const auto config = parser.parseArgs(args.argc(), args.argv());
+    EXPECT_EQ(config.paged_kv_tiers.pool_cap_bytes, 16777216ull);
+    EXPECT_EQ(config.paged_kv_tiers.host_tier_mode, PagedKVHostTierMode::Cap);
+    EXPECT_EQ(config.paged_kv_tiers.host_cap_bytes, 17ull * 1024ull * 1024ull);
+}
+
+TEST(Test__OrchestrationConfigParser, ParseYaml_PagedKVTiersSection)
+{
+    OrchestrationConfigParser parser;
+    std::string yaml = R"(
+paged_kv_tiers:
+  pool_budget_mode: cap
+  pool_cap_mb: 64
+  disk_enabled: true
+  disk_cap_mb: 2
+  disk_dir: /tmp/paged-kv-yaml
+)";
+    auto config = parser.parseYamlString(yaml);
+    EXPECT_EQ(config.paged_kv_tiers.pool_budget_mode, PagedKVPoolBudgetMode::Cap);
+    EXPECT_EQ(config.paged_kv_tiers.pool_cap_bytes, 64ull * 1024ull * 1024ull);
+    EXPECT_TRUE(config.paged_kv_tiers.disk_enabled);
+    EXPECT_EQ(config.paged_kv_tiers.disk_cap_bytes, 2ull * 1024ull * 1024ull);
+    EXPECT_EQ(config.paged_kv_tiers.disk_dir, "/tmp/paged-kv-yaml");
+    // Flat alias form.
+    auto flat = parser.parseYamlString("paged_kv_tiers_pool_cap_bytes: 4096\n");
+    EXPECT_EQ(flat.paged_kv_tiers.pool_cap_bytes, 4096ull);
+}
+
+TEST(Test__OrchestrationConfigParser, PagedKVTiersCapWithoutBytesStaysInvalid)
+{
+    OrchestrationConfigParser parser;
+    ArgvHelper args{"llaminar2", "--paged-kv-pool-mode", "cap"};
+    const auto config = parser.parseArgs(args.argc(), args.argv());
+    EXPECT_EQ(config.paged_kv_tiers.pool_budget_mode, PagedKVPoolBudgetMode::Cap);
+    std::string error;
+    EXPECT_FALSE(config.paged_kv_tiers.valid(&error));
+    EXPECT_NE(error.find("positive finite"), std::string::npos) << error;
+}
+
+TEST(Test__OrchestrationConfigParser, ParseArgs_PagedKVInvalidModeThrows)
+{
+    OrchestrationConfigParser parser;
+    ArgvHelper args{"llaminar2", "--paged-kv-pool-mode", "huge"};
+    EXPECT_THROW(parser.parseArgs(args.argc(), args.argv()), std::invalid_argument);
+}
+
+TEST(Test__OrchestrationConfigParser, ParseArgs_PagedKVRetentionCeilingNone)
+{
+    OrchestrationConfigParser parser;
+    ArgvHelper args{
+        "llaminar2",
+        "--paged-kv-retention-ceiling", "none",
+        "--paged-kv-pool-mode", "cap",
+        "--paged-kv-pool-cap-bytes", "1048576"};
+    const auto config = parser.parseArgs(args.argc(), args.argv());
+    EXPECT_FALSE(config.paged_kv_tiers.retention_classes_ceiling.has_value());
+    std::string error;
+    EXPECT_TRUE(config.paged_kv_tiers.valid(&error)) << error;
+}
+
 TEST(Test__OrchestrationConfigParser, ParseArgs_RoutedExpertOwnerOrder)
 {
     OrchestrationConfigParser parser;
