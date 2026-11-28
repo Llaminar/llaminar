@@ -5746,7 +5746,6 @@ set_tests_properties(V2_Integration_MPICTestSessionIsolation PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;MPI;Lifecycle;Regression"
     TIMEOUT 120
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPICTestSessionIsolation)
 # Shared dependency mutex storage and owner IDs must inhabit the same namespace.
 add_test(NAME V2_Unit_DockerIPCIdentity
     COMMAND ${Python3_EXECUTABLE}
