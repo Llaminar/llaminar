@@ -80,6 +80,44 @@ TEST(PagedKVInstancePlan, InsufficientBudgetYieldsNoPartialPlan)
 }
 
 /** @test Invalid intents and policies fail typed before any plan exists. */
+/** @test R54c: the host retained tier (auto/cap) is a parsed-but-unconsumed
+ * operator surface on a CPU pooled route (the discrete GPU/RAM tier is the
+ * O3 route's consumer). An inert capability grant is forbidden — the typed
+ * planner refuses the intent precisely, and the OFF control remains the
+ * only admitted CPU host-tier value. */
+TEST(PagedKVInstancePlan, CPURouteRefusesHostRetainedTierPrecisely)
+{
+    PagedKVTierConfig tiers;
+    tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    tiers.pool_cap_bytes = 1u << 20;
+    tiers.disk_enabled = true;
+    tiers.disk_cap_bytes = 8u << 20;
+    tiers.disk_journal_membership = 64;
+    tiers.disk_dir = "/tmp";
+    tiers.host_tier_mode = PagedKVHostTierMode::Cap;
+    tiers.host_cap_bytes = 1u << 20;
+    try
+    {
+        planPagedKVInstance(tiers, budgetFor(),
+            PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
+        FAIL() << "a CPU route must refuse an unconsumed host retained tier";
+    }
+    catch (const std::invalid_argument &e)
+    {
+        const std::string what = e.what();
+        EXPECT_NE(what.find("host retained tier"), std::string::npos) << what;
+        EXPECT_NE(what.find("GPU/RAM"), std::string::npos) << what;
+    }
+    // Auto host tier is equally inert on this route.
+    tiers.host_tier_mode = PagedKVHostTierMode::Auto;
+    EXPECT_THROW(planPagedKVInstance(tiers, budgetFor(),
+        PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()), std::invalid_argument);
+    // The OFF control stays the only admitted CPU host-tier value (control).
+    tiers.host_tier_mode = PagedKVHostTierMode::Off;
+    EXPECT_TRUE(planPagedKVInstance(tiers, budgetFor(),
+        PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()).has_value());
+}
+
 TEST(PagedKVInstancePlan, InvalidIntentsFailTyped)
 {
     PagedKVTierConfig disk_without_dir;

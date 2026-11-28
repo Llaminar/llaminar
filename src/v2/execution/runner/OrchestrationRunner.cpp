@@ -26918,6 +26918,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         budget.request_records = capacity;
         budget.max_pages_per_request =
             (context + kPageTokens - 1) / kPageTokens + 4;
+        if (tiers.host_tier_mode != PagedKVHostTierMode::Off)
+        {
+            // R54c: the host retained tier is a parsed-but-unconsumed control
+            // on this route — an inert operator surface is a forbidden
+            // capability grant; refuse precisely BEFORE any instance or
+            // session state (the typed planner refuses the same intent).
+            error = "paged KV host retained tier (auto/cap) is the discrete "
+                    "GPU/RAM tier's consumer (O3); CPU pooled serving admits "
+                    "host_tier_mode=off only";
+            return false;
+        }
         auto plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
         if (!plan)
         {

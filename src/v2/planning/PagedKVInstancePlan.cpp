@@ -14,6 +14,12 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 {
     std::string error;
     if (!config.valid(&error)) throw std::invalid_argument(error);
+    if (device.is_cpu() && config.host_tier_mode != PagedKVHostTierMode::Off)
+        throw std::invalid_argument(
+            "paged KV host retained tier (auto/cap) is the discrete GPU/RAM "
+            "tier's consumer (the O3 GPU route); a CPU pooled route admits "
+            "host_tier_mode=off only — the CPU pool's retained tier is the "
+            "configured disk route, never an inert parsed-but-unconsumed cap");
     if (policy.page_tokens <= 0 || !policy.bank_count || !policy.readers_per_bank ||
         !policy.request_records)
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");
