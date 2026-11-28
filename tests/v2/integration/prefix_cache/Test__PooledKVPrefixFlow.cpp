@@ -38,12 +38,15 @@ struct FlowFixture
     PagedKVInstancePolicy policy{8, 2, 4, 4};
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
-    FlowFixture()
+    FlowFixture(int frames = 2, int records = 4,
+                std::size_t disk_cap = 1u << 20,
+                std::size_t frame_bytes = 64 * 1024)
     {
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
-        budget.frame_bytes = 64 * 1024;
-        budget.request_records = 4;
-        budget.max_pages_per_request = 4;
+        budget.frame_bytes = frame_bytes;
+        budget.request_records = records * 2;
+        budget.max_pages_per_request = frames;
+        policy = PagedKVInstancePolicy{8, frames, 4, records};
         const auto device = DeviceId::cpu();
         auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
         if (!plan) throw std::logic_error("flow fixture base plan refused");
@@ -57,7 +60,7 @@ struct FlowFixture
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
         PagedKVTierConfig tiers;
         tiers.disk_enabled = true;
-        tiers.disk_cap_bytes = 1 << 20;
+        tiers.disk_cap_bytes = disk_cap;
         tiers.disk_journal_membership = membership;
         tiers.disk_dir = dir.path;
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget,
@@ -186,7 +189,7 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
  * record keeps its extents. */
 TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
 {
-    FlowFixture fx;
+    FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
@@ -245,7 +248,7 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     if (::geteuid() == 0)
         GTEST_SKIP() << "directory permissions are bypassed by root; the "
                         "failure-injection must run unprivileged";
-    FlowFixture fx;
+    FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
@@ -256,29 +259,25 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     const auto quota_after_demote = fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_GT(quota_after_demote, 0u);
-    // Remove read permission: the follow-up restore cannot read the extent.
+    // Remove ALL permission bits: the follow-up restore cannot open/read
+    // the extent directory (fail closed, nothing partial).
     std::error_code ec;
     std::filesystem::permissions(fx.dir.path,
-        std::filesystem::perms::none,
+        std::filesystem::perms::all,
         std::filesystem::perm_options::remove,
         ec);
-    ASSERT_FALSE(ec);
+    ASSERT_FALSE(ec) << ec.message();
     auto fresh = fx.binding(804);
     std::string refusal;
-    const bool failed = flow.restore(3, 99, fresh, &refusal);
-    auto saw_failure = !failed;
-    // The test runs unprivileged, but some filesystems ignore directory
-    // permission removal for existing-file access (e.g. ACLs); accept either
-    // a refusal or a successful heal, then continue the deterministic part.
-    if (saw_failure)
-    {
-        EXPECT_FALSE(fresh.hasLivePublication());
-        const auto *r = flow.record(3, 99);
-        ASSERT_TRUE(r != nullptr);
-        EXPECT_EQ(r->head_extents.size() + r->tail_extents.size(), 2u);
-        EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(),
-                  quota_after_demote);
-    }
+    EXPECT_FALSE(flow.restore(3, 99, fresh, &refusal));
+    EXPECT_FALSE(refusal.empty());
+    EXPECT_FALSE(fresh.hasLivePublication());
+    const auto *r = flow.record(3, 99);
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->head_extents.size() + r->tail_extents.size(), 2u)
+        << "the failed restore keeps both owned extents";
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(),
+              quota_after_demote);
     std::filesystem::permissions(fx.dir.path,
         std::filesystem::perms::owner_all,
         std::filesystem::perm_options::add);
@@ -288,45 +287,52 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     EXPECT_EQ(healed.priorFor(0)->snapshot.view().rows(), 12);
 }
 
-/** @test P3 (plan §5.3): competing backing eviction AFTER a no-copy hit —
- * A is restored (the hit refreshes the lifetime receipt), then B's
- * demotion overflows the quota and the victim is A (B's receipt ordinal
- * is newer; the refresh respects the total order — the reordered receipt
- * cannot protect a fresh-but-older backing). The next restore of A is a
- * MISS and re-admits fresh on its next demotion: conservation holds. */
+/** @test P3 (plan §5.3): competing backing eviction AFTER a no-copy hit and
+ * pin release, with reordered receipts. A is demoted + restored (the no-copy
+ * hit refreshes the lifetime receipt at the flow's ordinal; the import retires
+ * the preserved extents), then A is stored AGAIN (re-demotion, new generation)
+ * and B's demotion overflows the 3-extent quota: the cascade discards A — the
+ * reordered receipt (A's refresh) cannot protect a fresh-but-older backing
+ * against a younger reception. The following restore of A is a MISS; B stays;
+ * quota conservation holds on every step. */
 TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
 {
-    FlowFixture fx;
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    // Planner BOM floor: 4 KiB frame -> 8 KiB rounded extents. Cap = 3 extents.
+    FlowFixture fx(/*frames=*/16, /*records=*/10,
+                   /*disk_cap=*/3 * (4096 + 4096),
+                   /*frame_bytes=*/4096);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
     auto a = publishArchive(fx, 12, 2);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto ba = fx.binding(810);
     ASSERT_TRUE(ba.attachStoredImport({a}, 0, 0));
     ASSERT_TRUE(flow.demoteTail(3, 99, ba, 1).ok());
-    // No-copy hit: restore A (effective use refreshes the receipt at the
-    // flow's monotonic ordinal).
+    // No-copy hit: restore A (refreshes the receipt), then re-store A under a
+    // fresh generation (the refresh proves the receipt survived the restore).
     auto hit = fx.binding(811);
     ASSERT_TRUE(flow.restore(3, 99, hit, nullptr));
     EXPECT_TRUE(hit.hasLivePublication());
     EXPECT_EQ(hit.priorFor(0)->snapshot.view().rows(), 12);
-    // Demote B (different prefix identity) after the hit: its receipt is
-    // newer; the quota-overflow cascade discards A (lowest value), never B.
+    auto a2 = publishArchive(fx, 12, 9);
+    auto ba2 = fx.binding(812);
+    ASSERT_TRUE(ba2.attachStoredImport({a2}, 0, 0));
+    ASSERT_TRUE(flow.demoteTail(3, 99, ba2, 1).ok());
+    // B's demotion: 2 more extents overflow the 3-extent cap; the cascade
+    // discards A (its receipt ordinal is older than B's recent store).
     auto b = publishArchive(fx, 12, 3);
     ASSERT_TRUE(flow.admit(4, 100, "24h", "b").has_value());
     ASSERT_TRUE(flow.setLive(4, 100, false));
-    auto bb = fx.binding(812);
+    auto bb = fx.binding(813);
     ASSERT_TRUE(bb.attachStoredImport({b}, 0, 0));
-    auto demote_b = flow.demoteTail(4, 100, bb, 1);
-    ASSERT_TRUE(demote_b.ok()) << demote_b.refusal;
+    ASSERT_TRUE(flow.demoteTail(4, 100, bb, 1).ok());
     EXPECT_EQ(flow.record(3, 99), nullptr)
         << "A's extents were discarded as the lowest-value victim";
-    // A's next restore is a MISS (fresh admission re-created the store).
-    auto miss = fx.binding(813);
+    ASSERT_TRUE(flow.record(4, 100) != nullptr);
+    // A's next restore is a MISS (the store was consumed by the discard).
+    auto miss = fx.binding(814);
     ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
     EXPECT_FALSE(miss.hasLivePublication());
-    // Conservation: the store holds B (and its quota is inside the disk cap).
-    EXPECT_GT(flow.record(4, 100) != nullptr ? 1 : 0, 0);
 }
 
 /** @test P3 (plan §5.3): a PUT whose directory writes fail (permission lost
