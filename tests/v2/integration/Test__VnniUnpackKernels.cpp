@@ -15,6 +15,19 @@
  * Parameterized over CUDA and ROCm backends.
  */
 
+// Compile the shared reconstruction contract before any backend header can
+// supply declarations; ROCm-only builds must not depend on CUDA visibility.
+#include "loaders/gpu_pipeline/RepackFormat.h"
+static_assert([] {
+    for (unsigned value = 0; value <= 255; ++value) {
+        const bool expected = value <= 4 || (value >= 18 && value <= 20);
+        if (llaminar2::isReversibleFormat(
+                static_cast<llaminar2::RepackFormat>(value)) != expected)
+            return false;
+    }
+    return true;
+}(), "Shared reverse-repack admission must preserve every format and reject invalid identifiers");
+
 #include <gtest/gtest.h>
 #include <cstring>
 #include <cstdint>
@@ -32,7 +45,6 @@
 #include "loaders/MmapRegion.h"
 #include "loaders/gpu_pipeline/LoadOrchestrator.h"
 #include "loaders/gpu_pipeline/GpuPackedWeightsFormat.h"
-#include "loaders/gpu_pipeline/RepackFormat.h"
 #include "loaders/gpu_pipeline/WeightTranslator.h"
 #include "tensors/BlockStructures.h"
 #include "tensors/NativeQuantisedFormatInfo.h"

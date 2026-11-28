@@ -1,7 +1,10 @@
 /**
  * @file Test__NativeSuperblockWalkContract.cpp
  * @brief Device-free admission, exact-boundary and fatal checks for native CPU
- *        superblock walks and ordered K-partition plans.
+ *        superblock walks, ordered K-partition plans and shared repack admission.
+ *
+ * Shared reverse-repack admission is exercised without GPU backend headers so
+ * ROCm-only consumers cannot accidentally borrow a CUDA-only declaration.
  *
  * The NEON and x86 ordered-partition kernels keep their hot int expressions
  * `first = begin + p * width` and `last = min(first + width, end)` unchanged;
@@ -21,6 +24,7 @@
  * trailing starts reached the x86 single-scale entries as reversed walks, now
  * hand over [blocks, blocks); the reversed ranges themselves stay fatal.
  */
+#include "loaders/gpu_pipeline/RepackFormat.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -36,6 +40,17 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedMultiScaleKernels.h"
 #endif
 using namespace llaminar2::cpu::native_quantised;
+
+/** @brief Prove shared reconstruction admission without a CUDA/ROCm header. */
+TEST(RepackFormatContract, ReversibleAdmissionIsBackendIndependent)
+{
+    for (unsigned value = 0; value <= 255; ++value) {
+        const bool expected = value <= 4 || (value >= 18 && value <= 20);
+        EXPECT_EQ(llaminar2::isReversibleFormat(
+                      static_cast<llaminar2::RepackFormat>(value)), expected)
+            << "format=" << value;
+    }
+}
 
 namespace {
 /** @brief One canonical ordered plan over [begin, end) of a row with `blocks` blocks. */

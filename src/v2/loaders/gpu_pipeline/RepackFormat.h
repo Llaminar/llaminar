@@ -46,6 +46,29 @@ enum class RepackFormat : uint8_t {
 };
 
 /**
+ * @brief Check whether the existing prepared layout supports GPU→raw reconstruction.
+ * @param format Source repack format.
+ * @return Whether the prepared representation supports reverse repacking.
+ * @note Q8_K reconstruction retains prepared FP16 scale precision only.
+ */
+[[nodiscard]] inline constexpr bool isReversibleFormat(RepackFormat format) noexcept
+{
+    switch (format) {
+    case RepackFormat::Q4_0:
+    case RepackFormat::IQ4_NL:
+    case RepackFormat::Q4_1:
+    case RepackFormat::Q5_0:
+    case RepackFormat::Q5_1:
+    case RepackFormat::Q8_0:
+    case RepackFormat::Q8_1:
+    case RepackFormat::Q8_K:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/**
  * @brief Return the compact payload bytes emitted for one 32-value block.
  * @param format Source GGUF repack format.
  * @return Positive payload width for quantized formats, otherwise zero.
