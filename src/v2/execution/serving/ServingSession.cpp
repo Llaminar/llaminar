@@ -285,10 +285,13 @@ namespace llaminar2
             event.prompt_tokens = static_cast<int>(row.request.prompt.size());
             event.cached_prompt_tokens = row.cached_prompt_tokens;
             event.prefix_cache_enabled = row.prefix_admission.cache_enabled && row.prefix_admission.supported;
-            event.prefix_matched_blocks =
-                row.cached_prompt_tokens > 0 && row.prefix_admission.block_size > 0
+            event.prefix_matched_blocks = row.prefix_matched_blocks > 0
+                ? row.prefix_matched_blocks
+                : (row.cached_prompt_tokens > 0 && row.prefix_admission.block_size > 0
                     ? (row.cached_prompt_tokens + row.prefix_admission.block_size - 1) / row.prefix_admission.block_size
-                    : 0;
+                    : 0);
+            event.pooled_hit = row.pooled_hit;
+            event.pooled_source_tier = row.pooled_source_tier;
             event.completion_tokens = row.completion_tokens;
             return event;
         };
@@ -373,6 +376,7 @@ namespace llaminar2
             // prefix into the slot's pooled binding (the ring restore is not
             // called; a miss prefills through the pooled single row-batch).
             int restored = 0;
+            PooledServingObservation pooled_obs;
             if (executor_.pooledConfigured())
             {
                 // F2: pooled serving admits the prefix through the flow ONLY
@@ -381,7 +385,7 @@ namespace llaminar2
                 if (!executor_.pooledAdmit(slot, row.request.id,
                         row.request.prompt_cache_retention,
                         row.request.prompt_cache_key, row.request.prompt,
-                        restored))
+                        restored, pooled_obs))
                 {
                     ServingBatchEvent event;
                     event.id = row.request.id;
@@ -423,6 +427,11 @@ namespace llaminar2
             row.prompt_consumed = static_cast<std::size_t>(restored);
             row.cached_tokens = restored;
             row.cached_prompt_tokens = restored;
+            row.prefix_matched_blocks = restored > 0
+                ? (restored + 7) / 8 // pooled page granularity (single source)
+                : 0;
+            row.pooled_hit = pooled_obs.hit;
+            row.pooled_source_tier = pooled_obs.source_tier;
             if (recorder_)
                 recorder_->admitted(row.request, slot, restored);
             PerfStatsCollector::addCounter("serving", "row_admissions", 1.0, "serving_rows", "cpu");

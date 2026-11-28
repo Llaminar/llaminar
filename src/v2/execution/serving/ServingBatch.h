@@ -86,6 +86,12 @@ namespace llaminar2
         int cached_prompt_tokens = 0; ///< Prompt tokens restored from the prefix cache.
         bool prefix_cache_enabled = false; ///< The request was admitted through the prefix cache.
         int prefix_matched_blocks = 0;     ///< Prefix-cache blocks restored into the slot.
+        /// §8.3 pooled observations (pooled serving only): the request was
+        /// restored from the pooled store (hit), the source tier the restore
+        /// read ("disk", "ram" or "-" on a miss) and the matched logical
+        /// blocks at the pooled page granularity.
+        bool pooled_hit = false;
+        std::string pooled_source_tier;
         /// FNV-1a digests of the logits bytes of each decision in this step
         /// (only with ServingBatchRequest::record_logit_digests).
         std::vector<std::uint64_t> logit_digests;

@@ -65,6 +65,9 @@ public:
     std::size_t count() const noexcept { return count_; }
     /** @return Total admitted bytes. */
     std::size_t bytesAdmitted() const noexcept { return reserved_; }
+    /** @return The admitted byte bound (capacity accessor; the quota ledger's
+     * private bound is never inferred from the journal size). */
+    std::size_t byteCapacity() const noexcept { return quota_; }
 private:
     std::size_t quota_;
     std::size_t reserved_ = 0;

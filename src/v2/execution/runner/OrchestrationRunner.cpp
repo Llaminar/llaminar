@@ -26817,13 +26817,14 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             bool pooledAdmit(int slot, std::uint64_t request_id,
                              std::string_view retention, std::string_view key,
                              const std::vector<int32_t> &prompt,
-                             int &restored_tokens) override
+                             int &restored_tokens,
+                             PooledServingObservation &observation) override
             {
                 pooled_error_.clear();
                 if (!pooled_)
                     return false;
                 return pooled_->admitSlot(slot, request_id, retention, key,
-                    prompt, restored_tokens, pooled_error_);
+                    prompt, restored_tokens, pooled_error_, &observation);
             }
             bool pooledDemote(int slot) override
             {

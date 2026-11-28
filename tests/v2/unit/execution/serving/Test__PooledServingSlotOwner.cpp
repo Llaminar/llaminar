@@ -318,12 +318,26 @@ public:
         return true;
     }
     bool pooledConfigured() const override { return pooled_mode; }
-    bool pooledAdmit(int, std::uint64_t, std::string_view, std::string_view,
-                     const std::vector<int32_t> &, int &restored) override
+    bool pooledAdmit(int slot, std::uint64_t, std::string_view, std::string_view,
+                     const std::vector<int32_t> &, int &restored,
+                     PooledServingObservation &observation) override
     {
         ++pooled_admit_calls;
-        restored = pooled ? 2 : 0; // scripted restored prefix rows
-        return pooled;
+        // Slot-indexed scripted outcome: slot 0 hits (2 restored rows = 1
+        // block), slot 1 is a successful MISS (both are pooled admissions).
+        if (!pooled)
+        {
+            restored = 0;
+            observation = PooledServingObservation{};
+            return false; // pooled configured, admission refused (F2 path)
+        }
+        restored = slot == 0 ? 2 : 0;
+        observation = PooledServingObservation{};
+        observation.hit = slot == 0;
+        observation.restored_rows = restored;
+        observation.matched_blocks = slot == 0 ? 1 : 0;
+        observation.source_tier = slot == 0 ? "disk" : "-";
+        return true;
     }
     bool pooledDemote(int) override
     {
@@ -336,6 +350,51 @@ private:
     std::vector<float> logits_;
 };
 } // namespace
+
+/** @test §8.3 mixed-participant observations: one session step with a HIT
+ * slot and a MISS slot — each terminal event carries ITS OWN pooled
+ * observation (hit/restored rows/matched blocks/source tier), never one
+ * shared value. */
+TEST(PooledServingSlotOwner, MixedParticipantsCarryOwnPooledObservation)
+{
+    PooledScriptedRows rows;
+    ServingSession session(rows, 64, PooledScriptedRows::kVocab);
+    std::string error;
+    ASSERT_TRUE(session.begin(2, 2, error));
+    auto make = [&](std::uint64_t id, std::vector<int32_t> prompt) {
+        ServingBatchRequest request;
+        request.id = id;
+        request.prompt = std::move(prompt);
+        request.max_new_tokens = 2;
+        request.sampling.temperature = 0.0f;
+        request.sampling.top_k = 1;
+        request.sampling.seed = static_cast<unsigned int>(id);
+        request.prompt_cache_retention = "24h";
+        request.prompt_cache_key = "k";
+        return request;
+    };
+    ASSERT_TRUE(session.submit(make(21, {1, 2, 3, 4, 5}), error) != ServingSubmissionOutcome::Refused);
+    ASSERT_TRUE(session.submit(make(22, {6, 7, 8, 9, 10}), error) != ServingSubmissionOutcome::Refused);
+    std::vector<ServingBatchEvent> terminal;
+    for (int step = 0; step < 16 && terminal.size() < 2; ++step)
+        for (const auto &event : session.step())
+            if (event.finished()) terminal.push_back(event);
+    ASSERT_TRUE(session.idle());
+    ASSERT_EQ(terminal.size(), 2u);
+    const auto *hit = &terminal[0];
+    const auto *miss = &terminal[1];
+    if (hit->id == 22u) std::swap(hit, miss);
+    EXPECT_EQ(hit->id, 21u);
+    EXPECT_TRUE(hit->pooled_hit) << "slot 0 hit observation";
+    EXPECT_EQ(hit->pooled_source_tier, "disk");
+    EXPECT_EQ(hit->cached_prompt_tokens, 2);
+    EXPECT_EQ(hit->prefix_matched_blocks, 1);
+    EXPECT_EQ(miss->id, 22u);
+    EXPECT_FALSE(miss->pooled_hit);
+    EXPECT_EQ(miss->pooled_source_tier, "-");
+    EXPECT_EQ(miss->cached_prompt_tokens, 0);
+    EXPECT_EQ(miss->prefix_matched_blocks, 0);
+}
 
 /** @test R52 session wiring (F2): a POOLED refusal is a precise request
  * error — restoreServingRowPrefix is NEVER called inside a pooled session
@@ -513,12 +572,60 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     ASSERT_TRUE(live != nullptr);
     EXPECT_EQ(live->head_extents.size(), 1u);
     EXPECT_EQ(live->tail_extents.size(), 1u);
-    const auto *victim = flow.record(1, 100);
-    EXPECT_TRUE(victim == nullptr || (victim->head_extents.empty() &&
-        victim->tail_extents.empty() && victim->stored_rows == 0))
-        << "the idle victim's extents must be retired exactly";
-    const auto *newrec = flow.record(3, 300);
-    ASSERT_TRUE(newrec != nullptr);
-    EXPECT_EQ(newrec->head_extents.size(), 1u);
-    EXPECT_EQ(newrec->tail_extents.size(), 1u);
+    // F1-carried: the victim's record is REALLY gone (metadata slot freed) —
+    // the SAME prefix re-admits FRESH on the next request.
+    EXPECT_TRUE(flow.record(1, 100) == nullptr)
+        << "the discarded victim's record must be removed, not a zombie";
+    auto readmit = flow.admit(1, 100, "", "");
+    ASSERT_TRUE(readmit.has_value())
+        << "the victim prefix must re-admit fresh after the discard";
+    EXPECT_EQ(flow.count(), 3u); // 200 (live), 300 + the re-admitted 100
+}
+
+/** @test R53a negative: with EVERY record LIVE the cascade has no legal
+ * victim — the overflow refuses PRECISELY and every record's extents stay
+ * INTACT (no collateral destruction without proof). */
+TEST(PooledServingSlotOwner, CascadeWithOnlyLiveRecordsRefusesIntact)
+{
+    TraceFixture fx(4 * 8192);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 16, std::nullopt, 42);
+    auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
+                           std::uint64_t request_id, int seed) {
+        auto rec = flow.admit(ns, prefix, "", "");
+        EXPECT_TRUE(rec.has_value());
+        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
+            request_id, 0, 1, 8, 8, 1, 12);
+        auto source = publishArchive(*fx.instance, 12, seed);
+        EXPECT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        EXPECT_TRUE(flow.setLive(ns, prefix, false));
+        return flow.demoteTail(ns, prefix, binding, 1);
+    };
+    ASSERT_TRUE(storePrefix(1, 100, 920, 1).ok());
+    ASSERT_TRUE(storePrefix(2, 200, 921, 2).ok());
+    ASSERT_TRUE(flow.setLive(1, 100, true));
+    ASSERT_TRUE(flow.setLive(2, 200, true));
+    const auto before = fx.instance->diskStore()->quota().bytesAdmitted();
+    // Third demotion overflow: no idle victim -> precise refusal.
+    auto third = storePrefix(3, 300, 922, 3);
+    ASSERT_FALSE(third.ok()) << "no-victim overflow must refuse";
+    EXPECT_FALSE(third.refusal.empty()) << third.refusal;
+    EXPECT_NE(third.refusal.find("store.put failed"), std::string::npos)
+        << third.refusal;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), before)
+        << "no victim may be retired without proof";
+    const auto *r1 = flow.record(1, 100);
+    const auto *r2 = flow.record(2, 200);
+    ASSERT_TRUE(r1 != nullptr && r2 != nullptr);
+    EXPECT_EQ(r1->head_extents.size(), 1u);
+    EXPECT_EQ(r1->tail_extents.size(), 1u);
+    EXPECT_EQ(r2->head_extents.size(), 1u);
+    EXPECT_EQ(r2->tail_extents.size(), 1u);
+    // The refused prefix's record is CONTENT-LESS (admitted, nothing stored)
+    // — a later same-prefix request at the SERVING boundary re-admits fresh
+    // (the slot owner retires content-less records; no zombie duplicate).
+    const auto *partial = flow.record(3, 300);
+    ASSERT_TRUE(partial != nullptr);
+    EXPECT_TRUE(partial->head_extents.empty());
+    EXPECT_TRUE(partial->tail_extents.empty());
+    EXPECT_EQ(partial->stored_rows, 0);
 }

@@ -49,6 +49,19 @@
 
 namespace llaminar2
 {
+/** @brief §8.3 pooled observation of one admission (the real values, never
+ * inferred from capacities): hit/miss, restored rows, matched logical blocks
+ * at the pooled page granularity, and the source tier(s) the restore read
+ * ("disk" — every retired prefix is fully store-resident; "ram" is reserved
+ * for a resident attach that needs no store read; "-" on a miss). */
+struct PooledServingObservation
+{
+    bool hit = false;
+    int restored_rows = 0;
+    int matched_blocks = 0;
+    std::string source_tier;
+};
+
 /** @brief R52 serving-side pooled slot owner. */
 class PooledServingSlotOwner final
 {
@@ -81,7 +94,7 @@ public:
     bool admitSlot(int slot, std::uint64_t request_id,
         std::string_view retention, std::string_view key,
         const std::vector<int32_t> &prompt, int &restored_tokens,
-        std::string &error);
+        std::string &error, PooledServingObservation *observation = nullptr);
 
     /** @brief Retirement: demote the finished request's prefix to the disk
      * tier (tail-first, keep one resident page) and RELEASE the slot binding

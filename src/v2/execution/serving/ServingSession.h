@@ -27,6 +27,7 @@
 
 #include "execution/prefix_cache/PrefixStateSnapshot.h"
 #include "execution/serving/ServingBatch.h"
+#include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingContinuationManifest.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "utils/Sampler.h"
@@ -95,11 +96,13 @@ namespace llaminar2
                                  std::string_view retention,
                                  std::string_view key,
                                  const std::vector<int32_t> &prompt,
-                                 int &restored_tokens)
+                                 int &restored_tokens,
+                                 PooledServingObservation &observation)
         {
             (void)slot; (void)request_id; (void)retention; (void)key;
             (void)prompt;
             restored_tokens = 0;
+            observation = PooledServingObservation{};
             return false;
         }
         /** @brief POOLED request retirement (R52): demote the finished
@@ -317,6 +320,9 @@ namespace llaminar2
             std::deque<int32_t> forced;      ///< Tokens to commit instead of sampling.
             bool cancelled = false;
             int cached_prompt_tokens = 0;    ///< Prompt tokens restored from the prefix cache.
+            int prefix_matched_blocks = 0;   ///< §8.3 matched logical blocks.
+            bool pooled_hit = false;         ///< §8.3 pooled hit observation.
+            std::string pooled_source_tier;  ///< §8.3 pooled source tier ("disk"/"-").
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
             std::vector<int32_t> sampler_decisions; ///< Every committed decision (RNG history).
             Sampler::State sampler_state;           ///< Exact RNG/penalty/DRY state (P4).

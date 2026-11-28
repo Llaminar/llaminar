@@ -66,6 +66,19 @@ bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool li
     return owner_.setLive(rec->owner_key, live);
 }
 
+bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
+{
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        if (records_[i].namespace_id == ns && records_[i].prefix_id == prefix)
+        {
+            records_[i] = std::move(records_[--count_]); // Bounded slot freed.
+            return true;
+        }
+    }
+    return false;
+}
+
 PooledPrefixRecord *PooledKVPrefixFlow::mutableRecord(
     std::uint64_t ns, std::uint64_t prefix)
 {
@@ -100,35 +113,76 @@ void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store)
 
 namespace
 {
-/** @brief §8.4 cascade-down: on a REAL store overflow (quota refusal for a
- * put) discard the lowest-ranked idle victim's extents (retire + owner
- * remove) so the store can admit the new extent. Exact-or-fail: victims are
- * never live/protected (the owner's live rule) and every retire is exact.
- * @return True when at least one victim was discarded. */
-bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
-    PagedKVArchiveStore &store, std::uint64_t now)
+/** @brief Non-mutating proof: after retiring @p victim_bytes across
+ * @p victim_count extent records, the store admits @p needed bytes and one
+ * more journal slot — exact arithmetic on the quota ledger (R53a: discard
+ * is never published without proof; a failed proof leaves every victim
+ * intact). */
+bool wouldAdmitAfterRetire(const DiskExtentQuota &quota, std::size_t needed,
+    std::size_t victim_bytes, std::size_t victim_count)
 {
-    auto victims = owner.selectVictims(now, 1);
-    if (victims.empty())
+    if (victim_count == 0)
         return false;
-    const auto &key = victims.front();
-    auto *rec = flow.mutableRecord(key.namespace_id, key.entry_id);
-    if (!rec)
+    if (victim_bytes < needed &&
+        quota.bytesAdmitted() > victim_bytes &&
+        quota.bytesAdmitted() - victim_bytes + needed > quota.byteCapacity())
         return false;
-    bool any = false;
-    for (const auto &extent : rec->head_extents)
-        if (store.retire(extent)) any = true;
-    for (const auto &extent : rec->tail_extents)
-        if (store.retire(extent)) any = true;
-    for (const auto &extent : rec->pending_retire)
-        if (store.retire(extent)) any = true;
-    rec->head_extents.clear();
-    rec->tail_extents.clear();
-    rec->pending_retire.clear();
-    rec->stored_rows = 0;
-    rec->resident_head_rows = 0;
-    (void)owner.remove(key);
-    return any;
+    if (quota.bytesAdmitted() <= victim_bytes)
+    {
+        // Everything admitted is the victim: the freed quota is the total.
+        if (needed > quota.byteCapacity())
+            return false;
+    }
+    const std::size_t remaining = quota.count() - victim_count;
+    return remaining + 1 <= quota.capacity();
+}
+
+/** @brief §8.4 cascade-down (proof-gated): on a REAL store overflow select
+ * the lowest-ranked idle victim (never live/protected, never the record
+ * itself — a just-demoted record's own put may not discard its replacement
+ * in flight), PROVE the store admits after the victim's retirement, and only
+ * then retire its extents + remove the record. @return true when one victim
+ * was discarded (the store admission is then guaranteed). */
+bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
+    PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
+    std::uint64_t skip_ns, std::uint64_t skip_prefix)
+{
+    auto victims = owner.selectVictims(now, 4);
+    for (const auto &key : victims)
+    {
+        if (key.namespace_id == skip_ns && key.entry_id == skip_prefix)
+            continue; // (a) the demotion's own record is never its victim.
+        auto *rec = flow.mutableRecord(key.namespace_id, key.entry_id);
+        if (!rec)
+            continue;
+        std::size_t victim_bytes = 0;
+        std::size_t victim_count = 0;
+        for (const auto &e : rec->head_extents) { victim_bytes += e.bytes; ++victim_count; }
+        for (const auto &e : rec->tail_extents) { victim_bytes += e.bytes; ++victim_count; }
+        for (const auto &e : rec->pending_retire) { victim_bytes += e.bytes; ++victim_count; }
+        if (!wouldAdmitAfterRetire(store.quota(), needed_bytes,
+                victim_bytes, victim_count))
+            continue; // A small victim cannot free enough: next candidate.
+        bool any = false;
+        for (const auto &extent : rec->head_extents)
+            if (store.retire(extent)) any = true;
+        for (const auto &extent : rec->tail_extents)
+            if (store.retire(extent)) any = true;
+        for (const auto &extent : rec->pending_retire)
+            if (store.retire(extent)) any = true;
+        rec->head_extents.clear();
+        rec->tail_extents.clear();
+        rec->pending_retire.clear();
+        rec->stored_rows = 0;
+        rec->resident_head_rows = 0;
+        (void)owner.remove(key);
+        // R53a F1-carried: the metadata slot is REALLY freed — a later
+        // same-prefix request re-admits fresh (never a zombie duplicate).
+        if (!flow.removeRecord(key.namespace_id, key.entry_id))
+            return any;
+        return any;
+    }
+    return false;
 }
 } // namespace
 
@@ -223,13 +277,17 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         std::string refusal;
         auto key = store->put(section, gen, ns, &refusal);
         if (key) return key;
-        // §8.4 deficit-only cascade: a REAL store overflow discards the
-        // lowest-ranked idle victim's extents (exact retires; live/protected
-        // are never selected) and retries ONCE. A second refusal is a real
-        // overflow and fails the demotion precisely (never a silent partial).
+        // §8.4 deficit-only cascade (proof-gated): a REAL store overflow
+        // selects the lowest-ranked idle victim (never live/protected, never
+        // this record), PROVES the store admits after the victim's exact
+        // retirement, and only then discards + retries ONCE. A failed proof
+        // or a second refusal leaves every victim intact and fails precisely.
         if (refusal.find("quota") != std::string::npos)
         {
-            if (discardLowestVictim(*this, owner_, *store, ordinal()))
+            const auto needed = pagedKVArchiveExtentBytes(
+                section.serialize().size());
+            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+                    needed, ns, prefix))
             {
                 refusal.clear();
                 key = store->put(section, gen, ns, &refusal);
@@ -341,7 +399,12 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         return false;
     }
     // ALL-or-none: every layer's complete section becomes ONE head extent
-    // (the tail list stays empty — a single-page prefix has no tail).
+    // (the tail list stays empty). The cascade gate (b) accounts for the
+    // WHOLE prefix's sections up-front — a per-section retry could partially
+    // discard without the multi-layer total admitting.
+    std::size_t total_needed = 0;
+    for (const auto &section : sections)
+        total_needed += pagedKVArchiveExtentBytes(section.serialize().size());
     std::vector<PagedKVArchiveExtentKey> published;
     for (const auto &section : sections)
     {
@@ -349,7 +412,8 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         auto key = store->put(section, prefix, ns, &put_refusal);
         if (!key && put_refusal.find("quota") != std::string::npos)
         {
-            if (discardLowestVictim(*this, owner_, *store, ordinal()))
+            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+                    total_needed, ns, prefix))
             {
                 put_refusal.clear();
                 key = store->put(section, prefix, ns, &put_refusal);

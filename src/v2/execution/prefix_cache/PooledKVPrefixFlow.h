@@ -151,6 +151,10 @@ public:
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
         std::uint64_t prefix_id) const;
+    /** @brief Remove one record (the §8.4 cascade's exact discard): the
+     * bounded metadata slot is freed (count_--, erase) — a later same-prefix
+     * request re-admits fresh instead of duplicate-refusing on a zombie. */
+    bool removeRecord(std::uint64_t namespace_id, std::uint64_t prefix_id);
     /** @brief Mutable record access for the flow's own cascade/discard
      * paths (exact retire + owner remove — never a caller public surface). */
     PooledPrefixRecord *mutableRecord(std::uint64_t namespace_id,

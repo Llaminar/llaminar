@@ -37,10 +37,11 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
 bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     std::string_view retention, std::string_view key,
     const std::vector<int32_t> &prompt, int &restored_tokens,
-    std::string &error)
+    std::string &error, PooledServingObservation *observation)
 {
     restored_tokens = 0;
     error.clear();
+    if (observation) *observation = PooledServingObservation{};
     if (slot < 0 || static_cast<std::size_t>(slot) >= bindings_.size())
     {
         error = "pooled slot out of range: " + std::to_string(slot);
@@ -74,6 +75,15 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // HIT: a record with store-resident extents restores into the fresh
     // binding (route trust/ancestry enforced by the authenticated attach).
     const auto *rec = flow_->record(ns, prefix);
+    // A content-LESS record (a demotion/admission that failed before any
+    // store write) is never a hit and must not block the fresh admission —
+    // retire the empty record so the same prefix re-admits (the zombie class
+    // is closed at the serving boundary too).
+    if (rec && rec->head_extents.empty() && rec->stored_rows == 0)
+    {
+        (void)flow_->removeRecord(ns, prefix);
+        rec = nullptr;
+    }
     // A HIT is any store-resident record: head+tail (multi-page demotion) or
     // head-only with the stored row count (single-page whole store, F1(a)).
     if (rec && !rec->head_extents.empty() &&
@@ -92,6 +102,17 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         }
         identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
         restored_tokens = binding->nextPosition();
+        if (observation)
+        {
+            observation->hit = true;
+            observation->restored_rows = restored_tokens;
+            observation->matched_blocks =
+                (restored_tokens + page_tokens_ - 1) / page_tokens_;
+            // Section 8.3: every retired prefix is fully store-resident; the
+            // restore reads the disk extents (head [+ tail]). A resident
+            // attach needing no store read would report "ram".
+            observation->source_tier = "disk";
+        }
         return true;
     }
     // MISS: admit the retention intent (resolver + operator ceiling + typed
@@ -111,6 +132,13 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         return false;
     }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
+    if (observation)
+    {
+        observation->hit = false;
+        observation->restored_rows = 0;
+        observation->matched_blocks = 0;
+        observation->source_tier = "-";
+    }
     return true;
 }
 
