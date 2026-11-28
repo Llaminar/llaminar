@@ -52,6 +52,10 @@ namespace llaminar2
         int cached_prompt_tokens = 0;   ///< Prefix-cache restored prompt tokens.
         bool prefix_cache_enabled = false;
         int prefix_matched_blocks = 0;
+        /// §8.3 pooled observations (pooled serving): the request was
+        /// restored from the pooled store and the source tier it read.
+        bool pooled_hit = false;
+        std::string pooled_source_tier;
         /// Response lease whose execution claim ends at the terminal event.
         std::shared_ptr<ServingResponseLeasePool::Lease> lease;
 
@@ -507,6 +511,8 @@ namespace llaminar2
             mailbox->cached_prompt_tokens = event.cached_prompt_tokens;
             mailbox->prefix_cache_enabled = event.prefix_cache_enabled;
             mailbox->prefix_matched_blocks = event.prefix_matched_blocks;
+            mailbox->pooled_hit = event.pooled_hit;
+            mailbox->pooled_source_tier = event.pooled_source_tier;
             if (event.finished() && mailbox->finish == ServingFinishReason::None)
             {
                 mailbox->finish = event.finish;
@@ -688,8 +694,11 @@ namespace llaminar2
             prefix.requested_tokens = mailbox_->prompt_tokens;
             prefix.matched_tokens = mailbox_->cached_prompt_tokens;
             prefix.matched_blocks = mailbox_->prefix_matched_blocks;
-            prefix.partial_hit = mailbox_->cached_prompt_tokens > 0;
-            prefix.storage_tier = mailbox_->cached_prompt_tokens > 0 ? "ram" : "none";
+            prefix.partial_hit = mailbox_->pooled_hit ||
+                (mailbox_->cached_prompt_tokens > 0 && !mailbox_->pooled_hit);
+            prefix.storage_tier = mailbox_->pooled_hit
+                ? mailbox_->pooled_source_tier
+                : (mailbox_->cached_prompt_tokens > 0 ? "ram" : "none");
             return summary;
         }
 

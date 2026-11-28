@@ -5,6 +5,8 @@
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
 
 #include <stdexcept>
+#include "execution/prefix_cache/BlockHash.h"
+#include "utils/PerfStatsCollector.h"
 
 namespace llaminar2
 {
@@ -72,6 +74,11 @@ bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
     {
         if (records_[i].namespace_id == ns && records_[i].prefix_id == prefix)
         {
+            // R53b F-owner: ONE removal contract — the bounded flow slot AND
+            // the RetentionOwner entry are released together (a duplicate
+            // admission could otherwise persist through the owner channel
+            // and keep the prefix permanently unservable).
+            (void)owner_.remove(records_[i].owner_key);
             records_[i] = std::move(records_[--count_]); // Bounded slot freed.
             return true;
         }
@@ -175,8 +182,12 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         rec->pending_retire.clear();
         rec->stored_rows = 0;
         rec->resident_head_rows = 0;
-        (void)owner.remove(key);
-        // R53a F1-carried: the metadata slot is REALLY freed — a later
+        const bool expired_victim = owner.expired(key, now);
+        PerfStatsCollector::addCounter("prefix_kv",
+            expired_victim ? "pooled_expired_discards" : "pooled_class_discards",
+            1.0, "pooled_prefix", "cpu");
+        // R53b F-owner / R53a F1-carried: ONE removal contract — removeRecord
+        // releases BOTH the flow slot and the owner entry; a later
         // same-prefix request re-admits fresh (never a zombie duplicate).
         if (!flow.removeRecord(key.namespace_id, key.entry_id))
             return any;
@@ -350,6 +361,8 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         outcome.moved.push_back(move);
     }
     outcome.head_rows = head_rows;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_demotions", 1.0,
+        "pooled_prefix", "cpu");
     return outcome;
 }
 
@@ -434,6 +447,8 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
     rec->stored_rows = total_rows;
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_full_stores", 1.0,
+        "pooled_prefix", "cpu");
     return true;
 }
 
@@ -526,6 +541,8 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     // lifetime receipt under the same ordered path (an expired entry gains
     // its class back; the value score/sequence advance with it).
     (void)owner_.refresh(rec->owner_key, ordinal());
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
+        "pooled_prefix", "cpu");
 
     // F2: move-between-tiers CREDITS THE SOURCE AFTER PRESERVATION — the
     // demoted extents are retired now (store quota returns to its

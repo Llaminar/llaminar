@@ -12,6 +12,7 @@
 #include <span>
 
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/prefix_cache/BlockHash.h"
 #include "execution/serving/ServingSession.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
@@ -580,6 +581,64 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     ASSERT_TRUE(readmit.has_value())
         << "the victim prefix must re-admit fresh after the discard";
     EXPECT_EQ(flow.count(), 3u); // 200 (live), 300 + the re-admitted 100
+}
+
+/** @test R53b F-owner: a content-less record at the SERVING boundary (an
+ * admission whose retirement demotion failed before any store write) is
+ * retired through the ONE removal contract — the SAME prefix re-admits
+ * FRESH, which proves the RetenderOwner entry was released too (flow.admit
+ * would otherwise duplicate-refuse) and the bounded metadata returns. */
+TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
+{
+    TraceFixture fx(4 * 8192);
+    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+        std::nullopt, 42, 4, 8);
+    const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
+    const std::vector<int32_t> p3{3, 5, 7, 9, 11, 13, 15, 17};
+    const auto nsA = hashPrefixBytes("ka", 2);
+    const auto nsB = hashPrefixBytes("kb", 2);
+    const auto nsC = hashPrefixBytes("kc", 2);
+    const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
+    const auto pfx2 = hashPrefixBytes(p2.data(), p2.size() * sizeof(int32_t));
+    const auto pfx3 = hashPrefixBytes(p3.data(), p3.size() * sizeof(int32_t));
+    std::string error;
+    int restored = -1;
+    // Fill the disk exactly: two retired prefixes (4 extents).
+    ASSERT_TRUE(owner.admitSlot(0, 941, "24h", "ka", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 942, "24h", "kb", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(1)->attachStoredImport({publishArchive(*fx.instance, 12, 2)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * 8192u);
+    // Protect BOTH stored records (live): the third demotion has NO cascade
+    // victim -> precise refusal, its record stays content-less.
+    ASSERT_TRUE(owner.flow().setLive(nsA, pfx1, true));
+    ASSERT_TRUE(owner.flow().setLive(nsB, pfx2, true));
+    const auto count_before = owner.flow().count();
+    ASSERT_TRUE(owner.admitSlot(0, 943, "24h", "kc", p3, restored, error)) << error;
+    EXPECT_EQ(owner.flow().count(), count_before + 1);
+    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({publishArchive(*fx.instance, 12, 3)}, 0, 0));
+    EXPECT_FALSE(owner.demoteSlot(0, error));
+    EXPECT_NE(error.find("store.put failed"), std::string::npos) << error;
+    const auto *contentless = owner.flow().record(nsC, pfx3);
+    ASSERT_TRUE(contentless != nullptr);
+    EXPECT_TRUE(contentless->head_extents.empty());
+    EXPECT_EQ(contentless->stored_rows, 0);
+    EXPECT_EQ(owner.flow().count(), count_before + 1);
+    // The failed retirement keeps the slot binding (the session's failure
+    // path cancels/releases it): release so the re-admission is on a free
+    // slot, exactly like the serving cancellation boundary.
+    owner.releaseSlot(0);
+    // RE-ADMISSION of the SAME prefix: the ONE-removal contract retires the
+    // content-less record (flow slot AND owner entry) and re-admits FRESH.
+    ASSERT_TRUE(owner.admitSlot(0, 944, "24h", "kc", p3, restored, error))
+        << "the same prefix must re-admit fresh after the content-less "
+           "retirement: " << error;
+    EXPECT_EQ(restored, 0);
+    EXPECT_EQ(owner.flow().count(), count_before + 1)
+        << "one content-less record removed, one fresh admitted";
 }
 
 /** @test R53a negative: with EVERY record LIVE the cascade has no legal
