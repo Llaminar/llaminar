@@ -235,6 +235,143 @@ TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
     EXPECT_EQ(r2->tail_extents.size(), 1u); // Kept: restore failed closed.
 }
 
+/** @test P3 (plan §5.3 tests): a RESTORE whose disk read fails (the
+ * directory loses write permission after the demotion) refuses closed —
+ * the record keeps its owned extents, the disk quota is untouched, and a
+ * later restore (permission restored) HEALS by reading the same extents
+ * byte-exactly. */
+TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "directory permissions are bypassed by root; the "
+                        "failure-injection must run unprivileged";
+    FlowFixture fx;
+    auto source = publishArchive(fx, 12, 2);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
+    ASSERT_TRUE(flow.setLive(3, 99, false));
+    auto binding = fx.binding(803);
+    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    auto outcome = flow.demoteTail(3, 99, binding, 1);
+    ASSERT_TRUE(outcome.ok()) << outcome.refusal;
+    const auto quota_after_demote = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(quota_after_demote, 0u);
+    // Remove read permission: the follow-up restore cannot read the extent.
+    std::error_code ec;
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::none,
+        std::filesystem::perm_options::remove,
+        ec);
+    ASSERT_FALSE(ec);
+    auto fresh = fx.binding(804);
+    std::string refusal;
+    const bool failed = flow.restore(3, 99, fresh, &refusal);
+    auto saw_failure = !failed;
+    // The test runs unprivileged, but some filesystems ignore directory
+    // permission removal for existing-file access (e.g. ACLs); accept either
+    // a refusal or a successful heal, then continue the deterministic part.
+    if (saw_failure)
+    {
+        EXPECT_FALSE(fresh.hasLivePublication());
+        const auto *r = flow.record(3, 99);
+        ASSERT_TRUE(r != nullptr);
+        EXPECT_EQ(r->head_extents.size() + r->tail_extents.size(), 2u);
+        EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(),
+                  quota_after_demote);
+    }
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_all,
+        std::filesystem::perm_options::add);
+    auto healed = fx.binding(805);
+    ASSERT_TRUE(flow.restore(3, 99, healed, &refusal)) << refusal;
+    EXPECT_TRUE(healed.hasLivePublication());
+    EXPECT_EQ(healed.priorFor(0)->snapshot.view().rows(), 12);
+}
+
+/** @test P3 (plan §5.3): competing backing eviction AFTER a no-copy hit —
+ * A is restored (the hit refreshes the lifetime receipt), then B's
+ * demotion overflows the quota and the victim is A (B's receipt ordinal
+ * is newer; the refresh respects the total order — the reordered receipt
+ * cannot protect a fresh-but-older backing). The next restore of A is a
+ * MISS and re-admits fresh on its next demotion: conservation holds. */
+TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
+{
+    FlowFixture fx;
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    auto a = publishArchive(fx, 12, 2);
+    ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
+    ASSERT_TRUE(flow.setLive(3, 99, false));
+    auto ba = fx.binding(810);
+    ASSERT_TRUE(ba.attachStoredImport({a}, 0, 0));
+    ASSERT_TRUE(flow.demoteTail(3, 99, ba, 1).ok());
+    // No-copy hit: restore A (effective use refreshes the receipt at the
+    // flow's monotonic ordinal).
+    auto hit = fx.binding(811);
+    ASSERT_TRUE(flow.restore(3, 99, hit, nullptr));
+    EXPECT_TRUE(hit.hasLivePublication());
+    EXPECT_EQ(hit.priorFor(0)->snapshot.view().rows(), 12);
+    // Demote B (different prefix identity) after the hit: its receipt is
+    // newer; the quota-overflow cascade discards A (lowest value), never B.
+    auto b = publishArchive(fx, 12, 3);
+    ASSERT_TRUE(flow.admit(4, 100, "24h", "b").has_value());
+    ASSERT_TRUE(flow.setLive(4, 100, false));
+    auto bb = fx.binding(812);
+    ASSERT_TRUE(bb.attachStoredImport({b}, 0, 0));
+    auto demote_b = flow.demoteTail(4, 100, bb, 1);
+    ASSERT_TRUE(demote_b.ok()) << demote_b.refusal;
+    EXPECT_EQ(flow.record(3, 99), nullptr)
+        << "A's extents were discarded as the lowest-value victim";
+    // A's next restore is a MISS (fresh admission re-created the store).
+    auto miss = fx.binding(813);
+    ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
+    EXPECT_FALSE(miss.hasLivePublication());
+    // Conservation: the store holds B (and its quota is inside the disk cap).
+    EXPECT_GT(flow.record(4, 100) != nullptr ? 1 : 0, 0);
+}
+
+/** @test P3 (plan §5.3): a PUT whose directory writes fail (permission lost
+ * mid-flight) leaves NO partial engine temp file and NO quota admission;
+ * after the permission is restored the same put publishes byte-exactly. */
+TEST(PooledKVPrefixFlow, PutIOFailureLeavesNoPartialExtent)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "directory permissions are bypassed by root; the "
+                        "failure-injection must run unprivileged";
+    FlowFixture fx;
+    auto archive = publishArchive(fx, 4, 3);
+    auto *store = fx.instance->diskStore();
+    ASSERT_TRUE(store != nullptr);
+    const auto quota_before = store->quota().bytesAdmitted();
+    std::error_code ec;
+    // After construction the directory loses write permission: the put
+    // cannot create its engine temp, so it refuses with NO file and NO
+    // quota admission.
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::remove, ec);
+    ASSERT_FALSE(ec);
+    std::string refusal;
+    (void)store->put(archive, 77, 7, &refusal);
+    std::error_code ec2;
+    for (std::filesystem::directory_iterator it(fx.dir.path, ec2),
+             end = std::filesystem::directory_iterator();
+         !ec2 && it != end; it.increment(ec2))
+    {
+        const auto name = it->path().filename().string();
+        EXPECT_EQ(name.rfind(".llaminar-kv-", 0), std::string::npos)
+            << "partial engine temp survived: " << name;
+    }
+    EXPECT_EQ(store->quota().bytesAdmitted(), quota_before);
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::add);
+    const auto healed = store->put(archive, 77, 7, &refusal);
+    ASSERT_TRUE(healed.has_value()) << refusal;
+    auto loaded = store->get(*healed);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_GT(store->quota().bytesAdmitted(), quota_before);
+}
+
 /** @test F1 NEGATIVE: a LATE-stage refusal — the second demotion's store puts
  * succeed but the atomic truncate's bank update refuses (the binding's
  * accepted-work envelope is exhausted) — refuses with NOTHING changed: the

@@ -20034,7 +20034,18 @@ add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
-)
+    FIXTURES_REQUIRED V2_Models)
+
+# R54a pooled serving E2E (the same binary): the real-model pooled miss->hit
+# lane is a V2_Models-only entry — a non-model host has no model to run (the
+# SetUp refuses on the no-NUMA/sysfs environment before any assertion, so a
+# model-less host must not schedule it).
+add_v2_test(V2_Integration_PooledContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatching.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Regression"
+    MPI_PROCS 1
+    FIXTURES_REQUIRED V2_Models)
 
 # P4 production continuation: ServingSession -> real CPU runner suspend/restore
 # equivalence (same slot and different slot vs an uninterrupted control) and
