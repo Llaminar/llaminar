@@ -260,10 +260,11 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
     const CPUFP32KVPage *prior_last = nullptr;
     if (has_prior)
     {
-        const auto &pages = params_.prior->snapshot.view().pages();
-        prior_full_pages = static_cast<int>(pages.size()) - 1;
-        prior_last_rows = pages.empty() ? 0 : pages.back().rows();
-        prior_last = pages.empty() ? nullptr : &pages.back();
+        const auto &view = params_.prior->snapshot.view();
+        const auto page_count = view.pageCount();
+        prior_full_pages = static_cast<int>(page_count) - 1;
+        prior_last_rows = page_count == 0 ? 0 : view.pageAt(page_count - 1).rows();
+        prior_last = page_count == 0 ? nullptr : &view.pageAt(page_count - 1);
     }
     const bool extend_partial =
         has_prior && prior_last_rows > 0 && prior_last_rows < params_.page_tokens;
@@ -277,10 +278,11 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
         // M2: share EVERY prior full page first (0..n-2), then extend the
         // request's own tail frame in place. The old prior page is pin
         // relinquished AFTER the commit so this bank never double-unpins.
-        const auto &pages = params_.prior->snapshot.view().pages();
+        const auto &view = params_.prior->snapshot.view();
+        const auto page_count = view.pageCount();
         for (int page = 0; page < prior_full_pages; ++page)
         {
-            auto shared = pages[static_cast<std::size_t>(page)].share();
+            auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
             update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
         }
         const int tail_room = params_.page_tokens - prior_last_rows;
@@ -323,13 +325,14 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
     else if (extend_partial)
     {
         // COW path (shared/foreign tail): copy prior last page + new rows.
-        const auto &pages = params_.prior->snapshot.view().pages();
+        const auto &view = params_.prior->snapshot.view();
+        const auto page_count = view.pageCount();
         for (int page = 0; page < prior_full_pages; ++page)
         {
-            auto shared = pages[static_cast<std::size_t>(page)].share();
+            auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
             update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
         }
-        auto prior_shared = pages.back().share();
+        auto prior_shared = view.pageAt(page_count - 1).share();
         const int tail_room = params_.page_tokens - prior_last_rows;
         // M4: extend the partial tail as far as it fits, then split the
         // remainder into fresh pages (never refuse rows>remaining).
@@ -348,14 +351,14 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
         // copy cost is measurable (maxim 21/26) instead of silent.
         PerfStatsCollector::addCounter(
             "pooled_kv_decode", "cow_tail_bytes_per_step",
-            static_cast<double>(pages.back().storage().size()) +
+            static_cast<double>(view.pageAt(page_count - 1).storage().size()) +
                 static_cast<double>(tail_rows) * geometry.row_stride,
             "decode", params_.device_id.toString(),
             {{"layer", std::to_string(params_.layer_idx)},
              {"rows", std::to_string(rows)}});
         PerfStatsCollector::addCounter(
             "pooled_kv_decode", "cow_tail_bytes_per_token",
-            (static_cast<double>(pages.back().storage().size()) +
+            (static_cast<double>(view.pageAt(page_count - 1).storage().size()) +
                 static_cast<double>(tail_rows) * geometry.row_stride) /
                 static_cast<double>(rows),
             "decode", params_.device_id.toString(),
@@ -369,10 +372,11 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
     {
         // The prior tail was FULL (or an empty-history edge): share EVERY
         // prior page verbatim; the fresh loop then appends new full pages.
-        const auto &pages = params_.prior->snapshot.view().pages();
-        for (const auto &page : pages)
+        const auto &view = params_.prior->snapshot.view();
+        const auto page_count = view.pageCount();
+        for (std::size_t page = 0; page < page_count; ++page)
         {
-            auto shared = page.share();
+            auto shared = view.pageAt(page).share();
             update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
         }
     }

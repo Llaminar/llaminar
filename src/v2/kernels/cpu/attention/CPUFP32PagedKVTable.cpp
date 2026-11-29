@@ -27,11 +27,20 @@ void CPUFP32PagedKVTableGeometry::validate() const
         throw std::invalid_argument("CPU page-table issuance legacy budget must exceed its headroom");
     if (issuance_headroom > bank_count)
         throw std::invalid_argument("CPU page-table reservation headroom exceeds the live root capacity");
+    // frame_capacity is allowed to be zero at VALIDATE (the planner prices a
+    // provisional geometry before the pool is seated); the D4 requirement is
+    // enforced at create().
 }
 size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, DeviceId device, CPUStoragePlacement placement)
 {
     geometry.validate();
-    const auto cells = CPUStorageRoot<std::byte>(geometry.bank_count * geometry.page_capacity * sizeof(CPUFP32KVPage),
+    // S4/D4: descriptors = ONE per live frame (152 B each) + root ordinal
+    // lists = one uint32 per (root, page) — never a per-version full page map.
+    const auto frame_cells = CPUStorageRoot<std::byte>(
+        geometry.frame_capacity * sizeof(FrameDescriptor),
+        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
+    const auto ordinal_cells = CPUStorageRoot<std::uint32_t>(
+        geometry.bank_count * geometry.page_capacity,
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     const auto banks = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     // The effective-use journal is admitted metadata of THIS instance: one
@@ -43,9 +52,15 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
     const auto replica_records = CPUStorageRoot<EffectiveUseJournal::ReplicaRecord>(
         geometry.bank_count,
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    if (banks > std::numeric_limits<size_t>::max() - cells)
-        throw std::overflow_error("CPU page-table physical BOM overflows");
-    const auto cells_and_banks = cells + banks;
+    auto total = frame_cells;
+    // Checked accumulation (no overflow on any metadata term).
+    for (const auto term : {ordinal_cells, banks})
+    {
+        if (total > std::numeric_limits<size_t>::max() - term)
+            throw std::overflow_error("CPU page-table physical BOM overflows");
+        total += term;
+    }
+    const auto cells_and_banks = total;
     if (lease_cells > std::numeric_limits<std::size_t>::max() - cells_and_banks)
         throw std::overflow_error("CPU page-table physical BOM overflows");
     const auto with_cells = cells_and_banks + lease_cells;
@@ -57,6 +72,8 @@ std::shared_ptr<CPUFP32PagedKVTable> CPUFP32PagedKVTable::create(std::shared_ptr
     DeviceId device, CPUFP32PagedKVTableGeometry geometry, CPUStoragePlacement placement)
 {
     if (!authority || !device.is_cpu()) throw std::invalid_argument("CPU page table requires its original PMA CPU allocator");
+    if (geometry.frame_capacity == 0)
+        throw std::invalid_argument("CPU page-table D4 geometry requires a positive frame descriptor capacity");
     return std::shared_ptr<CPUFP32PagedKVTable>(new CPUFP32PagedKVTable(std::move(authority), device, geometry, placement));
 }
 namespace
@@ -76,7 +93,12 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
 {
     (void)physicalBytes(geometry, device, placement);
     static_assert(alignof(CPUFP32KVPage) <= AlignedVector<std::byte>::ALIGNMENT);
-    cells_ = CPUStorageRoot<std::byte>(geometry.bank_count * geometry.page_capacity * sizeof(CPUFP32KVPage),
+    frames_bytes_ = CPUStorageRoot<std::byte>(
+        geometry.frame_capacity * sizeof(FrameDescriptor),
+        PhysicalMemoryOwner::KVCache, device, placement,
+        CPUStorageInitialization::Uninitialized).allocate(authority);
+    ordinals_ = CPUStorageRoot<std::uint32_t>(
+        geometry.bank_count * geometry.page_capacity,
         PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
     banks_ = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
     // Lease cells (concurrency) and replica records (retained incarnations)
@@ -92,12 +114,15 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         throw std::logic_error("CPU page-table effective-use journal bind failed");
     // Placement array construction starts real object lifetimes in the exact
     // admitted root; inactive cells own no pages and allocate no payload.
-    pages_ = new (cells_.data()) CPUFP32KVPage[geometry.bank_count * geometry.page_capacity];
+    for (std::size_t i = 0; i < geometry.frame_capacity; ++i)
+        std::construct_at(&descriptor(i));
+    std::fill_n(ordinals_.data(), geometry.bank_count * geometry.page_capacity, 0u);
 }
 CPUFP32PagedKVTable::~CPUFP32PagedKVTable()
 {
     for (const auto &bank : banks_) if (bank.phase != Phase::Free) std::terminate();
-    std::destroy_n(pages_, geometry_.bank_count * geometry_.page_capacity);
+    for (std::size_t i = 0; i < geometry_.frame_capacity; ++i)
+        std::destroy_at(&descriptor(i));
 }
 CPUFP32PagedKVTable::Bank &CPUFP32PagedKVTable::require(size_t bank, std::uint64_t version, Phase phase)
 {
@@ -105,11 +130,62 @@ CPUFP32PagedKVTable::Bank &CPUFP32PagedKVTable::require(size_t bank, std::uint64
         throw std::logic_error("CPU page-table access has a foreign, stale or wrong-phase bank");
     return banks_[bank];
 }
+CPUFP32PagedKVTable::FrameDescriptor &CPUFP32PagedKVTable::descriptor(
+    std::size_t ordinal) noexcept
+{
+    return *reinterpret_cast<FrameDescriptor *>(
+        frames_bytes_.data() + ordinal * sizeof(FrameDescriptor));
+}
+
+std::uint32_t CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page,
+    void *visitor)
+{
+    (void)visitor;
+    const auto identity = page.frameIdentity();
+    if (identity.index >= geometry_.frame_capacity)
+        throw std::invalid_argument("CPU page-table frame ordinal exceeds the admitted frame descriptor capacity");
+    auto &desc = descriptor(identity.index);
+    if (!desc.live() || desc.generation != identity.generation)
+    {
+        // Fresh descriptor: the page is owned exactly ONCE (moved in).
+        if (desc.live() && desc.references != 0)
+            throw std::logic_error("CPU page-table frame descriptor release is inconsistent");
+        desc.page = std::move(page);
+        desc.generation = identity.generation;
+        desc.references = 1;
+    }
+    else
+    {
+        // Immutable sharing: the descriptor already owns this frame (the old
+        // roots referenced the exact same incarnation); release the moved-in
+        // page (the duplicate owner) and reference the existing descriptor.
+        page = CPUFP32KVPage{};
+        ++desc.references;
+    }
+    return static_cast<std::uint32_t>(identity.index);
+}
+
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept
 {
     auto &state = banks_[bank];
     for (size_t page = 0; page < state.pages; ++page)
-        pages_[bank * geometry_.page_capacity + page] = CPUFP32KVPage{};
+    {
+        const auto ordinal = ordinals_[bank * geometry_.page_capacity + page];
+        if (ordinal < geometry_.frame_capacity)
+        {
+            auto &desc = descriptor(ordinal);
+            if (desc.live())
+            {
+                --desc.references;
+                if (!desc.live())
+                {
+                    desc.page = CPUFP32KVPage{}; // Release the frame's page.
+                    desc.generation = 0;
+                }
+            }
+        }
+        ordinals_[bank * geometry_.page_capacity + page] = 0;
+    }
     state.pages = state.readers = 0;
     state.accepting_readers = false;
     state.phase = Phase::Free;
@@ -305,8 +381,11 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     // update; the view constructor on commit rejects mixed geometry anyway.
     if (state.pages)
     {
-        const auto &first = table_->pages_[bank_ * table_->geometry_.page_capacity];
-        if (first.heads() != archive.meta().heads || first.dimension() != archive.meta().dimension)
+        const auto first_ordinal =
+            table_->ordinals_[bank_ * table_->geometry_.page_capacity];
+        if (first_ordinal >= table_->geometry_.frame_capacity ||
+            table_->descriptor(first_ordinal).page.heads() != archive.meta().heads ||
+            table_->descriptor(first_ordinal).page.dimension() != archive.meta().dimension)
             throw std::invalid_argument("Archived prefix provenance disagrees with the staged destination geometry");
     }
     // COMPLETE preflight before a single byte is staged (atomicity across the
@@ -337,7 +416,8 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
                 throw std::logic_error("CPU page-table prefix attach exceeds its admitted metadata cells");
             if (page.issuer() != table_->authority_.get())
                 throw std::invalid_argument("CPU page-table prefix attach has a foreign physical authority");
-            table_->pages_[bank_ * table_->geometry_.page_capacity + state.pages] = std::move(page);
+            const auto ordinal = table_->frameOrdinal(std::move(page));
+            table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
             ++state.pages;
         }
     }
@@ -352,8 +432,20 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
         // it was already empty, and assigning an empty page vend the owner.
         while (clean.pages)
         {
-            auto &cell = table_->pages_[bank_ * table_->geometry_.page_capacity + clean.pages - 1];
-            cell = CPUFP32KVPage();
+            const auto ordinal =
+                table_->ordinals_[bank_ * table_->geometry_.page_capacity + clean.pages - 1];
+            if (ordinal < table_->geometry_.frame_capacity &&
+                table_->descriptor(ordinal).live())
+            {
+                auto &desc = table_->descriptor(ordinal);
+                --desc.references;
+                if (!desc.live())
+                {
+                    desc.page = CPUFP32KVPage{};
+                    desc.generation = 0;
+                }
+            }
+            table_->ordinals_[bank_ * table_->geometry_.page_capacity + clean.pages - 1] = 0;
             --clean.pages;
         }
         throw;
@@ -369,7 +461,8 @@ void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&sh
     CPUFP32KVPage entry(std::move(shared), heads, dimension);
     if (entry.issuer() != table_->authority_.get())
         throw std::invalid_argument("CPU page-table shared attachment has a foreign physical authority");
-    table_->pages_[bank_ * table_->geometry_.page_capacity + state.pages] = std::move(entry);
+    const auto ordinal = table_->frameOrdinal(std::move(entry));
+    table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
     ++state.pages;
 }
 
@@ -381,15 +474,24 @@ void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
         throw std::invalid_argument("CPU page-table attachment has a foreign physical authority");
     if (state.pages == table_->geometry_.page_capacity)
         throw std::logic_error("CPU page-table append exceeds its admitted metadata cells");
-    table_->pages_[bank_ * table_->geometry_.page_capacity + state.pages] = std::move(page);
+    const auto ordinal = table_->frameOrdinal(std::move(page));
+    table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
     ++state.pages;
 }
 CPUFP32PagedKVTable::Snapshot CPUFP32PagedKVTable::Update::commit()
 {
     if (!table_) throw std::logic_error("CPU page-table commit uses an empty update");
     auto &state = table_->require(bank_, version_, Phase::Preparing);
-    const auto pages = std::span<const CPUFP32KVPage>(table_->pages_ + bank_ * table_->geometry_.page_capacity, state.pages);
-    (void)CPUFP32PagedKVView(pages, table_->geometry_.page_tokens);
+    const auto ordinals = std::span<const std::uint32_t>(
+        table_->ordinals_.data() + bank_ * table_->geometry_.page_capacity, state.pages);
+    const auto frames = std::span<const CPUFP32KVPage>(
+        reinterpret_cast<const CPUFP32KVPage *>(table_->frames_bytes_.data()),
+        0); // Ordinal views use the descriptor accessor: the frames span is
+            // the descriptor array, accessed per ordinal below.
+    const auto frames_bytes = std::span<const std::byte>(
+        table_->frames_bytes_.data(), table_->frames_bytes_.size());
+    (void)CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
+        table_->geometry_.page_tokens);
     state.phase = Phase::Published;
     state.accepting_readers = true;
     state.readers = 1;
@@ -422,7 +524,12 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
 {
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
-    return CPUFP32PagedKVView({table_->pages_ + bank_ * table_->geometry_.page_capacity, state.pages}, table_->geometry_.page_tokens);
+    const auto ordinals = std::span<const std::uint32_t>(
+        table_->ordinals_.data() + bank_ * table_->geometry_.page_capacity, state.pages);
+    const auto frames_bytes = std::span<const std::byte>(
+        table_->frames_bytes_.data(), table_->frames_bytes_.size());
+    return CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
+        table_->geometry_.page_tokens);
 }
 CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {
@@ -430,7 +537,8 @@ CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
     const auto &state = table_->require(bank_, version_, Phase::Published);
     if (index >= state.pages)
         throw std::out_of_range("CPU page-table page index exceeds the retained bank extent");
-    return table_->pages_ + bank_ * table_->geometry_.page_capacity + index;
+    const auto ordinal = table_->ordinals_[bank_ * table_->geometry_.page_capacity + index];
+    return &table_->descriptor(ordinal).page;
 }
 std::size_t CPUFP32PagedKVTable::Snapshot::pageCount() const
 {

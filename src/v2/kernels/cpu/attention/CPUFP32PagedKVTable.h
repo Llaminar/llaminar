@@ -336,8 +336,32 @@ private:
         std::uint64_t request_id = 0; ///< Published request binding (L2: resolve checks it).
         int slot = -1;                ///< Published request slot binding.
     };
+    /** @brief S4/D4: one descriptor per LIVE frame (indexed by the pool frame
+     * identity): the immutable page is owned EXACTLY ONCE; publication roots
+     * reference the frame ordinal. A descriptor releases its page when the
+     * LAST referencing root retires (generation-gated: a recycled pool frame
+     * with a new generation lands in the same slot after release). */
+    struct FrameDescriptor
+    {
+        // The page is FIRST (offset 0): the D4 ordinal view resolves a frame
+        // ordinal as storage + ordinal * stride and reads the page directly —
+        // any leading metadata offset would reinterpret a generator field as a
+        // page and produce garbage operands.
+        CPUFP32KVPage page;
+        std::uint64_t generation = 0;
+        size_t references = 0;
+        bool live() const noexcept { return references != 0; }
+    };
     CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority> authority, DeviceId device,
         CPUFP32PagedKVTableGeometry geometry, CPUStoragePlacement placement);
+    /** @brief S4/D4: sole descriptor insertion point — resolves the frame
+     * identity to the descriptor slot (pool frame index), owns the page once,
+     * and returns the ORDINAL for the root list. A repeated frame (later
+     * publications sharing immutable content) only increments references. */
+    std::uint32_t frameOrdinal(CPUFP32KVPage &&page, void *visitor = nullptr);
+    /** @brief S4/D4: the descriptor slot of one pool frame ordinal (byte-root
+     * placement-constructed; never trivially copied). */
+    FrameDescriptor &descriptor(std::size_t ordinal) noexcept;
     /** @brief Authenticate an original bank incarnation and lifecycle phase. */
     Bank &require(size_t bank, std::uint64_t version, Phase phase);
     /** @brief Retire page referents and free one original bank, never its physical storage. */
@@ -351,7 +375,12 @@ private:
     std::uint64_t reserved_outstanding_ = 0; ///< Sum of live reservation capacities.
     std::uint64_t reservation_serial_ = 0;   ///< Monotonic handle nonce, never recycled.
     std::uint64_t effective_use_sequence_ = 0; ///< Fresh touch ordinal (§8.2).
-    AlignedVector<std::byte> cells_;
+    // S4/D4 descriptor roots: every page is owned exactly once (per live frame);
+    // publication roots are ordinal lists over the descriptor array. The
+    // descriptor array is a placement-constructed byte root (the page is
+    // move-only, never trivially copyable).
+    AlignedVector<std::byte> frames_bytes_;
+    AlignedVector<std::uint32_t> ordinals_;
     AlignedVector<Bank> banks_;
     AlignedVector<EffectiveUseJournal::LeaseCell> use_cells_; ///< PMA-admitted lease cells.
     AlignedVector<EffectiveUseJournal::ReplicaRecord> use_records_; ///< PMA-admitted replica records.

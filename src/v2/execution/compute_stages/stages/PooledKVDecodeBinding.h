@@ -422,11 +422,13 @@ public:
             const auto &prior = cells_.front().cells[0];
             if (prior.live())
             {
-                const auto pages = prior.snapshot.view().pages();
-                if (!pages.empty())
+                const auto &view = prior.snapshot.view();
+                const auto page_count = view.pageCount();
+                if (page_count != 0)
                 {
                     has_prior = true;
-                    tail = static_cast<std::size_t>(pages.back().rows());
+                    tail = static_cast<std::size_t>(
+                        view.pageAt(page_count - 1).rows());
                 }
             }
         }
@@ -462,9 +464,10 @@ public:
             return (rows % page_tokens_ != 0) && tailHeldByFrame(layer)
                 ? StepTailMode::FinalFresh : StepTailMode::None;
         }
-        const auto pages = prior.snapshot.view().pages();
-        if (pages.empty()) return StepTailMode::None;
-        const int tail_rows = pages.back().rows();
+        const auto &view = prior.snapshot.view();
+        const auto page_count = view.pageCount();
+        if (page_count == 0) return StepTailMode::None;
+        const int tail_rows = view.pageAt(page_count - 1).rows();
         if (tail_rows < page_tokens_)
             return tailHeldByFrame(layer) ? StepTailMode::InPlace : StepTailMode::None;
         // The prior tail is FULL: its private page is shared into the new bank
@@ -485,9 +488,10 @@ public:
         {
             const auto &prior = cells_[static_cast<std::size_t>(layer)].cells[0];
             if (!prior.live()) return false;
-            const auto pages = prior.snapshot.view().pages();
-            if (pages.empty()) return false;
-            const int tail_rows = pages.back().rows();
+            const auto &view = prior.snapshot.view();
+            const auto page_count = view.pageCount();
+            if (page_count == 0) return false;
+            const int tail_rows = view.pageAt(page_count - 1).rows();
             const int tail_room = page_tokens_ - tail_rows;
             const int remaining = rows - tail_room;
             return remaining > 0 && (remaining % page_tokens_) != 0;
@@ -510,8 +514,11 @@ public:
         const auto mode = stepTailMode(0, rows);
         if (mode == StepTailMode::InPlace)
         {
-            const int tail_rows = cells_.front().cells[0].live()
-                ? cells_.front().cells[0].snapshot.view().pages().back().rows() : 0;
+            const int tail_rows = [&]() {
+                if (!cells_.front().cells[0].live()) return 0;
+                const auto &v = cells_.front().cells[0].snapshot.view();
+                return v.pageCount() == 0 ? 0 : static_cast<int>(v.pageAt(v.pageCount() - 1).rows());
+            }();
             const int tail_room = page_tokens_ - tail_rows;
             const int remaining = rows - tail_room;
             if (remaining <= 0)
@@ -1107,24 +1114,25 @@ public:
                 LOG_ERROR("[PooledKVDecodeBinding] Shared prefix bank refused at layer " << layer);
                 return false;
             }
-            const auto &src_pages = source.priorFor(static_cast<int>(layer))
-                                        ->snapshot.view().pages();
-            if (full_pages > static_cast<int>(src_pages.size()) ||
-                (tail_rows > 0 && full_pages >= static_cast<int>(src_pages.size())))
+            const auto &src_view = source.priorFor(static_cast<int>(layer))
+                                       ->snapshot.view();
+            const auto src_page_count = static_cast<int>(src_view.pageCount());
+            if (full_pages > src_page_count ||
+                (tail_rows > 0 && full_pages >= src_page_count))
             {
                 LOG_ERROR("[PooledKVDecodeBinding] Shared prefix page geometry malformed");
                 return false;
             }
             for (int p = 0; p < full_pages; ++p)
             {
-                auto shared = src_pages[static_cast<std::size_t>(p)].share();
+                auto shared = src_view.pageAt(static_cast<std::size_t>(p)).share();
                 update->appendShared(std::move(shared), kv_heads_, head_dim_);
             }
             if (tail_rows > 0)
             {
                 // Partial COW: copy ONLY the prefix remainder rows into a
                 // fresh private page (never the whole shared page).
-                const auto &last = src_pages[static_cast<std::size_t>(full_pages)];
+                const auto &last = src_view.pageAt(static_cast<std::size_t>(full_pages));
                 const auto layout = KVNativeStorageLayout::resolve(
                     KVCacheFamily::AttentionOnly, kv_heads_, head_dim_,
                     "fp32", DeviceId::cpu());

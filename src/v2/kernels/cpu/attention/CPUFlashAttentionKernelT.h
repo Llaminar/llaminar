@@ -1797,8 +1797,9 @@ namespace llaminar2
             const attention::AttentionExecutionPolicy &policy = {})
         {
             if constexpr (Precision != ActivationPrecision::FP32) return false;
-            for (const auto &page : pages.pages())
+            for (std::size_t pi = 0; pi < pages.pageCount(); ++pi)
             {
+                const auto &page = pages.pageAt(pi);
                 const auto bank = page.storage();
                 // K and V share this exact interleaved native bank. Its row
                 // stride includes both, so coverage/alias checks never invent

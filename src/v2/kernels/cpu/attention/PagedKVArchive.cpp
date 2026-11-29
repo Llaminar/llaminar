@@ -71,20 +71,20 @@ PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view,
         .format = KVStorageFormat::FP32,
         .heads = view.heads(),
         .dimension = view.dimension(),
-        .page_tokens = view.pages().empty() ? 0 : view.rows(),
+        .page_tokens = view.pageCount() == 0 ? 0 : view.rows(),
         .rows = static_cast<std::size_t>(view.rows()),
         .terminal_boundary = static_cast<std::uint64_t>(view.rows()),
         .trust_domain = 0,      ///< Set by the exporting authority at publish.
         .ancestry_id = 0,
     };
-    if (view.pages().empty())
+    if (view.pageCount() == 0)
         return PagedKVArchive(meta, {});
     // The canonical page size is the AUTHORITY's page size (never the first
     // page's row count — a prompt shorter than one page would record its own
     // length and refuse on the next import, Fable §I). The supplied value is
     // validated against the actual rows; a mismatch is a provenance refusal.
     meta.page_tokens = canonical_page_tokens > 0 ? canonical_page_tokens
-        : view.pages().front().rows();
+        : view.pageAt(0).rows();
     const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
         meta.heads, meta.dimension, "fp32", DeviceId::cpu());
     const auto stride = layout.pagePayload(1).totalBytes();

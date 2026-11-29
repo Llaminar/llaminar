@@ -192,24 +192,35 @@ public:
     }
     /** @brief S4/D4 ordinal view: the logical page list is a permutation of
      * the frame descriptor array (publications append-only share descriptors;
-     * the per-token full-page-map copy no longer exists). */
+     * the per-token full-page-map copy no longer exists). The frame storage is
+     * a raw byte root with the descriptor stride — pages are accessed at
+     * storage + ordinal * stride, never materialized. */
     CPUFP32PagedKVView(std::span<const std::uint32_t> ordinals,
-        std::span<const CPUFP32KVPage> frames, int page_tokens)
-        : ordinals_(ordinals), frames_(frames), page_tokens_(page_tokens)
+        std::span<const std::byte> frame_storage, std::size_t frame_stride,
+        int page_tokens)
+        : ordinals_(ordinals), frame_storage_(frame_storage),
+          frame_stride_(frame_stride), page_tokens_(page_tokens)
     {
-        if (ordinals.empty() || page_tokens <= 0 || frames.empty())
+        if (ordinals.empty() || page_tokens <= 0 || frame_storage.empty() ||
+            frame_stride == 0 || frame_stride > frame_storage.size())
             throw std::invalid_argument("Native paged ordinal FP32 view requires nonempty live pages and positive block geometry");
-        for (const auto ordinal : ordinals)
+        const CPUFP32KVPage &base = resolve(ordinals.front());
+        for (std::size_t i = 0; i < ordinals.size(); ++i)
         {
-            if (ordinal >= frames.size())
-                throw std::invalid_argument("Native paged ordinal FP32 view references a foreign frame");
-            const auto &entry = frames[ordinal];
-            if (entry.heads() != frames.front().heads() || entry.dimension() != frames.front().dimension() ||
+            const auto &entry = resolve(ordinals[i]);
+            if (entry.heads() != base.heads() || entry.dimension() != base.dimension() ||
                 entry.rows() <= 0 || entry.rows() > page_tokens ||
+                (i + 1 < ordinals.size() && entry.rows() != page_tokens) ||
                 entry.rows() > std::numeric_limits<int>::max() - rows_)
                 throw std::invalid_argument("Native paged ordinal FP32 view has holes, mixed geometry or overflowing live rows");
             rows_ += entry.rows();
         }
+    }
+    /** @brief Resolve one frame ordinal to its descriptor page (no copy). */
+    const CPUFP32KVPage &resolve(std::uint32_t ordinal) const
+    {
+        return *reinterpret_cast<const CPUFP32KVPage *>(
+            frame_storage_.data() + static_cast<std::size_t>(ordinal) * frame_stride_);
     }
     /** @return Actual retained page banks (CONTIGUOUS form only; the ordinal
      * form uses pageAt/pageCount — no materialized history exists). */
@@ -256,7 +267,7 @@ public:
         if (index >= pageCount())
             throw std::out_of_range("Native paged FP32 page index exceeds the live extent");
         if (!ordinals_.empty())
-            return frames_[ordinals_[index]];
+            return resolve(ordinals_[index]);
         return pages_[index];
     }
     /** @return Logically ordered page count of this view. */
@@ -273,13 +284,14 @@ private:
         if (!ordinals_.empty())
         {
             const auto ordinal = ordinals_[static_cast<size_t>(logical_row / page_tokens_)];
-            return frames_[ordinal];
+            return resolve(ordinal);
         }
         return pages_[static_cast<size_t>(logical_row / page_tokens_)];
     }
     std::span<const CPUFP32KVPage> pages_;
     std::span<const std::uint32_t> ordinals_;
-    std::span<const CPUFP32KVPage> frames_;
+    std::span<const std::byte> frame_storage_;
+    std::size_t frame_stride_ = 0;
     int page_tokens_ = 0;
     int rows_ = 0;
 };
