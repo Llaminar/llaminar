@@ -98,9 +98,11 @@ PagedKVInstance &PagedKVInstance::operator=(PagedKVInstance &&other) noexcept
 void PagedKVInstance::retire() noexcept
 {
     // Disk store first: it outlives nothing it does not own, and the instance
-    // is the single retirement unit for the composed route (extent files are
-    // only removed by explicit retire calls; the store destructor releases
-    // its ledger only).
+    // is the single retirement unit for the composed route. R55 (finding 5):
+    // teardown retires EVERY admitted extent (file + quota) — a clean exit
+    // leaves no ledger-less physical usage; failures stay admitted (the
+    // ledger dies with the store but never silently drops owned bytes).
+    if (disk_store_) (void)disk_store_->retireAll();
     disk_store_.reset();
     if (table_) { table_.reset(); } // Table first: its snapshot vomits pages back to the pool.
     if (pool_) { pool_.reset(); }

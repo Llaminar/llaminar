@@ -63,6 +63,14 @@ public:
     bool contains(DiskExtentKey extent) const;
     /** @return Admitted extent count. */
     std::size_t count() const noexcept { return count_; }
+    /** @brief R55 (finding 5): bounded iteration over the ADMITTED extents —
+     * the single ledger authority (reconcile at construction, teardown
+     * retire-all). @param fn Called once per admitted entry. */
+    template <class Fn> void forEachAdmitted(Fn &&fn) const
+    {
+        for (std::size_t i = 0; i < count_; ++i)
+            fn(entries_[i]);
+    }
     /** @return Total admitted bytes. */
     std::size_t bytesAdmitted() const noexcept { return reserved_; }
     /** @return The admitted byte bound (capacity accessor; the quota ledger's

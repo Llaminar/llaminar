@@ -118,6 +118,43 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
     if (ec || !std::filesystem::is_directory(status))
         throw std::invalid_argument(
             "Paged KV archive store directory is not an existing directory: " + directory_);
+    // R55 (finding 5) restart reconcile: the store's ledger is the single
+    // quota authority — a NEW store over an EXISTING directory must adopt the
+    // engine-shaped extent files (charged size = the same extent rule applied
+    // to the file length) so restart NEVER leaves cumulative physical usage
+    // unbounded. Any file that does not fit the configured quota/membership
+    // refuses construction (fail closed; a wrong directory never silently
+    // steals or ignores foreign bytes).
+    for (std::filesystem::directory_iterator it(directory_, ec),
+             end = std::filesystem::directory_iterator();
+         !ec && it != end; it.increment(ec))
+    {
+        const auto &entry = *it;
+        if (!entry.is_regular_file(ec) || ec) continue;
+        const auto name = entry.path().filename().string();
+        const auto last1 = name.rfind('.');
+        if (last1 == std::string::npos) continue;
+        const auto last2 = name.rfind('.', last1 - 1);
+        if (last2 == std::string::npos) continue;
+        std::uint64_t gen = 0, ns = 0, digest = 0;
+        try
+        {
+            digest = std::stoull(name.substr(0, last2), nullptr, 16);
+            ns = std::stoull(name.substr(last2 + 1, last1 - last2 - 1));
+            gen = std::stoull(name.substr(last1 + 1));
+        }
+        catch (const std::exception &) { continue; /* Not engine-shaped. */ }
+        std::error_code fec;
+        const auto fsize = entry.file_size(fec);
+        if (fec) continue; // Status error: cannot adopt what cannot be sized.
+        const auto charged = pagedKVArchiveExtentBytes(
+            static_cast<std::size_t>(fsize));
+        if (!quota_.admit({gen, ns, digest, charged}))
+            throw std::invalid_argument(
+                "paged KV store restart reconcile refused: the directory holds "
+                "engine extents beyond the configured quota or journal membership ("
+                + name + ")");
+    }
 }
 
 PagedKVArchiveStore::PagedKVArchiveStore(PagedKVArchiveStore &&) noexcept = default;
@@ -276,8 +313,15 @@ bool PagedKVArchiveStore::retire(const PagedKVArchiveExtentKey &key)
         return false;
     const auto path = pathFor(key);
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec)
+    if (!std::filesystem::exists(path, ec))
     {
+        if (ec)
+        {
+            // R55 (finding 5): a filesystem STATUS ERROR is NOT proof of
+            // absence — the extent may still exist and its admission stays
+            // (retire reports failure, no mutation, the owner keeps it).
+            return false;
+        }
         // H2: an admitted-but-missing extent has NO storage to hold the
         // admission; the defined healing is to release the quota and report
         // success (the extent is gone, its charge must not stick until
@@ -289,6 +333,21 @@ bool PagedKVArchiveStore::retire(const PagedKVArchiveExtentKey &key)
     if (ec || !removed) return false;
     quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes});
     return true;
+}
+
+std::size_t PagedKVArchiveStore::retireAll()
+{
+    // R55 (finding 5): the instance teardown retires EVERY admitted extent
+    // (file + quota together) so a clean exit leaves no ledger-less physical
+    // usage; retire failures stay admitted (the store outlives with the
+    // ledger bound — never silently dropped bytes).
+    std::size_t retired = 0;
+    quota_.forEachAdmitted([&](const DiskExtentKey &key) {
+        PagedKVArchiveExtentKey ek{key.generation, key.namespace_id,
+            key.digest, key.bytes};
+        if (retire(ek)) ++retired;
+    });
+    return retired;
 }
 
 std::size_t PagedKVArchiveStore::cleanOrphanedTemps() const

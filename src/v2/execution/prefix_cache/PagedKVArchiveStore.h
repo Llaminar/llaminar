@@ -109,6 +109,10 @@ public:
      */
     bool retire(const PagedKVArchiveExtentKey &key);
 
+    /** @brief R55 (finding 5): retire EVERY admitted extent (file + quota).
+     * @return The number of extents fully gone; failures stay admitted. */
+    std::size_t retireAll();
+
     /**
      * @brief Engine-only cleanup of orphaned temp files.
      *

@@ -251,18 +251,44 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
         if (!wouldAdmitAfterRetire(store.quota(), needed_bytes,
                 victim_bytes, victim_count))
             continue; // A small victim cannot free enough: next candidate.
-        bool any = false;
-        for (const auto &extent : rec->head_extents)
-            if (store.retire(extent)) any = true;
-        for (const auto &extent : rec->tail_extents)
-            if (store.retire(extent)) any = true;
-        for (const auto &extent : rec->pending_retire)
-            if (store.retire(extent)) any = true;
+        // R55 (finding 5): retire EVERY owned extent; a REAL retire failure
+        // keeps the extent OWNED — the failed keys move into the record's
+        // pending_retire (R51), successful frees release their quota, and the
+        // RECORD IS NOT REMOVED (never unowned quota; a silent clear would
+        // strand admitted bytes). Only a complete retire removes the victim.
+        bool any_success = false;
+        bool any_failure = false;
+        std::vector<PagedKVArchiveExtentKey> failed;
+        auto attempt = [&](const std::vector<PagedKVArchiveExtentKey> &extents) {
+            for (const auto &extent : extents)
+            {
+                if (store.retire(extent))
+                    any_success = true;
+                else
+                {
+                    any_failure = true;
+                    failed.push_back(extent);
+                }
+            }
+        };
+        attempt(rec->head_extents);
+        attempt(rec->tail_extents);
+        attempt(rec->pending_retire);
+        if (any_failure)
+        {
+            rec->pending_retire = std::move(failed);
+            rec->head_extents.clear();
+            rec->tail_extents.clear();
+            rec->stored_rows = 0;
+            rec->resident_head_rows = 0;
+            continue; // The victim survives (owned pending); next candidate.
+        }
         rec->head_extents.clear();
         rec->tail_extents.clear();
         rec->pending_retire.clear();
         rec->stored_rows = 0;
         rec->resident_head_rows = 0;
+        const bool any = any_success;
         const bool expired_victim = owner.expired(key, now);
         PerfStatsCollector::addCounter("prefix_kv",
             expired_victim ? "pooled_expired_discards" : "pooled_class_discards",

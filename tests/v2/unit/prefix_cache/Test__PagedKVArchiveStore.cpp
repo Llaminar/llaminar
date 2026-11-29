@@ -333,6 +333,65 @@ TEST(PagedKVArchiveStore, ConcurrentPutsUseFreshExclusiveTemps)
     }
 }
 
+/** @test R55 (finding 5): a NEW store over an EXISTING directory RECONCILES
+ * — engine-shaped extent files are adopted into the ledger with the SAME
+ * charging rule (extent bytes derived from the file length), so restart
+ * never leaves cumulative physical usage unbounded; adopted extents remain
+ * readable and later puts charge against the same finite quota. */
+TEST(PagedKVArchiveStore, RestartReconcileAdoptsExistingExtents)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 64));
+    ASSERT_TRUE(route.valid);
+    ArchiveFixture fx;
+    auto archive = makeArchive(fx, 4);
+    std::string refusal;
+    PagedKVArchiveExtentKey key;
+    {
+        PagedKVArchiveStore first(route);
+        auto put = first.put(archive, 7, 7, &refusal);
+        ASSERT_TRUE(put.has_value()) << refusal;
+        key = *put;
+        // "Crash": the first store's destructor drops its ledger WITHOUT
+        // retiring the extents (no retireAll); the files remain.
+    }
+    PagedKVArchiveStore second(route); // Reconcile: adopt the existing file.
+    EXPECT_EQ(second.quota().bytesAdmitted(), key.bytes);
+    EXPECT_EQ(second.quota().count(), 1u);
+    auto loaded = second.get(key);
+    ASSERT_TRUE(loaded.has_value());
+    const auto a = archive.serialize();
+    const auto b = loaded->serialize();
+    ASSERT_EQ(a.size(), b.size());
+    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
+    // Later puts charge against the same adhered quota.
+    auto again = second.put(archive, 9, 9, &refusal);
+    ASSERT_TRUE(again.has_value()) << refusal;
+    EXPECT_GT(second.quota().bytesAdmitted(), key.bytes);
+}
+
+/** @test R55 (finding 5): a reconcile that cannot fit the configured quota or
+ * membership REFUSES construction (fail closed) — a wrong/smaller quota over
+ * a nonempty engine directory never silently ignores or steals bytes. */
+TEST(PagedKVArchiveStore, RestartOverQuotaDirectoryRefusesConstruction)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 64));
+    ASSERT_TRUE(route.valid);
+    ArchiveFixture fx;
+    auto archive = makeArchive(fx, 4);
+    std::string refusal;
+    {
+        PagedKVArchiveStore first(route);
+        ASSERT_TRUE(first.put(archive, 7, 7, &refusal).has_value()) << refusal;
+    }
+    // A store with a quota below the adopted extent refuses construction.
+    PagedKVTierConfig small = tierWithDisk(dir.path, 1, 64);
+    const auto small_route = validatePagedKVDiskRoute(small);
+    ASSERT_TRUE(small_route.valid);
+    EXPECT_THROW(PagedKVArchiveStore second(small_route), std::invalid_argument);
+}
+
 /** @test Construction refuses a wrong directory (engine-only namespace). */
 TEST(PagedKVArchiveStore, WrongDirectoryRefusesConstruction)
 {
