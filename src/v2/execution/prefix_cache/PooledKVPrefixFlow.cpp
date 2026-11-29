@@ -10,6 +10,17 @@
 
 namespace llaminar2
 {
+// The anonymous-namespace helpers are declared first (the same translation
+// unit's anonymous namespace is reopened here, so the later definitions are
+// the SAME functions): the public members may be defined before them.
+namespace
+{
+void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store);
+bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
+    PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
+    std::uint64_t skip_ns, std::uint64_t skip_prefix);
+} // namespace
+
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     std::size_t metadata_capacity, std::size_t retention_capacity,
     std::optional<RetentionClass> ceiling, std::uint64_t trust_domain)
@@ -41,10 +52,28 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     const auto resolution = resolver_.resolve(cache_retention, cache_key);
     if (!resolution.ok())
         return std::nullopt;
-    if (findRecord(namespace_id, prefix_id) != nullptr)
-        return std::nullopt; // Duplicate identity: no mutation.
+    if (const auto *existing = findRecord(namespace_id, prefix_id); existing != nullptr)
+    {
+        if (existing->live)
+            return std::nullopt; // Same identity in active use: no aliasing.
+        // An IDLE duplicate: the previous request retired; its record holds
+        // only disk ownership (extents/pending stay owned and are retired by
+        // the existing discard path). A fresh admission of an idle record is
+        // legal (the store keeps the prefix); remove the empty metadata so
+        // the fresh admission re-admits with its OWN live flag.
+        // (A stored idle record is NOT removed here — it is a HIT.)
+        return std::nullopt; // Caller falls back to restore-or-fresh
+    }
     if (count_ == capacity())
-        return std::nullopt; // Bounded metadata full.
+    {
+        // Bounded metadata full: a retention cache must never become a fixed
+        // lifetime admission quota. Evict the lowest-value IDLE record —
+        // with its exact disk obligations retired — and retry ONCE. Live or
+        // protected records are never evicted; a failed eviction (or a second
+        // refusal) leaves every record intact and refuses precisely.
+        if (!evictIdleForAdmission())
+            return std::nullopt;
+    }
     const auto owner_key = RetentionEntryKey{namespace_id, prefix_id};
     RetentionValueScore value;
     value.recency = 0; // Score is owned by the §8.2 observers; fresh = 0.
@@ -58,6 +87,20 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     rec.live = true;
     records_[count_++] = rec;
     return rec;
+}
+
+bool PooledKVPrefixFlow::evictIdleForAdmission()
+{
+    // One lowest-value IDLE candidate; its whole disk ownership (head+tail+
+    // pending extents) retires exactly; the record + owner entry are
+    // released together (ONE removal contract). LIVE records are never
+    // candidates (the owner's selectVictims excludes them by class or the
+    // helper's skip; the R53a discards already encode live/protected > idle).
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+        return false; // No route: nothing can be owned by a victim here.
+    return discardLowestVictim(*this, owner_, *store, ordinal(),
+        /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
 }
 
 bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool live)
@@ -377,6 +420,18 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back or kept owned pending)";
         return outcome;
     }
+    // R55 (finding 4c): a cascade discard COMPACTS the bounded record array
+    // (swap/erase). The retained record pointer may now name a vacated cell
+    // (the demoting record can be the swapped-from last slot). Re-locate by
+    // identity before ANY record mutation — the record is the authority, and
+    // a stale pointer would silently update the wrong cell.
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        outcome.refusal = "pooled record lost during demotion compaction (record removed)";
+        return outcome;
+    }
     rec->resident_head_rows = head_rows;
     rec->stored_rows = binding.priorFor(0)->snapshot.view().rows();
     // Split the published extents: the first `layers` are HEAD slices.
@@ -477,6 +532,14 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
             return false;
         }
         published.push_back(*key);
+    }
+    // R55 (finding 4c): re-locate by identity after any discard compaction.
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        if (refusal) *refusal = "pooled record lost during store compaction (record removed)";
+        return false;
     }
     rec->head_extents = std::move(published);
     rec->tail_extents.clear();

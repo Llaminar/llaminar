@@ -83,6 +83,17 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // is closed at the serving boundary too).
     if (rec && rec->head_extents.empty() && rec->stored_rows == 0)
     {
+        // R55 (finding 4): a LIVE record with no extents is a live COLD
+        // request (admitted, awaiting its first prefill) — NEVER content-less.
+        // A concurrent identical prompt must not remove or alias it; the
+        // admission refuses precisely (one mutable record, one owner).
+        if (rec->live)
+        {
+            error = "pooled prefix is in active use by another slot "
+                    "(concurrent identical prompt)";
+            bindings_[static_cast<std::size_t>(slot)].reset();
+            return false;
+        }
         // R54e F1: pending_retire means the record OWNS admitted quota (a
         // real retire failed — e.g. an R51-style transient directory
         // failure on the restore or rollback path; both clear the head/tail
@@ -199,6 +210,7 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
     if (prompt_rows < rows && !binding->truncateAllLayers(prompt_rows))
     {
         error = "pooled demotion cannot truncate to the prompt boundary";
+        (void)flow_->setLive(ns, prefix, false); // Request retired: idle metadata.
         return false;
     }
     const int stored_rows = prompt_rows;
@@ -222,7 +234,10 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
             return false;
         }
         if (!flow_->storeFullPrefix(ns, prefix, *binding, &error))
+        {
+            (void)flow_->setLive(ns, prefix, false); // Already idle; keep it.
             return false;
+        }
     }
     else if (total_pages > 1)
     {
@@ -247,6 +262,12 @@ void PooledServingSlotOwner::releaseSlot(int slot)
 {
     if (slot < 0 || static_cast<std::size_t>(slot) >= bindings_.size())
         return;
+    // A released slot's request has retired: its pooled record becomes IDLE
+    // metadata (live-cold protection applies only while A REQUEST is in
+    // flight; a released request can never alias later admissions).
+    const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
+    if (ns != 0 || prefix != 0)
+        (void)flow_->setLive(ns, prefix, false);
     bindings_[static_cast<std::size_t>(slot)].reset();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_rows_[static_cast<std::size_t>(slot)] = 0;

@@ -101,6 +101,12 @@ public:
 
     /** @brief Mark a prefix live (protected) or idle (victimizable/demotable). */
     bool setLive(std::uint64_t namespace_id, std::uint64_t prefix_id, bool live);
+    /** @brief R55 (finding 4): admit-time eviction — when bounded metadata is
+     * full, retire the lowest-value IDLE record exactly (extents + owner + slot)
+     * so a retention cache never becomes a fixed lifetime admission quota.
+     * Live/protected records are never candidates. @return True when room was
+     * made (or nothing needed evicting); false = precise refusal, intact. */
+    bool evictIdleForAdmission();
 
     /**
      * @brief Demote the TAIL pages of one idle prefix to the disk tier.

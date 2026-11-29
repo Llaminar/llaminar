@@ -464,6 +464,64 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
     EXPECT_EQ(rows.pooled_demote_calls, 1); // retirement demoted exactly once
 }
 
+/** @test R55 (finding 4a): a concurrent IDENTICAL prompt with a live cold
+ * record is REFUSED precisely — never removes/aliases the mutable record to
+ * two bindings. After the first request releases, the same prefix admits
+ * fresh (the record is idle metadata; no store content existed). */
+TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
+{
+    SlotFixture fx;
+    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+        std::nullopt, 42, 4, 8);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 301, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 0);
+    // Same prompt + key while slot 0 is LIVE (no store yet): refuse.
+    EXPECT_FALSE(owner.admitSlot(1, 302, "24h", "k", prompt, restored, error));
+    EXPECT_NE(error.find("in active use"), std::string::npos) << error;
+    EXPECT_TRUE(owner.bindingFor(0) != nullptr); // The live request is intact.
+    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
+    // The original request retires (release): the record becomes idle; the
+    // same prefix admits fresh afterwards.
+    owner.releaseSlot(0);
+    restored = -1;
+    error.clear();
+    ASSERT_TRUE(owner.admitSlot(1, 303, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 0);
+}
+
+/** @test R55 (finding 4b): bounded metadata is a RETENTION cache, never a
+ * fixed lifetime admission quota — MORE distinct sequential prompts than the
+ * metadata capacity each admit (the lowest-value IDLE record is evicted at
+ * the full-metadata gate) and the flow record count stays bounded. */
+TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
+{
+    SlotFixture fx;
+    // Tiny metadata capacity (2) so the gate is exercised quickly.
+    PooledServingSlotOwner owner(*fx.instance, 1, 1, 8, 1, 8, 12, 4,
+        std::nullopt, 42, /*metadata_capacity=*/2, 8);
+    std::string error;
+    int restored = -1;
+    for (int i = 0; i < 6; ++i)
+    {
+        std::vector<int32_t> prompt(8);
+        for (int j = 0; j < 8; ++j) prompt[j] = i * 8 + j + 1;
+        ASSERT_TRUE(owner.admitSlot(0, 500 + i, "", "", prompt, restored, error))
+            << "distinct prompt " << i << " must admit past the metadata cap: " << error;
+        ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
+            {publishArchive(*fx.instance, 8, i + 10)}, 0, 0));
+        ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+        EXPECT_TRUE(owner.flow().count() <= 2u) << "bounded metadata must stay bounded";
+        owner.releaseSlot(0);
+    }
+    // Bounded retention: at most the LAST metadata-capacity records stay
+    // stored (2 extents); every evicted record retired its extents exactly.
+    EXPECT_LE(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u)
+        << "evicted records retire their disk extents exactly";
+}
+
 /** @test R55 (architecture-review finding 3): a FULL prompt pooled hit can
  * make its first token — the session leaves the LAST prompt row outstanding
  * (one-row prefill at position P-1) so the first decision logits are real

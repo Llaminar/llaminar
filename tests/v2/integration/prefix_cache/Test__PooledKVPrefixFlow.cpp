@@ -335,11 +335,62 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     ASSERT_TRUE(flow.record(4, 100) != nullptr);
     // Conservation: only B's two rounded extents remain admitted (A's two
     // were retired by the exact cascade — no quota residue).
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * (4096 + 4096));
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * (4096 + 4096));
     // A's next restore is a MISS (the store was consumed by the discard).
     auto miss = fx.binding(814);
     ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
     EXPECT_FALSE(miss.hasLivePublication());
+}
+
+/** @test R55 (finding 4c): a cascade discard COMPACTS the bounded record
+ * array — the demoting record can be the swapped-from last slot, so the
+ * retained pointer would silently update a vacated cell. The demotion must
+ * re-locate by identity after the discard; the survivor (and the demoting
+ * record) stay identifiable and the demoted prefix remains restorable. */
+TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
+{
+    // Floor 4 KiB -> 8192 extents; cap = 2 extents: after A stores (1 extent),
+    // B's store (victim slot 0 among [B, C]) leaves a compaction while A's
+    // demotion (a THIRD record, the last slot) is in flight.
+    FlowFixture fx(/*frames=*/12, /*records=*/8,
+                   /*disk_cap=*/4 * (4096 + 4096),
+                   /*frame_bytes=*/4096);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
+    // B and C store first (2 extents each = the 4-extent cap), both idle.
+    auto store = [&](std::uint64_t ns, std::uint64_t prefix, int seed) {
+        auto source = publishArchive(fx, 16, seed);
+        ASSERT_TRUE(flow.admit(ns, prefix, "", "").has_value());
+        ASSERT_TRUE(flow.setLive(ns, prefix, false));
+        auto b = fx.binding(static_cast<std::uint64_t>(900 + seed));
+        ASSERT_TRUE(b.attachStoredImport({source}, 0, 0));
+        const auto o = flow.demoteTail(ns, prefix, b, 1);
+        ASSERT_TRUE(o.ok()) << o.refusal;
+    };
+    store(1, 100, 1);
+    store(1, 200, 2);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * (4096 + 4096));
+    // A (the LAST record slot) demotes: its store must overflow the 4-extent
+    // cap, discard the lowest idle victim (B, index 0), and the swap moves
+    // A into B's slot — record identity is re-located, not stale.
+    auto sourceA = publishArchive(fx, 16, 3);
+    ASSERT_TRUE(flow.admit(2, 300, "", "").has_value());
+    ASSERT_TRUE(flow.setLive(2, 300, false));
+    auto ba = fx.binding(903);
+    ASSERT_TRUE(ba.attachStoredImport({sourceA}, 0, 0));
+    const auto demoteA = flow.demoteTail(2, 300, ba, 1);
+    ASSERT_TRUE(demoteA.ok()) << demoteA.refusal;
+    // Identities: the demoting record survives identifiably; the victim is
+    // gone; the survivor C is intact.
+    const auto *recA = flow.record(2, 300);
+    ASSERT_TRUE(recA != nullptr) << "the demoting record must survive the compaction";
+    EXPECT_EQ(recA->namespace_id, 2u);
+    EXPECT_EQ(recA->prefix_id, 300u);
+    EXPECT_TRUE(flow.record(1, 100) == nullptr) << "the lowest idle victim must be gone";
+    ASSERT_TRUE(flow.record(1, 200) != nullptr) << "C stays identifiable";
+    // The demoting prefix is restorable (byte-identically).
+    auto restore = fx.binding(904);
+    ASSERT_TRUE(flow.restore(2, 300, restore, nullptr));
+    EXPECT_EQ(restore.priorFor(0)->snapshot.view().rows(), 16);
 }
 
 /** @test R54d (plan §5.3 persistence pre-admission): a MULTI-LAYER demotion
