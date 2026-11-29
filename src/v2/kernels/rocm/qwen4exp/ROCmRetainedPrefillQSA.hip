@@ -66,7 +66,7 @@ namespace
         const int mTiles = (live_rows + 63) >> 6;
         const int nTiles = (n_cols + 63) >> 6;
         const int base = (mTiles * nTiles > 0) ? (mTiles * nTiles) : 1;
-        int sk = (180 + base - 1) / base;
+        int sk = 180 / base;
         if (sk > 16) sk = 16;
         if (sk < 1) sk = 1;
         if (sk > k_tiles16) sk = (k_tiles16 > 0) ? k_tiles16 : 1;
@@ -76,7 +76,7 @@ namespace
     __host__ __device__ __forceinline__ int selectWoSplitK(int live_rows, int k_blocks) noexcept
     {
         int sk = 1;
-        if (live_rows <= 128) sk = 3;
+        if (live_rows <= 128) sk = 2;
         else if (live_rows <= 256) sk = 2;
         if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
         return sk;
@@ -245,15 +245,13 @@ namespace
         struct
         {
             struct PRBank {
-                alignas(16) int2 b0[8][18];
+                alignas(16) int4 b0[8][17]; // {p[2r], p[2r+1], r[2r], r[2r+1]} -> 1 ds_read_b128!
                 alignas(16) int4 pad[4];
-                alignas(16) int2 b1[8][18];
+                alignas(16) int4 b1[8][17];
             };
-            PRBank sP[2];
-            PRBank sR[2];
+            PRBank sPR[2];
             alignas(16) int4 sW[2][16][17];
-            alignas(16) float2 sPS[2][2][16];
-            alignas(16) float2 sRS[2][2][16];
+            alignas(16) float4 sPRS[2][2][16];
             alignas(16) float4 sWS[2][2][16];
         } hc_up;
         struct
@@ -766,9 +764,7 @@ namespace
             unsigned sc_raw = 0u;
             auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
                 const int t = freshTid();
-                d0 = make_uint4(0u, 0u, 0u, 0u);
-                d1 = make_uint4(0u, 0u, 0u, 0u);
-                sc_raw = 0u;
+                const bool kFull = (blkBase + 1u < kEnd);
                 if (t < 128)
                 {
                     // Coalesced A load: adjacent lanes read 2 consecutive 32B K-blocks = 1 full 64B cache line!
@@ -776,11 +772,15 @@ namespace
                     const int idx64 = t >> 1;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gm = rowBase + static_cast<unsigned>(idx64);
-                    if (gb < kEnd && (mFull || gm < uM))
+                    if ((kFull || gb < kEnd) && (mFull || gm < uM))
                     {
                         const std::size_t ab = static_cast<std::size_t>(gm * kBlocks + gb);
                         const uint4 *ptr = reinterpret_cast<const uint4 *>(a_q8 + ab * 32u);
                         d0 = ptr[0]; d1 = ptr[1]; sc_raw = __float_as_uint(a_scales[ab]);
+                    }
+                    else
+                    {
+                        d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                     }
                 }
                 else
@@ -790,11 +790,15 @@ namespace
                     const int idx64 = lw & 63;
                     const unsigned gb = blkBase + static_cast<unsigned>(bp);
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
-                    if (gb < kEnd && (nFull || gn < nCols))
+                    if ((kFull || gb < kEnd) && (nFull || gn < nCols))
                     {
                         const std::size_t wb = static_cast<std::size_t>(gb * nCols + gn);
                         const uint4 *ptr = reinterpret_cast<const uint4 *>(W.payload + wb * 32u);
                         d0 = ptr[0]; d1 = ptr[1]; sc_raw = static_cast<const uint16_t *>(W.scales)[wb];
+                    }
+                    else
+                    {
+                        d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                     }
                 }
             };
@@ -1108,21 +1112,23 @@ namespace
                 unsigned sc_raw = 0u;
                 auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
                     const int t = freshTid();
-                    d0 = make_uint4(0u, 0u, 0u, 0u);
-                    d1 = make_uint4(0u, 0u, 0u, 0u);
-                    sc_raw = 0u;
+                    const bool kFull = (blkBase + 1u < static_cast<unsigned>(bpr));
                     if (t < 128)
                     {
                         const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
                         const bool isR = (t >= 64);
                         const unsigned gb = blkBase + static_cast<unsigned>(bp_pr);
                         const unsigned gm = rowBase + static_cast<unsigned>(mi_pr);
-                        if (gb < static_cast<unsigned>(bpr) && (mFull || gm < uLive))
+                        if ((kFull || gb < static_cast<unsigned>(bpr)) && (mFull || gm < uLive))
                         {
                             const std::size_t ab = static_cast<std::size_t>(gm * static_cast<unsigned>(bpr) + gb);
                             const uint4 *ptr = reinterpret_cast<const uint4 *>((isR ? rBase : pBase) + ab * 32u);
                             d0 = ptr[0]; d1 = ptr[1];
                             sc_raw = __float_as_uint((isR ? rScBase : pScBase)[ab]);
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                     else
@@ -1130,12 +1136,16 @@ namespace
                         const int l_w = t - 128, bp_w = l_w >> 6, ni_w = l_w & 63;
                         const unsigned gb = blkBase + static_cast<unsigned>(bp_w);
                         const unsigned gn = colBase + static_cast<unsigned>(ni_w);
-                        if (gb < static_cast<unsigned>(bpr))
+                        if (kFull || gb < static_cast<unsigned>(bpr))
                         {
                             const std::size_t wb = static_cast<std::size_t>(gb) * nCols + gn;
                             const uint4 *ptr = reinterpret_cast<const uint4 *>(inv.hc_up.quantised.payload + wb * 32u);
                             d0 = ptr[0]; d1 = ptr[1];
                             sc_raw = static_cast<const uint16_t *>(inv.hc_up.quantised.scales)[wb];
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                 };
@@ -1144,18 +1154,19 @@ namespace
                     if (t < 128)
                     {
                         const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
-                        auto &pr_arr = (t >= 64) ? smem.hc_up.sR[buf] : smem.hc_up.sP[buf];
-                        auto *dst = reinterpret_cast<int32_t (*)[36]>(bp_pr ? pr_arr.b1 : pr_arr.b0);
-                        auto *dstS = reinterpret_cast<float (*)[32]>((t >= 64) ? smem.hc_up.sRS[buf] : smem.hc_up.sPS[buf]);
-                        dst[0][mi_pr] = static_cast<int32_t>(d0.x);
-                        dst[1][mi_pr] = static_cast<int32_t>(d0.y);
-                        dst[2][mi_pr] = static_cast<int32_t>(d0.z);
-                        dst[3][mi_pr] = static_cast<int32_t>(d0.w);
-                        dst[4][mi_pr] = static_cast<int32_t>(d1.x);
-                        dst[5][mi_pr] = static_cast<int32_t>(d1.y);
-                        dst[6][mi_pr] = static_cast<int32_t>(d1.z);
-                        dst[7][mi_pr] = static_cast<int32_t>(d1.w);
-                        dstS[bp_pr][mi_pr] = __uint_as_float(sc_raw);
+                        const int isR = (t >= 64) ? 2 : 0;
+                        const int dw_idx = ((mi_pr >> 1) << 2) + isR + (mi_pr & 1);
+                        auto *dst = reinterpret_cast<int32_t (*)[68]>(bp_pr ? smem.hc_up.sPR[buf].b1 : smem.hc_up.sPR[buf].b0);
+                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf][bp_pr]);
+                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
+                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
+                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
+                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
+                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
+                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
+                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
+                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
+                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                     else
                     {
@@ -1186,33 +1197,28 @@ namespace
                 {
                     const bool hasNext = (groupBase + 2u < static_cast<unsigned>(bpr));
                     if (hasNext) issue(groupBase + 2u);
-                    #pragma unroll 1
-                    for (int slot = 0; slot < BPT; ++slot)
-                    {
-                        if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) break;
+                    auto runSlot = [&](int slot) __attribute__((always_inline)) {
+                        if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) return;
                         const int ctid = freshTid();
                         const int localRow2 = ctid >> 4;
                         const int localCol4 = ctid & 15;
                         int dot0[2][4], dot1[2][4];
-                        const int2 (*sPsel)[18] = (slot == 0) ? smem.hc_up.sP[cur].b0 : smem.hc_up.sP[cur].b1;
-                        const int2 (*sRsel)[18] = (slot == 0) ? smem.hc_up.sR[cur].b0 : smem.hc_up.sR[cur].b1;
+                        const int4 (*sPRsel)[17] = (slot == 0) ? smem.hc_up.sPR[cur].b0 : smem.hc_up.sPR[cur].b1;
                         int4 wv_cur = smem.hc_up.sW[cur][slot * Words + 0][localCol4];
-                        int2 pv_cur = sPsel[0][localRow2];
-                        int2 rv_cur = sRsel[0][localRow2];
+                        int4 prv_cur = sPRsel[0][localRow2];
                         #pragma unroll
                         for (int word = 0; word < Words; ++word)
                         {
-                            int4 wv_nxt{}; int2 pv_nxt{}, rv_nxt{};
+                            int4 wv_nxt{}, prv_nxt{};
                             if (word < Words - 1)
                             {
                                 const int nw = slot * Words + word + 1;
                                 wv_nxt = smem.hc_up.sW[cur][nw][localCol4];
-                                pv_nxt = sPsel[word + 1][localRow2];
-                                rv_nxt = sRsel[word + 1][localRow2];
+                                prv_nxt = sPRsel[word + 1][localRow2];
                             }
                             const int w[4] = {wv_cur.x, wv_cur.y, wv_cur.z, wv_cur.w};
-                            const int p[2] = {pv_cur.x, pv_cur.y};
-                            const int r2[2] = {rv_cur.x, rv_cur.y};
+                            const int p[2] = {prv_cur.x, prv_cur.y};
+                            const int r2[2] = {prv_cur.z, prv_cur.w};
                             #pragma unroll
                             for (int r = 0; r < 2; ++r)
                                 #pragma unroll
@@ -1225,23 +1231,21 @@ namespace
                                         ? rocm_integer_contract::signedDot4(r2[r], w[c], 0)
                                         : rocm_integer_contract::signedDot4(r2[r], w[c], dot1[r][c]);
                                 }
-                            wv_cur = wv_nxt; pv_cur = pv_nxt; rv_cur = rv_nxt;
+                            wv_cur = wv_nxt; prv_cur = prv_nxt;
                         }
                         const float4 wsv = smem.hc_up.sWS[cur][slot][localCol4];
-                        const float2 psv = smem.hc_up.sPS[cur][slot][localRow2];
-                        const float2 rsv = smem.hc_up.sRS[cur][slot][localRow2];
+                        const float4 prsv = smem.hc_up.sPRS[cur][slot][localRow2];
                         const float wf[4] = {wsv.x, wsv.y, wsv.z, wsv.w};
-                        const float ps[2] = {psv.x, psv.y};
-                        const float rs[2] = {rsv.x, rsv.y};
+                        const float ps[2] = {prsv.x, prsv.y};
+                        const float rs[2] = {prsv.z, prsv.w};
                         #pragma unroll
                         for (int r = 0; r < 2; ++r)
                             #pragma unroll
                             for (int c = 0; c < 4; ++c)
-                            {
-                                sum0[r][c] = fmaf(ps[r] * wf[c], static_cast<float>(dot0[r][c]), sum0[r][c]);
-                                sum0[r][c] = fmaf(rs[r] * wf[c], static_cast<float>(dot1[r][c]), sum0[r][c]);
-                            }
-                    }
+                                sum0[r][c] = fmaf(wf[c], fmaf(ps[r], static_cast<float>(dot0[r][c]), rs[r] * static_cast<float>(dot1[r][c])), sum0[r][c]);
+                    };
+                    runSlot(0);
+                    runSlot(1);
                     if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
                 }
 

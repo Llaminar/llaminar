@@ -103,7 +103,7 @@ namespace
 
     __host__ __device__ __forceinline__ int selectSharedGateUpSplitK(int live_rows, int k_blocks) noexcept
     {
-        int sk = (live_rows <= 128) ? 14 : ((live_rows <= 256) ? 6 : 3);
+        int sk = (live_rows <= 128) ? 11 : ((live_rows <= 256) ? 5 : 3);
         if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
         return sk;
     }
@@ -305,17 +305,15 @@ namespace
         struct
         {
             struct PRBank {
-                alignas(16) int2 b0[8][18];
-                alignas(16) int4 pad[4]; // +16 dwords -> zero bank conflicts for bp_pr = l_pr & 1 staging!
-                alignas(16) int2 b1[8][18];
+                alignas(16) int4 b0[8][17]; // {p[2r], p[2r+1], r[2r], r[2r+1]} -> 1 ds_read_b128!
+                alignas(16) int4 pad[4];    // +16 dwords -> zero bank conflicts for bp_pr = l_pr & 1 staging!
+                alignas(16) int4 b1[8][17];
             };
-            PRBank sP[2];
-            PRBank sR[2];
+            PRBank sPR[2];
             alignas(16) int4 sW[2][16][17];
-            alignas(16) float2 sPS[2][2][16];
-            alignas(16) float2 sRS[2][2][16];
+            alignas(16) float4 sPRS[2][2][16];
             alignas(16) float4 sWS[2][2][16];
-        } hc_up; // 20,224 B (native alignas(16) int4/int2 -> ds_read_b128/b64, zero bank conflicts -> 3 CTAs/CU!)
+        } hc_up; // 19,584 B (packed PR int4 -> 1 ds_read_b128 + zero bank conflicts -> 3 CTAs/CU!)
         struct
         {
             alignas(16) float4 sA[2][16][17];
@@ -343,10 +341,18 @@ namespace
         } scan; // 8,264 B
         struct
         {
+#if defined(__GFX9__)
+            struct MoESABlock {
+                alignas(16) int4 a[kMoETM][2];
+                alignas(16) int4 pad; // 33*16B = 528B = 16B mod 128B -> zero bank conflicts on kb=lane&7 staging!
+            };
+            MoESABlock sA[kMoENumWaves][kMoEGUKB];
+#else
             int4 sA[kMoENumWaves][kMoEGUKB][kMoETM][2];
+#endif
             float2 sMeta[kMoENumWaves][kMoEGUKB][kMoETM];
             int sIdx[kMoENumWaves][kMoETM];
-        } moe; // 13,056 B on gfx906 (KB=5, TM=16), 20,992 B on gfx1100 (KB=4, TM=16) <= 21,504 B
+        } moe; // 21,248 B on gfx906 (KB=8, bank-conflict-free +16B stride), 20,992 B on gfx1100 <= 21,504 B
         struct
         {
             int4 sA[kMoEKB][kMoETM][2];
@@ -629,9 +635,7 @@ namespace
             uint32_t sc = 0u;
             auto issue = [&](int blk) __attribute__((always_inline)) {
                 const int t = freshTid();
-                v0 = make_uint4(0u, 0u, 0u, 0u);
-                v1 = make_uint4(0u, 0u, 0u, 0u);
-                sc = 0u;
+                const bool kFull = (blk + 1 < b1);
                 if (t < 128)
                 {
                     // Coalesced A load: adjacent lanes read 2 consecutive 32B K-blocks = 1 full 64B cache line!
@@ -639,11 +643,15 @@ namespace
                     const int idx64 = t >> 1;
                     const int gb = blk + bp_st;
                     const int gm = m0 + idx64;
-                    if (gb < b1 && (mFull || gm < M))
+                    if ((kFull || gb < b1) && (mFull || gm < M))
                     {
                         const unsigned lin = static_cast<unsigned>(gm) * static_cast<unsigned>(bpr) + static_cast<unsigned>(gb);
                         const uint4 *p = reinterpret_cast<const uint4 *>(A + static_cast<std::size_t>(lin) * 32u);
                         v0 = p[0]; v1 = p[1]; sc = __float_as_uint(As[lin]);
+                    }
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u); v1 = make_uint4(0u, 0u, 0u, 0u); sc = 0u;
                     }
                 }
                 else
@@ -653,11 +661,15 @@ namespace
                     const int idx64 = lw & 63;
                     const int gb = blk + bp_st;
                     const int gn = n0 + idx64;
-                    if (gb < b1 && (nFull || gn < N))
+                    if ((kFull || gb < b1) && (nFull || gn < N))
                     {
                         const unsigned lin = static_cast<unsigned>(gb) * static_cast<unsigned>(N) + static_cast<unsigned>(gn);
                         const uint4 *p = reinterpret_cast<const uint4 *>(W.payload + static_cast<std::size_t>(lin) * 32u);
                         v0 = p[0]; v1 = p[1]; sc = static_cast<const uint16_t *>(W.scales)[lin];
+                    }
+                    else
+                    {
+                        v0 = make_uint4(0u, 0u, 0u, 0u); v1 = make_uint4(0u, 0u, 0u, 0u); sc = 0u;
                     }
                 }
             };
@@ -1249,16 +1261,14 @@ namespace
                 unsigned sc_raw = 0u;
                 auto issue = [&](unsigned groupBase) __attribute__((always_inline)) {
                     const int t = freshTid();
-                    d0 = make_uint4(0u, 0u, 0u, 0u);
-                    d1 = make_uint4(0u, 0u, 0u, 0u);
-                    sc_raw = 0u;
+                    const bool kFull = (groupBase + 1u < static_cast<unsigned>(bpr));
                     if (t < 128)
                     {
                         const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
                         const bool isR = (t >= 64);
                         const unsigned gb = groupBase + static_cast<unsigned>(bp_pr);
                         const unsigned gm = rowBase + static_cast<unsigned>(mi_pr);
-                        if (gb < static_cast<unsigned>(bpr) && (mFull || gm < uLive))
+                        if ((kFull || gb < static_cast<unsigned>(bpr)) && (mFull || gm < uLive))
                         {
                             const auto *abBase = isR ? rBase : pBase;
                             const auto *abSc = isR ? rScBase : pScBase;
@@ -1266,17 +1276,25 @@ namespace
                             const uint4 *ptr = reinterpret_cast<const uint4 *>(abBase + ab * 32u);
                             d0 = ptr[0]; d1 = ptr[1]; sc_raw = __float_as_uint(abSc[ab]);
                         }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
+                        }
                     }
                     else
                     {
                         const int l_w = t - 128, bp_w = l_w >> 6, ni_w = l_w & 63;
                         const unsigned gb = groupBase + static_cast<unsigned>(bp_w);
                         const unsigned gn = colBase + static_cast<unsigned>(ni_w);
-                        if (gb < static_cast<unsigned>(bpr))
+                        if (kFull || gb < static_cast<unsigned>(bpr))
                         {
                             const std::size_t wb = static_cast<std::size_t>(gb) * nCols + gn;
                             const uint4 *ptr = reinterpret_cast<const uint4 *>(inv.hc_up.quantised.payload + wb * 32u);
                             d0 = ptr[0]; d1 = ptr[1]; sc_raw = static_cast<const uint16_t *>(inv.hc_up.quantised.scales)[wb];
+                        }
+                        else
+                        {
+                            d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
                         }
                     }
                 };
@@ -1285,18 +1303,19 @@ namespace
                     if (t < 128)
                     {
                         const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
-                        auto &pr_arr = (t >= 64) ? smem.hc_up.sR[buf] : smem.hc_up.sP[buf];
-                        auto *dst = reinterpret_cast<int32_t (*)[36]>(bp_pr ? pr_arr.b1 : pr_arr.b0);
-                        auto *dstS = reinterpret_cast<float (*)[32]>((t >= 64) ? smem.hc_up.sRS[buf] : smem.hc_up.sPS[buf]);
-                        dst[0][mi_pr] = static_cast<int32_t>(d0.x);
-                        dst[1][mi_pr] = static_cast<int32_t>(d0.y);
-                        dst[2][mi_pr] = static_cast<int32_t>(d0.z);
-                        dst[3][mi_pr] = static_cast<int32_t>(d0.w);
-                        dst[4][mi_pr] = static_cast<int32_t>(d1.x);
-                        dst[5][mi_pr] = static_cast<int32_t>(d1.y);
-                        dst[6][mi_pr] = static_cast<int32_t>(d1.z);
-                        dst[7][mi_pr] = static_cast<int32_t>(d1.w);
-                        dstS[bp_pr][mi_pr] = __uint_as_float(sc_raw);
+                        const int isR = (t >= 64) ? 2 : 0;
+                        const int dw_idx = ((mi_pr >> 1) << 2) + isR + (mi_pr & 1);
+                        auto *dst = reinterpret_cast<int32_t (*)[68]>(bp_pr ? smem.hc_up.sPR[buf].b1 : smem.hc_up.sPR[buf].b0);
+                        auto *dstS = reinterpret_cast<float *>(smem.hc_up.sPRS[buf][bp_pr]);
+                        dst[0][dw_idx] = static_cast<int32_t>(d0.x);
+                        dst[1][dw_idx] = static_cast<int32_t>(d0.y);
+                        dst[2][dw_idx] = static_cast<int32_t>(d0.z);
+                        dst[3][dw_idx] = static_cast<int32_t>(d0.w);
+                        dst[4][dw_idx] = static_cast<int32_t>(d1.x);
+                        dst[5][dw_idx] = static_cast<int32_t>(d1.y);
+                        dst[6][dw_idx] = static_cast<int32_t>(d1.z);
+                        dst[7][dw_idx] = static_cast<int32_t>(d1.w);
+                        dstS[dw_idx] = __uint_as_float(sc_raw);
                     }
                     else
                     {
@@ -1327,33 +1346,28 @@ namespace
                 {
                     const bool hasNext = (groupBase + 2u < static_cast<unsigned>(bpr));
                     if (hasNext) issue(groupBase + 2u);
-                    #pragma unroll 1
-                    for (int slot = 0; slot < BPT; ++slot)
-                    {
-                        if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) break;
+                    auto runSlot = [&](int slot) __attribute__((always_inline)) {
+                        if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) return;
                         const int ctid = freshTid();
                         const int localRow2 = ctid >> 4;
                         const int localCol4 = ctid & 15;
                         int dotP[2][4], dotR[2][4];
-                        const int2 (*sPsel)[18] = (slot == 0) ? smem.hc_up.sP[cur].b0 : smem.hc_up.sP[cur].b1;
-                        const int2 (*sRsel)[18] = (slot == 0) ? smem.hc_up.sR[cur].b0 : smem.hc_up.sR[cur].b1;
+                        const int4 (*sPRsel)[17] = (slot == 0) ? smem.hc_up.sPR[cur].b0 : smem.hc_up.sPR[cur].b1;
                         int4 wv_cur = smem.hc_up.sW[cur][slot * Words + 0][localCol4];
-                        int2 pv_cur = sPsel[0][localRow2];
-                        int2 rv_cur = sRsel[0][localRow2];
+                        int4 prv_cur = sPRsel[0][localRow2];
                         #pragma unroll
                         for (int word = 0; word < Words; ++word)
                         {
-                            int4 wv_nxt{}; int2 pv_nxt{}, rv_nxt{};
+                            int4 wv_nxt{}, prv_nxt{};
                             if (word < Words - 1)
                             {
                                 const int nw = slot * Words + word + 1;
                                 wv_nxt = smem.hc_up.sW[cur][nw][localCol4];
-                                pv_nxt = sPsel[word + 1][localRow2];
-                                rv_nxt = sRsel[word + 1][localRow2];
+                                prv_nxt = sPRsel[word + 1][localRow2];
                             }
                             const int w[4] = {wv_cur.x, wv_cur.y, wv_cur.z, wv_cur.w};
-                            const int p[2] = {pv_cur.x, pv_cur.y};
-                            const int rr[2] = {rv_cur.x, rv_cur.y};
+                            const int p[2] = {prv_cur.x, prv_cur.y};
+                            const int rr[2] = {prv_cur.z, prv_cur.w};
                             #pragma unroll
                             for (int r = 0; r < 2; ++r)
                                 #pragma unroll
@@ -1366,23 +1380,21 @@ namespace
                                         ? rocm_integer_contract::signedDot4(rr[r], w[c], 0)
                                         : rocm_integer_contract::signedDot4(rr[r], w[c], dotR[r][c]);
                                 }
-                            wv_cur = wv_nxt; pv_cur = pv_nxt; rv_cur = rv_nxt;
+                            wv_cur = wv_nxt; prv_cur = prv_nxt;
                         }
                         const float4 ws4 = smem.hc_up.sWS[cur][slot][localCol4];
-                        const float2 ps2 = smem.hc_up.sPS[cur][slot][localRow2];
-                        const float2 rs2 = smem.hc_up.sRS[cur][slot][localRow2];
+                        const float4 prs4 = smem.hc_up.sPRS[cur][slot][localRow2];
                         const float wf[4] = {ws4.x, ws4.y, ws4.z, ws4.w};
-                        const float pf[2] = {ps2.x, ps2.y};
-                        const float rf[2] = {rs2.x, rs2.y};
+                        const float pf[2] = {prs4.x, prs4.y};
+                        const float rf[2] = {prs4.z, prs4.w};
                         #pragma unroll
                         for (int r = 0; r < 2; ++r)
                             #pragma unroll
                             for (int c = 0; c < 4; ++c)
-                            {
-                                sum0[r][c] = fmaf(pf[r] * wf[c], static_cast<float>(dotP[r][c]), sum0[r][c]);
-                                sum0[r][c] = fmaf(rf[r] * wf[c], static_cast<float>(dotR[r][c]), sum0[r][c]);
-                            }
-                    }
+                                sum0[r][c] = fmaf(wf[c], fmaf(pf[r], static_cast<float>(dotP[r][c]), rf[r] * static_cast<float>(dotR[r][c])), sum0[r][c]);
+                    };
+                    runSlot(0);
+                    runSlot(1);
                     if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
                 }
 
@@ -2607,36 +2619,39 @@ namespace
                 if (owns && bpr > 0)
                     fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
 
-                #pragma unroll 1
-                for (int b0 = 0; b0 < bpr; b0 += kMoEGUKB)
+                if constexpr (kMoEGUKB == 8 && kMoEWave == 64)
                 {
-                    const int kb_len = __builtin_amdgcn_readfirstlane(min(kMoEGUKB, bpr - b0));
+#if defined(__GFX9__)
+                    // GFX9 Coalesced KB=8 burst staging (8 contiguous K-blocks per scattered token = 256B burst)
+                    // with +16B padded sA stride (zero LDS bank conflicts) and post-dot sMeta loads.
+                    #pragma unroll 1
+                    for (int b0 = 0; b0 < bpr; b0 += 8)
                     {
-                        const auto *sb = static_cast<const std::uint8_t *>(inv.scratch);
-                        const auto *mq8 = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[1]);
-                        const auto *msc = reinterpret_cast<const float *>(sb + inv.scratch_off[2]);
-                        const auto *msm = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[3]);
-                        const int total_m = rows * kb_len;
-                        // Burst global loads into registers before writing LDS -> 1 vmcnt instead of 3!
-                        if constexpr (kMoEGUKB == 8 && kMoEWave == 64)
+                        const int kb_len = __builtin_amdgcn_readfirstlane(min(8, bpr - b0));
                         {
+                            const int slane = freshTid() & 63;
+                            const auto *sb = static_cast<const std::uint8_t *>(inv.scratch);
+                            const auto *mq8 = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[1]);
+                            const auto *msc = reinterpret_cast<const float *>(sb + inv.scratch_off[2]);
+                            const auto *msm = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[3]);
+                            const int total_m = rows * kb_len;
                             int4 p0_0{}, p1_0{}, p0_1{}, p1_1{};
                             float sc0 = 0.0f, sc1 = 0.0f;
                             std::int32_t sm0 = 0, sm1 = 0;
                             int kb0 = 0, r0i = 0, kb1 = 0, r1i = 0;
-                            const bool v0 = (lane < total_m);
-                            const bool v1 = (lane + 64 < total_m);
+                            const bool v0 = (slane < total_m);
+                            const bool v1 = (slane + 64 < total_m);
                             if (v0)
                             {
-                                kb0 = (kb_len == 8) ? (lane & 7) : (lane % kb_len);
-                                r0i = (kb_len == 8) ? (lane >> 3) : (lane / kb_len);
+                                kb0 = (kb_len == 8) ? (slane & 7) : (slane % kb_len);
+                                r0i = (kb_len == 8) ? (slane >> 3) : (slane / kb_len);
                                 const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r0i]) * bpr + (b0 + kb0);
                                 const int4 *ap = reinterpret_cast<const int4 *>(mq8 + alin * 32u);
                                 p0_0 = ap[0]; p1_0 = ap[1]; sc0 = msc[alin]; sm0 = msm[alin];
                             }
                             if (v1)
                             {
-                                const int i1 = lane + 64;
+                                const int i1 = slane + 64;
                                 kb1 = (kb_len == 8) ? (i1 & 7) : (i1 % kb_len);
                                 r1i = (kb_len == 8) ? (i1 >> 3) : (i1 / kb_len);
                                 const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r1i]) * bpr + (b0 + kb1);
@@ -2645,19 +2660,85 @@ namespace
                             }
                             if (v0)
                             {
-                                smem.moe.sA[wave][kb0][r0i][0] = p0_0;
-                                smem.moe.sA[wave][kb0][r0i][1] = p1_0;
+                                smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
+                                smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
                                 smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
                             }
                             if (v1)
                             {
-                                smem.moe.sA[wave][kb1][r1i][0] = p0_1;
-                                smem.moe.sA[wave][kb1][r1i][1] = p1_1;
+                                smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
+                                smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
                                 smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
                             }
                         }
-                        else
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                        #pragma unroll 1
+                        for (int kb = 0; kb < kb_len; ++kb)
                         {
+                            const int b = b0 + kb;
+                            int32_t w[8];
+                            float wf_sc = 0.0f, wf_mn = 0.0f;
+                            unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
+                            lin += N;
+                            if (owns && b + 1 < bpr)
+                                fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+
+                            staticFor<kMoETM / 2>([&](auto P) {
+                                constexpr int r0 = P.value * 2;
+                                if (rows > r0)
+                                {
+                                    const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
+                                    const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                    const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                    const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                    int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
+                                    int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
+                                    d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
+                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    if constexpr (GateUpCB == 19)
+                                    {
+                                        acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
+                                    }
+                                    else
+                                    {
+                                        acc[r0] = fmaf(m0.x, fmaf(wf_sc, static_cast<float>(d0), wf_mn * m0.y), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x, fmaf(wf_sc, static_cast<float>(d1), wf_mn * m1.y), acc[r0 + 1]);
+                                    }
+                                }
+                            });
+                        }
+                    }
+#endif
+                }
+                else
+                {
+#if !defined(__GFX9__)
+                    #pragma unroll 1
+                    for (int b0 = 0; b0 < bpr; b0 += kMoEGUKB)
+                    {
+                        const int kb_len = __builtin_amdgcn_readfirstlane(min(kMoEGUKB, bpr - b0));
+                        {
+                            const auto *sb = static_cast<const std::uint8_t *>(inv.scratch);
+                            const auto *mq8 = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[1]);
+                            const auto *msc = reinterpret_cast<const float *>(sb + inv.scratch_off[2]);
+                            const auto *msm = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[3]);
+                            const int total_m = rows * kb_len;
                             for (int idx = lane; idx < total_m; idx += kMoEWave)
                             {
                                 const int kb = (kb_len == kMoEGUKB) ? (idx % kMoEGUKB) : (idx % kb_len);
@@ -2673,64 +2754,60 @@ namespace
                                 smem.moe.sMeta[wave][kb][r] = make_float2(sc, static_cast<float>(sm));
                             }
                         }
+                        __syncwarp();
+
+                        #pragma unroll 1
+                        for (int kb = 0; kb < kb_len; ++kb)
+                        {
+                            const int b = b0 + kb;
+                            int32_t w[8];
+                            float wf_sc = 0.0f, wf_mn = 0.0f;
+                            unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
+                            lin += N;
+                            if (owns && b + 1 < bpr)
+                                fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+
+                            staticFor<kMoETM / 2>([&](auto P) {
+                                constexpr int r0 = P.value * 2;
+                                if (rows > r0)
+                                {
+                                    const int4 a00 = smem.moe.sA[wave][kb][r0][0];
+                                    const int4 a01 = smem.moe.sA[wave][kb][r0][1];
+                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const int4 a10 = smem.moe.sA[wave][kb][r0 + 1][0];
+                                    const int4 a11 = smem.moe.sA[wave][kb][r0 + 1][1];
+                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
+                                    int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
+                                    d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
+                                    if constexpr (GateUpCB == 19)
+                                    {
+                                        acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
+                                    }
+                                    else
+                                    {
+                                        acc[r0] = fmaf(m0.x, fmaf(wf_sc, static_cast<float>(d0), wf_mn * m0.y), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x, fmaf(wf_sc, static_cast<float>(d1), wf_mn * m1.y), acc[r0 + 1]);
+                                    }
+                                }
+                            });
+                        }
                     }
-#if defined(__GFX9__)
-                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-                    __syncwarp();
 #endif
-
-                    #pragma unroll 1
-                    for (int kb = 0; kb < kb_len; ++kb)
-                    {
-                        const int b = b0 + kb;
-                        int32_t w[8];
-                        float wf_sc = 0.0f, wf_mn = 0.0f;
-                        unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
-                        lin += N;
-                        if (owns && b + 1 < bpr)
-                            fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
-
-                        // 2-row interleaved v_dot4 -> 1 batched LDS wait per 16 v_dot4s (0B spills!)
-                        staticFor<kMoETM / 2>([&](auto P) {
-                            constexpr int r0 = P.value * 2;
-                            if (rows > r0)
-                            {
-                                const int4 a00 = smem.moe.sA[wave][kb][r0][0];
-                                const int4 a01 = smem.moe.sA[wave][kb][r0][1];
-                                const float2 m0 = smem.moe.sMeta[wave][kb][r0];
-                                const int4 a10 = smem.moe.sA[wave][kb][r0 + 1][0];
-                                const int4 a11 = smem.moe.sA[wave][kb][r0 + 1][1];
-                                const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
-                                int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
-                                int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
-                                d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
-                                d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
-                                d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0);
-                                d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
-                                d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0);
-                                d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
-                                d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0);
-                                d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
-                                d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0);
-                                d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
-                                d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0);
-                                d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
-                                d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
-                                d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                if constexpr (GateUpCB == 19)
-                                {
-                                    acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
-                                    acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
-                                }
-                                else
-                                {
-                                    acc[r0] = fmaf(m0.x, fmaf(wf_sc, static_cast<float>(d0), wf_mn * m0.y), acc[r0]);
-                                    acc[r0 + 1] = fmaf(m1.x, fmaf(wf_sc, static_cast<float>(d1), wf_mn * m1.y), acc[r0 + 1]);
-                                }
-                            }
-                        });
-                    }
                 }
 
                 if constexpr (kFusedHalfWave)
@@ -2740,8 +2817,10 @@ namespace
                     //   All 64 lanes stay active: lanes 0..31 quantize even rows, lanes 32..63 odd rows
                     //   -> 2x faster SwiGLU+Q8+A_sum and ~5,000 fewer I-cache instructions!
                     auto *sEx = reinterpret_cast<float (*)[16][32]>(smem.moe.sA[wave]);
-                    const int half = lane >> 5;
-                    const int l32 = lane & 31;
+                    const int el = freshTid() & 63;
+                    const int half = el >> 5;
+                    const int l32 = el & 31;
+                    const int ecol = nc * 32 + l32;
                     const int bpr_n = N >> 5;
                     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     staticFor<kMoETM>([&](auto R) {
@@ -2786,7 +2865,7 @@ namespace
                         const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
                         const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
                         if ((l32 & 3) == 0)
-                            *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + col) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
+                            *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
                         if (l32 == 0)
                         {
                             const std::size_t blk = slot * bpr_n + nc;
@@ -3205,6 +3284,78 @@ namespace
         const f32x4 zero_v{0.0f, 0.0f, 0.0f, 0.0f};
         const auto *rp4 = reinterpret_cast<const f32x4 *>(inv.route_partials);
         const std::size_t vh_sz = static_cast<std::size_t>(vh);
+
+        // Fast Wave64 10-wide burst NT fold when every (row, k) slot is locally owned (all_local):
+        // 64 float4s = 256 floats/chunk -> zero wasted threads on H=2560 (10 chunks/row), 760 GB/s on MI50!
+        const auto *ctrl_p9 = reinterpret_cast<const std::int32_t *>(
+            static_cast<const std::uint8_t *>(inv.scratch) + inv.scratch_off[0]);
+        const bool all_local = (!local_mask) || (__builtin_amdgcn_readfirstlane(ctrl_p9[3]) == live_rows * top_k);
+        if (top_k == 10 && all_local && (vh & 63) == 0)
+        {
+            const int chunks_per_row = vh >> 6;
+            const int live_tasks = live_rows * chunks_per_row;
+            const int total_tasks = total_rows * chunks_per_row;
+            const int wave = tid >> 6;
+            const int lane = tid & 63;
+            auto *sh4_all = reinterpret_cast<f32x4 *>(inv.shared_output);
+            auto *rt4_all = inv.routed_out ? reinterpret_cast<f32x4 *>(inv.routed_out) : nullptr;
+            auto *cb4_all = reinterpret_cast<f32x4 *>(inv.combined_out);
+
+            #pragma unroll 1
+            for (int task = static_cast<int>(blockIdx.x) * 4 + wave; task < total_tasks; task += static_cast<int>(gridDim.x) * 4)
+            {
+                const int row = task / chunks_per_row;
+                const int ch = task - row * chunks_per_row;
+                const std::size_t i = static_cast<std::size_t>(ch * 64 + lane);
+                const std::size_t row_off4 = static_cast<std::size_t>(row) * vh_sz + i;
+                if (task >= live_tasks)
+                {
+                    if (rt4_all)
+                    {
+                        __builtin_nontemporal_store(zero_v, &sh4_all[row_off4]);
+                        __builtin_nontemporal_store(zero_v, &rt4_all[row_off4]);
+                    }
+                    __builtin_nontemporal_store(zero_v, &cb4_all[row_off4]);
+                    continue;
+                }
+                const float gate = 1.0f / (1.0f + __expf(-shared_gate_sc[row]));
+                const std::size_t sb = static_cast<std::size_t>(row) * 10u;
+                auto add4 = [](f32x4 a, f32x4 b) __attribute__((always_inline)) -> f32x4 {
+                    return f32x4{
+                        device_fp32_contract::add(a[0], b[0]),
+                        device_fp32_contract::add(a[1], b[1]),
+                        device_fp32_contract::add(a[2], b[2]),
+                        device_fp32_contract::add(a[3], b[3])};
+                };
+                f32x4 rsum;
+                {
+                    const f32x4 v0 = __builtin_nontemporal_load(&rp4[(sb + 0u) * vh_sz + i]);
+                    const f32x4 v1 = __builtin_nontemporal_load(&rp4[(sb + 1u) * vh_sz + i]);
+                    const f32x4 v2 = __builtin_nontemporal_load(&rp4[(sb + 2u) * vh_sz + i]);
+                    const f32x4 v3 = __builtin_nontemporal_load(&rp4[(sb + 3u) * vh_sz + i]);
+                    const f32x4 v4 = __builtin_nontemporal_load(&rp4[(sb + 4u) * vh_sz + i]);
+                    rsum = add4(add4(add4(add4(v0, v1), v2), v3), v4);
+                }
+                {
+                    const f32x4 v5 = __builtin_nontemporal_load(&rp4[(sb + 5u) * vh_sz + i]);
+                    const f32x4 v6 = __builtin_nontemporal_load(&rp4[(sb + 6u) * vh_sz + i]);
+                    const f32x4 v7 = __builtin_nontemporal_load(&rp4[(sb + 7u) * vh_sz + i]);
+                    const f32x4 v8 = __builtin_nontemporal_load(&rp4[(sb + 8u) * vh_sz + i]);
+                    const f32x4 v9 = __builtin_nontemporal_load(&rp4[(sb + 9u) * vh_sz + i]);
+                    rsum = add4(add4(add4(add4(add4(rsum, v5), v6), v7), v8), v9);
+                }
+                const f32x4 sv = __builtin_nontemporal_load(&sh4_all[row_off4]);
+                if (rt4_all) __builtin_nontemporal_store(rsum, &rt4_all[row_off4]);
+                const f32x4 gated{
+                    device_fp32_contract::multiply(gate, sv[0]),
+                    device_fp32_contract::multiply(gate, sv[1]),
+                    device_fp32_contract::multiply(gate, sv[2]),
+                    device_fp32_contract::multiply(gate, sv[3])};
+                if (rt4_all) __builtin_nontemporal_store(gated, &sh4_all[row_off4]);
+                __builtin_nontemporal_store(add4(rsum, gated), &cb4_all[row_off4]);
+            }
+            return;
+        }
 
         #pragma unroll 1
         for (int row = static_cast<int>(blockIdx.x); row < total_rows; row += static_cast<int>(gridDim.x))
