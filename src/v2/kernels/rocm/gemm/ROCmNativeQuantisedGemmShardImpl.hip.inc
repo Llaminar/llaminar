@@ -2977,184 +2977,9 @@ void native_quantised_gemm_skinny_splitk_kernel(
  * Each CTA owns one (N_tile x M_tile) output tile over one canonical `serial_m1_kblocks`
  * partition and writes its partial tile into workspace `Part` (with optional M-chunking
  * so arbitrarily large M fits in existing TEMP_C_FP32 without extra workspace bytes).
- * Preserves 0B spills and exact serial-M1 bit equivalence across all M/N/K shapes.
+ * Using MB=2 launch bounds with full 8x inner-loop unrolling lets LLVM allocate 79 VGPRs
+ * with 0B spills on gfx906, achieving 3 CTAs/CU (12 waves/CU) at BPT=2.
  */
-/**
- * @brief Exact-parity wave-swizzled 64x64 MB=3 Q8_0 Global Split-K prefill GEMM.
- *
- * Host dispatch pre-offsets `d_A_int8` and `d_scales_A_blockwise` by `m_row_offset`
- * so the inner loop holds zero chunk-offset VGPRs and stays at 79 VGPRs / 0B spills
- * at MB=3 (3 CTAs/CU = 12 waves/CU on gfx906) with full 8x inner-loop unrolling.
- */
-template <int MB>
-#if defined(__GFX9__)
-__global__ __launch_bounds__(256, MB)
-#else
-__global__ __launch_bounds__(256, MB > 2 ? 2 : MB)
-#endif
-void native_quantised_q8_gsk_64x64_kernel(
-    const int8_t*   __restrict__ d_A_int8,
-    const uint8_t*  __restrict__ d_payload,
-    const uint16_t* __restrict__ d_block_scales,
-    const float*    __restrict__ d_scales_A_blockwise,
-    float*          __restrict__ d_partials,
-    int M_chunk,
-    int m_row_offset,
-    int N,
-    int K,
-    int serial_m1_kblocks,
-    const int*      __restrict__ d_live_rows)
-{
-    constexpr int NT = 64, MT = 64;
-    const int eff_M = __builtin_amdgcn_readfirstlane(
-        d_live_rows ? min(M_chunk, max(0, *d_live_rows - m_row_offset)) : M_chunk);
-    const int n_block = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x) * NT);
-    const int m_block = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.y) * MT);
-    const int part = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.z));
-    if (m_block >= eff_M || n_block >= N) return;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    int m_base = (tid & 15) * 4;
-    int n_base = (tid >> 4) * 4;
-#if defined(__GFX9__)
-    {
-        const int wave = tid >> 6;
-        const int lane = tid & 63;
-        n_base = ((wave & 1) * 8 + (lane & 7)) * 4;
-        m_base = ((wave >> 1) * 8 + (lane >> 3)) * 4;
-    }
-#endif
-    const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
-    const int bpp = __builtin_amdgcn_readfirstlane((bpr + serial_m1_kblocks - 1) / serial_m1_kblocks);
-    const int b0 = __builtin_amdgcn_readfirstlane(part * bpp);
-    const int b1 = __builtin_amdgcn_readfirstlane(min(b0 + bpp, bpr));
-    if (b0 >= b1) return;
-
-    __shared__ __align__(16) int32_t sA[2][8][MT + 4];
-    __shared__ __align__(16) int32_t sB[2][8][NT + 4];
-    __shared__ __align__(16) float sAs[2][MT];
-    __shared__ __align__(16) float sBs[2][NT];
-
-    const bool mFull = (m_block + MT <= eff_M);
-    const bool nFull = (n_block + NT <= N);
-    const bool isB = (__builtin_amdgcn_readfirstlane(tid >= 128) != 0);
-    const int sub = tid & 127, idx64 = sub >> 1, half4 = sub & 1;
-    const uint32_t st_off = static_cast<uint32_t>(half4 * 4 * (MT + 4) + idx64);
-    const int g_idx = (isB ? n_block : m_block) + idx64;
-    const bool in_bounds = isB ? (nFull || g_idx < N) : (mFull || g_idx < eff_M);
-    const int safe_g = in_bounds ? g_idx : 0;
-    const uint8_t* ptr_vec = isB
-        ? (d_payload + (static_cast<size_t>(b0) * N + safe_g) * 32u + static_cast<size_t>(half4) * 16u)
-        : (reinterpret_cast<const uint8_t*>(d_A_int8) + static_cast<size_t>(safe_g) * K +
-           static_cast<size_t>(b0) * 32u + static_cast<size_t>(half4) * 16u);
-    const uint32_t stride_vec = isB ? (static_cast<uint32_t>(N) * 32u) : 32u;
-
-    uint4 pref{};
-    uint32_t pref_sc = 0u;
-    auto issue = [&](int blk) __attribute__((always_inline)) {
-        if (in_bounds)
-        {
-            pref = *reinterpret_cast<const uint4*>(ptr_vec);
-            ptr_vec += stride_vec;
-            if (st_off < 64u)
-            {
-                if (isB)
-                    pref_sc = static_cast<uint32_t>(d_block_scales[static_cast<size_t>(blk) * N + safe_g]);
-                else
-                    pref_sc = __float_as_uint(d_scales_A_blockwise[static_cast<size_t>(safe_g) * bpr + blk]);
-            }
-        }
-        else
-        {
-            pref = make_uint4(0u, 0u, 0u, 0u);
-            pref_sc = 0u;
-        }
-    };
-    auto stage = [&](int buf) __attribute__((always_inline)) {
-        int32_t* dst = (isB ? &sB[buf][0][0] : &sA[buf][0][0]) + st_off;
-        dst[0 * (MT + 4)] = static_cast<int32_t>(pref.x);
-        dst[1 * (MT + 4)] = static_cast<int32_t>(pref.y);
-        dst[2 * (MT + 4)] = static_cast<int32_t>(pref.z);
-        dst[3 * (MT + 4)] = static_cast<int32_t>(pref.w);
-        if (st_off < 64u)
-        {
-            if (!isB)
-                sAs[buf][st_off] = __uint_as_float(pref_sc);
-            else
-                sBs[buf][st_off] = __half2float(__ushort_as_half(static_cast<uint16_t>(pref_sc)));
-        }
-    };
-
-    float acc[4][4]{};
-    issue(b0);
-    stage(0);
-    __syncthreads();
-    int cur = 0;
-
-    #pragma clang loop unroll(disable)
-    for (int blk = b0; blk < b1; ++blk)
-    {
-        const bool hasNext = (blk + 1 < b1);
-        if (hasNext)
-            issue(blk + 1);
-        int32_t d[4][4];
-        #pragma unroll
-        for (int g = 0; g < 8; ++g)
-        {
-            const int4 av = *reinterpret_cast<const int4*>(&sA[cur][g][m_base]);
-            const int4 bv = *reinterpret_cast<const int4*>(&sB[cur][g][n_base]);
-            const int32_t a4[4] = {av.x, av.y, av.z, av.w};
-            const int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    d[i][j] = (g == 0)
-                        ? ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
-                        : ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
-        }
-        const float4 bs4 = *reinterpret_cast<const float4*>(&sBs[cur][n_base]);
-        const float bs[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-        {
-            const float asi = sAs[cur][m_base + i];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                acc[i][j] = rocm_native_quantised_commit_single_scale_block(
-                    acc[i][j], d[i][j], bs[j], asi);
-        }
-        if (hasNext)
-        {
-            cur ^= 1;
-            stage(cur);
-            __syncthreads();
-        }
-    }
-
-    float* dst = d_partials + static_cast<size_t>(part) * static_cast<size_t>(M_chunk) * static_cast<size_t>(N);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-    {
-        const int gm = m_block + m_base + i;
-        if (mFull || gm < eff_M)
-        {
-            if (nFull)
-            {
-                *reinterpret_cast<float4*>(dst + static_cast<size_t>(gm) * N + n_block + n_base) =
-                    make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-            }
-            else
-            {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    if (n_block + n_base + j < N)
-                        dst[static_cast<size_t>(gm) * N + n_block + n_base + j] = acc[i][j];
-            }
-        }
-    }
-}
-
 template <int NT, int MT, int BLOCK, int BPT, int MB>
 #if defined(__GFX9__)
 __global__ __launch_bounds__(BLOCK, MB)
@@ -3178,10 +3003,10 @@ void native_quantised_q8_gsk_kernel(
     constexpr int RPT = 4;
     constexpr int CPT = 4;
     constexpr int TM = MT / RPT;
-    const int eff_M = d_live_rows ? min(M_total, max(0, *d_live_rows)) : M_total;
-    const int chunk_end = min(m_row_offset + M_chunk, eff_M);
-    const int n_block = static_cast<int>(blockIdx.x) * NT;
-    const int m_block = m_row_offset + static_cast<int>(blockIdx.y) * MT;
+    const int eff_M = __builtin_amdgcn_readfirstlane(d_live_rows ? min(M_total, max(0, *d_live_rows)) : M_total);
+    const int chunk_end = __builtin_amdgcn_readfirstlane(min(m_row_offset + M_chunk, eff_M));
+    const int n_block = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x) * NT);
+    const int m_block = __builtin_amdgcn_readfirstlane(m_row_offset + static_cast<int>(blockIdx.y) * MT);
     if (m_block >= chunk_end || n_block >= N) return;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -3191,8 +3016,8 @@ void native_quantised_q8_gsk_kernel(
 #if defined(__GFX9__)
         if constexpr (NT == 64 && MT == 64 && BLOCK == 256)
         {
-            mb = (((tid >> 6) & 1) * 8 + (tid & 7)) * RPT;
-            nb = ((tid >> 7) * 8 + ((tid & 63) >> 3)) * CPT;
+            nb = (((tid >> 6) & 1) * 8 + (tid & 7)) * CPT;
+            mb = ((tid >> 7) * 8 + ((tid & 63) >> 3)) * RPT;
         }
         else if constexpr (NT == 64 && MT == 32 && BLOCK == 128)
         {
@@ -3204,10 +3029,10 @@ void native_quantised_q8_gsk_kernel(
     }();
     auto get_m_base = [&]() __attribute__((always_inline)) { return mn_packed >> 8; };
     auto get_n_base = [&]() __attribute__((always_inline)) { return mn_packed & 0xFF; };
-    const int bpr = K >> 5;
-    const int bpp = (bpr + serial_m1_kblocks - 1) / serial_m1_kblocks;
-    const int b0 = static_cast<int>(blockIdx.z) * bpp;
-    const int b1 = min(b0 + bpp, bpr);
+    const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
+    const int bpp = __builtin_amdgcn_readfirstlane((bpr + serial_m1_kblocks - 1) / serial_m1_kblocks);
+    const int b0 = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.z) * bpp);
+    const int b1 = __builtin_amdgcn_readfirstlane(min(b0 + bpp, bpr));
     if (b0 >= b1) return;
 
     __shared__ __align__(16) int32_t sA[2][BPT * 8][MT + 4];
@@ -3454,6 +3279,8 @@ void native_quantised_q8_gsk_kernel(
                     }
                 }
             }
+            const float4 bs4 = *reinterpret_cast<const float4*>(&sBs[cur][s][get_n_base()]);
+            const float bs[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
             #pragma unroll
             for (int i = 0; i < 4; ++i)
             {
@@ -3461,9 +3288,8 @@ void native_quantised_q8_gsk_kernel(
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                 {
-                    const float bs_j = sBs[cur][s][get_n_base() + j];
                     acc[i][j] = rocm_native_quantised_commit_single_scale_block(
-                        acc[i][j], d[i][j], bs_j, as_i);
+                        acc[i][j], d[i][j], bs[j], as_i);
                 }
             }
         }
@@ -3570,13 +3396,13 @@ void native_quantised_q8_direct_kernel(
     {
         const int wave = tid >> 6;
         const int lane = tid & 63;
-        m_base = (lane & 7) * RPT;
-        n_base = (wave * 8 + (lane >> 3)) * CPT;
+        n_base = (wave * 8 + (lane & 7)) * CPT;
+        m_base = (lane >> 3) * RPT;
     }
     else if constexpr (NT == 32 && MT == 32 && BLOCK == 64)
     {
-        m_base = (tid & 7) * RPT;
-        n_base = (tid >> 3) * CPT;
+        n_base = (tid & 7) * CPT;
+        m_base = (tid >> 3) * RPT;
     }
 #endif
     const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
@@ -4899,16 +4725,16 @@ static bool launch_native_quantised_gemm(
                     const dim3 block(gsk_block, 1, 1);
                     const void* function = use_mt64
                         ? reinterpret_cast<const void*>(HIP_KERNEL_NAME(
-                              native_quantised_q8_gsk_64x64_kernel<3>))
+                              native_quantised_q8_gsk_kernel<64, 64, 256, 2, 2>))
                         : reinterpret_cast<const void*>(HIP_KERNEL_NAME(
                               native_quantised_q8_gsk_kernel<64, 32, 128, 2, 4>));
                     clear_launch_error();
                     if (use_mt64)
                     {
-                        native_quantised_q8_gsk_64x64_kernel<3>
+                        native_quantised_q8_gsk_kernel<64, 64, 256, 2, 2>
                             <<<grid, block, 0, hip_stream>>>(
                                 d_A_int8, d_payload, d_block_scales, d_scales_A_blockwise,
-                                d_output, M, 0, N, K, 1, d_live_rows);
+                                d_output, M, 0, M, N, K, 1, d_live_rows);
                     }
                     else
                     {
@@ -4942,6 +4768,23 @@ static bool launch_native_quantised_gemm(
                     return complete_launch(
                         llaminar2::rocm::VNNIPrefillProducer::NativeCooperative,
                         "q8_dir_n64_m64_b1_mb3", 64, 64, 3, 1, /*full_tiles=*/false, function, 0, 256);
+                }
+                if (M >= 192 && K >= 1024 && actual_parts >= 2 && N >= 1024 && N < 2560)
+                {
+                    // Mid-N wide projections (e.g. GDN_Z N=1536, M=512): MT=32 yields 384 CTAs vs
+                    // 192 for MT=64, eliminating the 40% CU tail-wave imbalance on 60-CU MI50 (~1.22x).
+                    const dim3 grid((N + 63) / 64, (M + 31) / 32, 1);
+                    const dim3 block(128, 1, 1);
+                    const void* function = reinterpret_cast<const void*>(HIP_KERNEL_NAME(
+                        native_quantised_q8_direct_kernel<64, 32, 128, 2, 4>));
+                    clear_launch_error();
+                    native_quantised_q8_direct_kernel<64, 32, 128, 2, 4>
+                        <<<grid, block, 0, hip_stream>>>(
+                            d_A_int8, d_payload, d_block_scales, d_scales_A_blockwise,
+                            d_output, M, N, K, serial_m1_kblocks, d_live_rows);
+                    return complete_launch(
+                        llaminar2::rocm::VNNIPrefillProducer::NativeCooperative,
+                        "q8_dir_n64_m32", 64, 32, 4, 2, /*full_tiles=*/false, function, 0, 128);
                 }
                 if (M >= 192 && K >= 1024 && actual_parts >= 2 && N >= 1536 && dir_tiles_64 >= 3 * cus)
                 {
@@ -5023,7 +4866,7 @@ static bool launch_native_quantised_gemm(
                         const int gsk_mb = use_mt64 ? 3 : 4;
                         const void* function = use_mt64
                             ? reinterpret_cast<const void*>(HIP_KERNEL_NAME(
-                                  native_quantised_q8_gsk_64x64_kernel<3>))
+                                  native_quantised_q8_gsk_kernel<64, 64, 256, 2, 2>))
                             : reinterpret_cast<const void*>(HIP_KERNEL_NAME(
                                   native_quantised_q8_gsk_kernel<64, 32, 128, 2, 4>));
                         clear_launch_error();
@@ -5034,12 +4877,10 @@ static bool launch_native_quantised_gemm(
                             const dim3 block(gsk_block, 1, 1);
                             if (use_mt64)
                             {
-                                native_quantised_q8_gsk_64x64_kernel<3>
+                                native_quantised_q8_gsk_kernel<64, 64, 256, 2, 2>
                                     <<<grid, block, 0, hip_stream>>>(
-                                        d_A_int8 + static_cast<size_t>(m_off) * static_cast<size_t>(K),
-                                        d_payload, d_block_scales,
-                                        d_scales_A_blockwise + static_cast<size_t>(m_off) * static_cast<size_t>(bpr),
-                                        d_gsk_partials, m_cur, m_off, N, K,
+                                        d_A_int8, d_payload, d_block_scales, d_scales_A_blockwise,
+                                        d_gsk_partials, M, m_off, m_cur, N, K,
                                         serial_m1_kblocks, d_live_rows);
                             }
                             else

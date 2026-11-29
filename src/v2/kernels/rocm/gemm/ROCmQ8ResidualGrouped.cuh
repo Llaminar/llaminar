@@ -232,9 +232,22 @@ void projectGrouped(GPUQ8ResidualCorrectionArgs a) {
    const auto mr = rowBase + static_cast<std::uint64_t>(localRow + row);
    if (mr < static_cast<std::uint64_t>(live)) {
     if (vec2Store) {
-     *reinterpret_cast<float2 *>(a.output + mr * a.weights.n + columnBase + localColumn) = make_float2(
-      device_fp32_contract::add(sum0[row][0], sum1[row][0]),
-      device_fp32_contract::add(sum0[row][1], sum1[row][1]));
+     const float v0 = device_fp32_contract::add(sum0[row][0], sum1[row][0]);
+     const float v1 = device_fp32_contract::add(sum0[row][1], sum1[row][1]);
+#if defined(__GFX9__)
+     if constexpr (Coalesced) {
+      // Bypass MI50 L2 on streaming 20+ MB HC_Up output writes so the 3.28 MB Q8 weight
+      // matrix stays L2-resident across row tiles without RFO write-allocate traffic.
+      using f32x2 = float __attribute__((ext_vector_type(2)));
+      __builtin_nontemporal_store(
+          f32x2{v0, v1},
+          reinterpret_cast<f32x2 *>(a.output + mr * a.weights.n + columnBase + localColumn));
+     } else {
+      *reinterpret_cast<float2 *>(a.output + mr * a.weights.n + columnBase + localColumn) = make_float2(v0, v1);
+     }
+#else
+     *reinterpret_cast<float2 *>(a.output + mr * a.weights.n + columnBase + localColumn) = make_float2(v0, v1);
+#endif
     } else {
 #pragma unroll
      for (int column = 0; column < 2; ++column) {
