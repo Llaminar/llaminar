@@ -190,8 +190,14 @@ namespace llaminar2::test
                 // headroom for the model's own geometry on fixture models.
                 tiers.pool_cap_bytes = 1024ull * 1024ull * 1024ull;
                 tiers.disk_enabled = true;
-                tiers.disk_cap_bytes = 16ull * 1024ull * 1024ull;
-                tiers.disk_journal_membership = 256;
+                tiers.disk_cap_bytes = 64ull * 1024ull * 1024ull;
+                // The journal membership must seat the geometry's typed
+                // extent need (pool frames + 4) for the REAL model geometry
+                // under this pool cap — the unit fixtures compute it from
+                // the plan; here a generous upper bound is admitted as the
+                // typed metadata cap (the first x86 run proved 256 is far
+                // below the ~120K-frame geometry).
+                tiers.disk_journal_membership = 1u << 18;
                 char dir[] = "/tmp/llaminar-cb-pooled-kv-XXXXXX";
                 ASSERT_NE(::mkdtemp(dir), nullptr);
                 tiers.disk_dir = dir;
