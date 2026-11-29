@@ -63,7 +63,8 @@ KVStorageFormat formatFromCode(std::uint32_t code)
 }
 } // namespace
 
-PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view)
+PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view,
+    int canonical_page_tokens)
 {
     PagedKVArchiveMeta meta{
         .family = KVCacheFamily::AttentionOnly,
@@ -78,7 +79,12 @@ PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view)
     };
     if (view.pages().empty())
         return PagedKVArchive(meta, {});
-    meta.page_tokens = view.pages().front().rows();
+    // The canonical page size is the AUTHORITY's page size (never the first
+    // page's row count — a prompt shorter than one page would record its own
+    // length and refuse on the next import, Fable §I). The supplied value is
+    // validated against the actual rows; a mismatch is a provenance refusal.
+    meta.page_tokens = canonical_page_tokens > 0 ? canonical_page_tokens
+        : view.pages().front().rows();
     const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
         meta.heads, meta.dimension, "fp32", DeviceId::cpu());
     const auto stride = layout.pagePayload(1).totalBytes();

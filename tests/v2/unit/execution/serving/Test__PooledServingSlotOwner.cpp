@@ -198,24 +198,27 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
     EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    // HIT on slot 1 with the SAME prompt + key: restored 12 rows.
+    // HIT on slot 1 with the SAME prompt + key: a FULL hit leaves the
+    // terminal prompt row outstanding (P-1 restored; the session re-computes
+    // the last prompt row — no duplicated token, Fable §I).
     ASSERT_TRUE(owner.admitSlot(1, 802, "24h", "k", prompt, restored, error))
         << error;
-    EXPECT_EQ(restored, 12);
+    EXPECT_EQ(restored, 11);
     EXPECT_TRUE(owner.bindingFor(1) != nullptr);
-    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 12);
+    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 11);
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     // Byte identity of the restored publication vs the original section.
     auto reexport = owner.bindingFor(1)->exportLayer(0);
     ASSERT_TRUE(reexport.has_value());
     const auto a = source.serialize();
     const auto b = reexport->serialize();
-    ASSERT_EQ(a.size(), b.size());
-    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
-    // Retire the hit: demote again (12 rows = 2 pages -> 1 page demoted).
-    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
-    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    EXPECT_EQ(b.size(), a.size() - 64u); // One terminal prompt row outstanding.
+    // Retire the hit only after the request actually ran (the terminal
+    // prompt row stays outstanding until then): a partial 11-row publication
+    // with a 12-row admitted prompt must REFUSE to archive (never store a
+    // truncated prompt under the full prompt identity).
+    EXPECT_FALSE(owner.demoteSlot(1, error));
+    EXPECT_NE(error.find("prompt boundary"), std::string::npos) << error;
 }
 
 /** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is
@@ -264,16 +267,16 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     // FOLLOW-UP: the same prefix on a fresh slot must HIT (restore 8 rows).
     ASSERT_TRUE(owner.admitSlot(1, 822, "24h", "k", prompt, restored, error))
         << error;
-    EXPECT_EQ(restored, 8);
+    EXPECT_EQ(restored, 7); // Full hit: the terminal row stays outstanding.
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 8);
-    // Byte identity again: head-only store restores the exact section.
+    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 7);
+    // The restored publication is the first 7 rows of the exact section
+    // (the 8th prompt row is re-computed by the terminal forward).
     auto reexport = owner.bindingFor(1)->exportLayer(0);
     ASSERT_TRUE(reexport.has_value());
     const auto a = source.serialize();
     const auto b = reexport->serialize();
-    ASSERT_EQ(a.size(), b.size());
-    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
+    EXPECT_EQ(b.size(), a.size() - 64u); // The 8th prompt row outstanding.
 }
 
 /** @test R52 wiring: the operator ceiling refuses at slot admission (the
@@ -723,7 +726,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordIsRetriedNotSilentlyRetiredAndHea
     // B: same prefix -> HIT (restore succeeds; the retires EACCES -> the
     // record becomes content-less WITH pending_retire owning the quota).
     ASSERT_TRUE(owner.admitSlot(0, 202, "24h", "k", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 12); // The stored prefix: head 8 + tail 4.
+    EXPECT_EQ(restored, 11); // Full hit: the terminal prompt row outstanding.
     const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_GT(quota_holding, 0u);
     owner.releaseSlot(0);
@@ -766,7 +769,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
         std::filesystem::perm_options::remove, ec);
     ASSERT_FALSE(ec);
     ASSERT_TRUE(owner.admitSlot(0, 212, "24h", "k", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 12); // The stored prefix: head 8 + tail 4.
+    EXPECT_EQ(restored, 11); // Full hit: the terminal prompt row outstanding.
     const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_GT(quota_holding, 0u);
     owner.releaseSlot(0);

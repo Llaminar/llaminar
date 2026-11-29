@@ -40,7 +40,8 @@ class PagedKVArchive final
 {
 public:
     /** @brief Build from an exact view; payload is copied out of retained pages once. */
-    static PagedKVArchive fromView(const CPUFP32PagedKVView &view);
+    static PagedKVArchive fromView(const CPUFP32PagedKVView &view,
+                                   int canonical_page_tokens = 0);
     /** @brief Parse a previously serialized section; verifies geometry before copy. */
     static PagedKVArchive parse(std::span<const std::byte> bytes);
     /** @brief Serialize with a fixed layout header, provenance and exact native payload. */

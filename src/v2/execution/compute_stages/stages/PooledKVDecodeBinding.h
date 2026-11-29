@@ -773,7 +773,7 @@ public:
     {
         const auto *prior = priorFor(layer);
         if (!prior) return std::nullopt;
-        return PagedKVArchive::fromView(prior->snapshot.view());
+        return PagedKVArchive::fromView(prior->snapshot.view(), page_tokens_);
     }
 
     /**
@@ -803,7 +803,7 @@ public:
         // -> re-materialized private pages through attachArchivedPrefix, so a
         // mid-page clip never exposes a partially-visible page to the kernel.
         auto clipped = prior->snapshot.view().prefix(static_cast<std::size_t>(rows));
-        auto archive = PagedKVArchive::fromView(clipped);
+        auto archive = PagedKVArchive::fromView(clipped, page_tokens_);
         if (archive.empty()) return false;
         const auto pages_needed =
             (static_cast<std::size_t>(rows) + static_cast<std::size_t>(page_tokens_) - 1) /
@@ -916,7 +916,7 @@ public:
             if (rows == current)
                 continue; // No-op layer: keep the existing bank untouched.
             auto clipped = prior->snapshot.view().prefix(static_cast<std::size_t>(rows));
-            auto archive = PagedKVArchive::fromView(clipped);
+            auto archive = PagedKVArchive::fromView(clipped, page_tokens_);
             if (archive.empty()) return false;
             auto update = reservation_
                 ? table_->tryBeginReserved(*reservation_)

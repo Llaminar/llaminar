@@ -138,7 +138,24 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             return false;
         }
         identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
+        // Fable §I (aligned duplicate): a FULL hit restored P rows (the whole
+        // prompt boundary); the session must consume only P-1 — its terminal
+        // prefill writes the LAST prompt row at position P-1 — otherwise the
+        // last prompt token appears twice and the first decision is one
+        // position late (never equal to cold). Truncate the restored binding
+        // to P-1 rows (atomic, all-or-none) and report P-1 restored.
         restored_tokens = binding->nextPosition();
+        if (restored_tokens > 0 &&
+            restored_tokens == static_cast<int>(prompt.size()))
+        {
+            if (!binding->truncateAllLayers(restored_tokens - 1))
+            {
+                error = "pooled full-hit restore cannot seat the terminal prompt row";
+                bindings_[static_cast<std::size_t>(slot)].reset();
+                return false;
+            }
+            --restored_tokens;
+        }
         if (observation)
         {
             observation->hit = true;

@@ -259,8 +259,9 @@ namespace llaminar2::test
             EXPECT_EQ(outcomes[1].cached_prompt_tokens, 0);
             EXPECT_EQ(outcomes[1].pooled_source_tier, "");
             EXPECT_TRUE(outcomes[2].pooled_hit);
-            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 64)
-                << "the same 64-row prompt must be fully restored from the pooled store";
+            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 63)
+                << "the full 64-row prompt hit restores 63 rows (the terminal "
+                   "prompt row is recomputed — never a duplicated token)";
             EXPECT_EQ(outcomes[2].pooled_source_tier, "disk");
             EXPECT_FALSE(outcomes[2].tokens.empty());
             EXPECT_EQ(outcomes[2].finish, ServingFinishReason::Stop);
