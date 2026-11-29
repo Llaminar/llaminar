@@ -205,14 +205,20 @@ namespace llaminar2
     {
     public:
         /** @brief Max prompt tokens one entering request adds per shared step. */
+        // R55d (review-sealed geometry): the per-request prefill compute chunk
+        // is a TYPED CONFIGURABLE token count (default 64 = page 8 * 8), not a
+        // kernel constant; the resolved value comes from the canonical config.
         static constexpr int kPrefillChunk = 64;
+        int chunk_tokens_ = kPrefillChunk;
 
         /**
          * @param rows Row executor; must outlive the session.
          * @param context Admitted context (tokens per slot).
          * @param vocab Logits per decision.
          */
-        ServingSession(IServingRowExecutor &rows, int context, int vocab);
+        ServingSession(IServingRowExecutor &rows, int context, int vocab,
+                       int chunk_tokens = kPrefillChunk);
+        int chunkTokens() const noexcept { return chunk_tokens_; }
 
         /**
          * @brief Open with @p capacity resident slots (all reset).

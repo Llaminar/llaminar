@@ -12,8 +12,9 @@
 
 namespace llaminar2
 {
-    ServingSession::ServingSession(IServingRowExecutor &rows, int context, int vocab)
-        : executor_(rows), context_(context), vocab_(vocab)
+    ServingSession::ServingSession(IServingRowExecutor &rows, int context, int vocab,
+                                   int chunk_tokens)
+        : executor_(rows), context_(context), vocab_(vocab), chunk_tokens_(chunk_tokens)
     {
     }
 
@@ -538,7 +539,8 @@ namespace llaminar2
                 if (!prefill_work.empty())
                     continue; // a later request's chunk waits for a following step
                 const std::size_t chunk =
-                    std::min<std::size_t>(kPrefillChunk, row.request.prompt.size() - row.prompt_consumed);
+                    std::min<std::size_t>(static_cast<std::size_t>(chunk_tokens_),
+                        row.request.prompt.size() - row.prompt_consumed);
                 prefill_work.push_back(
                     {r, std::vector<int>(
                             row.request.prompt.begin() + static_cast<std::ptrdiff_t>(row.prompt_consumed),

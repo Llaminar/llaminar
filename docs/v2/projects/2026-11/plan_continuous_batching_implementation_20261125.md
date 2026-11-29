@@ -70,18 +70,20 @@ numeric default changes beyond those additions.
 The owner did **not** choose numeric RAM/disk capacities, page sizes, staging
 counts, worker counts, watermarks, retention-class durations or defaults, or a
 universal disk directory.
-"2,048 tokens" is an operator-preferred DEPLOYMENT COMPARISON POINT, not a
-universal default (review-sealed wording): record the actual vLLM setting and
-unit before comparison (physical block size vs per-request chunk vs
-scheduler-wide batched-token budget are NOT interchangeable); compare equal and
-aligned multi-page configurations at equal useful capacity; qualify numerical
-parity, peak physical bytes, useful throughput and queue-inclusive TTFT /
-active-decode tail latency before selecting defaults. Controls stay 16/16 vs
-16/64 (page/chunk); the 2,048 point is a separate comparison with the
-deployment unit recorded first. No new execution mode. The emitted geometry is
-verified at runtime after parameterization (single-source probe + assertion
-that the emitted pair equals the configured pair) so an A/B is measured on what
-actually ran. P0 must map the
+2,048 tokens is the operator-preferred LONG-PREFILL comparison point, not a
+physical KV page size or a universal default; the October 28–29 PCAI Vision-Exp
+evaluation tested a 2,048-token long-prefill cap and left it OFF by default;
+llama-benchy's `--pp 2048` is a prompt workload size; the PCAI engine research
+records a 256-token KV block and a 4,096-token scheduler-wide batched-token
+budget; do not equate either a scheduler budget or a benchmark prompt with a
+fixed per-request compute chunk. The emitted geometry is verified at runtime
+after parameterization (single-source probe + assertion that the emitted pair
+equals the configured pair) so an A/B is measured on what actually ran. Compare
+equal and aligned multi-page configurations at equal useful capacity; qualify
+numerical parity, peak physical bytes, useful throughput and queue-inclusive
+TTFT / active-decode tail latency before selecting defaults. Controls stay
+16/16 vs 16/64 (page/chunk); the 2,048 point is a separate comparison.
+No new execution mode. P0 must map the
 existing canonical configuration into the new typed intents and explicitly
 resolve any proposed default change. Do not invent a new public option table or
 silently reinterpret a prefix-only VRAM cap as the entire live KV pool cap.
