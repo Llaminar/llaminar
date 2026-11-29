@@ -73,40 +73,6 @@ jobs:
             network=host
             image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
           cache-binary: false
-      - name: MPI launcher environment and timing diagnostic
-        shell: bash
-        run: |
-          set +e
-          echo "### $(date -uIs) $(uname -a)"
-          echo "--- runner identity ---"
-          echo "runner=$RUNNER_NAME machine=$RUNNER_MACHINE_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
-          nproc; grep -E "Cpus_allowed_list|MemTotal|MemAvailable" /proc/self/status
-          lscpu 2>/dev/null | grep -E "^(Socket|Core|Thread|NUMA node|CPU\(s\)|Model name)" | head -10
-          echo "--- MPI tooling ---"
-          command -v mpirun mpicc 2>/dev/null
-          mpirun --version 2>&1 | head -3
-          dpkg -l 2>/dev/null | grep -iE "openmpi|libmpi" | head -6
-          echo "--- env relevant to MPI ---"
-          env | grep -E "^(OMP|OMPI_|PMIX_|PRTE_|MPI|HWLOC|LD_LIBRARY_PATH|TMPDIR)" | sort | head -40
-          echo "--- bare launcher timing (3 runs, mpirun -np 2 true) ---"
-          for i in 1 2 3; do
-            s=$(date +%s%N); mpirun -np 2 true; rc=$?; e=$(date +%s%N)
-            echo "run$i rc=$rc wall_ms=$(( (e-s)/1000000 ))"
-          done
-          echo "--- mpirun -np 2 with OMP_NUM_THREADS=16 ---"
-          for i in 1 2 3; do
-            s=$(date +%s%N); OMP_NUM_THREADS=16 mpirun -np 2 true; rc=$?; e=$(date +%s%N)
-            echo "run$i rc=$rc wall_ms=$(( (e-s)/1000000 ))"
-          done
-          echo "--- mpirun to a temp session dir (orteprt/tmpdir behavior) ---"
-          TD=$(mktemp -d)
-          for i in 1 2; do
-            s=$(date +%s%N); OMPI_MCA_orte_tmpdir_base=$TD mpirun -np 2 true; rc=$?; e=$(date +%s%N)
-            echo "run$i rc=$rc wall_ms=$(( (e-s)/1000000 ))"
-          done
-          echo "--- /dev/shm and tmpfs sizes ---"
-          df -h /dev/shm /tmp 2>/dev/null | tail -3
-          echo "### MPI diagnostic complete $(date -uIs)"
       - uses: ./.github/actions/cache-develop-toolchain
         with:
           cpu-isa: ${{ matrix.cpu_isa }}
