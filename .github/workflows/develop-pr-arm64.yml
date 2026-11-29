@@ -173,10 +173,15 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes"
           cat > "$RUNNER_TEMP/arm-envelope.Dockerfile" <<'EOF'
-          FROM toolchain
+          FROM toolchain AS proofs
           COPY . /envelope-source
           WORKDIR /envelope-source
-          ENTRYPOINT ["python3", "scripts/ci/arm_envelope_checks.py", "/envelope-source", "/evidence"]
+          ARG ARM_ENVELOPE_MANIFEST_SHA256
+          # Export failed-attempt evidence too; the host enforces this exact status.
+          RUN python3 scripts/ci/arm_envelope_checks.py /envelope-source /evidence; \
+              status=$?; printf '%s\n' "$status" > /evidence/exit-code
+          FROM scratch AS evidence
+          COPY --from=proofs /evidence/ /
           EOF
           # This immutable git archive is already the complete admitted context.
           # Override root .dockerignore so COPY cannot silently omit manifest files.
@@ -193,12 +198,17 @@ jobs:
           manifest_sha=$(sha256sum "$context/arm-envelope-manifest.json" | cut -d' ' -f1)
           cp "$context/arm-envelope-manifest.json" "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/"
           cp "$RUNNER_TEMP/arm-envelope.Dockerfile" "$context/arm-envelope.Dockerfile"
-          docker buildx build --platform linux/arm64 --load \
+          docker buildx build --platform linux/arm64 --target evidence \
             --build-context "$TOOLCHAIN_CONTEXT" -f "$RUNNER_TEMP/arm-envelope.Dockerfile" \
-            -t llaminar-arm-envelopes:pr "$context" 2>&1 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes-image.log"
+            --build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha" \
+            --cache-from type=gha,scope=llaminar-arm-envelope-proofs,version=2 \
+            --cache-to type=gha,scope=llaminar-arm-envelope-proofs,mode=max,version=2,ignore-error=true \
+            --output "type=local,dest=$RUNNER_TEMP/llaminar-arm64-evidence/envelopes" \
+            "$context" 2>&1 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes-build.log"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/source.txt"
           printf '%s\n' "$TOOLCHAIN_CONTEXT" > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/toolchain.txt"
-          docker run --rm --env "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha" --mount "type=bind,source=$RUNNER_TEMP/llaminar-arm64-evidence/envelopes,target=/evidence" llaminar-arm-envelopes:pr
+          read -r proof_status < "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/exit-code"
+          [[ "$proof_status" == 0 ]]
       - name: Retain ARM64 build and test evidence
         if: always()
         uses: actions/upload-artifact@v4

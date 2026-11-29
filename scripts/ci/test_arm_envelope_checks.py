@@ -9,6 +9,40 @@ from arm_envelope_checks import run
 
 
 class EnvelopeChecks(unittest.TestCase):
+    def test_workflow_exports_cached_proofs_without_loading_an_image(self):
+        """Keep all proof cells in one source/toolchain-bound BuildKit export."""
+        workflow = (Path(__file__).resolve().parents[2] /
+                    '.github/workflows/develop-pr-arm64.yml').read_text()
+        step = workflow.split('      - name: Compile and verify required ARM optional ISA envelopes\n', 1)[1]
+        step = step.split('      - name: Retain ARM64 build and test evidence\n', 1)[0]
+        self.assertEqual(step.count('docker buildx build'), 1)
+        self.assertNotIn('docker run', step)
+        self.assertNotIn('--load', step)
+        self.assertIn('FROM toolchain AS proofs', step)
+        self.assertIn('ARG ARM_ENVELOPE_MANIFEST_SHA256', step)
+        self.assertIn('--build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha"', step)
+        self.assertIn('COPY --from=proofs /evidence/ /', step)
+        self.assertIn('--cache-from type=gha,scope=llaminar-arm-envelope-proofs', step)
+        self.assertIn('--cache-to type=gha,scope=llaminar-arm-envelope-proofs', step)
+        self.assertIn('--output "type=local,dest=', step)
+        self.assertIn('[[ "$proof_status" == 0 ]]', step)
+
+    def test_exported_failure_status_cannot_admit_a_failed_proof(self):
+        """Export diagnostics on failure while enforcing its status on the host."""
+        import subprocess
+        for code in (0, 1, 7, 127):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                status = Path(directory) / 'exit-code'
+                result = subprocess.run(
+                    ['bash', '-c', 'bash -c "exit $1"; status=$?; printf "%s\\n" "$status" > "$2"',
+                     'proof-export', str(code), str(status)], check=False)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(status.read_text(), f'{code}\n')
+                gate = subprocess.run(
+                    ['bash', '-c', 'read -r proof_status < "$1"; [[ "$proof_status" == 0 ]]',
+                     'proof-gate', str(status)], check=False)
+                self.assertEqual(gate.returncode, int(code != 0))
+
     def test_stage_controls(self):
         for failure in (None, 0, 1, 2, 'missing'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:

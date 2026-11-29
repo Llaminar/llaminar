@@ -57,6 +57,11 @@ cached attempts by their retained nonce. The workflow exposes GitHub's runtime
 cache credentials to subsequent build steps through
 `crazy-max/ghaction-github-runtime`; these credentials are not build arguments
 or evidence artifacts.
+Optional-ISA register proofs cover DotProd and I8MM in Release and Integration
+inside one cached BuildKit operation, exporting evidence directly without
+loading another test image. Failed proofs still export diagnostics, but their
+recorded exit status fails the job; cache hits are reused evidence, not fresh
+compiler execution. These probes do not replace the canonical NEON gates.
 See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 The ARM host scope generates deterministic QFN fixture weights for bounded
