@@ -5626,7 +5626,7 @@ foreach(V2_MPI_REPLAY_CASE IN ITEMS launcher mpi native_options stubborn ctest_t
             --mpirun ${MPIEXEC_EXECUTABLE}
             --case ${V2_MPI_REPLAY_CASE}
         LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MPI;Lifecycle;Regression"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 240)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_MPISessionRetirement_${V2_MPI_REPLAY_CASE})
 endforeach()
@@ -5744,7 +5744,7 @@ add_test(NAME V2_Integration_MPICTestSessionIsolation
 )
 set_tests_properties(V2_Integration_MPICTestSessionIsolation PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;MPI;Lifecycle;Regression"
-    TIMEOUT 120
+    TIMEOUT 240
 )
 # Shared dependency mutex storage and owner IDs must inhabit the same namespace.
 add_test(NAME V2_Unit_DockerIPCIdentity

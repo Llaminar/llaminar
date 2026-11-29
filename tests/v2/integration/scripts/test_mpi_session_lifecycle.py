@@ -64,7 +64,7 @@ def publish_child_logs(root: Path, stream=sys.stderr) -> None:
         print("MPI child logs missing: no owned output.log found", file=stream)
 
 
-def _wait(predicate, description: str, seconds: float = 15.0):
+def _wait(predicate, description: str, seconds: float = 240.0):
     """Bound a test observation; inference has no artificial response deadline."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

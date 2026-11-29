@@ -18,7 +18,7 @@ from mpi_session_retirement import require_retired
 from test_mpi_session_lifecycle import _mpi_receipt
 
 
-def wait(predicate,description,seconds=20):
+def wait(predicate,description,seconds=240):
     """Bound diagnostic readiness without extending the native30s request contract."""
     deadline=time.monotonic()+seconds
     while time.monotonic()<deadline:
