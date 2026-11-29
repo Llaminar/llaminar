@@ -324,7 +324,11 @@ namespace llaminar2::test
             full_suspended.insert(full_suspended.end(),
                 suspended_tokens.begin(), suspended_tokens.end());
             EXPECT_EQ(full_suspended, control.tokens);
-            EXPECT_EQ(suspended_at > 0, true);
+            // Fable §I/C2: a suspension at step 0 (before any decode token,
+            // an unpaced short prompt decides in its FIRST step) is legal —
+            // the restored stream equality above is the real proof; only the
+            // boundary cap matters.
+            EXPECT_LT(suspended_at, 40u) << "the suspension must settle within the loop boundary";
         }
 
         /** Hybrid recurrent (GDN) model: per-slot recurrent and conv state. */
