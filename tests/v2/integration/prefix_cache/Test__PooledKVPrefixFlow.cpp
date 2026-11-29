@@ -335,7 +335,7 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     ASSERT_TRUE(flow.record(4, 100) != nullptr);
     // Conservation: only B's two rounded extents remain admitted (A's two
     // were retired by the exact cascade — no quota residue).
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * (4096 + 4096));
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * (4096 + 4096));
     // A's next restore is a MISS (the store was consumed by the discard).
     auto miss = fx.binding(814);
     ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
