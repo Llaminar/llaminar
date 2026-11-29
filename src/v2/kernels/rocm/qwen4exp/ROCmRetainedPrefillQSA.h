@@ -1,0 +1,205 @@
+/**
+ * @file ROCmRetainedPrefillQSA.h
+ * @brief Resident ROCm cooperative per-layer QSA Pre-Attention & Post-Attention Prefill megakernel ABI.
+ *
+ * Mirrors ROCmRetainedPrefillGDN.h and ROCmRetainedPrefillHCFFN.h for full
+ * persistent megakernel-per-layer coverage across ALL 48 layers of Qwen4Exp
+ * (36 GDN + 12 QSA + 48 HC+FFN) on every ROCm topology (4xMI50 TP4, 2xROCm+2xCPU,
+ * singleton, etc.).
+ *
+ * Pre-Attention (`ROCmRetainedPrefillQSAPre`) collapses 15 stages per QSA layer
+ * into ONE resident cooperative megakernel (`3 CTAs/CU = 180 CTAs` on MI50):
+ *   - Phase 0: qsa_prepare_replay (replay + row_params_out[0..M-1])
+ *   - Phase 1: Optional previous HC ResidualWrite + BranchRMSNorm + SingleQ8(norm) + HC Injection
+ *   - Phase 2: HC Down (64x64 Q8_0 or all-18-codebook general) + Split-K Reduce + /4-SiLU + 2-term Q8
+ *   - Phase 3: HC Up Two-Term (32x64 double-buffered Q8_0 or general) + ResidualRead + SingleQ8(mixed)
+ *   - Phase 4: Barrier-free Wq (direct split-to-Q & fa_gate epilogue!) + Wk + Wv (all 18 codebooks)
+ *              + qsa_key_proj + optional qsa_query_proj (all 18 codebooks + BF16/FP16/FP32)
+ *   - Phase 5: Fused 1-wave64-per-(row, head) Q/K RMSNorm + 64-dim RoPE + FP16 KV ring append
+ *              + canonical device ring_head / cached_tokens advance
+ *
+ * Post-Attention (`ROCmRetainedPrefillQSAPost`) collapses attn_output_gate + SingleQ8
+ * + Wo projection (+ Split-K reduce on small chunks) into ONE resident cooperative
+ * megakernel supporting all 18 NativeQuantised codebooks with 0B GPU spills.
+ */
+#pragma once
+
+#include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
+#include "kernels/common/NativeEmbeddingIQTables.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace llaminar2::rocm::retained_prefill_qsa
+{
+    /** @brief Weight encoding accepted for prefill QSA projections. */
+    enum class WeightEncoding : std::uint8_t
+    {
+        Absent = 0,
+        NativeQuantised = 1,
+        FP16 = 2,
+        BF16 = 3,
+        FP32 = 4,
+    };
+
+    /** @brief Immutable weight matrix operand (all 18 NativeQuantised codebooks or FP16/BF16/FP32). */
+    struct MatrixOperand
+    {
+        WeightEncoding encoding = WeightEncoding::Absent;
+        DeviceNativeQuantisedMatrixDesc quantised{};
+        const void *floating_weights = nullptr;
+        int n = 0;
+        int k = 0;
+    };
+
+    /** @brief Complete QSA Pre-Attention prefill invocation sealed before HIP graph capture. */
+    struct PrefillQSAPreInvocation
+    {
+        int row_capacity = 0;                       ///< Captured bucket capacity M (> 1).
+        const std::int32_t *live_rows = nullptr;    ///< Device scalar live row count (nullptr => row_capacity).
+        int hidden = 2560;                          ///< Model hidden width H (multiple of 64).
+        int low_rank = 320;                         ///< HC low-rank width R (multiple of 32).
+        float hc_eps = 1e-6f;                       ///< BranchRMSNorm epsilon.
+
+        // Phase 1: Optional previous HC write + BranchRMSNorm + HC Injection
+        bool has_previous_write = false;
+        const float *prev_write_residual = nullptr; ///< [M, 4H] FP32 prior trunk.
+        const float *prev_write_block = nullptr;    ///< [M, H] FP32 prior block output.
+        const float *prev_write_gates = nullptr;    ///< [M, 4] FP32 prior injection gates.
+        float *trunk_out = nullptr;                 ///< [M, 4H] FP32 updated trunk (or published input).
+        const float *norm_gain = nullptr;           ///< [4H] FP32 BranchRMSNorm gain.
+        float *normalized_out = nullptr;            ///< [M, 4H] FP32 normalized output (optional store).
+        MatrixOperand injection{};                  ///< [4, 4H] optional HC injection projection.
+        float *injection_out = nullptr;             ///< [M, 4] FP32 injection gates output.
+
+        // Phase 2-3: HC Down, HC Up (2-term Q8), ResidualRead
+        MatrixOperand hc_down{};                    ///< [R, 4H] NativeQuantised (all 18 codebooks).
+        float *raw_down_out = nullptr;              ///< [M, R] FP32 raw down output.
+        float *activated_down_out = nullptr;        ///< [M, R] FP32 /4-SiLU down output.
+        MatrixOperand hc_up{};                      ///< [4H, R] NativeQuantised (all 18 codebooks).
+        float *read_logits_out = nullptr;           ///< [M, 4H] FP32 HC up logits.
+        float *mixed_out = nullptr;                 ///< [M, H] FP32 branch-mixed attention input.
+
+        // Phase 4: QKV (all 18 codebooks) + Indexer key/query (all 18 codebooks or BF16/FP16/FP32)
+        MatrixOperand wq{};                         ///< [2 * local_q_heads * 256, H] NativeQuantised.
+        MatrixOperand wk{};                         ///< [local_kv_heads * 256, H] NativeQuantised.
+        MatrixOperand wv{};                         ///< [local_kv_heads * 256, H] NativeQuantised.
+        MatrixOperand qsa_key{};                    ///< [128, H] NativeQuantised or BF16/FP16/FP32.
+        MatrixOperand qsa_query{};                  ///< [512, H] optional NativeQuantised or BF16/FP16/FP32.
+        bool qsa_query_ranking_only = false;        ///< Skip qsa_query when prefix + live_rows <= FirstRankingRow.
+
+        float *Q = nullptr;                         ///< [M, local_q_heads * 256] FP32 prepared Q.
+        float *fa_gate = nullptr;                   ///< [M, local_q_heads * 256] FP32 attention gate.
+        float *K = nullptr;                         ///< [M, local_kv_heads * 256] FP32 prepared K.
+        float *V = nullptr;                         ///< [M, local_kv_heads * 256] FP32 V.
+        float *qsa_key_out = nullptr;               ///< [M, 128] FP32 raw indexer key.
+        float *qsa_query_out = nullptr;             ///< [M, 512] FP32 optional raw indexer query.
+
+        // Phase 5: Q/K RMSNorm + RoPE + FP16 KV Ring Append + Replay publication
+        const float *q_norm_gamma = nullptr;        ///< [256] optional FP32 Q RMSNorm gain.
+        const float *k_norm_gamma = nullptr;        ///< [256] optional FP32 K RMSNorm gain.
+        float qk_norm_eps = 1e-6f;
+        int local_q_heads = 0;
+        int local_kv_heads = 0;
+        int rotary_dim = 64;
+        float rope_neg_log_theta = 0.0f;
+        bool skip_k_rope = false;
+
+        const std::int32_t *position_ids_device = nullptr; ///< [M] device positions (nullptr => first_position + row).
+        int first_position = 0;                            ///< Contiguous start position when position_ids_device == nullptr.
+        int *d_ring_head = nullptr;                        ///< Canonical device ring_head cursor.
+        int *d_cached_tokens = nullptr;                    ///< Canonical device cached_tokens count.
+        int kv_token_capacity = 0;                         ///< Ring capacity (max_seq_len).
+
+        void *kv_keys_data = nullptr;                      ///< FP16 KV key bank base pointer.
+        void *kv_values_data = nullptr;                    ///< FP16 KV value bank base pointer.
+        std::size_t kv_token_stride_bytes = 0;             ///< Byte stride between consecutive KV tokens.
+        std::size_t kv_head_stride_bytes = 0;              ///< Byte stride between consecutive KV heads.
+
+        llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
+        llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
+
+        // Serial-graph-family overlaid scratch bank
+        void *scratch = nullptr;
+        std::size_t scratch_bytes = 0;
+        std::uint32_t scratch_off[12] = {};                ///< Pre-baked 64B-aligned byte offsets (filled by prepare).
+        NativeEmbeddingIQTables iq_tables{};
+    };
+
+    /** @brief Complete QSA Post-Attention prefill invocation sealed before HIP graph capture. */
+    struct PrefillQSAPostInvocation
+    {
+        int row_capacity = 0;                       ///< Captured bucket capacity M (> 1).
+        const std::int32_t *live_rows = nullptr;    ///< Device scalar live row count (nullptr => row_capacity).
+        int hidden = 2560;                          ///< Output hidden width H (multiple of 64).
+        int feature_dim = 1536;                     ///< Input width local_q_heads * 256 (multiple of 64).
+
+        float *attn_in_out = nullptr;               ///< [M, feature_dim] FP32 attention output (gated in-place).
+        const float *fa_gate = nullptr;             ///< [M, feature_dim] FP32 sigmoid gate logits.
+        MatrixOperand wo{};                         ///< [H, feature_dim] NativeQuantised (all 18 codebooks).
+        float *wo_out = nullptr;                    ///< [M, H] FP32 Wo projection output.
+
+        void *scratch = nullptr;
+        std::size_t scratch_bytes = 0;
+        std::uint32_t scratch_off[4] = {};          ///< Pre-baked 64B-aligned byte offsets (filled by prepare).
+        NativeEmbeddingIQTables iq_tables{};
+    };
+
+    /** @brief Admitted ROCm QSA Pre-Attention prefill megakernel ready for HIP graph capture. */
+    struct PrefillQSAPreAdmission
+    {
+        PrefillQSAPreInvocation invocation{};
+        const void *function = nullptr;
+        int device = -1;
+        unsigned grid = 0;
+        bool general_codebooks = false;
+    };
+
+    /** @brief Admitted ROCm QSA Post-Attention prefill megakernel ready for HIP graph capture. */
+    struct PrefillQSAPostAdmission
+    {
+        PrefillQSAPostInvocation invocation{};
+        const void *function = nullptr;
+        int device = -1;
+        unsigned grid = 0;
+        bool general_codebooks = false;
+    };
+
+    /** @brief Compute exact overlaid scratch byte requirement for Pre-Attention prefill. */
+    [[nodiscard]] std::size_t retainedROCmPrefillQSAPreScratchBytes(
+        int row_capacity,
+        int hidden,
+        int low_rank) noexcept;
+
+    /** @brief Compute exact overlaid scratch byte requirement for Post-Attention prefill. */
+    [[nodiscard]] std::size_t retainedROCmPrefillQSAPostScratchBytes(
+        int row_capacity,
+        int hidden,
+        int feature_dim) noexcept;
+
+    /** @brief Validate geometry/codebooks, query resident occupancy, and seal Pre-Attention admission. */
+    hipError_t prepareROCmRetainedPrefillQSAPre(
+        const PrefillQSAPreInvocation &invocation,
+        int device,
+        PrefillQSAPreAdmission &admission);
+
+    /** @brief Enqueue the admitted persistent Pre-Attention prefill megakernel on an exact non-null stream. */
+    hipError_t launchROCmRetainedPrefillQSAPre(
+        const PrefillQSAPreAdmission &admission,
+        hipStream_t stream) noexcept;
+
+    /** @brief Validate geometry/codebooks, query resident occupancy, and seal Post-Attention admission. */
+    hipError_t prepareROCmRetainedPrefillQSAPost(
+        const PrefillQSAPostInvocation &invocation,
+        int device,
+        PrefillQSAPostAdmission &admission);
+
+    /** @brief Enqueue the admitted persistent Post-Attention prefill megakernel on an exact non-null stream. */
+    hipError_t launchROCmRetainedPrefillQSAPost(
+        const PrefillQSAPostAdmission &admission,
+        hipStream_t stream) noexcept;
+} // namespace llaminar2::rocm::retained_prefill_qsa

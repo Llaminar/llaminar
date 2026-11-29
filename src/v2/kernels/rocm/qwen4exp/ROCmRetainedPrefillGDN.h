@@ -117,6 +117,7 @@ namespace llaminar2::rocm::retained_prefill_gdn
         // Shared serial-graph-family scratch workspace (overlaid across sequential phases)
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
+        std::size_t scratch_off[20]{}; ///< Pre-baked byte offsets populated by prepareROCmRetainedPrefillGDN.
 
         // IQ lookup tables for IQ1/IQ2/IQ3/IQ4 codebooks in the general entry point
         NativeEmbeddingIQTables iq_tables{};

@@ -41,6 +41,7 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.h"
 #endif
 #include <algorithm>
 #include <limits>
@@ -83,11 +84,18 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         input.seq_len > 1 && input.batch_size == 1)
     {
 #ifdef HAVE_ROCM
-        if (composition.device.is_rocm() && isGDNLayer(composition.layer) &&
-            lowerRetainedROCmPrefillGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
-                                        composition.input_boundary))
+        if (composition.device.is_rocm())
         {
-            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+            const bool lowered_pre = isGDNLayer(composition.layer)
+                ? lowerRetainedROCmPrefillGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                                              composition.input_boundary)
+                : lowerRetainedROCmPrefillQSA(graph, "layer" + std::to_string(composition.layer) + "_",
+                                              composition.input_boundary);
+            const bool lowered_post = lowerROCmRetainedPrefillHCFFN(graph, composition.attention_terminal);
+            if (!lowered_pre)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+            if (!lowered_post)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
             return;
         }
 #endif

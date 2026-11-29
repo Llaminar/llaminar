@@ -1,0 +1,2041 @@
+/**
+ * @file ROCmRetainedPrefillQSA.hip
+ * @brief Spill-free resident ROCm cooperative QSA Pre-Attention & Post-Attention Prefill megakernels.
+ *
+ * Compiles with ZERO VGPR/SGPR spills across both gfx906 (MI50: 3 CTAs/CU = 180 CTAs,
+ * 18,432 B LDS) and gfx1100 (RDNA3) and supports ALL 18 NativeQuantised codebooks
+ * (0, 4..17, 19, 23, 24) plus BF16/FP16/FP32 indexer and injection projections.
+ */
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+#include "kernels/common/DeviceNativeQuantisedContributionContract.h"
+#include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
+#include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
+
+#include <cmath>
+#include <cstdint>
+
+extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
+
+namespace llaminar2::rocm::retained_prefill_qsa
+{
+namespace
+{
+    constexpr int kThreads = 256;
+    constexpr int kHeadDim = 256;
+    constexpr std::size_t kBarrierBytes = 512u;
+
+    __host__ __device__ __forceinline__ std::size_t align64(std::size_t v) noexcept
+    {
+        return (v + 63u) & ~std::size_t(63u);
+    }
+
+    __device__ __forceinline__ int freshTid() noexcept
+    {
+        int t = static_cast<int>(threadIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__("" : "+v"(t));
+#endif
+        return t;
+    }
+
+    __device__ __forceinline__ float shflXor32(float v, int mask) noexcept
+    {
+#if defined(__GFX9__)
+        return __shfl_xor(v, mask, 64);
+#else
+        return __shfl_xor(v, mask, 32);
+#endif
+    }
+
+    __host__ __device__ __forceinline__ int selectHCDownSplitK(int live_rows, int k_blocks) noexcept
+    {
+        int sk = 4;
+        if (live_rows <= 128) sk = 16;
+        else if (live_rows <= 256) sk = 8;
+        if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
+        return sk;
+    }
+
+    __host__ __device__ __forceinline__ int selectIndexerSplitK(int live_rows, int n_cols, int k_tiles16) noexcept
+    {
+        const int mTiles = (live_rows + 63) >> 6;
+        const int nTiles = (n_cols + 63) >> 6;
+        const int base = (mTiles * nTiles > 0) ? (mTiles * nTiles) : 1;
+        int sk = (180 + base - 1) / base;
+        if (sk > 16) sk = 16;
+        if (sk < 1) sk = 1;
+        if (sk > k_tiles16) sk = (k_tiles16 > 0) ? k_tiles16 : 1;
+        return sk;
+    }
+
+    __host__ __device__ __forceinline__ int selectWoSplitK(int live_rows, int k_blocks) noexcept
+    {
+        int sk = 1;
+        if (live_rows <= 128) sk = 3;
+        else if (live_rows <= 256) sk = 2;
+        if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
+        return sk;
+    }
+
+    // Pre-Attention scratch offset indices
+    constexpr int kPreOffMixedQ8      = 0;
+    constexpr int kPreOffMixedScales  = 1;
+    constexpr int kPreOffInjPartials  = 2;
+    constexpr int kPreOffNormQ8       = 3;
+    constexpr int kPreOffNormScales   = 4;
+    constexpr int kPreOffDownPartials = 5;
+    constexpr int kPreOffDownP        = 6;
+    constexpr int kPreOffDownR        = 7;
+    constexpr int kPreOffDownPs       = 8;
+    constexpr int kPreOffDownRs       = 9;
+    constexpr int kPreOffIdxPartials  = 10;
+
+    // Post-Attention scratch offset indices
+    constexpr int kPostOffAttnQ8      = 0;
+    constexpr int kPostOffAttnScales  = 1;
+    constexpr int kPostOffWoPartials  = 2;
+
+    struct PreScratchLayout
+    {
+        std::size_t mixed_q8_off = 0;
+        std::size_t mixed_scales_off = 0;
+        std::size_t inj_partials_off = 0;
+        std::size_t norm_q8_off = 0;
+        std::size_t norm_scales_off = 0;
+        std::size_t down_partials_off = 0;
+        std::size_t down_p_off = 0;
+        std::size_t down_r_off = 0;
+        std::size_t down_ps_off = 0;
+        std::size_t down_rs_off = 0;
+        std::size_t idx_partials_off = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    __host__ __device__ __forceinline__ PreScratchLayout computePreScratchLayout(
+        int row_cap, int hidden, int low_rank) noexcept
+    {
+        PreScratchLayout L{};
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t H = static_cast<std::size_t>(hidden > 0 ? hidden : 1);
+        const std::size_t R = static_cast<std::size_t>(low_rank > 0 ? low_rank : 1);
+
+        std::size_t off = kBarrierBytes;
+        L.mixed_q8_off = off; off += align64(M * H);
+        L.mixed_scales_off = off; off += align64(M * (H / 32u) * sizeof(float));
+        const std::size_t overlay_base = off;
+
+        // Overlay A: HC prefix (Phases 1..3a)
+        std::size_t a = overlay_base;
+        L.inj_partials_off = a; a += align64(M * 16u * sizeof(float));
+        L.norm_q8_off = a; a += align64(M * 4u * H);
+        L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
+        const std::size_t max_hc_sk_rows = (10u * M > 32u * (M < 128u ? M : 128u))
+            ? (10u * M) : (32u * (M < 128u ? M : 128u));
+        L.down_partials_off = a; a += align64(max_hc_sk_rows * R * sizeof(float));
+        L.down_p_off = a; a += align64(M * R);
+        L.down_r_off = a; a += align64(M * R);
+        L.down_ps_off = a; a += align64(M * (R / 32u) * sizeof(float));
+        L.down_rs_off = a; a += align64(M * (R / 32u) * sizeof(float));
+
+        // Overlay B: Floating indexer split-K partials (max 512 cols x 16 splits)
+        std::size_t b = overlay_base;
+        L.idx_partials_off = b; b += align64(16u * M * 512u * sizeof(float));
+
+        L.total_bytes = align64(a > b ? a : b);
+        return L;
+    }
+
+    struct PostScratchLayout
+    {
+        std::size_t attn_q8_off = 0;
+        std::size_t attn_scales_off = 0;
+        std::size_t wo_partials_off = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    __host__ __device__ __forceinline__ PostScratchLayout computePostScratchLayout(
+        int row_cap, int hidden, int feature_dim) noexcept
+    {
+        PostScratchLayout L{};
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t H = static_cast<std::size_t>(hidden > 0 ? hidden : 1);
+        const std::size_t F = static_cast<std::size_t>(feature_dim > 0 ? feature_dim : 1);
+
+        std::size_t off = kBarrierBytes;
+        L.attn_q8_off = off; off += align64(M * F);
+        L.attn_scales_off = off; off += align64(M * (F / 32u) * sizeof(float));
+        // Only needed when SK > 1 (M <= 256 -> max 3 * M * H floats)
+        const std::size_t max_sk_rows = (M <= 256u) ? (3u * M) : (3u * 256u);
+        L.wo_partials_off = off; off += align64(max_sk_rows * H * sizeof(float));
+        L.total_bytes = align64(off);
+        return L;
+    }
+
+    template <unsigned Phase>
+    __device__ __forceinline__ void prefillGridSync(void *scratch_base)
+    {
+        static_assert(Phase < 8u, "Max 8 resident grid barrier phases");
+        constexpr unsigned kStride = 65536u;
+        constexpr unsigned kMask = kStride - 1u;
+        std::uint32_t *counter = reinterpret_cast<std::uint32_t *>(scratch_base) + Phase * 16u;
+#if defined(__GFX9__)
+        const unsigned members = __builtin_amdgcn_readfirstlane(gridDim.x);
+        const unsigned bid0 = __builtin_amdgcn_readfirstlane(blockIdx.x);
+        __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __asm__ volatile("s_barrier" ::: "memory");
+        if (threadIdx.x < 64u)
+        {
+            unsigned old = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "+s"(old) : "s"(counter) : "memory");
+            const unsigned before = old & ~kMask;
+            while (true)
+            {
+                unsigned cur = 0u;
+                __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                 : "=s"(cur) : "s"(counter) : "memory");
+                if ((cur & ~kMask) != before) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            __asm__ volatile("buffer_wbinvl1_vol" ::: "memory");
+        }
+        __asm__ volatile("s_barrier" ::: "memory");
+#else
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            const unsigned members = gridDim.x;
+            const unsigned add_v = (blockIdx.x == 0u) ? (kStride - members + 1u) : 1u;
+            const unsigned old = atomicAdd(counter, add_v);
+            const unsigned before = old & ~kMask;
+            while ((__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & ~kMask) == before)
+            {
+            }
+        }
+        __syncthreads();
+        __threadfence();
+#endif
+    }
+
+    /** @brief Phase-exclusive static LDS union (18,432 B <= 21,504 B -> 3 CTAs/CU on gfx906!). */
+    union PrefillQSAShared
+    {
+        struct
+        {
+            float sSum[8];
+            float sInj[4][4];
+        } norm_red;
+        struct
+        {
+            int32_t sA[2][16][64];
+            int32_t sB[2][16][64];
+            float sAS[2][2][64];
+            float sBS[2][2][64];
+        } q8_gemm;
+        struct
+        {
+            int32_t sP[2][16][32];
+            int32_t sR[2][16][32];
+            int32_t sW[2][16][64];
+            float sPS[2][2][32];
+            float sRS[2][2][32];
+            float sWS[2][2][64];
+        } hc_up;
+        struct
+        {
+            float sA[2][16][64];
+            float sB[2][16][64];
+        } f_gemm;
+    };
+    static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
+
+    // =========================================================================
+    // Subgroup-32 and Float4-Group-8 Q8 Quantization Helpers
+    // =========================================================================
+    __device__ __forceinline__ void quantizeFloat4Group8(
+        float4 v,
+        std::uint32_t *__restrict__ out_q8_u32,
+        float *__restrict__ out_scales,
+        std::size_t vec_idx,
+        std::size_t blk_idx)
+    {
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = fmaxf(amax, shflXor32(amax, 4));
+        amax = fmaxf(amax, shflXor32(amax, 2));
+        amax = fmaxf(amax, shflXor32(amax, 1));
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = max(-127, min(127, static_cast<int>(rintf(v.x * inv))));
+        const int q1 = max(-127, min(127, static_cast<int>(rintf(v.y * inv))));
+        const int q2 = max(-127, min(127, static_cast<int>(rintf(v.z * inv))));
+        const int q3 = max(-127, min(127, static_cast<int>(rintf(v.w * inv))));
+        const std::uint32_t packed =
+            (static_cast<std::uint32_t>(q0 & 0xFF)) |
+            (static_cast<std::uint32_t>(q1 & 0xFF) << 8u) |
+            (static_cast<std::uint32_t>(q2 & 0xFF) << 16u) |
+            (static_cast<std::uint32_t>(q3 & 0xFF) << 24u);
+        out_q8_u32[vec_idx] = packed;
+        if ((threadIdx.x & 7u) == 0u)
+            out_scales[blk_idx] = scale;
+    }
+
+    __device__ __forceinline__ void quantizeTwoTermSubgroup32(
+        float val,
+        int8_t *__restrict__ p_q8, float *__restrict__ p_scale,
+        int8_t *__restrict__ r_q8, float *__restrict__ r_scale,
+        std::size_t elem_off, std::size_t blk_off)
+    {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        float amax = fabsf(val);
+        amax = fmaxf(amax, shflXor32(amax, 16));
+        amax = fmaxf(amax, shflXor32(amax, 8));
+        amax = fmaxf(amax, shflXor32(amax, 4));
+        amax = fmaxf(amax, shflXor32(amax, 2));
+        amax = fmaxf(amax, shflXor32(amax, 1));
+        const float ps = amax * (1.0f / 127.0f);
+        const float pinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int qp = max(-127, min(127, static_cast<int>(rintf(val * pinv))));
+        p_q8[elem_off] = static_cast<int8_t>(qp);
+        if (lane == 0) p_scale[blk_off] = ps;
+
+        const float res = val - static_cast<float>(qp) * ps;
+        float ramax = fabsf(res);
+        ramax = fmaxf(ramax, shflXor32(ramax, 16));
+        ramax = fmaxf(ramax, shflXor32(ramax, 8));
+        ramax = fmaxf(ramax, shflXor32(ramax, 4));
+        ramax = fmaxf(ramax, shflXor32(ramax, 2));
+        ramax = fmaxf(ramax, shflXor32(ramax, 1));
+        const float rs = ramax * (1.0f / 127.0f);
+        const float rinv = (ramax > 0.0f) ? (127.0f / ramax) : 0.0f;
+        const int qr = max(-127, min(127, static_cast<int>(rintf(res * rinv))));
+        r_q8[elem_off] = static_cast<int8_t>(qr);
+        if (lane == 0) r_scale[blk_off] = rs;
+    }
+
+    // =========================================================================
+    // Universal All-18-Codebook K32 Block Dot (0, 4..17, 19, 23, 24)
+    // =========================================================================
+    template <int CB>
+    __device__ __forceinline__ float decodeBlockContribution(
+        rocm_q8_residual::NativeDecoder &decoder,
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        std::size_t linear,
+        const int32_t a[8],
+        float a_scale)
+    {
+        using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<CB>;
+        constexpr unsigned bytes = static_cast<unsigned>(Traits::payload_bytes);
+        const std::uint8_t *pay_src = desc.payload + linear * bytes;
+        std::uint8_t pay_buf[32];
+        #pragma unroll
+        for (unsigned i = 0u; i < bytes; ++i)
+            pay_buf[i] = pay_src[i];
+        std::int32_t w[8];
+        decoder.template decode_groups<CB>(pay_buf, w);
+        const std::uint16_t primary = static_cast<const std::uint16_t *>(desc.scales)[linear];
+        const std::uint16_t secondary = Traits::requires_secondary_metadata
+            ? static_cast<const std::uint16_t *>(desc.mins)[linear] : 0u;
+        const std::uint32_t emin = Traits::is_dual_scale_asym
+            ? static_cast<const std::uint32_t *>(desc.emins)[linear] : 0u;
+        constexpr std::int32_t ones = 0x01010101;
+        if constexpr (Traits::is_dual_scale)
+        {
+            std::int32_t dot_lo = 0, dot_hi = 0, sum_lo = 0, sum_hi = 0;
+            #pragma unroll
+            for (unsigned g = 0u; g < 4u; ++g)
+            {
+                dot_lo = rocm_integer_contract::signedDot4(a[g], w[g], dot_lo);
+                dot_hi = rocm_integer_contract::signedDot4(a[g + 4u], w[g + 4u], dot_hi);
+                sum_lo = rocm_integer_contract::signedDot4(a[g], ones, sum_lo);
+                sum_hi = rocm_integer_contract::signedDot4(a[g + 4u], ones, sum_hi);
+            }
+            std::uint16_t iq1m_qh = 0u;
+            std::int32_t sg0 = 0, sg1 = 0, sg2 = 0, sg3 = 0;
+            if constexpr (Traits::is_iq1_m)
+            {
+                iq1m_qh = static_cast<std::uint16_t>(pay_buf[4]) | (static_cast<std::uint16_t>(pay_buf[5]) << 8u);
+                sg0 = rocm_integer_contract::signedDot4(a[1], ones, rocm_integer_contract::signedDot4(a[0], ones, 0));
+                sg1 = rocm_integer_contract::signedDot4(a[3], ones, rocm_integer_contract::signedDot4(a[2], ones, 0));
+                sg2 = rocm_integer_contract::signedDot4(a[5], ones, rocm_integer_contract::signedDot4(a[4], ones, 0));
+                sg3 = rocm_integer_contract::signedDot4(a[7], ones, rocm_integer_contract::signedDot4(a[6], ones, 0));
+            }
+            return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
+                dot_lo, dot_hi, a_scale, primary, secondary, emin,
+                sum_lo + sum_hi, sum_lo, sum_hi, iq1m_qh, sg0, sg1, sg2, sg3);
+        }
+        else
+        {
+            std::int32_t dot = 0, sum_a = 0;
+            #pragma unroll
+            for (unsigned g = 0u; g < 8u; ++g)
+            {
+                dot = rocm_integer_contract::signedDot4(a[g], w[g], dot);
+                if constexpr (Traits::is_asymmetric)
+                    sum_a = rocm_integer_contract::signedDot4(a[g], ones, sum_a);
+            }
+            return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
+                dot, 0, a_scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+        }
+    }
+
+    __device__ __forceinline__ float dispatchAllCodebooksBlock(
+        rocm_q8_residual::NativeDecoder &decoder,
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        std::size_t linear,
+        const int32_t a[8],
+        float a_scale)
+    {
+        switch (desc.codebook_id)
+        {
+        case 0:  return decodeBlockContribution<0>(decoder, desc, linear, a, a_scale);
+        case 4:  return decodeBlockContribution<4>(decoder, desc, linear, a, a_scale);
+        case 5:  return decodeBlockContribution<5>(decoder, desc, linear, a, a_scale);
+        case 6:  return decodeBlockContribution<6>(decoder, desc, linear, a, a_scale);
+        case 7:  return decodeBlockContribution<7>(decoder, desc, linear, a, a_scale);
+        case 8:  return decodeBlockContribution<8>(decoder, desc, linear, a, a_scale);
+        case 9:  return decodeBlockContribution<9>(decoder, desc, linear, a, a_scale);
+        case 10: return decodeBlockContribution<10>(decoder, desc, linear, a, a_scale);
+        case 11: return decodeBlockContribution<11>(decoder, desc, linear, a, a_scale);
+        case 12: return decodeBlockContribution<12>(decoder, desc, linear, a, a_scale);
+        case 13: return decodeBlockContribution<13>(decoder, desc, linear, a, a_scale);
+        case 14: return decodeBlockContribution<14>(decoder, desc, linear, a, a_scale);
+        case 15: return decodeBlockContribution<15>(decoder, desc, linear, a, a_scale);
+        case 16: return decodeBlockContribution<16>(decoder, desc, linear, a, a_scale);
+        case 17: return decodeBlockContribution<17>(decoder, desc, linear, a, a_scale);
+        case 19: return decodeBlockContribution<19>(decoder, desc, linear, a, a_scale);
+        case 23: return decodeBlockContribution<23>(decoder, desc, linear, a, a_scale);
+        case 24: return decodeBlockContribution<24>(decoder, desc, linear, a, a_scale);
+        default: __builtin_trap(); return 0.0f;
+        }
+    }
+
+    // =========================================================================
+    // Phase 0: QSA PrepareReplay (replay_out + row_params_out[0..row_capacity-1])
+    // =========================================================================
+    __device__ __forceinline__ void phase0PrepareReplay(
+        const PrefillQSAPreInvocation &inv,
+        int live_rows)
+    {
+        const int prefix = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
+        const int cursor = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+        const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
+        const int first_pos = __builtin_amdgcn_readfirstlane(
+            inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position);
+        if (cursor < 0 || cursor >= cap || prefix < 0 || prefix > cap ||
+            static_cast<long long>(prefix) + live_rows > cap || first_pos < prefix)
+            __builtin_trap();
+        const int origin = (cursor >= prefix) ? (cursor - prefix) : (cursor - prefix + cap);
+
+        const int tid = freshTid();
+        const int gtid = static_cast<int>(blockIdx.x) * kThreads + tid;
+        if (gtid == 0)
+            *inv.replay_out = {prefix, live_rows, first_pos - prefix};
+        const int stride = static_cast<int>(gridDim.x) * kThreads;
+        for (int row = gtid; row < inv.row_capacity; row += stride)
+        {
+            if (row >= live_rows)
+            {
+                inv.row_params_out[row] = {};
+            }
+            else
+            {
+                const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (first_pos + row);
+                inv.row_params_out[row] = {prefix + row + 1, cap, pos, 0, origin, cap};
+            }
+        }
+    }
+
+    // =========================================================================
+    // Phase 1: Optional HC Write + BranchRMSNorm + SingleQ8(norm) + FP32 Inj
+    // =========================================================================
+    __device__ __forceinline__ void phase1HCWriteNormQ8Inj(
+        const PrefillQSAPreInvocation &inv,
+        PrefillQSAShared &smem,
+        int live_rows,
+        int8_t *__restrict__ norm_q8,
+        float *__restrict__ norm_scales,
+        float *__restrict__ inj_partials)
+    {
+        const int tid = freshTid();
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const int N4 = H * 4;
+        const int vh = H >> 2;
+        const int v4 = N4 >> 2;
+        const int bpr = N4 >> 5;
+        const int wave = tid >> 5;
+        const int lane = tid & 31;
+        const bool do_write = inv.has_previous_write;
+        const bool do_inj_f32 = (inv.injection.encoding == WeightEncoding::FP32 && inv.injection_out != nullptr);
+        const float *inj_w = do_inj_f32 ? static_cast<const float *>(inv.injection.floating_weights) : nullptr;
+        const bool write_norm_fp32 = (inv.normalized_out != nullptr);
+
+        const int ctas_per_row = (live_rows <= 64) ? 2 : 1;
+        const int total_tasks = live_rows * ctas_per_row;
+        const float *in_trunk = do_write ? inv.prev_write_residual : inv.trunk_out;
+        const float *gain = inv.norm_gain;
+
+        #pragma unroll 1
+        for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
+        {
+            const int row = __builtin_amdgcn_readfirstlane(task / ctas_per_row);
+            const int part = __builtin_amdgcn_readfirstlane(task - row * ctas_per_row);
+            const int b_start = (ctas_per_row == 2) ? (part * 2) : 0;
+            const int b_end   = (ctas_per_row == 2) ? (b_start + 2) : 4;
+
+            const float4 *blk4 = do_write
+                ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * H)
+                : nullptr;
+            const float *gates = do_write ? (inv.prev_write_gates + static_cast<std::size_t>(row) * 4u) : nullptr;
+
+            float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int br = b_start; br < b_end; ++br)
+            {
+                const float g_br = do_write ? qwen4exp::branch_norm_native::residualGate(gates[br]) : 0.0f;
+                const std::size_t br_base = (static_cast<std::size_t>(row) * 4u + br) * H;
+                const float4 *src4 = reinterpret_cast<const float4 *>(in_trunk + br_base);
+                float4 *dst4 = do_write ? reinterpret_cast<float4 *>(inv.trunk_out + br_base) : nullptr;
+                const float4 *gain4 = reinterpret_cast<const float4 *>(gain + static_cast<std::size_t>(br) * H);
+
+                float sq = 0.0f;
+                for (int vi = tid; vi < vh; vi += kThreads)
+                {
+                    float4 v = src4[vi];
+                    if (do_write)
+                    {
+                        const float4 b = blk4[vi];
+                        v = make_float4(
+                            qwen4exp::branch_norm_native::residualValue(v.x, g_br, b.x),
+                            qwen4exp::branch_norm_native::residualValue(v.y, g_br, b.y),
+                            qwen4exp::branch_norm_native::residualValue(v.z, g_br, b.z),
+                            qwen4exp::branch_norm_native::residualValue(v.w, g_br, b.w));
+                        dst4[vi] = v;
+                    }
+                    sq = fmaf(v.x, v.x, sq); sq = fmaf(v.y, v.y, sq);
+                    sq = fmaf(v.z, v.z, sq); sq = fmaf(v.w, v.w, sq);
+                }
+                sq += shflXor32(sq, 16); sq += shflXor32(sq, 8);
+                sq += shflXor32(sq, 4);  sq += shflXor32(sq, 2); sq += shflXor32(sq, 1);
+                if (lane == 0) smem.norm_red.sSum[wave] = sq;
+                __syncthreads();
+                if (tid == 0)
+                {
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) tot += smem.norm_red.sSum[w];
+                    smem.norm_red.sSum[0] = qwen4exp::branch_norm_native::normalizationInverse(tot, H, inv.hc_eps);
+                }
+                __syncthreads();
+                const float inv_rms = smem.norm_red.sSum[0];
+
+                const float4 *t4 = reinterpret_cast<const float4 *>(inv.trunk_out + br_base);
+                float4 *n4 = write_norm_fp32 ? reinterpret_cast<float4 *>(inv.normalized_out + br_base) : nullptr;
+                const std::size_t vec_row_base = static_cast<std::size_t>(row) * v4 + static_cast<std::size_t>(br) * vh;
+                const std::size_t blk_row_base = static_cast<std::size_t>(row) * bpr + static_cast<std::size_t>(br) * (H >> 5);
+                for (int vi = tid; vi < vh; vi += kThreads)
+                {
+                    const float4 v = t4[vi];
+                    const float4 gn = gain4[vi];
+                    const float4 nv = make_float4(
+                        qwen4exp::branch_norm_native::normalizedElement(v.x, inv_rms, gn.x),
+                        qwen4exp::branch_norm_native::normalizedElement(v.y, inv_rms, gn.y),
+                        qwen4exp::branch_norm_native::normalizedElement(v.z, inv_rms, gn.z),
+                        qwen4exp::branch_norm_native::normalizedElement(v.w, inv_rms, gn.w));
+                    if (write_norm_fp32) n4[vi] = nv;
+                    quantizeFloat4Group8(nv, reinterpret_cast<std::uint32_t *>(norm_q8), norm_scales,
+                                         vec_row_base + vi, blk_row_base + (vi >> 3));
+                    if (do_inj_f32)
+                    {
+                        const std::size_t col4 = static_cast<std::size_t>(br) * vh + vi;
+                        #pragma unroll
+                        for (int o = 0; o < 4; ++o)
+                        {
+                            const float4 wv = reinterpret_cast<const float4 *>(inj_w + static_cast<std::size_t>(o) * N4)[col4];
+                            inj_acc[o] = fmaf(nv.x, wv.x, inj_acc[o]);
+                            inj_acc[o] = fmaf(nv.y, wv.y, inj_acc[o]);
+                            inj_acc[o] = fmaf(nv.z, wv.z, inj_acc[o]);
+                            inj_acc[o] = fmaf(nv.w, wv.w, inj_acc[o]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (do_inj_f32)
+            {
+                #pragma unroll
+                for (int o = 0; o < 4; ++o)
+                {
+                    float s = inj_acc[o];
+                    s += shflXor32(s, 16); s += shflXor32(s, 8);
+                    s += shflXor32(s, 4);  s += shflXor32(s, 2); s += shflXor32(s, 1);
+                    if (lane == 0) smem.norm_red.sSum[wave] = s;
+                    __syncthreads();
+                    if (tid == 0)
+                    {
+                        float tot = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < 8; ++w) tot += smem.norm_red.sSum[w];
+                        if (ctas_per_row == 1)
+                            inv.injection_out[static_cast<std::size_t>(row) * 4u + o] = tot;
+                        else
+                            inj_partials[(static_cast<std::size_t>(row) * 2u + part) * 4u + o] = tot;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void phase1bReduceInject(
+        const PrefillQSAPreInvocation &inv,
+        const float *__restrict__ inj_partials,
+        int live_rows)
+    {
+        if (live_rows > 64 || inv.injection.encoding != WeightEncoding::FP32 || !inv.injection_out)
+            return;
+        const int gtid = static_cast<int>(blockIdx.x) * kThreads + freshTid();
+        if (gtid < live_rows * 4)
+        {
+            const int row = gtid >> 2;
+            const int o = gtid & 3;
+            inv.injection_out[gtid] = inj_partials[(static_cast<std::size_t>(row) * 2u) * 4u + o] +
+                                      inj_partials[(static_cast<std::size_t>(row) * 2u + 1u) * 4u + o];
+        }
+    }
+
+    // =========================================================================
+    // Reusable Fast Double-Buffered 64x64 Q8_0 GEMM (optional Wq Q/gate split!)
+    // =========================================================================
+    template <bool SplitQGate>
+    __device__ __forceinline__ void phaseQ8Gemm64x64(
+        PrefillQSAShared &smem,
+        const int8_t *__restrict__ a_q8,
+        const float *__restrict__ a_scales,
+        const DeviceNativeQuantisedMatrixDesc &W,
+        float *__restrict__ dst_primary,
+        float *__restrict__ dst_gate,
+        int M, int N, int K,
+        int split_k, int tile_begin, int tile_end, int row_cap)
+    {
+        constexpr int Rows = 64, Cols = 64, Words = 8, BPT = 2;
+        const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N));
+        const unsigned uM = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(M));
+        const unsigned kBlocks = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(K >> 5));
+        const unsigned rowTiles = __builtin_amdgcn_readfirstlane((uM + Rows - 1u) >> 6);
+        const unsigned colTiles = __builtin_amdgcn_readfirstlane((nCols + Cols - 1u) >> 6);
+        const unsigned sk = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_k));
+        const unsigned qCols = SplitQGate ? __builtin_amdgcn_readfirstlane(nCols >> 1) : nCols;
+
+        const int tid = freshTid();
+        const bool isB = (tid >= 128);
+        const int l = tid & 127, bp = l >> 6, idx64 = l & 63;
+
+        #pragma unroll 1
+        for (int gtile = static_cast<int>(blockIdx.x); gtile < tile_end; gtile += static_cast<int>(gridDim.x))
+        {
+            if (gtile < tile_begin) continue;
+            const unsigned tile = static_cast<unsigned>(gtile - tile_begin);
+            const unsigned sk_id = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile % sk) : 0u);
+            const unsigned mn = __builtin_amdgcn_readfirstlane(sk > 1u ? (tile / sk) : tile);
+            const unsigned rowBase = __builtin_amdgcn_readfirstlane((mn % rowTiles) * Rows);
+            const unsigned colBase = __builtin_amdgcn_readfirstlane((mn / rowTiles) * Cols);
+            const unsigned kBegin = __builtin_amdgcn_readfirstlane((kBlocks * sk_id) / sk);
+            const unsigned kEnd   = __builtin_amdgcn_readfirstlane((kBlocks * (sk_id + 1u)) / sk);
+            if (kBegin >= kEnd) continue;
+            const bool mFull = (rowBase + Rows <= uM);
+            const bool nFull = (colBase + Cols <= nCols);
+
+            uint4 d0{}, d1{};
+            unsigned sc_raw = 0u;
+            auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
+                const unsigned gb = blkBase + static_cast<unsigned>(bp);
+                d0 = make_uint4(0u, 0u, 0u, 0u);
+                d1 = make_uint4(0u, 0u, 0u, 0u);
+                sc_raw = 0u;
+                if (!isB)
+                {
+                    const unsigned gm = rowBase + static_cast<unsigned>(idx64);
+                    if (gb < kEnd && (mFull || gm < uM))
+                    {
+                        const std::size_t ab = static_cast<std::size_t>(gm * kBlocks + gb);
+                        const uint4 *ptr = reinterpret_cast<const uint4 *>(a_q8 + ab * 32u);
+                        d0 = ptr[0]; d1 = ptr[1]; sc_raw = __float_as_uint(a_scales[ab]);
+                    }
+                }
+                else
+                {
+                    const unsigned gn = colBase + static_cast<unsigned>(idx64);
+                    if (gb < kEnd && (nFull || gn < nCols))
+                    {
+                        const std::size_t wb = static_cast<std::size_t>(gb * nCols + gn);
+                        const uint4 *ptr = reinterpret_cast<const uint4 *>(W.payload + wb * 32u);
+                        d0 = ptr[0]; d1 = ptr[1]; sc_raw = static_cast<const uint16_t *>(W.scales)[wb];
+                    }
+                }
+            };
+            auto stage = [&](int buf) __attribute__((always_inline)) {
+                const int kg = bp * Words;
+                if (!isB)
+                {
+                    smem.q8_gemm.sA[buf][kg + 0][idx64] = static_cast<int32_t>(d0.x);
+                    smem.q8_gemm.sA[buf][kg + 1][idx64] = static_cast<int32_t>(d0.y);
+                    smem.q8_gemm.sA[buf][kg + 2][idx64] = static_cast<int32_t>(d0.z);
+                    smem.q8_gemm.sA[buf][kg + 3][idx64] = static_cast<int32_t>(d0.w);
+                    smem.q8_gemm.sA[buf][kg + 4][idx64] = static_cast<int32_t>(d1.x);
+                    smem.q8_gemm.sA[buf][kg + 5][idx64] = static_cast<int32_t>(d1.y);
+                    smem.q8_gemm.sA[buf][kg + 6][idx64] = static_cast<int32_t>(d1.z);
+                    smem.q8_gemm.sA[buf][kg + 7][idx64] = static_cast<int32_t>(d1.w);
+                    smem.q8_gemm.sAS[buf][bp][idx64] = __uint_as_float(sc_raw);
+                }
+                else
+                {
+                    smem.q8_gemm.sB[buf][kg + 0][idx64] = static_cast<int32_t>(d0.x);
+                    smem.q8_gemm.sB[buf][kg + 1][idx64] = static_cast<int32_t>(d0.y);
+                    smem.q8_gemm.sB[buf][kg + 2][idx64] = static_cast<int32_t>(d0.z);
+                    smem.q8_gemm.sB[buf][kg + 3][idx64] = static_cast<int32_t>(d0.w);
+                    smem.q8_gemm.sB[buf][kg + 4][idx64] = static_cast<int32_t>(d1.x);
+                    smem.q8_gemm.sB[buf][kg + 5][idx64] = static_cast<int32_t>(d1.y);
+                    smem.q8_gemm.sB[buf][kg + 6][idx64] = static_cast<int32_t>(d1.z);
+                    smem.q8_gemm.sB[buf][kg + 7][idx64] = static_cast<int32_t>(d1.w);
+                    smem.q8_gemm.sBS[buf][bp][idx64] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_raw)));
+                }
+            };
+
+            float sum[4][4]{};
+            issue(kBegin);
+            stage(0);
+            __syncthreads();
+            int cur = 0;
+
+            #pragma unroll 1
+            for (unsigned gb = kBegin; gb < kEnd; gb += 2u)
+            {
+                const bool hasNext = (gb + 2u < kEnd);
+                if (hasNext) issue(gb + 2u);
+                #pragma unroll 1
+                for (int slot = 0; slot < BPT; ++slot)
+                {
+                    if (gb + static_cast<unsigned>(slot) >= kEnd) break;
+                    const int ctid = freshTid();
+                    const int lr = (ctid & 15) * 4;
+                    const int lc = (ctid >> 4) * 4;
+                    int dot[4][4];
+                    #pragma unroll
+                    for (int word = 0; word < Words; ++word)
+                    {
+                        const int widx = slot * Words + word;
+                        const int4 av = *reinterpret_cast<const int4 *>(&smem.q8_gemm.sA[cur][widx][lr]);
+                        const int4 bv = *reinterpret_cast<const int4 *>(&smem.q8_gemm.sB[cur][widx][lc]);
+                        const int a[4] = {av.x, av.y, av.z, av.w};
+                        const int b[4] = {bv.x, bv.y, bv.z, bv.w};
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r)
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                                dot[r][c] = (word == 0)
+                                    ? rocm_integer_contract::signedDot4(a[r], b[c], 0)
+                                    : rocm_integer_contract::signedDot4(a[r], b[c], dot[r][c]);
+                    }
+                    const float4 asv = *reinterpret_cast<const float4 *>(&smem.q8_gemm.sAS[cur][slot][lr]);
+                    const float4 bsv = *reinterpret_cast<const float4 *>(&smem.q8_gemm.sBS[cur][slot][lc]);
+                    const float af[4] = {asv.x, asv.y, asv.z, asv.w};
+                    const float bf[4] = {bsv.x, bsv.y, bsv.z, bsv.w};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            sum[r][c] = fmaf(af[r] * bf[c], static_cast<float>(dot[r][c]), sum[r][c]);
+                }
+                if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
+            }
+
+            {
+                const int etid = freshTid();
+                const int lr = (etid & 15) * 4;
+                const int lc = (etid >> 4) * 4;
+                if constexpr (SplitQGate)
+                {
+                    // colBase is a multiple of 64 and head_dim == 256 -> entire 64-col tile belongs to Q or fa_gate!
+                    const unsigned head = colBase >> 9;
+                    const unsigned within = colBase & 511u;
+                    const bool is_gate = (within >= 256u);
+                    const unsigned dst_col = head * 256u + (is_gate ? (within - 256u) : within) + static_cast<unsigned>(lc);
+                    float *base_dst = is_gate ? dst_gate : dst_primary;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                            *reinterpret_cast<float4 *>(base_dst + static_cast<std::size_t>(gr) * qCols + dst_col) =
+                                make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                    }
+                }
+                else
+                {
+                    const unsigned gc = colBase + static_cast<unsigned>(lc);
+                    float *plane = dst_primary + static_cast<std::size_t>(sk_id) * static_cast<std::size_t>(row_cap) * nCols;
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                        if (mFull || gr < uM)
+                        {
+                            float *row_dst = plane + static_cast<std::size_t>(gr) * nCols;
+                            if (nFull || gc + 3u < nCols)
+                                *reinterpret_cast<float4 *>(row_dst + gc) = make_float4(sum[r][0], sum[r][1], sum[r][2], sum[r][3]);
+                            else
+                            {
+                                #pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                    if (gc + static_cast<unsigned>(c) < nCols) row_dst[gc + c] = sum[r][c];
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Universal all-18-codebook GEMM fallback (only instantiated in GeneralCodebooks == true kernel)
+    template <bool SplitQGate>
+    __device__ __forceinline__ void phaseGeneralQuantisedGemm(
+        rocm_q8_residual::NativeDecoder &decoder,
+        const int8_t *__restrict__ a_q8,
+        const float *__restrict__ a_scales,
+        const DeviceNativeQuantisedMatrixDesc &W,
+        float *__restrict__ dst_primary,
+        float *__restrict__ dst_gate,
+        int M, int N, int K,
+        int split_k, int row_cap)
+    {
+        const int bpr = K >> 5;
+        const int tid = freshTid();
+        const int total_elems = M * N * split_k;
+        const int total_ctas = (total_elems + kThreads - 1) / kThreads;
+        const int qCols = N >> 1;
+        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+        {
+            const int idx = c * kThreads + tid;
+            if (idx >= total_elems) continue;
+            const int sk_id = (split_k > 1) ? (idx % split_k) : 0;
+            const int mn = (split_k > 1) ? (idx / split_k) : idx;
+            const int row = mn / N;
+            const int col = mn - row * N;
+            const int b0 = (bpr * sk_id) / split_k;
+            const int b1 = (bpr * (sk_id + 1)) / split_k;
+            float acc = 0.0f;
+            for (int b = b0; b < b1; ++b)
+            {
+                const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
+                const std::size_t wlin = static_cast<std::size_t>(b) * N + col;
+                const int4 *ap = reinterpret_cast<const int4 *>(a_q8 + alin * 32u);
+                const int32_t a[8] = {ap[0].x, ap[0].y, ap[0].z, ap[0].w, ap[1].x, ap[1].y, ap[1].z, ap[1].w};
+                acc = device_fp32_contract::add(acc, dispatchAllCodebooksBlock(decoder, W, wlin, a, a_scales[alin]));
+            }
+            if constexpr (SplitQGate)
+            {
+                const int head = col >> 9;
+                const int within = col & 511;
+                if (within < 256)
+                    dst_primary[static_cast<std::size_t>(row) * qCols + head * 256 + within] = acc;
+                else
+                    dst_gate[static_cast<std::size_t>(row) * qCols + head * 256 + (within - 256)] = acc;
+            }
+            else
+            {
+                dst_primary[(static_cast<std::size_t>(sk_id) * row_cap + row) * N + col] = acc;
+            }
+        }
+    }
+
+    // =========================================================================
+    // Phase 2b: HC Down Split-K Reduce + /4-SiLU + Two-Term Q8
+    // =========================================================================
+    __device__ __forceinline__ void phase2bDownReducePublish(
+        const PrefillQSAPreInvocation &inv,
+        const float *__restrict__ partials,
+        int live_rows, int sk,
+        int8_t *__restrict__ down_p, float *__restrict__ down_ps,
+        int8_t *__restrict__ down_r, float *__restrict__ down_rs)
+    {
+        const int R = __builtin_amdgcn_readfirstlane(inv.low_rank);
+        const int bpr = R >> 5;
+        const int total_blocks = live_rows * bpr;
+        const int tid = freshTid();
+        const int sg = tid >> 5;
+        const int lane = tid & 31;
+        const int total_ctas = (total_blocks + 7) / 8;
+
+        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+        {
+            const int blk = c * 8 + sg;
+            if (blk >= total_blocks) continue;
+            const int row = blk / bpr;
+            const int b = blk - row * bpr;
+            const int col = b * 32 + lane;
+            float acc = 0.0f;
+            for (int s = 0; s < sk; ++s)
+                acc = device_fp32_contract::add(
+                    acc, partials[(static_cast<std::size_t>(s) * inv.row_capacity + row) * R + col]);
+            const std::size_t eoff = static_cast<std::size_t>(row) * R + col;
+            if (inv.raw_down_out && inv.raw_down_out != inv.activated_down_out)
+                inv.raw_down_out[eoff] = acc;
+            const float x = acc * 0.25f;
+            const float act = x / (1.0f + __expf(-x));
+            inv.activated_down_out[eoff] = act;
+            quantizeTwoTermSubgroup32(act, down_p, down_ps, down_r, down_rs, eoff, static_cast<std::size_t>(row) * bpr + b);
+        }
+    }
+
+    // =========================================================================
+    // Phase 3a: HC Up Two-Term Q8 (32x64 double-buffered, fused sP+sR)
+    // =========================================================================
+    template <bool GeneralCodebooks>
+    __device__ __forceinline__ void phase3aHCUpTwoTerm(
+        const PrefillQSAPreInvocation &inv,
+        PrefillQSAShared &smem,
+        rocm_q8_residual::NativeDecoder &decoder,
+        int live_rows,
+        const int8_t *__restrict__ pBase, const float *__restrict__ pScBase,
+        const int8_t *__restrict__ rBase, const float *__restrict__ rScBase)
+    {
+        const int N4 = __builtin_amdgcn_readfirstlane(inv.hidden * 4);
+        const int R = __builtin_amdgcn_readfirstlane(inv.low_rank);
+        const int bpr = R >> 5;
+
+        if constexpr (GeneralCodebooks)
+        {
+            if (inv.hc_up.quantised.codebook_id != 19)
+            {
+                const int tid = freshTid();
+                const int total = live_rows * N4;
+                const int total_ctas = (total + kThreads - 1) / kThreads;
+                for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+                {
+                    const int idx = c * kThreads + tid;
+                    if (idx >= total) continue;
+                    const int gm = idx / N4, gn = idx - gm * N4;
+                    float s0 = 0.0f, s1 = 0.0f;
+                    for (int b = 0; b < bpr; ++b)
+                    {
+                        const std::size_t alin = static_cast<std::size_t>(gm) * bpr + b;
+                        const std::size_t wlin = static_cast<std::size_t>(b) * N4 + gn;
+                        const int4 *pp = reinterpret_cast<const int4 *>(pBase + alin * 32u);
+                        const int4 *rp = reinterpret_cast<const int4 *>(rBase + alin * 32u);
+                        const int32_t pa[8] = {pp[0].x, pp[0].y, pp[0].z, pp[0].w, pp[1].x, pp[1].y, pp[1].z, pp[1].w};
+                        const int32_t ra[8] = {rp[0].x, rp[0].y, rp[0].z, rp[0].w, rp[1].x, rp[1].y, rp[1].z, rp[1].w};
+                        s0 = device_fp32_contract::add(s0, dispatchAllCodebooksBlock(decoder, inv.hc_up.quantised, wlin, pa, pScBase[alin]));
+                        s1 = device_fp32_contract::add(s1, dispatchAllCodebooksBlock(decoder, inv.hc_up.quantised, wlin, ra, rScBase[alin]));
+                    }
+                    inv.read_logits_out[static_cast<std::size_t>(gm) * N4 + gn] = device_fp32_contract::add(s0, s1);
+                }
+                return;
+            }
+        }
+
+        constexpr int Rows = 32, Cols = 64, Words = 8, BPT = 2;
+        const unsigned nCols = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(N4));
+        const unsigned uLive = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(live_rows));
+        const unsigned rowTiles = __builtin_amdgcn_readfirstlane((uLive + Rows - 1u) >> 5);
+        const unsigned colTiles = __builtin_amdgcn_readfirstlane((nCols + Cols - 1u) >> 6);
+        const unsigned totalTiles = __builtin_amdgcn_readfirstlane(rowTiles * colTiles);
+        const int tid = freshTid();
+        const bool isW = (tid >= 128);
+        const bool isR = (tid >= 64 && tid < 128);
+        const int l_pr = tid & 63, bp_pr = l_pr >> 5, mi_pr = l_pr & 31;
+        const int l_w = tid - 128, bp_w = l_w >> 6, ni_w = l_w & 63;
+
+        #pragma unroll 1
+        for (unsigned tile = blockIdx.x; tile < totalTiles; tile += gridDim.x)
+        {
+            const unsigned rowBase = __builtin_amdgcn_readfirstlane((tile % rowTiles) * Rows);
+            const unsigned colBase = __builtin_amdgcn_readfirstlane((tile / rowTiles) * Cols);
+            const bool mFull = (rowBase + Rows <= uLive);
+            const bool nFull = (colBase + Cols <= nCols);
+
+            uint4 d0{}, d1{};
+            unsigned sc_raw = 0u;
+            auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
+                d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u;
+                if (!isW)
+                {
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp_pr);
+                    const unsigned gm = rowBase + static_cast<unsigned>(mi_pr);
+                    if (gb < static_cast<unsigned>(bpr) && (mFull || gm < uLive))
+                    {
+                        const std::size_t ab = static_cast<std::size_t>(gm * static_cast<unsigned>(bpr) + gb);
+                        const uint4 *ptr = reinterpret_cast<const uint4 *>((isR ? rBase : pBase) + ab * 32u);
+                        d0 = ptr[0]; d1 = ptr[1];
+                        sc_raw = __float_as_uint((isR ? rScBase : pScBase)[ab]);
+                    }
+                }
+                else
+                {
+                    const unsigned gb = blkBase + static_cast<unsigned>(bp_w);
+                    const unsigned gn = colBase + static_cast<unsigned>(ni_w);
+                    if (gb < static_cast<unsigned>(bpr) && (nFull || gn < nCols))
+                    {
+                        const std::size_t wb = static_cast<std::size_t>(gb * nCols + gn);
+                        const uint4 *ptr = reinterpret_cast<const uint4 *>(inv.hc_up.quantised.payload + wb * 32u);
+                        d0 = ptr[0]; d1 = ptr[1]; sc_raw = static_cast<const uint16_t *>(inv.hc_up.quantised.scales)[wb];
+                    }
+                }
+            };
+            auto stage = [&](int buf) __attribute__((always_inline)) {
+                if (!isW)
+                {
+                    const int kg = bp_pr * Words;
+                    auto &dst = isR ? smem.hc_up.sR[buf] : smem.hc_up.sP[buf];
+                    auto &dstS = isR ? smem.hc_up.sRS[buf] : smem.hc_up.sPS[buf];
+                    dst[kg + 0][mi_pr] = static_cast<int32_t>(d0.x); dst[kg + 1][mi_pr] = static_cast<int32_t>(d0.y);
+                    dst[kg + 2][mi_pr] = static_cast<int32_t>(d0.z); dst[kg + 3][mi_pr] = static_cast<int32_t>(d0.w);
+                    dst[kg + 4][mi_pr] = static_cast<int32_t>(d1.x); dst[kg + 5][mi_pr] = static_cast<int32_t>(d1.y);
+                    dst[kg + 6][mi_pr] = static_cast<int32_t>(d1.z); dst[kg + 7][mi_pr] = static_cast<int32_t>(d1.w);
+                    dstS[bp_pr][mi_pr] = __uint_as_float(sc_raw);
+                }
+                else
+                {
+                    const int kg = bp_w * Words;
+                    smem.hc_up.sW[buf][kg + 0][ni_w] = static_cast<int32_t>(d0.x);
+                    smem.hc_up.sW[buf][kg + 1][ni_w] = static_cast<int32_t>(d0.y);
+                    smem.hc_up.sW[buf][kg + 2][ni_w] = static_cast<int32_t>(d0.z);
+                    smem.hc_up.sW[buf][kg + 3][ni_w] = static_cast<int32_t>(d0.w);
+                    smem.hc_up.sW[buf][kg + 4][ni_w] = static_cast<int32_t>(d1.x);
+                    smem.hc_up.sW[buf][kg + 5][ni_w] = static_cast<int32_t>(d1.y);
+                    smem.hc_up.sW[buf][kg + 6][ni_w] = static_cast<int32_t>(d1.z);
+                    smem.hc_up.sW[buf][kg + 7][ni_w] = static_cast<int32_t>(d1.w);
+                    smem.hc_up.sWS[buf][bp_w][ni_w] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_raw)));
+                }
+            };
+
+            float sum0[4][2]{};
+            issue(0u); stage(0); __syncthreads();
+            int cur = 0;
+
+            #pragma unroll 1
+            for (unsigned groupBase = 0u; groupBase < static_cast<unsigned>(bpr); groupBase += 2u)
+            {
+                const bool hasNext = (groupBase + 2u < static_cast<unsigned>(bpr));
+                if (hasNext) issue(groupBase + 2u);
+                #pragma unroll 1
+                for (int slot = 0; slot < BPT; ++slot)
+                {
+                    if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) break;
+                    const int ctid = freshTid();
+                    const int lr = (ctid & 7) * 4;
+                    const int lc = (ctid >> 3) * 2;
+                    int dot0[4][2], dot1[4][2];
+                    #pragma unroll
+                    for (int word = 0; word < Words; ++word)
+                    {
+                        const int widx = slot * Words + word;
+                        const int2 wv = *reinterpret_cast<const int2 *>(&smem.hc_up.sW[cur][widx][lc]);
+                        const int4 pv = *reinterpret_cast<const int4 *>(&smem.hc_up.sP[cur][widx][lr]);
+                        const int4 rv = *reinterpret_cast<const int4 *>(&smem.hc_up.sR[cur][widx][lr]);
+                        const int w[2] = {wv.x, wv.y};
+                        const int p[4] = {pv.x, pv.y, pv.z, pv.w};
+                        const int r4[4] = {rv.x, rv.y, rv.z, rv.w};
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r)
+                            #pragma unroll
+                            for (int c = 0; c < 2; ++c)
+                            {
+                                dot0[r][c] = (word == 0) ? rocm_integer_contract::signedDot4(p[r], w[c], 0)
+                                                         : rocm_integer_contract::signedDot4(p[r], w[c], dot0[r][c]);
+                                dot1[r][c] = (word == 0) ? rocm_integer_contract::signedDot4(r4[r], w[c], 0)
+                                                         : rocm_integer_contract::signedDot4(r4[r], w[c], dot1[r][c]);
+                            }
+                    }
+                    const float2 wsv = *reinterpret_cast<const float2 *>(&smem.hc_up.sWS[cur][slot][lc]);
+                    const float4 psv = *reinterpret_cast<const float4 *>(&smem.hc_up.sPS[cur][slot][lr]);
+                    const float4 rsv = *reinterpret_cast<const float4 *>(&smem.hc_up.sRS[cur][slot][lr]);
+                    const float wf[2] = {wsv.x, wsv.y};
+                    const float ps[4] = {psv.x, psv.y, psv.z, psv.w};
+                    const float rs[4] = {rsv.x, rsv.y, rsv.z, rsv.w};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 2; ++c)
+                        {
+                            sum0[r][c] = fmaf(ps[r] * wf[c], static_cast<float>(dot0[r][c]), sum0[r][c]);
+                            sum0[r][c] = fmaf(rs[r] * wf[c], static_cast<float>(dot1[r][c]), sum0[r][c]);
+                        }
+                }
+                if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
+            }
+
+            {
+                const int etid = freshTid();
+                const int lr = (etid & 7) * 4;
+                const int lc = (etid >> 3) * 2;
+                const unsigned gc = colBase + static_cast<unsigned>(lc);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                {
+                    const unsigned gr = rowBase + static_cast<unsigned>(lr + r);
+                    if (mFull || gr < uLive)
+                    {
+                        float *row_dst = inv.read_logits_out + static_cast<std::size_t>(gr) * nCols;
+                        if (nFull || gc + 1u < nCols)
+                            *reinterpret_cast<float2 *>(row_dst + gc) = make_float2(sum0[r][0], sum0[r][1]);
+                        else if (gc < nCols)
+                            row_dst[gc] = sum0[r][0];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // =========================================================================
+    // Phase 3b: Deterministic HC ResidualRead + SingleQ8(mixed)
+    // =========================================================================
+    __device__ __forceinline__ void phase3bResidualReadQ8(
+        const PrefillQSAPreInvocation &inv,
+        int live_rows,
+        int8_t *__restrict__ mixed_q8,
+        float *__restrict__ mixed_scales)
+    {
+        const int tid = freshTid();
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
+        const int vh = H >> 2;
+        const int bpr = H >> 5;
+        const int total_vec = live_rows * vh;
+        const int total_ctas = (total_vec + kThreads - 1) / kThreads;
+
+        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+        {
+            const int vi = c * kThreads + tid;
+            if (vi >= total_vec) continue;
+            const int row = vi / vh;
+            const int col4 = vi - row * vh;
+            const std::size_t rbase = static_cast<std::size_t>(row) * 4u * vh + col4;
+            const float4 *n4 = reinterpret_cast<const float4 *>(inv.normalized_out) + rbase;
+            const float4 *l4 = reinterpret_cast<const float4 *>(inv.read_logits_out) + rbase;
+
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b)
+            {
+                const float4 g = l4[static_cast<std::size_t>(b) * vh];
+                const float4 n = n4[static_cast<std::size_t>(b) * vh];
+                s.x = qwen4exp::branch_norm_native::appendReadBranch(s.x, g.x, n.x);
+                s.y = qwen4exp::branch_norm_native::appendReadBranch(s.y, g.y, n.y);
+                s.z = qwen4exp::branch_norm_native::appendReadBranch(s.z, g.z, n.z);
+                s.w = qwen4exp::branch_norm_native::appendReadBranch(s.w, g.w, n.w);
+            }
+            const float4 mv = make_float4(s.x * 0.25f, s.y * 0.25f, s.z * 0.25f, s.w * 0.25f);
+            reinterpret_cast<float4 *>(inv.mixed_out)[vi] = mv;
+            quantizeFloat4Group8(mv, reinterpret_cast<std::uint32_t *>(mixed_q8), mixed_scales,
+                                 vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+        }
+    }
+
+    // =========================================================================
+    // Phase 4b: Double-Buffered 64x64 BK=16 Floating GEMM (BF16/FP16/FP32)
+    //           for qsa_key_proj [128, H] and optional qsa_query_proj [512, H]
+    // =========================================================================
+    __device__ __forceinline__ float4 loadWeightFloat4(const void *ptr, WeightEncoding enc, std::size_t elem_off)
+    {
+        if (enc == WeightEncoding::BF16)
+        {
+            const uint2 v = *reinterpret_cast<const uint2 *>(static_cast<const __hip_bfloat16 *>(ptr) + elem_off);
+            const __hip_bfloat162 b0 = *reinterpret_cast<const __hip_bfloat162 *>(&v.x);
+            const __hip_bfloat162 b1 = *reinterpret_cast<const __hip_bfloat162 *>(&v.y);
+            const float2 f0 = __bfloat1622float2(b0);
+            const float2 f1 = __bfloat1622float2(b1);
+            return make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+        if (enc == WeightEncoding::FP16)
+        {
+            const uint2 v = *reinterpret_cast<const uint2 *>(static_cast<const __half *>(ptr) + elem_off);
+            const __half2 h0 = *reinterpret_cast<const __half2 *>(&v.x);
+            const __half2 h1 = *reinterpret_cast<const __half2 *>(&v.y);
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            return make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+        return *reinterpret_cast<const float4 *>(static_cast<const float *>(ptr) + elem_off);
+    }
+
+    __device__ __forceinline__ void phaseFloatingGemm64x64(
+        PrefillQSAShared &smem,
+        const float *__restrict__ A,
+        const MatrixOperand &W,
+        float *__restrict__ dst,
+        int M, int N, int K,
+        int split_k, int row_cap)
+    {
+        constexpr int BM = 64, BN = 64, BK = 16;
+        const int tid = freshTid();
+        const int kTiles = __builtin_amdgcn_readfirstlane(K / BK);
+        const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 6);
+        const int nTiles = __builtin_amdgcn_readfirstlane((N + BN - 1) >> 6);
+        const int sk = __builtin_amdgcn_readfirstlane(split_k);
+        const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * sk);
+        const int row64 = tid >> 2;
+        const int k4 = (tid & 3) * 4;
+        const WeightEncoding enc = W.encoding;
+
+        #pragma unroll 1
+        for (int tile = static_cast<int>(blockIdx.x); tile < totalTiles; tile += static_cast<int>(gridDim.x))
+        {
+            const int sk_id = __builtin_amdgcn_readfirstlane(sk > 1 ? (tile % sk) : 0);
+            const int mn = __builtin_amdgcn_readfirstlane(sk > 1 ? (tile / sk) : tile);
+            const int m0 = __builtin_amdgcn_readfirstlane((mn % mTiles) * BM);
+            const int n0 = __builtin_amdgcn_readfirstlane((mn / mTiles) * BN);
+            const int kt0 = __builtin_amdgcn_readfirstlane((kTiles * sk_id) / sk);
+            const int kt1 = __builtin_amdgcn_readfirstlane((kTiles * (sk_id + 1)) / sk);
+            if (kt0 >= kt1) continue;
+            const bool mFull = (m0 + BM <= M);
+            const bool nFull = (n0 + BN <= N);
+
+            float4 ar{}, br{};
+            auto issue = [&](int kt) __attribute__((always_inline)) {
+                const int k_elem = kt * BK + k4;
+                const int gm = m0 + row64;
+                const int gn = n0 + row64;
+                ar = (mFull || gm < M)
+                    ? *reinterpret_cast<const float4 *>(A + static_cast<std::size_t>(gm) * K + k_elem)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                br = (nFull || gn < N)
+                    ? loadWeightFloat4(W.floating_weights, enc, static_cast<std::size_t>(gn) * K + k_elem)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            };
+            auto stage = [&](int buf) __attribute__((always_inline)) {
+                smem.f_gemm.sA[buf][k4 + 0][row64] = ar.x; smem.f_gemm.sA[buf][k4 + 1][row64] = ar.y;
+                smem.f_gemm.sA[buf][k4 + 2][row64] = ar.z; smem.f_gemm.sA[buf][k4 + 3][row64] = ar.w;
+                smem.f_gemm.sB[buf][k4 + 0][row64] = br.x; smem.f_gemm.sB[buf][k4 + 1][row64] = br.y;
+                smem.f_gemm.sB[buf][k4 + 2][row64] = br.z; smem.f_gemm.sB[buf][k4 + 3][row64] = br.w;
+            };
+
+            float acc[4][4]{};
+            issue(kt0); stage(0); __syncthreads();
+            int cur = 0;
+
+            #pragma unroll 1
+            for (int kt = kt0; kt < kt1; ++kt)
+            {
+                const bool hasNext = (kt + 1 < kt1);
+                if (hasNext) issue(kt + 1);
+                const int ctid = freshTid();
+                const int mr = (ctid & 15) * 4;
+                const int nc = (ctid >> 4) * 4;
+                #pragma unroll 2
+                for (int kk = 0; kk < BK; ++kk)
+                {
+                    const float4 av = *reinterpret_cast<const float4 *>(&smem.f_gemm.sA[cur][kk][mr]);
+                    const float4 bv = *reinterpret_cast<const float4 *>(&smem.f_gemm.sB[cur][kk][nc]);
+                    const float af[4] = {av.x, av.y, av.z, av.w};
+                    const float bf[4] = {bv.x, bv.y, bv.z, bv.w};
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            acc[i][j] = fmaf(af[i], bf[j], acc[i][j]);
+                }
+                if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
+            }
+
+            {
+                const int etid = freshTid();
+                const int mr = (etid & 15) * 4;
+                const int nc = (etid >> 4) * 4;
+                float *plane = dst + static_cast<std::size_t>(sk_id) * static_cast<std::size_t>(row_cap) * N;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    const int gm = m0 + mr + i;
+                    if (mFull || gm < M)
+                    {
+                        const int gn = n0 + nc;
+                        float *row_dst = plane + static_cast<std::size_t>(gm) * N;
+                        if (nFull || gn + 3 < N)
+                            *reinterpret_cast<float4 *>(row_dst + gn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                        else
+                        {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                if (gn + j < N) row_dst[gn + j] = acc[i][j];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    __device__ __forceinline__ void phaseReduceSplitK(
+        const float *__restrict__ partials,
+        float *__restrict__ out,
+        int M, int N, int sk, int row_cap)
+    {
+        if (sk <= 1) return;
+        const int tid = freshTid();
+        const int vn = N >> 2;
+        const int total_vec = M * vn;
+        const int total_ctas = (total_vec + kThreads - 1) / kThreads;
+        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+        {
+            const int vi = c * kThreads + tid;
+            if (vi >= total_vec) continue;
+            const int row = vi / vn;
+            const int col4 = (vi - row * vn) * 4;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < sk; ++s)
+            {
+                const float4 p = *reinterpret_cast<const float4 *>(
+                    partials + (static_cast<std::size_t>(s) * row_cap + row) * N + col4);
+                acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+            }
+            *reinterpret_cast<float4 *>(out + static_cast<std::size_t>(row) * N + col4) = acc;
+        }
+    }
+
+    // =========================================================================
+    // Phase 5: Fused Q/K RMSNorm + 64-dim Split-Half RoPE + FP16 KV Ring Append
+    //          + Canonical Device ring_head / cached_tokens Advance
+    // =========================================================================
+    __device__ __forceinline__ float4 wave64NormAndRoPE256(
+        float4 v,
+        const float *gamma,
+        float eps,
+        bool do_rope,
+        int pos,
+        unsigned rotary_dim,
+        float neg_log_theta,
+        unsigned lane)
+    {
+        if (gamma)
+        {
+            float sum_sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            sum_sq += __shfl_xor(sum_sq, 32);
+            sum_sq += __shfl_xor(sum_sq, 16);
+            sum_sq += __shfl_xor(sum_sq, 8);
+            sum_sq += __shfl_xor(sum_sq, 4);
+            sum_sq += __shfl_xor(sum_sq, 2);
+            sum_sq += __shfl_xor(sum_sq, 1);
+            const float inv_rms = rsqrtf(sum_sq * (1.0f / 256.0f) + eps);
+            const float4 g = reinterpret_cast<const float4 *>(gamma)[lane];
+            v.x = v.x * inv_rms * g.x; v.y = v.y * inv_rms * g.y;
+            v.z = v.z * inv_rms * g.z; v.w = v.w * inv_rms * g.w;
+        }
+        if (do_rope)
+        {
+            const unsigned half_rotary = rotary_dim >> 1;
+            const unsigned half_lanes = half_rotary >> 2;
+            const unsigned partner = (lane < half_lanes)
+                ? (lane + half_lanes)
+                : ((lane < 2u * half_lanes) ? (lane - half_lanes) : lane);
+            const float px = __shfl(v.x, static_cast<int>(partner), 64);
+            const float py = __shfl(v.y, static_cast<int>(partner), 64);
+            const float pz = __shfl(v.z, static_cast<int>(partner), 64);
+            const float pw = __shfl(v.w, static_cast<int>(partner), 64);
+            if (lane < 2u * half_lanes)
+            {
+                const bool is_low = lane < half_lanes;
+                const unsigned pair_base = (is_low ? lane : (lane - half_lanes)) * 4u;
+                const float vals[4] = {v.x, v.y, v.z, v.w};
+                const float pvals[4] = {px, py, pz, pw};
+                float out[4];
+                #pragma unroll
+                for (unsigned c = 0u; c < 4u; ++c)
+                {
+                    const unsigned pair = pair_base + c;
+                    const float exponent = (2.0f * static_cast<float>(pair)) / static_cast<float>(rotary_dim);
+                    const float angle = static_cast<float>(pos) * expf(neg_log_theta * exponent);
+                    const float cv = __cosf(angle);
+                    const float sv = __sinf(angle);
+                    out[c] = is_low ? (vals[c] * cv - pvals[c] * sv) : (pvals[c] * sv + vals[c] * cv);
+                }
+                v = make_float4(out[0], out[1], out[2], out[3]);
+            }
+        }
+        return v;
+    }
+
+    __device__ __forceinline__ void phase5QKNormRoPEKVAppend(
+        const PrefillQSAPreInvocation &inv,
+        int live_rows)
+    {
+        const int tid = freshTid();
+        const int prefix = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
+        const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
+        const int origin = __builtin_amdgcn_readfirstlane(inv.row_params_out[0].ring_row_origin);
+        const int old_head = __builtin_amdgcn_readfirstlane((origin + prefix) % cap);
+        const int n_q = __builtin_amdgcn_readfirstlane(inv.local_q_heads);
+        const int n_kv = __builtin_amdgcn_readfirstlane(inv.local_kv_heads);
+        const int heads_per_row = __builtin_amdgcn_readfirstlane(n_q + n_kv);
+        const int total_head_tasks = __builtin_amdgcn_readfirstlane(live_rows * heads_per_row);
+
+        if (blockIdx.x == 0u && tid == 0)
+        {
+            *inv.d_ring_head = (old_head + live_rows) % cap;
+            const int next_count = prefix + live_rows;
+            *inv.d_cached_tokens = (next_count > cap) ? cap : next_count;
+        }
+
+#if defined(__GFX9__)
+        // 4 wave64s per CTA -> 1 wave64 per (row, head) of 256 dims = 64 float4s!
+        const unsigned wave = static_cast<unsigned>(tid >> 6);
+        const unsigned lane = static_cast<unsigned>(tid & 63);
+        const int global_wave = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(wave);
+        const int wave_stride = static_cast<int>(gridDim.x) * 4;
+
+        #pragma unroll 1
+        for (int ht = global_wave; ht < total_head_tasks; ht += wave_stride)
+        {
+            const int row = ht / heads_per_row;
+            const int h = ht - row * heads_per_row;
+            const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
+            if (h < n_q)
+            {
+                auto *q4 = reinterpret_cast<float4 *>(
+                    inv.Q + (static_cast<std::size_t>(row) * n_q + h) * kHeadDim);
+                q4[lane] = wave64NormAndRoPE256(
+                    q4[lane], inv.q_norm_gamma, inv.qk_norm_eps,
+                    true, pos, static_cast<unsigned>(inv.rotary_dim), inv.rope_neg_log_theta, lane);
+            }
+            else
+            {
+                const int kv_h = h - n_q;
+                const std::size_t kv_off = (static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim;
+                auto *k4 = reinterpret_cast<float4 *>(inv.K + kv_off);
+                const auto *v4 = reinterpret_cast<const float4 *>(inv.V + kv_off);
+                const float4 kv = wave64NormAndRoPE256(
+                    k4[lane], inv.k_norm_gamma, inv.qk_norm_eps,
+                    !inv.skip_k_rope, pos, static_cast<unsigned>(inv.rotary_dim), inv.rope_neg_log_theta, lane);
+                const float4 vv = v4[lane];
+                k4[lane] = kv;
+
+                const int ring_slot = (old_head + row) % cap;
+                const std::size_t byte_off =
+                    static_cast<std::size_t>(ring_slot) * inv.kv_token_stride_bytes +
+                    static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
+                auto *dst_k = reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off) + lane * 4u;
+                auto *dst_v = reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off) + lane * 4u;
+                dst_k[0] = static_cast<_Float16>(kv.x); dst_k[1] = static_cast<_Float16>(kv.y);
+                dst_k[2] = static_cast<_Float16>(kv.z); dst_k[3] = static_cast<_Float16>(kv.w);
+                dst_v[0] = static_cast<_Float16>(vv.x); dst_v[1] = static_cast<_Float16>(vv.y);
+                dst_v[2] = static_cast<_Float16>(vv.z); dst_v[3] = static_cast<_Float16>(vv.w);
+            }
+        }
+#else
+        // RDNA wave32 fallback: 1 CTA per (row, head) with 256 threads (1 float per thread)
+        __shared__ float sBuf[256];
+        for (int ht = static_cast<int>(blockIdx.x); ht < total_head_tasks; ht += static_cast<int>(gridDim.x))
+        {
+            const int row = ht / heads_per_row;
+            const int h = ht - row * heads_per_row;
+            const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
+            const bool is_q = (h < n_q);
+            const int kv_h = h - n_q;
+            float *src = is_q
+                ? (inv.Q + (static_cast<std::size_t>(row) * n_q + h) * kHeadDim)
+                : (inv.K + (static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim);
+            float val = src[tid];
+            const float *gamma = is_q ? inv.q_norm_gamma : inv.k_norm_gamma;
+            if (gamma)
+            {
+                sBuf[tid] = val * val;
+                __syncthreads();
+                for (int s = 128; s > 0; s >>= 1) { if (tid < s) sBuf[tid] += sBuf[tid + s]; __syncthreads(); }
+                const float inv_rms = rsqrtf(sBuf[0] * (1.0f / 256.0f) + inv.qk_norm_eps);
+                val = val * inv_rms * gamma[tid];
+            }
+            const bool do_rope = is_q || !inv.skip_k_rope;
+            if (do_rope)
+            {
+                sBuf[tid] = val;
+                __syncthreads();
+                const int half_r = inv.rotary_dim >> 1;
+                if (tid < inv.rotary_dim)
+                {
+                    const bool is_low = (tid < half_r);
+                    const int pair = is_low ? tid : (tid - half_r);
+                    const float partner = sBuf[is_low ? (tid + half_r) : (tid - half_r)];
+                    const float angle = static_cast<float>(pos) * expf(inv.rope_neg_log_theta * (2.0f * pair) / static_cast<float>(inv.rotary_dim));
+                    const float cv = __cosf(angle), sv = __sinf(angle);
+                    val = is_low ? (val * cv - partner * sv) : (partner * sv + val * cv);
+                }
+                __syncthreads();
+            }
+            src[tid] = val;
+            if (!is_q)
+            {
+                const float vv = inv.V[(static_cast<std::size_t>(row) * n_kv + kv_h) * kHeadDim + tid];
+                const int ring_slot = (old_head + row) % cap;
+                const std::size_t byte_off =
+                    static_cast<std::size_t>(ring_slot) * inv.kv_token_stride_bytes +
+                    static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
+                reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] = static_cast<_Float16>(val);
+                reinterpret_cast<_Float16 *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] = static_cast<_Float16>(vv);
+            }
+        }
+#endif
+    }
+
+    // =========================================================================
+    // Complete Persistent Cooperative QSA Pre-Attention Prefill Megakernel
+    // =========================================================================
+    template <bool GeneralCodebooks>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
+#else
+    __global__ __launch_bounds__(kThreads, 2)
+#endif
+    void rocmRetainedPrefillQSAPreKernel(PrefillQSAPreInvocation inv)
+    {
+        __shared__ PrefillQSAShared smem;
+        const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
+        const int live_rows = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
+        if (live_rows <= 0) return;
+
+        auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
+            return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
+        };
+
+        // Phase 0: Replay + row_params_out publication (uses pre-append KV cursor/count!)
+        phase0PrepareReplay(inv, live_rows);
+
+        // Phase 1: Optional previous HC write + BranchRMSNorm + SingleQ8(norm) + FP32 injection
+        phase1HCWriteNormQ8Inj(inv, smem, live_rows,
+            reinterpret_cast<int8_t *>(sp(kPreOffNormQ8)),
+            reinterpret_cast<float *>(sp(kPreOffNormScales)),
+            reinterpret_cast<float *>(sp(kPreOffInjPartials)));
+        prefillGridSync<0u>(inv.scratch);
+        phase1bReduceInject(inv, reinterpret_cast<const float *>(sp(kPreOffInjPartials)), live_rows);
+
+        if constexpr (GeneralCodebooks)
+        {
+            if (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection_out)
+            {
+                rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                phaseGeneralQuantisedGemm<false>(decoder,
+                    reinterpret_cast<const int8_t *>(sp(kPreOffNormQ8)),
+                    reinterpret_cast<const float *>(sp(kPreOffNormScales)),
+                    inv.injection.quantised, inv.injection_out, nullptr,
+                    live_rows, 4, inv.hidden * 4, 1, inv.row_capacity);
+                prefillGridSync<1u>(inv.scratch);
+            }
+            else if ((inv.injection.encoding == WeightEncoding::FP16 || inv.injection.encoding == WeightEncoding::BF16) &&
+                     inv.injection_out)
+            {
+                phaseFloatingGemm64x64(smem, inv.normalized_out, inv.injection,
+                    inv.injection_out, live_rows, 4, inv.hidden * 4, 1, inv.row_capacity);
+                prefillGridSync<1u>(inv.scratch);
+            }
+        }
+
+        // Phase 2: HC Down + Split-K Reduce + /4-SiLU + Two-Term Q8
+        {
+            const int sk_down = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
+            auto *norm_q8 = reinterpret_cast<int8_t *>(sp(kPreOffNormQ8));
+            auto *norm_scales = reinterpret_cast<float *>(sp(kPreOffNormScales));
+            auto *down_partials = reinterpret_cast<float *>(sp(kPreOffDownPartials));
+            if constexpr (!GeneralCodebooks)
+            {
+                const int tiles = ((live_rows + 63) >> 6) * ((inv.low_rank + 63) >> 6) * sk_down;
+                phaseQ8Gemm64x64<false>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                    down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, inv.row_capacity);
+            }
+            else
+            {
+                rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                if (inv.hc_down.quantised.codebook_id == 19)
+                {
+                    const int tiles = ((live_rows + 63) >> 6) * ((inv.low_rank + 63) >> 6) * sk_down;
+                    phaseQ8Gemm64x64<false>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                        down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, inv.row_capacity);
+                }
+                else
+                {
+                    phaseGeneralQuantisedGemm<false>(decoder, norm_q8, norm_scales, inv.hc_down.quantised,
+                        down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, inv.row_capacity);
+                }
+            }
+            prefillGridSync<2u>(inv.scratch);
+            phase2bDownReducePublish(inv, down_partials, live_rows, sk_down,
+                reinterpret_cast<int8_t *>(sp(kPreOffDownP)), reinterpret_cast<float *>(sp(kPreOffDownPs)),
+                reinterpret_cast<int8_t *>(sp(kPreOffDownR)), reinterpret_cast<float *>(sp(kPreOffDownRs)));
+        }
+        prefillGridSync<3u>(inv.scratch);
+
+        // Phase 3: HC Up Two-Term + ResidualRead + SingleQ8(mixed)
+        {
+            rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+            phase3aHCUpTwoTerm<GeneralCodebooks>(inv, smem, decoder, live_rows,
+                reinterpret_cast<const int8_t *>(sp(kPreOffDownP)), reinterpret_cast<const float *>(sp(kPreOffDownPs)),
+                reinterpret_cast<const int8_t *>(sp(kPreOffDownR)), reinterpret_cast<const float *>(sp(kPreOffDownRs)));
+        }
+        prefillGridSync<4u>(inv.scratch);
+        phase3bResidualReadQ8(inv, live_rows,
+            reinterpret_cast<int8_t *>(sp(kPreOffMixedQ8)),
+            reinterpret_cast<float *>(sp(kPreOffMixedScales)));
+        prefillGridSync<5u>(inv.scratch);
+
+        // Phase 4: Barrier-free Wq (split Q/fa_gate) + Wk + Wv + qsa_key + optional qsa_query
+        {
+            auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kPreOffMixedQ8));
+            auto *mixed_scales = reinterpret_cast<const float *>(sp(kPreOffMixedScales));
+            const int mTiles = __builtin_amdgcn_readfirstlane((live_rows + 63) >> 6);
+            const int q_tiles = mTiles * ((inv.wq.n + 63) >> 6);
+            const int k_tiles = mTiles * ((inv.wk.n + 63) >> 6);
+            const int v_tiles = mTiles * ((inv.wv.n + 63) >> 6);
+
+            if constexpr (!GeneralCodebooks)
+            {
+                phaseQ8Gemm64x64<true>(smem, mixed_q8, mixed_scales, inv.wq.quantised,
+                    inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, inv.row_capacity);
+                phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
+                    inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity);
+                phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
+                    inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity);
+            }
+            else
+            {
+                rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                if (inv.wq.quantised.codebook_id == 19)
+                    phaseQ8Gemm64x64<true>(smem, mixed_q8, mixed_scales, inv.wq.quantised,
+                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, inv.row_capacity);
+                else
+                    phaseGeneralQuantisedGemm<true>(decoder, mixed_q8, mixed_scales, inv.wq.quantised,
+                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, inv.row_capacity);
+
+                if (inv.wk.quantised.codebook_id == 19)
+                    phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity);
+                else
+                    phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.wk.quantised,
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, inv.row_capacity);
+
+                if (inv.wv.quantised.codebook_id == 19)
+                    phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity);
+                else
+                    phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.wv.quantised,
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, inv.row_capacity);
+            }
+
+            // qsa_key_proj [128, H]
+            const int key_sk = (inv.qsa_key.encoding != WeightEncoding::NativeQuantised)
+                ? selectIndexerSplitK(live_rows, inv.qsa_key.n, inv.hidden / 16) : 1;
+            if (inv.qsa_key.encoding == WeightEncoding::NativeQuantised)
+            {
+                const int kt = mTiles * ((inv.qsa_key.n + 63) >> 6);
+                if constexpr (!GeneralCodebooks)
+                {
+                    phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_key.quantised,
+                        inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, 0, kt, inv.row_capacity);
+                }
+                else
+                {
+                    rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                    if (inv.qsa_key.quantised.codebook_id == 19)
+                        phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_key.quantised,
+                            inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, 0, kt, inv.row_capacity);
+                    else
+                        phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_key.quantised,
+                            inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, inv.row_capacity);
+                }
+            }
+            else if (inv.qsa_key.encoding != WeightEncoding::Absent)
+            {
+                float *dst = (key_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_key_out;
+                phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_key, dst,
+                    live_rows, inv.qsa_key.n, inv.hidden, key_sk, inv.row_capacity);
+            }
+
+            // Optional qsa_query_proj [512, H]
+            const int prefix_tokens = __builtin_amdgcn_readfirstlane(inv.replay_out->prefix_tokens);
+            const bool run_query = (inv.qsa_query.encoding != WeightEncoding::Absent && inv.qsa_query_out != nullptr) &&
+                (!inv.qsa_query_ranking_only ||
+                 (prefix_tokens + live_rows) > llaminar2::qwen4exp::QwenSparseFirstRankingLogicalRow);
+            const int qry_sk = (run_query && inv.qsa_query.encoding != WeightEncoding::NativeQuantised)
+                ? selectIndexerSplitK(live_rows, inv.qsa_query.n, inv.hidden / 16) : 1;
+
+            if (key_sk > 1)
+            {
+                prefillGridSync<6u>(inv.scratch);
+                phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
+                    inv.qsa_key_out, live_rows, inv.qsa_key.n, key_sk, inv.row_capacity);
+                if (run_query)
+                {
+                    if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+                    {
+                        const int qt = mTiles * ((inv.qsa_query.n + 63) >> 6);
+                        if constexpr (!GeneralCodebooks)
+                        {
+                            phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                        }
+                        else
+                        {
+                            rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                            if (inv.qsa_query.quantised.codebook_id == 19)
+                                phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                    inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                            else
+                                phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                    inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, inv.row_capacity);
+                        }
+                    }
+                    else
+                    {
+                        prefillGridSync<7u>(inv.scratch);
+                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
+                        phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
+                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, inv.row_capacity);
+                        if (qry_sk > 1)
+                        {
+                            prefillGridSync<0u>(inv.scratch);
+                            phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
+                                inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, inv.row_capacity);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                if (run_query)
+                {
+                    if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+                    {
+                        const int qt = mTiles * ((inv.qsa_query.n + 63) >> 6);
+                        if constexpr (!GeneralCodebooks)
+                        {
+                            phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                        }
+                        else
+                        {
+                            rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                            if (inv.qsa_query.quantised.codebook_id == 19)
+                                phaseQ8Gemm64x64<false>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                    inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
+                            else
+                                phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                    inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, inv.row_capacity);
+                        }
+                    }
+                    else
+                    {
+                        float *qdst = (qry_sk > 1) ? reinterpret_cast<float *>(sp(kPreOffIdxPartials)) : inv.qsa_query_out;
+                        phaseFloatingGemm64x64(smem, inv.mixed_out, inv.qsa_query, qdst,
+                            live_rows, inv.qsa_query.n, inv.hidden, qry_sk, inv.row_capacity);
+                    }
+                }
+                prefillGridSync<6u>(inv.scratch);
+                if (run_query && qry_sk > 1)
+                {
+                    phaseReduceSplitK(reinterpret_cast<const float *>(sp(kPreOffIdxPartials)),
+                        inv.qsa_query_out, live_rows, inv.qsa_query.n, qry_sk, inv.row_capacity);
+                }
+            }
+        }
+
+        // Phase 5: Q/K RMSNorm + RoPE + FP16 KV Ring Append + ring_head/cached_tokens advance
+        phase5QKNormRoPEKVAppend(inv, live_rows);
+    }
+
+    // =========================================================================
+    // Complete Persistent Cooperative QSA Post-Attention Prefill Megakernel
+    // (Fused attn_output_gate + SingleQ8 + Wo 64x64 + optional Split-K Reduce)
+    // =========================================================================
+    template <bool GeneralCodebooks>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
+#else
+    __global__ __launch_bounds__(kThreads, 2)
+#endif
+    void rocmRetainedPrefillQSAPostKernel(PrefillQSAPostInvocation inv)
+    {
+        __shared__ PrefillQSAShared smem;
+        const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
+        const int live_rows = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
+        if (live_rows <= 0) return;
+
+        auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
+            return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
+        };
+
+        auto *attn_q8 = reinterpret_cast<int8_t *>(sp(kPostOffAttnQ8));
+        auto *attn_scales = reinterpret_cast<float *>(sp(kPostOffAttnScales));
+
+        // Phase 1: Fused sigmoid(fa_gate) * attn_in_out + SingleQ8
+        {
+            const int tid = freshTid();
+            const int F = __builtin_amdgcn_readfirstlane(inv.feature_dim);
+            const int vf = F >> 2;
+            const int bpr = F >> 5;
+            const int total_vec = live_rows * vf;
+            const int total_ctas = (total_vec + kThreads - 1) / kThreads;
+            auto *a4 = reinterpret_cast<float4 *>(inv.attn_in_out);
+            const auto *g4 = reinterpret_cast<const float4 *>(inv.fa_gate);
+            for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+            {
+                const int vi = c * kThreads + tid;
+                if (vi >= total_vec) continue;
+                const float4 av = a4[vi];
+                const float4 gv = g4[vi];
+                const float4 out_v = make_float4(
+                    av.x / (1.0f + __expf(-gv.x)),
+                    av.y / (1.0f + __expf(-gv.y)),
+                    av.z / (1.0f + __expf(-gv.z)),
+                    av.w / (1.0f + __expf(-gv.w)));
+                a4[vi] = out_v;
+                const int row = vi / vf;
+                const int col4 = vi - row * vf;
+                quantizeFloat4Group8(out_v, reinterpret_cast<std::uint32_t *>(attn_q8), attn_scales,
+                                     vi, static_cast<std::size_t>(row) * bpr + (col4 >> 3));
+            }
+        }
+        prefillGridSync<0u>(inv.scratch);
+
+        // Phase 2: Wo projection [H, F]
+        const int sk = selectWoSplitK(live_rows, inv.feature_dim >> 5);
+        float *dst = (sk > 1) ? reinterpret_cast<float *>(sp(kPostOffWoPartials)) : inv.wo_out;
+        if constexpr (!GeneralCodebooks)
+        {
+            const int tiles = ((live_rows + 63) >> 6) * ((inv.hidden + 63) >> 6) * sk;
+            phaseQ8Gemm64x64<false>(smem, attn_q8, attn_scales, inv.wo.quantised,
+                dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+        }
+        else
+        {
+            rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+            if (inv.wo.quantised.codebook_id == 19)
+            {
+                const int tiles = ((live_rows + 63) >> 6) * ((inv.hidden + 63) >> 6) * sk;
+                phaseQ8Gemm64x64<false>(smem, attn_q8, attn_scales, inv.wo.quantised,
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+            }
+            else
+            {
+                phaseGeneralQuantisedGemm<false>(decoder, attn_q8, attn_scales, inv.wo.quantised,
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, inv.row_capacity);
+            }
+        }
+        if (sk > 1)
+        {
+            prefillGridSync<1u>(inv.scratch);
+            phaseReduceSplitK(dst, inv.wo_out, live_rows, inv.hidden, sk, inv.row_capacity);
+        }
+    }
+
+    bool isSupportedQuantised(const MatrixOperand &op, int n, int k) noexcept
+    {
+        if (op.encoding != WeightEncoding::NativeQuantised ||
+            op.n != n || op.k != k || !op.quantised.valid() ||
+            op.quantised.n != n || op.quantised.k != k)
+            return false;
+        const int cb = op.quantised.codebook_id;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24;
+    }
+
+    bool isSupportedFlex(const MatrixOperand &op, int n, int k, bool allow_absent) noexcept
+    {
+        if (op.encoding == WeightEncoding::Absent) return allow_absent;
+        if (op.encoding == WeightEncoding::NativeQuantised) return isSupportedQuantised(op, n, k);
+        return op.n == n && op.k == k && op.floating_weights != nullptr &&
+               (op.encoding == WeightEncoding::FP16 || op.encoding == WeightEncoding::BF16 ||
+                op.encoding == WeightEncoding::FP32);
+    }
+
+    bool isQ8Fast(const MatrixOperand &op) noexcept
+    {
+        return op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19;
+    }
+} // namespace
+
+std::size_t retainedROCmPrefillQSAPreScratchBytes(int row_capacity, int hidden, int low_rank) noexcept
+{
+    return computePreScratchLayout(row_capacity, hidden, low_rank).total_bytes;
+}
+
+std::size_t retainedROCmPrefillQSAPostScratchBytes(int row_capacity, int hidden, int feature_dim) noexcept
+{
+    return computePostScratchLayout(row_capacity, hidden, feature_dim).total_bytes;
+}
+
+hipError_t prepareROCmRetainedPrefillQSAPre(
+    const PrefillQSAPreInvocation &invocation,
+    int device,
+    PrefillQSAPreAdmission &admission)
+{
+    admission = {};
+    const int H = invocation.hidden;
+    const int R = invocation.low_rank;
+    if (device < 0 || invocation.row_capacity <= 1 ||
+        H <= 0 || (H % 64) != 0 || R <= 0 || (R % 32) != 0 ||
+        invocation.local_q_heads <= 0 || invocation.local_kv_heads <= 0 ||
+        invocation.kv_token_capacity <= 0 || invocation.rotary_dim <= 0 || (invocation.rotary_dim % 8) != 0 ||
+        !invocation.trunk_out || !invocation.norm_gain || !invocation.normalized_out || !invocation.activated_down_out ||
+        !invocation.read_logits_out || !invocation.mixed_out ||
+        !invocation.Q || !invocation.fa_gate || !invocation.K || !invocation.V ||
+        !invocation.qsa_key_out || !invocation.d_ring_head || !invocation.d_cached_tokens ||
+        !invocation.kv_keys_data || !invocation.kv_values_data ||
+        !invocation.replay_out || !invocation.row_params_out || !invocation.scratch)
+        return hipErrorInvalidValue;
+
+    if (invocation.has_previous_write &&
+        (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
+        return hipErrorInvalidValue;
+
+    const int n_q_gate = invocation.local_q_heads * 2 * kHeadDim;
+    const int n_kv = invocation.local_kv_heads * kHeadDim;
+    if (!isSupportedQuantised(invocation.hc_down, R, 4 * H) ||
+        !isSupportedQuantised(invocation.hc_up, 4 * H, R) ||
+        !isSupportedQuantised(invocation.wq, n_q_gate, H) ||
+        !isSupportedQuantised(invocation.wk, n_kv, H) ||
+        !isSupportedQuantised(invocation.wv, n_kv, H) ||
+        !isSupportedFlex(invocation.injection, 4, 4 * H, true) ||
+        !isSupportedFlex(invocation.qsa_key, 128, H, false) ||
+        !isSupportedFlex(invocation.qsa_query, 512, H, true))
+        return hipErrorInvalidValue;
+
+    const PreScratchLayout L = computePreScratchLayout(invocation.row_capacity, H, R);
+    if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
+        return hipErrorInvalidValue;
+
+    PrefillQSAPreInvocation bound = invocation;
+    bound.scratch_off[kPreOffMixedQ8]      = static_cast<std::uint32_t>(L.mixed_q8_off);
+    bound.scratch_off[kPreOffMixedScales]  = static_cast<std::uint32_t>(L.mixed_scales_off);
+    bound.scratch_off[kPreOffInjPartials]  = static_cast<std::uint32_t>(L.inj_partials_off);
+    bound.scratch_off[kPreOffNormQ8]       = static_cast<std::uint32_t>(L.norm_q8_off);
+    bound.scratch_off[kPreOffNormScales]   = static_cast<std::uint32_t>(L.norm_scales_off);
+    bound.scratch_off[kPreOffDownPartials] = static_cast<std::uint32_t>(L.down_partials_off);
+    bound.scratch_off[kPreOffDownP]        = static_cast<std::uint32_t>(L.down_p_off);
+    bound.scratch_off[kPreOffDownR]        = static_cast<std::uint32_t>(L.down_r_off);
+    bound.scratch_off[kPreOffDownPs]       = static_cast<std::uint32_t>(L.down_ps_off);
+    bound.scratch_off[kPreOffDownRs]       = static_cast<std::uint32_t>(L.down_rs_off);
+    bound.scratch_off[kPreOffIdxPartials]  = static_cast<std::uint32_t>(L.idx_partials_off);
+
+    const bool q8_fast = isQ8Fast(bound.hc_down) && isQ8Fast(bound.hc_up) &&
+        isQ8Fast(bound.wq) && isQ8Fast(bound.wk) && isQ8Fast(bound.wv) &&
+        (bound.injection.encoding == WeightEncoding::Absent || bound.injection.encoding == WeightEncoding::FP32) &&
+        (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key)) &&
+        (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));
+
+    if (!q8_fast && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
+        return hipErrorInvalidValue;
+
+    const void *fn = q8_fast
+        ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<false>)
+        : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<true>);
+
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+    if (prev_dev != device)
+    {
+        const hipError_t st = hipSetDevice(device);
+        if (st != hipSuccess) return st;
+    }
+    int active = 0;
+    hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
+    if (st == hipSuccess)
+    {
+        int cus = 0;
+        st = hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device);
+        if (st == hipSuccess && active > 0 && cus > 0)
+        {
+            admission.invocation = bound;
+            admission.function = fn;
+            admission.device = device;
+            admission.grid = static_cast<unsigned>(active * cus);
+            admission.general_codebooks = !q8_fast;
+        }
+        else if (st == hipSuccess) st = hipErrorInvalidConfiguration;
+    }
+    if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
+    return st;
+}
+
+hipError_t launchROCmRetainedPrefillQSAPre(
+    const PrefillQSAPreAdmission &admission,
+    hipStream_t stream) noexcept
+{
+    if (!admission.function || admission.grid == 0u || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        return hipErrorInvalidValue;
+    PrefillQSAPreInvocation arg = admission.invocation;
+    void *args[1] = {&arg};
+    return hipLaunchKernel(admission.function, dim3(admission.grid), dim3(kThreads), args, 0, stream);
+}
+
+hipError_t prepareROCmRetainedPrefillQSAPost(
+    const PrefillQSAPostInvocation &invocation,
+    int device,
+    PrefillQSAPostAdmission &admission)
+{
+    admission = {};
+    if (device < 0 || invocation.row_capacity <= 1 ||
+        invocation.hidden <= 0 || (invocation.hidden % 64) != 0 ||
+        invocation.feature_dim <= 0 || (invocation.feature_dim % 64) != 0 ||
+        !invocation.attn_in_out || !invocation.fa_gate || !invocation.wo_out || !invocation.scratch ||
+        !isSupportedQuantised(invocation.wo, invocation.hidden, invocation.feature_dim))
+        return hipErrorInvalidValue;
+
+    const PostScratchLayout L = computePostScratchLayout(
+        invocation.row_capacity, invocation.hidden, invocation.feature_dim);
+    if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
+        return hipErrorInvalidValue;
+
+    PrefillQSAPostInvocation bound = invocation;
+    bound.scratch_off[kPostOffAttnQ8]     = static_cast<std::uint32_t>(L.attn_q8_off);
+    bound.scratch_off[kPostOffAttnScales] = static_cast<std::uint32_t>(L.attn_scales_off);
+    bound.scratch_off[kPostOffWoPartials] = static_cast<std::uint32_t>(L.wo_partials_off);
+
+    const bool q8_fast = isQ8Fast(bound.wo);
+    if (!q8_fast && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
+        return hipErrorInvalidValue;
+
+    const void *fn = q8_fast
+        ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<false>)
+        : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<true>);
+
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+    if (prev_dev != device)
+    {
+        const hipError_t st = hipSetDevice(device);
+        if (st != hipSuccess) return st;
+    }
+    int active = 0;
+    hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
+    if (st == hipSuccess)
+    {
+        int cus = 0;
+        st = hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device);
+        if (st == hipSuccess && active > 0 && cus > 0)
+        {
+            admission.invocation = bound;
+            admission.function = fn;
+            admission.device = device;
+            admission.grid = static_cast<unsigned>(active * cus);
+            admission.general_codebooks = !q8_fast;
+        }
+        else if (st == hipSuccess) st = hipErrorInvalidConfiguration;
+    }
+    if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
+    return st;
+}
+
+hipError_t launchROCmRetainedPrefillQSAPost(
+    const PrefillQSAPostAdmission &admission,
+    hipStream_t stream) noexcept
+{
+    if (!admission.function || admission.grid == 0u || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+        return hipErrorInvalidValue;
+    PrefillQSAPostInvocation arg = admission.invocation;
+    void *args[1] = {&arg};
+    return hipLaunchKernel(admission.function, dim3(admission.grid), dim3(kThreads), args, 0, stream);
+}
+
+} // namespace llaminar2::rocm::retained_prefill_qsa

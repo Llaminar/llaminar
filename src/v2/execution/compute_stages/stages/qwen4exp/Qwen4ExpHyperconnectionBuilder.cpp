@@ -433,45 +433,6 @@ std::string Qwen4ExpHyperconnectionBuilder::appendWrite(ComputeGraph &graph,Bloc
     nodes.push_back({write,std::make_unique<Stage>(Stage::Params{.device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
         .operation=Stage::ResidualWrite{c.hidden,read.buffers_.trunk,b.block,b.injectionLogits,b.outputTrunk}}),writeDependencies});
     install(graph,std::move(nodes),c.device);
-#ifdef HAVE_ROCM
-    // Overlap the 4x(4*hidden) FP32 W_inject GEMM (~56 us) on the concurrent
-    // side lane against the PCIe-bound TP AllReduce (~181 us) producing the
-    // block output, rather than putting it on the primary critical path.
-    if (c.device.is_rocm() && c.rows.capacity > 1 &&
-        c.arithmetic == Qwen4ExpProjectionArithmetic::Ordinary &&
-        c.readExecution != Qwen4ExpHCReadExecution::PersistentOriginalPhases &&
-        c.readExecution != Qwen4ExpHCReadExecution::CTAOwnedOriginalTail &&
-        dependencies.size() == 1)
-    {
-        const auto *arNode = graph.getNode(dependencies.front());
-        if (arNode && arNode->stage &&
-            arNode->stage->type() == ComputeStageType::ALLREDUCE &&
-            arNode->dependencies.size() == 1)
-        {
-            const std::string &forkNode = arNode->dependencies.front();
-            const auto *fNode = graph.getNode(forkNode);
-            bool collides = (!fNode || forkNode == inject || forkNode == write);
-            for (const auto &br : graph.concurrentSideBranches())
-            {
-                if (br.fork_node == forkNode || br.producer_node == forkNode ||
-                    br.producer_node == inject || br.join_node == write)
-                {
-                    collides = true;
-                    break;
-                }
-            }
-            if (!collides)
-            {
-                graph.addDependency(inject, forkNode);
-                graph.addConcurrentSideBranch({
-                    .fork_node = forkNode,
-                    .producer_node = inject,
-                    .join_node = write,
-                });
-            }
-        }
-    }
-#endif
     if((c.readExecution==Qwen4ExpHCReadExecution::PersistentOriginalPhases||c.readExecution==Qwen4ExpHCReadExecution::CTAOwnedOriginalTail)) {
 #ifdef HAVE_ROCM
         const auto normName=c.prefix+"branch_norm",downName=c.prefix+"read_down",upName=c.prefix+"read_up";

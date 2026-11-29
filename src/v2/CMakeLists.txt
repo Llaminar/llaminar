@@ -812,6 +812,8 @@ if(HAVE_ROCM)
         kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
@@ -1605,6 +1607,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/GDNProjectionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp

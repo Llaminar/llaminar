@@ -284,4 +284,13 @@ namespace llaminar2
      * @param previous_write_node Original attention residual write joined to the staged FFN read.
      */
     void lowerROCmMappedRetainedM1HCFFN(ComputeGraph& graph,const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm prefill post-attention HC+Router+Shared+Routed MoE FFN
+     *        region into ONE persistent cooperative megakernel launch supporting all 18 NativeQuantised codebooks.
+     * @param graph Original composed participant-local prefill graph before preparation.
+     * @param previous_write_node Original attention residual write boundary (`composition.attention_terminal`).
+     * @return True when the closed prefill region was lowered; false when the topology does not match.
+     */
+    bool lowerROCmRetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
 }
