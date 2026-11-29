@@ -583,6 +583,103 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     EXPECT_EQ(flow.count(), 3u); // 200 (live), 300 + the re-admitted 100
 }
 
+/** @test R54e F1 (blocking): the serving boundary must NEVER treat a
+ * pending-holding record as content-less — a restore that moved failed
+ * retires into pending_retire (R51 two-call window) still owns admitted
+ * quota. The next same-prefix admission RE-ATTEMPTS the retries first
+ * (heal), then removes the record only when pending is empty (fresh miss);
+ * the quota returns to its pre-store value. */
+TEST(PooledServingSlotOwner, PendingOwnedRecordIsRetriedNotSilentlyRetiredAndHeals)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "directory permissions are bypassed by root; the "
+                        "failure-injection must run unprivileged";
+    TraceFixture fx;
+    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+        std::nullopt, 42, 4, 8);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    std::string error;
+    int restored = -1;
+    // A: miss -> live -> store (retire the request to disk).
+    ASSERT_TRUE(owner.admitSlot(0, 201, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
+        {publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    // The R51 two-call window: remove directory WRITE so the restore's retires
+    // fail after the successful import (reads still work).
+    std::error_code ec;
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::remove, ec);
+    ASSERT_FALSE(ec);
+    // B: same prefix -> HIT (restore succeeds; the retires EACCES -> the
+    // record becomes content-less WITH pending_retire owning the quota).
+    ASSERT_TRUE(owner.admitSlot(0, 202, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 12); // The stored prefix: head 8 + tail 4.
+    const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(quota_holding, 0u);
+    owner.releaseSlot(0);
+    // Heal: restore write permission; the next same-prefix admission retries
+    // pending FIRST, then removes the (now truly content-less) record and
+    // admits FRESH — the held quota is released, never silently stranded.
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::add);
+    restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 203, "24h", "k", prompt, restored, error))
+        << error;
+    EXPECT_EQ(restored, 0); // fresh miss (the record was retired-owned).
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
+        << "the owned pending quota must be released by the retry";
+}
+
+/** @test R54e F1 fail branch: while the pending retries STILL fail (write
+ * permission not restored), the same-prefix admission is REFUSED precisely —
+ * the record keeps the pending quota (owned, healed later) instead of being
+ * silently removed; after the heal, the SAME prefix admits fresh. */
+TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "directory permissions are bypassed by root; the "
+                        "failure-injection must run unprivileged";
+    TraceFixture fx;
+    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+        std::nullopt, 42, 4, 8);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 211, "24h", "k", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
+        {publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    std::error_code ec;
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::remove, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(owner.admitSlot(0, 212, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 12); // The stored prefix: head 8 + tail 4.
+    const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(quota_holding, 0u);
+    owner.releaseSlot(0);
+    // Still unhealed: the admission must REFUSE precisely (never remove).
+    restored = -1;
+    EXPECT_FALSE(owner.admitSlot(0, 213, "24h", "k", prompt, restored, error));
+    EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_holding)
+        << "the admitted quota stays owned by the record";
+    // Heal -> the same prefix admits fresh (the retry released the quota).
+    std::filesystem::permissions(fx.dir.path,
+        std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::add);
+    restored = -1;
+    error.clear();
+    ASSERT_TRUE(owner.admitSlot(0, 214, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 0);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+}
+
 /** @test R53b F-owner: a content-less record at the SERVING boundary (an
  * admission whose retirement demotion failed before any store write) is
  * retired through the ONE removal contract — the SAME prefix re-admits

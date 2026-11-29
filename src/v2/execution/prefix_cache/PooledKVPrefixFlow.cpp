@@ -118,6 +118,9 @@ void rollbackPublishedExtents(PooledKVPrefixFlow &flow, PagedKVArchiveStore &sto
     {
         if (!store.retire(key))
         {
+            // Defensive: the rollback runs only after a successful put under
+            // this very record's admission, so mutableRecord cannot be null
+            // here (unreachable guard; kept fail-closed rather than assumed).
             if (rec != nullptr)
                 rec->pending_retire.push_back(key);
         }
@@ -138,6 +141,20 @@ void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store)
     rec.pending_retire = std::move(still);
 }
 } // namespace
+bool PooledKVPrefixFlow::retryPendingRetires(std::uint64_t ns,
+                                           std::uint64_t prefix)
+{
+    auto *rec = mutableRecord(ns, prefix);
+    if (rec == nullptr || rec->pending_retire.empty())
+        return true;
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+        return false; // No route: the owned quota cannot be released.
+    retryPendingRetire(*rec, *store); // R51 contract, same healing semantics.
+    return rec->pending_retire.empty();
+}
+
+
 
 namespace
 {
@@ -357,7 +374,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
     if (!binding.truncateAllLayers(head_rows))
     {
         rollbackPublishedExtents(*this, *store, ns, prefix, published);
-        outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back)";
+        outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back or kept owned pending)";
         return outcome;
     }
     rec->resident_head_rows = head_rows;

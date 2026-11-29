@@ -81,8 +81,32 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // is closed at the serving boundary too).
     if (rec && rec->head_extents.empty() && rec->stored_rows == 0)
     {
-        (void)flow_->removeRecord(ns, prefix);
-        rec = nullptr;
+        // R54e F1: pending_retire means the record OWNS admitted quota (a
+        // real retire failed — e.g. an R51-style transient directory
+        // failure on the restore or rollback path; both clear the head/tail
+        // and move the failed keys into pending). Such a record is NOT
+        // content-less: silently removing it would strand owned quota.
+        // Re-attempt the retries FIRST (the R51 healing contract); remove
+        // only when they fully succeed, otherwise refuse precisely and keep
+        // the record (owned + admitted) — never a silent drop.
+        if (!rec->pending_retire.empty())
+        {
+            if (!flow_->retryPendingRetires(ns, prefix))
+            {
+                error = "pooled prefix has admitted quota pending retirement "
+                        "(a prior retire failed); same-prefix admission is "
+                        "refused until the pending retires succeed";
+                bindings_[static_cast<std::size_t>(slot)].reset();
+                return false;
+            }
+            rec = flow_->record(ns, prefix);
+        }
+        if (rec != nullptr && rec->pending_retire.empty() &&
+            rec->head_extents.empty() && rec->stored_rows == 0)
+        {
+            (void)flow_->removeRecord(ns, prefix);
+            rec = nullptr;
+        }
     }
     // A HIT is any store-resident record: head+tail (multi-page demotion) or
     // head-only with the stored row count (single-page whole store, F1(a)).

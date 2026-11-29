@@ -151,6 +151,16 @@ public:
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
         std::uint64_t prefix_id) const;
+    /** @brief R54e F1: re-attempt the record's pending retires (R51
+     * contract) at the serving boundary.
+     *
+     * @return True when the record has NO pending retires afterwards
+     * (either it had none, or every retry succeeded). A false return means
+     * the record still owns admitted quota and must NEVER be treated as
+     * content-less (a silent removal would strand unowned quota). */
+    bool retryPendingRetires(std::uint64_t namespace_id,
+                             std::uint64_t prefix_id);
+
     /** @brief Remove one record (the §8.4 cascade's exact discard): the
      * bounded metadata slot is freed (count_--, erase) — a later same-prefix
      * request re-admits fresh instead of duplicate-refusing on a zombie. */
