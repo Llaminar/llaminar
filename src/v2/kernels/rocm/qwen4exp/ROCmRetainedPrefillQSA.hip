@@ -267,6 +267,16 @@ namespace
     // =========================================================================
     // Subgroup-32 and Float4-Group-8 Q8 Quantization Helpers
     // =========================================================================
+    template <int XorMask>
+    __device__ __forceinline__ float fastXorF32(float v)
+    {
+#if defined(__GFX9__)
+        return __uint_as_float(__hip_ds_swizzle_N<(XorMask << 10) | 0x1F>(__float_as_uint(v)));
+#else
+        return __shfl_xor(v, XorMask, 32);
+#endif
+    }
+
     __device__ __forceinline__ void quantizeFloat4Group8(
         float4 v,
         std::uint32_t *__restrict__ out_q8_u32,
@@ -275,9 +285,9 @@ namespace
         std::size_t blk_idx)
     {
         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        amax = fmaxf(amax, shflXor32(amax, 4));
-        amax = fmaxf(amax, shflXor32(amax, 2));
-        amax = fmaxf(amax, shflXor32(amax, 1));
+        amax = fmaxf(amax, fastXorF32<4>(amax));
+        amax = fmaxf(amax, fastXorF32<2>(amax));
+        amax = fmaxf(amax, fastXorF32<1>(amax));
         const float scale = amax * (1.0f / 127.0f);
         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
         const int q0 = max(-127, min(127, static_cast<int>(rintf(v.x * inv))));
@@ -303,11 +313,11 @@ namespace
     {
         const int lane = static_cast<int>(threadIdx.x) & 31;
         float amax = fabsf(val);
-        amax = fmaxf(amax, shflXor32(amax, 16));
-        amax = fmaxf(amax, shflXor32(amax, 8));
-        amax = fmaxf(amax, shflXor32(amax, 4));
-        amax = fmaxf(amax, shflXor32(amax, 2));
-        amax = fmaxf(amax, shflXor32(amax, 1));
+        amax = fmaxf(amax, fastXorF32<16>(amax));
+        amax = fmaxf(amax, fastXorF32<8>(amax));
+        amax = fmaxf(amax, fastXorF32<4>(amax));
+        amax = fmaxf(amax, fastXorF32<2>(amax));
+        amax = fmaxf(amax, fastXorF32<1>(amax));
         const float scale = amax * (1.0f / 127.0f);
         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
         const int q = max(-127, min(127, static_cast<int>(rintf(val * inv))));

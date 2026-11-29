@@ -345,14 +345,30 @@ namespace
         return total;
     }
 
+    template <int XorMask>
+    __device__ __forceinline__ float fastXorF32(float v)
+    {
+#if defined(__GFX9__)
+        return __uint_as_float(__hip_ds_swizzle_N<(XorMask << 10) | 0x1F>(__float_as_uint(v)));
+#else
+        return __shfl_xor(v, XorMask, 32);
+#endif
+    }
+
+    __device__ __forceinline__ float fastCanonicalQ8Scale(float amax)
+    {
+        return device_q8_activation_contract::publishPositiveFiniteHalfScale(
+            device_q8_activation_contract::boundedScale(amax));
+    }
+
     __device__ __forceinline__ void quantizeFloat4Group8(
         float4 v, std::uint32_t *dst_q8_u32, float *dst_sc, std::size_t vec4_off, std::size_t blk_off)
     {
         float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        maximum = fmaxf(maximum, __shfl_xor(maximum, 4, 8));
-        maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 8));
-        maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 8));
-        const float scale = rocm::decode_equivalent::q8Scale(maximum);
+        maximum = fmaxf(maximum, fastXorF32<4>(maximum));
+        maximum = fmaxf(maximum, fastXorF32<2>(maximum));
+        maximum = fmaxf(maximum, fastXorF32<1>(maximum));
+        const float scale = fastCanonicalQ8Scale(maximum);
         const float inv_s = 1.0f / scale;
         if ((threadIdx.x & 7u) == 0u)
             dst_sc[blk_off] = scale;
@@ -371,12 +387,12 @@ namespace
         float val, int8_t *dst_q8, float *dst_sc, std::size_t elem_off, std::size_t blk_off)
     {
         float amax = fabsf(val);
-        amax = fmaxf(amax, shflXor32(amax, 16));
-        amax = fmaxf(amax, shflXor32(amax, 8));
-        amax = fmaxf(amax, shflXor32(amax, 4));
-        amax = fmaxf(amax, shflXor32(amax, 2));
-        amax = fmaxf(amax, shflXor32(amax, 1));
-        const float sc = rocm::decode_equivalent::q8Scale(amax);
+        amax = fmaxf(amax, fastXorF32<16>(amax));
+        amax = fmaxf(amax, fastXorF32<8>(amax));
+        amax = fmaxf(amax, fastXorF32<4>(amax));
+        amax = fmaxf(amax, fastXorF32<2>(amax));
+        amax = fmaxf(amax, fastXorF32<1>(amax));
+        const float sc = fastCanonicalQ8Scale(amax);
         const float inv = 1.0f / sc;
         dst_q8[elem_off] = static_cast<int8_t>(rocm::decode_equivalent::quantizeQ8(val, inv));
         if ((threadIdx.x & 31u) == 0u)
@@ -1151,7 +1167,8 @@ namespace
             const std::uint64_t off = static_cast<std::uint64_t>(row) * R + col;
             if (inv.raw_down_out && inv.raw_down_out != inv.activated_down_out)
                 inv.raw_down_out[off] = sum;
-            hc_down_publication::publish(sum, out_view, off);
+            hc_down_publication::publish(sum, out_view, off,
+                hc_down_publication::NativePositiveHalfScalePublication{});
         }
     }
 
