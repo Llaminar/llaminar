@@ -103,6 +103,27 @@ const PooledPrefixRecord *PooledKVPrefixFlow::record(std::uint64_t ns,
 
 namespace
 {
+
+/** @brief R54e: the demotion rollback retires every published section; a
+ * REAL retire failure leaves the extent ADMITTED but never unowned — the key
+ * moves into the record's pending_retire (owned, retried by every later
+ * demotion/restore operation). Successes release quota; failures keep the
+ * record as the single owner. */
+void rollbackPublishedExtents(PooledKVPrefixFlow &flow, PagedKVArchiveStore &store,
+    const std::uint64_t ns, const std::uint64_t prefix,
+    const std::vector<PagedKVArchiveExtentKey> &published)
+{
+    auto *rec = flow.mutableRecord(ns, prefix);
+    for (const auto &key : published)
+    {
+        if (!store.retire(key))
+        {
+            if (rec != nullptr)
+                rec->pending_retire.push_back(key);
+        }
+    }
+}
+
 /** @brief R51 retry: pending retire failures (real remove errors) are
  * re-attempted BEFORE any gate of the operation can refuse — a
  * live/zero-deficit/not-resident/whole-prefix refusal still heals them.
@@ -312,7 +333,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         auto key = putExtent(heads[layer], prefix);
         if (!key)
         {
-            for (auto &done : published) (void)store->retire(done);
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
             outcome.refusal = "head demotion store.put failed at layer " + std::to_string(layer);
             return outcome;
         }
@@ -323,7 +344,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         auto key = putExtent(tails[layer], prefix);
         if (!key)
         {
-            for (auto &done : published) (void)store->retire(done);
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
             outcome.refusal = "tail demotion store.put failed at layer " + std::to_string(layer);
             return outcome;
         }
@@ -335,8 +356,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
     // lost its rows).
     if (!binding.truncateAllLayers(head_rows))
     {
-        for (auto &done : published)
-            (void)store->retire(done);
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
         outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back)";
         return outcome;
     }
@@ -434,7 +454,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         }
         if (!key)
         {
-            for (auto &done : published) (void)store->retire(done);
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
             if (refusal)
                 *refusal = "storeFullPrefix store.put failed: " + put_refusal;
             return false;
