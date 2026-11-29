@@ -117,6 +117,10 @@ public:
         std::span<const std::byte> read() const;
         /** @return Original allocation/suballocation issuer identity, never a free-capacity observation. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
+        /** @return The EXACT frame incarnation (pool identity + frame index +
+         * generation) — the D4 descriptor key: one descriptor per live frame,
+         * publication roots reference the ordinal. */
+        FrameHandle frameIdentity() const noexcept { return handle_; }
         /** @brief Register one new consumer before view closure or request retirement. */
         ReadAccess registerRead() const;
         /**
@@ -155,6 +159,8 @@ public:
         std::span<const std::byte> read() const;
         /** @return Original physical issuer, never a second capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
+        /** @return The EXACT shared frame incarnation (the D4 descriptor key). */
+        FrameHandle frameIdentity() const noexcept { return handle_; }
         /** @brief Register one consumer of the shared content before any closure or retirement. */
         ReadAccess registerRead() const;
         /** @return Immutable shared content version. */
