@@ -10,6 +10,22 @@
  * non-temporal weight streaming on GFX9, and unpack-before-prefetch hiding.
  */
 
+template <int N, typename Fn, int... Is>
+__device__ __forceinline__ void moe_prefill_static_for_impl(Fn&& fn, std::integer_sequence<int, Is...>)
+{
+    (fn(std::integral_constant<int, Is>{}), ...);
+}
+
+/**
+ * @brief Compile-time unrolled loop so AMDGPU LLVM keeps per-row accumulators in static scalar VGPRs
+ *        instead of lowering runtime-bounded arrays to `s_set_gpr_idx_on/off` pipeline stalls on GFX9.
+ */
+template <int N, typename Fn>
+__device__ __forceinline__ void moe_prefill_static_for(Fn&& fn)
+{
+    moe_prefill_static_for_impl<N>(std::forward<Fn>(fn), std::make_integer_sequence<int, N>{});
+}
+
 template <NativeQuantisedFormatPrefill FMT, bool NT_LOAD>
 __device__ __forceinline__ MoEPrefillRawWeightBlock<FMT>
 moe_prefill_fetch_raw_weight_block_kb5(
@@ -116,22 +132,17 @@ void moe_grouped_gate_up_kb5_prefill_kernel(
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
 
     constexpr int BUFS = SINGLE_BUF ? 1 : 2;
-    constexpr bool HYBRID_LDS_TOT = (SINGLE_BUF && TM == 12 && TN == 64);
-    constexpr int REG_R = HYBRID_LDS_TOT ? 6 : TM;
+    // Compile-time static_for<TM> eliminates dynamic VGPR indexing (s_set_gpr_idx) and allows
+    // all TM<=12 accumulators to live in static VGPRs (<=64 VGPRs, 0B spills, 16 waves/CU on gfx906).
+    constexpr int REG_R = TM;
     __shared__ __align__(16) int32_t sA[BUFS][KB][TM * 8];
     __shared__ __align__(8) uint2 sMeta[BUFS][KB][TM];
     __shared__ int sRow[TM];
-    __shared__ float sTot[HYBRID_LDS_TOT ? (TM - REG_R) : 1][TN];
     if (tid < u_rows) {
         const int src = group_token_indices[u_off + tid];
         const int r = grouped_indices_are_route_slots ? (src / top_k) : src;
         if (r < 0 || r >= seq_len) { moe_prefill_fail_fast_invalid_grouped_index(); return; }
         sRow[tid] = r;
-    }
-    if constexpr (HYBRID_LDS_TOT) {
-#pragma unroll
-        for (int r = 0; r < TM - REG_R; ++r)
-            sTot[r][tid] = 0.0f;
     }
     moe_prefill_block_barrier<TN>();
 
@@ -186,49 +197,42 @@ void moe_grouped_gate_up_kb5_prefill_kernel(
                     pf_raw = moe_prefill_fetch_raw_weight_block_kb5<FMT, SINGLE_BUF>(desc, static_cast<size_t>(lin));
                 const int4* a_base = reinterpret_cast<const int4*>(sA[rbuf][kb]);
                 const uint2* m_base = sMeta[rbuf][kb];
-#pragma unroll
-                for (int r = 0; r < TM; ++r) {
-                    if (r >= u_rows) break;
-                    const int4 alo = a_base[r * 2];
-                    const int4 ahi = a_base[r * 2 + 1];
-                    const uint2 mt = m_base[r];
-                    int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, pg[0], 0);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, pg[1], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, pg[2], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, pg[3], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, pg[4], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, pg[5], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, pg[6], dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, pg[7], dot);
-                    const float sa = __uint_as_float(mt.x);
-                    if constexpr (Traits::is_asymmetric) {
-                        const float sd = ::llaminar2::device_fp32_contract::multiply(
-                            ::llaminar2::device_fp32_contract::multiply(sa, bw.s0),
-                            static_cast<float>(dot));
-                        const float mc = ::llaminar2::device_fp32_contract::multiply(
-                            ::llaminar2::device_fp32_contract::multiply(sa, bw.s1),
-                            __uint_as_float(mt.y));
-                        partials[r] = ::llaminar2::device_fp32_contract::add(
-                            partials[r], ::llaminar2::device_fp32_contract::add(sd, mc));
-                    } else {
-                        partials[r] = rocm_native_quantised_commit_single_scale_block(partials[r], dot, bw.s0, sa);
+                moe_prefill_static_for<TM>([&](auto ir) __attribute__((always_inline)) {
+                    constexpr int r = ir.value;
+                    if (r < u_rows) {
+                        const int4 alo = a_base[r * 2];
+                        const int4 ahi = a_base[r * 2 + 1];
+                        const uint2 mt = m_base[r];
+                        int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, pg[0], 0);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, pg[1], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, pg[2], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, pg[3], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, pg[4], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, pg[5], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, pg[6], dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, pg[7], dot);
+                        const float sa = __uint_as_float(mt.x);
+                        if constexpr (Traits::is_asymmetric) {
+                            const float sd = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(sa, bw.s0),
+                                static_cast<float>(dot));
+                            const float mc = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(sa, bw.s1),
+                                __uint_as_float(mt.y));
+                            partials[r] = ::llaminar2::device_fp32_contract::add(
+                                partials[r], ::llaminar2::device_fp32_contract::add(sd, mc));
+                        } else {
+                            partials[r] = rocm_native_quantised_commit_single_scale_block(partials[r], dot, bw.s0, sa);
+                        }
                     }
-                }
+                });
             }
-#pragma unroll
-            for (int r = 0; r < TM; ++r) {
-                if (r >= u_rows) break;
-                if constexpr (HYBRID_LDS_TOT) {
-                    if (r < REG_R) {
-                        reg_tot[r] = (u_kp == 1) ? partials[r] : rocm_native_quantised_accumulate_rn(reg_tot[r], partials[r]);
-                    } else {
-                        const float prev = sTot[r - REG_R][tid];
-                        sTot[r - REG_R][tid] = (u_kp == 1) ? partials[r] : rocm_native_quantised_accumulate_rn(prev, partials[r]);
-                    }
-                } else {
+            moe_prefill_static_for<TM>([&](auto ir) __attribute__((always_inline)) {
+                constexpr int r = ir.value;
+                if (r < u_rows) {
                     reg_tot[r] = (u_kp == 1) ? partials[r] : rocm_native_quantised_accumulate_rn(reg_tot[r], partials[r]);
                 }
-            }
+            });
         }
         if (part + 1 < u_kp) {
             if constexpr (SINGLE_BUF) {
@@ -243,17 +247,18 @@ void moe_grouped_gate_up_kb5_prefill_kernel(
     }
     if (lane_owns) {
         const int n_out = lin - u_bpr * N;
-#pragma unroll
-        for (int r = 0; r < TM; ++r) {
-            if (r >= u_rows) break;
-            float* dst = out + static_cast<size_t>(u_off + r) * static_cast<size_t>(N) + n_out;
-            const float val = HYBRID_LDS_TOT ? ((r < REG_R) ? reg_tot[r] : sTot[r - REG_R][tid]) : reg_tot[r];
+        moe_prefill_static_for<TM>([&](auto ir) __attribute__((always_inline)) {
+            constexpr int r = ir.value;
+            if (r < u_rows) {
+                float* dst = out + static_cast<size_t>(u_off + r) * static_cast<size_t>(N) + n_out;
+                const float val = reg_tot[r];
 #if defined(__GFX9__)
-            __builtin_nontemporal_store(val, dst);
+                __builtin_nontemporal_store(val, dst);
 #else
-            *dst = val;
+                *dst = val;
 #endif
-        }
+            }
+        });
     }
 }
 

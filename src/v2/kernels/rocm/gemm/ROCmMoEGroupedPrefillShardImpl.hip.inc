@@ -3753,54 +3753,56 @@ void moe_grouped_down_q5_single_stage_coalesced_kernel(
 
         const int4* a_base = reinterpret_cast<const int4*>(sA[b]);
         const uint2* m_base = sMeta[b];
-#pragma unroll
-        for (int r = 0; r < TILE_M; ++r)
+        moe_prefill_static_for<TILE_M>([&](auto ir) __attribute__((always_inline)) {
+            constexpr int r = ir.value;
+            if (r < u_rows)
+            {
+                const int4 alo = a_base[r * 2];
+                const int4 ahi = a_base[r * 2 + 1];
+                const uint2 mt = m_base[r];
+                int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, packed_groups[0], 0);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, packed_groups[1], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, packed_groups[2], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, packed_groups[3], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, packed_groups[4], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, packed_groups[5], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, packed_groups[6], dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, packed_groups[7], dot);
+                const float sc_a = __uint_as_float(mt.x);
+                if constexpr (Traits::is_asymmetric)
+                {
+                    const float scaled_dot = ::llaminar2::device_fp32_contract::multiply(
+                        ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s0),
+                        static_cast<float>(dot));
+                    const float min_corr = ::llaminar2::device_fp32_contract::multiply(
+                        ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s1),
+                        __uint_as_float(mt.y));
+                    acc[r] = ::llaminar2::device_fp32_contract::add(
+                        acc[r], ::llaminar2::device_fp32_contract::add(scaled_dot, min_corr));
+                }
+                else
+                {
+                    acc[r] = rocm_native_quantised_commit_single_scale_block(
+                        acc[r], dot, bw.s0, sc_a);
+                }
+            }
+        });
+    }
+    moe_prefill_static_for<TILE_M>([&](auto ir) __attribute__((always_inline)) {
+        constexpr int r = ir.value;
+        if (r < u_rows)
         {
-            if (r >= u_rows) break;
-            const int4 alo = a_base[r * 2];
-            const int4 ahi = a_base[r * 2 + 1];
-            const uint2 mt = m_base[r];
-            int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, packed_groups[0], 0);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, packed_groups[1], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, packed_groups[2], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, packed_groups[3], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, packed_groups[4], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, packed_groups[5], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, packed_groups[6], dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, packed_groups[7], dot);
-            const float sc_a = __uint_as_float(mt.x);
-            if constexpr (Traits::is_asymmetric)
-            {
-                const float scaled_dot = ::llaminar2::device_fp32_contract::multiply(
-                    ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s0),
-                    static_cast<float>(dot));
-                const float min_corr = ::llaminar2::device_fp32_contract::multiply(
-                    ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s1),
-                    __uint_as_float(mt.y));
-                acc[r] = ::llaminar2::device_fp32_contract::add(
-                    acc[r], ::llaminar2::device_fp32_contract::add(scaled_dot, min_corr));
-            }
-            else
-            {
-                acc[r] = rocm_native_quantised_commit_single_scale_block(
-                    acc[r], dot, bw.s0, sc_a);
-            }
-        }
-    }
-    #pragma unroll
-    for (int r = 0; r < TILE_M; ++r)
-    {
-        if (r >= u_rows) break;
-        const int dst_slot = sDstSlot[r];
-        const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
-        float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
+            const int dst_slot = sDstSlot[r];
+            const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
+            float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
 #if defined(__GFX9__)
-        // Non-temporal store prevents 52 MB down_partials from evicting hot expert Q5 weights from MI50 8 MB L2.
-        __builtin_nontemporal_store(out_val, dst);
+            // Non-temporal store prevents 52 MB down_partials from evicting hot expert Q5 weights from MI50 8 MB L2.
+            __builtin_nontemporal_store(out_val, dst);
 #else
-        *dst = out_val;
+            *dst = out_val;
 #endif
-    }
+        }
+    });
 }
 
 /**
@@ -3937,44 +3939,49 @@ void moe_grouped_down_q8_single_stage_coalesced_kernel(
         const int4* a_base = reinterpret_cast<const int4*>(sA[b]);
         int4 alo = a_base[0];
         float sc_a = sAs[b][0];
-#pragma unroll
-        for (int r = 0; r < TILE_M; ++r)
-        {
-            if (r >= u_rows) break;
-            const int4 ahi = a_base[r * 2 + 1];
-            int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, w0, 0);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, w1, dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, w2, dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, w3, dot);
-            int4 alo_n{};
-            float sc_n = 0.0f;
-            if (r + 1 < u_rows)
+        moe_prefill_static_for<TILE_M>([&](auto ir) __attribute__((always_inline)) {
+            constexpr int r = ir.value;
+            if (r < u_rows)
             {
-                alo_n = a_base[(r + 1) * 2];
-                sc_n = sAs[b][r + 1];
+                const int4 ahi = a_base[r * 2 + 1];
+                int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, w0, 0);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, w1, dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, w2, dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, w3, dot);
+                int4 alo_n{};
+                float sc_n = 0.0f;
+                if constexpr (r + 1 < TILE_M)
+                {
+                    if (r + 1 < u_rows)
+                    {
+                        alo_n = a_base[(r + 1) * 2];
+                        sc_n = sAs[b][r + 1];
+                    }
+                }
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, w4, dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, w5, dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, w6, dot);
+                dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, w7, dot);
+                acc[r] = rocm_native_quantised_commit_single_scale_block(acc[r], dot, w_scale, sc_a);
+                alo = alo_n;
+                sc_a = sc_n;
             }
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, w4, dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, w5, dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, w6, dot);
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, w7, dot);
-            acc[r] = rocm_native_quantised_commit_single_scale_block(acc[r], dot, w_scale, sc_a);
-            alo = alo_n;
-            sc_a = sc_n;
-        }
+        });
     }
-#pragma unroll
-    for (int r = 0; r < TILE_M; ++r)
-    {
-        if (r >= u_rows) break;
-        const int dst_slot = sDstSlot[r];
-        const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
-        float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
+    moe_prefill_static_for<TILE_M>([&](auto ir) __attribute__((always_inline)) {
+        constexpr int r = ir.value;
+        if (r < u_rows)
+        {
+            const int dst_slot = sDstSlot[r];
+            const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
+            float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
 #if defined(__GFX9__)
-        __builtin_nontemporal_store(out_val, dst);
+            __builtin_nontemporal_store(out_val, dst);
 #else
-        *dst = out_val;
+            *dst = out_val;
 #endif
-    }
+        }
+    });
 }
 
 /**
