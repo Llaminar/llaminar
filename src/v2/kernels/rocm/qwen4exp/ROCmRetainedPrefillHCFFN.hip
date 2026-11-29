@@ -293,25 +293,25 @@ namespace
         } norm; // 1,152 B
         struct
         {
-            int32_t sA[2][16][68];
-            int32_t sB[2][16][68];
-            float sAs[2][2][64];
-            float sBs[2][2][64];
-        } q8; // 19,456 B (double-buffered 64x64 BPT=2 -> full load/compute overlap!)
+            alignas(16) int4 sA[2][16][17];
+            alignas(16) int4 sB[2][16][17];
+            alignas(16) float4 sAs[2][2][16];
+            alignas(16) float4 sBs[2][2][16];
+        } q8; // 19,456 B (native alignas(16) int4/float4 -> ds_read_b128, double-buffered BPT=2 -> 3 CTAs/CU!)
         struct
         {
-            int32_t sP[2][16][36];
-            int32_t sR[2][16][36];
-            int32_t sW[2][16][68];
-            float sPS[2][2][32];
-            float sRS[2][2][32];
-            float sWS[2][2][64];
-        } hc_up; // 19,968 B (double-buffered 32x64 BPT=2, fused sP+sR single sW read -> 3 CTAs/CU!)
+            alignas(16) int2 sP[2][16][18];
+            alignas(16) int2 sR[2][16][18];
+            alignas(16) int4 sW[2][16][17];
+            alignas(16) float2 sPS[2][2][16];
+            alignas(16) float2 sRS[2][2][16];
+            alignas(16) float4 sWS[2][2][16];
+        } hc_up; // 19,968 B (native alignas(16) int4/int2 -> ds_read_b128/b64, fused sP+sR -> 3 CTAs/CU!)
         struct
         {
-            float sA[2][16][68];
-            float sB[2][16][68];
-        } router; // 17,408 B (double-buffered 64x64 BK=16 float4 coalesced!)
+            alignas(16) float4 sA[2][16][17];
+            alignas(16) float4 sB[2][16][17];
+        } router; // 17,408 B (native alignas(16) float4 -> ds_read_b128, double-buffered 64x64 BK=16!)
         struct
         {
             float sm[8];
@@ -592,14 +592,15 @@ namespace
             uint32_t sc = 0u;
             auto issue = [&](int blk) __attribute__((always_inline)) {
                 const int t = freshTid();
-                const int bp_st = (t & 127) >> 6;
-                const int idx64 = t & 63;
-                const int gb = blk + bp_st;
                 v0 = make_uint4(0u, 0u, 0u, 0u);
                 v1 = make_uint4(0u, 0u, 0u, 0u);
                 sc = 0u;
                 if (t < 128)
                 {
+                    // Coalesced A load: adjacent lanes read 2 consecutive 32B K-blocks = 1 full 64B cache line!
+                    const int bp_st = t & 1;
+                    const int idx64 = t >> 1;
+                    const int gb = blk + bp_st;
                     const int gm = m0 + idx64;
                     if (gb < b1 && (mFull || gm < M))
                     {
@@ -610,6 +611,10 @@ namespace
                 }
                 else
                 {
+                    const int lw = t - 128;
+                    const int bp_st = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const int gb = blk + bp_st;
                     const int gn = n0 + idx64;
                     if (gb < b1 && (nFull || gn < N))
                     {
@@ -621,32 +626,40 @@ namespace
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
                 const int t = freshTid();
-                const int bp_st = (t & 127) >> 6;
-                const int idx64 = t & 63;
-                const int kg_st = bp_st * 8;
+                auto *sA32 = reinterpret_cast<int32_t (*)[16][68]>(smem.q8.sA);
+                auto *sB32 = reinterpret_cast<int32_t (*)[16][68]>(smem.q8.sB);
+                auto *sAsF = reinterpret_cast<float (*)[2][64]>(smem.q8.sAs);
+                auto *sBsF = reinterpret_cast<float (*)[2][64]>(smem.q8.sBs);
                 if (t < 128)
                 {
-                    smem.q8.sA[buf][kg_st + 0][idx64] = static_cast<int32_t>(v0.x);
-                    smem.q8.sA[buf][kg_st + 1][idx64] = static_cast<int32_t>(v0.y);
-                    smem.q8.sA[buf][kg_st + 2][idx64] = static_cast<int32_t>(v0.z);
-                    smem.q8.sA[buf][kg_st + 3][idx64] = static_cast<int32_t>(v0.w);
-                    smem.q8.sA[buf][kg_st + 4][idx64] = static_cast<int32_t>(v1.x);
-                    smem.q8.sA[buf][kg_st + 5][idx64] = static_cast<int32_t>(v1.y);
-                    smem.q8.sA[buf][kg_st + 6][idx64] = static_cast<int32_t>(v1.z);
-                    smem.q8.sA[buf][kg_st + 7][idx64] = static_cast<int32_t>(v1.w);
-                    smem.q8.sAs[buf][bp_st][idx64] = __uint_as_float(sc);
+                    const int bp_st = t & 1;
+                    const int idx64 = t >> 1;
+                    const int kg_st = bp_st * 8;
+                    sA32[buf][kg_st + 0][idx64] = static_cast<int32_t>(v0.x);
+                    sA32[buf][kg_st + 1][idx64] = static_cast<int32_t>(v0.y);
+                    sA32[buf][kg_st + 2][idx64] = static_cast<int32_t>(v0.z);
+                    sA32[buf][kg_st + 3][idx64] = static_cast<int32_t>(v0.w);
+                    sA32[buf][kg_st + 4][idx64] = static_cast<int32_t>(v1.x);
+                    sA32[buf][kg_st + 5][idx64] = static_cast<int32_t>(v1.y);
+                    sA32[buf][kg_st + 6][idx64] = static_cast<int32_t>(v1.z);
+                    sA32[buf][kg_st + 7][idx64] = static_cast<int32_t>(v1.w);
+                    sAsF[buf][bp_st][idx64] = __uint_as_float(sc);
                 }
                 else
                 {
-                    smem.q8.sB[buf][kg_st + 0][idx64] = static_cast<int32_t>(v0.x);
-                    smem.q8.sB[buf][kg_st + 1][idx64] = static_cast<int32_t>(v0.y);
-                    smem.q8.sB[buf][kg_st + 2][idx64] = static_cast<int32_t>(v0.z);
-                    smem.q8.sB[buf][kg_st + 3][idx64] = static_cast<int32_t>(v0.w);
-                    smem.q8.sB[buf][kg_st + 4][idx64] = static_cast<int32_t>(v1.x);
-                    smem.q8.sB[buf][kg_st + 5][idx64] = static_cast<int32_t>(v1.y);
-                    smem.q8.sB[buf][kg_st + 6][idx64] = static_cast<int32_t>(v1.z);
-                    smem.q8.sB[buf][kg_st + 7][idx64] = static_cast<int32_t>(v1.w);
-                    smem.q8.sBs[buf][bp_st][idx64] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc)));
+                    const int lw = t - 128;
+                    const int bp_st = lw >> 6;
+                    const int idx64 = lw & 63;
+                    const int kg_st = bp_st * 8;
+                    sB32[buf][kg_st + 0][idx64] = static_cast<int32_t>(v0.x);
+                    sB32[buf][kg_st + 1][idx64] = static_cast<int32_t>(v0.y);
+                    sB32[buf][kg_st + 2][idx64] = static_cast<int32_t>(v0.z);
+                    sB32[buf][kg_st + 3][idx64] = static_cast<int32_t>(v0.w);
+                    sB32[buf][kg_st + 4][idx64] = static_cast<int32_t>(v1.x);
+                    sB32[buf][kg_st + 5][idx64] = static_cast<int32_t>(v1.y);
+                    sB32[buf][kg_st + 6][idx64] = static_cast<int32_t>(v1.z);
+                    sB32[buf][kg_st + 7][idx64] = static_cast<int32_t>(v1.w);
+                    sBsF[buf][bp_st][idx64] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc)));
                 }
             };
 
@@ -662,23 +675,23 @@ namespace
                 const bool hasNext = (blk + BPT < b1);
                 if (hasNext) issue(blk + BPT);
                 const int tc = freshTid();
-                const int mr_loc = (tc & 15) * 4;
-                const int nc_loc = (tc >> 4) * 4;
+                const int mr4 = tc & 15;
+                const int nc4 = tc >> 4;
                 #pragma unroll 1
                 for (int s = 0; s < BPT; ++s)
                 {
                     if (blk + s >= b1) break;
                     int32_t d[4][4];
-                    int4 av_cur = *reinterpret_cast<const int4 *>(&smem.q8.sA[cur][s * 8 + 0][mr_loc]);
-                    int4 bv_cur = *reinterpret_cast<const int4 *>(&smem.q8.sB[cur][s * 8 + 0][nc_loc]);
+                    int4 av_cur = smem.q8.sA[cur][s * 8 + 0][mr4];
+                    int4 bv_cur = smem.q8.sB[cur][s * 8 + 0][nc4];
                     #pragma unroll
                     for (int g = 0; g < 8; ++g)
                     {
                         int4 av_nxt{}, bv_nxt{};
                         if (g < 7)
                         {
-                            av_nxt = *reinterpret_cast<const int4 *>(&smem.q8.sA[cur][s * 8 + g + 1][mr_loc]);
-                            bv_nxt = *reinterpret_cast<const int4 *>(&smem.q8.sB[cur][s * 8 + g + 1][nc_loc]);
+                            av_nxt = smem.q8.sA[cur][s * 8 + g + 1][mr4];
+                            bv_nxt = smem.q8.sB[cur][s * 8 + g + 1][nc4];
                         }
                         const int32_t a4[4] = {av_cur.x, av_cur.y, av_cur.z, av_cur.w};
                         const int32_t b4[4] = {bv_cur.x, bv_cur.y, bv_cur.z, bv_cur.w};
@@ -692,8 +705,8 @@ namespace
                         av_cur = av_nxt;
                         bv_cur = bv_nxt;
                     }
-                    const float4 as4 = *reinterpret_cast<const float4 *>(&smem.q8.sAs[cur][s][mr_loc]);
-                    const float4 bs4 = *reinterpret_cast<const float4 *>(&smem.q8.sBs[cur][s][nc_loc]);
+                    const float4 as4 = smem.q8.sAs[cur][s][mr4];
+                    const float4 bs4 = smem.q8.sBs[cur][s][nc4];
                     const float af[4] = {as4.x, as4.y, as4.z, as4.w};
                     const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
                     #pragma unroll
@@ -1203,7 +1216,7 @@ namespace
                     sc_raw = 0u;
                     if (t < 128)
                     {
-                        const int l_pr = t & 63, bp_pr = l_pr >> 5, mi_pr = l_pr & 31;
+                        const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
                         const bool isR = (t >= 64);
                         const unsigned gb = groupBase + static_cast<unsigned>(bp_pr);
                         const unsigned gm = rowBase + static_cast<unsigned>(mi_pr);
@@ -1233,10 +1246,10 @@ namespace
                     const int t = freshTid();
                     if (t < 128)
                     {
-                        const int l_pr = t & 63, bp_pr = l_pr >> 5, mi_pr = l_pr & 31;
+                        const int l_pr = t & 63, bp_pr = l_pr & 1, mi_pr = l_pr >> 1;
                         const int kg = bp_pr * Words;
-                        auto &dst = (t >= 64) ? smem.hc_up.sR[buf] : smem.hc_up.sP[buf];
-                        auto &dstS = (t >= 64) ? smem.hc_up.sRS[buf] : smem.hc_up.sPS[buf];
+                        auto *dst = reinterpret_cast<int32_t (*)[36]>((t >= 64) ? smem.hc_up.sR[buf] : smem.hc_up.sP[buf]);
+                        auto *dstS = reinterpret_cast<float (*)[32]>((t >= 64) ? smem.hc_up.sRS[buf] : smem.hc_up.sPS[buf]);
                         dst[kg + 0][mi_pr] = static_cast<int32_t>(d0.x);
                         dst[kg + 1][mi_pr] = static_cast<int32_t>(d0.y);
                         dst[kg + 2][mi_pr] = static_cast<int32_t>(d0.z);
@@ -1251,15 +1264,17 @@ namespace
                     {
                         const int l_w = t - 128, bp_w = l_w >> 6, ni_w = l_w & 63;
                         const int kg = bp_w * Words;
-                        smem.hc_up.sW[buf][kg + 0][ni_w] = static_cast<int32_t>(d0.x);
-                        smem.hc_up.sW[buf][kg + 1][ni_w] = static_cast<int32_t>(d0.y);
-                        smem.hc_up.sW[buf][kg + 2][ni_w] = static_cast<int32_t>(d0.z);
-                        smem.hc_up.sW[buf][kg + 3][ni_w] = static_cast<int32_t>(d0.w);
-                        smem.hc_up.sW[buf][kg + 4][ni_w] = static_cast<int32_t>(d1.x);
-                        smem.hc_up.sW[buf][kg + 5][ni_w] = static_cast<int32_t>(d1.y);
-                        smem.hc_up.sW[buf][kg + 6][ni_w] = static_cast<int32_t>(d1.z);
-                        smem.hc_up.sW[buf][kg + 7][ni_w] = static_cast<int32_t>(d1.w);
-                        smem.hc_up.sWS[buf][bp_w][ni_w] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_raw)));
+                        auto *sW32 = reinterpret_cast<int32_t (*)[68]>(smem.hc_up.sW[buf]);
+                        auto *sWSF = reinterpret_cast<float (*)[64]>(smem.hc_up.sWS[buf]);
+                        sW32[kg + 0][ni_w] = static_cast<int32_t>(d0.x);
+                        sW32[kg + 1][ni_w] = static_cast<int32_t>(d0.y);
+                        sW32[kg + 2][ni_w] = static_cast<int32_t>(d0.z);
+                        sW32[kg + 3][ni_w] = static_cast<int32_t>(d0.w);
+                        sW32[kg + 4][ni_w] = static_cast<int32_t>(d1.x);
+                        sW32[kg + 5][ni_w] = static_cast<int32_t>(d1.y);
+                        sW32[kg + 6][ni_w] = static_cast<int32_t>(d1.z);
+                        sW32[kg + 7][ni_w] = static_cast<int32_t>(d1.w);
+                        sWSF[bp_w][ni_w] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc_raw)));
                     }
                 };
 
@@ -1279,12 +1294,12 @@ namespace
                     {
                         if (groupBase + static_cast<unsigned>(slot) >= static_cast<unsigned>(bpr)) break;
                         const int ctid = freshTid();
-                        const int localRow = (ctid >> 4) * 2;
-                        const int localColumn = (ctid & 15) * 4;
+                        const int localRow2 = ctid >> 4;
+                        const int localCol4 = ctid & 15;
                         int dotP[2][4], dotR[2][4];
-                        int4 wv_cur = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][slot * Words + 0][localColumn]);
-                        int2 pv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][slot * Words + 0][localRow]);
-                        int2 rv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][slot * Words + 0][localRow]);
+                        int4 wv_cur = smem.hc_up.sW[cur][slot * Words + 0][localCol4];
+                        int2 pv_cur = smem.hc_up.sP[cur][slot * Words + 0][localRow2];
+                        int2 rv_cur = smem.hc_up.sR[cur][slot * Words + 0][localRow2];
                         #pragma unroll
                         for (int word = 0; word < Words; ++word)
                         {
@@ -1292,9 +1307,9 @@ namespace
                             if (word < Words - 1)
                             {
                                 const int nw = slot * Words + word + 1;
-                                wv_nxt = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][nw][localColumn]);
-                                pv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][nw][localRow]);
-                                rv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][nw][localRow]);
+                                wv_nxt = smem.hc_up.sW[cur][nw][localCol4];
+                                pv_nxt = smem.hc_up.sP[cur][nw][localRow2];
+                                rv_nxt = smem.hc_up.sR[cur][nw][localRow2];
                             }
                             const int w[4] = {wv_cur.x, wv_cur.y, wv_cur.z, wv_cur.w};
                             const int p[2] = {pv_cur.x, pv_cur.y};
@@ -1313,9 +1328,9 @@ namespace
                                 }
                             wv_cur = wv_nxt; pv_cur = pv_nxt; rv_cur = rv_nxt;
                         }
-                        const float4 ws4 = *reinterpret_cast<const float4 *>(&smem.hc_up.sWS[cur][slot][localColumn]);
-                        const float2 ps2 = *reinterpret_cast<const float2 *>(&smem.hc_up.sPS[cur][slot][localRow]);
-                        const float2 rs2 = *reinterpret_cast<const float2 *>(&smem.hc_up.sRS[cur][slot][localRow]);
+                        const float4 ws4 = smem.hc_up.sWS[cur][slot][localCol4];
+                        const float2 ps2 = smem.hc_up.sPS[cur][slot][localRow2];
+                        const float2 rs2 = smem.hc_up.sRS[cur][slot][localRow2];
                         const float wf[4] = {ws4.x, ws4.y, ws4.z, ws4.w};
                         const float pf[2] = {ps2.x, ps2.y};
                         const float rf[2] = {rs2.x, rs2.y};
@@ -1608,10 +1623,10 @@ namespace
                 #pragma unroll 2
                 for (int kk = 0; kk < BK_PAIRS; ++kk)
                 {
-                    const uint4 xv = *reinterpret_cast<const uint4 *>(&sh_x[cur][kk][mr]);
-                    const uint4 wv = *reinterpret_cast<const uint4 *>(&sh_w[cur][kk][nc]);
-                    const uint32_t xa[4] = {xv.x, xv.y, xv.z, xv.w};
-                    const uint32_t wb[4] = {wv.x, wv.y, wv.z, wv.w};
+                    const float4 xfv = smem.router.sA[cur][kk][mr >> 2];
+                    const float4 wfv = smem.router.sB[cur][kk][nc >> 2];
+                    const uint32_t xa[4] = {__float_as_uint(xfv.x), __float_as_uint(xfv.y), __float_as_uint(xfv.z), __float_as_uint(xfv.w)};
+                    const uint32_t wb[4] = {__float_as_uint(wfv.x), __float_as_uint(wfv.y), __float_as_uint(wfv.z), __float_as_uint(wfv.w)};
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
@@ -1720,14 +1735,16 @@ namespace
                     b_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
-                smem.router.sA[buf][k4 + 0][row64] = a_reg.x;
-                smem.router.sA[buf][k4 + 1][row64] = a_reg.y;
-                smem.router.sA[buf][k4 + 2][row64] = a_reg.z;
-                smem.router.sA[buf][k4 + 3][row64] = a_reg.w;
-                smem.router.sB[buf][k4 + 0][row64] = b_reg.x;
-                smem.router.sB[buf][k4 + 1][row64] = b_reg.y;
-                smem.router.sB[buf][k4 + 2][row64] = b_reg.z;
-                smem.router.sB[buf][k4 + 3][row64] = b_reg.w;
+                auto *sAf = reinterpret_cast<float (*)[16][68]>(smem.router.sA);
+                auto *sBf = reinterpret_cast<float (*)[16][68]>(smem.router.sB);
+                sAf[buf][k4 + 0][row64] = a_reg.x;
+                sAf[buf][k4 + 1][row64] = a_reg.y;
+                sAf[buf][k4 + 2][row64] = a_reg.z;
+                sAf[buf][k4 + 3][row64] = a_reg.w;
+                sBf[buf][k4 + 0][row64] = b_reg.x;
+                sBf[buf][k4 + 1][row64] = b_reg.y;
+                sBf[buf][k4 + 2][row64] = b_reg.z;
+                sBf[buf][k4 + 3][row64] = b_reg.w;
             };
 
             float acc[4][4]{};
@@ -1741,11 +1758,13 @@ namespace
             {
                 const bool hasNext = (kt + 1 < kt1);
                 if (hasNext) issue(kt + 1);
+                const int mr4 = mr >> 2;
+                const int nc4 = nc >> 2;
                 #pragma unroll 2
                 for (int kk = 0; kk < BK; ++kk)
                 {
-                    const float4 av = *reinterpret_cast<const float4 *>(&smem.router.sA[cur][kk][mr]);
-                    const float4 bv = *reinterpret_cast<const float4 *>(&smem.router.sB[cur][kk][nc]);
+                    const float4 av = smem.router.sA[cur][kk][mr4];
+                    const float4 bv = smem.router.sB[cur][kk][nc4];
                     const float af[4] = {av.x, av.y, av.z, av.w};
                     const float bf[4] = {bv.x, bv.y, bv.z, bv.w};
                     #pragma unroll
@@ -2698,7 +2717,8 @@ namespace
         const int N = inv.hidden;
         const int K = inv.routed_intermediate;
         const int bpr = K >> 5;
-        constexpr int kDownChunkCols = kThreads; // 256 cols/work item (eliminates outer col0 loop -> -22 VGPRs, 0B spills!)
+        // Dynamic col chunking: 1280 cols/work-item on large C1 (5x fewer sA stages/atomics), 256 on C2!
+        const int kDownChunkCols = (num_tiles >= 400) ? (kThreads * 5) : kThreads;
         const int n_col_chunks = (N + kDownChunkCols - 1) / kDownChunkCols;
         const int total_work = num_tiles * n_col_chunks;
 
