@@ -40,6 +40,7 @@
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.h"
 #endif
 #include <algorithm>
 #include <limits>
@@ -81,6 +82,15 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
          input.execution_role == ForwardExecutionRole::MTPCondition) &&
         input.seq_len > 1 && input.batch_size == 1)
     {
+#ifdef HAVE_ROCM
+        if (composition.device.is_rocm() && isGDNLayer(composition.layer) &&
+            lowerRetainedROCmPrefillGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                                        composition.input_boundary))
+        {
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+            return;
+        }
+#endif
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         return;

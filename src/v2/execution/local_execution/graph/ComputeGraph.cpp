@@ -324,6 +324,25 @@ namespace llaminar2
         for(auto &node:nodes_)
             if(!touched(node->name) || node.get()==sink)retained.push_back(std::move(node));
         nodes_.swap(retained);node_index_.swap(index);
+        if(!concurrent_side_branches_.empty())
+        {
+            std::vector<GraphConcurrentSideBranch> kept_branches;
+            kept_branches.reserve(concurrent_side_branches_.size());
+            concurrent_side_producers_.clear();
+            for(auto &branch : concurrent_side_branches_)
+            {
+                if(touched(branch.producer_node)) continue;
+                if(touched(branch.fork_node)) branch.fork_node = terminal;
+                if(touched(branch.join_node)) branch.join_node = terminal;
+                if(branch.fork_node == branch.join_node ||
+                   branch.fork_node == branch.producer_node ||
+                   branch.join_node == branch.producer_node)
+                    continue;
+                concurrent_side_producers_.insert(branch.producer_node);
+                kept_branches.push_back(std::move(branch));
+            }
+            concurrent_side_branches_.swap(kept_branches);
+        }
         cached_order_.clear();order_dirty_=true;cached_execution_stages_.clear();execution_stages_dirty_=true;
         fast_schedule_.clear();noteTopologyMutation();
         return *this;
