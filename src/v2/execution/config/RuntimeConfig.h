@@ -509,7 +509,36 @@ namespace llaminar2
         }
     }
 
-    /** @brief Host retained tier intent: off, auto, or an explicit bounded cap. */
+    /** @brief Review-sealed configurable, aligned serving geometry pair: the
+ * physical KV page size and the per-request prefill compute chunk are SEPARATE
+ * configurable token counts, resolved once through the canonical config +
+ * admission path. Nominal full chunks are aligned to whole pages (chunk = a
+ * positive integer multiple of the page); a partial prefix hit, final prompt
+ * tail or short request executes ONLY its actual live tokens (no padding);
+ * incompatible authored geometry is REJECTED explicitly (never rounding up
+ * useful work). Page-map metadata and SSD extent sizes have their own units. */
+struct ServingGeometryConfig
+{
+    int page_tokens = 8;   ///< Physical pooled KV page size (current default).
+    int chunk_tokens = 64; ///< Per-request prefill compute chunk (8 pages).
+    /** @return Whether the pair is valid (positive, chunk aligned to page). */
+    bool aligned(std::string *error = nullptr) const noexcept
+    {
+        if (page_tokens <= 0 || chunk_tokens <= 0)
+        {
+            if (error) *error = "serving geometry page and chunk must be positive";
+            return false;
+        }
+        if (chunk_tokens % page_tokens != 0)
+        {
+            if (error) *error = "serving geometry chunk must be a whole-page multiple";
+            return false;
+        }
+        return true;
+    }
+};
+
+/** @brief Host retained tier intent: off, auto, or an explicit bounded cap. */
     enum class PagedKVHostTierMode
     {
         Off,   ///< No resident host retained tier (disk-only possible).
@@ -2333,6 +2362,8 @@ namespace llaminar2
 
         /// Typed pooled paged-KV tier intents (design §4.3); resolved through PMA.
         PagedKVTierConfig paged_kv_tiers;
+        /** @brief Review-sealed serving geometry pair (page/chunk). */
+        ServingGeometryConfig serving_geometry;
 
         /// Explicit native PLE table storage; file capacity is not prepared-weight memory.
         ImmutableRowTablePolicy ngram_table_policy;
@@ -2387,7 +2418,8 @@ namespace llaminar2
             PagedKVTierConfig paged_kv_tiers = {},
             MTPRuntimeConfig mtp = {},
             std::string tp_allreduce_precision_override = {},
-            ImmutableRowTablePolicy ngram_table_policy = {})
+            ImmutableRowTablePolicy ngram_table_policy = {},
+            ServingGeometryConfig serving_geometry = {})
         {
             RuntimeConfig rc;
             // Freeze once, before planning. Later DebugEnv::reload cannot change
@@ -2397,6 +2429,10 @@ namespace llaminar2
             rc.ngram_lookup_schedule=debugEnv().execution.qfn_ngram_lookup_schedule.value_or(
                 ImmutableLookupSchedule::ConsumerScheduled);
             rc.max_seq_len = max_seq_len;
+            std::string geometry_error;
+            if (!serving_geometry.aligned(&geometry_error))
+                throw std::invalid_argument(geometry_error);
+            rc.serving_geometry = serving_geometry;
             rc.batch_size = resolveRuntimeBatchSizeForMTP(batch_size, mtp);
             rc.activation_precision = parseActivationPrecision(activation_precision_str);
             rc.kv_cache_precision = parseKVCachePrecision(kv_cache_precision_str);

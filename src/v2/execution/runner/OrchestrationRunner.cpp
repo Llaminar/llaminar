@@ -26901,6 +26901,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         std::string &error)
     {
         const auto &tiers = plan_.runtime.paged_kv_tiers;
+        // Fable B2: the pooled paged table is FP32 by type. A configured KV
+        // precision other than FP32 + a pooled cap would silently change the
+        // numerical contract AND double the bytes — REFUSE the combination
+        // precisely (no silent format switch).
+        if (plan_.runtime.kv_cache_precision != KVCachePrecision::FP32)
+        {
+            error = std::string("pooled serving requires FP32 KV precision (configured: ") +
+                    kvCachePrecisionToString(plan_.runtime.kv_cache_precision) +
+                    "); refusing the numeric switch";
+            return false;
+        }
         // The typed intent gate: an EXPLICIT finite pool cap opts into pooled
         // serving; the default (Auto) keeps the production ring path. The
         // pooled replacement of the ring is never implicit.
@@ -26917,7 +26928,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         const int context = plan_.runtime.max_seq_len > 0
             ? plan_.runtime.max_seq_len
             : config_.max_seq_len;
-        const int kPageTokens = kPooledPageTokens; // Single-sourced (F4).
+        // R55d (review-sealed geometry): the physical page size + the
+        // per-request prefill chunk are the TYPED CONFIGURABLE pair, resolved
+        // once through the canonical config + admission path (never kernel
+        // constants). kPooledPageTokens is retired as a separate authority.
+        const auto &geometry = plan_.runtime.serving_geometry;
+        const int kPageTokens = geometry.page_tokens; // Single-sourced (F4).
         // The accepted-work envelope covers the request's forwards: prefill
         // chunks (context / kPrefillChunk rounded up) + decode steps
         // (context) + margin.
@@ -26988,6 +27004,21 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             error = "pooled serving instance outcome is empty after a success receipt";
             return false;
         }
+        // R55d (review-sealed): verify the EMITTED geometry equals the
+        // configured pair BEFORE the session uses it — a single-source probe,
+        // never a silently diverged constant. Mismatch = fatal admission
+        // refusal (never a mode change).
+        const auto &pool_geom = pooled_instance_->pool().geometry();
+        const auto emitted_page_tokens = pool_geom.frame_bytes /
+            (2u * static_cast<std::size_t>(kv_heads) *
+             static_cast<std::size_t>(head_dim) * sizeof(float));
+        if (emitted_page_tokens != static_cast<std::size_t>(geometry.page_tokens))
+        {
+            error = "pooled serving emitted page geometry " +
+                    std::to_string(emitted_page_tokens) +
+                    " != configured " + std::to_string(geometry.page_tokens);
+            return false;
+        }
         pooled_instance_ = std::make_unique<PagedKVInstance>(
             std::move(*outcome.instance));
         pooled_slots_ = std::make_unique<PooledServingSlotOwner>(
@@ -27032,7 +27063,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             return setError(error);
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, pooled_slots_.get());
-        serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context, vocabSize());
+        serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
+            vocabSize(), plan_.runtime.serving_geometry.chunk_tokens);
         serving_session_->setTraceRecorder(serving_trace_recorder_);
         // The admitted queue depth Q is the running capacity's authored
         // preparing-or-queued bound; until the capacity object is threaded
