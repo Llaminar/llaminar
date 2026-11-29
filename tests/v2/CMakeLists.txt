@@ -5743,7 +5743,7 @@ add_test(NAME V2_Integration_MPICTestSessionIsolation
             ${CMAKE_BINARY_DIR}
 )
 set_tests_properties(V2_Integration_MPICTestSessionIsolation PROPERTIES
-    LABELS "V2;Integration;BuildSystem;MPI;Lifecycle;Regression"
+    LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;MPI;Lifecycle;Regression"
     TIMEOUT 120
 )
 # Shared dependency mutex storage and owner IDs must inhabit the same namespace.
