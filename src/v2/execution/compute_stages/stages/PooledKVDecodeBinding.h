@@ -277,6 +277,12 @@ public:
      * @brief Whether layer @p layer's persistent tail frame holds the CURRENT
      * private publication of the prior tail page (in-place extension legal).
      */
+    /** @brief Whether THIS binding's last step wrote its final partial page
+     * into the persistent tail frame (the ONLY state where in-place extension
+     * is legal). Imports write partial pages into fresh bank frames — never
+     * the tail — so a hit can never enter the in-place path (Fable B8). */
+    bool tail_holds_last_partial_ = false;
+
     bool tailHeldByFrame(int layer) noexcept
     {
         if (!pool_ || !tail_grant_) return false;
@@ -466,7 +472,8 @@ public:
         if (pages.empty()) return StepTailMode::None;
         const int tail_rows = pages.back().rows();
         if (tail_rows < page_tokens_)
-            return tailHeldByFrame(layer) ? StepTailMode::InPlace : StepTailMode::None;
+            return (tailHeldByFrame(layer) && tail_holds_last_partial_)
+                ? StepTailMode::InPlace : StepTailMode::None;
         // The prior tail is FULL: its private page is shared into the new bank
         // (frame.converts to shared) and a fresh tail frame takes the final
         // partial page of this step (rolled at prepareStep).
@@ -712,6 +719,7 @@ public:
             {
                 tail_frames_[layer] = fresh_tail_frames_[layer];
                 fresh_tail_frames_[layer].reset();
+                tail_holds_last_partial_ = true;
             }
         }
         step_grant_.reset();
@@ -1280,6 +1288,9 @@ public:
         std::uint64_t expected_trust_domain,
         std::uint64_t expected_ancestry_id)
     {
+        // Fable B8: an import writes its pages into FRESH BANK frames, never
+        // the persistent tail frame — the previous tail ownership is void.
+        tail_holds_last_partial_ = false;
         if (!pool_ || !table_ || cancelled_)
         {
             LOG_ERROR("[PooledKVDecodeBinding] Stored import requires a live, uncancelled binding");
