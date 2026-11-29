@@ -26,12 +26,6 @@ struct CPUFP32PagedKVTableGeometry
     size_t bank_count = 0;      ///< Concurrent publication/reader root capacity.
     size_t readers_per_bank = 0;
     int page_tokens = 0;
-    /** @brief S4/D4: frame descriptor capacity = the pool's admitted frame
-     * count. One descriptor per LIVE frame (owned exactly once); publication
-     * roots reference frame ordinals — the per-token full-page-map copy is
-     * gone, so table metadata is proportional to live frames, never to
-     * lifetime issuance. */
-    size_t frame_capacity = 0;
     /** @brief Retained for ABI/tests: finite nonce issuance budget. The D4
      * implementation uses a monotonic u64 serial (never exhausted in
      * practice); the field documents the OLD budget contract and is ignored
@@ -39,6 +33,12 @@ struct CPUFP32PagedKVTableGeometry
     std::uint64_t issuance_budget = 0;
     /** @brief Maximum outstanding reservation capacity; must be < budget. */
     std::uint64_t issuance_headroom = 0;
+    /** @brief S4/D4: frame descriptor capacity = the pool's admitted frame
+     * count. One descriptor per LIVE frame (owned exactly once); publication
+     * roots reference frame ordinals — the per-token full-page-map copy is
+     * gone, so table metadata is proportional to live frames, never to
+     * lifetime issuance. */
+    size_t frame_capacity = 0;
     /** @brief Reject empty, overflowing or unrepresentable metadata geometry before allocation. */
     void validate() const;
 };
@@ -123,6 +123,8 @@ public:
     public:
         Update() = default;
         ~Update();
+        /** @return The monotonic u64 serial of this update's publication root. */
+        std::uint64_t version() const noexcept { return version_; }
         Update(Update &&other) noexcept;
         Update &operator=(Update &&other) noexcept;
         Update(const Update &) = delete;
@@ -190,11 +192,14 @@ public:
     std::uint64_t issuanceBudget() const noexcept { return geometry_.issuance_budget; }
     /** @return Total issued versions, burned and live, monotonic across banks. */
     std::uint64_t issuedVersions() const noexcept { return next_version_; }
-    /** @return Remaining headroom capacity not already reserved (budget-aware). */
+    /** @return Remaining reservation headroom (S4/D5: the live bound; the
+     * legacy budget is priced only when a nonzero budget was configured). */
     std::uint64_t headroomAvailable() const noexcept
     {
-        const auto rem = geometry_.issuance_budget - next_version_;
         const auto spare = geometry_.issuance_headroom - reserved_outstanding_;
+        if (geometry_.issuance_budget == 0)
+            return spare;
+        const auto rem = geometry_.issuance_budget - next_version_;
         return rem < spare ? rem : spare;
     }
     /** @return Outstanding accepted-work capacity currently reserved. */

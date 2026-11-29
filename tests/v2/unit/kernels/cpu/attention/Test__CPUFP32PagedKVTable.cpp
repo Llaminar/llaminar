@@ -176,10 +176,10 @@ TEST(CPUFP32PagedKVTable, FiniteIssuanceBudgetExhaustionRefusesBeforeHeadroom)
 {
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
-    // Four banks, but ONLY three issuances: bank exhaustion alone would permit
-    // four begins. Headroom 1 reserves the final issuance for accepted work.
+    // S4/D5: NO lifetime issuance budget — the only admission bound is the
+    // live ROOT capacity (4 banks) + the reservation headroom (B4 gone).
     const PhysicalPagePoolGeometry pool_geometry{4, 2 * 2 * dimension * sizeof(float), 4, 1};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 4, 2, 2, 3, 1};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 4, 2, 2, 0, 1};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -200,53 +200,48 @@ TEST(CPUFP32PagedKVTable, FiniteIssuanceBudgetExhaustionRefusesBeforeHeadroom)
         write->copyFrom(std::as_bytes(std::span(input)));
         return CPUFP32KVPage(write->commit(), 1, dimension);
     };
-    // Normal admission consumes budget-headroom = 2 issuances (versions 1,2).
+    // All four roots begin (the ONLY admission bound); versions 1..4.
     auto first = table->tryBeginUpdate();
     ASSERT_TRUE(first);
     first->append(page(1.0f));
     auto second = table->tryBeginUpdate();
     ASSERT_TRUE(second);
     second->append(page(2.0f));
-    // FINITE exhaustion: the third normal begin refuses although a bank is free.
+    auto third = table->tryBeginUpdate();
+    ASSERT_TRUE(third);
+    third->append(page(3.0f));
+    auto fourth = table->tryBeginUpdate();
+    ASSERT_TRUE(fourth);
+    fourth->append(page(4.0f));
+    // Root exhaustion: no free bank remains (not a budget — B4 gone).
     EXPECT_FALSE(table->tryBeginUpdate());
-    EXPECT_EQ(table->normalAdmissionRemaining(), 0u);
-    EXPECT_FALSE(table->issuanceBudgetExhausted()); // Headroom remains for accepted work.
-    // No caller may consume the headroom without an accepted-work reservation:
-    // the old freely-callable reserved path is gone, so only a minted handle
-    // can complete accepted work.
+    EXPECT_EQ(table->issuedVersions(), 4u);
     CPUFP32PagedKVTable::IssuanceReservation unminted;
     EXPECT_FALSE(table->tryBeginReserved(unminted));
-    EXPECT_EQ(table->issuedVersions(), 2u); // Normal begins unaffected by the refusal.
-    auto reservation = table->reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
-    EXPECT_EQ(reservation->remaining(), 1u);
-    auto accepted = table->tryBeginReserved(*reservation);
-    ASSERT_TRUE(accepted);
-    accepted->append(page(3.0f));
-    EXPECT_TRUE(table->issuanceBudgetExhausted());
-    EXPECT_FALSE(table->tryBeginReserved(*reservation)); // Exhausted handle.
-    EXPECT_FALSE(table->tryBeginUpdate());
-    EXPECT_EQ(reservation->remaining(), 0u);
-    // Complete both published and accepted work; versions never recycle.
+    // After each root retires, a NEW update mints the NEXT monotonic serial —
+    // the server never runs out of identity (B4's 55-request cap is gone).
     auto s1 = first->commit();
     auto s2 = second->commit();
-    auto s3 = accepted->commit();
-    EXPECT_EQ(s1.version(), 1u);
-    EXPECT_EQ(s2.version(), 2u);
-    EXPECT_EQ(s3.version(), 3u);
-    // No normal admission remains after finite exhaustion; four free banks.
-    EXPECT_FALSE(table->tryBeginUpdate());
-    EXPECT_EQ(table->outstandingReserved(), 0u);
+    auto s3 = third->commit();
+    auto s4 = fourth->commit();
+    s1 = CPUFP32PagedKVTable::Snapshot();
+    s2 = CPUFP32PagedKVTable::Snapshot();
+    s3 = CPUFP32PagedKVTable::Snapshot();
+    s4 = CPUFP32PagedKVTable::Snapshot();
+    auto reuse = table->tryBeginUpdate();
+    ASSERT_TRUE(reuse) << "the reclaimed root must admit a fresh update";
+    EXPECT_EQ(reuse->version(), 5u); // Monotonic serial, never recycled.
+    EXPECT_EQ(table->issuedVersions(), 5u);
 }
 
 /** @test Accepted-work reservations are minted, consumable, unshareable and adversarial-safe. */
 TEST(CPUFP32PagedKVTable, AcceptedWorkReservationIsConsumableAndUnshareable)
 {
     const auto device = DeviceId::cpu();
-    // Budget 5, headroom 3, banks 3: normal admission cap = 2. A second table
-    // is created on the SAME authority for the foreign-handle case, so the
-    // plan admits both exact table BOMs.
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 3, 2, 2, 5, 3};
+    // S4/D5: NO lifetime budget; the headroom (3) bounds the live accept-work
+    // reservations against the root capacity (3 banks). A second table is
+    // created on the SAME authority for the foreign-handle case.
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 3, 2, 2, 0, 3};
     const auto bytes = 2 * CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -494,8 +489,8 @@ TEST(CPUFP32PagedKVTable, RefusedTouchConsumesNoOrdinal)
 TEST(CPUFP32PagedKVTable, ReservationConservationHoldsThroughPartialConsumption)
 {
     const auto device = DeviceId::cpu();
-    // Reviewer example: budget10, headroom8.
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 10, 4, 2, 10, 8};
+    // S4/D5: NO lifetime budget; headroom 8 bounds the live reservations.
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 10, 4, 2, 0, 8};
     const auto bytes = CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -513,27 +508,32 @@ TEST(CPUFP32PagedKVTable, ReservationConservationHoldsThroughPartialConsumption)
     }
     EXPECT_EQ(table->issuedVersions(), 6u);
     EXPECT_EQ(table->outstandingReserved(), 2u);
-    // OVERBOOKING: outstanding2 + issued6 = 8; another reserve4 would total 12 > 10.
-    // Exactly the remaining absolute capacity (2) may still be reserved, but
-    // it must be HELD (a temporary would release its capacity on destruction).
+    // Reservation conservation under the LIVE headroom bound: outstanding
+    // may never exceed headroom (8); the identity counter is unbounded.
     auto extra = table->reserveAcceptedWork(2);
     ASSERT_TRUE(extra);
     EXPECT_EQ(table->outstandingReserved(), 4u);
-    EXPECT_FALSE(table->reserveAcceptedWork(2)); // Overbook would total 12 > 10.
-    EXPECT_FALSE(table->reserveAcceptedWork(4));
-    EXPECT_FALSE(table->reserveAcceptedWork(1));
-    // The invariant always holds: total issued + outstanding <= budget.
-    EXPECT_LE(table->issuedVersions() + table->outstandingReserved(), 10u);
-    // Releasing the extra returns exactly its unconsumed capacity.
+    auto held2 = table->reserveAcceptedWork(2); // 4 + 2 <= 8: legal.
+    ASSERT_TRUE(held2);
+    auto held3 = table->reserveAcceptedWork(2); // 6 + 2 = 8: exactly at the bound.
+    ASSERT_TRUE(held3);
+    EXPECT_FALSE(table->reserveAcceptedWork(2)); // 8 + 2 > 8: refuse.
+    EXPECT_EQ(table->outstandingReserved(), 8u);
+    // Releasing the extra returns exactly its unconsumed capacity (the two
+    // held reservations remain outstanding: 8 - 2 = 6).
     extra = CPUFP32PagedKVTable::IssuanceReservation();
-    EXPECT_EQ(table->outstandingReserved(), 2u);
+    EXPECT_EQ(table->outstandingReserved(), 6u);
+    held2 = CPUFP32PagedKVTable::IssuanceReservation();
+    held3 = CPUFP32PagedKVTable::IssuanceReservation();
+    reservation = CPUFP32PagedKVTable::IssuanceReservation(); // 2 unconsumed.
+    EXPECT_EQ(table->outstandingReserved(), 0u);
 }
 
 /** @test Reservation serial exhaustion seals new reservations (no recycle). */
 TEST(CPUFP32PagedKVTable, ReservationSerialExhaustionSealsNewReservations)
 {
     const auto device = DeviceId::cpu();
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 4, 2, 16, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 4, 2, 0, 2};
     const auto bytes = CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
@@ -558,14 +558,18 @@ TEST(CPUFP32PagedKVTable, ReservationSerialExhaustionSealsNewReservations)
 /** @test Headroom below budget is typed; equal/zero headroom is rejected before allocation. */
 TEST(CPUFP32PagedKVTable, IssuanceHeadroomValidationIsTyped)
 {
-    // Zero budget, or headroom >= budget, must never admit.
-    EXPECT_THROW(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 0, 0}, DeviceId::cpu()),
-        std::invalid_argument);
+    // S4/D5: a ZERO legacy budget is the authorized new model (monotonic u64
+    // identities never exhaust); the legacy budget check applies only to a
+    // nonzero budget; the reservation headroom must not exceed the live root
+    // capacity (bank_count).
+    EXPECT_GT(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 0, 2}, DeviceId::cpu()), 0u);
+    EXPECT_THROW(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 0, 3}, DeviceId::cpu()),
+        std::invalid_argument); // Headroom > live roots.
     EXPECT_THROW(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 2, 2}, DeviceId::cpu()),
         std::invalid_argument);
     EXPECT_THROW(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 2, 3}, DeviceId::cpu()),
         std::invalid_argument);
-    // Budget strictly above headroom is legal.
+    // Legacy budget strictly above headroom is still legal.
     EXPECT_GT(CPUFP32PagedKVTable::physicalBytes({1, 2, 2, 2, 5, 1}, DeviceId::cpu()), 0u);
 }
 
@@ -575,7 +579,7 @@ TEST(CPUFP32PagedKVTable, PublishedBankBindingIsSingleUseAndRebindingRefused)
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 32, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 0, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -623,7 +627,7 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 32, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 0, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -676,7 +680,7 @@ TEST(CPUFP32PagedKVTable, SupersededButStillLiveVersionResolvesForReaders)
     constexpr int dimension = 64;
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{2, 2 * 2 * dimension * sizeof(float), 3, 1};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 32, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 2, 2, 0, 2};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;

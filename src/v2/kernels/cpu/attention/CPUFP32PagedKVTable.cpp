@@ -17,8 +17,16 @@ void CPUFP32PagedKVTableGeometry::validate() const
     if (bank_count > std::numeric_limits<size_t>::max() / page_capacity ||
         bank_count * page_capacity > std::numeric_limits<size_t>::max() / sizeof(CPUFP32KVPage))
         throw std::overflow_error("CPU page-table object storage overflows");
-    if (!issuance_budget || issuance_headroom >= issuance_budget)
-        throw std::invalid_argument("CPU page-table issuance budget must exceed its reserved headroom");
+    // S4/D5: the legacy finite issuance budget is retained only for
+    // compatibility (old callers/tests); the live admission bound is the
+    // bank_count root capacity + the reservation headroom (monotonic u64
+    // identities never exhaust, B4/D5). Zero budget is AUTHORIZED; a legacy
+    // nonzero budget keeps its check; the headroom is bounded by the live
+    // root capacity in the new model.
+    if (issuance_budget != 0 && issuance_headroom >= issuance_budget)
+        throw std::invalid_argument("CPU page-table issuance legacy budget must exceed its headroom");
+    if (issuance_headroom > bank_count)
+        throw std::invalid_argument("CPU page-table reservation headroom exceeds the live root capacity");
 }
 size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, DeviceId device, CPUStoragePlacement placement)
 {
@@ -120,14 +128,15 @@ std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
     {
         auto &state = banks_[bank];
         if (state.phase != Phase::Free) continue;
-        // FINITE issuance admission, not bank exhaustion: normal updates never
-        // consume the reserved headroom reserved for accepted work. The finite
-        // budget and the outstanding reservation capacity are both respected
-        // so accepted work can always complete within its own grant.
-        if (next_version_ >= geometry_.issuance_budget - geometry_.issuance_headroom)
-            return std::nullopt;
+        // S4/D5: version identities are MONOTONIC u64 serials — never a
+        // lifetime budget (B4 gone: the server can never exhaust its identity
+        // space; banks recycle forever). The only admission gate is the live
+        // ROOT capacity (banks_) — the physical frames bound live work.
         auto self = shared_from_this();
-        state.version = ++next_version_;
+        state.version = next_version_ == std::numeric_limits<std::uint64_t>::max()
+            ? 0 : ++next_version_; // Sealed on the 2^64 boundary (never wraps).
+        if (state.version == 0)
+            return std::nullopt; // Exhausted: permanent refusal, no wrap.
         state.phase = Phase::Preparing;
         return Update(std::move(self), bank, state.version);
     }
@@ -137,19 +146,14 @@ std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
 std::optional<CPUFP32PagedKVTable::IssuanceReservation>
 CPUFP32PagedKVTable::reserveAcceptedWork(std::size_t capacity)
 {
-    // Checked finite arithmetic with the COMPLETE reservation conservation
-    // rule: issued versions (next_version_) PLUS every unconsumed outstanding
-    // reservation PLUS the new capacity may never exceed the finite budget.
-    // The headroom bound alone is insufficient (issued + outstanding can still
-    // overbook the absolute budget after partial consumption).
+    // S4/D5: reservation capacity guards CONCURRENT accepted work against the
+    // live ROOT capacity (banks_ are the concurrent publications; physical
+    // FRAMES bound live memory). No lifetime token budget exists — identity
+    // issuance is a monotonic u64 serial (B4).
     if (capacity > geometry_.issuance_headroom - reserved_outstanding_)
         return std::nullopt;
-    if (reserved_outstanding_ > geometry_.issuance_budget - next_version_)
-        return std::nullopt; // Invariant violation would already overbook.
-    const auto absolute_remaining =
-        geometry_.issuance_budget - next_version_ - reserved_outstanding_;
-    if (capacity > absolute_remaining)
-        return std::nullopt;
+    if (reserved_outstanding_ + capacity > banks_.size())
+        return std::nullopt; // Live root/concurrency bound only.
     auto self = shared_from_this();
     if (reservation_serial_ == std::numeric_limits<std::uint64_t>::max())
         return std::nullopt; // Nonce EXHAUSTION terminal: the counter stays at
@@ -170,10 +174,11 @@ CPUFP32PagedKVTable::tryBeginReserved(IssuanceReservation &reservation)
     {
         auto &state = banks_[bank];
         if (state.phase != Phase::Free) continue;
-        if (next_version_ >= geometry_.issuance_budget)
-            return std::nullopt; // Absolute finite bound.
         auto self = shared_from_this();
-        state.version = ++next_version_;
+        state.version = next_version_ == std::numeric_limits<std::uint64_t>::max()
+            ? 0 : ++next_version_;
+        if (state.version == 0)
+            return std::nullopt; // Exhausted: permanent refusal, no wrap.
         state.phase = Phase::Preparing;
         --reservation.remaining_;
         // Consumed capacity is no longer outstanding (issued already counts
