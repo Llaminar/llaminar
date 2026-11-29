@@ -26855,6 +26855,30 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             {
                 return pooled_error_.empty() ? runner_.servingRowError() : pooled_error_;
             }
+            // R56 (architecture-review finding 8): the production continuation
+            // seam. The RING path forwards to the DGO's ring exporter (the
+            // cache is the single byte authority — no host shadow); the
+            // POOLED path refuses precisely: the pooled table owns the KV and
+            // its continuation binder is a distinct contract (never export the
+            // wrong owner, never fabricate continuity).
+            std::optional<std::vector<std::byte>> exportSlotKV(int slot) const override
+            {
+                if (pooled_ != nullptr)
+                    return std::nullopt; // Pooled KV: different owner.
+                return runner_.exportSlotKV(slot);
+            }
+            bool importSlotKV(int slot, std::span<const std::byte> bytes) override
+            {
+                if (pooled_ != nullptr)
+                    return false; // Pooled KV: different owner.
+                return runner_.importSlotKV(slot, bytes);
+            }
+            bool resumedSlotKVLength(int slot, int expected) const override
+            {
+                if (pooled_ != nullptr)
+                    return false; // Pooled KV: different owner.
+                return runner_.resumedSlotKVLength(slot, expected);
+            }
         private:
             IInferenceRunner &runner_;
             PooledServingSlotOwner *pooled_;
@@ -26899,13 +26923,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // (context) + margin.
         const int issuances =
             context + (context + 63) / 64 + 8;
-        // The instance plan seats the WHOLE serving capacity: every slot's
-        // accepted-work envelope (banks = max(capacity * issuances, the
-        // two-banks-per-layer floor)) and enough pool request records for
-        // the live grants (import + demotion truncate).
+        // The instance plan seats the WHOLE serving capacity. ONE binding's
+        // accepted-work envelope is layers * issuances table credits (each
+        // layer's forward transaction, import and atomic truncate grant live
+        // under the same per-request envelope — the R50 joined-grant rule);
+        // the pool must hold capacity * that envelope, never a per-capacity
+        // flat issuance count. The two-banks-per-layer floor guards the
+        // degenerate singleton case.
+        const std::size_t per_binding = static_cast<std::size_t>(layers) *
+            static_cast<std::size_t>(issuances);
         const std::size_t banks = std::max<std::size_t>(
-            static_cast<std::size_t>(capacity) *
-                static_cast<std::size_t>(issuances),
+            static_cast<std::size_t>(capacity) * per_binding,
             2 * static_cast<std::size_t>(layers));
         const auto policy = PagedKVInstancePolicy{kPageTokens,
             banks, /*readers_per_bank=*/4,
@@ -26929,7 +26957,19 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     "host_tier_mode=off only";
             return false;
         }
-        auto plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
+        std::optional<PagedKVInstancePlan> plan;
+        try
+        {
+            plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
+        }
+        catch (const std::exception &e)
+        {
+            // A typed planner refusal is a PRECISE admission diagnostic —
+            // never a throw escaping the serving driver thread into the HTTP
+            // request path (fail-closed, no partial state).
+            error = std::string("pooled serving plan refused: ") + e.what();
+            return false;
+        }
         if (!plan)
         {
             error = "pooled serving plan refused (paged KV geometry does not "
@@ -26980,11 +27020,20 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // session's lifetime because the slots own all live sequence state.
         runner_->clear_cache();
         const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
+        std::string error;
+        // R55a (independent-review finding 1, executor lifetime): the pooled
+        // setup creates the row adapter WITH the pooled slot owner — the
+        // session holds a reference to that adapter for its WHOLE lifetime.
+        // Setup runs BEFORE the session exists, so no replacement can ever
+        // destroy an adapter the session still references. A pooled refusal
+        // fails the whole batch open (typeless partial pooled serving is not
+        // a state) with no session or adapter created.
+        if (!setupPooledServing(capacity, supported, error))
+            return setError(error);
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, pooled_slots_.get());
         serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context, vocabSize());
         serving_session_->setTraceRecorder(serving_trace_recorder_);
-        std::string error;
         // The admitted queue depth Q is the running capacity's authored
         // preparing-or-queued bound; until the capacity object is threaded
         // through the runner, the queue remains bounded by the SAME admitted
@@ -26996,22 +27045,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         {
             serving_session_.reset();
             serving_rows_adapter_.reset();
-            return setError(error);
-        }
-        // R52 POOLED serving: an EXPLICIT finite paged-KV pool cap is the
-        // typed intent (the default Auto/Off config keeps the production
-        // ring path — no implicit mode change). The composed instance is
-        // admitted under the runner's OWN physical memory authority, the
-        // per-slot binding owner is created, and the row adapter wires the
-        // DGO per phase. Any refusal fails the whole batch open (typeless
-        // partial pooled serving is not a state).
-        if (!setupPooledServing(capacity, supported, error))
-        {
-            serving_session_->end();
-            serving_session_.reset();
-            serving_rows_adapter_.reset();
-            pooled_slots_.reset();
-            pooled_instance_.reset();
             return setError(error);
         }
         return true;

@@ -28,7 +28,8 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
       page_tokens_(page_tokens), admitted_issuances_(admitted_issuances),
       readers_per_bank_(readers_per_bank), trust_domain_(trust_domain),
       bindings_(static_cast<std::size_t>(std::max(0, slots))),
-      identities_(static_cast<std::size_t>(std::max(0, slots)))
+      identities_(static_cast<std::size_t>(std::max(0, slots))),
+      prompt_rows_(static_cast<std::size_t>(std::max(0, slots)), 0)
 {
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, ceiling, trust_domain_);
@@ -57,6 +58,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         error = "pooled slot is already live (release before re-admit)";
         return false;
     }
+    prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
     bindings_[static_cast<std::size_t>(slot)] =
         std::make_unique<PooledKVDecodeBinding>(&instance_.pool(),
             &instance_.table(), request_id, slot, kv_heads_, head_dim_,
@@ -181,7 +183,26 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
         ? binding->priorFor(0)->snapshot.view().rows()
         : 0;
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    if (rows <= 0)
+    // R55 (finding 3): the archive stores the PROMPT boundary ONLY. The
+    // binding's publication includes request-private generated suffix rows;
+    // truncate to the admitted prompt length BEFORE any store write (the
+    // atomic truncate is all-or-none; a refusal means NOTHING is stored and
+    // the binding keeps its rows — the demotion fails precisely, no partial
+    // prompt content ever lands under a foreign identity).
+    const int prompt_rows = prompt_rows_[static_cast<std::size_t>(slot)];
+    if (prompt_rows <= 0 || prompt_rows > rows)
+    {
+        error = "pooled demotion has no valid prompt boundary (" +
+                std::to_string(prompt_rows) + " of " + std::to_string(rows) + " rows)";
+        return false;
+    }
+    if (prompt_rows < rows && !binding->truncateAllLayers(prompt_rows))
+    {
+        error = "pooled demotion cannot truncate to the prompt boundary";
+        return false;
+    }
+    const int stored_rows = prompt_rows;
+    if (stored_rows <= 0)
     {
         // Empty request: release, nothing to preserve.
         releaseSlot(slot);
@@ -192,7 +213,7 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
     // prefix is stored WHOLE (storeFullPrefix — head-only store-resident
     // extents; F1(a): no zombie record — the follow-up request restores it),
     // then the slot releases its binding (the store owns the prefix).
-    const int total_pages = (rows + page_tokens_ - 1) / page_tokens_;
+    const int total_pages = (stored_rows + page_tokens_ - 1) / page_tokens_;
     if (total_pages == 1)
     {
         if (!flow_->setLive(ns, prefix, false))
@@ -228,5 +249,6 @@ void PooledServingSlotOwner::releaseSlot(int slot)
         return;
     bindings_[static_cast<std::size_t>(slot)].reset();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
+    prompt_rows_[static_cast<std::size_t>(slot)] = 0;
 }
 } // namespace llaminar2

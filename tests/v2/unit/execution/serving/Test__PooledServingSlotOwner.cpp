@@ -99,8 +99,13 @@ struct TraceFixture
     std::size_t membership = 0;
     TraceFixture(std::size_t disk_cap = 1 << 20)
     {
-        budget.remaining_budget_bytes = 2 * 1024 * 1024;
-        budget.frame_bytes = 4 * 1024; // small extent floor for the cascade
+        // The BOM frame cost is the REAL page frame (page_tokens x 2 x kv
+        // heads x head_dim x 4); the budget must admit the planned geometry's
+        // complete BOM (a budget check refuses over-budget plans — the
+        // cascade's small EXTENT floor comes from the extent rounding rule,
+        // not from a fake frame size).
+        budget.frame_bytes = 8 * 2 * 1 * 8 * 4; // 512 B, the real frame.
+        budget.remaining_budget_bytes = budget.frame_bytes * 2048;
         budget.request_records = 24;
         budget.max_pages_per_request = 16;
         const auto device = DeviceId::cpu();
@@ -176,7 +181,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
         std::nullopt, /*trust_domain=*/42, /*metadata_capacity=*/4,
         /*retention_capacity=*/8);
 
-    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
     // MISS.
@@ -247,7 +252,7 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     SlotFixture fx;
     PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
         std::nullopt, 42, 4, 8);
-    const std::vector<int32_t> prompt{1, 3, 5, 7};
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 821, "24h", "k", prompt, restored, error)) << error;
@@ -299,8 +304,11 @@ public:
     int ring_restore_calls = 0;
     bool pooled = true;
     bool pooled_mode = true; // configured pooled (mode); pooled=false rejects
+    int full_hit_restored = 0; // >0: pooledAdmit returns this as a FULL prompt hit.
+    std::vector<std::vector<int>> last_forwarded;
     bool forwardServingRows(const std::vector<int> &, const std::vector<std::vector<int>> &rows) override
     {
+        last_forwarded = rows;
         logits_.assign(rows.size() * kVocab, 0.0f);
         for (std::size_t r = 0; r < rows.size(); ++r)
             logits_[r * kVocab + 3] = 1.0f;
@@ -332,7 +340,7 @@ public:
             observation = PooledServingObservation{};
             return false; // pooled configured, admission refused (F2 path)
         }
-        restored = slot == 0 ? 2 : 0;
+        restored = full_hit_restored > 0 ? full_hit_restored : (slot == 0 ? 2 : 0);
         observation = PooledServingObservation{};
         observation.hit = slot == 0;
         observation.restored_rows = restored;
@@ -454,6 +462,47 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
     EXPECT_EQ(rows.pooled_admit_calls, 1);
     EXPECT_EQ(rows.ring_restore_calls, 0); // pooledAdmit replaced the ring restore
     EXPECT_EQ(rows.pooled_demote_calls, 1); // retirement demoted exactly once
+}
+
+/** @test R55 (architecture-review finding 3): a FULL prompt pooled hit can
+ * make its first token — the session leaves the LAST prompt row outstanding
+ * (one-row prefill at position P-1) so the first decision logits are real
+ * model output: exactly ONE row forwarded, then a token decision follows.
+ * A full hit is never a terminal-less stall (idle=false, runnable=true). */
+TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
+{
+    PooledScriptedRows rows;
+    ServingSession session(rows, 64, PooledScriptedRows::kVocab);
+    std::string error;
+    ASSERT_TRUE(session.begin(1, 1, error));
+    ServingBatchRequest request;
+    request.id = 11;
+    request.prompt = {1, 2, 3, 4, 5};
+    request.max_new_tokens = 3;
+    request.sampling.temperature = 0.0f;
+    request.sampling.top_k = 1;
+    request.sampling.seed = 1;
+    request.prompt_cache_retention = "24h";
+    request.prompt_cache_key = "k";
+    rows.full_hit_restored = static_cast<int>(request.prompt.size());
+    ASSERT_TRUE(session.submit(std::move(request), error) != ServingSubmissionOutcome::Refused);
+    auto events = session.step();
+    // ONE forward: exactly the last prompt row (position P-1, one token).
+    ASSERT_EQ(rows.last_forwarded.size(), 1u)
+        << "the full hit must run exactly one 1-row terminal prefill";
+    ASSERT_EQ(rows.last_forwarded[0].size(), 1u)
+        << "the terminal prefill is the LAST prompt row only";
+    EXPECT_EQ(rows.last_forwarded[0][0], 5);
+    // The step decided the first token from REAL logits (no stall).
+    bool saw_token = false;
+    for (const auto &event : events)
+        saw_token = saw_token || !event.tokens.empty();
+    EXPECT_TRUE(saw_token) << "the full hit must progress to a token decision";
+    // The remaining generation completes normally.
+    for (int step = 0; step < 12 && !session.idle(); ++step)
+        (void)session.step();
+    ASSERT_TRUE(session.idle());
+    EXPECT_EQ(rows.pooled_admit_calls, 1);
 }
 
 /** @test §8.4 worked trace (P3 replay): the design's ordered scenario through
@@ -597,7 +646,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordIsRetriedNotSilentlyRetiredAndHea
     TraceFixture fx;
     PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
         std::nullopt, 42, 4, 8);
-    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
     // A: miss -> live -> store (retire the request to disk).
@@ -646,7 +695,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
     TraceFixture fx;
     PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
         std::nullopt, 42, 4, 8);
-    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 211, "24h", "k", prompt, restored, error)) << error;
@@ -687,7 +736,8 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
  * would otherwise duplicate-refuse) and the bounded metadata returns. */
 TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
 {
-    TraceFixture fx(4 * 8192);
+    // Prompt-boundary storage: each 8-row prefix = ONE rounded extent.
+    TraceFixture fx(2 * 8192);
     PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
@@ -708,7 +758,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     ASSERT_TRUE(owner.admitSlot(1, 942, "24h", "kb", p2, restored, error)) << error;
     ASSERT_TRUE(owner.bindingFor(1)->attachStoredImport({publishArchive(*fx.instance, 12, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * 8192u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u);
     // Protect BOTH stored records (live): the third demotion has NO cascade
     // victim -> precise refusal, its record stays content-less.
     ASSERT_TRUE(owner.flow().setLive(nsA, pfx1, true));

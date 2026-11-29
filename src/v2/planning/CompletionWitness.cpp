@@ -94,32 +94,54 @@ bool proveCompletionOrderInto(WitnessWorkspace &workspace, std::size_t frames,
                 "currently occupied frames exceed the materialized pool");
             return false;
         }
+        // Bounded DETERMINISTIC safe-order search (architecture-review item 6):
+        // repeatedly complete ANY request currently feasible (in record order
+        // for determinism); physical record order must never decide capacity —
+        // the [A,B]/[B,A] counterexample (A holds 2/peak 8, B holds 5/peak 6,
+        // 10 frames) is feasible only by completing B first. A full pass with
+        // no progress is a proof of infeasibility (exact refusal).
         std::size_t free_now = frames - total_occupied;
-        std::size_t freed = 0;
         std::size_t step_count = 0;
-        for (std::size_t index = 0; index < requests.size(); ++index)
+        std::vector<bool> done(requests.size(), false);
+        std::size_t remaining = requests.size();
+        std::size_t progress = 0;
+        while (remaining != 0)
         {
-            const auto &request = requests[index];
-            if (request.preserved)
+            progress = 0;
+            for (std::size_t index = 0; index < requests.size(); ++index)
             {
-                workspace.steps()[step_count++] = {WitnessStep::Kind::Preserve,
-                    request.generation, request.occupied_frames, 0};
-                continue;
+                if (done[index]) continue;
+                const auto &request = requests[index];
+                if (request.preserved)
+                {
+                    workspace.steps()[step_count++] = {WitnessStep::Kind::Preserve,
+                        request.generation, request.record, request.occupied_frames, 0};
+                    done[index] = true;
+                    --remaining;
+                    progress = 1;
+                    break;
+                }
+                const std::size_t demand =
+                    request.peak_frames - request.occupied_frames;
+                if (demand > free_now) continue; // Not feasible yet.
+                workspace.steps()[step_count++] = {WitnessStep::Kind::Advance,
+                    request.generation, request.record, demand, 0};
+                free_now += request.occupied_frames;
+                if (free_now > frames) free_now = frames;
+                workspace.steps()[step_count++] = {WitnessStep::Kind::FinalRetire,
+                    request.generation, request.record, 0, request.occupied_frames};
+                done[index] = true;
+                --remaining;
+                progress = 1;
+                break;
             }
-            const std::size_t demand = request.peak_frames - request.occupied_frames;
-            const bool fits = demand <= free_now || demand - free_now <= freed;
-            if (!fits)
+            if (progress == 0)
             {
                 std::snprintf(workspace.refusal(), workspace.refusalCapacity(),
-                    "no completion order: request peak exceeds capacity available after prior completions");
+                    "no completion order: no feasible request can be completed now "
+                    "(attempted a deterministic safe-order pass)");
                 return false;
             }
-            workspace.steps()[step_count++] = {WitnessStep::Kind::Advance,
-                request.generation, demand, 0};
-            freed += request.occupied_frames;
-            if (freed > frames) freed = frames;
-            workspace.steps()[step_count++] = {WitnessStep::Kind::FinalRetire,
-                request.generation, 0, request.occupied_frames};
         }
         return true;
     };
@@ -200,36 +222,48 @@ CompletionWitness proveCompletionOrder(std::size_t frames, const WitnessBaseOccu
         return witness;
     }
     std::size_t free_now = frames - total_occupied; // Frames not occupied by base or live requests.
-    std::size_t freed = 0;                           // Frames released by completed requests.
-    for (std::size_t index = 0; index < requests.size(); ++index)
+    // Bounded DETERMINISTIC safe-order search (architecture-review item 6):
+    // physical record order never decides capacity. Preserved requests stay
+    // at their current extent (occupancy remains charged). A full feasible
+    // pass with no progress is an exact infeasibility proof.
+    std::vector<bool> done(requests.size(), false);
+    std::size_t remaining = requests.size();
+    while (remaining != 0)
     {
-        const auto &request = requests[index];
-        if (request.preserved)
+        std::size_t progress = 0;
+        for (std::size_t index = 0; index < requests.size(); ++index)
         {
-            // Preserved requests continue at their current extent; the witness
-            // does not require them to reach their peak now, and they do not
-            // release frames. Their occupancy remains charged.
-            witness.steps.push_back({WitnessStep::Kind::Preserve, request.generation,
-                request.occupied_frames, 0});
-            continue;
+            if (done[index]) continue;
+            const auto &request = requests[index];
+            if (request.preserved)
+            {
+                witness.steps.push_back({WitnessStep::Kind::Preserve,
+                    request.generation, request.record, request.occupied_frames, 0});
+                done[index] = true;
+                --remaining;
+                progress = 1;
+                break;
+            }
+            const std::size_t demand = request.peak_frames - request.occupied_frames;
+            if (demand > free_now) continue; // Not feasible yet.
+            witness.steps.push_back({WitnessStep::Kind::Advance,
+                request.generation, request.record, demand, 0});
+            free_now += request.occupied_frames;
+            if (free_now > frames) free_now = frames; // Guard against arithmetic error.
+            witness.steps.push_back({WitnessStep::Kind::FinalRetire,
+                request.generation, request.record, 0, request.occupied_frames});
+            done[index] = true;
+            --remaining;
+            progress = 1;
+            break;
         }
-        const std::size_t demand = request.peak_frames - request.occupied_frames;
-        // Capacity available now plus frames released by earlier completions.
-        // Checked form: no overflow in the sum, no underflow in the difference.
-        const bool fits = demand <= free_now || demand - free_now <= freed;
-        if (!fits)
+        if (progress == 0)
         {
-            witness.refusal = "no completion order: request peak exceeds capacity available after prior completions";
+            witness.refusal = "no completion order: no feasible request can be completed now "
+                              "(attempted a deterministic safe-order pass)";
             witness.steps.clear(); // Fail closed: no usable partial plan after refusal.
             return witness;
         }
-        witness.steps.push_back({WitnessStep::Kind::Advance, request.generation,
-            demand, 0});
-        // Completing the request releases its occupied frames for later ones.
-        freed += request.occupied_frames;
-        if (freed > frames) freed = frames; // Guard against arithmetic error.
-        witness.steps.push_back({WitnessStep::Kind::FinalRetire, request.generation,
-            0, request.occupied_frames});
     }
     return witness;
 }

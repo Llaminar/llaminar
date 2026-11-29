@@ -57,6 +57,7 @@ struct WitnessStep
     enum class Kind : std::uint8_t { RetireResident, Preserve, Restore, Advance, FinalRetire };
     Kind kind = Kind::RetireResident;
     std::uint64_t request_generation = 0;
+    std::size_t record = 0; ///< The EXACT pool request-record identity (generation may repeat).
     std::size_t frames_required = 0;
     std::size_t frames_freed = 0;
     bool operator==(const WitnessStep &) const = default;

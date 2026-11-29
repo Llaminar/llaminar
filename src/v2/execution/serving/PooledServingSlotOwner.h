@@ -139,6 +139,11 @@ private:
     int readers_per_bank_ = 0;
     std::uint64_t trust_domain_ = 0;
     std::vector<std::unique_ptr<PooledKVDecodeBinding>> bindings_;
+    /** @brief R55 (architecture-review finding 3): the PROMPT row count per
+     * slot (admission identity). Retirement archives the prompt boundary
+     * ONLY — generated suffix rows are request-private and never stored
+     * under the prompt's identity. */
+    std::vector<int> prompt_rows_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> identities_;
     std::unique_ptr<PooledKVPrefixFlow> flow_;
 };

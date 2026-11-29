@@ -56,6 +56,38 @@ TEST(CompletionWitness, ResidentOnlySafeOrderDesignExamples)
 }
 
 /** @test Three-frame exact-fit COW example: simultaneous grants, two-frame refusal. */
+/** @test architecture-review item 6: physical RECORD ORDER never decides
+ * capacity (the [A,B]/[B,A] counterexample). Ten frames; A holds 2 with peak
+ * 8; B holds 5 with peak 6; three free. Only B can complete first (A's
+ * demand 6 > 3 free); the deterministic safe-order search must accept BOTH
+ * record orders and name the exact record identities in the steps. */
+TEST(CompletionWitness, RecordOrderNeverDecidesCapacity)
+{
+    const std::vector<WitnessRequest> as_first{
+        {.generation=1, .record=11, .peak_frames=8, .occupied_frames=2, .preserved=false},
+        {.generation=1, .record=22, .peak_frames=6, .occupied_frames=5, .preserved=false}};
+    const std::vector<WitnessRequest> b_first{
+        {.generation=1, .record=22, .peak_frames=6, .occupied_frames=5, .preserved=false},
+        {.generation=1, .record=11, .peak_frames=8, .occupied_frames=2, .preserved=false}};
+    for (const auto &requests : {as_first, b_first})
+    {
+        CompletionWitness witness = proveCompletionOrder(10, {}, requests);
+        ASSERT_TRUE(witness.valid()) << witness.refusal
+            << " (record order must not decide capacity)";
+        // The safe order completes B (record 22) FIRST in BOTH inputs.
+        ASSERT_GE(witness.steps.size(), 2u);
+        EXPECT_EQ(witness.steps[0].kind, WitnessStep::Kind::Advance);
+        EXPECT_EQ(witness.steps[0].record, 22u);
+        EXPECT_EQ(witness.steps[0].frames_required, 1u); // B: 6 - 5.
+        // Every step names a live record identity (never just a generation).
+        for (const auto &step : witness.steps)
+        {
+            EXPECT_NE(step.record, 0u) << "steps must name the executable record";
+            EXPECT_EQ(step.request_generation, 1u);
+        }
+    }
+}
+
 TEST(CompletionWitness, ExactFitSharedTailThreeFramePool)
 {
     // O=1 (nine sealed tokens), two writers require one private replacement each

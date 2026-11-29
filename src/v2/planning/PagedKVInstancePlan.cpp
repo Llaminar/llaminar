@@ -63,6 +63,42 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     auto pool = resolvePagedKVPoolGeometry(pool_budget);
     if (!pool || pool->geometry.frames < pool->geometry.max_pages_per_request)
         return std::nullopt; // No frame or under-cap per-request bound: no instance.
+    // Exact seat (independent-review finding 6): the geometry resolves at the
+    // raw frame cost, but the complete BOM also prices per-frame allocator
+    // roots and fixed request/witness roots. Step the frame count down by the
+    // exact marginal cost so the planned BOM NEVER exceeds the admitted
+    // budget — price-all-metadata-before-choosing-frames, not a post-hoc
+    // refusal that leaves the plan over budget.
+    for (;;)
+    {
+        const auto candidate_bytes = PhysicalPagePool::physicalBytes(
+            pool->geometry, device, placement);
+        if (table_bytes <= std::numeric_limits<std::size_t>::max() - candidate_bytes &&
+            table_bytes + candidate_bytes <= remaining.remaining_budget_bytes)
+            break;
+        if (pool->geometry.frames <= pool->geometry.max_pages_per_request)
+            return std::nullopt; // The boundary itself cannot fit: no instance.
+        auto smaller = pool->geometry;
+        --smaller.frames;
+        const auto smaller_bytes = PhysicalPagePool::physicalBytes(
+            smaller, device, placement);
+        // The per-frame marginal can be zero when the allocator roots round
+        // whole allocations up; the byte root priced per geometry frame is
+        // the exact lower bound of the per-frame cost, so the seat uses the
+        // MAXIMUM of the observed diff and the geometric frame cost (never
+        // zero — an over-budget plan can always shed at least one frame).
+        const auto marginal = std::max<std::size_t>(
+            candidate_bytes - smaller_bytes, pool->geometry.frame_bytes);
+        const auto over = (table_bytes + candidate_bytes >
+                           remaining.remaining_budget_bytes)
+            ? (table_bytes + candidate_bytes -
+               remaining.remaining_budget_bytes)
+            : 0u;
+        const auto shrink = (over + marginal - 1u) / std::max<std::size_t>(marginal, 1u);
+        if (shrink == 0u || shrink >= pool->geometry.frames)
+            return std::nullopt;
+        pool->geometry.frames -= shrink;
+    }
     if (config.disk_enabled)
     {
         // Composed route: the disk membership is sized from the PLANNED
@@ -101,6 +137,14 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     if (table_bytes > std::numeric_limits<std::size_t>::max() - pool_bytes)
         throw std::overflow_error("Paged KV instance complete BOM overflows");
     plan.total_bytes = pool_bytes + table_bytes;
+    // The advertised budget must BOUND the planned bytes (independent-review
+    // finding 6): the pool geometry resolved at raw frame cost, but the real
+    // BOM prices per-frame metadata and allocator backing. A complete BOM
+    // above the input budget is never an admitted candidate — fail closed
+    // here with a precise diagnostic, never return an over-budget plan that
+    // only later PMA materialization can refuse.
+    if (plan.total_bytes > remaining.remaining_budget_bytes)
+        return std::nullopt;
     if (config.disk_enabled)
     {
         auto route = validatePagedKVDiskRoute(config);

@@ -424,9 +424,17 @@ namespace llaminar2
                 --slot; // the slot is still free for the next queued request
                 continue;
             }
-            row.prompt_consumed = static_cast<std::size_t>(restored);
+            // R55 (architecture-review finding 3): a FULL prompt hit restores
+            // P rows of KV, but the LAST prompt row was never forwarded — the
+            // next prefill runs EXACTLY one row (position P-1) so the first
+            // decision logits are real model output, never fabricated. A
+            // PARTIAL hit (restored < prompt) keeps the full remainder.
             row.cached_tokens = restored;
             row.cached_prompt_tokens = restored;
+            row.prompt_consumed = static_cast<std::size_t>(
+                restored > 0 && restored == static_cast<int>(row.request.prompt.size())
+                    ? restored - 1
+                    : restored);
             row.prefix_matched_blocks = restored > 0
                 ? (restored + 7) / 8 // pooled page granularity (single source)
                 : 0;

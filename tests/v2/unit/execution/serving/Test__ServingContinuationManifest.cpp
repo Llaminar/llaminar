@@ -100,7 +100,7 @@ TEST(ServingContinuationManifest, GreedyContinuationNeedsNoRngHistory)
     greedy.seed = 1;
     const auto state = samplerState();
     ASSERT_TRUE(ServingContinuationManifestTestAccess::capture(manifest, 42, 1, 0, greedy,
-        std::vector<int32_t>{1, 2, 3, 4}, 20, 4, /*cached_tokens=*/10,
+        std::vector<int32_t>{1, 2, 3, 4}, 20, 4, /*cached_tokens=*/6,
         /*completion_tokens=*/2, /*last_token=*/5, /*needs_feed=*/false,
         /*has_logits=*/true, /*grant=*/0, {}, /*cancelled=*/false,
         /*cached_prompt_tokens=*/0, false, false, 0, 0, {}, kvPayload(), &state, &error)) << error;
@@ -268,6 +268,51 @@ TEST(ServingContinuationManifest, FullInvariantSetRefusesInconsistency)
     }
 }
 
+/** @test architecture-review item 7: Fed output is NOT double-counted by
+ * validity. A capture with a fully consumed 64-token prompt, output budget
+ * 16, ten output tokens committed and NINE fed (KV length 73) is valid: the
+ * relation is cached_tokens <= prompt + committed output (fed <= committed),
+ * never cached + completion <= prompt + max_new (a sum that counts the fed
+ * tokens twice). */
+TEST(ServingContinuationManifest, FedOutputIsNotDoubleCountedByValidity)
+{
+    // Fully consumed 64-token prompt, budget 16, ten committed output tokens
+    // with NINE already fed into KV (KV length 73). The validity relation is
+    // cached_tokens <= prompt + committed (fed <= committed), NEVER
+    // cached + completion <= prompt + max_new (which counts fed output twice).
+    SamplingParams law;
+    law.temperature = 1.0f; // RNG-bound: the sampler history requirement applies.
+    ServingContinuationManifest manifest;
+    std::string error;
+    ASSERT_TRUE(ServingContinuationManifestTestAccess::capture(
+        manifest, 42, 7, 0, law,
+        std::vector<int32_t>(64, 3), 16,
+        /*prompt_consumed=*/64, /*cached_tokens=*/73,
+        /*completion_tokens=*/10, /*last_token=*/5,
+        /*needs_feed=*/true, /*has_logits=*/false, /*grant=*/0,
+        /*forced=*/{}, /*cancelled=*/false, /*cached_prompt_tokens=*/0,
+        /*prefix_cache_enabled=*/false, /*prefix_supported=*/false,
+        /*prefix_block_size=*/0, /*prefix_fingerprint_key=*/0,
+        /*history=*/std::vector<int32_t>(10, 5), kvPayload(),
+        /*state=*/nullptr, &error)) << error;
+    EXPECT_TRUE(manifest.valid(&error)) << error;
+    // The relation still rejects a real overrun: KV cannot exceed the prompt
+    // plus the COMMITTED output (fed > committed is impossible).
+    ServingContinuationManifest over;
+    ASSERT_TRUE(ServingContinuationManifestTestAccess::capture(
+        over, 42, 8, 0, law,
+        std::vector<int32_t>(64, 3), 16,
+        /*prompt_consumed=*/64, /*cached_tokens=*/76,
+        /*completion_tokens=*/10, /*last_token=*/5,
+        /*needs_feed=*/true, /*has_logits=*/false, /*grant=*/0,
+        /*forced=*/{}, /*cancelled=*/false, /*cached_prompt_tokens=*/0,
+        /*prefix_cache_enabled=*/false, /*prefix_supported=*/false,
+        /*prefix_block_size=*/0, /*prefix_fingerprint_key=*/0,
+        /*history=*/std::vector<int32_t>(10, 5), kvPayload(),
+        /*state=*/nullptr, &error)) << error;
+    EXPECT_FALSE(over.valid(&error));
+}
+
 /** @test R15 B3: single-use seal — consumed manifests refuse valid()/restore. */
 TEST(ServingContinuationManifest, ConsumedManifestRefusesDoubleRestore)
 {
@@ -276,7 +321,7 @@ TEST(ServingContinuationManifest, ConsumedManifestRefusesDoubleRestore)
     const auto state = samplerState();
     ServingContinuationManifest m;
     ASSERT_TRUE(ServingContinuationManifestTestAccess::capture(m, 42, 7, 0, law,
-        std::vector<int32_t>{5, 6}, 20, 0, /*cached_tokens=*/4,
+        std::vector<int32_t>{5, 6}, 20, 2, /*cached_tokens=*/3,
         /*completion_tokens=*/1, /*last_token=*/3, false, true, 0,
         {}, false, 0, false, false, 0, 0, std::vector<int32_t>{3}, kvPayload(), &state, &error)) << error;
     ASSERT_TRUE(m.valid(&error)) << error;
@@ -298,7 +343,7 @@ TEST(ServingContinuationManifest, ManifestIsMoveOnlyAndImmutableAfterCapture)
     const auto state = samplerState();
     ServingContinuationManifest m;
     ASSERT_TRUE(ServingContinuationManifestTestAccess::capture(m, 42, 7, 0, law,
-        std::vector<int32_t>{5, 6}, 20, 0, /*cached_tokens=*/4,
+        std::vector<int32_t>{5, 6}, 20, 2, /*cached_tokens=*/3,
         /*completion_tokens=*/1, /*last_token=*/3, false, true, 0,
         {}, false, 0, false, false, 0, 0, std::vector<int32_t>{3}, kvPayload(), &state, &error)) << error;
     ServingContinuationManifest moved(std::move(m));

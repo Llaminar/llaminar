@@ -40,10 +40,14 @@ struct FlowFixture
     std::size_t membership = 0;
     FlowFixture(int frames = 2, int records = 4,
                 std::size_t disk_cap = 1u << 20,
-                std::size_t frame_bytes = 64 * 1024)
+                std::size_t frame_bytes = 512)
     {
-        budget.remaining_budget_bytes = 2 * 1024 * 1024;
+        // The BOM frame cost is the REAL page frame (page_tokens x 2 x kv
+        // heads x head_dim x 4); the budget admits the planned geometry's
+        // complete BOM (the planner refuses over-budget candidates — the
+        // cascade tests use the extent-rounding floor, never a fake frame).
         budget.frame_bytes = frame_bytes;
+        budget.remaining_budget_bytes = frame_bytes * 8192;
         budget.request_records = records * 2;
         budget.max_pages_per_request = frames;
         policy = PagedKVInstancePolicy{8, frames, 4, records};

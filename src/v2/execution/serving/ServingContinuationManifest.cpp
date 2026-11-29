@@ -104,14 +104,19 @@ bool ServingContinuationManifest::valid(std::string *error) const noexcept
         if (error) *error = "continuation manifest fields violate their invariants";
         return false;
     }
-    // Full progress/budget consistency: prompt progress never exceeds the ORIGINAL
-    // prompt, the output never exceeds the ORIGINAL budget, and KV progress
+    // Full progress/budget consistency (architecture-review item 7): RELATION
+    // checks, never a sum that double-counts fed output. Prompt progress never
+    // exceeds the ORIGINAL prompt; the output never exceeds the ORIGINAL
+    // budget; the KV length (cached_tokens) can never exceed what was actually
+    // fed: prompt consumed plus at most the committed output (a later token
+    // may be committed before its KV write lands, so fed <= committed); KV
     // cannot be zero behind committed output (no fabricated continuation).
     if (content_.prompt_consumed > content_.prompt.size() ||
         content_.completion_tokens > content_.max_new_tokens ||
         content_.cached_prompt_tokens > content_.prompt.size() ||
-        content_.cached_tokens + content_.completion_tokens >
-            static_cast<int>(content_.prompt.size() + content_.max_new_tokens) ||
+        content_.cached_tokens >
+            static_cast<int>(content_.prompt.size()) + content_.completion_tokens +
+            (content_.needs_feed ? 1 : 0) ||
         (content_.completion_tokens > 0 && content_.cached_tokens == 0))
     {
         if (error) *error = "continuation manifest progress exceeds the original prompt/budget or lacks KV backing";
