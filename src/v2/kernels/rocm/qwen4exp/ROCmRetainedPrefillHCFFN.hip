@@ -572,8 +572,9 @@ namespace
         const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 6);
 
         #pragma unroll 1
-        for (int tile = tile_begin + static_cast<int>(blockIdx.x); tile < tile_end; tile += static_cast<int>(gridDim.x))
+        for (int tile = static_cast<int>(blockIdx.x); tile < tile_end; tile += static_cast<int>(gridDim.x))
         {
+            if (tile < tile_begin) continue;
             const int local = __builtin_amdgcn_readfirstlane(tile - tile_begin);
             const int sk_id = __builtin_amdgcn_readfirstlane(local % SK);
             const int mn = __builtin_amdgcn_readfirstlane(local / SK);
@@ -1281,16 +1282,23 @@ namespace
                         const int localRow = (ctid >> 4) * 2;
                         const int localColumn = (ctid & 15) * 4;
                         int dotP[2][4], dotR[2][4];
+                        int4 wv_cur = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][slot * Words + 0][localColumn]);
+                        int2 pv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][slot * Words + 0][localRow]);
+                        int2 rv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][slot * Words + 0][localRow]);
                         #pragma unroll
                         for (int word = 0; word < Words; ++word)
                         {
-                            const int widx = slot * Words + word;
-                            const int4 wv = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][widx][localColumn]);
-                            const int2 pv = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][widx][localRow]);
-                            const int2 rv = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][widx][localRow]);
-                            const int w[4] = {wv.x, wv.y, wv.z, wv.w};
-                            const int p[2] = {pv.x, pv.y};
-                            const int rr[2] = {rv.x, rv.y};
+                            int4 wv_nxt{}; int2 pv_nxt{}, rv_nxt{};
+                            if (word < Words - 1)
+                            {
+                                const int nw = slot * Words + word + 1;
+                                wv_nxt = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][nw][localColumn]);
+                                pv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][nw][localRow]);
+                                rv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][nw][localRow]);
+                            }
+                            const int w[4] = {wv_cur.x, wv_cur.y, wv_cur.z, wv_cur.w};
+                            const int p[2] = {pv_cur.x, pv_cur.y};
+                            const int rr[2] = {rv_cur.x, rv_cur.y};
                             #pragma unroll
                             for (int r = 0; r < 2; ++r)
                                 #pragma unroll
@@ -1303,6 +1311,7 @@ namespace
                                         ? rocm_integer_contract::signedDot4(rr[r], w[c], 0)
                                         : rocm_integer_contract::signedDot4(rr[r], w[c], dotR[r][c]);
                                 }
+                            wv_cur = wv_nxt; pv_cur = pv_nxt; rv_cur = rv_nxt;
                         }
                         const float4 ws4 = *reinterpret_cast<const float4 *>(&smem.hc_up.sWS[cur][slot][localColumn]);
                         const float2 ps2 = *reinterpret_cast<const float2 *>(&smem.hc_up.sPS[cur][slot][localRow]);

@@ -489,8 +489,9 @@ namespace
         const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 6);
 
         #pragma unroll 1
-        for (int tile = tile_begin + static_cast<int>(blockIdx.x); tile < tile_end; tile += static_cast<int>(gridDim.x))
+        for (int tile = static_cast<int>(blockIdx.x); tile < tile_end; tile += static_cast<int>(gridDim.x))
         {
+            if (tile < tile_begin) continue;
             const int local = __builtin_amdgcn_readfirstlane(tile - tile_begin);
             const int sk_id = __builtin_amdgcn_readfirstlane(local % SK);
             const int mn = __builtin_amdgcn_readfirstlane(local / SK);
@@ -698,7 +699,8 @@ namespace
     __device__ __forceinline__ void phase4FusedAlphaBetaLDS(
         PrefillGDNShared &smem,
         const PrefillGDNInvocation &inv,
-        int live_rows)
+        int live_rows,
+        int cta_start_offset)
     {
         const int tid = freshTid();
         const int sg = tid >> 5;   // 0..7 (8 output channels in parallel)
@@ -708,9 +710,12 @@ namespace
         const int total_out = 2 * nv;
         auto *sX = reinterpret_cast<float4 *>(&smem); // K <= 4096 floats -> <= 16 KB <= 21,504 B!
         const int vh = K >> 2;
+        const int gdim = static_cast<int>(gridDim.x);
+        const int bid = static_cast<int>(blockIdx.x);
+        const int start_row = (bid >= cta_start_offset) ? (bid - cta_start_offset) : (bid + gdim - cta_start_offset);
 
         #pragma unroll 1
-        for (int row = static_cast<int>(blockIdx.x); row < live_rows; row += static_cast<int>(gridDim.x))
+        for (int row = start_row; row < live_rows; row += gdim)
         {
             const auto *src4 = reinterpret_cast<const float4 *>(inv.mixed_out + static_cast<std::size_t>(row) * K);
             for (int i = tid; i < vh; i += kThreads)
@@ -1120,7 +1125,7 @@ namespace
             const int col = b * 32 + lane;
             float sum = 0.0f;
             for (int s = 0; s < sk; ++s)
-                sum += down_partials[(static_cast<std::size_t>(s) * inv.row_capacity + row) * R + col];
+                sum += down_partials[(static_cast<std::size_t>(s) * live_rows + row) * R + col];
             const std::uint64_t off = static_cast<std::uint64_t>(row) * R + col;
             if (inv.raw_down_out && inv.raw_down_out != inv.activated_down_out)
                 inv.raw_down_out[off] = sum;
@@ -1291,16 +1296,23 @@ namespace
                         const int localRow = (ctid >> 4) * 2;
                         const int localColumn = (ctid & 15) * 4;
                         int dot0[2][4], dot1[2][4];
+                        int4 wv_cur = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][slot * Words + 0][localColumn]);
+                        int2 pv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][slot * Words + 0][localRow]);
+                        int2 rv_cur = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][slot * Words + 0][localRow]);
                         #pragma unroll
                         for (int word = 0; word < Words; ++word)
                         {
-                            const int widx = slot * Words + word;
-                            const int4 wv = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][widx][localColumn]);
-                            const int2 pv = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][widx][localRow]);
-                            const int2 rv = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][widx][localRow]);
-                            const int w[4] = {wv.x, wv.y, wv.z, wv.w};
-                            const int p[2] = {pv.x, pv.y};
-                            const int r2[2] = {rv.x, rv.y};
+                            int4 wv_nxt{}; int2 pv_nxt{}, rv_nxt{};
+                            if (word < Words - 1)
+                            {
+                                const int nw = slot * Words + word + 1;
+                                wv_nxt = *reinterpret_cast<const int4 *>(&smem.hc_up.sW[cur][nw][localColumn]);
+                                pv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sP[cur][nw][localRow]);
+                                rv_nxt = *reinterpret_cast<const int2 *>(&smem.hc_up.sR[cur][nw][localRow]);
+                            }
+                            const int w[4] = {wv_cur.x, wv_cur.y, wv_cur.z, wv_cur.w};
+                            const int p[2] = {pv_cur.x, pv_cur.y};
+                            const int r2[2] = {rv_cur.x, rv_cur.y};
                             #pragma unroll
                             for (int r = 0; r < 2; ++r)
                                 #pragma unroll
@@ -1313,6 +1325,7 @@ namespace
                                         ? rocm_integer_contract::signedDot4(r2[r], w[c], 0)
                                         : rocm_integer_contract::signedDot4(r2[r], w[c], dot1[r][c]);
                                 }
+                            wv_cur = wv_nxt; pv_cur = pv_nxt; rv_cur = rv_nxt;
                         }
                         const float4 wsv = *reinterpret_cast<const float4 *>(&smem.hc_up.sWS[cur][slot][localColumn]);
                         const float2 psv = *reinterpret_cast<const float2 *>(&smem.hc_up.sPS[cur][slot][localRow]);
@@ -2528,7 +2541,7 @@ namespace
             {
                 const int tiles = ((live_rows + 63) / 64) * ((inv.low_rank + 63) / 64) * sk_down;
                 phaseQ8Gemm64x64(smem, norm_q8, norm_scales, inv.hc_down.quantised,
-                    down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, inv.row_capacity);
+                    down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows);
             }
             else
             {
@@ -2537,12 +2550,12 @@ namespace
                 {
                     const int tiles = ((live_rows + 63) / 64) * ((inv.low_rank + 63) / 64) * sk_down;
                     phaseQ8Gemm64x64(smem, norm_q8, norm_scales, inv.hc_down.quantised,
-                        down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, inv.row_capacity);
+                        down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, 0, tiles, live_rows);
                 }
                 else
                 {
                     phaseGeneralGemm(decoder, norm_q8, norm_scales, inv.hc_down.quantised,
-                        down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, inv.row_capacity);
+                        down_partials, live_rows, inv.low_rank, inv.hidden * 4, sk_down, live_rows);
                 }
             }
         }
@@ -2613,7 +2626,8 @@ namespace
                 inv.w_a.encoding != WeightEncoding::NativeQuantised &&
                 inv.w_b.encoding != WeightEncoding::NativeQuantised)
             {
-                phase4FusedAlphaBetaLDS(smem, inv, live_rows);
+                const int ab_start = (qkv_tiles + z_tiles) % static_cast<int>(gridDim.x);
+                phase4FusedAlphaBetaLDS(smem, inv, live_rows, ab_start);
             }
             else
             {
