@@ -25,14 +25,13 @@ struct ResidentGridBarrierFor {
     std::uint32_t* words; ///< Exact instance-owned subregion, retained by the existing owner.
     unsigned phase=0; ///< Once-per-invocation join ordinal; a fresh phase object starts at zero.
     /**
-     * @brief Release all CTA writes, join the entire resident grid, and acquire peers.
-     * @details All lanes participate. The final leader resets arrival before
-     * publishing the flipped generation. A subsequent invocation cannot reuse
-     * a slot before every prior CTA has observed its generation: it must first
-     * retire that prior invocation through its exact stream/event edge. Within
-     * an invocation each admitted slot is used exactly once.
+     * @brief Release CTA writes (when `drain_vm` is true), join the resident grid, and acquire peers.
+     * @param drain_vm Whether this CTA authored global memory stores prior to this join.
+     * @details On `gfx906`, CTAs that only issued read-only prefetches before a barrier may pass
+     * `drain_vm = false` so `s_waitcnt lgkmcnt(0)` does not stall their in-flight global reads
+     * while producers drain their writes before joining.
      */
-    __device__ __forceinline__ void sync()
+    __device__ __forceinline__ void syncEx(bool drain_vm)
     {
         if(!words||phase>=Layout::phases)__builtin_trap();
         auto* arrival=words+Layout::words_per_phase*phase;
@@ -43,7 +42,8 @@ struct ResidentGridBarrierFor {
         // vector-atomic traffic. Using the exact two-word sense protocol avoids
         // counter wraparound and preserves arbitrary gridDim.x reuse across replays.
         const unsigned grid=__builtin_amdgcn_readfirstlane(gridDim.x);
-        __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        if(drain_vm)__asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        else __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __asm__ volatile("s_barrier" ::: "memory");
         if(threadIdx.x<64u)
         {
@@ -80,6 +80,7 @@ struct ResidentGridBarrierFor {
         }
         __asm__ volatile("s_barrier" ::: "memory");
 #else
+        (void)drain_vm;
         __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
         __syncthreads();
         if(threadIdx.x==0)
@@ -110,6 +111,10 @@ struct ResidentGridBarrierFor {
 #endif
         ++phase;
     }
+    /**
+     * @brief Release all CTA writes, join the entire resident grid, and acquire peers.
+     */
+    __device__ __forceinline__ void sync() { syncEx(true); }
 };
 /** @brief Preserve the standalone FFN's exact two-phase/four-word barrier ABI. */
 using ResidentGridBarrier=ResidentGridBarrierFor<NativeLayoutBarrierLayout::phases>;

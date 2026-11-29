@@ -547,6 +547,41 @@ namespace llaminar2
             inline static thread_local bool current_active_ = false;
         };
 
+        /**
+         * @brief Recorder-local live-row extent for ordinary padded prefill buckets.
+         *
+         * Unlike VerifierKernelModeScope, entering this scope never switches
+         * arithmetic to serial-decode-equivalent verifier mode; it only publishes
+         * the immutable device-owned live prefix pointer so prefill quantization
+         * and GEMM kernels skip inactive tail rows (e.g. live=83 in a 128-row
+         * bucket) without host count readbacks or recapture.
+         */
+        class PrefillLiveRowsScope final
+        {
+        public:
+            explicit PrefillLiveRowsScope(std::optional<DeviceRowRange> rows)
+                : previous_rows_(current_rows_)
+            {
+                if (rows && rows->countOwner())
+                    current_rows_ = rows;
+            }
+            ~PrefillLiveRowsScope() { current_rows_ = previous_rows_; }
+            PrefillLiveRowsScope(const PrefillLiveRowsScope &) = delete;
+            PrefillLiveRowsScope &operator=(const PrefillLiveRowsScope &) = delete;
+
+            [[nodiscard]] static const DeviceRowRange *rowsFor(int physical_rows) noexcept
+            {
+                if (current_rows_ && current_rows_->physicalRows() == physical_rows &&
+                    current_rows_->countOwner())
+                    return &*current_rows_;
+                return nullptr;
+            }
+
+        private:
+            std::optional<DeviceRowRange> previous_rows_;
+            inline static thread_local std::optional<DeviceRowRange> current_rows_;
+        };
+
     private:
         /** @brief Sealed request token; only explicitly implementing GEMM engines can create one. */
         struct FloatingRequestKernelModeScope final : VerifierKernelModeScope
@@ -4654,6 +4689,33 @@ namespace llaminar2
             (void)head_dim_k;
             (void)head_dim_v;
             (void)global_v_head_offset;
+            return false;
+        }
+
+        /**
+         * @brief Query whether this backend provides fused deinterleave+prenorm+recurrence prefill.
+         */
+        virtual bool supportsPreNormMergedPrefill(
+            int requests, int per_request, int heads, int d_k, int d_v, bool use_qk_l2norm) const noexcept
+        {
+            (void)requests; (void)per_request; (void)heads; (void)d_k; (void)d_v; (void)use_qk_l2norm;
+            return false;
+        }
+
+        /**
+         * @brief Execute fused merged-QKV deinterleave + Q/K L2-norm + long-prefill recurrence.
+         */
+        virtual bool forwardPreNormMergedPrefill(
+            const float *d_merged_qkv,
+            const float *alpha, const float *beta_raw,
+            const float *A_log, const float *dt_bias,
+            float *output,
+            DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
+            int d_k, int d_v, int global_v_head_offset)
+        {
+            (void)d_merged_qkv; (void)alpha; (void)beta_raw; (void)A_log; (void)dt_bias;
+            (void)output; (void)rows; (void)n_k_heads; (void)n_v_heads;
+            (void)d_k; (void)d_v; (void)global_v_head_offset;
             return false;
         }
 

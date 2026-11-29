@@ -1057,14 +1057,19 @@ namespace llaminar2
         if(gated_norm) {
             if(rows||precision!=QuantizedActivationOperandPrecision::SingleQ8||!weight)
                 throw std::invalid_argument("Gated-norm composite requires its explicit ordinary SingleQ8 projection");
+            const int total_m = seq_len * batch_size;
+            std::optional<DeviceRowRange> prefill_rows;
+            if (device.is_gpu() && total_m > 1 && batch_size == 1)
+                prefill_rows = prefillCollectiveRows(device, total_m);
             const std::string node=prefix+"gdn_out_proj";
             graph.addNode(node,ComputeStageFactory::createGEMM({
                 .device_id=device,.A=buffers.attn_output,.B=weight,.C=buffers.attn_proj,
-                .gated_norm=std::move(gated_norm),.m=seq_len*batch_size,
+                .gated_norm=std::move(gated_norm),.m=total_m,
                 .n=static_cast<int>(weight->shape()[0]),.k=static_cast<int>(weight->shape()[1]),
                 .alpha=1.f,.beta=0.f,.transpose_B=false,.gemm_context=GemmContext::ATTN,
                 .a_buffer_id=buffers.idFor(BufferId::ATTN_OUTPUT),
                 .c_buffer_id=buffers.idFor(BufferId::ATTN_PROJ),
+                .prefill_live_rows=prefill_rows,
                 .prepared_ref=preparedRefForGraphWeight(binding,device),.prepared_store=prepared_weight_store_,
                 .quantized_operand_precision=precision}),device);
             graph.addDependency(node,dependency);return node;
@@ -1400,6 +1405,8 @@ namespace llaminar2
             force_decode_equivalent_gdn_verifier_prefill;
         proj_params.verifier_row_range = projectionVerifierRows(
             device, seq_len, batch_size, sequence_lengths_device);
+        if (!force_decode_equivalent_gdn_verifier_prefill && total_tokens > 1)
+            proj_params.prefill_live_rows = prefillCollectiveRows(device, total_tokens);
 
         proj_params.qkv_operand_precision = Qwen4ExpProjectionWorkspace::gdnQKVPrecision(
             config_.qfn_gdn_qkv_activation, config_.flash_next != nullptr,
@@ -1720,9 +1727,9 @@ namespace llaminar2
             config_.qfn_gdn_output_activation,config_.flash_next!=nullptr,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.role:WeightRole::Other,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.canonical_name:std::string_view{});
-        const bool fused_normalization=device.is_rocm()&&!projection_rows&&
+        const bool fused_normalization=device.is_rocm()&&!projection_rows&&batch_size==1&&
             !buffers.attn_output->isMapped()&&!buffers.attn_proj->isMapped()&&
-            gatedNormSingleQ8Geometry(total_tokens,value_dim,normalization)&&
+            gatedNormSingleQ8BatchedGeometry(total_tokens,value_dim,normalization)&&
             precision==QuantizedActivationOperandPrecision::SingleQ8&&gdn_layer->ssm_out&&
             gdn_layer->ssm_out->shape().size()==2&&gdn_layer->ssm_out->shape()[1]==static_cast<size_t>(value_dim)&&
             native_quantised_formats::forQuantType(tensorTypeName(gdn_layer->ssm_out->native_type()));
@@ -2102,6 +2109,8 @@ namespace llaminar2
                               .force_decode_equivalent_verifier_prefill = force_decode_equivalent_qkv_verifier_prefill,
                               .verifier_row_range = predictor ? std::optional{predictor->rows().tokens()} : projectionVerifierRows(
                                   device, seq_len, batch_size, sequence_lengths_device),
+                              .prefill_live_rows = (!predictor && !force_decode_equivalent_qkv_verifier_prefill && total_tokens > 1)
+                                  ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                               .prepared_ref_q = preparedRefForGraphWeight(wq_binding, device),
                               .prepared_ref_k = preparedRefForGraphWeight(wk_binding, device),
                               .prepared_ref_v = preparedRefForGraphWeight(wv_binding, device),

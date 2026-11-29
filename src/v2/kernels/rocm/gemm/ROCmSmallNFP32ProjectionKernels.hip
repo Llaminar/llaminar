@@ -263,6 +263,823 @@ namespace
     }
 
     /**
+     * @brief Barrier-free register-tiled FP32 projection preserving exact 256-lane order.
+     * @tparam RM Rows owned per CTA.
+     * @tparam RN Columns owned per CTA.
+     * @tparam LP Load-pair prefetch count in the full-tile K loop.
+     * @tparam MB Minimum workgroups per CU for gfx906 occupancy budgeting.
+     * @tparam Rows Device-owned live-row selection policy.
+     *
+     * Every active `(m, n)` accumulates `k = tid + 256*j` in strict ascending order
+     * and reduces via the exact 256-lane `reduceFloating256` tree across 4 parallel
+     * waves (wave64) or 8 parallel waves (wave32). Inactive rows are never read or
+     * written; CTAs with zero active rows return immediately before operand loads.
+     */
+    template <int RM, int RN, int LP, int MB, class Rows, bool NT_A = false>
+    __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, MB)
+    void fp32_small_n_tiled_batched_projection_kernel(
+        llaminar2::FixedFP32ProjectionGroup projections,
+        int M,
+        int N,
+        int K,
+        Rows row_range)
+    {
+        const int n0 = static_cast<int>(blockIdx.x) * RN;
+        const int m0 = static_cast<int>(blockIdx.y) * RM;
+        const int batch = static_cast<int>(blockIdx.z);
+        if (m0 >= M || n0 >= N)
+            return;
+
+        bool active[RM];
+        bool any_active = false;
+        bool all_rows_active = true;
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int mr = m0 + r;
+            const bool a = (mr < M) && row_range.rowIsActiveUniform(mr);
+            active[r] = a;
+            any_active = any_active || a;
+            all_rows_active = all_rows_active && a;
+        }
+        if (!any_active)
+            return;
+
+        const float *A = projections.input(batch);
+        const float *B = projections.weight(batch);
+        float *C = projections.output(batch);
+        if (!A || !B || !C)
+            return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int n_cnt = (N - n0 < RN) ? (N - n0) : RN;
+        const bool full = all_rows_active && (n_cnt == RN);
+
+        float acc[RM][RN];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+                acc[r][c] = 0.0f;
+
+        if (full)
+        {
+            const float *a_ptrs[RM];
+            const float *b_ptrs[RN];
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+                a_ptrs[r] = A + static_cast<size_t>(m0 + r) * static_cast<size_t>(K);
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+                b_ptrs[c] = B + static_cast<size_t>(n0 + c) * static_cast<size_t>(K);
+
+            int k = tid;
+            if constexpr (LP > 1)
+            {
+                constexpr int GRP = LP * SMALL_N_FP32_BLOCK;
+                const int end = K - (K % GRP);
+                for (; k < end; k += GRP)
+                {
+                    float bv[LP][RN];
+#pragma unroll
+                    for (int p = 0; p < LP; ++p)
+#pragma unroll
+                        for (int c = 0; c < RN; ++c)
+                            bv[p][c] = b_ptrs[c][k + p * SMALL_N_FP32_BLOCK];
+#pragma unroll
+                    for (int r = 0; r < RM; ++r)
+#pragma unroll
+                        for (int p = 0; p < LP; ++p)
+                        {
+                            const int kp = k + p * SMALL_N_FP32_BLOCK;
+                            const float av = NT_A ? __builtin_nontemporal_load(a_ptrs[r] + kp) : a_ptrs[r][kp];
+#pragma unroll
+                            for (int c = 0; c < RN; ++c)
+                                acc[r][c] += av * bv[p][c];
+                        }
+                }
+            }
+            for (; k < K; k += SMALL_N_FP32_BLOCK)
+            {
+                float av[RM], bv[RN];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    av[r] = NT_A ? __builtin_nontemporal_load(a_ptrs[r] + k) : a_ptrs[r][k];
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                    bv[c] = b_ptrs[c][k];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                        acc[r][c] += av[r] * bv[c];
+            }
+        }
+        else
+        {
+            for (int k = tid; k < K; k += SMALL_N_FP32_BLOCK)
+            {
+                float av[RM], bv[RN];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    av[r] = active[r] ? A[static_cast<size_t>(m0 + r) * static_cast<size_t>(K) + static_cast<size_t>(k)] : 0.0f;
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                    bv[c] = (c < n_cnt) ? B[static_cast<size_t>(n0 + c) * static_cast<size_t>(K) + static_cast<size_t>(k)] : 0.0f;
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                        acc[r][c] += av[r] * bv[c];
+            }
+        }
+
+        constexpr int TOTAL = RM * RN;
+        constexpr int BATCH = (TOTAL <= 16) ? TOTAL : ((TOTAL % 16 == 0) ? 16 : ((TOTAL % 8 == 0) ? 8 : 4));
+        __shared__ float sh[BATCH][SMALL_N_FP32_BLOCK];
+#if defined(__GFX9__)
+        const int wave = tid >> 6;
+        const int lane = tid & 63;
+#pragma unroll
+        for (int base = 0; base < TOTAL; base += BATCH)
+        {
+#pragma unroll
+            for (int b = 0; b < BATCH; ++b)
+            {
+                const int idx = base + b;
+                sh[b][tid] = acc[idx / RN][idx % RN];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#pragma unroll
+            for (int b = wave; b < BATCH; b += 4)
+            {
+                const int idx = base + b;
+                const int r = idx / RN;
+                const int c = idx % RN;
+                if (active[r] && c < n_cnt)
+                {
+                    const float left = sh[b][lane] + sh[b][lane + 128];
+                    const float right = sh[b][lane + 64] + sh[b][lane + 192];
+                    float v = left + right;
+#pragma unroll
+                    for (unsigned stride = 32; stride; stride >>= 1)
+                    {
+                        const float partner = __shfl_down(v, stride, 64);
+                        if (lane < stride)
+                            v += partner;
+                    }
+                    if (lane == 0)
+                        C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+                }
+            }
+            if (base + BATCH < TOTAL)
+                __syncthreads();
+        }
+#else
+        const int wave32 = tid >> 5;
+        const int lane32 = tid & 31;
+#pragma unroll
+        for (int base = 0; base < TOTAL; base += BATCH)
+        {
+#pragma unroll
+            for (int b = 0; b < BATCH; ++b)
+            {
+                const int idx = base + b;
+                sh[b][tid] = acc[idx / RN][idx % RN];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int b = wave32; b < BATCH; b += 8)
+            {
+                const int idx = base + b;
+                const int r = idx / RN;
+                const int c = idx % RN;
+                if (active[r] && c < n_cnt)
+                {
+                    const float v0 = (sh[b][lane32] + sh[b][lane32 + 128]) + (sh[b][lane32 + 64] + sh[b][lane32 + 192]);
+                    const float v1 = (sh[b][lane32 + 32] + sh[b][lane32 + 160]) + (sh[b][lane32 + 96] + sh[b][lane32 + 224]);
+                    float v = v0 + v1;
+#pragma unroll
+                    for (unsigned stride = 16; stride; stride >>= 1)
+                    {
+                        const float partner = __shfl_down(v, stride, 32);
+                        if (lane32 < stride)
+                            v += partner;
+                    }
+                    if (lane32 == 0)
+                        C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+                }
+            }
+            if (base + BATCH < TOTAL)
+                __syncthreads();
+        }
+#endif
+    }
+
+    /**
+     * @brief Multi-row N=1 FP32 projection reusing the single weight vector across RM rows.
+     * @tparam RM Number of consecutive rows processed per CTA.
+     * @tparam Rows Device-owned live-row selection policy.
+     *
+     * Cuts weight HBM2 traffic by RMx on N=1 projections (such as MoE shared-input gate)
+     * while preserving exact 256-lane strided K accumulation and the fixed `reduceFloating256`
+     * tree. Inactive rows never read A or write C.
+     */
+    template <int RM, class Rows>
+    __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, 4)
+    void fp32_small_n_n1_multirow_kernel(
+        llaminar2::FixedFP32ProjectionGroup projections,
+        int M,
+        int K,
+        Rows row_range)
+    {
+        const int m0 = static_cast<int>(blockIdx.y) * RM;
+        const int batch = static_cast<int>(blockIdx.z);
+        if (m0 >= M)
+            return;
+
+        bool active[RM];
+        bool any_active = false;
+        bool all_active = true;
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int mr = m0 + r;
+            const bool a = (mr < M) && row_range.rowIsActiveUniform(mr);
+            active[r] = a;
+            any_active = any_active || a;
+            all_active = all_active && a;
+        }
+        if (!any_active)
+            return;
+
+        const float *A = projections.input(batch);
+        const float *B = projections.weight(batch);
+        float *C = projections.output(batch);
+        if (!A || !B || !C)
+            return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        float acc[RM];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+            acc[r] = 0.0f;
+
+        if (all_active)
+        {
+            const float *ap[RM];
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+                ap[r] = A + static_cast<size_t>(m0 + r) * static_cast<size_t>(K);
+            for (int k = tid; k < K; k += SMALL_N_FP32_BLOCK)
+            {
+                const float bv = B[k];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    acc[r] += ap[r][k] * bv;
+            }
+        }
+        else
+        {
+            for (int k = tid; k < K; k += SMALL_N_FP32_BLOCK)
+            {
+                const float bv = B[k];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    if (active[r])
+                        acc[r] += A[static_cast<size_t>(m0 + r) * static_cast<size_t>(K) + static_cast<size_t>(k)] * bv;
+            }
+        }
+
+        __shared__ float sh[RM][SMALL_N_FP32_BLOCK];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+            sh[r][tid] = acc[r];
+#if defined(__GFX9__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        const int wave = tid >> 6;
+        const int lane = tid & 63;
+#pragma unroll
+        for (int r = wave; r < RM; r += 4)
+        {
+            if (active[r])
+            {
+                float v = (sh[r][lane] + sh[r][lane + 128]) + (sh[r][lane + 64] + sh[r][lane + 192]);
+#pragma unroll
+                for (unsigned stride = 32; stride; stride >>= 1)
+                {
+                    const float partner = __shfl_down(v, stride, 64);
+                    if (lane < stride)
+                        v += partner;
+                }
+                if (lane == 0)
+                    C[static_cast<size_t>(m0 + r)] = v;
+            }
+        }
+#else
+        __syncthreads();
+        const int wave32 = tid >> 5;
+        const int lane32 = tid & 31;
+#pragma unroll
+        for (int r = wave32; r < RM; r += 8)
+        {
+            if (active[r])
+            {
+                const float v0 = (sh[r][lane32] + sh[r][lane32 + 128]) + (sh[r][lane32 + 64] + sh[r][lane32 + 192]);
+                const float v1 = (sh[r][lane32 + 32] + sh[r][lane32 + 160]) + (sh[r][lane32 + 96] + sh[r][lane32 + 224]);
+                float v = v0 + v1;
+#pragma unroll
+                for (unsigned stride = 16; stride; stride >>= 1)
+                {
+                    const float partner = __shfl_down(v, stride, 32);
+                    if (lane32 < stride)
+                        v += partner;
+                }
+                if (lane32 == 0)
+                    C[static_cast<size_t>(m0 + r)] = v;
+            }
+        }
+#endif
+    }
+
+    /**
+     * @brief Barrier-free register-tiled FP32x16 (BF16/FP16) projection preserving exact 256-lane order.
+     * @tparam WeightDtype Validated original FP16 or BF16 source encoding.
+     * @tparam RM Rows owned per CTA.
+     * @tparam RN Columns owned per CTA.
+     * @tparam BATCH Outputs reduced in parallel per LDS staging pass.
+     * @tparam MB Minimum workgroups per CU.
+     * @tparam Rows Device-owned live-row selection policy.
+     *
+     * Uses 2D L2 tile swizzling (4 column tiles across rows) and exact ascending
+     * `k = tid + 256*j` accumulation + `reduceFloating256` reduction. Inactive rows
+     * perform zero global loads or stores.
+     */
+    template <SmallProjectionWeightDtype WeightDtype, int RM, int RN, int BATCH, int MB, class Rows>
+    __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, MB)
+    void fp32x16_tiled_batched_projection_kernel(
+        llaminar2::FixedFP32x16ProjectionGroup projections,
+        int M,
+        int N,
+        int K,
+        Rows row_range)
+    {
+        static_assert(WeightDtype == SMALL_PROJECTION_WEIGHT_FP16 ||
+                      WeightDtype == SMALL_PROJECTION_WEIGHT_BF16);
+        static_assert((RM * RN) % BATCH == 0 && BATCH % 4 == 0);
+        const int n_tiles = static_cast<int>(gridDim.x);
+        const int m_tiles = static_cast<int>(gridDim.y);
+        const int linear = static_cast<int>(blockIdx.y) * n_tiles + static_cast<int>(blockIdx.x);
+        constexpr int kGroupN = 4;
+        const int tpg = kGroupN * m_tiles;
+        const int g = linear / tpg;
+        const int rem = linear - g * tpg;
+        const int gn = (n_tiles - g * kGroupN < kGroupN) ? (n_tiles - g * kGroupN) : kGroupN;
+        const int n0 = (g * kGroupN + (rem % gn)) * RN;
+        const int m0 = (rem / gn) * RM;
+        const int batch = static_cast<int>(blockIdx.z);
+        if (m0 >= M || n0 >= N)
+            return;
+
+        bool active[RM];
+        bool any_active = false;
+        bool all_rows_active = true;
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int mr = m0 + r;
+            const bool a = (mr < M) && row_range.rowIsActiveUniform(mr);
+            active[r] = a;
+            any_active = any_active || a;
+            all_rows_active = all_rows_active && a;
+        }
+        if (!any_active)
+            return;
+
+        const float *A = projections.input(batch);
+        const uint16_t *B = projections.weight(batch);
+        float *C = projections.output(batch);
+        if (!A || !B || !C)
+            return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int n_cnt = (N - n0 < RN) ? (N - n0) : RN;
+        const bool full = all_rows_active && (n_cnt == RN);
+
+        float acc[RM][RN];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+                acc[r][c] = 0.0f;
+
+        if (full)
+        {
+            const float *a_ptrs[RM];
+            const uint16_t *b_ptrs[RN];
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+                a_ptrs[r] = A + static_cast<size_t>(m0 + r) * static_cast<size_t>(K);
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+                b_ptrs[c] = B + static_cast<size_t>(n0 + c) * static_cast<size_t>(K);
+
+            if (tid < K)
+            {
+                float av[RM], bv[RN];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    av[r] = a_ptrs[r][tid];
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                {
+                    const uint16_t bits = b_ptrs[c][tid];
+                    if constexpr (WeightDtype == SMALL_PROJECTION_WEIGHT_BF16)
+                        bv[c] = bf16_bits_to_float(bits);
+                    else
+                        bv[c] = fp16_bits_to_float(bits);
+                }
+                for (int k = tid + SMALL_N_FP32_BLOCK; k < K; k += SMALL_N_FP32_BLOCK)
+                {
+                    float av_n[RM], bv_n[RN];
+#pragma unroll
+                    for (int r = 0; r < RM; ++r)
+                        av_n[r] = a_ptrs[r][k];
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                    {
+                        const uint16_t bits = b_ptrs[c][k];
+                        if constexpr (WeightDtype == SMALL_PROJECTION_WEIGHT_BF16)
+                            bv_n[c] = bf16_bits_to_float(bits);
+                        else
+                            bv_n[c] = fp16_bits_to_float(bits);
+                    }
+#pragma unroll
+                    for (int r = 0; r < RM; ++r)
+#pragma unroll
+                        for (int c = 0; c < RN; ++c)
+                            acc[r][c] += av[r] * bv[c];
+#pragma unroll
+                    for (int r = 0; r < RM; ++r)
+                        av[r] = av_n[r];
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                        bv[c] = bv_n[c];
+                }
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                        acc[r][c] += av[r] * bv[c];
+            }
+        }
+        else
+        {
+            for (int k = tid; k < K; k += SMALL_N_FP32_BLOCK)
+            {
+                float av[RM], bv[RN];
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+                    av[r] = active[r] ? A[static_cast<size_t>(m0 + r) * static_cast<size_t>(K) + static_cast<size_t>(k)] : 0.0f;
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                {
+                    if (c < n_cnt)
+                    {
+                        const uint16_t bits = B[static_cast<size_t>(n0 + c) * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                        if constexpr (WeightDtype == SMALL_PROJECTION_WEIGHT_BF16)
+                            bv[c] = bf16_bits_to_float(bits);
+                        else
+                            bv[c] = fp16_bits_to_float(bits);
+                    }
+                    else
+                        bv[c] = 0.0f;
+                }
+#pragma unroll
+                for (int r = 0; r < RM; ++r)
+#pragma unroll
+                    for (int c = 0; c < RN; ++c)
+                        acc[r][c] += av[r] * bv[c];
+            }
+        }
+
+        __shared__ float sh[BATCH][SMALL_N_FP32_BLOCK];
+        constexpr int TOTAL = RM * RN;
+#if defined(__GFX9__)
+        const int wave = tid >> 6;
+        const int lane = tid & 63;
+        constexpr int PER_WAVE = BATCH / 4;
+#pragma unroll
+        for (int base = 0; base < TOTAL; base += BATCH)
+        {
+#pragma unroll
+            for (int b = 0; b < BATCH; ++b)
+            {
+                const int idx = base + b;
+                sh[b][tid] = acc[idx / RN][idx % RN];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#pragma unroll
+            for (int pw = 0; pw < PER_WAVE; ++pw)
+            {
+                const int b = wave * PER_WAVE + pw;
+                const int idx = base + b;
+                const int r = idx / RN;
+                const int c = idx % RN;
+                if (active[r] && c < n_cnt)
+                {
+                    const float left = sh[b][lane] + sh[b][lane + 128];
+                    const float right = sh[b][lane + 64] + sh[b][lane + 192];
+                    float v = left + right;
+#pragma unroll
+                    for (unsigned stride = 32; stride; stride >>= 1)
+                    {
+                        const float partner = __shfl_down(v, stride, 64);
+                        if (lane < stride)
+                            v += partner;
+                    }
+                    if (lane == 0)
+                        C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+                }
+            }
+            if (base + BATCH < TOTAL)
+                __syncthreads();
+        }
+#else
+        const int wave32 = tid >> 5;
+        const int lane32 = tid & 31;
+#pragma unroll
+        for (int base = 0; base < TOTAL; base += BATCH)
+        {
+#pragma unroll
+            for (int b = 0; b < BATCH; ++b)
+            {
+                const int idx = base + b;
+                sh[b][tid] = acc[idx / RN][idx % RN];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int b = wave32; b < BATCH; b += 8)
+            {
+                const int idx = base + b;
+                const int r = idx / RN;
+                const int c = idx % RN;
+                if (active[r] && c < n_cnt)
+                {
+                    const float v0 = (sh[b][lane32] + sh[b][lane32 + 128]) + (sh[b][lane32 + 64] + sh[b][lane32 + 192]);
+                    const float v1 = (sh[b][lane32 + 32] + sh[b][lane32 + 160]) + (sh[b][lane32 + 96] + sh[b][lane32 + 224]);
+                    float v = v0 + v1;
+#pragma unroll
+                    for (unsigned stride = 16; stride; stride >>= 1)
+                    {
+                        const float partner = __shfl_down(v, stride, 32);
+                        if (lane32 < stride)
+                            v += partner;
+                    }
+                    if (lane32 == 0)
+                        C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+                }
+            }
+            if (base + BATCH < TOTAL)
+                __syncthreads();
+        }
+#endif
+    }
+
+    /**
+     * @brief Double-buffered LDS-tiled FP32x16 (BF16/FP16) projection with exact 256-lane order.
+     * @tparam WeightDtype Validated original FP16 or BF16 source encoding.
+     * @tparam RM Rows owned per CTA (must be a multiple of 4).
+     * @tparam RN Columns owned per CTA (must be a multiple of 8).
+     * @tparam MB Minimum workgroups per CU.
+     * @tparam Rows Device-owned live-row selection policy.
+     *
+     * Loads 256-element K tiles via 128-bit coalesced `float4` (A) and `uint4` (B, 8 elements)
+     * into double-buffered LDS, then every lane `tid` accumulates `k = tid + 256*j` in exact
+     * ascending order and reduces via the canonical `reduceFloating256` tree. Inactive rows
+     * perform zero global loads or stores.
+     */
+    template <SmallProjectionWeightDtype WeightDtype, int RM, int RN, int MB, class Rows>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, MB)
+#else
+    __global__ __launch_bounds__(SMALL_N_FP32_BLOCK, MB > 2 ? 2 : MB)
+#endif
+    void fp32x16_lds_tiled_batched_projection_kernel(
+        llaminar2::FixedFP32x16ProjectionGroup projections,
+        int M,
+        int N,
+        int K,
+        Rows row_range)
+    {
+        static_assert(WeightDtype == SMALL_PROJECTION_WEIGHT_FP16 ||
+                      WeightDtype == SMALL_PROJECTION_WEIGHT_BF16);
+        static_assert((RM % 4) == 0 && (RN % 8) == 0);
+        const int n0 = static_cast<int>(blockIdx.x) * RN;
+        const int m0 = static_cast<int>(blockIdx.y) * RM;
+        const int batch = static_cast<int>(blockIdx.z);
+        if (m0 >= M || n0 >= N)
+            return;
+
+        bool active[RM];
+        bool any_active = false;
+        bool all_rows_active = true;
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+        {
+            const int mr = m0 + r;
+            const bool a = (mr < M) && row_range.rowIsActiveUniform(mr);
+            active[r] = a;
+            any_active = any_active || a;
+            all_rows_active = all_rows_active && a;
+        }
+        if (!any_active)
+            return;
+
+        const float *A = projections.input(batch);
+        const uint16_t *B = projections.weight(batch);
+        float *C = projections.output(batch);
+        if (!A || !B || !C)
+            return;
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int n_cnt = (N - n0 < RN) ? (N - n0) : RN;
+        const bool n_full = (n_cnt == RN);
+
+        __shared__ __align__(16) float sA[2][RM][SMALL_N_FP32_BLOCK];
+        __shared__ __align__(16) uint16_t sB[2][RN][SMALL_N_FP32_BLOCK];
+
+        float4 a_buf[RM / 4];
+        uint4 b_buf[RN / 8];
+        auto issue = [&](int kb) __attribute__((always_inline)) {
+#pragma unroll
+            for (int p = 0; p < RM / 4; ++p)
+            {
+                const int idx = p * SMALL_N_FP32_BLOCK + tid;
+                const int r = idx >> 6;
+                const int v = idx & 63;
+                a_buf[p] = (all_rows_active || active[r])
+                    ? reinterpret_cast<const float4 *>(A + static_cast<size_t>(m0 + r) * static_cast<size_t>(K) + kb)[v]
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int p = 0; p < RN / 8; ++p)
+            {
+                const int idx = p * SMALL_N_FP32_BLOCK + tid;
+                const int c = idx >> 5;
+                const int v = idx & 31;
+                b_buf[p] = (n_full || c < n_cnt)
+                    ? reinterpret_cast<const uint4 *>(B + static_cast<size_t>(n0 + c) * static_cast<size_t>(K) + kb)[v]
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+        auto stage = [&](int buf) __attribute__((always_inline)) {
+#pragma unroll
+            for (int p = 0; p < RM / 4; ++p)
+            {
+                const int idx = p * SMALL_N_FP32_BLOCK + tid;
+                const int r = idx >> 6;
+                const int v = idx & 63;
+                reinterpret_cast<float4 *>(sA[buf][r])[v] = a_buf[p];
+            }
+#pragma unroll
+            for (int p = 0; p < RN / 8; ++p)
+            {
+                const int idx = p * SMALL_N_FP32_BLOCK + tid;
+                const int c = idx >> 5;
+                const int v = idx & 31;
+                reinterpret_cast<uint4 *>(sB[buf][c])[v] = b_buf[p];
+            }
+        };
+
+        float acc[RM][RN];
+#pragma unroll
+        for (int r = 0; r < RM; ++r)
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+                acc[r][c] = 0.0f;
+
+        issue(0);
+        stage(0);
+        __syncthreads();
+        int cur = 0;
+#pragma unroll 1
+        for (int kb = 0; kb < K; kb += SMALL_N_FP32_BLOCK)
+        {
+            const bool has_next = (kb + SMALL_N_FP32_BLOCK < K);
+            if (has_next)
+                issue(kb + SMALL_N_FP32_BLOCK);
+            float av[RM], bv[RN];
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+                av[r] = sA[cur][r][tid];
+#pragma unroll
+            for (int c = 0; c < RN; ++c)
+            {
+                const uint16_t bits = sB[cur][c][tid];
+                if constexpr (WeightDtype == SMALL_PROJECTION_WEIGHT_BF16)
+                    bv[c] = bf16_bits_to_float(bits);
+                else
+                    bv[c] = fp16_bits_to_float(bits);
+            }
+#pragma unroll
+            for (int r = 0; r < RM; ++r)
+#pragma unroll
+                for (int c = 0; c < RN; ++c)
+                    acc[r][c] += av[r] * bv[c];
+            if (has_next)
+            {
+                cur ^= 1;
+                stage(cur);
+                __syncthreads();
+            }
+        }
+
+        // Reuse sA[0] (RM * 256 floats >= 4 * 256 floats) for exact reduceFloating256.
+        __syncthreads();
+        float *red = &sA[0][0][0];
+        constexpr int TOTAL = RM * RN;
+#if defined(__GFX9__)
+        const int wave = tid >> 6;
+        const int lane = tid & 63;
+        for (int base = 0; base < TOTAL; base += 4)
+        {
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+            {
+                const int idx = base + b;
+                red[b * SMALL_N_FP32_BLOCK + tid] = acc[idx / RN][idx % RN];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            const int idx = base + wave;
+            const int r = idx / RN;
+            const int c = idx % RN;
+            if (active[r] && c < n_cnt)
+            {
+                const float left = red[wave * SMALL_N_FP32_BLOCK + lane] +
+                                   red[wave * SMALL_N_FP32_BLOCK + lane + 128];
+                const float right = red[wave * SMALL_N_FP32_BLOCK + lane + 64] +
+                                    red[wave * SMALL_N_FP32_BLOCK + lane + 192];
+                float v = left + right;
+#pragma unroll
+                for (unsigned stride = 32; stride; stride >>= 1)
+                {
+                    const float partner = __shfl_down(v, stride, 64);
+                    if (lane < stride)
+                        v += partner;
+                }
+                if (lane == 0)
+                    C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+            }
+            if (base + 4 < TOTAL)
+                __syncthreads();
+        }
+#else
+        const int wave32 = tid >> 5;
+        const int lane32 = tid & 31;
+        for (int base = 0; base < TOTAL; base += 4)
+        {
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+            {
+                const int idx = base + b;
+                red[b * SMALL_N_FP32_BLOCK + tid] = acc[idx / RN][idx % RN];
+            }
+            __syncthreads();
+            if (wave32 < 4)
+            {
+                const int idx = base + wave32;
+                const int r = idx / RN;
+                const int c = idx % RN;
+                if (active[r] && c < n_cnt)
+                {
+                    const float v0 = (red[wave32 * SMALL_N_FP32_BLOCK + lane32] +
+                                      red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 128]) +
+                                     (red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 64] +
+                                      red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 192]);
+                    const float v1 = (red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 32] +
+                                      red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 160]) +
+                                     (red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 96] +
+                                      red[wave32 * SMALL_N_FP32_BLOCK + lane32 + 224]);
+                    float v = v0 + v1;
+#pragma unroll
+                    for (unsigned stride = 16; stride; stride >>= 1)
+                    {
+                        const float partner = __shfl_down(v, stride, 32);
+                        if (lane32 < stride)
+                            v += partner;
+                    }
+                    if (lane32 == 0)
+                        C[static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + static_cast<size_t>(n0 + c)] = v;
+                }
+            }
+            if (base + 4 < TOTAL)
+                __syncthreads();
+        }
+#endif
+    }
+
+    /**
      * @brief Reuse at most128 column CTAs for explicitly scoped FP32/native16 work.
      * @tparam WeightDtype Original FP16 or BF16 source encoding.
      * @param projections Immutable input/weight/output addresses, one set per batch.
@@ -657,20 +1474,56 @@ extern "C" bool rocmFp32_small_n_batched_projection(
             return false;
         }
 
-        dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M), static_cast<unsigned>(batch_count));
         dim3 block(SMALL_N_FP32_BLOCK);
         // The actual chunk cardinality is already sealed in projections. Mutable
         // live rows cannot change the retained function or dispatch geometry.
-        const auto launch = [&]<int LoadPairs>() {
-            hipLaunchKernelGGL((fp32_small_n_batched_projection_kernel<LoadPairs, Rows>),
-                grid, block, 0, hip_stream, projections, M, N, K, rows);
-        };
-        using LoadPairs = llaminar2::rocm::FP32ProjectionLoadPairs;
-        switch (llaminar2::rocm::selectFP32ProjectionLoadPairs(M, N, batch_count, K))
+        if (N == 1 && M >= 16)
         {
-        case LoadPairs::Eight: launch.template operator()<8>(); break;
-        case LoadPairs::Four: launch.template operator()<4>(); break;
-        case LoadPairs::Scalar: launch.template operator()<1>(); break;
+            dim3 multirow_grid(
+                1u,
+                static_cast<unsigned>((M + 7) / 8),
+                static_cast<unsigned>(batch_count));
+            hipLaunchKernelGGL(
+                (fp32_small_n_n1_multirow_kernel<8, Rows>),
+                multirow_grid, block, 0, hip_stream, projections, M, K, rows);
+        }
+        else if (M >= 8 && N >= 4)
+        {
+            if (M >= 256 || (M >= 16 && N >= 8))
+            {
+                dim3 tiled_grid(
+                    static_cast<unsigned>((N + 3) / 4),
+                    static_cast<unsigned>((M + 3) / 4),
+                    static_cast<unsigned>(batch_count));
+                hipLaunchKernelGGL(
+                    (fp32_small_n_tiled_batched_projection_kernel<4, 4, 2, 3, Rows, false>),
+                    tiled_grid, block, 0, hip_stream, projections, M, N, K, rows);
+            }
+            else
+            {
+                dim3 tiled_grid(
+                    static_cast<unsigned>((N + 3) / 4),
+                    static_cast<unsigned>(M),
+                    static_cast<unsigned>(batch_count));
+                hipLaunchKernelGGL(
+                    (fp32_small_n_tiled_batched_projection_kernel<1, 4, 4, 4, Rows, false>),
+                    tiled_grid, block, 0, hip_stream, projections, M, N, K, rows);
+            }
+        }
+        else
+        {
+            dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M), static_cast<unsigned>(batch_count));
+            const auto launch = [&]<int LoadPairs>() {
+                hipLaunchKernelGGL((fp32_small_n_batched_projection_kernel<LoadPairs, Rows>),
+                    grid, block, 0, hip_stream, projections, M, N, K, rows);
+            };
+            using LoadPairs = llaminar2::rocm::FP32ProjectionLoadPairs;
+            switch (llaminar2::rocm::selectFP32ProjectionLoadPairs(M, N, batch_count, K))
+            {
+            case LoadPairs::Eight: launch.template operator()<8>(); break;
+            case LoadPairs::Four: launch.template operator()<4>(); break;
+            case LoadPairs::Scalar: launch.template operator()<1>(); break;
+            }
         }
 
         return complete_kernel_launch(hip_stream, "rocmFp32_small_n_batched_projection");
@@ -750,39 +1603,43 @@ extern "C" bool rocmFp32x16_batched_projection(
 
         else
         {
-            dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M), static_cast<unsigned>(batch_count));
             dim3 block(SMALL_N_FP32_BLOCK);
             // Admission above authenticates the original native encoding once. Each
             // retained graph records its exact specialization; live rows remain device
             // owned and never participate in this immutable source-format selection.
+            auto launch_dtype = [&]<SmallProjectionWeightDtype Dtype>() {
+                if (M >= 16 && N >= 64)
+                {
+                    dim3 tiled_grid(
+                        static_cast<unsigned>((N + 7) / 8),
+                        static_cast<unsigned>((M + 3) / 4),
+                        static_cast<unsigned>(batch_count));
+                    hipLaunchKernelGGL(
+                        (fp32x16_tiled_batched_projection_kernel<Dtype, 4, 8, 16, 3, Rows>),
+                        tiled_grid, block, 0, hip_stream, projections, M, N, K, rows);
+                }
+                else if (M >= 8 && N >= 4)
+                {
+                    dim3 tiled_grid(
+                        static_cast<unsigned>((N + 3) / 4),
+                        static_cast<unsigned>((M + 3) / 4),
+                        static_cast<unsigned>(batch_count));
+                    hipLaunchKernelGGL(
+                        (fp32x16_tiled_batched_projection_kernel<Dtype, 4, 4, 16, 3, Rows>),
+                        tiled_grid, block, 0, hip_stream, projections, M, N, K, rows);
+                }
+                else
+                {
+                    dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M), static_cast<unsigned>(batch_count));
+                    hipLaunchKernelGGL(
+                        (fp32x16_batched_projection_kernel<Dtype, Rows>),
+                        grid, block, 0, hip_stream, projections, M, N, K, rows);
+                }
+            };
             if (weight_dtype == SMALL_PROJECTION_WEIGHT_BF16)
-            {
-                hipLaunchKernelGGL(
-                    (fp32x16_batched_projection_kernel<SMALL_PROJECTION_WEIGHT_BF16, Rows>),
-                    grid,
-                    block,
-                    0,
-                    hip_stream,
-                    projections,
-                    M,
-                    N,
-                    K,
-                    rows);
-            }
+                launch_dtype.template operator()<SMALL_PROJECTION_WEIGHT_BF16>();
             else
-            {
-                hipLaunchKernelGGL(
-                    (fp32x16_batched_projection_kernel<SMALL_PROJECTION_WEIGHT_FP16, Rows>),
-                    grid,
-                    block,
-                    0,
-                    hip_stream,
-                    projections,
-                    M,
-                    N,
-                    K,
-                    rows);
-            }
+                launch_dtype.template operator()<SMALL_PROJECTION_WEIGHT_FP16>();
 
             return complete_kernel_launch(hip_stream, "rocmFp32x16_batched_projection");
         }

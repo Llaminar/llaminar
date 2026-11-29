@@ -1172,19 +1172,25 @@ namespace llaminar2
 
         if (use_fp16_allreduce)
         {
+            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
             const std::size_t fused_max_elements =
                 (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool count_in_range =
+                effective_count > 0 &&
+                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+            const bool rows_in_range =
+                !live_rows ||
+                (live_rows->rows().capacity() > 0 &&
+                 live_rows->elementsPerRow() > 0 &&
+                 (is_rocm_streaming_capable ||
+                  live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
             const bool can_fused_peer_push =
                 grouped_explicit_streams &&
                 (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&
                 backend_impl_ &&
                 backend_impl_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams() &&
-                effective_count > 0 &&
-                effective_count <= fused_max_elements &&
-                (!live_rows ||
-                 (live_rows->rows().capacity() > 0 &&
-                  live_rows->elementsPerRow() > 0 &&
-                  live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
+                count_in_range &&
+                rows_in_range;
             if (can_fused_peer_push)
             {
                 const bool ar_ok = allreduceGroupedOnExplicitStreams(
@@ -2660,6 +2666,61 @@ namespace llaminar2
         void *collective_buffer = buffer;
         CollectiveDataType collective_dtype = dtype;
         const int ordinal = devices_[static_cast<size_t>(device_index)].device_ordinal;
+
+        if (use_fp16_allreduce && sidebands.empty())
+        {
+            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
+            const std::size_t fused_max_elements =
+                (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool count_in_range =
+                effective_count > 0 &&
+                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+            const bool rows_in_range =
+                !live_rows ||
+                (live_rows->rows().capacity() > 0 &&
+                 live_rows->elementsPerRow() > 0 &&
+                 (is_rocm_streaming_capable ||
+                  live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
+            const bool can_fused_peer_push =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&
+                backend_impl_ &&
+                backend_impl_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams() &&
+                count_in_range &&
+                rows_in_range;
+            if (can_fused_peer_push)
+            {
+                const bool ar_ok = allreduceGroupedOnExplicitStreams(
+                    buffer,
+                    effective_count,
+                    CollectiveDataType::FLOAT32,
+                    device_index,
+                    producer_stream,
+                    stage_name,
+                    effective_precision,
+                    nullptr,
+                    live_rows,
+                    /*fused_fp32_via_fp16=*/true);
+                if (!ar_ok)
+                {
+                    LOG_ERROR("LocalTPContext::allreduceWithSidebandsOnStream: fused FP32-via-FP16 allreduce failed: "
+                              << (backend_impl_ ? backend_impl_->lastError() : "missing backend")
+                              << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                    requestAbort();
+                    return false;
+                }
+                recordLocalTPRuntimeAllreduce(
+                    device_group_, backend_, devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                    stage_name, static_cast<size_t>(degree()), effective_count,
+                    CollectiveDataType::FLOAT16,
+                    "on_stream_grouped_fused_fp32_via_fp16_peer_push",
+                    effective_precision, live_rows);
+                TransferEngine::publishDeviceWrite(
+                    tensor,
+                    devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                    producer_stream);
+                return true;
+            }
+        }
 
         if (use_fp16_allreduce)
         {

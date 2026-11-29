@@ -1096,26 +1096,79 @@ namespace llaminar2
         if(read_ahead_recording_binding_.plan(recording,resources->primaryStream()))noteTopologyMutation();
     }
 
+    void ComputeGraph::addConcurrentSideBranch(GraphConcurrentSideBranch branch)
+    {
+        if (branch.fork_node.empty() || branch.producer_node.empty() || branch.join_node.empty() ||
+            branch.fork_node == branch.producer_node || branch.producer_node == branch.join_node ||
+            branch.fork_node == branch.join_node)
+            throw std::invalid_argument("Concurrent side branch requires three distinct non-empty nodes");
+        if (!getNode(branch.fork_node) || !getNode(branch.producer_node) || !getNode(branch.join_node))
+            throw std::invalid_argument("Concurrent side branch names a missing graph node");
+        if (!concurrent_side_producers_.insert(branch.producer_node).second)
+            throw std::invalid_argument("Concurrent side branch producer registered twice: " + branch.producer_node);
+        concurrent_side_branches_.push_back(std::move(branch));
+        noteTopologyMutation();
+    }
+
+    void ComputeGraph::bindConcurrentSideLaneStream(void* primary, void* side_stream)
+    {
+        if (!primary || !side_stream || primary == side_stream)
+            throw std::invalid_argument("Concurrent side lane requires distinct non-null primary and side streams");
+        concurrent_side_primary_stream_ = primary;
+        concurrent_side_stream_ = side_stream;
+    }
+
+    bool ComputeGraph::isSideLaneProducer(const std::string& name) const noexcept
+    {
+        if (read_ahead_branch_ && name == read_ahead_branch_->producer_node)
+            return true;
+        return concurrent_side_stream_ != nullptr && concurrent_side_producers_.contains(name);
+    }
+
     void* ComputeGraph::executionStreamForNode(const std::string& name,void* primary) const
     {
         if (!primary) throw std::invalid_argument("Graph stage binding requires an exact non-null parent stream");
-        if (!read_ahead_branch_) return primary;
-        const auto& branch=*read_ahead_branch_;
-        read_ahead_recording_binding_.require(primary);
-        return name==branch.producer_node ? branch.resources->stream() : primary;
+        if (read_ahead_branch_)
+        {
+            const auto& branch=*read_ahead_branch_;
+            read_ahead_recording_binding_.require(primary);
+            return name==branch.producer_node ? branch.resources->stream() : primary;
+        }
+        if (concurrent_side_stream_ && primary == concurrent_side_primary_stream_ &&
+            concurrent_side_producers_.contains(name))
+        {
+            return concurrent_side_stream_;
+        }
+        return primary;
     }
 
     std::uint64_t ComputeGraph::readAheadCaptureIdentity() const noexcept
     {
-        if(!read_ahead_branch_)return read_ahead_phase_identity_;
-        const auto& branch=*read_ahead_branch_;
-        auto identity=branch.resources->captureIdentity()^read_ahead_phase_identity_^read_ahead_recording_binding_.identity();
-        for(const auto* name:{&branch.fork_node,&branch.producer_node,&branch.consume_node,&branch.join_node})
+        std::uint64_t identity = read_ahead_phase_identity_;
+        if (read_ahead_branch_)
         {
-            for(unsigned char c:*name){identity^=c;identity*=1099511628211ull;}
-            identity^=0xffu;identity*=1099511628211ull;
+            const auto& branch=*read_ahead_branch_;
+            identity = branch.resources->captureIdentity()^read_ahead_phase_identity_^read_ahead_recording_binding_.identity();
+            for(const auto* name:{&branch.fork_node,&branch.producer_node,&branch.consume_node,&branch.join_node})
+            {
+                for(unsigned char c:*name){identity^=c;identity*=1099511628211ull;}
+                identity^=0xffu;identity*=1099511628211ull;
+            }
+            identity^=static_cast<std::uint64_t>(branch.join_policy);identity*=1099511628211ull;
         }
-        identity^=static_cast<std::uint64_t>(branch.join_policy);identity*=1099511628211ull;
+        if (concurrent_side_stream_ && !concurrent_side_branches_.empty())
+        {
+            identity ^= reinterpret_cast<std::uintptr_t>(concurrent_side_stream_);
+            identity *= 1099511628211ull;
+            for (const auto& b : concurrent_side_branches_)
+            {
+                for (const auto* s : {&b.fork_node, &b.producer_node, &b.join_node})
+                {
+                    for (unsigned char c : *s) { identity ^= c; identity *= 1099511628211ull; }
+                    identity ^= 0xfeu; identity *= 1099511628211ull;
+                }
+            }
+        }
         return identity;
     }
 
@@ -1191,6 +1244,19 @@ namespace llaminar2
             auto fork=std::find(order.begin(),order.end(),branch.fork_node);
             if (fork==order.end()) throw std::logic_error("Read-ahead fork is absent from executable order");
             order.insert(fork+1,branch.producer_node);
+        }
+
+        for (const auto &branch : concurrent_side_branches_)
+        {
+            auto producer = std::find(order.begin(), order.end(), branch.producer_node);
+            auto fork = std::find(order.begin(), order.end(), branch.fork_node);
+            if (producer == order.end() || fork == order.end())
+                throw std::logic_error("Concurrent side branch node is absent from executable order");
+            // Enqueue the side-lane producer immediately after its fork so the GPU
+            // scheduler launches it concurrently with the primary-lane siblings.
+            order.erase(producer);
+            fork = std::find(order.begin(), order.end(), branch.fork_node);
+            order.insert(fork + 1, branch.producer_node);
         }
 
         cached_order_ = std::move(order);
@@ -1341,6 +1407,10 @@ namespace llaminar2
         read_ahead_branch_.reset();
         read_ahead_phase_identity_=0;
         read_ahead_recording_binding_={};
+        concurrent_side_branches_.clear();
+        concurrent_side_producers_.clear();
+        concurrent_side_primary_stream_ = nullptr;
+        concurrent_side_stream_ = nullptr;
         purpose_=ExecutionPurpose::Executable;
         node_index_.clear();
         cached_order_.clear();
@@ -1390,6 +1460,14 @@ namespace llaminar2
     {
         if(other.read_ahead_branch_)
             throw std::logic_error("Read-ahead graphs must be retained as complete native parents, not merged into another topology");
+        for (auto &branch : other.concurrent_side_branches_)
+        {
+            if (!concurrent_side_producers_.insert(branch.producer_node).second)
+                throw std::invalid_argument("Merged graph repeats concurrent side producer: " + branch.producer_node);
+            concurrent_side_branches_.push_back(std::move(branch));
+        }
+        other.concurrent_side_branches_.clear();
+        other.concurrent_side_producers_.clear();
         // Source fragments own an exclusive storage lane; query-only fragments
         // intentionally do not. Transfer the original optional ownership with
         // the topology instead of making every model builder rebind a lane.

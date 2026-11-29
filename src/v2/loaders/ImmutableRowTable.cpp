@@ -446,6 +446,37 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
     for (const auto id : ids)
         if (id < 0 || static_cast<std::uint64_t>(id) >= state.source.rows)
             throw std::out_of_range("immutable row gather ID exceeds table rows");
+    if (state.policy.storage() == ImmutableRowStorage::RAM && state.ram != MAP_FAILED)
+    {
+        {
+            std::lock_guard lock(state.mutex);
+            state.requireUnchanged();
+        }
+        // Immutable RAM mapping has zero mutable window state; releasing state.mutex
+        // lets concurrent GPU lookup workers gather in parallel with software prefetch.
+        const auto *ram_base = static_cast<const std::byte *>(state.ram);
+        auto *out = destination.data();
+        const std::size_t n = ids.size();
+        constexpr std::size_t kPrefetchDist = 16;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (i + kPrefetchDist < n)
+            {
+                const auto pf_off = static_cast<std::uint64_t>(ids[i + kPrefetchDist]) * row_bytes;
+                __builtin_prefetch(ram_base + pf_off, 0, 0);
+                if (row_bytes > 64)
+                    __builtin_prefetch(ram_base + pf_off + 64, 0, 0);
+            }
+            const auto off = static_cast<std::uint64_t>(ids[i]) * row_bytes;
+            std::memcpy(out, ram_base + off, row_bytes);
+            out += row_bytes;
+        }
+        std::lock_guard lock(state.mutex);
+        ++state.counters.requests;
+        state.counters.rows += n;
+        state.counters.copied_bytes += destination.size();
+        return {0, 0, 0};
+    }
     std::lock_guard lock(state.mutex);
     state.requireUnchanged();
     // One mutex interval owns both snapshots and every resolver/copy between

@@ -500,6 +500,8 @@ namespace llaminar2
                         "ROCmFloatingPointGemmKernel::custom_fp32x16_bindings"))
                     return false;
                 const int weight_dtype = (precision_ == Precision::BF16) ? 1 : 0;
+                const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                    ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                 bool success = rocmFp32x16_batched_projection(
                     FixedFP32x16ProjectionGroup::single(d_A,static_cast<const std::uint16_t *>(d_weights_),d_C),
                     m,
@@ -508,7 +510,7 @@ namespace llaminar2
                     weight_dtype,
                     rocm_device_id_,
                     gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
                 if (success && d_mapped_output)
                 {
                     const hipError_t copy_status = hipMemcpyAsync(
@@ -572,6 +574,8 @@ namespace llaminar2
                 if (!validateROCmWorkspaceBinding(effective_workspace,rocm_device_id_,
                         "ROCmFloatingPointGemmKernel::custom_fp32_bindings"))
                     return false;
+                const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                    ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                 bool success = rocmFp32_small_n_batched_projection(
                     FixedFP32ProjectionGroup::single(d_A,static_cast<const float *>(d_weights_),d_C),
                     m,
@@ -579,7 +583,7 @@ namespace llaminar2
                     k,
                     rocm_device_id_,
                     gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
                 if (!success)
                 {
                     LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_tensor] Small-N FP32 single projection failed"
@@ -964,6 +968,8 @@ namespace llaminar2
                     if (!validateROCmWorkspaceBinding(effective_workspace,rocm_device_id_,
                             "ROCmFloatingPointGemmKernel::custom_fused_fp32_bindings"))
                         return false;
+                    const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                        ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                     if (!rocmFp32_small_n_batched_projection(
                             capturedProjectionBindings<float>(a_ptrs,b_ptrs,c_ptrs),
                             m,
@@ -971,7 +977,7 @@ namespace llaminar2
                             k,
                             rocm_device_id_,
                             gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m)))
+                    live_rows))
                     {
                         LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_fused_tensor] Small-N FP32 batched projection failed"
                                   << " group_size=" << batch_count
@@ -1508,6 +1514,8 @@ namespace llaminar2
             }
 
             ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::GEMM_ROCBLAS, static_cast<hipStream_t>(gpu_stream_));
+            const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
             bool success = rocmFloating_swiglu_down_projection(
                 d_gate,
                 d_up,
@@ -1519,7 +1527,7 @@ namespace llaminar2
                 weight_dtype,
                 rocm_device_id_,
                 gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
 
             if (success && d_mapped_output)
             {
@@ -1606,8 +1614,10 @@ namespace llaminar2
             std::vector<const float *> b{reinterpret_cast<const float *>(d_weights_)};
             std::vector<float *> c{output};
             if (!stageBatchedPointers(a, b, c, workspace)) return false;
+            const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
             const bool ok = rocmFp16_batched_projection(d_batch_A_ptrs_, d_batch_B_ptrs_, d_batch_C_ptrs_,
-                m, n, k, 1, rocm_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m));
+                m, n, k, 1, rocm_device_id_, gpu_stream_, live_rows);
             if (ok) PerfStatsCollector::addCounter("gemm", "rocm_fp16_fixed_projection_calls", 1.0,
                 "gemm", "rocm:" + std::to_string(rocm_device_id_),
                 PerfStatsCollector::Tags{{"m", std::to_string(m)}, {"n", std::to_string(n)},
@@ -1632,7 +1642,8 @@ namespace llaminar2
             void *destination = workspace->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16);
             if (!destination)
                 throw std::invalid_argument("Half activation publication resolved an unbound bank");
-            const auto *live = VerifierKernelModeScope::rowsFor(m);
+            const auto *live = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
             const auto rows = live ? *live : DeviceRowRange::fullyActive(m);
             if (rocmCastLiveFP32ToFP16(source, destination, rows,
                 static_cast<size_t>(k), rocm_device_id_, static_cast<hipStream_t>(gpu_stream_)) != hipSuccess)

@@ -379,7 +379,8 @@ namespace llaminar2
         IWorkerGPUContext *gpu_ctx,
         void *stream,
         const std::function<bool()> &record_graph_body,
-        GraphCaptureDependencyLedger *dependency_ledger)
+        GraphCaptureDependencyLedger *dependency_ledger,
+        std::unique_ptr<StageTimeline> captured_stage_timeline)
     {
         auto it = entries_.find(key);
         if (it == entries_.end() ||
@@ -470,6 +471,7 @@ namespace llaminar2
                 << " seq_len=" << key.seq_len);
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.submission_state =
                 PrefillGraphExecutableSubmissionState::Empty;
             entry.node_count = 0;
@@ -481,11 +483,14 @@ namespace llaminar2
         {
             LOG_ERROR("[PrefillGraphCache] instantiate() failed");
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.phase = PrefillGraphPhase::Cold;
             return false;
         }
 
         entry.node_count = pending_capture->nodeCount();
+        entry.capture.reset();
+        entry.captured_stage_timeline = std::move(captured_stage_timeline);
         entry.capture = std::move(pending_capture);
         entry.phase = PrefillGraphPhase::Ready;
         entry.submission_state =
@@ -540,6 +545,14 @@ namespace llaminar2
         return true;
     }
 
+    StageTimeline *PrefillGraphCache::capturedStageTimeline(const PrefillGraphCacheKey &key)
+    {
+        auto it = entries_.find(key);
+        if (it == entries_.end() || it->second.phase != PrefillGraphPhase::Ready)
+            return nullptr;
+        return it->second.captured_stage_timeline.get();
+    }
+
     void PrefillGraphCache::invalidateAll(PrefillGraphRejectReason reason)
     {
         size_t count = entries_.size();
@@ -550,6 +563,7 @@ namespace llaminar2
 
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.submission_state =
                 PrefillGraphExecutableSubmissionState::Empty;
             entry.node_count = 0;
@@ -600,6 +614,7 @@ namespace llaminar2
 
                 entry.phase = PrefillGraphPhase::Initialized;
                 entry.capture.reset();
+                entry.captured_stage_timeline.reset();
                 entry.submission_state =
                     PrefillGraphExecutableSubmissionState::Empty;
                 entry.node_count = 0;
@@ -616,6 +631,7 @@ namespace llaminar2
                 // graph object and replay counters from the previous prompt.
                 entry.phase = PrefillGraphPhase::Initialized;
                 entry.capture.reset();
+                entry.captured_stage_timeline.reset();
                 entry.submission_state =
                     PrefillGraphExecutableSubmissionState::Empty;
                 entry.node_count = 0;
@@ -627,6 +643,7 @@ namespace llaminar2
 
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
+            entry.captured_stage_timeline.reset();
             entry.submission_state =
                 PrefillGraphExecutableSubmissionState::Empty;
             entry.node_count = 0;
@@ -666,6 +683,7 @@ namespace llaminar2
 
         it->second.phase = PrefillGraphPhase::Cold;
         it->second.capture.reset();
+        it->second.captured_stage_timeline.reset();
         it->second.submission_state =
             PrefillGraphExecutableSubmissionState::Empty;
         it->second.node_count = 0;

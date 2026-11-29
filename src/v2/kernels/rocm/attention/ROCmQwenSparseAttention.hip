@@ -134,8 +134,26 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention& p, hipStream_t strea
     const auto launch = [&]<int Parts>() {
         constexpr int GroupHeads = Parts == 33 ? 6 : 4;
         constexpr int Threads = GroupHeads * 64;
-        const dim3 grid(p.row_capacity,
-            (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads, Parts);
+        const int headGroups = (p.query_head_start % GroupHeads + p.query_heads + GroupHeads - 1) / GroupHeads;
+        if constexpr (Parts == 8)
+        {
+            if (p.row_capacity > 16 && !p.kv.key_policy.transformsOnRead())
+            {
+                if ((p.query_head_start % 6) == 0 && (p.query_heads % 6) == 0)
+                {
+                    const dim3 mqGrid((p.row_capacity + 3) / 4, p.query_heads / 6, Parts);
+                    rocm_sparse_detail::selectedAttentionFP16PrefillMQ4Tiles<4, 6, false><<<mqGrid, 384, 0, stream>>>(p);
+                }
+                else
+                {
+                    const dim3 mqGrid((p.row_capacity + 3) / 4, headGroups, Parts);
+                    rocm_sparse_detail::selectedAttentionFP16PrefillMQ4Tiles<4, 4, false><<<mqGrid, Threads, 0, stream>>>(p);
+                }
+                checkLaunch();
+                return;
+            }
+        }
+        const dim3 grid(p.row_capacity, headGroups, Parts);
         if (p.kv.key_policy.transformsOnRead())
             rocm_sparse_detail::selectedAttentionFP16Tiles<true,Parts><<<grid,Threads,0,stream>>>(p);
         else rocm_sparse_detail::selectedAttentionFP16Tiles<false,Parts><<<grid,Threads,0,stream>>>(p);

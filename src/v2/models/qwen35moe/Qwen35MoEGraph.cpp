@@ -2691,6 +2691,29 @@ namespace llaminar2
         shared.output_buffer_id = buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
         shared.gate_scratch_buffer_id = buffers.idFor(BufferId::MOE_GATE_SCRATCH);
         shared.up_scratch_buffer_id = buffers.idFor(BufferId::MOE_UP_SCRATCH);
+        bool rocm_concurrent_dual_q8_shared = false;
+        if (device.is_rocm() && phase == MoEOverlayServicePhaseHint::Prefill &&
+            !shared.force_grouped_verifier_prefill_for_decode &&
+            rows >= 32 && (config_.d_model % 32) == 0 && (shared.intermediate % 32) == 0 &&
+            shared.intermediate <= config_.d_model &&
+            config_.moe.routed_expert_plan && config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+            prepared_weight_store_ && shared.prepared_ref_gate && shared.prepared_ref_up)
+        {
+            DeviceNativeQuantisedMatrixDesc gate_desc{}, up_desc{};
+            auto *gate_k = prepared_weight_store_->gemmKernel(*shared.prepared_ref_gate);
+            auto *up_k = prepared_weight_store_->gemmKernel(*shared.prepared_ref_up);
+            if (gate_k && up_k &&
+                gate_k->inspectPreparedNativeQuantisedMatrixDesc(gate_desc) &&
+                up_k->inspectPreparedNativeQuantisedMatrixDesc(up_desc) &&
+                gate_desc.codebook_id == 19 && up_desc.codebook_id == 19)
+            {
+                // Fused dual-Q8 SwiGLU+Down uses GemmWorkspaceBuffers exclusively and never
+                // touches MOE_GATE_SCRATCH/MOE_UP_SCRATCH, so it is memory-disjoint from routed MoE.
+                shared.gate_scratch = nullptr;
+                shared.up_scratch = nullptr;
+                rocm_concurrent_dual_q8_shared = true;
+            }
+        }
         if(original_m1_hidden_q8) {
             if(shared.input!=local.hidden.tensor||shared.input==local.route_partials.tensor||shared.input==local.output.tensor||
                shared.input==shared.output||shared.input==shared.gate_scratch||shared.input==shared.up_scratch)
@@ -2715,8 +2738,9 @@ namespace llaminar2
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);
         graph.addDependency(shared_node, norm);
         // Routed and shared stages borrow the admitted gate/up scratch in
-        // sequence; finalization adds the router-publication dependency.
-        graph.addDependency(shared_node, routed.producer);
+        // sequence unless the scratchless ROCm dual-Q8 concurrent side-lane path is active.
+        if (!rocm_concurrent_dual_q8_shared)
+            graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
         if(config_.flash_next && !mtp && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
             (config_.qfn_resident_ffn_candidate || qfnRetainedM1HCFFNEnabled(
@@ -2749,7 +2773,16 @@ namespace llaminar2
         finish.final_sum.tensor_buffer_id = buffers.idFor(BufferId::ATTN_PROJ);
         finish.final_sum.sideband_device_index = config_.tp_device_idx;
         if (local.live_rows) finish.final_sum.live_rows = NativeCollectiveRows(*local.live_rows, config_.d_model);
+        const std::string local_gate_join_node = finish.prefix + "local_shared_gate_add";
         auto terminal = finalizeMoEIntermediateShardFFN(graph, routed, std::move(finish)).producer;
+        if (rocm_concurrent_dual_q8_shared && graph.getNode(local_gate_join_node))
+        {
+            graph.addConcurrentSideBranch({
+                .fork_node = norm,
+                .producer_node = shared_node,
+                .join_node = local_gate_join_node,
+            });
+        }
         if (residual_read)
             terminal = addBranchBlockWrite(graph, std::move(*residual_read), buffers, terminal,
                 predictor ? &predictor->ffnOutput() : nullptr);

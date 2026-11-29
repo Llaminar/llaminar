@@ -403,8 +403,11 @@ namespace llaminar2
             const bool snapshot_producer = verifier_state_capture_ &&
                 verifier_state_capture_size_ >= required_state_size &&
                 verifier_state_capture_rows_ >= seq_len;
+            const bool inplace_k4_prefill =
+                input == output && kernel_size == 4 && seq_len > 4 && !snapshot_producer &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u;
             const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
-                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size);
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size) && !inplace_k4_prefill;
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;
@@ -475,8 +478,11 @@ namespace llaminar2
             const bool snapshot_producer = verifier_state_capture_ &&
                 verifier_state_capture_size_ >= required_state_size &&
                 verifier_state_capture_rows_ >= seq_len;
+            const bool inplace_k4_prefill =
+                input == output && kernel_size == 4 && seq_len > 4 && !snapshot_producer &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u;
             const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
-                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size);
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size) && !inplace_k4_prefill;
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;

@@ -13,15 +13,16 @@ namespace llaminar2::rocm::floating_projection_native {
  */
 __device__ __forceinline__ float reduce(float value,float* scratch,unsigned lane,bool member) {
         if(member) scratch[lane] = value;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
         __syncthreads();
-        for (unsigned stride = 128; stride >= 64; stride >>= 1)
-        {
-            if (member && lane < stride) scratch[lane] += scratch[lane + stride];
-            __syncthreads();
-        }
+#endif
         if (member && lane < 64)
         {
-            value = scratch[lane];
+            const float left = scratch[lane] + scratch[lane + 128];
+            const float right = scratch[lane + 64] + scratch[lane + 192];
+            value = left + right;
 #pragma unroll
             for (unsigned stride = 32; stride; stride >>= 1)
             {
@@ -51,20 +52,29 @@ __device__ __forceinline__ float reduce(float value,float* scratch) {
 template<int LoadPairs>__device__ __forceinline__ float row(const float* input,
  const float* weight,int k,float* scratch,unsigned lane,bool member) {
  static_assert(LoadPairs==1||LoadPairs==4||LoadPairs==8);
+#if defined(__HIP_DEVICE_COMPILE__)
+ const auto* in_g = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+  reinterpret_cast<std::uintptr_t>(input));
+ const auto* w_g = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+  reinterpret_cast<std::uintptr_t>(weight));
+#else
+ const float* in_g = input;
+ const float* w_g = weight;
+#endif
  float sum=0.0f;
  if(member) {
   if constexpr(LoadPairs==1) {
-   for(int index=static_cast<int>(lane);index<k;index+=256)sum+=input[index]*weight[index];
+   for(int index=static_cast<int>(lane);index<k;index+=256)sum+=in_g[index]*w_g[index];
   } else {
    int index=static_cast<int>(lane);constexpr int Group=LoadPairs*256;const int end=k-k%Group;
    for(;index<end;index+=Group) {
     float inputs[LoadPairs],weights[LoadPairs];
 #pragma unroll
-    for(int pair=0;pair<LoadPairs;++pair){inputs[pair]=input[index+pair*256];weights[pair]=weight[index+pair*256];}
+    for(int pair=0;pair<LoadPairs;++pair){inputs[pair]=in_g[index+pair*256];weights[pair]=w_g[index+pair*256];}
 #pragma unroll
     for(int pair=0;pair<LoadPairs;++pair)sum+=inputs[pair]*weights[pair];
    }
-   for(;index<k;index+=256)sum+=input[index]*weight[index];
+   for(;index<k;index+=256)sum+=in_g[index]*w_g[index];
   }
  }
  return reduce(sum,scratch,lane,member);

@@ -228,6 +228,16 @@ Qwen4ExpHyperconnectionBuilder::BlockRead QwenGraphBase::addBranchBlockRead(
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(!predictor&&device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+    {
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    }
     if(!predictor&&config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -346,6 +356,16 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(!predictor&&device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+    {
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    }
     if(!predictor&&config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -399,6 +419,14 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
     if(config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -429,11 +457,20 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
            context.hidden%8==0&&isOriginalSignedQ8Projection(prepared_read.down))
             context.downPublication=Qwen4ExpHCDownPublication::ReducerEpilogue;
     }
-    return Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph, context,
+    const std::string terminal = Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph, context,
         prepared_read,
         readBuffers(buffers_.layer_buffers, hidden, input_buffer_id,
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
+    if (device.is_gpu() && rows > 1 && forward_input_construction_ &&
+        forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
+        (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+         forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition) &&
+        !dependency.empty())
+    {
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);
+    }
+    return terminal;
 }
 
 std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,

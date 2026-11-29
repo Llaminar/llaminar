@@ -576,6 +576,25 @@ namespace llaminar2
                 float alpha = 1.0f, float beta = 0.0f,
                 DeviceWorkspaceManager *workspace = nullptr) override;
 
+            /**
+             * @brief Fused Q8_0 Gate+Up + SwiGLU-Q8 + NativeQuantised Down for ordinary prefill.
+             *
+             * Evaluates paired Q8_0 Gate and Up projections in one dual-matrix Global Split-K launch,
+             * fuses GSK reduction with SwiGLU and blockwise Q8 quantization directly into `QUANT_A`
+             * / `SCALES_A_BLOCKWISE` (eliminating intermediate FP32 Gate/Up HBM2 round-trips), and
+             * executes this kernel's NativeQuantised Down projection. Returns false without submitting
+             * any work if the static shape/codebook/workspace contract does not admit this path;
+             * sets @p executed to true when admitted (throwing/returning false only on launch error).
+             */
+            bool try_multiply_dual_q8_swiglu_down(
+                const TensorBase *input,
+                ROCmQuantisedGemmKernel *gate_kernel,
+                ROCmQuantisedGemmKernel *up_kernel,
+                TensorBase *output,
+                int m, int d_model, int intermediate,
+                DeviceWorkspaceManager *workspace,
+                bool &executed);
+
             // =========================================================================
             // ITensorKernel interface
             // =========================================================================
@@ -831,7 +850,9 @@ namespace llaminar2
                 float alpha, float beta,
                 const char *callsite,
                 void *stream_override = nullptr,
-                int32_t *scratch_int32_override = nullptr);
+                int32_t *scratch_int32_override = nullptr,
+                float *gsk_partials_override = nullptr,
+                size_t gsk_partials_bytes_override = 0);
 
             /**
              * @brief Q8_1 activations → INT8 GEMM → FP32 output
@@ -962,6 +983,84 @@ namespace llaminar2
 
             // Friend class for WeightPreloader (deprecated, will be removed)
             friend class llaminar2::WeightPreloader;
+        };
+
+        /**
+         * @brief Thread-local RAII witness that the exact primary Q8 activation bank
+         * (`QUANT_A` + `SCALES_A_BLOCKWISE`) was just published on the same stream by
+         * `multiply_q8_residual_corrected` for the identical FP32 input tensor, geometry,
+         * device, and V4 scale/quantize contract.
+         *
+         * Allows immediately following sibling Q8 projections (e.g., GDN Z after TwoTermQ8
+         * GDN QKV) to consume the already-populated primary Q8 bank with 0-ULP identity and
+         * zero redundant quantization launch.
+         */
+        class ROCmPreQuantizedPrimaryQ8Scope
+        {
+        public:
+            struct State
+            {
+                const void *d_input = nullptr;
+                const void *d_quant_a = nullptr;
+                const void *d_scales_a = nullptr;
+                int m = 0;
+                int k = 0;
+                int device_id = -1;
+                void *stream = nullptr;
+            };
+
+            ROCmPreQuantizedPrimaryQ8Scope(
+                const void *d_input,
+                const void *d_quant_a,
+                const void *d_scales_a,
+                int m,
+                int k,
+                int device_id,
+                void *stream) noexcept
+                : previous_(current_())
+            {
+                if (d_input && d_quant_a && d_scales_a && m > 0 && k > 0 && device_id >= 0 && stream)
+                {
+                    current_() = State{d_input, d_quant_a, d_scales_a, m, k, device_id, stream};
+                }
+            }
+
+            ~ROCmPreQuantizedPrimaryQ8Scope() noexcept
+            {
+                current_() = previous_;
+            }
+
+            ROCmPreQuantizedPrimaryQ8Scope(const ROCmPreQuantizedPrimaryQ8Scope &) = delete;
+            ROCmPreQuantizedPrimaryQ8Scope &operator=(const ROCmPreQuantizedPrimaryQ8Scope &) = delete;
+
+            static bool matches(
+                const void *d_input,
+                const void *d_quant_a,
+                const void *d_scales_a,
+                int m,
+                int k,
+                int device_id,
+                void *stream) noexcept
+            {
+                const State &s = current_();
+                return s.d_input != nullptr &&
+                       s.d_input == d_input &&
+                       s.d_quant_a == d_quant_a &&
+                       s.d_scales_a == d_scales_a &&
+                       s.m == m &&
+                       s.k == k &&
+                       s.device_id == device_id &&
+                       s.stream == stream;
+            }
+
+        private:
+            static State &current_() noexcept
+            {
+                thread_local State state{};
+                return state;
+            }
+
+            State previous_;
         };
 
     } // namespace rocm

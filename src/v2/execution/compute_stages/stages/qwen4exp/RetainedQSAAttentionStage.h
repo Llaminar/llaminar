@@ -52,6 +52,7 @@ namespace llaminar2
      */
     void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
                                        const std::string &layerPrefix,
-                                       const std::string &previousInputBoundary);
+                                       const std::string &previousInputBoundary,
+                                       bool reserve_coresidency = true);
 #endif
 } // namespace llaminar2

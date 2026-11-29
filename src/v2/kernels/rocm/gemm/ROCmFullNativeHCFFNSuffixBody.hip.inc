@@ -272,14 +272,29 @@ __device__ __forceinline__ float routerPartial128(const float* hidden,const __ha
  }
  return sum;
 }
-/** @brief Map two original logical router waves onto one physical wave, retaining all three original trees. */
+/** @brief Evaluate one expert via canonical K_PART=8 `v_dot2_f32_f16` (even K) or 128-lane scalar (odd K). */
 template<bool Lookahead=false>
 __device__ __forceinline__ float router128(const float* hidden,const uint16_t* gate_weights,
  int width,int experts,int expert,unsigned lane) {
     using llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_sum_f32;
+    if((width&1)==0) {
+        const int pair_count=width>>1;
+        const int part_pairs=(pair_count+llaminar2::rocm::router_native::kROCmFP16RouterKParts-1)/
+            llaminar2::rocm::router_native::kROCmFP16RouterKParts;
+        float part_sum=0.0f;
+        if(expert<experts&&lane<static_cast<unsigned>(llaminar2::rocm::router_native::kROCmFP16RouterKParts)) {
+            const int k0=static_cast<int>(lane)*part_pairs;
+            const int k1=min(k0+part_pairs,pair_count);
+            const __half2* w2=reinterpret_cast<const __half2*>(
+                reinterpret_cast<const __half*>(gate_weights)+static_cast<size_t>(expert)*width);
+            for(int i=k0;i<k1;++i)
+                part_sum=llaminar2::rocm::router_native::router_fp16_fdot2_pair(
+                    llaminar2::rocm::router_native::router_fp16_pack_hidden_pair(hidden[i<<1],hidden[(i<<1)+1]),
+                    *reinterpret_cast<const uint32_t*>(&w2[i]),part_sum);
+        }
+        return llaminar2::rocm::router_native::router_fp16_reduce_kparts8(part_sum);
+    }
     float first=0.f,second=0.f;
-    // One current logical-wave address site, then its completed root. Do not
-    // retain both future hidden/weight address chains through the first wave.
 #pragma unroll 1
     for(unsigned bank=0;bank<2;++bank) {
         float value=routerPartial128<Lookahead>(hidden,reinterpret_cast<const __half*>(gate_weights),
@@ -725,25 +740,28 @@ __device__ __forceinline__ void sharedItem(const NativeLayoutRouterFFNArgs& args
  * are independent of resident CTA count. There is no extra grid or CTA join
  * inside the wave task loop; empty/partial work still reaches the caller's join.
  */
-/** @brief Evaluate one logical 64-lane bank of the exact 128-lane router dot using LDS-cached FP16 hidden. */
-__device__ __forceinline__ float routerBank64Cached(const __half2* hidden_h2,const __half2* weights2,
-    unsigned pair_count,unsigned bank,unsigned lane) {
-    float sum=0.0f;
-    const unsigned start=lane+64u*bank;
-    for(unsigned i=start;i<pair_count;i+=256u) {
-        const float2 h0=__half22float2(hidden_h2[i]);
-        const float2 w0=__half22float2(weights2[i]);
-        const bool has1=(i+128u)<pair_count;
-        float2 h1{0.f,0.f},w1{0.f,0.f};
-        if(has1) {
-            h1=__half22float2(hidden_h2[i+128u]);
-            w1=__half22float2(weights2[i+128u]);
+/** @brief Evaluate one K_PART=8 `v_dot2_f32_f16` partition using LDS-cached FP16 hidden. */
+__device__ __forceinline__ float routerKPart8Cached(const uint32_t* hidden_h2,const uint32_t* weights_h2,
+    unsigned pair_count,unsigned part) {
+    const unsigned part_pairs=(pair_count+7u)/8u;
+    const unsigned k0=part*part_pairs;
+    const unsigned k1=min(k0+part_pairs,pair_count);
+    float acc=0.0f;
+    unsigned i=k0;
+    if(((reinterpret_cast<std::uintptr_t>(weights_h2+k0)&15u)==0u)&&
+       ((reinterpret_cast<std::uintptr_t>(hidden_h2+k0)&15u)==0u)) {
+        for(;i+3u<k1;i+=4u) {
+            const uint4 wv=*reinterpret_cast<const uint4*>(weights_h2+i);
+            const uint4 xv=*reinterpret_cast<const uint4*>(hidden_h2+i);
+            acc=llaminar2::rocm::router_native::router_fp16_fdot2_pair(xv.x,wv.x,acc);
+            acc=llaminar2::rocm::router_native::router_fp16_fdot2_pair(xv.y,wv.y,acc);
+            acc=llaminar2::rocm::router_native::router_fp16_fdot2_pair(xv.z,wv.z,acc);
+            acc=llaminar2::rocm::router_native::router_fp16_fdot2_pair(xv.w,wv.w,acc);
         }
-        sum+=h0.x*w0.x+h0.y*w0.y;
-        if(has1)sum+=h1.x*w1.x+h1.y*w1.y;
     }
-    sum=llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum);
-    return __builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,sum),0));
+    for(;i<k1;++i)
+        acc=llaminar2::rocm::router_native::router_fp16_fdot2_pair(hidden_h2[i],weights_h2[i],acc);
+    return acc;
 }
 
 template<std::uint32_t Mask>
@@ -752,10 +770,6 @@ __device__ __forceinline__ void routerShared(const NativeLayoutRouterFFNArgs& ar
     const int32_t* sums,PhaseProjection* records,unsigned char* scratch_lds,std::size_t scratch_bytes,
     FullNativeHCFFNOutputDemand output_demand) {
     const auto& a=args.ffn;
-    // Independent wave leaders publish the two original immutable roles.
-    // Each active publisher remains wave-uniform; canonical readiness, source
-    // policy and numeric validation are unchanged. Both disjoint48B records
-    // become readable only after the same complete1024-thread join below.
     static_assert(NativeLayoutDownGeometry::waves>=2);
     if(threadIdx.x==0||threadIdx.x==rocmOrderedWaveWidth) {
         const unsigned role=unsigned(threadIdx.x)/rocmOrderedWaveWidth;
@@ -769,45 +783,39 @@ __device__ __forceinline__ void routerShared(const NativeLayoutRouterFFNArgs& ar
     const auto router_rows=NativeLayoutDownGeometry::rows(a.experts,blockIdx.x,gridDim.x);
     const unsigned nl=router_rows.end-router_rows.begin;
     const std::size_t h2_bytes=((std::size_t(H)*sizeof(__half))+15u)&~std::size_t(15u);
-    const std::size_t bank_bytes=std::size_t(nl)*2u*sizeof(float);
-    const bool use_cached_router=((H&1u)==0u)&&scratch_lds!=nullptr&&(scratch_bytes>=h2_bytes+bank_bytes);
-    __half2* lds_h2=use_cached_router?reinterpret_cast<__half2*>(scratch_lds):nullptr;
-    float* lds_banks=use_cached_router?reinterpret_cast<float*>(scratch_lds+h2_bytes):nullptr;
+    const bool use_cached_router=((H&1u)==0u)&&scratch_lds!=nullptr&&(scratch_bytes>=h2_bytes);
+    uint32_t* lds_h2=use_cached_router?reinterpret_cast<uint32_t*>(scratch_lds):nullptr;
     if(use_cached_router) {
         const unsigned pair_count=H>>1;
-        for(unsigned i=threadIdx.x;i<pair_count;i+=1024u) {
-            const __half x=__float2half_rn(a.hidden[2u*i]);
-            const __half y=__float2half_rn(a.hidden[2u*i+1u]);
-            lds_h2[i]=__halves2half2(x,y);
-        }
+        for(unsigned i=threadIdx.x;i<pair_count;i+=1024u)
+            lds_h2[i]=llaminar2::rocm::router_native::router_fp16_pack_hidden_pair(
+                a.hidden[2u*i],a.hidden[2u*i+1u]);
     }
     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     const unsigned lane=phasePhysicalLane64(),wave=waveMetadataValue(unsigned(threadIdx.x)/64);
     const unsigned scalar=blockIdx.x+1u==gridDim.x?1u:0u;
 
-    // 1) Router + Shared Input Gate: 2 waves per expert (bank 0 & bank 1) saturating all 16 waves
-    //    while reading FP16-rounded hidden once from LDS instead of 512x from global memory.
+    // 1) Router + Shared Input Gate: canonical K_PART=8 v_dot2_f32_f16 (8 experts per wave64,
+    //    uint4 coalesced weight/LDS loads, 8-lane __shfl ascending sum, zero extra LDS barrier).
     if(use_cached_router) {
         const unsigned pair_count=H>>1;
-        const __half2* w_all=reinterpret_cast<const __half2*>(args.router_weights);
-        const unsigned router_tasks=nl*2u;
-        for(unsigned task=wave;task<router_tasks+scalar;task+=16u) {
-            if(task<router_tasks) {
-                const unsigned e_local=task>>1,bank=task&1u;
-                const unsigned expert=router_rows.begin+e_local;
-                const float val=routerBank64Cached(lds_h2,w_all+std::size_t(expert)*pair_count,pair_count,bank,lane);
-                if(lane==0u)lds_banks[task]=val;
+        const uint32_t* w_all=reinterpret_cast<const uint32_t*>(args.router_weights);
+        const unsigned router_waves=(nl+7u)>>3;
+        for(unsigned task=wave;task<router_waves+scalar;task+=16u) {
+            if(task<router_waves) {
+                const unsigned e_local=task*8u+(lane>>3);
+                const unsigned part=lane&7u;
+                float acc=0.0f;
+                if(e_local<nl) {
+                    const unsigned expert=router_rows.begin+e_local;
+                    acc=routerKPart8Cached(lds_h2,w_all+std::size_t(expert)*pair_count,pair_count,part);
+                }
+                const float logit=llaminar2::rocm::router_native::router_fp16_reduce_kparts8(acc);
+                if(part==0u&&e_local<nl)args.router_logits[router_rows.begin+e_local]=logit;
             } else {
                 const float value=live?sharedGate256(a.hidden,a.shared_input_gate,H,lane):0.f;
                 if(lane==0u)a.down_partials[0]=value;
             }
-        }
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-        for(unsigned e_local=wave;e_local<nl;e_local+=16u) {
-            const float first=lds_banks[2u*e_local],second=lds_banks[2u*e_local+1u];
-            const float seed=lane==0u?first:(lane==1u?second:0.f);
-            const float logit=llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_sum_f32(seed);
-            if(lane==0u)args.router_logits[router_rows.begin+e_local]=logit;
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     } else {

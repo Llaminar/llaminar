@@ -3155,6 +3155,10 @@ namespace llaminar2
         // =====================================================================
         const bool timeline_requested = PerfStatsCollector::gpuStageEventTimingEnabled();
         const bool timeline_active = policy.timeline && timeline_requested && ctx->isGPU() && !isGraphCaptureActive();
+        StageTimeline *captured_timeline =
+            (isGraphCaptureActive() && captured_stage_timeline_ && ctx->isGPU())
+                ? captured_stage_timeline_
+                : nullptr;
         // Per-stage CPU timing performs a clock read plus structured-map
         // publication for every graph node. Keep that instrumentation behind
         // its exact family gate so collecting an unrelated MTP or collective
@@ -3162,22 +3166,24 @@ namespace llaminar2
         const bool cpu_stage_timing_active =
             PerfStatsCollector::cpuStageTimingEnabled() && ctx && !ctx->isGPU();
         IWorkerGPUContext *timeline_gpu_ctx = nullptr;
-        if (timeline_active)
+        if (timeline_active || captured_timeline)
         {
             timeline_gpu_ctx = tryGetWorkerContext(ctx->deviceId(), config_);
             if (timeline_gpu_ctx)
             {
-                stage_timeline_.ensureCapacity(timeline_gpu_ctx, schedule.size());
-                stage_timeline_.resetTimings();
+                StageTimeline &active_tl = captured_timeline ? *captured_timeline : stage_timeline_;
+                active_tl.ensureCapacity(timeline_gpu_ctx, schedule.size());
+                active_tl.resetTimings();
 
                 // Stage metadata is graph-shape specific; refresh it for each profiled execution.
                 for (size_t i = 0; i < schedule.size(); ++i)
                 {
                     auto *node = schedule[i].node;
                     if (node && node->stage)
-                        stage_timeline_.setStageInfo(i, node->name, node->stage->type());
+                        active_tl.setStageInfo(i, node->name, node->stage->type());
                 }
-                stage_timeline_info_populated_ = true;
+                if (!captured_timeline)
+                    stage_timeline_info_populated_ = true;
             }
         }
 
@@ -3306,7 +3312,7 @@ namespace llaminar2
                 return false;
             }
             void *stage_timeline_stream = nullptr;
-            if (timeline_active && timeline_gpu_ctx)
+            if ((timeline_active || captured_timeline) && timeline_gpu_ctx)
             {
                 stage_timeline_stream = node->stage->gpuStream();
                 if (!stage_timeline_stream)
@@ -3315,6 +3321,12 @@ namespace llaminar2
 
             if (timeline_active && timeline_gpu_ctx)
                 stage_timeline_.recordStart(i, timeline_gpu_ctx, stage_timeline_stream);
+            else if (captured_timeline && timeline_gpu_ctx && stage_timeline_stream &&
+                     !graph.isSideLaneProducer(node->name))
+            {
+                if (!captured_timeline->recordCapturedStart(i, timeline_gpu_ctx, stage_timeline_stream))
+                    return false;
+            }
 
             if (debugEnv().vram_trace && ctx->isGPU())
             {
@@ -3442,6 +3454,12 @@ namespace llaminar2
 
             if (timeline_active && timeline_gpu_ctx)
                 stage_timeline_.recordStop(i, timeline_gpu_ctx, stage_timeline_stream);
+            else if (captured_timeline && timeline_gpu_ctx && stage_timeline_stream &&
+                     !graph.isSideLaneProducer(node->name))
+            {
+                if (!captured_timeline->recordCapturedStop(i, timeline_gpu_ctx, stage_timeline_stream))
+                    return false;
+            }
         }
 
         // =====================================================================

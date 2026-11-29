@@ -9,6 +9,7 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "Qwen4ExpEarlyCurrentInput.h"
 #include "execution/qwen4exp/PooledImmutableSourceRootBinding.h"
@@ -74,6 +75,16 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 {
     if(!forward_input_construction_)return;
     const auto &input=*forward_input_construction_;
+    if (composition.device.is_gpu() &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        (input.execution_role == ForwardExecutionRole::MainInference ||
+         input.execution_role == ForwardExecutionRole::MTPCondition) &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
     if(input.execution_phase!=ForwardExecutionPhase::Decode ||
        input.execution_role!=ForwardExecutionRole::MainInference || input.seq_len!=1 || input.batch_size!=1)return;
     const bool qualified_mi50_gdn = config_.moe.routed_expert_plan &&
@@ -100,6 +111,11 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         return;
     }
 #ifdef HAVE_ROCM
+    const bool reserve_rocm_coresidency = config_.moe.routed_expert_plan &&
+        ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+          !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+          !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
     if (isGDNLayer(composition.layer) && usesRetainedGDNPreAttention(
             qfnRetainedGDNPreAttentionEnabled(qualified_mi50_gdn &&
                 config_.flash_next->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
@@ -107,7 +123,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             input.execution_role, input.seq_len, input.batch_size))
     {
         lowerRetainedQwenGDNPreAttention(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
-                                         composition.input_boundary);
+                                         composition.input_boundary, reserve_rocm_coresidency);
     }
     if (!isGDNLayer(composition.layer) && usesRetainedROCmQSAAttention(
             qfnRetainedROCmQSAAttentionEnabled(qualified_mi50_gdn),
@@ -115,7 +131,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             input.seq_len, input.batch_size))
     {
         lowerRetainedROCmQSAAttention(graph, "layer" + std::to_string(composition.layer) + "_",
-                                      composition.input_boundary);
+                                      composition.input_boundary, reserve_rocm_coresidency);
     }
 #endif
 #ifdef HAVE_CUDA

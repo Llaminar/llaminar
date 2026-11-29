@@ -188,6 +188,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets (never switches to verifier arithmetic).
+            std::optional<DeviceRowRange> prefill_live_rows;
             /// Independent floating request prefixes; requires explicit decode-equivalent arithmetic and excludes verifier_row_range.
             std::optional<DeviceRequestRowRanges> request_rows;
             /// Explicit decode-only causal work; plain projections keep their original arithmetic.

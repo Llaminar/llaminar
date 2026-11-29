@@ -68,8 +68,8 @@ namespace llaminar2
                 static_cast<unsigned char *>(owner->slab_) + layout.inboxBytes()),
         };
         owner->binding_.endpoints = owner->table_;
-        requireCUDA(cudaMemsetAsync(owner->endpoint_.flags, 0, layout.flagBytes(),
-            static_cast<cudaStream_t>(stream)), "initial flag zero");
+        requireCUDA(cudaMemsetAsync(owner->slab_, 0, owner->slab_lease_.bytes(),
+            static_cast<cudaStream_t>(stream)), "initial inbox and flag zero");
         owner->state_ = State::Unpublished;
         return owner;
     }

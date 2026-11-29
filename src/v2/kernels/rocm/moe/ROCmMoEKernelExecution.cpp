@@ -980,7 +980,8 @@ namespace llaminar2
             (execution.isIntermediateShard() &&
              (runtime_host_layer.intermediate_shard.modelColumns() != static_cast<uint32_t>(d_model) ||
               runtime_host_layer.intermediate_shard.localIntermediateColumns() != static_cast<uint32_t>(intermediate) ||
-              !canonical_route_contributions)))
+              (!canonical_route_contributions &&
+               (!output || execution.routeWeighting() != MoEExpertRouteWeighting::LocalProjection)))))
             return false;
 
         const auto *owner_admission = ownerGateUpAdmissionForCall(gateup_desc_table_id, seq_len, execution,

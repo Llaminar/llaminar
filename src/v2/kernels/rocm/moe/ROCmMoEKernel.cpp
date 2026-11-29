@@ -2056,7 +2056,10 @@ namespace llaminar2
                     routerQ8Basis(debugEnv().gemm.moe_router_arithmetic) : RouterQ8Basis::Original,
                 .gate = gate, .gate_scales = scales,
                 .hidden_q8 = d_router_q8_hidden_, .hidden_scales = d_router_q8_hidden_scales_,
-                .logits = d_route_logits_, .selected = owned->selected,
+                .logits = d_route_logits_,
+                .logits_partials = d_route_logits_partials_,
+                .logits_partials_floats = route_logits_partials_capacity_,
+                .selected = owned->selected,
                 .selected_bytes = owned->selected_bytes};
             return rocm::routeOwnedRows(launch, getStream());
         };
@@ -2160,6 +2163,40 @@ namespace llaminar2
             }
             else if (gate_type == TensorType::FP16)
             {
+                if (seq_len >= 16 && (d_model % 256) == 0)
+                {
+                    const size_t needed_partials =
+                        static_cast<size_t>(seq_len) *
+                        static_cast<size_t>(num_experts) * 8u;
+                    if (route_logits_partials_capacity_ < needed_partials)
+                        (void)ensureRouteLogitsPartialsCapacity(needed_partials);
+                }
+                if (!owned && seq_len >= 16 && (d_model % 256) == 0 && num_experts == 512 &&
+                    d_route_logits_partials_ &&
+                    route_logits_partials_capacity_ >= static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts) * 8u)
+                {
+                    void *fp16_hidden_scratch = workspace_
+                        ? workspace_->getBuffer(MoEWorkspaceBuffers::ROCM_ROUTER_FP16_HIDDEN) : nullptr;
+                    const size_t fp16_hidden_bytes = fp16_hidden_scratch
+                        ? workspace_->getBufferSize(MoEWorkspaceBuffers::ROCM_ROUTER_FP16_HIDDEN) : 0;
+                    if (hipMoE_gate_logits_fp16_splitk_fused_softmax_topk_rows(
+                            hidden, gate_weights, d_route_logits_partials_, route_logits_partials_capacity_,
+                            output_indices, output_weights, seq_len, d_model, num_experts, top_k,
+                            normalize_weights, device_ordinal_, getStream(), device_effective_seq_len,
+                            fp16_hidden_scratch, fp16_hidden_bytes))
+                    {
+                        if (!decode_single_token)
+                        {
+                            PerfStatsCollector::addCounter(
+                                "kernel", "rocm_moe_batch_invariant_prefill_router_calls", 1.0, "moe",
+                                DeviceId::rocm(device_ordinal_).to_string(),
+                                {{"seq_len", std::to_string(seq_len)}, {"row_tile", "16"},
+                                 {"route", "grouped_fp16_fused"},
+                                 {"device_effective_len", device_effective_seq_len ? "1" : "0"}});
+                        }
+                        return true;
+                    }
+                }
                 logits_ready = owned ? route_owned(MoERouterPreparedFormat::FP16, gate_weights)
                     : hipMoE_gate_logits_fp16_decode_equivalent_rows(
                     hidden,
@@ -2170,7 +2207,9 @@ namespace llaminar2
                     num_experts,
                     device_ordinal_,
                     getStream(),
-                    device_effective_seq_len);
+                    device_effective_seq_len,
+                    d_route_logits_partials_,
+                    route_logits_partials_capacity_);
                 used_fp16_grouped_router = logits_ready;
             }
             else if (gate_type == TensorType::BF16)
@@ -3342,6 +3381,17 @@ namespace llaminar2
             return false;
         }
 
+        if (gate_weights->native_type() == TensorType::FP16)
+        {
+            if (plan.physical_rows >= 16 && (plan.d_model % 256) == 0)
+            {
+                const size_t needed_partials =
+                    static_cast<size_t>(plan.physical_rows) *
+                    static_cast<size_t>(plan.num_experts) * 8u;
+                (void)ensureRouteLogitsPartialsCapacity(needed_partials);
+            }
+            return true;
+        }
         if (gate_weights->native_type() != TensorType::FP32)
             return true;
 
@@ -3593,7 +3643,9 @@ namespace llaminar2
                     num_experts,
                     device_ordinal_,
                     getStream(),
-                    device_effective_seq_len,qualified_default))
+                    device_effective_seq_len,qualified_default,
+                    d_route_logits_partials_,
+                    route_logits_partials_capacity_))
             {
                 LOG_ERROR("[" << kContext << "] grouped FP16 verifier logits failed");
                 return false;

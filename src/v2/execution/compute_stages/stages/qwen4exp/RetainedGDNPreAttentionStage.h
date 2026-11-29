@@ -32,7 +32,8 @@ namespace llaminar2
      * Other frontiers remain outside and publish the original HC trunk.
      */
     void lowerRetainedQwenGDNPreAttention(ComputeGraph &graph, const std::string &gdnProjectionName,
-                                        const std::string &previousInputBoundary);
+                                        const std::string &previousInputBoundary,
+                                        bool reserve_coresidency = true);
 
 #ifdef HAVE_CUDA
     /** @return Shared production workspace quote for CUDA retained full-GDN graph materialization and PMA admission. */

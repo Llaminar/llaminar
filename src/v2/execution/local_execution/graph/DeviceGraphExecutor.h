@@ -889,6 +889,33 @@ namespace llaminar2
         StageTimeline &stageTimeline() { return stage_timeline_; }
         const StageTimeline &stageTimeline() const { return stage_timeline_; }
 
+        /**
+         * @brief RAII scope binding an external per-stage captured-graph timeline.
+         *
+         * While active inside a native graph capture, `executeCore()` records
+         * external timestamp nodes around each stage into @p timeline so replay
+         * can attribute exact GPU time per stage without breaking graph capture.
+         */
+        class ScopedCapturedStageTimeline
+        {
+        public:
+            ScopedCapturedStageTimeline(DeviceGraphExecutor &executor, StageTimeline *timeline) noexcept
+                : executor_(executor), previous_(executor.captured_stage_timeline_)
+            {
+                executor_.captured_stage_timeline_ = timeline;
+            }
+            ~ScopedCapturedStageTimeline() noexcept
+            {
+                executor_.captured_stage_timeline_ = previous_;
+            }
+            ScopedCapturedStageTimeline(const ScopedCapturedStageTimeline &) = delete;
+            ScopedCapturedStageTimeline &operator=(const ScopedCapturedStageTimeline &) = delete;
+
+        private:
+            DeviceGraphExecutor &executor_;
+            StageTimeline *previous_ = nullptr;
+        };
+
         bool executeFastDecode(ComputeGraph &graph, IDeviceContext *ctx,
                                const std::unordered_set<std::string> *collective_nodes = nullptr,
                                GraphSnapshotManifest *snapshot_manifest = nullptr);
@@ -1139,6 +1166,14 @@ namespace llaminar2
          *        own live bytes or setup may bind only their stable addresses.
          * @return Frozen ledger, or nullptr after a precise planning diagnostic.
          */
+        /** @brief Non-owning view of cache-owned side-lane stream and events for concurrent capture. */
+        struct ConcurrentSideLanePlan
+        {
+            void *side_stream = nullptr;
+            std::span<void *const> events{};
+            IWorkerGPUContext *event_worker = nullptr;
+        };
+
         std::unique_ptr<GraphCaptureDependencyLedger>
         planGraphCaptureDependencies(
             ComputeGraph &graph,
@@ -1150,7 +1185,8 @@ namespace llaminar2
             GraphCaptureDependencyLedger::ExternalInputAuthority
                 external_input_authority =
                     GraphCaptureDependencyLedger::ExternalInputAuthority::
-                        RequireReadyBytes);
+                        RequireReadyBytes,
+            const ConcurrentSideLanePlan *concurrent_side_lane = nullptr);
 
         /**
          * @brief Record one complete participant-local graph as a retained child.
@@ -1833,6 +1869,8 @@ namespace llaminar2
             RetainedComposedParentReplayPlan retained_composed_parent_replay; ///< Frozen identity/publication plan for @ref retained_parent_capture.
             const void *auxiliary_branch_authority = nullptr; ///< Stable owner identity embedded in every captured branch node.
             std::unique_ptr<IGraphCaptureAuxiliaryBranch> auxiliary_branch; ///< Cache-private parallel branch and event lifetime.
+            void *concurrent_side_stream = nullptr; ///< Persistent side stream for declarative concurrent branches.
+            std::vector<void *> concurrent_side_events; ///< Persistent fork/join events (2 per concurrent side branch).
 
             GraphSegmentCache() = default;
             ~GraphSegmentCache()
@@ -1898,6 +1936,8 @@ namespace llaminar2
                   auxiliary_branch_authority(
                       other.auxiliary_branch_authority),
                   auxiliary_branch(std::move(other.auxiliary_branch)),
+                  concurrent_side_stream(std::exchange(other.concurrent_side_stream, nullptr)),
+                  concurrent_side_events(std::move(other.concurrent_side_events)),
                   original_storage_attachment(std::move(other.original_storage_attachment)),
                   recorded_source_definition(std::move(other.recorded_source_definition))
             {
@@ -1999,6 +2039,8 @@ namespace llaminar2
                     auxiliary_branch_authority =
                         other.auxiliary_branch_authority;
                     auxiliary_branch = std::move(other.auxiliary_branch);
+                    concurrent_side_stream = std::exchange(other.concurrent_side_stream, nullptr);
+                    concurrent_side_events = std::move(other.concurrent_side_events);
                     other.capture_stream = nullptr;
                     other.capture_stream_ownership = CaptureStreamOwnership::None;
                     other.sync_event = nullptr;
@@ -2275,6 +2317,7 @@ namespace llaminar2
                 {
                     snapshot_manifest.clear();
                     snapshot_configuration_epoch = 0;
+                    destroyConcurrentSideLaneResources();
                     destroyTerminalEvent();
                     destroyCaptureStream();
                 }
@@ -2503,6 +2546,12 @@ namespace llaminar2
 
             /** Destroy both directional handoff events if they exist. */
             void destroySyncEvent();
+
+            /** Materialize persistent side stream and 2*branch_count events for concurrent side-lane capture. */
+            bool ensureConcurrentSideLaneResources(IWorkerGPUContext *ctx, size_t branch_count);
+
+            /** Destroy persistent side stream and fork/join events on cache teardown. */
+            void destroyConcurrentSideLaneResources();
 
             /** Destroy the dedicated exact-terminal event, if prepared. */
             void destroyTerminalEvent();
@@ -2795,6 +2844,7 @@ namespace llaminar2
         ICollectiveContext *collective_ctx_ = nullptr; ///< Optional collective context (not owned)
         BufferArena *arena_ = nullptr;                 ///< Optional arena for contract coherence (not owned)
         StageTimeline stage_timeline_;                 ///< GPU event-based per-stage timeline profiler
+        StageTimeline *captured_stage_timeline_ = nullptr; ///< Optional external timeline recorded into active native capture
         bool stage_timeline_info_populated_ = false;   ///< True after first setStageInfo pass (names never change)
         bool weights_session_cohered_ = false;         ///< True after first forward completes weight coherence for all nodes
         uint64_t snapshot_configuration_epoch_ = 1;   ///< Current semantic snapshot graph-topology identity.

@@ -25,7 +25,8 @@
 
 namespace llaminar2
 {
-class HCBranchNormSingleQ8Publication;
+    class ITensorGemm;
+    class HCBranchNormSingleQ8Publication;
 /** @brief Required typed arena tensor view, including an explicit byte offset.
  * @tparam Type Native scalar type; no execution-time conversions are permitted.
  */
@@ -176,11 +177,20 @@ public:
      */
     struct ResidualWriteBranchRMSNorm
     {
+        /** @brief Optional fused [4, 4H] FP32 injection projection consuming normalized branches. */
+        struct FusedWriteProjection
+        {
+            std::shared_ptr<ITensorGemm> weight_lifetime; ///< Retains the prepared GPU FP32 weight storage lifetime.
+            const float *device_weight = nullptr; ///< Immutable resident [4, 4H] FP32 weight pointer on the stage device.
+            Qwen4ExpFloatBinding output; ///< Persistent [M, 4] injection logits output (may exact-alias gateLogits).
+        };
         int hidden; ///< Per-branch compute width H.
         float epsilon; ///< Original next-normalization epsilon.
         Qwen4ExpFloatBinding residual, block, gateLogits, output; ///< Original write operands/destination.
         Qwen4ExpImmutableWeightBinding gain; ///< Actual next-read [4H] branch gain.
         Qwen4ExpFloatBinding normalized; ///< Distinct persistent [M,4H] next-read normalization.
+        std::shared_ptr<HCBranchNormSingleQ8Publication> single_q8; ///< Optional HC-down SingleQ8 bank publication.
+        std::optional<FusedWriteProjection> write_projection; ///< Optional fused injection projection (ROCm prefill SingleQ8).
     };
     /** @brief Exact suffix hash from INT32 token IDs into packed INT64 lookup IDs.
      * @details outputWords is INT32 [M,32] backing for INT64 [M,16], with an
@@ -258,7 +268,9 @@ public:
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
         const auto* norm=std::get_if<BranchRMSNorm>(&params_.operation);
-        return hash_prepared_||(norm&&norm->single_q8)?GraphLaunchPreparationPolicy::CaptureOnly:GraphLaunchPreparationPolicy::None;
+        const auto* writeNorm=std::get_if<ResidualWriteBranchRMSNorm>(&params_.operation);
+        return hash_prepared_||(norm&&norm->single_q8)||(writeNorm&&writeNorm->single_q8)
+            ? GraphLaunchPreparationPolicy::CaptureOnly : GraphLaunchPreparationPolicy::None;
     }
     /**
      * @brief Authenticate the original typed hash output without observing device values.

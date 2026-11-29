@@ -28,7 +28,26 @@ struct PlanarRecurrenceInput final
     float *updated_state,*snapshots; ///< Same-layout terminal and optional per-row state owners.
     int snapshot_stride_floats,max_snapshot_rows; ///< Full admitted snapshot envelope, never live work.
     GDNRecurrenceStateLayout recurrence_layout=GDNRecurrenceStateLayout::KeyMajorValueContiguous;
+    bool qk_prenormalized_scaled=false; ///< True when Q is already L2-norm*rsqrt(dk) and K is already L2-norm.
+    float *wy_workspace=nullptr; ///< Optional disjoint scratch for chunkwise parallel WY prefill.
+    std::size_t wy_workspace_floats=0; ///< Capacity in floats of wy_workspace when non-null.
 };
+/**
+ * @brief Exact float capacity required by the chunkwise parallel WY GDN prefill pipeline (C=64, DK=DV=128).
+ * @param seq_len Physical per-request sequence capacity.
+ * @param heads Number of recurrence value heads.
+ * @param dk Key width (must be 128 for the WY pipeline).
+ * @param dv Value width (must be 128 for the WY pipeline).
+ * @return Required float elements across all 16B-aligned WY scratch planes, or 0 if inapplicable.
+ */
+inline constexpr std::size_t gdnWYPrefillWorkspaceFloats(int seq_len,int heads,int dk,int dv) noexcept
+{
+    if(seq_len<192||heads<=0||dk!=128||dv!=128)return 0;
+    constexpr std::size_t C=64u,g_stride=132u;
+    const std::size_t nc=(static_cast<std::size_t>(seq_len)+C-1u)/C;
+    const std::size_t per_chunk_head=C*128u+C*128u+C*C+128u*128u+g_stride;
+    return nc*static_cast<std::size_t>(heads)*per_chunk_head;
+}
 namespace planar_recurrence_detail
 {
 /** @brief One checked half-open native range; not an allocation ledger. */
@@ -82,7 +101,7 @@ inline bool validPlanarRecurrenceStorage(const PlanarRecurrenceInput& p) noexcep
         if(std::size_t(p.max_snapshot_rows)>std::numeric_limits<std::size_t>::max()/stride)return false;
         shots=stride*p.max_snapshot_rows;
     }
-    Range reads[9]{},writes[3]{};
+    Range reads[9]{},writes[4]{};
     const void* pointers[]{p.query,p.key,p.value,p.alpha,p.beta_raw,p.A_log,p.dt_bias,p.initial_state,p.rows.lengthOwner()};
     const std::size_t sizes[]{qk,qk,values,gates,gates,learned,learned,all_state,sizeof(std::int32_t)*requests};
     for(int i=0;i<9;++i)
@@ -90,11 +109,19 @@ inline bool validPlanarRecurrenceStorage(const PlanarRecurrenceInput& p) noexcep
         if(i==8&&!pointers[i])continue;
         if(!range(pointers[i],sizes[i],reads[i]))return false;
     }
+    const std::size_t wy_bytes=p.wy_workspace?p.wy_workspace_floats*sizeof(float):0u;
+    if((p.wy_workspace!=nullptr)!=(p.wy_workspace_floats>0u))return false;
     if(!range(p.output,values,writes[0])||!range(p.updated_state,all_state,writes[1])||
-        (p.snapshots&&!range(p.snapshots,shots,writes[2])))return false;
-    for(int i=0;i<3;++i)
+        (p.snapshots&&!range(p.snapshots,shots,writes[2]))||
+        (p.wy_workspace&&!range(p.wy_workspace,wy_bytes,writes[3])))return false;
+    for(int i=0;i<4;++i)
     {
-        for(int j=0;j<i;++j)if(overlaps(writes[i],writes[j]))return false;
+        if((i==2&&!p.snapshots)||(i==3&&!p.wy_workspace))continue;
+        for(int j=0;j<i;++j)
+        {
+            if((j==2&&!p.snapshots)||(j==3&&!p.wy_workspace))continue;
+            if(overlaps(writes[i],writes[j]))return false;
+        }
         for(int j=0;j<9;++j)if(overlaps(writes[i],reads[j])&&!(i==1&&j==7&&p.initial_state==p.updated_state))return false;
     }
     return true;

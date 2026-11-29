@@ -3,6 +3,7 @@
  * @brief ROCmQuantisedGemmKernel lifecycle, weight conversion, workspace contract, and verifier dispatch.
  */
 #include "ROCmQuantisedGemmKernelInternal.h"
+#include "ROCmNativeQuantisedArchitecture.h"
 
 namespace llaminar2
 {
@@ -521,23 +522,29 @@ namespace llaminar2
             }
             const auto target=DeviceId::rocm(rocm_device_id_);
             (void)ExplicitGPUStream(gpu_stream_);
+            const int m = input.publication ? input.publication->rows() : 1;
             if(!workspace||workspace->device()!=target||!workspace->isAllocated()||!output||output->isMapped()||
                 input.normalized.native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
-                &input.normalized==output||n!=static_cast<int>(N_)||k!=static_cast<int>(K_)||k<=0||k%32||
-                input.normalized.numel()<static_cast<std::size_t>(k)||output->numel()<static_cast<std::size_t>(n))
-                throw std::invalid_argument("HC-down publication requires original prepared plain ordinary M1 operands");
+                &input.normalized==output||m<=0||n!=static_cast<int>(N_)||k!=static_cast<int>(K_)||k<=0||k%32||
+                input.normalized.numel()<static_cast<std::size_t>(m)*static_cast<std::size_t>(k)||
+                output->numel()<static_cast<std::size_t>(m)*static_cast<std::size_t>(n))
+                throw std::invalid_argument("HC-down publication requires original prepared plain ordinary operands");
+            if(m>1&&output_publication)
+                throw std::invalid_argument("HC-down reducer output publication is M1-only");
             const auto publication=output_publication
                 ?std::optional{output_publication->deviceView(output,workspace,gpu_stream_)}:std::nullopt;
             DeviceNativeQuantisedMatrixDesc weights;
             if(!inspectPreparedNativeQuantisedMatrixDesc(weights))
                 throw std::logic_error("HC-down publication requires its original already-prepared native source");
-            (void)requireQ8ResidualNativeMatrix(weights,1,n,k);
+            (void)requireQ8ResidualNativeMatrix(weights,m,n,k);
             TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.normalized),target,gpu_stream_);
             TransferEngine::requireDeviceOutput(output,target,gpu_stream_);
             auto* d_A_int8=static_cast<int8_t*>(workspace->getBuffer(GemmWorkspaceBuffers::QUANT_A));
             auto* blockscales=static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
-            if(!d_A_int8||!blockscales||workspace->getBufferSize(GemmWorkspaceBuffers::QUANT_A)<static_cast<std::size_t>(k)||
-                workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)<static_cast<std::size_t>(k/32)*sizeof(float))
+            const auto quant_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(k);
+            const auto scale_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(k / 32) * sizeof(float);
+            if(!d_A_int8||!blockscales||workspace->getBufferSize(GemmWorkspaceBuffers::QUANT_A)<quant_bytes||
+                workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)<scale_bytes)
                 throw std::logic_error("HC-down publication lost its original input scratch banks");
             if(input.publication) {
                 input.publication->requireRead(input.normalized,*output,workspace,gpu_stream_);
@@ -545,20 +552,41 @@ namespace llaminar2
                     throw std::logic_error("HC-down publication changed the original input bank binding");
             } else {
                 if(!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
-                    static_cast<const float*>(input.normalized.gpu_data_ptr()),d_A_int8,blockscales,1,k,rocm_device_id_,gpu_stream_))
+                    static_cast<const float*>(input.normalized.gpu_data_ptr()),d_A_int8,blockscales,m,k,rocm_device_id_,gpu_stream_))
                     return false;
             }
             auto* rowscale=static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A));
             auto* partials=static_cast<float*>(workspace->getBuffer(scatterPartialBufferName()));
             if(!rowscale||!partials)throw std::logic_error("HC-down publication lost original producer/reducer scratch");
             const auto policy=requireNativeQuantisedArithmeticPolicyCodebook(weights.codebook_id,impl_->native_source_identity);
-            const bool success=publication
-                ?enqueueNativeM1HCDownProjection(d_A_int8,weights.payload,weights.scales,weights.mins,weights.emins,
-                    static_cast<float*>(output->gpu_data_ptr()),rowscale,partials,n,k,weights.codebook_id,policy,
-                    rocm_device_id_,gpu_stream_,blockscales,*publication,output_publication->preparedProducer())
-                :rocmGemv_native_quantised_fp32_with_policy(d_A_int8,weights.payload,
-                    weights.scales,weights.mins,weights.emins,static_cast<float*>(output->gpu_data_ptr()),
-                    rowscale,partials,n,k,weights.codebook_id,policy,rocm_device_id_,gpu_stream_,blockscales);
+            bool success = false;
+            if (m > 1)
+            {
+                float* d_out = static_cast<float*>(output->gpu_data_ptr());
+                float* d_temp_c = workspace->hasBuffer(GemmWorkspaceBuffers::TEMP_C_FP32)
+                    ? static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::TEMP_C_FP32))
+                    : nullptr;
+                float* d_gsk_partials = (d_temp_c && d_out != d_temp_c) ? d_temp_c : nullptr;
+                const size_t gsk_partials_bytes = d_gsk_partials
+                    ? workspace->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                const int* d_live_rows = activePrefillLiveRowsPtr(m);
+                if (!d_live_rows && input.publication)
+                    d_live_rows = input.publication->liveRows();
+                success = rocmGemm_native_quantised_fp32_with_policy_ex(
+                    d_A_int8, weights.payload, weights.scales, weights.mins, weights.emins,
+                    d_out, rowscale, blockscales, m, n, k, weights.codebook_id, policy,
+                    rocm_device_id_, gpu_stream_, d_gsk_partials, gsk_partials_bytes, d_live_rows);
+            }
+            else
+            {
+                success = publication
+                    ?enqueueNativeM1HCDownProjection(d_A_int8,weights.payload,weights.scales,weights.mins,weights.emins,
+                        static_cast<float*>(output->gpu_data_ptr()),rowscale,partials,n,k,weights.codebook_id,policy,
+                        rocm_device_id_,gpu_stream_,blockscales,*publication,output_publication->preparedProducer())
+                    :rocmGemv_native_quantised_fp32_with_policy(d_A_int8,weights.payload,
+                        weights.scales,weights.mins,weights.emins,static_cast<float*>(output->gpu_data_ptr()),
+                        rowscale,partials,n,k,weights.codebook_id,policy,rocm_device_id_,gpu_stream_,blockscales);
+            }
             if(!success)return false;
             if(output_publication)output_publication->recordPublished();
             if(input.publication)input.publication->consumeRead();
@@ -614,10 +642,12 @@ namespace llaminar2
             TransferEngine::requireDeviceOutput(output, target, stream);
             if(hc.short_k_read) {
                 const auto& read=*hc.short_k_read;
+                const auto physRows=static_cast<std::size_t>(rows.physicalRows());
                 if(read.normalized.native_type()!=TensorType::FP32||read.mixed.native_type()!=TensorType::FP32||
-                   read.mixed.isMapped()||rows.physicalRows()!=1||n%4||
-                   read.normalized.numel()<static_cast<std::size_t>(n)||read.mixed.numel()<static_cast<std::size_t>(n/4))
-                    throw std::invalid_argument("HC short-K read requires complete original M1 FP32 branch/mixed operands");
+                   read.mixed.isMapped()||(rows.physicalRows()!=1 && (rows.physicalRows()>128 || (n%8)!=0))||n%4||
+                   read.normalized.numel()<physRows*static_cast<std::size_t>(n)||
+                   read.mixed.numel()<physRows*static_cast<std::size_t>(n/4))
+                    throw std::invalid_argument("HC short-K read requires complete original FP32 branch/mixed operands");
                 TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&read.normalized),target,stream);
                 TransferEngine::requireDeviceOutput(&read.mixed,target,stream);
             }
@@ -664,7 +694,8 @@ namespace llaminar2
             DeviceWorkspaceManager* workspace) const
         {
             const auto target=DeviceId::rocm(rocm_device_id_);
-            if(!gatedNormSingleQ8Geometry(1,k,input.parameters)||!output||
+            const int m = input.rows;
+            if(!gatedNormSingleQ8BatchedGeometry(m,k,input.parameters)||!output||
                output==&input.values||output==&input.gate||output==&input.gamma||
                &input.values==&input.gate||&input.values==&input.gamma||
                input.values.native_type()!=TensorType::FP32||input.gate.native_type()!=TensorType::FP32||
@@ -672,16 +703,17 @@ namespace llaminar2
                input.values.current_device()!=std::optional{target}||input.gate.current_device()!=std::optional{target}||
                input.gamma.current_device()!=std::optional{target}||output->current_device()!=std::optional{target}||
                input.values.isMapped()||output->isMapped()||n!=static_cast<int>(N_)||k!=static_cast<int>(K_)||
-               input.values.numel()<static_cast<size_t>(k)||input.gate.numel()<static_cast<size_t>(k)||
-               input.gamma.numel()<128||output->numel()<static_cast<size_t>(n)||
+               input.values.numel()<static_cast<size_t>(m)*static_cast<size_t>(k)||
+               input.gate.numel()<static_cast<size_t>(m)*static_cast<size_t>(k)||
+               input.gamma.numel()<128||output->numel()<static_cast<size_t>(m)*static_cast<size_t>(n)||
                !workspace||workspace!=workspace_||workspace->device()!=target||!workspace->isAllocated()||
-               !weights_converted()||currentProjectionRowWork(1)||countedVerifierRows(1))
-                throw std::invalid_argument("Gated-norm SingleQ8 requires its ordinary scalar FP32 tensors, exact prepared source and original bound workspace");
+               !weights_converted()||currentProjectionRowWork(m)||countedVerifierRows(m))
+                throw std::invalid_argument("Gated-norm SingleQ8 requires its ordinary FP32 tensors, exact prepared source and original bound workspace");
             DeviceNativeQuantisedMatrixDesc weights;
             if(!inspectPreparedNativeQuantisedMatrixDesc(weights))
                 throw std::logic_error("Gated-norm SingleQ8 requires already-prepared native source planes");
-            const auto physical=requireQ8ResidualNativeMatrix(weights,1,n,k);
-            const auto requirements=getWorkspaceRequirements(1,n,k);
+            const auto physical=requireQ8ResidualNativeMatrix(weights,m,n,k);
+            const auto requirements=getWorkspaceRequirements(m,n,k);
             const auto requireBank=[&](const std::string& name,size_t minimum)->void* {
                 const auto* needed=requirements.find(name);
                 if(!needed)throw std::logic_error("Gated-norm SingleQ8 bank is absent from the original BOM");
@@ -691,23 +723,23 @@ namespace llaminar2
                     throw std::logic_error("Gated-norm SingleQ8 lacks an original admitted quantization/projection bank");
                 return pointer;
             };
-            auto* quant=static_cast<std::int8_t*>(requireBank(GemmWorkspaceBuffers::QUANT_A,k));
-            auto* scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,
-                static_cast<size_t>(k/32)*sizeof(float)));
+            const auto quant_bytes = static_cast<size_t>(m) * static_cast<size_t>(k);
+            const auto scale_bytes = static_cast<size_t>(m) * static_cast<size_t>(k/32) * sizeof(float);
+            auto* quant=static_cast<std::int8_t*>(requireBank(GemmWorkspaceBuffers::QUANT_A,quant_bytes));
+            auto* scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,scale_bytes));
             auto* partials=static_cast<float*>(requireBank(scatterPartialBufferName(),sizeof(float)));
             auto* row_scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A,sizeof(float)));
-            (void)requireBank(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,static_cast<size_t>(k/32)*sizeof(std::int32_t));
+            (void)requireBank(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,
+                static_cast<size_t>(m)*static_cast<size_t>(k/32)*sizeof(std::int32_t));
             const auto blocks=static_cast<size_t>(n)*weights.blocks_per_row;
-            // Protect complete original capacities, including unused immutable
-            // allocation planes and the scalar consumer's untouched sums bank.
             const std::array writes{
-                Q8ResidualStorageSpan{input.values.gpu_data_ptr(),std::max(input.values.size_bytes(),static_cast<size_t>(k)*sizeof(float)),alignof(float)},
-                Q8ResidualStorageSpan{output->gpu_data_ptr(),std::max(output->size_bytes(),static_cast<size_t>(n)*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{input.values.gpu_data_ptr(),std::max(input.values.size_bytes(),quant_bytes*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{output->gpu_data_ptr(),std::max(output->size_bytes(),static_cast<size_t>(m)*static_cast<size_t>(n)*sizeof(float)),alignof(float)},
                 Q8ResidualStorageSpan{quant,workspace->getBufferSize(GemmWorkspaceBuffers::QUANT_A),16},
                 Q8ResidualStorageSpan{scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE),alignof(float)},
                 Q8ResidualStorageSpan{partials,workspace->getBufferSize(scatterPartialBufferName()),alignof(float)}};
             const std::array reads{
-                Q8ResidualStorageSpan{input.gate.gpu_data_ptr(),std::max(input.gate.size_bytes(),static_cast<size_t>(k)*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{input.gate.gpu_data_ptr(),std::max(input.gate.size_bytes(),quant_bytes*sizeof(float)),alignof(float)},
                 Q8ResidualStorageSpan{input.gamma.gpu_data_ptr(),std::max(input.gamma.size_bytes(),size_t{128}*sizeof(float)),alignof(float)},
                 Q8ResidualStorageSpan{weights.payload,blocks*(weights.allocation_payload_bytes_per_block?
                     weights.allocation_payload_bytes_per_block:physical.payload_bytes_per_block),16},
@@ -716,13 +748,14 @@ namespace llaminar2
                 Q8ResidualStorageSpan{weights.emins,weights.emins?blocks*sizeof(std::uint32_t):0,alignof(std::uint32_t)},
                 Q8ResidualStorageSpan{workspace->getBuffer(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),
                     workspace->getBufferSize(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),alignof(std::int32_t)},
-                Q8ResidualStorageSpan{row_scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A),alignof(float)}};
+                Q8ResidualStorageSpan{row_scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A),alignof(float)},
+                Q8ResidualStorageSpan{input.live_rows,input.live_rows?sizeof(int):0,alignof(int)}};
             validateQ8ResidualStorage(writes,reads);
             const rocm::GatedNormSingleQ8Input native{
                 static_cast<const float*>(input.values.gpu_data_ptr()),
                 static_cast<const float*>(input.gate.gpu_data_ptr()),
                 static_cast<const float*>(input.gamma.gpu_data_ptr()),
-                static_cast<float*>(input.values.gpu_data_ptr()),k,input.parameters,quant,scales};
+                static_cast<float*>(input.values.gpu_data_ptr()),k,input.parameters,quant,scales,m,input.live_rows};
             return {native,weights,row_scales,partials};
         }
 
@@ -740,23 +773,47 @@ namespace llaminar2
             (void)ExplicitGPUStream(gpu_stream_);
             const auto native=gatedNormExecutionBinding(input,output,n,k,workspace);
             const auto target=DeviceId::rocm(rocm_device_id_);
+            const int m = input.rows;
             TransferEngine::requireDeviceInput(&input.values,target,gpu_stream_);
             TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.gate),target,gpu_stream_);
             TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.gamma),target,gpu_stream_);
             TransferEngine::requireDeviceOutput(output,target,gpu_stream_);
             if(!rocm::launchGatedNormSingleQ8(native.input,rocm_device_id_,gpu_stream_))return false;
             const auto& weights=native.weights;
-            if(!rocmGemv_native_quantised_fp32_with_policy(native.input.quant,weights.payload,weights.scales,weights.mins,
-                weights.emins,static_cast<float*>(output->gpu_data_ptr()),native.row_scales,native.partials,n,k,
-                weights.codebook_id,requireNativeQuantisedArithmeticPolicyCodebook(
-                    impl_->native_quantised_codebook_id,impl_->native_source_identity),
-                rocm_device_id_,gpu_stream_,native.input.scales))return false;
+            const auto policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                impl_->native_quantised_codebook_id,impl_->native_source_identity);
+            bool success = false;
+            if (m > 1)
+            {
+                float* d_out = static_cast<float*>(output->gpu_data_ptr());
+                float* d_temp_c = workspace->hasBuffer(GemmWorkspaceBuffers::TEMP_C_FP32)
+                    ? static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::TEMP_C_FP32))
+                    : nullptr;
+                float* d_gsk_partials = (d_temp_c && d_out != d_temp_c &&
+                    d_temp_c != input.values.gpu_data_ptr() && d_temp_c != input.gate.gpu_data_ptr())
+                    ? d_temp_c : nullptr;
+                const size_t gsk_partials_bytes = d_gsk_partials
+                    ? workspace->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                success = rocmGemm_native_quantised_fp32_with_policy_ex(
+                    native.input.quant, weights.payload, weights.scales, weights.mins, weights.emins,
+                    d_out, native.row_scales, native.input.scales, m, n, k,
+                    weights.codebook_id, policy, rocm_device_id_, gpu_stream_,
+                    d_gsk_partials, gsk_partials_bytes, input.live_rows);
+            }
+            else
+            {
+                success = rocmGemv_native_quantised_fp32_with_policy(
+                    native.input.quant, weights.payload, weights.scales, weights.mins, weights.emins,
+                    static_cast<float*>(output->gpu_data_ptr()), native.row_scales, native.partials,
+                    n, k, weights.codebook_id, policy, rocm_device_id_, gpu_stream_, native.input.scales);
+            }
+            if(!success)return false;
             publishROCmTensorWrite(input.values,rocm_device_id_,gpu_stream_);
             publishROCmTensorWrite(*output,rocm_device_id_,gpu_stream_);
             if(PerfStatsCollector::isDomainEnabled("gdn_output"))
                 PerfStatsCollector::addCounter("gdn_output","normalization_submission",1.,"gemm",
                     "rocm:"+std::to_string(rocm_device_id_),PerfStatsCollector::Tags{
-                        {"preparation","fused_single_q8"},{"m","1"},{"n",std::to_string(n)},
+                        {"preparation","fused_single_q8"},{"m",std::to_string(m)},{"n",std::to_string(n)},
                         {"k",std::to_string(k)},{"norm_dim","128"},{"normalized_fp32","retained"},
                         {"codebook",std::to_string(weights.codebook_id)},
                         {"source_codebook",std::to_string(weights.source_codebook_id)},
@@ -883,7 +940,9 @@ namespace llaminar2
             float alpha, float beta,
             const char *callsite,
             void *stream_override,
-            int32_t *scratch_int32_override)
+            int32_t *scratch_int32_override,
+            float *gsk_partials_override,
+            size_t gsk_partials_bytes_override)
         {
             // Use overrides when provided (concurrent prefill dispatch)
             void *effective_stream = stream_override ? stream_override : gpu_stream_;
@@ -1033,7 +1092,27 @@ namespace llaminar2
                 }
 
                 float *d_native_output = (beta != 0.0f) ? impl_->d_C_fp32 : d_output;
-                native_ok = rocmGemm_native_quantised_fp32_with_policy(
+                float *d_gsk_partials = nullptr;
+                size_t gsk_partials_bytes = 0;
+                if (beta == 0.0f)
+                {
+                    if (stream_override != nullptr)
+                    {
+                        if (gsk_partials_override && gsk_partials_bytes_override > 0 &&
+                            d_native_output != gsk_partials_override)
+                        {
+                            d_gsk_partials = gsk_partials_override;
+                            gsk_partials_bytes = gsk_partials_bytes_override;
+                        }
+                    }
+                    else if (impl_->d_C_fp32 && d_native_output != impl_->d_C_fp32 && workspace_)
+                    {
+                        d_gsk_partials = impl_->d_C_fp32;
+                        gsk_partials_bytes = workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32);
+                    }
+                }
+                const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                native_ok = rocmGemm_native_quantised_fp32_with_policy_ex(
                     d_A_int8,
                     impl_->d_weights_native_quantised,
                     impl_->d_weights_native_scales,
@@ -1047,7 +1126,8 @@ namespace llaminar2
                     requireNativeQuantisedArithmeticPolicyCodebook(
                         impl_->native_quantised_codebook_id,
                         impl_->native_source_identity),
-                    rocm_device_id_, effective_stream);
+                    rocm_device_id_, effective_stream,
+                    d_gsk_partials, gsk_partials_bytes, d_live_rows);
 
                 if (profiling_enabled)
                     kernel_end = std::chrono::high_resolution_clock::now();
@@ -2965,7 +3045,11 @@ namespace llaminar2
                 if (impl_->has_native_quantised && alpha == 1.0f && beta == 0.0f)
                 {
                     const uint8_t cb_id = impl_->native_quantised_codebook_id;
-                    if (rocmGemm_native_quantised_fp32_with_policy(
+                    float *d_gsk_partials = (impl_->d_C_fp32 && d_C != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+                    const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                        ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                    const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                    if (rocmGemm_native_quantised_fp32_with_policy_ex(
                             impl_->d_A_int8,
                             impl_->d_weights_native_quantised,
                             impl_->d_weights_native_scales,
@@ -2979,7 +3063,8 @@ namespace llaminar2
                             requireNativeQuantisedArithmeticPolicyCodebook(
                                 cb_id,
                                 impl_->native_source_identity),
-                            rocm_device_id_, gpu_stream_))
+                            rocm_device_id_, gpu_stream_,
+                            d_gsk_partials, gsk_partials_bytes, d_live_rows))
                     {
                         publishROCmTensorWrite(*output, rocm_device_id_, gpu_stream_);
                         return true;
@@ -3038,6 +3123,163 @@ namespace llaminar2
                 }
                 return decode_ok;
             }
+        }
+
+        bool ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down(
+            const TensorBase *input,
+            ROCmQuantisedGemmKernel *gate_kernel,
+            ROCmQuantisedGemmKernel *up_kernel,
+            TensorBase *output,
+            int m, int d_model, int intermediate,
+            DeviceWorkspaceManager *workspace,
+            bool &executed)
+        {
+            executed = false;
+            if (!input || !gate_kernel || !up_kernel || !output ||
+                m < 32 || d_model <= 0 || intermediate <= 0 ||
+                (d_model % 32) != 0 || (intermediate % 32) != 0 ||
+                intermediate > d_model ||
+                VerifierKernelModeScope::active() ||
+                currentProjectionRowWork(m) ||
+                gate_kernel->rocm_device_id_ != rocm_device_id_ ||
+                up_kernel->rocm_device_id_ != rocm_device_id_)
+                return true;
+            if (rocm::nativeQuantisedHardwareForDevice(rocm_device_id_).architecture.major >= 11)
+                return true;
+
+            (void)requireGPUStream();
+            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (ws && ws != workspace_)
+                workspace_ = ws;
+            auto restore_workspace = [&](void *) {
+                if (ws && ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            gate_kernel->ensureWeightsConverted();
+            up_kernel->ensureWeightsConverted();
+            ensureWeightsConverted();
+            validateWorkspace();
+
+            if (!impl_ || !gate_kernel->impl_ || !up_kernel->impl_ ||
+                !impl_->has_native_quantised ||
+                !gate_kernel->impl_->has_native_quantised ||
+                !up_kernel->impl_->has_native_quantised ||
+                gate_kernel->impl_->native_quantised_codebook_id != 19 ||
+                up_kernel->impl_->native_quantised_codebook_id != 19 ||
+                !impl_->d_A_int8 || !impl_->d_scales_A_blockwise || !impl_->d_C_fp32 ||
+                !gate_kernel->impl_->d_weights_native_quantised ||
+                !gate_kernel->impl_->d_weights_native_scales ||
+                !up_kernel->impl_->d_weights_native_quantised ||
+                !up_kernel->impl_->d_weights_native_scales)
+                return true;
+
+            const uint8_t gate_policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                19, gate_kernel->impl_->native_source_identity);
+            const uint8_t up_policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                19, up_kernel->impl_->native_source_identity);
+            if (gate_policy != up_policy)
+                return true;
+
+            const auto *fp32_in = dynamic_cast<const FP32Tensor *>(input);
+            if (!fp32_in || !fp32_in->gpu_data_ptr() || !output->gpu_data_ptr())
+                return true;
+
+            float *d_gsk_partials = (output->gpu_data_ptr() != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+            const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+            if (!d_gsk_partials || gsk_partials_bytes == 0 ||
+                ((reinterpret_cast<std::uintptr_t>(impl_->d_A_int8) |
+                  reinterpret_cast<std::uintptr_t>(gate_kernel->impl_->d_weights_native_quantised) |
+                  reinterpret_cast<std::uintptr_t>(up_kernel->impl_->d_weights_native_quantised) |
+                  reinterpret_cast<std::uintptr_t>(d_gsk_partials)) & 15u) != 0u)
+                return true;
+
+            int serial_m1_kblocks = 1;
+            if (!rocmGemv_native_quantised_query_serial_m1_config_with_policy(
+                    gate_policy, intermediate, d_model,
+                    &serial_m1_kblocks, nullptr) ||
+                serial_m1_kblocks < 1)
+                return true;
+            const int bpr = d_model / 32;
+            const int bpp = (bpr + serial_m1_kblocks - 1) / serial_m1_kblocks;
+            const int actual_parts = (bpr + bpp - 1) / bpp;
+            const size_t row_bytes =
+                static_cast<size_t>(actual_parts) * static_cast<size_t>(2 * intermediate) * sizeof(float);
+            const size_t max_rows = (row_bytes > 0) ? (gsk_partials_bytes / row_bytes) : 0;
+            const int gsk_mt = (m > 128 && max_rows >= 64) ? 64 : 32;
+            const size_t chunk_cap = (max_rows >= static_cast<size_t>(gsk_mt))
+                ? std::min(static_cast<size_t>(m), (max_rows / static_cast<size_t>(gsk_mt)) * static_cast<size_t>(gsk_mt))
+                : 0;
+            const int num_chunks = (chunk_cap > 0)
+                ? static_cast<int>((static_cast<size_t>(m) + chunk_cap - 1) / chunk_cap)
+                : 0;
+            if (num_chunks < 1 || num_chunks > 4)
+                return true;
+
+            // Admitted: execute the complete fused Gate+Up+SwiGLU-Q8+Down pipeline.
+            executed = true;
+            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(input), target_device, gpu_stream_);
+            TransferEngine::requireDeviceOutput(output, target_device, gpu_stream_);
+
+            const float *d_input = static_cast<const float *>(input->gpu_data_ptr());
+            float *d_C = static_cast<float *>(output->gpu_data_ptr());
+            if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                    const_cast<float *>(d_input),
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    m, d_model, rocm_device_id_, gpu_stream_))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Blockwise quantization failed");
+                return false;
+            }
+
+            const int *d_live_rows = activePrefillLiveRowsPtr(m);
+            if (!rocmGemm_native_quantised_dual_q8_swiglu_quantize(
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    gate_kernel->impl_->d_weights_native_quantised,
+                    gate_kernel->impl_->d_weights_native_scales,
+                    up_kernel->impl_->d_weights_native_quantised,
+                    up_kernel->impl_->d_weights_native_scales,
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    d_gsk_partials, gsk_partials_bytes,
+                    m, intermediate, d_model,
+                    gate_policy, rocm_device_id_, gpu_stream_, d_live_rows))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Dual Q8 Gate+Up+SwiGLU kernel failed");
+                return false;
+            }
+
+            const uint8_t down_cb = impl_->native_quantised_codebook_id;
+            if (!rocmGemm_native_quantised_fp32_with_policy_ex(
+                    impl_->d_A_int8,
+                    impl_->d_weights_native_quantised,
+                    impl_->d_weights_native_scales,
+                    impl_->d_weights_native_mins,
+                    impl_->d_weights_native_emins,
+                    d_C,
+                    impl_->d_scales_A,
+                    impl_->d_scales_A_blockwise,
+                    m, d_model, intermediate,
+                    down_cb,
+                    requireNativeQuantisedArithmeticPolicyCodebook(
+                        down_cb, impl_->native_source_identity),
+                    rocm_device_id_, gpu_stream_,
+                    d_gsk_partials, gsk_partials_bytes, d_live_rows))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Down NativeQuantised GEMM failed");
+                return false;
+            }
+
+            publishROCmTensorWrite(*output, rocm_device_id_, gpu_stream_);
+            return true;
         }
 
         bool ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
@@ -3294,7 +3536,11 @@ namespace llaminar2
             if (m > 1 && impl_->has_native_quantised && alpha == 1.0f && beta == 0.0f)
             {
                 const uint8_t cb_id = impl_->native_quantised_codebook_id;
-                if (rocmGemm_native_quantised_fp32_with_policy(
+                float *d_gsk_partials = (impl_->d_C_fp32 && d_C != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+                const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                    ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                if (rocmGemm_native_quantised_fp32_with_policy_ex(
                         impl_->d_A_int8,
                         impl_->d_weights_native_quantised,
                         impl_->d_weights_native_scales,
@@ -3308,7 +3554,8 @@ namespace llaminar2
                         requireNativeQuantisedArithmeticPolicyCodebook(
                             cb_id,
                             impl_->native_source_identity),
-                        rocm_device_id_, gpu_stream_))
+                        rocm_device_id_, gpu_stream_,
+                        d_gsk_partials, gsk_partials_bytes, d_live_rows))
                 {
                     LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] "
                               "NativeQuantised GEMM succeeded (M="

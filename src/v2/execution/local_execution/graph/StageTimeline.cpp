@@ -391,10 +391,11 @@ namespace llaminar2
             return;
 
         auto merge_tags = [&](PerfStatsCollector::Tags record_tags = {}) {
+            for (const auto &[k, v] : tags)
+                record_tags.insert_or_assign(k, v);
             record_tags.emplace("attribution", "gpu_event");
             record_tags.emplace("source", "stage_timeline");
             record_tags.emplace("graph_capture_scope", "eager_per_stage_events");
-            record_tags.insert(tags.begin(), tags.end());
             return record_tags;
         };
 

@@ -1092,4 +1092,633 @@ __global__ __launch_bounds__(64 * (Parts == 33 ? 6 : 4), 2) void selectedAttenti
         partial.value_elements = firstConsumer ? consumed * 256 : 0;
     }
 }
+
+/**
+ * @brief Multi-query (BQ=4) vectorized FP16 prefill attention for the 8-part program.
+ *
+ * Amortizes each 64-token FP16 K/V LDS tile load across up to 4 consecutive
+ * query rows and 4 heads (16 query vectors per KV load) using 128-bit `uint4`
+ * LDS/HBM reads while preserving exact 0-ULP arithmetic equivalence with
+ * `selectedAttentionFP16Tiles<false, 8>` (identical fdot2 order, softmax
+ * scaling, online rescale `fmaf` order, and terminal `xor 32` parity merge).
+ * When all live rows in the 4-row tile have full causal visibility (`total ==
+ * prefix + row + 1` with shared KV ring mapping), executes the 4-row shared-KV
+ * fast path; otherwise processes each live row in the tile with full sparse
+ * selected-index loading so arbitrary sparse contexts (`> 2048` tokens) remain
+ * exact without fallbacks.
+ */
+template<int BQ = 4, int GroupHeads = 4, bool DirectOutput = false>
+__global__ __launch_bounds__(64 * GroupHeads, 2) void selectedAttentionFP16PrefillMQ4Tiles(QwenSparseAttention p)
+{
+    constexpr int Parts = DirectOutput ? 1 : 8;
+    constexpr int Threads = 64 * GroupHeads;
+    constexpr int K_STRIDE = 68; // 16-byte aligned (68 * 4B = 272B) -> zero misaligned uint4 LDS bank conflicts!
+    constexpr bool kRegTileStats = (GroupHeads == 6); // keeps 4x6 LDS at exactly 32,768B (2 CTAs/CU, 0B spills)
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int qBlk = int(gridDim.x) - 1 - int(blockIdx.x);
+    const int r0 = qBlk * BQ;
+    if (r0 >= r.live_rows) return;
+
+    const int lane = int(threadIdx.x) & 63;
+    const int wave = int(threadIdx.x) >> 6;
+    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
+    const int head = group + wave - p.query_head_start;
+    const bool owned = head >= 0 && head < p.query_heads;
+    const int kvHead = group / 12 - p.kv_head_start;
+    const int first = DirectOutput ? 0 : (int(blockIdx.z) * 64);
+
+    int totals_cnt[BQ];
+    int origin0 = 0, capacity0 = 0;
+    bool allVisibleAll = true;
+    int maxTotal = 0;
+#pragma unroll
+    for (int ri = 0; ri < BQ; ++ri)
+    {
+        const int row = r0 + ri;
+        if (row < r.live_rows)
+        {
+            const int tot = p.selected_count[row];
+            require(tot > 0 && tot <= QwenSparseSelected);
+            totals_cnt[ri] = tot;
+            if (tot > maxTotal) maxTotal = tot;
+            int org = 0, cap = 0;
+            require(detail::resolveMapping(p.kv, r, row, p.token_capacity, org, cap));
+            if (ri == 0) { origin0 = org; capacity0 = cap; }
+            else if (org != origin0 || cap != capacity0) allVisibleAll = false;
+            if (tot != r.prefix_tokens + row + 1) allVisibleAll = false;
+        }
+        else
+        {
+            totals_cnt[ri] = 0;
+        }
+    }
+
+    if (!DirectOutput && first >= maxTotal)
+    {
+        if (owned && lane == 0)
+        {
+#pragma unroll
+            for (int ri = 0; ri < BQ; ++ri)
+            {
+                const int row = r0 + ri;
+                if (row < r.live_rows)
+                {
+                    auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                    partial.maximum = -INFINITY;
+                    partial.denominator = 0.0f;
+                    partial.key_elements = partial.value_elements = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) half2 queries[BQ][GroupHeads][128];
+    __shared__ __align__(16) half2 tile[64 * K_STRIDE];
+    __shared__ half probabilities[BQ][GroupHeads][64];
+    __shared__ float tileMax[kRegTileStats ? 1 : BQ][kRegTileStats ? 1 : GroupHeads];
+    __shared__ float tileDen[kRegTileStats ? 1 : BQ][kRegTileStats ? 1 : GroupHeads];
+    using NativePair = _Float16 __attribute__((ext_vector_type(2)));
+    const bool firstConsumer = group + wave == max(group, p.query_head_start);
+
+    if (allVisibleAll)
+    {
+        const int liveCount = min(BQ, r.live_rows - r0);
+        const int baseTotal = r.prefix_tokens + r0 + 1;
+#pragma unroll
+        for (int ri = 0; ri < BQ; ++ri)
+        {
+            const int row = r0 + ri;
+            if (ri < liveCount)
+            {
+#pragma unroll
+                for (int part = 0; part < 2; ++part)
+                {
+                    const int pair = lane + part * 64;
+                    half2 q = __float2half2_rn(0.0f);
+                    if (owned)
+                    {
+                        const auto* source = p.query + (std::size_t(row) * p.query_heads + head) * 256 + pair * 2;
+                        q = __floats2half2_rn(source[0] * 0.0625f, source[1] * 0.0625f);
+                    }
+                    queries[ri][wave][pair] = q;
+                }
+            }
+        }
+
+        float maximum[BQ], denominator[BQ];
+        float2 totals[BQ][4];
+#pragma unroll
+        for (int ri = 0; ri < BQ; ++ri)
+        {
+            maximum[ri] = -INFINITY;
+            denominator[ri] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) totals[ri][c] = make_float2(0.0f, 0.0f);
+        }
+
+        const auto* keyHeadBase = static_cast<const std::byte*>(p.kv.keys.data) +
+                                  std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+        const auto* valHeadBase = static_cast<const std::byte*>(p.kv.values.data) +
+                                  std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+        const std::size_t keyTokStride = p.kv.keys.token_stride_bytes;
+        const std::size_t valTokStride = p.kv.values.token_stride_bytes;
+
+        for (int begin = first; begin < maxTotal; begin += Parts * 64)
+        {
+            const int maxCount = min(64, maxTotal - begin);
+#pragma unroll
+            for (int ri = 0; ri < BQ; ++ri)
+            {
+                const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                if (begin < tot)
+                {
+                    const int count = min(64, tot - begin);
+                    if (lane < count)
+                    {
+                        const auto* indices = p.selected + std::size_t(r0 + ri) * QwenSparseSelected;
+                        require(indices[begin + lane] == begin + lane);
+                    }
+                }
+            }
+
+            // Cooperative 128-bit load of K[0..127] for up to 64 tokens.
+            for (int idx = int(threadIdx.x); idx < maxCount * 16; idx += Threads)
+            {
+                const int tok = idx >> 4;
+                const int vec = idx & 15;
+                const int phys = detail::physicalRow(begin + tok, origin0, capacity0);
+                *reinterpret_cast<uint4*>(&tile[tok * K_STRIDE + vec * 4]) =
+                    *reinterpret_cast<const uint4*>(keyHeadBase + std::size_t(phys) * keyTokStride + vec * 16);
+            }
+            __syncthreads();
+
+            float score[BQ]{};
+            if (owned)
+            {
+#pragma unroll 8
+                for (int g = 0; g < 16; ++g)
+                {
+                    const uint4 kv = *reinterpret_cast<const uint4*>(&tile[lane * K_STRIDE + g * 4]);
+                    const NativePair k0 = __builtin_bit_cast(NativePair, kv.x);
+                    const NativePair k1 = __builtin_bit_cast(NativePair, kv.y);
+                    const NativePair k2 = __builtin_bit_cast(NativePair, kv.z);
+                    const NativePair k3 = __builtin_bit_cast(NativePair, kv.w);
+#pragma unroll
+                    for (int ri = 0; ri < BQ; ++ri)
+                    {
+                        const uint4 qv = *reinterpret_cast<const uint4*>(&queries[ri][wave][g * 4]);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.x), k0, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.y), k1, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.z), k2, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.w), k3, score[ri], false);
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Cooperative 128-bit load of K[128..255] for up to 64 tokens.
+            for (int idx = int(threadIdx.x); idx < maxCount * 16; idx += Threads)
+            {
+                const int tok = idx >> 4;
+                const int vec = idx & 15;
+                const int phys = detail::physicalRow(begin + tok, origin0, capacity0);
+                *reinterpret_cast<uint4*>(&tile[tok * K_STRIDE + vec * 4]) =
+                    *reinterpret_cast<const uint4*>(keyHeadBase + std::size_t(phys) * keyTokStride + 256 + vec * 16);
+            }
+            __syncthreads();
+
+            float r_tileMax[kRegTileStats ? BQ : 1], r_tileDen[kRegTileStats ? BQ : 1];
+            if (owned)
+            {
+#pragma unroll 8
+                for (int g = 0; g < 16; ++g)
+                {
+                    const uint4 kv = *reinterpret_cast<const uint4*>(&tile[lane * K_STRIDE + g * 4]);
+                    const NativePair k0 = __builtin_bit_cast(NativePair, kv.x);
+                    const NativePair k1 = __builtin_bit_cast(NativePair, kv.y);
+                    const NativePair k2 = __builtin_bit_cast(NativePair, kv.z);
+                    const NativePair k3 = __builtin_bit_cast(NativePair, kv.w);
+#pragma unroll
+                    for (int ri = 0; ri < BQ; ++ri)
+                    {
+                        const uint4 qv = *reinterpret_cast<const uint4*>(&queries[ri][wave][64 + g * 4]);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.x), k0, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.y), k1, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.z), k2, score[ri], false);
+                        score[ri] = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, qv.w), k3, score[ri], false);
+                    }
+                }
+#pragma unroll
+                for (int ri = 0; ri < BQ; ++ri)
+                {
+                    const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                    const int count = (begin < tot) ? min(64, tot - begin) : 0;
+                    if (count > 0)
+                    {
+                        float sc = (lane < count) ? score[ri] : -INFINITY;
+                        float tm = sc;
+#pragma unroll
+                        for (int distance = 32; distance; distance /= 2)
+                            tm = fmaxf(tm, __shfl_xor(tm, distance, 64));
+                        const float exponential = (lane < count) ? expf(sc - tm) : 0.0f;
+                        probabilities[ri][wave][lane] = __float2half_rn(exponential * 0x1p-7f);
+                        float td = exponential;
+#pragma unroll
+                        for (int distance = 32; distance; distance /= 2)
+                            td += __shfl_xor(td, distance, 64);
+                        if constexpr (kRegTileStats)
+                        {
+                            r_tileMax[ri] = tm;
+                            r_tileDen[ri] = td * 0x1p-7f;
+                        }
+                        else if (lane == 0)
+                        {
+                            tileMax[ri][wave] = tm;
+                            tileDen[ri][wave] = td * 0x1p-7f;
+                        }
+                    }
+                    else
+                    {
+                        probabilities[ri][wave][lane] = __float2half_rn(0.0f);
+                        if constexpr (kRegTileStats)
+                        {
+                            r_tileMax[ri] = -INFINITY;
+                            r_tileDen[ri] = 0.0f;
+                        }
+                        else if (lane == 0)
+                        {
+                            tileMax[ri][wave] = -INFINITY;
+                            tileDen[ri][wave] = 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            half2 weighted[BQ][4];
+            if (owned)
+            {
+#pragma unroll
+                for (int ri = 0; ri < BQ; ++ri)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        weighted[ri][c] = __float2half2_rn(0.0f);
+            }
+
+            const int col4 = (lane & 31) * 4;
+            const int par = lane >> 5;
+#pragma unroll
+            for (int chunk = 0; chunk < 2; ++chunk)
+            {
+                const int ccnt = max(0, min(32, maxCount - chunk * 32));
+                for (int idx = int(threadIdx.x); idx < ccnt * 32; idx += Threads)
+                {
+                    const int tok = idx >> 5;
+                    const int vec = idx & 31;
+                    const int phys = detail::physicalRow(begin + chunk * 32 + tok, origin0, capacity0);
+                    *reinterpret_cast<uint4*>(&tile[tok * 128 + vec * 4]) =
+                        *reinterpret_cast<const uint4*>(valHeadBase + std::size_t(phys) * valTokStride + vec * 16);
+                }
+                __syncthreads();
+
+                if (owned)
+                {
+                    const bool fullRows = (liveCount == BQ) && (begin + chunk * 32 + 32 <= baseTotal);
+                    if (fullRows)
+                    {
+#pragma unroll 4
+                        for (int t = 0; t < 16; ++t)
+                        {
+                            const int sel = 2 * t + par;
+                            const uint4 vv = *reinterpret_cast<const uint4*>(&tile[sel * 128 + col4]);
+                            const half2 v0 = __builtin_bit_cast(half2, vv.x);
+                            const half2 v1 = __builtin_bit_cast(half2, vv.y);
+                            const half2 v2 = __builtin_bit_cast(half2, vv.z);
+                            const half2 v3 = __builtin_bit_cast(half2, vv.w);
+#pragma unroll
+                            for (int ri = 0; ri < BQ; ++ri)
+                            {
+                                const half2 pr = __half2half2(probabilities[ri][wave][chunk * 32 + sel]);
+                                weighted[ri][0] = __hfma2(pr, v0, weighted[ri][0]);
+                                weighted[ri][1] = __hfma2(pr, v1, weighted[ri][1]);
+                                weighted[ri][2] = __hfma2(pr, v2, weighted[ri][2]);
+                                weighted[ri][3] = __hfma2(pr, v3, weighted[ri][3]);
+                            }
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 4
+                        for (int t = 0; t < 16; ++t)
+                        {
+                            const int sel = 2 * t + par;
+                            if (chunk * 32 + sel >= maxCount) continue;
+                            const uint4 vv = *reinterpret_cast<const uint4*>(&tile[sel * 128 + col4]);
+                            const half2 v0 = __builtin_bit_cast(half2, vv.x);
+                            const half2 v1 = __builtin_bit_cast(half2, vv.y);
+                            const half2 v2 = __builtin_bit_cast(half2, vv.z);
+                            const half2 v3 = __builtin_bit_cast(half2, vv.w);
+#pragma unroll
+                            for (int ri = 0; ri < BQ; ++ri)
+                            {
+                                const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                                const int count = (begin < tot) ? min(64, tot - begin) : 0;
+                                if (chunk * 32 + sel < count)
+                                {
+                                    const half2 pr = __half2half2(probabilities[ri][wave][chunk * 32 + sel]);
+                                    weighted[ri][0] = __hfma2(pr, v0, weighted[ri][0]);
+                                    weighted[ri][1] = __hfma2(pr, v1, weighted[ri][1]);
+                                    weighted[ri][2] = __hfma2(pr, v2, weighted[ri][2]);
+                                    weighted[ri][3] = __hfma2(pr, v3, weighted[ri][3]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (chunk == 0 || begin + Parts * 64 < maxTotal) __syncthreads();
+            }
+
+            if (owned)
+            {
+#pragma unroll
+                for (int ri = 0; ri < BQ; ++ri)
+                {
+                    const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                    if (begin < tot)
+                    {
+                        float tm, td;
+                        if constexpr (kRegTileStats) { tm = r_tileMax[ri]; td = r_tileDen[ri]; }
+                        else { tm = tileMax[ri][wave]; td = tileDen[ri][wave]; }
+                        const float nextMaximum = fmaxf(maximum[ri], tm);
+                        const auto scales = sparseHalfOnlineScales(maximum[ri], tm, denominator[ri], nextMaximum);
+                        const float previousScale = scales.previous;
+                        const float tileScale = scales.tile;
+#pragma unroll
+                        for (int coordinate = 0; coordinate < 4; ++coordinate)
+                        {
+                            const float2 value = __half22float2(weighted[ri][coordinate]);
+                            totals[ri][coordinate].x = fmaf(totals[ri][coordinate].x, previousScale, value.x * tileScale);
+                            totals[ri][coordinate].y = fmaf(totals[ri][coordinate].y, previousScale, value.y * tileScale);
+                        }
+                        denominator[ri] = fmaf(denominator[ri], previousScale, td * tileScale);
+                        maximum[ri] = nextMaximum;
+                    }
+                }
+            }
+        }
+
+        if (owned)
+        {
+#pragma unroll
+            for (int ri = 0; ri < BQ; ++ri)
+            {
+                if (ri < liveCount)
+                {
+                    const int row = r0 + ri;
+                    const int tot = baseTotal + ri;
+                    if constexpr (DirectOutput)
+                    {
+                        require(isfinite(denominator[ri]) && denominator[ri] > 0.0f);
+                        const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + head) * 256;
+                        float *outRow = p.output + rowHeadOff;
+                        const float *gateRow = p.gate ? (p.gate + rowHeadOff) : nullptr;
+#pragma unroll
+                        for (int coordinate = 0; coordinate < 4; ++coordinate)
+                        {
+                            const float otherX = __shfl_xor(totals[ri][coordinate].x, 32, 64);
+                            const float otherY = __shfl_xor(totals[ri][coordinate].y, 32, 64);
+                            if (lane < 32)
+                            {
+                                const int d0 = (lane * 4 + coordinate) * 2;
+                                float v0 = (totals[ri][coordinate].x + otherX) / denominator[ri];
+                                float v1 = (totals[ri][coordinate].y + otherY) / denominator[ri];
+                                if (gateRow)
+                                {
+                                    v0 *= 1.0f / (1.0f + expf(-gateRow[d0]));
+                                    v1 *= 1.0f / (1.0f + expf(-gateRow[d0 + 1]));
+                                }
+                                outRow[d0] = v0;
+                                outRow[d0 + 1] = v1;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                        if (first < tot)
+                        {
+#pragma unroll
+                            for (int coordinate = 0; coordinate < 4; ++coordinate)
+                            {
+                                const float otherX = __shfl_xor(totals[ri][coordinate].x, 32, 64);
+                                const float otherY = __shfl_xor(totals[ri][coordinate].y, 32, 64);
+                                if (lane < 32)
+                                {
+                                    partial.weighted[(lane * 4 + coordinate) * 2] = totals[ri][coordinate].x + otherX;
+                                    partial.weighted[(lane * 4 + coordinate) * 2 + 1] = totals[ri][coordinate].y + otherY;
+                                }
+                            }
+                        }
+                        if (lane == 0)
+                        {
+                            const int fullStrides = tot / (Parts * 64);
+                            const int rem = tot - fullStrides * (Parts * 64);
+                            const int consumedTokens = fullStrides * 64 + max(0, min(64, rem - first));
+                            partial.maximum = maximum[ri];
+                            partial.denominator = denominator[ri];
+                            partial.key_elements = firstConsumer ? consumedTokens * 256 : 0;
+                            partial.value_elements = firstConsumer ? consumedTokens * 256 : 0;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // General sparse path (e.g. contexts > 2048 where selected lists diverge across rows):
+    // process each live row sequentially within the CTA with exact sparse addressing.
+    for (int ri = 0; ri < BQ; ++ri)
+    {
+        const int row = r0 + ri;
+        if (row >= r.live_rows) break;
+        const int total = totals_cnt[ri];
+        if (first >= total)
+        {
+            if (owned && lane == 0)
+            {
+                auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                partial.maximum = -INFINITY;
+                partial.denominator = 0.0f;
+                partial.key_elements = partial.value_elements = 0;
+            }
+            continue;
+        }
+        int origin = 0, capacity = 0;
+        require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+#pragma unroll
+        for (int part = 0; part < 2; ++part)
+        {
+            const int pair = lane + part * 64;
+            half2 q = __float2half2_rn(0.0f);
+            if (owned)
+            {
+                const auto* source = p.query + (std::size_t(row) * p.query_heads + head) * 256 + pair * 2;
+                q = __floats2half2_rn(source[0] * 0.0625f, source[1] * 0.0625f);
+            }
+            queries[0][wave][pair] = q;
+        }
+        float maximum = -INFINITY, denominator = 0.0f;
+        float2 totals[4]{};
+        int consumed = 0;
+        const auto* keyHeadBaseS = static_cast<const std::byte*>(p.kv.keys.data) +
+                                   std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+        const std::size_t keyTokStrideS = p.kv.keys.token_stride_bytes;
+        const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
+        for (int begin = first; begin < total; begin += Parts * 64)
+        {
+            const int count = min(64, total - begin);
+            if (lane < count)
+            {
+                const int logical = indices[begin + lane];
+                require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
+                    (begin + lane == 0 || logical > indices[begin + lane - 1]));
+            }
+            for (int idx = int(threadIdx.x); idx < count * 16; idx += Threads)
+            {
+                const int tok = idx >> 4;
+                const int vec = idx & 15;
+                const int phys = detail::physicalRow(indices[begin + tok], origin, capacity);
+                *reinterpret_cast<uint4*>(&tile[tok * K_STRIDE + vec * 4]) =
+                    *reinterpret_cast<const uint4*>(keyHeadBaseS + std::size_t(phys) * keyTokStrideS + vec * 16);
+            }
+            __syncthreads();
+            float score = 0.0f;
+            if (owned)
+            {
+#pragma unroll 16
+                for (int pair = 0; pair < 64; ++pair)
+                    score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, queries[0][wave][pair]),
+                        __builtin_bit_cast(NativePair, tile[lane * K_STRIDE + pair]), score, false);
+            }
+            __syncthreads();
+            for (int idx = int(threadIdx.x); idx < count * 16; idx += Threads)
+            {
+                const int tok = idx >> 4;
+                const int vec = idx & 15;
+                const int phys = detail::physicalRow(indices[begin + tok], origin, capacity);
+                *reinterpret_cast<uint4*>(&tile[tok * K_STRIDE + vec * 4]) =
+                    *reinterpret_cast<const uint4*>(keyHeadBaseS + std::size_t(phys) * keyTokStrideS + 256 + vec * 16);
+            }
+            __syncthreads();
+            float tileMaximum = 0.0f, tileDenominator = 0.0f;
+            if (owned)
+            {
+#pragma unroll 16
+                for (int pair = 0; pair < 64; ++pair)
+                    score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, queries[0][wave][pair + 64]),
+                        __builtin_bit_cast(NativePair, tile[lane * K_STRIDE + pair]), score, false);
+                if (lane >= count) score = -INFINITY;
+                tileMaximum = score;
+#pragma unroll
+                for (int distance = 32; distance; distance /= 2)
+                    tileMaximum = fmaxf(tileMaximum, __shfl_xor(tileMaximum, distance, 64));
+                const float exponential = lane < count ? expf(score - tileMaximum) : 0.0f;
+                probabilities[0][wave][lane] = __float2half_rn(exponential * 0x1p-7f);
+                tileDenominator = exponential;
+#pragma unroll
+                for (int distance = 32; distance; distance /= 2)
+                    tileDenominator += __shfl_xor(tileDenominator, distance, 64);
+                tileDenominator *= 0x1p-7f;
+            }
+            __syncthreads();
+            half2 weighted[4];
+            if (owned)
+            {
+#pragma unroll
+                for (auto& value : weighted) value = __float2half2_rn(0.0f);
+            }
+#pragma unroll
+            for (int chunk = 0; chunk < 2; ++chunk)
+            {
+                loadSparseHalfValues<1, false, Threads>(p, indices + begin + min(chunk * 32, count),
+                    max(0, min(32, count - chunk * 32)), begin + min(chunk * 32, count),
+                    false, kvHead, origin, capacity, tile);
+                __syncthreads();
+                if (owned)
+                    accumulateSparseHalfValues<false>(probabilities[0][wave], tile, chunk, lane, count, weighted);
+                __syncthreads();
+            }
+            if (owned)
+            {
+                const float nextMaximum = fmaxf(maximum, tileMaximum);
+                const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
+#pragma unroll
+                for (int coordinate = 0; coordinate < 4; ++coordinate)
+                {
+                    const float2 value = __half22float2(weighted[coordinate]);
+                    totals[coordinate].x = fmaf(totals[coordinate].x, scales.previous, value.x * scales.tile);
+                    totals[coordinate].y = fmaf(totals[coordinate].y, scales.previous, value.y * scales.tile);
+                }
+                denominator = fmaf(denominator, scales.previous, tileDenominator * scales.tile);
+                maximum = nextMaximum;
+                consumed += count;
+            }
+        }
+        if (owned)
+        {
+            if constexpr (DirectOutput)
+            {
+                require(isfinite(denominator) && denominator > 0.0f);
+                const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + head) * 256;
+                float *outRow = p.output + rowHeadOff;
+                const float *gateRow = p.gate ? (p.gate + rowHeadOff) : nullptr;
+#pragma unroll
+                for (int coordinate = 0; coordinate < 4; ++coordinate)
+                {
+                    const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
+                    const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
+                    if (lane < 32)
+                    {
+                        const int d0 = (lane * 4 + coordinate) * 2;
+                        float v0 = (totals[coordinate].x + otherX) / denominator;
+                        float v1 = (totals[coordinate].y + otherY) / denominator;
+                        if (gateRow)
+                        {
+                            v0 *= 1.0f / (1.0f + expf(-gateRow[d0]));
+                            v1 *= 1.0f / (1.0f + expf(-gateRow[d0 + 1]));
+                        }
+                        outRow[d0] = v0;
+                        outRow[d0 + 1] = v1;
+                    }
+                }
+            }
+            else
+            {
+#pragma unroll
+                for (int coordinate = 0; coordinate < 4; ++coordinate)
+                {
+                    const float otherX = __shfl_xor(totals[coordinate].x, 32, 64);
+                    const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
+                    if (lane < 32)
+                    {
+                        auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                        partial.weighted[(lane * 4 + coordinate) * 2] = totals[coordinate].x + otherX;
+                        partial.weighted[(lane * 4 + coordinate) * 2 + 1] = totals[coordinate].y + otherY;
+                    }
+                }
+                if (lane == 0)
+                {
+                    auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                    partial.maximum = maximum;
+                    partial.denominator = denominator;
+                    partial.key_elements = firstConsumer ? consumed * 256 : 0;
+                    partial.value_elements = firstConsumer ? consumed * 256 : 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
 } // namespace llaminar2::qwen4exp::rocm_sparse_detail

@@ -17,6 +17,7 @@
 #include "../../../backends/DeviceId.h"
 #include "../graph/ComputeGraph.h"
 #include "../graph/GraphCaptureGuard.h"
+#include "../graph/StageTimeline.h"
 #include "../../compute_stages/IComputeStage.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 
@@ -138,6 +139,8 @@ namespace llaminar2
     {
         PrefillGraphCacheKey key;
         PrefillGraphPhase phase = PrefillGraphPhase::Cold;
+        /// Retained diagnostic per-stage timing events recorded into `capture` (declared first so `capture` retires first).
+        std::unique_ptr<StageTimeline> captured_stage_timeline;
         std::unique_ptr<IGPUGraphCapture> capture; ///< GPU graph object
         size_t node_count = 0;                     ///< Nodes in captured graph
         uint64_t capture_timestamp_ns = 0;         ///< When capture completed
@@ -246,7 +249,11 @@ namespace llaminar2
             IWorkerGPUContext *gpu_ctx,
             void *stream,
             const std::function<bool()> &record_graph_body,
-            GraphCaptureDependencyLedger *dependency_ledger = nullptr);
+            GraphCaptureDependencyLedger *dependency_ledger = nullptr,
+            std::unique_ptr<StageTimeline> captured_stage_timeline = nullptr);
+
+        /// Return retained diagnostic captured-graph stage timeline for a ready entry, or nullptr.
+        StageTimeline *capturedStageTimeline(const PrefillGraphCacheKey &key);
 
         /// Launch (replay) the cached graph.
         /// Returns false if not Ready or launch fails.

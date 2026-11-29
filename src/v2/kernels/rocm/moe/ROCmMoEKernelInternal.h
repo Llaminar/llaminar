@@ -645,13 +645,27 @@ extern "C"
         const float *hidden, const void *gate_weights_fp16, float *logits,
         int seq_len, int d_model, int num_experts,
         int device_idx, void *stream,
-        const int *device_effective_seq_len = nullptr);
+        const int *device_effective_seq_len = nullptr,
+        float *logits_partials = nullptr,
+        size_t logits_partials_floats = 0);
+
+    bool hipMoE_gate_logits_fp16_splitk_fused_softmax_topk_rows(
+        const float *hidden, const void *gate_weights_fp16,
+        float *logits_partials, size_t logits_partials_floats,
+        float *expert_indices, float *expert_weights,
+        int seq_len, int d_model, int num_experts, int top_k,
+        bool normalize_weights, int device_idx, void *stream,
+        const int *device_effective_seq_len = nullptr,
+        void *hidden_fp16_scratch = nullptr,
+        size_t hidden_fp16_scratch_bytes = 0);
 
     bool hipMoE_gate_logits_fp16_decode_equivalent_rows_with_policy(
         const float *hidden, const void *gate_weights_fp16, float *logits,
         int seq_len, int d_model, int num_experts,
         int device_idx, void *stream,
-        const int *device_effective_seq_len, bool qualified_default);
+        const int *device_effective_seq_len, bool qualified_default,
+        float *logits_partials = nullptr,
+        size_t logits_partials_floats = 0);
 
     bool hipMoE_gate_logits_bf16_decode_equivalent_rows(
         const float *hidden, const void *gate_weights_bf16, float *logits,

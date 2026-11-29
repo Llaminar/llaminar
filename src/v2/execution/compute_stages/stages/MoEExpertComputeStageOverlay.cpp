@@ -3,6 +3,9 @@
  * @brief MoEExpertComputeStage workspace binding, sparse overlay invocation, and auxiliary stage execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#endif
 
 namespace llaminar2
 {
@@ -80,6 +83,16 @@ namespace llaminar2
                 scratch_gate_->shape()[0],
                 scratch_up_->shape()[0]));
         }
+        else if (!scratch_gate_ && !scratch_up_ &&
+                 params_.device_id.is_rocm() && params_.seq_len >= 32 &&
+                 params_.phase == MoEOverlayServicePhaseHint::Prefill &&
+                 !params_.force_grouped_verifier_prefill_for_decode &&
+                 !params_.force_decode_equivalent_verifier_prefill)
+        {
+            // Fused ROCm dual-Q8 SwiGLU+Down prefill uses GemmWorkspaceBuffers exclusively
+            // and never touches MOE_GATE_SCRATCH/MOE_UP_SCRATCH, enabling side-lane overlap.
+            scratch_seq_len_ = params_.seq_len;
+        }
     }
 
     uint64_t SharedExpertFFNStage::graphCaptureVariantSignature() const
@@ -119,6 +132,15 @@ namespace llaminar2
         int rows,
         int intermediate) const
     {
+        if (!scratch_gate_ && !scratch_up_ &&
+            params_.device_id.is_rocm() && rows >= 32 &&
+            params_.phase == MoEOverlayServicePhaseHint::Prefill &&
+            !shouldUseDecodeEquivalentVerifierPrefill() &&
+            !shouldUseGroupedVerifierPrefillRoute() &&
+            !shouldUseGroupedDecodeRoute())
+        {
+            return true;
+        }
         if (!scratch_gate_ || !scratch_up_)
         {
             LOG_ERROR(
@@ -796,6 +818,44 @@ namespace llaminar2
             gpuExecution().publish(params_.output);
             return true;
         }
+
+        // Ordinary prefill: honor the device-resident live prefix on padded buckets.
+        std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+        if (params_.device_id.is_gpu() && params_.active_row_count_device && seq_len > 1)
+        {
+            prefill_live_rows_scope.emplace(
+                DeviceRowRange::deviceCounted(seq_len, params_.active_row_count_device));
+        }
+
+#ifdef HAVE_ROCM
+        if (params_.device_id.is_rocm() && seq_len >= 32)
+        {
+            auto *gate_rocm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(cached_gate_gemm_);
+            auto *up_rocm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(cached_up_gemm_);
+            auto *down_rocm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(cached_down_gemm_);
+            if (gate_rocm && up_rocm && down_rocm)
+            {
+                bool fused_dual_executed = false;
+                if (!down_rocm->try_multiply_dual_q8_swiglu_down(
+                        params_.input, gate_rocm, up_rocm, params_.output,
+                        seq_len, d_model, intermediate, getWorkspace(), fused_dual_executed))
+                {
+                    LOG_ERROR("[SharedExpertFFNStage] Fused ROCm dual Q8 SwiGLU/down path failed");
+                    return false;
+                }
+                if (fused_dual_executed)
+                {
+                    gpuExecution().publish(params_.output);
+                    return true;
+                }
+            }
+        }
+        if (!scratch_gate_ || !scratch_up_)
+        {
+            LOG_ERROR("[SharedExpertFFNStage] Scratchless concurrent dual-Q8 ROCm prefill was declared but not admitted");
+            return false;
+        }
+#endif
 
         // Gate+Up projections via fused multi-projection (quantizes input once)
         std::vector<ITensorGemm::TensorProjectionDesc> projections = {

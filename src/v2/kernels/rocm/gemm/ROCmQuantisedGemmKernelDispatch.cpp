@@ -769,8 +769,13 @@ namespace llaminar2
                 if (impl_->has_native_quantised && alpha == 1.0f && beta == 0.0f)
                 {
                     const uint8_t cb_id = impl_->native_quantised_codebook_id;
+                    float *d_gsk_partials = (!output_needs_copyout && impl_->d_C_fp32 && d_prefill_output != impl_->d_C_fp32)
+                        ? impl_->d_C_fp32 : nullptr;
+                    const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                        ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                    const int *d_live_rows = activePrefillLiveRowsPtr(m);
                     {
-                        if (rocmGemm_native_quantised_fp32_with_policy(
+                        if (rocmGemm_native_quantised_fp32_with_policy_ex(
                                 d_A_int8,
                                 impl_->d_weights_native_quantised,
                                 impl_->d_weights_native_scales,
@@ -784,7 +789,8 @@ namespace llaminar2
                                 requireNativeQuantisedArithmeticPolicyCodebook(
                                     cb_id,
                                     impl_->native_source_identity),
-                                rocm_device_id_, gpu_stream_))
+                                rocm_device_id_, gpu_stream_,
+                                d_gsk_partials, gsk_partials_bytes, d_live_rows))
                         {
                             LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] "
                                       "NativeQuantised GEMM succeeded (M="
@@ -1054,18 +1060,27 @@ namespace llaminar2
                 const bool needs_block_sums =
                     g_rocm_native_quantised_decode_equivalent_scope &&
                     all_projections_native_quantised && (m >= 2 || countedVerifierRows(m)) && (k % 32) == 0;
-                const bool quant_ok = needs_block_sums
-                    ? rocmQuantGemm_quantizeActivationsBlockwiseWithSumsScoped(
-                          const_cast<float *>(d_input),
-                          impl_->d_A_int8,
-                          impl_->d_scales_A_blockwise,
-                          impl_->d_sums_A_blockwise,
-                          m, k, rocm_device_id_, gpu_stream_)
-                    : rocmQuantGemm_quantizeActivationsBlockwiseScoped(
-                          const_cast<float *>(d_input),
-                          impl_->d_A_int8,
-                          impl_->d_scales_A_blockwise,
-                          m, k, rocm_device_id_, gpu_stream_);
+                const bool reuse_primary_q8 =
+                    !needs_block_sums &&
+                    (debugEnv().rocm.blockwise_quant_variant == 0 ||
+                     debugEnv().rocm.blockwise_quant_variant == 4) &&
+                    ROCmPreQuantizedPrimaryQ8Scope::matches(
+                        d_input, impl_->d_A_int8, impl_->d_scales_A_blockwise,
+                        m, k, rocm_device_id_, gpu_stream_);
+                const bool quant_ok = reuse_primary_q8
+                    ? true
+                    : (needs_block_sums
+                           ? rocmQuantGemm_quantizeActivationsBlockwiseWithSumsScoped(
+                                 const_cast<float *>(d_input),
+                                 impl_->d_A_int8,
+                                 impl_->d_scales_A_blockwise,
+                                 impl_->d_sums_A_blockwise,
+                                 m, k, rocm_device_id_, gpu_stream_)
+                           : rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                                 const_cast<float *>(d_input),
+                                 impl_->d_A_int8,
+                                 impl_->d_scales_A_blockwise,
+                                 m, k, rocm_device_id_, gpu_stream_));
                 if (!quant_ok)
                 {
                     LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Blockwise activation quantization failed");
@@ -1248,6 +1263,25 @@ namespace llaminar2
                         concurrent_eligible = false;
                         break;
                     }
+                    // Splitting TEMP_C_FP32 across streams at large M must not force extra GSK
+                    // row-chunks (e.g. SharedExpertFFN gate+up at M=512, N=160 fits 1 chunk
+                    // sequentially in 5.24 MB, whereas splitting to 2.62 MB doubles launches).
+                    const size_t total_temp_c_bytes_probe =
+                        (impl_->d_C_fp32 && workspace_)
+                            ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32)
+                            : 0;
+                    int max_proj_n = projections[0].n;
+                    for (size_t i = 1; i < projections.size(); ++i)
+                        max_proj_n = std::max(max_proj_n, projections[i].n);
+                    const size_t full_gsk_est =
+                        static_cast<size_t>(m) * static_cast<size_t>(max_proj_n) * 16u * sizeof(float);
+                    const bool splits_gsk_into_chunks =
+                        (m >= 192) &&
+                        (total_temp_c_bytes_probe > 0) &&
+                        (full_gsk_est <= total_temp_c_bytes_probe) &&
+                        (full_gsk_est * projections.size() > total_temp_c_bytes_probe);
+                    if (splits_gsk_into_chunks)
+                        concurrent_eligible = false;
                 }
 
                 if (concurrent_eligible)
@@ -1261,6 +1295,16 @@ namespace llaminar2
                     // Record event after quantization completes on main stream
                     (void)hipEventRecord(pool.quant_ready,
                                    static_cast<hipStream_t>(gpu_stream_));
+
+                    const int active_streams = std::min(num_proj, pool.count);
+                    const size_t total_temp_c_bytes =
+                        (impl_->d_C_fp32 && workspace_)
+                            ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32)
+                            : 0;
+                    const size_t per_stream_gsk_bytes =
+                        (active_streams > 0)
+                            ? ((total_temp_c_bytes / static_cast<size_t>(active_streams)) & ~size_t{255u})
+                            : 0;
 
                     for (int pi = 0; pi < num_proj; ++pi)
                     {
@@ -1357,6 +1401,13 @@ namespace llaminar2
                                                                     << ") M=" << m << " N=" << n << " K=" << k
                                                                     << " on stream " << stream_idx);
 
+                        float *stream_gsk_partials =
+                            (impl_->d_C_fp32 && per_stream_gsk_bytes >= 256u)
+                                ? reinterpret_cast<float *>(
+                                      reinterpret_cast<uint8_t *>(impl_->d_C_fp32) +
+                                      static_cast<size_t>(stream_idx) * per_stream_gsk_bytes)
+                                : nullptr;
+
                         bool proj_ok = rocm_kernel->tryPrefillNativeGemm(
                             impl_->d_A_int8,
                             d_output,
@@ -1368,7 +1419,9 @@ namespace llaminar2
                             1.0f, 0.0f,
                             "ConcurrentPrefill",
                             pool.streams[stream_idx],
-                            nullptr);
+                            nullptr,
+                            stream_gsk_partials,
+                            stream_gsk_partials ? per_stream_gsk_bytes : 0u);
 
                         if (!proj_ok)
                         {

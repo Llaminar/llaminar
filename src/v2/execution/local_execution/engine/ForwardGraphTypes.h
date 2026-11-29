@@ -866,8 +866,10 @@ namespace llaminar2
      */
     struct CachedGraphStream
     {
-        void *stream = nullptr;           ///< Backend stream handle (hipStream_t/cudaStream_t as void*)
-        IWorkerGPUContext *ctx = nullptr; ///< Context that created the stream (not owned)
+        void *stream = nullptr;              ///< Backend stream handle (hipStream_t/cudaStream_t as void*)
+        void *side_stream = nullptr;         ///< Optional persistent side-lane stream for concurrent graph capture
+        std::vector<void *> side_events;     ///< Persistent fork/join events for concurrent side-lane branches
+        IWorkerGPUContext *ctx = nullptr;    ///< Context that created the stream (not owned)
 
         CachedGraphStream() = default;
         ~CachedGraphStream() { reset(); }
@@ -876,9 +878,13 @@ namespace llaminar2
         CachedGraphStream &operator=(const CachedGraphStream &) = delete;
 
         CachedGraphStream(CachedGraphStream &&other) noexcept
-            : stream(other.stream), ctx(other.ctx)
+            : stream(other.stream),
+              side_stream(other.side_stream),
+              side_events(std::move(other.side_events)),
+              ctx(other.ctx)
         {
             other.stream = nullptr;
+            other.side_stream = nullptr;
             other.ctx = nullptr;
         }
 
@@ -888,8 +894,11 @@ namespace llaminar2
             {
                 reset();
                 stream = other.stream;
+                side_stream = other.side_stream;
+                side_events = std::move(other.side_events);
                 ctx = other.ctx;
                 other.stream = nullptr;
+                other.side_stream = nullptr;
                 other.ctx = nullptr;
             }
             return *this;
@@ -914,14 +923,51 @@ namespace llaminar2
             return true;
         }
 
-        /// @brief Destroy the owned stream, if any.
+        /// @brief Ensure a persistent side-lane stream and 2*branch_count fork/join events exist.
+        bool ensureSideLane(IWorkerGPUContext *new_ctx, size_t branch_count)
+        {
+            if (!ensure(new_ctx))
+                return false;
+            if (!side_stream)
+            {
+                side_stream = new_ctx->createStream();
+                if (!side_stream)
+                    return false;
+            }
+            const size_t required_events = branch_count * 2u;
+            while (side_events.size() < required_events)
+            {
+                void *ev = new_ctx->createEvent();
+                if (!ev)
+                    return false;
+                side_events.push_back(ev);
+            }
+            return true;
+        }
+
+        /// @brief Destroy the owned streams and side-lane events, if any.
         void reset()
         {
-            if (stream && ctx)
+            if (ctx)
             {
-                ctx->synchronizeStream(stream);
-                ctx->destroyStream(stream);
+                if (side_stream)
+                {
+                    ctx->synchronizeStream(side_stream);
+                    ctx->destroyStream(side_stream);
+                }
+                for (void *ev : side_events)
+                {
+                    if (ev)
+                        ctx->destroyEvent(ev);
+                }
+                if (stream)
+                {
+                    ctx->synchronizeStream(stream);
+                    ctx->destroyStream(stream);
+                }
             }
+            side_events.clear();
+            side_stream = nullptr;
             stream = nullptr;
             ctx = nullptr;
         }

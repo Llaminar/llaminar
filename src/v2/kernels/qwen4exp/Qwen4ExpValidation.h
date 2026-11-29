@@ -45,16 +45,17 @@ inline void validate(const BranchRMSNormArgs &a)
     require(std::isfinite(a.epsilon) && a.epsilon > 0 && a.input && a.gain && a.output && a.output != a.gain,
             "Qwen4Exp branch RMSNorm requires positive finite epsilon and complete distinct gain binding");
 }
-/** @brief Validate original fully-active M1 norm and distinct preadmitted consumer banks. */
+/** @brief Validate original norm (rows >= 1) and distinct preadmitted consumer SingleQ8 banks. */
 inline void validate(const BranchRMSNormSingleQ8Args& a) {
     validate(a.norm);
-    require(a.norm.extent.rows==1&&!a.norm.extent.liveRows&&a.norm.hidden%32==0&&a.codes&&a.scales,
-        "HC norm SingleQ8 requires original fully-active M1 with complete branch K32 blocks");
-    const auto values=std::size_t(4)*a.norm.hidden;
+    require(a.norm.extent.rows>=1&&a.norm.hidden%32==0&&a.codes&&a.scales,
+        "HC norm SingleQ8 requires positive rows with complete branch K32 blocks");
+    const auto values=static_cast<std::size_t>(a.norm.extent.rows)*4*a.norm.hidden;
     const std::array writes{Q8ResidualStorageSpan{a.norm.output,values*sizeof(float),alignof(float)},
         Q8ResidualStorageSpan{a.codes,values,16},Q8ResidualStorageSpan{a.scales,values/32*sizeof(float),alignof(float)}};
     const std::array reads{Q8ResidualStorageSpan{a.norm.input,a.norm.input==a.norm.output?0:values*sizeof(float),alignof(float)},
-        Q8ResidualStorageSpan{a.norm.gain,values*sizeof(float),alignof(float)}};
+        Q8ResidualStorageSpan{a.norm.gain,std::size_t(4)*a.norm.hidden*sizeof(float),alignof(float)},
+        Q8ResidualStorageSpan{a.norm.extent.liveRows,a.norm.extent.liveRows?sizeof(int):0,alignof(int)}};
     validateQ8ResidualStorage(writes,reads);
 }
 /** @brief Reject absent embedding expansion bindings. */
@@ -112,6 +113,37 @@ inline void validate(const ResidualWriteBranchRMSNormArgs &a)
             (!a.extent.liveRows || (disjoint(a.output,trunk,a.extent.liveRows,sizeof(int)) &&
                                    disjoint(a.normalized,trunk,a.extent.liveRows,sizeof(int)))),
             "Qwen4Exp fused write/branch norm requires distinct normalized bytes and exact residual alias only");
+}
+/** @brief Validate fused write+branch norm and distinct preadmitted consumer SingleQ8 banks. */
+inline void validate(const ResidualWriteBranchRMSNormSingleQ8Args &a)
+{
+    validate(a.writeNorm);
+    const auto &w = a.writeNorm;
+    require(w.extent.rows >= 1 && w.hidden % 32 == 0 && a.codes && a.scales,
+            "HC write+branch norm SingleQ8 requires positive rows with complete branch K32 blocks");
+    const auto values = static_cast<std::size_t>(w.extent.rows) * 4 * w.hidden;
+    const auto blockBytes = static_cast<std::size_t>(w.extent.rows) * w.hidden * sizeof(float);
+    const auto logitBytes = static_cast<std::size_t>(w.extent.rows) * 4 * sizeof(float);
+    const auto gainBytes = static_cast<std::size_t>(4) * w.hidden * sizeof(float);
+    const bool hasInject = (a.injectWeight != nullptr || a.injectOutput != nullptr || a.injectPartials != nullptr);
+    require(!hasInject || (a.injectWeight != nullptr && a.injectOutput != nullptr && a.injectPartials != nullptr),
+            "HC write+branch norm SingleQ8 fused injection requires weight, output and partials scratch");
+    const auto partialsBytes = static_cast<std::size_t>(w.extent.rows) * 16 * sizeof(float);
+    const std::array writes{
+        Q8ResidualStorageSpan{w.output, values * sizeof(float), alignof(float)},
+        Q8ResidualStorageSpan{w.normalized, values * sizeof(float), alignof(float)},
+        Q8ResidualStorageSpan{a.codes, values, 16},
+        Q8ResidualStorageSpan{a.scales, values / 32 * sizeof(float), alignof(float)},
+        Q8ResidualStorageSpan{a.injectOutput, hasInject ? logitBytes : 0, alignof(float)},
+        Q8ResidualStorageSpan{a.injectPartials, hasInject ? partialsBytes : 0, alignof(float)}};
+    const std::array reads{
+        Q8ResidualStorageSpan{w.residual, w.residual == w.output ? 0 : values * sizeof(float), alignof(float)},
+        Q8ResidualStorageSpan{w.block, blockBytes, alignof(float)},
+        Q8ResidualStorageSpan{w.gateLogits, (hasInject && a.injectOutput == w.gateLogits) ? 0 : logitBytes, alignof(float)},
+        Q8ResidualStorageSpan{w.gain, gainBytes, alignof(float)},
+        Q8ResidualStorageSpan{a.injectWeight, hasInject ? static_cast<std::size_t>(4) * 4 * w.hidden * sizeof(float) : 0, alignof(float)},
+        Q8ResidualStorageSpan{w.extent.liveRows, w.extent.liveRows ? sizeof(int) : 0, alignof(int)}};
+    validateQ8ResidualStorage(writes, reads);
 }
 /** @brief Reject malformed hash policies before entering captured execution. */
 inline void validate(const NgramHashArgs &a)

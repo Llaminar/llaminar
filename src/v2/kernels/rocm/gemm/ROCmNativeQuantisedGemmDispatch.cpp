@@ -78,6 +78,41 @@ constexpr ROCmNativeQuantisedGemmShardFn shardForCodebook(uint8_t codebook_id)
     }
 }
 
+constexpr ROCmNativeQuantisedGemmShardExFn shardExForCodebook(uint8_t codebook_id)
+{
+    switch (codebook_id)
+    {
+    case 0:
+    case 4:
+    case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+        return rocmGemm_native_quantised_fp32_shard_ex_0;
+    case 5:
+    case 6:
+        return rocmGemm_native_quantised_fp32_shard_ex_1;
+    case 7:
+    case 8:
+        return rocmGemm_native_quantised_fp32_shard_ex_2;
+    case 9:
+    case 10:
+        return rocmGemm_native_quantised_fp32_shard_ex_3;
+    case 11:
+    case 12:
+        return rocmGemm_native_quantised_fp32_shard_ex_4;
+    case 13:
+    case 14:
+        return rocmGemm_native_quantised_fp32_shard_ex_5;
+    case 15:
+    case 16:
+        return rocmGemm_native_quantised_fp32_shard_ex_6;
+    case 17:
+    case 19:
+    case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+        return rocmGemm_native_quantised_fp32_shard_ex_7;
+    default:
+        return nullptr;
+    }
+}
+
 /** @brief Preserve legacy policy semantics for a self-describing decoder. */
 constexpr uint8_t defaultArithmeticPolicyCodebook(uint8_t codebook_id)
 {
@@ -161,13 +196,9 @@ bool llaminar2::rocm::inspectVNNIPrefillLaunch(
 }
 
 /**
- * @brief Dispatch prefill with separate physical and arithmetic identities.
- *
- * The physical codebook selects a shard and decoder. The arithmetic policy
- * codebook is forwarded unchanged so that every cooperative row reproduces
- * the source format's serial-M1 split tree after cross-tier normalization.
+ * @brief Dispatch prefill with optional workspace split-K scratch and device live-row prefix.
  */
-extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
+extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
     const int8_t *d_A_int8,
     const uint8_t *d_payload,
     const void *d_block_scales,
@@ -182,9 +213,12 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
     uint8_t codebook_id,
     uint8_t arithmetic_policy_codebook_id,
     int device_id,
-    void *stream)
+    void *stream,
+    float *d_gsk_partials,
+    size_t gsk_partials_bytes,
+    const int *d_live_rows)
 {
-    const ROCmNativeQuantisedGemmShardFn shard = shardForCodebook(codebook_id);
+    const ROCmNativeQuantisedGemmShardExFn shard = shardExForCodebook(codebook_id);
     if (!shard)
     {
         std::fprintf(
@@ -212,7 +246,10 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
         codebook_id,
         arithmetic_policy_codebook_id,
         device_id,
-        stream);
+        stream,
+        d_gsk_partials,
+        gsk_partials_bytes,
+        d_live_rows);
 
     if (launched &&
         llaminar2::PerfStatsCollector::isDomainEnabled("kernel"))
@@ -244,6 +281,30 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
                 {"dynamic_shared_memory_bytes", std::to_string(observed->dynamic_shared_memory_bytes)}});
     }
     return launched;
+}
+
+extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
+    const int8_t *d_A_int8,
+    const uint8_t *d_payload,
+    const void *d_block_scales,
+    const void *d_block_mins,
+    const void *d_block_emins,
+    float *d_output,
+    const float *d_scales_A,
+    const float *d_scales_A_blockwise,
+    int M,
+    int N,
+    int K,
+    uint8_t codebook_id,
+    uint8_t arithmetic_policy_codebook_id,
+    int device_id,
+    void *stream)
+{
+    return rocmGemm_native_quantised_fp32_with_policy_ex(
+        d_A_int8, d_payload, d_block_scales, d_block_mins, d_block_emins,
+        d_output, d_scales_A, d_scales_A_blockwise, M, N, K,
+        codebook_id, arithmetic_policy_codebook_id, device_id, stream,
+        nullptr, 0, nullptr);
 }
 
 /** @brief Dispatch self-describing prefill through the explicit policy ABI. */

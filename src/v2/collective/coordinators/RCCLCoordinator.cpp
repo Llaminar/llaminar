@@ -806,24 +806,90 @@ namespace llaminar2
             LOG_TRACE("[RCCLCoordinator] Created stream and event for device " << device_ordinals_[i]);
         }
 
-        // Step 2: Initialize RCCL communicators using rcclCommInitAll.
-        // This is the correct API for single-process multi-GPU initialization.
-        // The GroupStart/CommInitRank/GroupEnd pattern has a shared memory race
-        // condition in RCCL's topology exchange layer that causes failures with
-        // >=4 GPUs (threads race to attach to /dev/shm segments before they exist).
-        std::vector<rccl::ncclComm_t> rccl_comms(num_devices_);
-        rccl::ncclResult_t r = rccl::ncclCommInitAll(rccl_comms.data(), num_devices_, device_ordinals_.data());
-        if (r != rccl::ncclSuccess)
+        // Step 2: Initialize RCCL communicators.
+        // On >=4-GPU local ROCm cliques, initialize concurrently with one host
+        // thread per rank (matching NCCLCoordinator) and an explicit 8..32 CTA
+        // channel budget via ncclCommInitRankConfig so multi-GPU PCIe collectives
+        // saturate available wire bandwidth (~16 -> 22.5 GB/s on 4xMI50).
+        // Smaller cliques retain ncclCommInitAll.
+        std::vector<rccl::ncclComm_t> rccl_comms(num_devices_, nullptr);
+        if (num_devices_ >= 4 && rccl::isCommInitRankConfigAvailable())
         {
-            last_error_ = std::string("rcclCommInitAll failed: ") + rccl::ncclGetErrorString(r);
-            LOG_ERROR("[RCCLCoordinator] " << last_error_);
-            cleanupOnThread();
-            return;
+            constexpr int kMinChannelCTAs = 8;
+            constexpr int kMaxChannelCTAs = 32;
+            rccl::ncclUniqueId unique_id{};
+            rccl::ncclResult_t uid_res = rccl::ncclGetUniqueId(&unique_id);
+            if (uid_res != rccl::ncclSuccess)
+            {
+                last_error_ = std::string("rcclGetUniqueId failed: ") + rccl::ncclGetErrorString(uid_res);
+                LOG_ERROR("[RCCLCoordinator] " << last_error_);
+                cleanupOnThread();
+                return;
+            }
+            std::vector<rccl::ncclResult_t> init_results(num_devices_, rccl::ncclInternalError);
+            std::vector<std::string> hip_errors(num_devices_);
+            std::vector<std::thread> init_threads;
+            init_threads.reserve(num_devices_);
+            for (int i = 0; i < num_devices_; ++i)
+            {
+                init_threads.emplace_back([&, i]() {
+                    const hipError_t dev_err = selectHipDevice(device_ordinals_[i]);
+                    if (dev_err != hipSuccess)
+                    {
+                        hip_errors[i] = hipGetErrorString(dev_err);
+                        return;
+                    }
+                    rccl::ncclComm_t comm = nullptr;
+                    init_results[i] = rccl::ncclCommInitRankWithChannelBudget(
+                        &comm, num_devices_, unique_id, i, kMinChannelCTAs, kMaxChannelCTAs);
+                    if (init_results[i] == rccl::ncclSuccess)
+                        rccl_comms[i] = comm;
+                });
+            }
+            for (std::thread &thread : init_threads)
+                thread.join();
+            for (int i = 0; i < num_devices_; ++i)
+            {
+                if (rccl_comms[i] != nullptr)
+                    comms_[i] = static_cast<void *>(rccl_comms[i]);
+            }
+            for (int i = 0; i < num_devices_; ++i)
+            {
+                if (!hip_errors[i].empty())
+                {
+                    last_error_ = "hipSetDevice failed for RCCL rank " +
+                                  std::to_string(i) + ": " + hip_errors[i];
+                    LOG_ERROR("[RCCLCoordinator] " << last_error_);
+                    cleanupOnThread();
+                    return;
+                }
+                if (init_results[i] != rccl::ncclSuccess)
+                {
+                    last_error_ = "rcclCommInitRankConfig failed for RCCL rank " +
+                                  std::to_string(i) + ": " + rccl::ncclGetErrorString(init_results[i]);
+                    LOG_ERROR("[RCCLCoordinator] " << last_error_);
+                    cleanupOnThread();
+                    return;
+                }
+                LOG_TRACE("[RCCLCoordinator] Initialized RCCL comm (minCTAs=8, maxCTAs=32) for device "
+                          << device_ordinals_[i]);
+            }
         }
-        for (int i = 0; i < num_devices_; ++i)
+        else
         {
-            comms_[i] = static_cast<void *>(rccl_comms[i]);
-            LOG_TRACE("[RCCLCoordinator] Initialized RCCL comm for device " << device_ordinals_[i]);
+            rccl::ncclResult_t r = rccl::ncclCommInitAll(rccl_comms.data(), num_devices_, device_ordinals_.data());
+            if (r != rccl::ncclSuccess)
+            {
+                last_error_ = std::string("rcclCommInitAll failed: ") + rccl::ncclGetErrorString(r);
+                LOG_ERROR("[RCCLCoordinator] " << last_error_);
+                cleanupOnThread();
+                return;
+            }
+            for (int i = 0; i < num_devices_; ++i)
+            {
+                comms_[i] = static_cast<void *>(rccl_comms[i]);
+                LOG_TRACE("[RCCLCoordinator] Initialized RCCL comm for device " << device_ordinals_[i]);
+            }
         }
 
         if (rank_ordered_push_selected_)
@@ -1251,9 +1317,9 @@ namespace llaminar2
             last_error_ = "ROCm peer-push resources not ready for fused FP32-via-FP16 allreduce";
             return false;
         }
-        if (count == 0 || count > rankOrderedPushMaxElements)
+        if (count == 0)
         {
-            last_error_ = "Fused FP32-via-FP16 peer-push count out of admitted range";
+            last_error_ = "Fused FP32-via-FP16 peer-push count must be positive";
             return false;
         }
         const bool use_rows = !live_rows.empty();

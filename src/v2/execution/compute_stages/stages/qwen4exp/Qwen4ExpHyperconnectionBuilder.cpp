@@ -163,6 +163,14 @@ std::unique_ptr<IComputeStage> projection(const Qwen4ExpHyperconnectionContext &
             "Qwen4Exp mixer GEMM views require zero byte offsets or prebuilt typed TensorSlice views");
     require(weight.ref().device==c.device,"Qwen4Exp mixer projection belongs to another participant");
     weight.requireGeometry(n,k);
+    std::optional<DeviceRowRange> prefill_rows;
+    if(c.device.is_gpu()&&c.rows.capacity>1&&c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
+       !c.projectionRows&&c.rows.liveRows)
+    {
+        if(const auto* native=std::get_if<Qwen4ExpNativeIntInput>(&c.rows.liveRows->value);
+           native&&native->owner==c.device&&native->data&&native->capacity==1)
+            prefill_rows=DeviceRowRange::deviceCounted(c.rows.capacity,native->data);
+    }
     return std::make_unique<GEMMStage>(GEMMStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.A=input.tensor,.B=weight.tensor(),.C=output.tensor,
         .hc_down_output=std::move(hc_output),
@@ -171,7 +179,9 @@ std::unique_ptr<IComputeStage> projection(const Qwen4ExpHyperconnectionContext &
         .a_buffer_id=input.buffer,.c_buffer_id=output.buffer,
         .force_decode_equivalent_verifier_prefill=c.arithmetic==Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier,
         .verifier_row_range=precision==QuantizedActivationOperandPrecision::TwoTermQ8 && c.upProjectionRows
-            ? c.upProjectionRows : c.projectionRows,.prepared_ref=weight.ref(),.prepared_store=&weight.store(),
+            ? c.upProjectionRows : c.projectionRows,
+        .prefill_live_rows=prefill_rows,
+        .prepared_ref=weight.ref(),.prepared_store=&weight.store(),
         .quantized_operand_precision=precision});
 }
 /** @brief Compare complete original primitive row ownership without reading live counts. */
@@ -216,12 +226,18 @@ std::vector<PendingNode> readNodes(const Qwen4ExpHyperconnectionContext &c,
     require(normQ8||c.branchNormExecution==Qwen4ExpHCBranchNormExecution::Staged,"Unknown HC branch-norm publication policy");
     std::shared_ptr<HCBranchNormSingleQ8Publication> normPublication;
     if(normQ8) {
-        require(c.device.is_gpu()&&c.rows.capacity==1&&!c.rows.liveRows&&c.hidden%32==0&&
+        const bool m1_valid = c.device.is_gpu()&&c.rows.capacity==1&&!c.rows.liveRows;
+        const bool prefill_rocm_valid = c.device.is_rocm()&&c.rows.capacity>1;
+        const Qwen4ExpNativeIntInput *liveNative = c.rows.liveRows
+            ? std::get_if<Qwen4ExpNativeIntInput>(&c.rows.liveRows->value) : nullptr;
+        require((m1_valid||prefill_rocm_valid)&&c.hidden%32==0&&
+            (!c.rows.liveRows||(liveNative&&liveNative->owner==c.device&&liveNative->data&&liveNative->capacity==1))&&
             c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!c.projectionRows&&
             b.trunk.byteOffset==0&&b.normalized.byteOffset==0,
-            "HC norm SingleQ8 candidate requires exact fully-active ordinary GPU M1 source rows");
+            "HC norm SingleQ8 candidate requires exact ordinary GPU source rows");
         normPublication=std::make_shared<HCBranchNormSingleQ8Publication>(c.device,c.hidden,c.epsilon,
-            *b.trunk.tensor,*w.norm.tensor,*b.normalized.tensor,*b.down.tensor);
+            *b.trunk.tensor,*w.norm.tensor,*b.normalized.tensor,*b.down.tensor,
+            c.rows.capacity,liveNative?liveNative->data:nullptr);
     }
     const bool shortRead=c.readExecution==Qwen4ExpHCReadExecution::ProducerGridShortK;
     if((c.readExecution==Qwen4ExpHCReadExecution::PersistentOriginalPhases||c.readExecution==Qwen4ExpHCReadExecution::CTAOwnedOriginalTail)) {
@@ -237,12 +253,14 @@ std::vector<PendingNode> readNodes(const Qwen4ExpHyperconnectionContext &c,
     if(shortRead) {
         DeviceNativeQuantisedMatrixDesc source;
         auto* engine=w.up.store().gemmKernel(w.up.ref());
-        require(c.device.is_gpu()&&c.rows.capacity==1&&c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
+        const bool validRows = (c.rows.capacity==1) ||
+            (c.device.is_rocm() && c.rows.capacity>1 && c.rows.capacity<=128 && (c.hidden%2)==0);
+        require(c.device.is_gpu()&&validRows&&c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
             up_arithmetic==Qwen4ExpHCUpArithmetic::QuantizedTwoTermQ8&&
             c.lowRank>=64&&c.lowRank<=512&&4*c.hidden>=4*c.lowRank&&
             b.normalized.byteOffset==0&&b.mixed.byteOffset==0&&engine&&
             engine->inspectPreparedNativeQuantisedMatrixDesc(source)&&source.codebook_id==19,
-            "HC producer-grid read requires the original prepared GPU ordinary M1 signed-Q8 short-K region");
+            "HC producer-grid read requires the original prepared GPU ordinary signed-Q8 short-K region");
     }
     const bool downPublish=c.downPublication==Qwen4ExpHCDownPublication::ReducerEpilogue;
     require(c.downPublication==Qwen4ExpHCDownPublication::Staged||downPublish,"Unknown HC down publication policy");
@@ -415,6 +433,45 @@ std::string Qwen4ExpHyperconnectionBuilder::appendWrite(ComputeGraph &graph,Bloc
     nodes.push_back({write,std::make_unique<Stage>(Stage::Params{.device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows,
         .operation=Stage::ResidualWrite{c.hidden,read.buffers_.trunk,b.block,b.injectionLogits,b.outputTrunk}}),writeDependencies});
     install(graph,std::move(nodes),c.device);
+#ifdef HAVE_ROCM
+    // Overlap the 4x(4*hidden) FP32 W_inject GEMM (~56 us) on the concurrent
+    // side lane against the PCIe-bound TP AllReduce (~181 us) producing the
+    // block output, rather than putting it on the primary critical path.
+    if (c.device.is_rocm() && c.rows.capacity > 1 &&
+        c.arithmetic == Qwen4ExpProjectionArithmetic::Ordinary &&
+        c.readExecution != Qwen4ExpHCReadExecution::PersistentOriginalPhases &&
+        c.readExecution != Qwen4ExpHCReadExecution::CTAOwnedOriginalTail &&
+        dependencies.size() == 1)
+    {
+        const auto *arNode = graph.getNode(dependencies.front());
+        if (arNode && arNode->stage &&
+            arNode->stage->type() == ComputeStageType::ALLREDUCE &&
+            arNode->dependencies.size() == 1)
+        {
+            const std::string &forkNode = arNode->dependencies.front();
+            const auto *fNode = graph.getNode(forkNode);
+            bool collides = (!fNode || forkNode == inject || forkNode == write);
+            for (const auto &br : graph.concurrentSideBranches())
+            {
+                if (br.fork_node == forkNode || br.producer_node == forkNode ||
+                    br.producer_node == inject || br.join_node == write)
+                {
+                    collides = true;
+                    break;
+                }
+            }
+            if (!collides)
+            {
+                graph.addDependency(inject, forkNode);
+                graph.addConcurrentSideBranch({
+                    .fork_node = forkNode,
+                    .producer_node = inject,
+                    .join_node = write,
+                });
+            }
+        }
+    }
+#endif
     if((c.readExecution==Qwen4ExpHCReadExecution::PersistentOriginalPhases||c.readExecution==Qwen4ExpHCReadExecution::CTAOwnedOriginalTail)) {
 #ifdef HAVE_ROCM
         const auto normName=c.prefix+"branch_norm",downName=c.prefix+"read_down",upName=c.prefix+"read_up";
@@ -708,6 +765,175 @@ bool Qwen4ExpHyperconnectionBuilder::lowerAdjacentWriteNorm(ComputeGraph &graph,
         .operation=Stage::ResidualWriteBranchRMSNorm{write->hidden,norm->epsilon,write->residual,write->block,
             write->gateLogits,write->output,norm->gain,norm->output}});
     graph.replaceProducerAndBypassSuccessor(producer,successor,std::move(replacement));
+    return true;
+}
+
+bool Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(ComputeGraph &graph, const std::string &producer)
+{
+    if (producer.empty()) return false;
+    using Stage = Qwen4ExpPrimitiveStage;
+    const auto *writeNode = graph.getNode(producer);
+    const auto *writeStage = writeNode ? dynamic_cast<const Stage *>(writeNode->stage.get()) : nullptr;
+    const auto *write = writeStage ? std::get_if<Stage::ResidualWrite>(&writeStage->getParams().operation) : nullptr;
+    if (!write) return false;
+    const auto order = graph.getExecutionOrder();
+    const ComputeNode *normNode = nullptr;
+    const Stage *normStage = nullptr;
+    const Stage::BranchRMSNorm *norm = nullptr;
+    for (const auto &name : order)
+    {
+        const auto *node = graph.getNode(name);
+        if (node->dependencies != std::vector<std::string>{producer}) continue;
+        const auto *stage = dynamic_cast<const Stage *>(node->stage.get());
+        const auto *operation = stage ? std::get_if<Stage::BranchRMSNorm>(&stage->getParams().operation) : nullptr;
+        if (!operation) continue;
+        if (norm) return false;
+        normNode = node;
+        normStage = stage;
+        norm = operation;
+    }
+    if (!norm || normNode->device != writeNode->device || write->hidden != norm->hidden ||
+        !sameRows(writeStage->getParams().rows, normStage->getParams().rows) ||
+        write->output.tensor != norm->input.tensor || write->output.buffer != norm->input.buffer ||
+        write->output.byteOffset != norm->input.byteOffset ||
+        norm->diagnostic_input_publication != Stage::DiagnosticInputPublication::None ||
+        norm->input_role != Stage::BranchNormInputRole::Ordinary)
+        return false;
+    std::unordered_set<std::string> ancestors;
+    const auto visitAncestors = [&](auto &&self, const std::string &name) -> void {
+        if (!ancestors.insert(name).second) return;
+        for (const auto &edge : graph.getNode(name)->dependencies) self(self, edge);
+    };
+    visitAncestors(visitAncestors, producer);
+    std::unordered_set<std::string> descendants{normNode->name};
+    for (const auto &name : order)
+    {
+        const auto *node = graph.getNode(name);
+        if (std::any_of(node->dependencies.begin(), node->dependencies.end(),
+                        [&](const auto &edge) { return descendants.contains(edge); }))
+            descendants.insert(name);
+    }
+    const auto touches = [&](const auto &bindings) {
+        return std::any_of(bindings.begin(), bindings.end(),
+                           [&](const auto &binding) { return binding.id == norm->output.buffer; });
+    };
+    for (const auto &name : order)
+    {
+        if (ancestors.contains(name) || descendants.contains(name)) continue;
+        const auto *stage = graph.getNode(name)->stage.get();
+        if (!stage) return false;
+        const auto contract = stage->bufferContract();
+        if (touches(contract.inputs) || touches(contract.outputs) || touches(contract.inouts))
+            return false;
+    }
+    const auto successor = normNode->name;
+    // Copy all stage parameters by value before graph mutation invalidates writeStage/normStage.
+    const DeviceId fusedDevice = writeNode->device;
+    const IMPIContext *fusedMpi = writeStage->getParams().mpi_ctx;
+    const Qwen4ExpStageRows fusedRows = writeStage->getParams().rows;
+    Stage::ResidualWriteBranchRMSNorm baseOp{
+        write->hidden, norm->epsilon, write->residual, write->block,
+        write->gateLogits, write->output, norm->gain, norm->output, norm->single_q8, std::nullopt};
+    std::string fusedInjectName;
+    std::optional<Stage::ResidualWriteBranchRMSNorm::FusedWriteProjection> fusedInject;
+#ifdef HAVE_ROCM
+    if (fusedDevice.is_rocm() && fusedRows.capacity >= 2 && fusedRows.capacity <= 2048 &&
+        baseOp.single_q8 && baseOp.hidden <= 2560 && (baseOp.hidden % 256) == 0)
+    {
+        const ComputeNode *injectNode = nullptr;
+        const GEMMStage *injectStage = nullptr;
+        for (const auto &name : order)
+        {
+            const auto *node = graph.getNode(name);
+            if (!node || node->device != fusedDevice ||
+                node->dependencies != std::vector<std::string>{successor})
+                continue;
+            bool onSideLane = false;
+            for (const auto &br : graph.concurrentSideBranches())
+                if (br.producer_node == name) { onSideLane = true; break; }
+            if (onSideLane) continue;
+            const auto *gemm = dynamic_cast<const GEMMStage *>(node->stage.get());
+            if (!gemm) continue;
+            const auto &p = gemm->getParams();
+            if (p.A != baseOp.normalized.tensor || p.m != fusedRows.capacity ||
+                p.n != 4 || p.k != 4 * baseOp.hidden || p.needs_allreduce || p.do_swiglu ||
+                p.force_decode_equivalent_verifier_prefill || p.request_rows ||
+                p.projection_row_work || p.hc_short_k_read || p.gated_norm ||
+                !p.output_range.empty() || !p.prepared_store || !p.prepared_ref ||
+                !p.c_buffer_id.has_value() || !p.C)
+                continue;
+            if (injectNode) { injectNode = nullptr; injectStage = nullptr; break; }
+            injectNode = node;
+            injectStage = gemm;
+        }
+        if (injectNode && injectStage)
+        {
+            const auto &p = injectStage->getParams();
+            auto *outTensor = dynamic_cast<TensorBase *>(p.C);
+            auto lifetime = p.prepared_store->gemmKernelLifetime(*p.prepared_ref);
+            ContiguousFloatingPointWeightDescriptor wdesc;
+            if (outTensor && lifetime &&
+                lifetime->exportContiguousFloatingPointWeights(wdesc) && wdesc.valid() &&
+                wdesc.type == TensorType::FP32 && wdesc.n == 4 &&
+                wdesc.k == 4 * baseOp.hidden &&
+                wdesc.data != nullptr &&
+                (reinterpret_cast<std::uintptr_t>(wdesc.data) % alignof(float)) == 0u)
+            {
+                std::unordered_set<std::string> injectDesc{injectNode->name};
+                for (const auto &name : order)
+                {
+                    const auto *node = graph.getNode(name);
+                    if (std::any_of(node->dependencies.begin(), node->dependencies.end(),
+                                    [&](const auto &edge) { return injectDesc.contains(edge); }))
+                        injectDesc.insert(name);
+                }
+                const BufferId injectOutBuf = *p.c_buffer_id;
+                const auto touchesInjectOut = [&](const auto &bindings) {
+                    return std::any_of(bindings.begin(), bindings.end(),
+                                       [&](const auto &binding) { return binding.id == injectOutBuf; });
+                };
+                bool injectSafe = true;
+                for (const auto &name : order)
+                {
+                    if (ancestors.contains(name) || injectDesc.contains(name)) continue;
+                    const auto *stage = graph.getNode(name)->stage.get();
+                    if (!stage) { injectSafe = false; break; }
+                    const auto contract = stage->bufferContract();
+                    if (touchesInjectOut(contract.inputs) || touchesInjectOut(contract.outputs) ||
+                        touchesInjectOut(contract.inouts))
+                    {
+                        injectSafe = false;
+                        break;
+                    }
+                }
+                if (injectSafe)
+                {
+                    fusedInjectName = injectNode->name;
+                    fusedInject = Stage::ResidualWriteBranchRMSNorm::FusedWriteProjection{
+                        .weight_lifetime = std::move(lifetime),
+                        .device_weight = static_cast<const float *>(wdesc.data),
+                        .output = Qwen4ExpFloatBinding{*outTensor, injectOutBuf, 0}};
+                }
+            }
+        }
+    }
+#endif
+    auto replacement = std::make_unique<Stage>(Stage::Params{
+        .device_id = fusedDevice,
+        .mpi_ctx = fusedMpi,
+        .rows = fusedRows,
+        .operation = baseOp});
+    graph.replaceProducerAndBypassSuccessor(producer, successor, std::move(replacement));
+    if (fusedInject && !fusedInjectName.empty())
+    {
+        baseOp.write_projection = std::move(fusedInject);
+        auto fusedReplacement = std::make_unique<Stage>(Stage::Params{
+            .device_id = fusedDevice,
+            .mpi_ctx = fusedMpi,
+            .rows = fusedRows,
+            .operation = std::move(baseOp)});
+        graph.replaceProducerAndBypassSuccessor(producer, fusedInjectName, std::move(fusedReplacement));
+    }
     return true;
 }
 

@@ -150,6 +150,111 @@ __global__ __launch_bounds__(256,2) void publishHCResidualDown(GPUHCResidualDown
  const GPUHCDownOutputView output{a.rows,a.weights.k,hc.activated,a.primary,a.residual,a.primaryScales,a.residualScales};
  hc_down_publication::publish(a.input[offset],output,offset);
 }
+#if !defined(Q8_RESIDUAL_CUDA)
+/**
+ * @brief Vectorized 128-bit float4 / packed uint32_t two-term Q8 publication on HIP.
+ *
+ * Processes 32 K32 blocks per 256-thread CTA (8 lanes/block, 4 values/lane) using
+ * coalesced float4 loads, 8-lane shfl_xor reductions, and packed 4xINT8 uint32_t stores.
+ * Preserves 0-ULP bit-identical scales, primary/residual codes, and nonfinite traps.
+ */
+__global__ __launch_bounds__(256, 4) void publishVec4(GPUQ8ResidualCorrectionArgs a) {
+ const std::uint64_t task = static_cast<std::uint64_t>(blockIdx.x) * 32u + (threadIdx.x >> 3);
+ const auto bpr = a.weights.blocks_per_row;
+ const int live = a.rows.activeRows();
+ if (task >= static_cast<std::uint64_t>(live) * bpr) return;
+ const unsigned lane8 = threadIdx.x & 7u;
+ const std::uint64_t vidx = task * 8u + lane8;
+ const float4 v = reinterpret_cast<const float4 *>(a.input)[vidx];
+ if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) invalidActivation();
+ float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 4, 8));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 8));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 8));
+ const float stored = blockScale(maximum);
+ const int q0 = quantizedValue(v.x, stored);
+ const int q1 = quantizedValue(v.y, stored);
+ const int q2 = quantizedValue(v.z, stored);
+ const int q3 = quantizedValue(v.w, stored);
+ reinterpret_cast<std::uint32_t *>(a.primary)[vidx] =
+     static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q0))) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q1))) << 8) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q2))) << 16) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q3))) << 24);
+ const float r0 = device_fp32_contract::add(v.x, -device_fp32_contract::multiply(stored, static_cast<float>(q0)));
+ const float r1 = device_fp32_contract::add(v.y, -device_fp32_contract::multiply(stored, static_cast<float>(q1)));
+ const float r2 = device_fp32_contract::add(v.z, -device_fp32_contract::multiply(stored, static_cast<float>(q2)));
+ const float r3 = device_fp32_contract::add(v.w, -device_fp32_contract::multiply(stored, static_cast<float>(q3)));
+ if (!isfinite(r0) || !isfinite(r1) || !isfinite(r2) || !isfinite(r3)) invalidActivation();
+ float rmax = fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3)));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 8));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 8));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 8));
+ const float rscale = blockScale(rmax);
+ const int rq0 = quantizedValue(r0, rscale);
+ const int rq1 = quantizedValue(r1, rscale);
+ const int rq2 = quantizedValue(r2, rscale);
+ const int rq3 = quantizedValue(r3, rscale);
+ reinterpret_cast<std::uint32_t *>(a.residual)[vidx] =
+     static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq0))) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq1))) << 8) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq2))) << 16) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq3))) << 24);
+ if (lane8 == 0u) { a.primaryScales[task] = stored; a.residualScales[task] = rscale; }
+}
+/** @brief Vectorized 128-bit float4 HC /4-SiLU + two-term Q8 publication on HIP (0-ULP identical). */
+__global__ __launch_bounds__(256, 4) void publishHCResidualDownVec4(GPUHCResidualDownPublication hc) {
+ const auto a = hc.projection;
+ const std::uint64_t task = static_cast<std::uint64_t>(blockIdx.x) * 32u + (threadIdx.x >> 3);
+ const auto bpr = a.weights.blocks_per_row;
+ const int live = a.rows.activeRows();
+ if (task >= static_cast<std::uint64_t>(live) * bpr) return;
+ const unsigned lane8 = threadIdx.x & 7u;
+ const std::uint64_t vidx = task * 8u + lane8;
+ const float4 raw = reinterpret_cast<const float4 *>(a.input)[vidx];
+ auto silu4 = [](float x) __attribute__((always_inline)) {
+  const float s = x * 0.25f;
+  return s * (1.0f / (1.0f + expf(-s)));
+ };
+ const float4 v = make_float4(silu4(raw.x), silu4(raw.y), silu4(raw.z), silu4(raw.w));
+ reinterpret_cast<float4 *>(hc.activated)[vidx] = v;
+ if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) invalidActivation();
+ float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 4, 8));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 8));
+ maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 8));
+ const float stored = blockScale(maximum);
+ const int q0 = quantizedValue(v.x, stored);
+ const int q1 = quantizedValue(v.y, stored);
+ const int q2 = quantizedValue(v.z, stored);
+ const int q3 = quantizedValue(v.w, stored);
+ reinterpret_cast<std::uint32_t *>(a.primary)[vidx] =
+     static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q0))) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q1))) << 8) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q2))) << 16) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q3))) << 24);
+ const float r0 = device_fp32_contract::add(v.x, -device_fp32_contract::multiply(stored, static_cast<float>(q0)));
+ const float r1 = device_fp32_contract::add(v.y, -device_fp32_contract::multiply(stored, static_cast<float>(q1)));
+ const float r2 = device_fp32_contract::add(v.z, -device_fp32_contract::multiply(stored, static_cast<float>(q2)));
+ const float r3 = device_fp32_contract::add(v.w, -device_fp32_contract::multiply(stored, static_cast<float>(q3)));
+ if (!isfinite(r0) || !isfinite(r1) || !isfinite(r2) || !isfinite(r3)) invalidActivation();
+ float rmax = fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3)));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 8));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 8));
+ rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 8));
+ const float rscale = blockScale(rmax);
+ const int rq0 = quantizedValue(r0, rscale);
+ const int rq1 = quantizedValue(r1, rscale);
+ const int rq2 = quantizedValue(r2, rscale);
+ const int rq3 = quantizedValue(r3, rscale);
+ reinterpret_cast<std::uint32_t *>(a.residual)[vidx] =
+     static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq0))) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq1))) << 8) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq2))) << 16) |
+     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(rq3))) << 24);
+ if (lane8 == 0u) { a.primaryScales[task] = stored; a.residualScales[task] = rscale; }
+}
+#endif
 /** @brief Bounded real-row reuse with independent Q8 terms and one final output store.
  * @tparam Rows Fixed maximum real rows per lane; never changes a row's K order.
  */
@@ -685,12 +790,33 @@ static void submitQ8ResidualProjection(const GPUQ8ResidualCorrectionArgs &a, voi
     if ((tasks + 7) / 8 > INT_MAX || grid > INT_MAX)
         throw std::invalid_argument("Two-term GPU Q8 retained launch grid exceeds native capacity");
     if constexpr(std::is_same_v<Publication,GPUHCResidualDownPublication>) {
-        if(publication.source==HCDownQ8PublicationSource::Standalone)
-            Q8R_NAMESPACE::publishHCResidualDown<<<static_cast<unsigned>((tasks + 7) / 8),256,0,native>>>(publication);
+        if(publication.source==HCDownQ8PublicationSource::Standalone) {
+#if !defined(Q8_RESIDUAL_CUDA)
+            const bool aligned_vec4 =
+                (((reinterpret_cast<std::uintptr_t>(a.input) |
+                   reinterpret_cast<std::uintptr_t>(publication.activated)) & 15u) == 0u) &&
+                (((reinterpret_cast<std::uintptr_t>(a.primary) |
+                   reinterpret_cast<std::uintptr_t>(a.residual)) & 3u) == 0u);
+            if (aligned_vec4)
+                Q8R_NAMESPACE::publishHCResidualDownVec4<<<static_cast<unsigned>((tasks + 31) / 32), 256, 0, native>>>(publication);
+            else
+#endif
+                Q8R_NAMESPACE::publishHCResidualDown<<<static_cast<unsigned>((tasks + 7) / 8),256,0,native>>>(publication);
+        }
         else if(publication.source!=HCDownQ8PublicationSource::OriginalReducer)
             throw std::invalid_argument("Unknown HC down publication source");
-    } else
-        Q8R_NAMESPACE::publish<<<static_cast<unsigned>((tasks + 7) / 8), 256, 0, native>>>(a);
+    } else {
+#if !defined(Q8_RESIDUAL_CUDA)
+        const bool aligned_vec4 =
+            ((reinterpret_cast<std::uintptr_t>(a.input) & 15u) == 0u) &&
+            (((reinterpret_cast<std::uintptr_t>(a.primary) |
+               reinterpret_cast<std::uintptr_t>(a.residual)) & 3u) == 0u);
+        if (aligned_vec4)
+            Q8R_NAMESPACE::publishVec4<<<static_cast<unsigned>((tasks + 31) / 32), 256, 0, native>>>(a);
+        else
+#endif
+            Q8R_NAMESPACE::publish<<<static_cast<unsigned>((tasks + 7) / 8), 256, 0, native>>>(a);
+    }
     // The consumer is submitted only after the exact producer enqueue succeeds.
     // Both native nodes retain the same immutable bank/row tuple and stream.
     const auto publicationError=Q8R_ERROR();
@@ -717,7 +843,12 @@ static void submitQ8ResidualProjection(const GPUQ8ResidualCorrectionArgs &a, voi
 #if defined(Q8_RESIDUAL_CUDA)
                 Q8R_NAMESPACE::projectGrouped<<<static_cast<unsigned>(grid), 256, 0, native>>>(a);
 #else
-                Q8R_NAMESPACE::projectGrouped<0><<<static_cast<unsigned>(grid), 256, 0, native>>>(a);
+            {
+                if (a.weights.blocks_per_row <= 16u)
+                    Q8R_NAMESPACE::projectGrouped<0, true><<<static_cast<unsigned>(grid), 256, 0, native>>>(a);
+                else
+                    Q8R_NAMESPACE::projectGrouped<0, false><<<static_cast<unsigned>(grid), 256, 0, native>>>(a);
+            }
 #endif
             else if (geometry.rowTile == 1)
                 Q8R_NAMESPACE::project<1><<<static_cast<unsigned>(grid), 128, 0, native>>>(a);
@@ -780,10 +911,222 @@ void rocmHCResidualDownQ8ProjectionWithPolicy(const GPUHCResidualDownPublication
     submitQ8ResidualProjection(hc.projection,stream,tables,hc,grouped_short_k_default);
 }
 #endif
+#if !defined(Q8_RESIDUAL_CUDA)
+/**
+ * @brief Low-LDS (15.6 KB, 0B spills) fused two-term Q8 up-projection + 4-branch read for ROCm prefill (M <= 128).
+ *
+ * Eliminates the standalone [M, 4*H] readLogits HBM2 round-trip and separate ResidualRead launch
+ * while preserving exact ascending K32 accumulation, single-scale block rounding, and 4-branch
+ * sigmoid/FMA order. Uses 128 threads (16x64 tile) with explicit __syncthreads() for wave64 & wave32 safety.
+ */
+__global__ __launch_bounds__(128, 3) void projectHCShortKReadPrefillLowLDS(GPUHCResidualReadProjection read)
+{
+    const auto &a = read.down.projection;
+    const int live = a.rows.activeRows();
+    const int hidden = a.weights.n / 4;
+    const int bpr = a.weights.blocks_per_row;
+    constexpr int Rows = 16, Cols = 64, Words = 8, RPT = 4, BPT = 2;
+    const int N4 = a.weights.n;
+    const unsigned rowTiles = (static_cast<unsigned>(a.rows.physicalRows()) + Rows - 1u) / Rows;
+    const unsigned rowBase = (blockIdx.x % rowTiles) * Rows;
+    const unsigned chBase = (blockIdx.x / rowTiles) * Cols;
+    if (rowBase >= static_cast<unsigned>(live) || chBase >= static_cast<unsigned>(hidden)) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int localRow = (tid & 3) * RPT;
+    const int localCol = (tid >> 2) * 2;
+
+    __shared__ __align__(16) int sP[2][BPT * Words][Rows + 4];
+    __shared__ __align__(16) int sR[2][BPT * Words][Rows + 4];
+    __shared__ __align__(16) int sW[2][BPT * Words][Cols + 4];
+    __shared__ __align__(16) float sPS[2][BPT][Rows];
+    __shared__ __align__(16) float sRS[2][BPT][Rows];
+    __shared__ __align__(16) float sWS[2][BPT][Cols];
+
+    const bool mFull = (rowBase + Rows <= static_cast<unsigned>(live));
+    const bool cFull = (chBase + Cols <= static_cast<unsigned>(hidden));
+    const auto *wScBase = static_cast<const unsigned short *>(a.weights.scales);
+    uint4 d0{}, d1{}, dw0{}, dw1{};
+    unsigned int sc_raw = 0u, wsc_raw = 0u;
+
+    auto issue = [&](int branch, int blkBase) __attribute__((always_inline)) {
+        const int bp = tid >> 6, ni = tid & 63;
+        const int gb = blkBase + bp, gn = branch * hidden + static_cast<int>(chBase) + ni;
+        if (gb < bpr && (cFull || static_cast<int>(chBase) + ni < hidden))
+        {
+            const std::uint64_t wb = static_cast<std::uint64_t>(gb) * N4 + gn;
+            const auto *ptr = reinterpret_cast<const uint4 *>(a.weights.payload + wb * 32u);
+            dw0 = ptr[0]; dw1 = ptr[1]; wsc_raw = wScBase[wb];
+        }
+        else { dw0 = make_uint4(0u, 0u, 0u, 0u); dw1 = make_uint4(0u, 0u, 0u, 0u); wsc_raw = 0u; }
+        if (tid < 64)
+        {
+            const bool isR = (tid >= 32);
+            const int l = tid & 31, bpA = l >> 4, mi = l & 15;
+            const int gbA = blkBase + bpA, gm = static_cast<int>(rowBase) + mi;
+            if (gbA < bpr && (mFull || gm < live))
+            {
+                const std::uint64_t ab = static_cast<std::uint64_t>(gm) * bpr + gbA;
+                const auto *ptr = reinterpret_cast<const uint4 *>((isR ? a.residual : a.primary) + ab * 32u);
+                d0 = ptr[0]; d1 = ptr[1];
+                sc_raw = __float_as_uint((isR ? a.residualScales : a.primaryScales)[ab]);
+            }
+            else { d0 = make_uint4(0u, 0u, 0u, 0u); d1 = make_uint4(0u, 0u, 0u, 0u); sc_raw = 0u; }
+        }
+    };
+    auto stage = [&](int buf) __attribute__((always_inline)) {
+        const int bp = tid >> 6, ni = tid & 63, kg = bp * Words;
+        sW[buf][kg + 0][ni] = static_cast<int>(dw0.x); sW[buf][kg + 1][ni] = static_cast<int>(dw0.y);
+        sW[buf][kg + 2][ni] = static_cast<int>(dw0.z); sW[buf][kg + 3][ni] = static_cast<int>(dw0.w);
+        sW[buf][kg + 4][ni] = static_cast<int>(dw1.x); sW[buf][kg + 5][ni] = static_cast<int>(dw1.y);
+        sW[buf][kg + 6][ni] = static_cast<int>(dw1.z); sW[buf][kg + 7][ni] = static_cast<int>(dw1.w);
+        sWS[buf][bp][ni] = __half2float(__ushort_as_half(static_cast<unsigned short>(wsc_raw)));
+        if (tid < 32)
+        {
+            const int bpA = tid >> 4, mi = tid & 15, kgA = bpA * Words;
+            sP[buf][kgA + 0][mi] = static_cast<int>(d0.x); sP[buf][kgA + 1][mi] = static_cast<int>(d0.y);
+            sP[buf][kgA + 2][mi] = static_cast<int>(d0.z); sP[buf][kgA + 3][mi] = static_cast<int>(d0.w);
+            sP[buf][kgA + 4][mi] = static_cast<int>(d1.x); sP[buf][kgA + 5][mi] = static_cast<int>(d1.y);
+            sP[buf][kgA + 6][mi] = static_cast<int>(d1.z); sP[buf][kgA + 7][mi] = static_cast<int>(d1.w);
+            sPS[buf][bpA][mi] = __uint_as_float(sc_raw);
+        }
+        else if (tid < 64)
+        {
+            const int l = tid - 32, bpA = l >> 4, mi = l & 15, kgA = bpA * Words;
+            sR[buf][kgA + 0][mi] = static_cast<int>(d0.x); sR[buf][kgA + 1][mi] = static_cast<int>(d0.y);
+            sR[buf][kgA + 2][mi] = static_cast<int>(d0.z); sR[buf][kgA + 3][mi] = static_cast<int>(d0.w);
+            sR[buf][kgA + 4][mi] = static_cast<int>(d1.x); sR[buf][kgA + 5][mi] = static_cast<int>(d1.y);
+            sR[buf][kgA + 6][mi] = static_cast<int>(d1.z); sR[buf][kgA + 7][mi] = static_cast<int>(d1.w);
+            sRS[buf][bpA][mi] = __uint_as_float(sc_raw);
+        }
+    };
+
+    float mixed[RPT][2]{};
+    issue(0, 0);
+    stage(0);
+    __syncthreads();
+    int cur = 0;
+
+    #pragma unroll 1
+    for (int branch = 0; branch < 4; ++branch)
+    {
+        float sum0[RPT][2]{}, sum1[RPT][2]{};
+        #pragma clang loop unroll(disable)
+        for (int gb = 0; gb < bpr; gb += BPT)
+        {
+            const int nxt_gb = (gb + BPT < bpr) ? (gb + BPT) : 0;
+            const int nxt_br = (gb + BPT < bpr) ? branch : (branch + 1);
+            if (nxt_br < 4) issue(nxt_br, nxt_gb);
+            #pragma unroll
+            for (int slot = 0; slot < BPT; ++slot)
+            {
+                if (gb + slot >= bpr) break;
+                int dot0[RPT][2], dot1[RPT][2];
+                int4 pv = *reinterpret_cast<const int4 *>(&sP[cur][slot * 8 + 0][localRow]);
+                int2 wv = *reinterpret_cast<const int2 *>(&sW[cur][slot * 8 + 0][localCol]);
+                #pragma unroll
+                for (int word = 0; word < 8; ++word)
+                {
+                    const int4 rv = *reinterpret_cast<const int4 *>(&sR[cur][slot * 8 + word][localRow]);
+                    const int p[4] = {pv.x, pv.y, pv.z, pv.w}, w[2] = {wv.x, wv.y};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 2; ++c)
+                            dot0[r][c] = (word == 0) ? hc_short_k_native::dot4(p[r], w[c], 0)
+                                                     : hc_short_k_native::dot4(p[r], w[c], dot0[r][c]);
+                    int4 pvn{}; int2 wvn{};
+                    if (word < 7)
+                    {
+                        pvn = *reinterpret_cast<const int4 *>(&sP[cur][slot * 8 + word + 1][localRow]);
+                        wvn = *reinterpret_cast<const int2 *>(&sW[cur][slot * 8 + word + 1][localCol]);
+                    }
+                    const int r4[4] = {rv.x, rv.y, rv.z, rv.w};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 2; ++c)
+                            dot1[r][c] = (word == 0) ? hc_short_k_native::dot4(r4[r], w[c], 0)
+                                                     : hc_short_k_native::dot4(r4[r], w[c], dot1[r][c]);
+                    pv = pvn; wv = wvn;
+                }
+                const float2 wsv = *reinterpret_cast<const float2 *>(&sWS[cur][slot][localCol]);
+                const float wScale[2] = {wsv.x, wsv.y};
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                {
+                    const float pSc = sPS[cur][slot][localRow + r];
+                    const float rSc = sRS[cur][slot][localRow + r];
+                    #pragma unroll
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        sum0[r][c] = device_fp32_contract::add(sum0[r][c],
+                            device_native_quantised_contract::singleScaleBlock(dot0[r][c], wScale[c], pSc));
+                        sum1[r][c] = device_fp32_contract::add(sum1[r][c],
+                            device_native_quantised_contract::singleScaleBlock(dot1[r][c], wScale[c], rSc));
+                    }
+                }
+            }
+            if (nxt_br < 4) { cur ^= 1; stage(cur); __syncthreads(); }
+        }
+        if (cFull || static_cast<int>(chBase) + localCol + 1 < hidden)
+        {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+            {
+                const unsigned mr = rowBase + localRow + r;
+                if (mFull || mr < static_cast<unsigned>(live))
+                {
+                    const float2 nv = *reinterpret_cast<const float2 *>(
+                        read.normalized + (static_cast<std::uint64_t>(mr) * 4u + static_cast<std::uint64_t>(branch)) * hidden +
+                        chBase + localCol);
+                    const float l0 = device_fp32_contract::add(sum0[r][0], sum1[r][0]);
+                    const float l1 = device_fp32_contract::add(sum0[r][1], sum1[r][1]);
+                    mixed[r][0] = fmaf(1.0f / (1.0f + expf(-l0)), nv.x, mixed[r][0]);
+                    mixed[r][1] = fmaf(1.0f / (1.0f + expf(-l1)), nv.y, mixed[r][1]);
+                }
+            }
+        }
+    }
+    if (cFull || static_cast<int>(chBase) + localCol + 1 < hidden)
+    {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+        {
+            const unsigned mr = rowBase + localRow + r;
+            if (mFull || mr < static_cast<unsigned>(live))
+            {
+                *reinterpret_cast<float2 *>(
+                    read.mixed + static_cast<std::uint64_t>(mr) * hidden + chBase + localCol) =
+                    make_float2(mixed[r][0] * 0.25f, mixed[r][1] * 0.25f);
+            }
+        }
+    }
+}
+#endif
 /** @brief Submit only the sealed M1 signed-Q8 producer-shaped read candidate. */
 void Q8R_HC_SHORT_READ_FACTORY(const GPUHCResidualReadProjection& read,void* stream) {
  const auto& a=read.down.projection;
  const auto native=Q8R_NAMESPACE::validate(a,stream,{},&read.down,&read);
+#if !defined(Q8_RESIDUAL_CUDA)
+ if(a.rows.physicalRows()>1 && a.rows.physicalRows()<=128 && a.weights.codebook_id==19 &&
+    (a.weights.n%8)==0 && a.weights.k>=64 && a.weights.k<=512) {
+  const auto tasks=static_cast<std::uint64_t>(a.rows.physicalRows())*a.weights.blocks_per_row;
+  if(read.down.source==HCDownQ8PublicationSource::Standalone)
+   Q8R_NAMESPACE::publishHCResidualDown<<<static_cast<unsigned>((tasks+7)/8),256,0,native>>>(read.down);
+  else if(read.down.source!=HCDownQ8PublicationSource::OriginalReducer)
+   throw std::invalid_argument("Unknown HC read publication source");
+  const auto published=Q8R_ERROR();
+  if(published!=Q8R_SUCCESS)
+   throw std::runtime_error(std::string("HC prefill short-K read publication failed: ")+Q8R_ERROR_TEXT(published));
+  const unsigned rowTiles=(static_cast<unsigned>(a.rows.physicalRows())+15u)/16u;
+  const unsigned colTiles=(static_cast<unsigned>(a.weights.n/4)+63u)/64u;
+  projectHCShortKReadPrefillLowLDS<<<rowTiles*colTiles,128,0,native>>>(read);
+  const auto projected=Q8R_ERROR();
+  if(projected!=Q8R_SUCCESS)
+   throw std::runtime_error(std::string("HC prefill short-K read projection failed: ")+Q8R_ERROR_TEXT(projected));
+  return;
+ }
+#endif
  const auto geometry=q8ResidualShortKGeometry(
 #if defined(Q8_RESIDUAL_CUDA)
      Q8ResidualGroupedBackend::CUDA,

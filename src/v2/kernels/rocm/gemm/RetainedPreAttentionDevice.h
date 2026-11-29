@@ -81,6 +81,7 @@ struct Invocation {
     HalfGDNPolicy half_policy = HalfGDNPolicy::SeparateOriginalSubgroup;
     PreparedHalfGDN half{};
     FullGDNChain full_gdn{};
+    bool reserve_coresidency = true;
 };
 
 /** @brief Original captured operation's lowered instance identity and observed physical resources. */

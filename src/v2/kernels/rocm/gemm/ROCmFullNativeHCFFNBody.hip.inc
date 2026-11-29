@@ -62,7 +62,7 @@ __global__ __launch_bounds__(1024,1) void persistentHCReadKernel1024(
     __shared__ FullNativeHCFFNPrefixScratch local;
     extern __shared__ __align__(16) unsigned char dynamic_storage[];
     ResidentGridBarrierFor<FullNativeHCFFNBarrierLayout::prefix_phases> grid{prefix.barrier_state};
-    fullNativeHCFFNPrefix(prefix,grid,local,dynamic_storage,prefix_bytes);
+    fullNativeHCFFNPrefix<decltype(grid),false,true>(prefix,grid,local,dynamic_storage,prefix_bytes);
 }
 #endif
 }

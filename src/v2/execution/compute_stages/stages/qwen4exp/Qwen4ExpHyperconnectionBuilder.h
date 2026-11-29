@@ -241,6 +241,11 @@ public:
      */
     static bool lowerAdjacentWriteNorm(ComputeGraph &graph,const std::string &writeProducer);
     /**
+     * @brief Fuse an adjacent ResidualWrite and ordinary BranchRMSNorm (preserving optional SingleQ8).
+     * @return True when fused; false cleanly when the producer is not an eligible ResidualWrite/BranchRMSNorm pair.
+     */
+    static bool tryLowerAdjacentWriteNorm(ComputeGraph &graph,const std::string &writeProducer);
+    /**
      * @brief Fuse an immediately preceding residual write into a ROCm persistent HC read stage.
      * @param graph Cold participant-local graph after adjacent blocks are composed.
      * @param writeProducer Original residual-write terminal whose sole consumer is a PersistentHCReadStage.

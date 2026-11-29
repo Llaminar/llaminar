@@ -135,10 +135,23 @@ namespace llaminar2
              * @param stream Exact projection stream, already ordered after its producer.
              * @return Result of the selected count-owned or count-free native specialization.
              */
+            inline const DeviceRowRange *activeLiveRowRangeFor(int m)
+            {
+                if (const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m))
+                    return rows;
+                return ITensorGemm::PrefillLiveRowsScope::rowsFor(m);
+            }
+
+            inline const int *activePrefillLiveRowsPtr(int m)
+            {
+                const auto *rows = activeLiveRowRangeFor(m);
+                return (rows && rows->countOwner()) ? rows->countOwner() : nullptr;
+            }
+
             bool applyFp32EpilogueScoped(float* output,const float* bias,int m,int n,
                 float alpha,int device,void* stream)
             {
-                const auto* rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
+                const auto* rows = activeLiveRowRangeFor(m);
                 if (rows && rows->countOwner())
                     return rocmQuantGemm_applyFp32Epilogue_rows(output,bias,m,n,alpha,device,stream,rows);
                 return rocmQuantGemm_applyFp32Epilogue(output,bias,m,n,alpha,device,stream);
@@ -152,7 +165,7 @@ namespace llaminar2
          */
         bool rocmQuantGemm_quantizeActivationsBlockwiseScoped(const float *input, int8_t *quant, float *scales, int m, int k, int device, void *stream, int block_size = 32)
         {
-            const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
+            const auto *rows = activeLiveRowRangeFor(m);
             if (rows && rows->countOwner())
                 return rocmQuantGemm_quantizeActivationsBlockwise_rows(input, quant, scales, m, k, device, stream, block_size, rows);
             return rocmQuantGemm_quantizeActivationsBlockwise(input, quant, scales, m, k, device, stream, block_size);
@@ -164,7 +177,7 @@ namespace llaminar2
          */
         bool rocmQuantGemm_quantizeActivationsBlockwiseWithSumsScoped(const float *input, int8_t *quant, float *scales, int32_t *sums, int m, int k, int device, void *stream, int block_size = 32)
         {
-            const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
+            const auto *rows = activeLiveRowRangeFor(m);
             if (rows && rows->countOwner())
                 return rocmQuantGemm_quantizeActivationsBlockwiseWithSums_rows(input, quant, scales, sums, m, k, device, stream, block_size, rows);
             return rocmQuantGemm_quantizeActivationsBlockwiseWithSums(input, quant, scales, sums, m, k, device, stream, block_size);
@@ -176,7 +189,7 @@ namespace llaminar2
          */
         bool hipOps_fused_swiglu_quantize_blockwiseScoped(const float *gate, const float *up, int8_t *quant, float *scales, int m, int k, int device, void *stream)
         {
-            const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
+            const auto *rows = activeLiveRowRangeFor(m);
             if (rows && rows->countOwner())
                 return hipOps_fused_swiglu_quantize_blockwise_rows(gate, up, quant, scales, m, k, device, stream, rows);
             return hipOps_fused_swiglu_quantize_blockwise(gate, up, quant, scales, m, k, device, stream);
@@ -188,7 +201,7 @@ namespace llaminar2
          */
         bool hipOps_fused_swiglu_quantize_blockwise_with_sumsScoped(const float *gate, const float *up, int8_t *quant, float *scales, int32_t *sums, int m, int k, int device, void *stream)
         {
-            const auto *rows = ITensorGemm::VerifierKernelModeScope::rowsFor(m);
+            const auto *rows = activeLiveRowRangeFor(m);
             if (rows && rows->countOwner())
                 return hipOps_fused_swiglu_quantize_blockwise_with_sums_rows(gate, up, quant, scales, sums, m, k, device, stream, rows);
             return hipOps_fused_swiglu_quantize_blockwise_with_sums(gate, up, quant, scales, sums, m, k, device, stream);
@@ -375,6 +388,41 @@ namespace llaminar2
                 uint8_t codebook_id,
                 uint8_t arithmetic_policy_codebook_id,
                 int device_id, void *stream);
+
+            /** Execute physical NativeQuantised bytes with optional split-K workspace and live-row prefix. */
+            bool rocmGemm_native_quantised_fp32_with_policy_ex(
+                const int8_t *d_A_int8,
+                const uint8_t *d_payload,
+                const void *d_block_scales,
+                const void *d_block_mins,
+                const void *d_block_emins,
+                float *d_output,
+                const float *d_scales_A,
+                const float *d_scales_A_blockwise,
+                int M, int N, int K,
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                int device_id, void *stream,
+                float *d_gsk_partials,
+                size_t gsk_partials_bytes,
+                const int *d_live_rows);
+
+            /** Execute paired Q8_0 Gate+Up GSK + fused reduce/SwiGLU/Q8 quantize (Shard 7). */
+            bool rocmGemm_native_quantised_dual_q8_swiglu_quantize(
+                const int8_t *d_A_int8_in,
+                const float *d_scales_A_in,
+                const uint8_t *d_pay_gate,
+                const void *d_sc_gate,
+                const uint8_t *d_pay_up,
+                const void *d_sc_up,
+                int8_t *d_A_int8_out,
+                float *d_scales_A_out,
+                float *d_gsk_partials,
+                size_t gsk_partials_bytes,
+                int M, int N_single, int K,
+                uint8_t arithmetic_policy_codebook_id,
+                int device_id, void *stream,
+                const int *d_live_rows);
 
             // NativeQuantised GEMV: lossless decode with FP16 per-block scales.
             // Supports all ≤6-bit quantized formats via codebook_id:

@@ -318,7 +318,7 @@ namespace llaminar2
             const auto& norm=*params_.gated_norm;
             const auto binding=params_.prepared_store&&params_.prepared_ref
                 ?params_.prepared_store->binding(*params_.prepared_ref):std::nullopt;
-            if(!params_.device_id.is_rocm()||!gatedNormSingleQ8Geometry(params_.m,params_.k,norm.parameters)||
+            if(!params_.device_id.is_rocm()||!gatedNormSingleQ8BatchedGeometry(params_.m,params_.k,norm.parameters)||
                params_.quantized_operand_precision!=QuantizedActivationOperandPrecision::SingleQ8||
                !params_.A||!params_.B||!params_.C||!norm.gate||!norm.gamma||params_.A==params_.C||
                params_.A==norm.gate||params_.A==norm.gamma||params_.C==norm.gate||params_.C==norm.gamma||
@@ -332,9 +332,9 @@ namespace llaminar2
                params_.projection_row_work||params_.verifier_row_range||params_.request_rows||
                params_.force_decode_equivalent_verifier_prefill||!binding||!binding->immutable||
                binding->tensor!=params_.B||params_.prepared_ref->device!=params_.device_id||
-               !validateMatrixExtent(dynamic_cast<const TensorBase*>(norm.gate),"gated norm gate",1,params_.k)||
+               !validateMatrixExtent(dynamic_cast<const TensorBase*>(norm.gate),"gated norm gate",params_.m,params_.k)||
                norm.gamma->numel()<128)
-                throw std::invalid_argument("Gated-norm SingleQ8 requires exact prepared ordinary ROCm M1, disjoint gate/gain/output and retained in-place FP32 ownership");
+                throw std::invalid_argument("Gated-norm SingleQ8 requires exact prepared ordinary ROCm, disjoint gate/gain/output and retained in-place FP32 ownership");
         }
         if(params_.hc_down_output) {
             const auto& out=*params_.hc_down_output;
@@ -359,7 +359,10 @@ namespace llaminar2
            params_.hc_prepublished_down->raw()!=params_.A||params_.hc_prepublished_down->activated()!=params_.hc_residual_down->activated))
             throw std::invalid_argument("HC up must consume its exact original reducer publication");
         if(params_.hc_branch_norm_input) {
-            if(!params_.device_id.is_gpu()||params_.m!=1||params_.k!=params_.hc_branch_norm_input->width()||
+            if(!params_.device_id.is_gpu()||params_.m<=0||
+                (params_.m>1&&!params_.device_id.is_rocm())||
+                params_.m!=params_.hc_branch_norm_input->rows()||
+                params_.k!=params_.hc_branch_norm_input->width()||
                 params_.device_id!=params_.hc_branch_norm_input->device()||
                 params_.quantized_operand_precision!=QuantizedActivationOperandPrecision::SingleQ8||
                 params_.hc_residual_down||params_.hc_short_k_read||params_.gated_norm||params_.request_rows||
@@ -369,7 +372,7 @@ namespace llaminar2
                 !params_.a_buffer_id||!params_.c_buffer_id||!params_.prepared_store||!params_.prepared_ref||
                 !params_.A||!params_.B||!params_.C||params_.A==params_.C||params_.A->native_type()!=TensorType::FP32||
                 params_.C->native_type()!=TensorType::FP32)
-                throw std::invalid_argument("HC norm SingleQ8 consumer requires its original plain prepared GPU M1 projection");
+                throw std::invalid_argument("HC norm SingleQ8 consumer requires its original plain prepared GPU projection");
             const auto binding=params_.prepared_store->binding(*params_.prepared_ref);
             if(!binding||!binding->immutable||binding->tensor!=params_.B||params_.prepared_ref->device!=params_.device_id||
                 !native_quantised_formats::forQuantType(tensorTypeName(params_.B->native_type())))
@@ -378,7 +381,9 @@ namespace llaminar2
         if(params_.hc_short_k_read) {
             const auto& read=*params_.hc_short_k_read;
             const auto distinct=[&](const ITensor* a,const ITensor* b){return a&&b&&a!=b;};
-            if(!params_.hc_residual_down||!params_.device_id.is_gpu()||params_.m!=1||params_.n%4||
+            const bool validRows = (params_.m==1) ||
+                (params_.device_id.is_rocm() && params_.m>1 && params_.m<=128 && (params_.n%8)==0);
+            if(!params_.hc_residual_down||!params_.device_id.is_gpu()||!validRows||params_.n%4||
                params_.k<64||params_.k>512||params_.n<4*params_.k||
                !read.normalized||!read.mixed||read.normalized->native_type()!=TensorType::FP32||
                read.mixed->native_type()!=TensorType::FP32||
@@ -391,9 +396,9 @@ namespace llaminar2
                read.normalized_buffer==params_.hc_residual_down->buffer||
                read.mixed_buffer==*params_.a_buffer_id||read.mixed_buffer==*params_.c_buffer_id||
                read.mixed_buffer==params_.hc_residual_down->buffer||read.mixed_buffer==read.normalized_buffer||
-               !validateMatrixExtent(read.normalized,"HC short-K normalized",1,params_.n)||
-               !validateMatrixExtent(read.mixed,"HC short-K mixed",1,params_.n/4))
-                throw std::invalid_argument("HC short-K read requires a closed distinct GPU M1 four-branch operation");
+               !validateMatrixExtent(read.normalized,"HC short-K normalized",params_.m,params_.n)||
+               !validateMatrixExtent(read.mixed,"HC short-K mixed",params_.m,params_.n/4))
+                throw std::invalid_argument("HC short-K read requires a closed distinct GPU four-branch operation");
         }
         if(params_.hc_residual_down) {
             // HC's builder supplies the already-local source/ref. Resolving a
@@ -640,7 +645,7 @@ namespace llaminar2
         DeviceNativeQuantisedMatrixDesc weights;
         if(!result.engine||!result.engine->inspectPreparedNativeQuantisedMatrixDesc(weights))
             throw std::logic_error("Gated-norm binding requires original prepared native source planes");
-        (void)requireQ8ResidualNativeMatrix(weights,1,params_.n,params_.k);
+        (void)requireQ8ResidualNativeMatrix(weights,params_.m,params_.n,params_.k);
         result.weight_planes={weights.payload,weights.scales,weights.mins,weights.emins};
         result.weight_geometry={static_cast<uint64_t>(weights.n),static_cast<uint64_t>(weights.k),
             weights.blocks_per_row,weights.codebook_id,weights.allocation_payload_bytes_per_block,
@@ -653,13 +658,13 @@ namespace llaminar2
             if(!tensors[i]||tensors[i]->current_device()!=std::optional{params_.device_id}||!tensors[i]->gpu_data_ptr())
                 throw std::logic_error("Gated-norm operands were not allocation-prebound");
             result.pointers[i]=tensors[i]->gpu_data_ptr();
-            const auto needed=static_cast<size_t>(i==2?128:i==3?params_.n:params_.k)*sizeof(float);
+            const auto needed=static_cast<size_t>(i==2?128:(i==3?static_cast<size_t>(params_.m)*params_.n:static_cast<size_t>(params_.m)*params_.k))*sizeof(float);
             result.bytes[i]=std::max(tensors[i]->size_bytes(),needed);result.types[i]=tensors[i]->native_type();
         }
         auto* consumer=dynamic_cast<IWorkspaceConsumer*>(result.engine);
         if(!consumer||consumer->getWorkspace()!=workspace)
             throw std::logic_error("Gated-norm binding requires the prepared engine's exact bound workspace");
-        const auto requirements=consumer->getWorkspaceRequirements(1,params_.n,params_.k);
+        const auto requirements=consumer->getWorkspaceRequirements(params_.m,params_.n,params_.k);
         for(size_t i=0;i<gatedNormBanks.size();++i) {
             const auto* need=requirements.find(gatedNormBanks[i]);
             result.pointers[i+4]=workspace->getBuffer(gatedNormBanks[i]);
@@ -667,9 +672,10 @@ namespace llaminar2
             if(!need||!result.pointers[i+4]||result.bytes[i+4]<need->size_bytes)
                 throw std::logic_error("Gated-norm binding lacks an original admitted quantization/projection bank");
         }
+        const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
         result.engine->validate_gated_rmsnorm_single_q8({*const_cast<TensorBase*>(tensors[0]),
-            *tensors[1],*tensors[2],params_.gated_norm->parameters},const_cast<TensorBase*>(tensors[3]),
-            params_.n,params_.k,workspace);
+            *tensors[1],*tensors[2],params_.gated_norm->parameters,params_.m,livePtr},
+            const_cast<TensorBase*>(tensors[3]),params_.n,params_.k,workspace);
         return result;
     }
 
@@ -706,8 +712,10 @@ namespace llaminar2
         bindStageStream(engine);
         if(gated_norm_binding_) {requireGatedNormBinding();return true;}
         const auto& norm=*params_.gated_norm;
+        const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
         engine->validate_gated_rmsnorm_single_q8({*const_cast<TensorBase*>(dynamic_cast<const TensorBase*>(params_.A)),
-            *dynamic_cast<const TensorBase*>(norm.gate),*dynamic_cast<const TensorBase*>(norm.gamma),norm.parameters},
+            *dynamic_cast<const TensorBase*>(norm.gate),*dynamic_cast<const TensorBase*>(norm.gamma),norm.parameters,
+            params_.m,livePtr},
             dynamic_cast<TensorBase*>(params_.C),params_.n,params_.k,getWorkspace());
         GatedNormBinding binding;binding.identity=currentGatedNormIdentity();binding.stream=stream;
         const std::array<const TensorBase*,4> tensors{dynamic_cast<const TensorBase*>(params_.A),
@@ -745,7 +753,7 @@ namespace llaminar2
                 auto* engine=params_.prepared_store->gemmKernel(*params_.prepared_ref);DeviceNativeQuantisedMatrixDesc source;
                 if(!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(source))
                     throw std::logic_error("HC norm SingleQ8 consumer has no original prepared source");
-                (void)requireQ8ResidualNativeMatrix(source,1,params_.n,params_.k);hc_down_input_source_=source;
+                (void)requireQ8ResidualNativeMatrix(source,params_.m,params_.n,params_.k);hc_down_input_source_=source;
             }
             requireHCDownInputSource();
         }
@@ -803,7 +811,7 @@ namespace llaminar2
     uint64_t GEMMStage::graphCaptureVariantSignature() const
     {
         if(params_.quantized_operand_precision==QuantizedActivationOperandPrecision::SingleQ8 &&
-           !params_.verifier_row_range && !params_.request_rows && !projection_row_work_ && !params_.gated_norm && !params_.hc_down_output && !params_.hc_branch_norm_input)return 0;
+           !params_.verifier_row_range && !params_.prefill_live_rows && !params_.request_rows && !projection_row_work_ && !params_.gated_norm && !params_.hc_down_output && !params_.hc_branch_norm_input)return 0;
         if(params_.hc_branch_norm_input) {
             params_.hc_branch_norm_input->validateConsumer(*dynamic_cast<const TensorBase*>(params_.A),*dynamic_cast<const TensorBase*>(params_.C),getWorkspace(),hasGPUStream()?requireGPUStream():nullptr);
             if(hc_down_input_source_)requireHCDownInputSource();
@@ -871,6 +879,17 @@ namespace llaminar2
             mix(params_.verifier_row_range ? 1 : 0);
             const auto rows=params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(params_.m));
             const auto row_identity = rows.captureIdentity();
+            mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
+            mix(row_identity.count_capacity);
+            mix(row_identity.first_physical_row);
+            mix(row_identity.physical_rows);
+            mix(row_identity.repeats_per_row);
+            mix(row_identity.schema_version);
+        }
+        if (params_.prefill_live_rows)
+        {
+            const auto row_identity = params_.prefill_live_rows->captureIdentity();
+            mix(0x50524546494c4c01ULL);
             mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
             mix(row_identity.count_capacity);
             mix(row_identity.first_physical_row);
@@ -1219,9 +1238,10 @@ namespace llaminar2
         if(params_.gated_norm) {
             requireGatedNormBinding();bindStageStream(gemm);
             const auto& norm=*params_.gated_norm;
+            const int* livePtr = params_.prefill_live_rows ? params_.prefill_live_rows->countOwner() : nullptr;
             const bool success=gemm->multiply_gated_rmsnorm_single_q8(
                 {*const_cast<TensorBase*>(A_extent),*requireTensorBase(norm.gate,"gated norm gate"),
-                 *requireTensorBase(norm.gamma,"gated norm gamma"),norm.parameters},
+                 *requireTensorBase(norm.gamma,"gated norm gamma"),norm.parameters,params_.m,livePtr},
                 C_extent,effective_n,params_.k,getWorkspace());
             if(success) {
                 publishStageOutput(const_cast<TensorBase*>(A_extent));publishStageOutput(C_extent);
@@ -1234,6 +1254,9 @@ namespace llaminar2
             if(params_.hc_branch_norm_input)requireHCDownInputSource();
             if(params_.hc_down_output)requireHCNativePublicationBinding();
             bindStageStream(gemm);
+            std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_scope;
+            if (params_.prefill_live_rows)
+                prefill_scope.emplace(*params_.prefill_live_rows);
             const auto* publication=params_.hc_down_output?params_.hc_down_output->publication.get():nullptr;
             const bool success=gemm->multiply_hc_down_projection({*A_extent,params_.hc_branch_norm_input.get()},
                 C_extent,effective_n,params_.k,getWorkspace(),publication);
@@ -1299,6 +1322,13 @@ namespace llaminar2
             const bool success = executeDecodeEquivalentVerifierPrefill(A_base, C_base, gemm, effective_n);
             if (success) recordHCUpSubmission(effective_n, HCUpSubmissionOperation::DecodeEquivalent);
             return success;
+        }
+
+        // Ordinary prefill: honor the device-resident live prefix on padded buckets.
+        std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+        if (params_.prefill_live_rows.has_value() && params_.m > 1 && params_.device_id.is_gpu())
+        {
+            prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
         }
 
         // Fused SwiGLU + GEMM: output = W @ (silu(gate) * up)

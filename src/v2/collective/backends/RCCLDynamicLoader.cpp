@@ -15,6 +15,7 @@
 #include "RCCLDynamicLoader.h"
 #include "utils/Logger.h"
 
+#include <climits>
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
@@ -36,9 +37,45 @@ namespace llaminar2
             std::string g_library_path;
             std::string g_last_error;
 
+            /**
+             * @brief RCCL communicator-configuration ABI (compatible with ncclConfig_v21700..v23000).
+             *
+             * Kept private to prevent RCCL's C declarations from colliding with NCCL while
+             * preserving the documented field offsets used by `ncclCommInitRankConfig`.
+             */
+            struct RCCLConfigV23000
+            {
+                size_t size;
+                unsigned int magic;
+                unsigned int version;
+                int blocking;
+                int cga_cluster_size;
+                int min_ctas;
+                int max_ctas;
+                const char *net_name;
+                int split_share;
+                int traffic_class;
+                const char *comm_name;
+                int collnet_enable;
+                int cta_policy;
+                int shrink_share;
+                int nvls_ctas;
+                int channels_per_net_peer;
+                int nvlink_centric_sched;
+                int graph_usage_mode;
+                int num_rma_ctx;
+                int max_p2p_peers;
+                int graph_stream_ordering;
+            };
+
+            constexpr unsigned int kRCCLConfigMagic = 0xcafebeefU;
+
             // Function pointer types (same signatures as NCCL)
+            using ncclGetVersion_t = ncclResult_t (*)(int *);
             using ncclGetUniqueId_t = ncclResult_t (*)(ncclUniqueId *);
             using ncclCommInitRank_t = ncclResult_t (*)(ncclComm_t *, int, ncclUniqueId, int);
+            using ncclCommInitRankConfig_t = ncclResult_t (*)(
+                ncclComm_t *, int, ncclUniqueId, int, RCCLConfigV23000 *);
             using ncclCommInitAll_t = ncclResult_t (*)(ncclComm_t *, int, const int *);
             using ncclCommDestroy_t = ncclResult_t (*)(ncclComm_t);
             using ncclCommAbort_t = ncclResult_t (*)(ncclComm_t);
@@ -102,8 +139,10 @@ namespace llaminar2
             hostTransportStorage_t fp_host_transport_storage = nullptr;
 
             // Function pointers
+            ncclGetVersion_t fp_ncclGetVersion = nullptr;
             ncclGetUniqueId_t fp_ncclGetUniqueId = nullptr;
             ncclCommInitRank_t fp_ncclCommInitRank = nullptr;
+            ncclCommInitRankConfig_t fp_ncclCommInitRankConfig = nullptr;
             ncclCommInitAll_t fp_ncclCommInitAll = nullptr;
             ncclCommDestroy_t fp_ncclCommDestroy = nullptr;
             ncclCommAbort_t fp_ncclCommAbort = nullptr;       // Optional - may not exist in older RCCL
@@ -132,8 +171,10 @@ namespace llaminar2
              */
             void clearResolvedSymbols() noexcept
             {
+                fp_ncclGetVersion = nullptr;
                 fp_ncclGetUniqueId = nullptr;
                 fp_ncclCommInitRank = nullptr;
+                fp_ncclCommInitRankConfig = nullptr;
                 fp_ncclCommInitAll = nullptr;
                 fp_ncclCommDestroy = nullptr;
                 fp_ncclCommAbort = nullptr;
@@ -256,6 +297,12 @@ namespace llaminar2
             success = success && loadSymbol(fp_ncclCommInitRank, "ncclCommInitRank");
             success = success && loadSymbol(fp_ncclCommInitAll, "ncclCommInitAll");
             success = success && loadSymbol(fp_ncclCommDestroy, "ncclCommDestroy");
+
+            // Optional config ABI for explicit CTA channel budgeting on >=4-GPU PCIe cliques.
+            if (!loadSymbol(fp_ncclGetVersion, "ncclGetVersion"))
+                fp_ncclGetVersion = nullptr;
+            if (!loadSymbol(fp_ncclCommInitRankConfig, "ncclCommInitRankConfig"))
+                fp_ncclCommInitRankConfig = nullptr;
 
             // ncclCommAbort is optional - don't fail if not found
             // It's available in RCCL 2.13+ and provides safer cleanup for unused communicators
@@ -393,6 +440,52 @@ namespace llaminar2
                 return ncclInternalError;
             }
             return fp_ncclCommInitRank(comm, nranks, commId, rank);
+        }
+
+        bool isCommInitRankConfigAvailable()
+        {
+            return fp_ncclCommInitRankConfig != nullptr && fp_ncclGetVersion != nullptr;
+        }
+
+        ncclResult_t ncclCommInitRankWithChannelBudget(
+            ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank, int min_ctas, int max_ctas)
+        {
+            if (min_ctas < 1 || max_ctas < min_ctas)
+                return ncclInvalidArgument;
+            if (!fp_ncclCommInitRankConfig || !fp_ncclGetVersion)
+            {
+                LOG_ERROR("RCCL not loaded: ncclCommInitRankConfig");
+                return ncclInternalError;
+            }
+            int library_version = 0;
+            const ncclResult_t version_result = fp_ncclGetVersion(&library_version);
+            if (version_result != ncclSuccess)
+                return version_result;
+            const int undefined = INT_MIN;
+            RCCLConfigV23000 config{
+                .size = sizeof(RCCLConfigV23000),
+                .magic = kRCCLConfigMagic,
+                .version = static_cast<unsigned int>(library_version),
+                .blocking = undefined,
+                .cga_cluster_size = undefined,
+                .min_ctas = min_ctas,
+                .max_ctas = max_ctas,
+                .net_name = nullptr,
+                .split_share = undefined,
+                .traffic_class = undefined,
+                .comm_name = nullptr,
+                .collnet_enable = undefined,
+                .cta_policy = undefined,
+                .shrink_share = undefined,
+                .nvls_ctas = undefined,
+                .channels_per_net_peer = undefined,
+                .nvlink_centric_sched = undefined,
+                .graph_usage_mode = undefined,
+                .num_rma_ctx = undefined,
+                .max_p2p_peers = undefined,
+                .graph_stream_ordering = undefined,
+            };
+            return fp_ncclCommInitRankConfig(comm, nranks, commId, rank, &config);
         }
 
         ncclResult_t ncclCommInitAll(ncclComm_t *comms, int ndev, const int *devlist)

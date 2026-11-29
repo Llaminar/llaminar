@@ -478,6 +478,47 @@ void moe_prefill_hidden_quantize_rows_kernel(
             llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(
                 val, scale));
 }
+
+/**
+ * @brief Vectorized 128-bit prefill row quantizer (8 lanes per K32 block, 32 blocks/CTA).
+ *
+ * Preserves bit-identical per-block maximum, FP16-rounded scale, and INT8 rounding
+ * relative to moe_prefill_hidden_quantize_rows_kernel while cutting HBM2 transactions
+ * and workgroup scheduling 4x on 16B-aligned prefill hidden buffers.
+ */
+__global__ __launch_bounds__(256)
+void moe_prefill_hidden_quantize_rows_vec4_kernel(
+    const float* __restrict__ hidden,
+    int8_t*      __restrict__ A_int8_out,
+    float*       __restrict__ scales_out,
+    int seq_len,
+    int K)
+{
+    const int blocks_per_row = K >> 5;
+    const unsigned block_in_row = blockIdx.x * 32u + (threadIdx.x >> 3);
+    if (block_in_row >= static_cast<unsigned>(blocks_per_row) || blockIdx.y >= static_cast<unsigned>(seq_len))
+        return;
+    const size_t block_index = static_cast<size_t>(blockIdx.y) * static_cast<size_t>(blocks_per_row) + block_in_row;
+    const int lane8 = static_cast<int>(threadIdx.x & 7u);
+    const size_t v_index = block_index * 8u + static_cast<size_t>(lane8);
+    const float4 v = reinterpret_cast<const float4*>(hidden)[v_index];
+    float abs_val = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 4, 8));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 2, 8));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 1, 8));
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(abs_val);
+    if (lane8 == 0)
+        scales_out[block_index] = scale;
+    const uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v.x, scale)));
+    const uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v.y, scale)));
+    const uint32_t q2 = static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v.z, scale)));
+    const uint32_t q3 = static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v.w, scale)));
+    reinterpret_cast<uint32_t*>(A_int8_out)[v_index] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+}
 #endif
 
 
@@ -505,10 +546,18 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
 
     if constexpr (Traits::is_8bit) {
-        // Q8_0: 32 raw INT8 values — direct load, no decode needed
-        #pragma unroll
-        for (int g = 0; g < 8; ++g)
-            packed_groups[g] = *reinterpret_cast<const int32_t*>(payload + g * 4);
+        // Q8_0: 32 raw INT8 values (16B-aligned stride=32B) — 2x 128-bit vector loads
+        const uint4* pw4 = reinterpret_cast<const uint4*>(payload);
+        const uint4 lo = pw4[0];
+        const uint4 hi = pw4[1];
+        packed_groups[0] = static_cast<int32_t>(lo.x);
+        packed_groups[1] = static_cast<int32_t>(lo.y);
+        packed_groups[2] = static_cast<int32_t>(lo.z);
+        packed_groups[3] = static_cast<int32_t>(lo.w);
+        packed_groups[4] = static_cast<int32_t>(hi.x);
+        packed_groups[5] = static_cast<int32_t>(hi.y);
+        packed_groups[6] = static_cast<int32_t>(hi.z);
+        packed_groups[7] = static_cast<int32_t>(hi.w);
     }
     else if constexpr (Traits::is_iq1_grid) {
         // IQ1_S / IQ1_M: 4 grid lookups × 8 signed elements {-1,0,+1} = 32 elements
@@ -661,41 +710,41 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
         }
     }
     else if constexpr (Traits::is_5bit) {
-        // Q5_0 / Q5_1: 20-byte payload [16B nibbles + 4B high bits]
-        const uint32_t qh_bits = *reinterpret_cast<const uint32_t*>(payload + 16);
+        // Q5_0 / Q5_1: 20-byte payload [16B nibbles + 4B high bits]; 3-insn BIT_SPREAD unpack
+        constexpr uint32_t BIT_SPREAD = 0x00204081u;
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
+        const uint32_t r0 = pw[0], r1 = pw[1], r2 = pw[2], r3 = pw[3];
+        const uint32_t qh_bits = pw[4];
+        const uint32_t raws[4]{r0, r1, r2, r3};
         if constexpr (Traits::center_5bit == 0) {
             // Q5_1: unsigned [0,31]
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const uint32_t raw = *reinterpret_cast<const uint32_t*>(payload + g * 4);
+                const uint32_t raw = raws[g];
                 const uint32_t lo_nibs = raw & 0x0F0F0F0Fu;
                 const uint32_t hb4_lo = (qh_bits >> (g * 4)) & 0xFu;
-                const uint32_t hb_lo = ((hb4_lo & 1u) << 4) | ((hb4_lo & 2u) << 11)
-                                     | ((hb4_lo & 4u) << 18) | ((hb4_lo & 8u) << 25);
+                const uint32_t hb_lo = ((hb4_lo * BIT_SPREAD) & 0x01010101u) << 4;
                 packed_groups[g] = static_cast<int32_t>(lo_nibs | hb_lo);
                 const uint32_t hi_nibs = (raw >> 4) & 0x0F0F0F0Fu;
                 const uint32_t hb4_hi = (qh_bits >> (g * 4 + 16)) & 0xFu;
-                const uint32_t hb_hi = ((hb4_hi & 1u) << 4) | ((hb4_hi & 2u) << 11)
-                                     | ((hb4_hi & 4u) << 18) | ((hb4_hi & 8u) << 25);
+                const uint32_t hb_hi = ((hb4_hi * BIT_SPREAD) & 0x01010101u) << 4;
                 packed_groups[g + 4] = static_cast<int32_t>(hi_nibs | hb_hi);
             }
         } else {
             // Q5_0: centered [-16, +15]
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const uint32_t raw = *reinterpret_cast<const uint32_t*>(payload + g * 4);
+                const uint32_t raw = raws[g];
                 const uint32_t lo_nibs = raw & 0x0F0F0F0Fu;
                 const uint32_t hb4_lo = (qh_bits >> (g * 4)) & 0xFu;
-                const uint32_t hb_lo = ((hb4_lo & 1u) << 4) | ((hb4_lo & 2u) << 11)
-                                     | ((hb4_lo & 4u) << 18) | ((hb4_lo & 8u) << 25);
+                const uint32_t hb_lo = ((hb4_lo * BIT_SPREAD) & 0x01010101u) << 4;
                 uint32_t val_lo = (lo_nibs | hb_lo) ^ 0x80808080u;
                 val_lo -= 0x10101010u;
                 val_lo ^= 0x80808080u;
                 packed_groups[g] = static_cast<int32_t>(val_lo);
                 const uint32_t hi_nibs = (raw >> 4) & 0x0F0F0F0Fu;
                 const uint32_t hb4_hi = (qh_bits >> (g * 4 + 16)) & 0xFu;
-                const uint32_t hb_hi = ((hb4_hi & 1u) << 4) | ((hb4_hi & 2u) << 11)
-                                     | ((hb4_hi & 4u) << 18) | ((hb4_hi & 8u) << 25);
+                const uint32_t hb_hi = ((hb4_hi * BIT_SPREAD) & 0x01010101u) << 4;
                 uint32_t val_hi = (hi_nibs | hb_hi) ^ 0x80808080u;
                 val_hi -= 0x10101010u;
                 val_hi ^= 0x80808080u;
@@ -762,22 +811,26 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
         }
     }
     else if constexpr (Traits::center_4bit == 8) {
-        // Q4_0: nibble - 8 → [-8, +7]
+        // Q4_0: 16B-aligned 128-bit load, nibble - 8 -> [-8, +7]
         constexpr uint32_t SWAR_ADD = 0x78787878u;
         constexpr uint32_t SWAR_XOR = 0x80808080u;
         constexpr uint32_t NIBBLE_MASK = 0x0F0F0F0Fu;
+        const uint4 raw4 = *reinterpret_cast<const uint4*>(payload);
+        const uint32_t raws[4]{raw4.x, raw4.y, raw4.z, raw4.w};
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const uint32_t raw = *reinterpret_cast<const uint32_t*>(payload + g * 4);
+            const uint32_t raw = raws[g];
             packed_groups[g]     = static_cast<int32_t>(((raw & NIBBLE_MASK) + SWAR_ADD) ^ SWAR_XOR);
             packed_groups[g + 4] = static_cast<int32_t>((((raw >> 4) & NIBBLE_MASK) + SWAR_ADD) ^ SWAR_XOR);
         }
     }
     else {
-        // Q4_1: unsigned nibbles [0,15]
+        // Q4_1 / Q4_K: 16B-aligned 128-bit load, unsigned nibbles [0,15]
+        const uint4 raw4 = *reinterpret_cast<const uint4*>(payload);
+        const uint32_t raws[4]{raw4.x, raw4.y, raw4.z, raw4.w};
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const uint32_t raw = *reinterpret_cast<const uint32_t*>(payload + g * 4);
+            const uint32_t raw = raws[g];
             packed_groups[g] = static_cast<int32_t>(raw & 0x0F0F0F0Fu);
             packed_groups[g + 4] = static_cast<int32_t>((raw >> 4) & 0x0F0F0F0Fu);
         }
@@ -1074,16 +1127,21 @@ __device__ __forceinline__ float moe_prefill_accumulate_preloaded_block(
     float acc)
 {
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
+    const int4* a128 = reinterpret_cast<const int4*>(a4);
+    const int4 a_lo = a128[0];
+    const int4 a_hi = a128[1];
     if constexpr (Traits::is_dual_scale)
     {
         int32_t acc_lo = 0;
         int32_t acc_hi = 0;
-#pragma unroll
-        for (int g = 0; g < 4; ++g)
-            acc_lo = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], acc_lo);
-#pragma unroll
-        for (int g = 4; g < 8; ++g)
-            acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], acc_hi);
+        acc_lo = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.x, packed_groups[0], acc_lo);
+        acc_lo = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.y, packed_groups[1], acc_lo);
+        acc_lo = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.z, packed_groups[2], acc_lo);
+        acc_lo = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.w, packed_groups[3], acc_lo);
+        acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.x, packed_groups[4], acc_hi);
+        acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.y, packed_groups[5], acc_hi);
+        acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.z, packed_groups[6], acc_hi);
+        acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.w, packed_groups[7], acc_hi);
 
         if constexpr (Traits::is_dual_scale_asym)
         {
@@ -1138,9 +1196,14 @@ __device__ __forceinline__ float moe_prefill_accumulate_preloaded_block(
     else
     {
         int32_t dot = 0;
-#pragma unroll
-        for (int g = 0; g < 8; ++g)
-            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.x, packed_groups[0], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.y, packed_groups[1], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.z, packed_groups[2], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_lo.w, packed_groups[3], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.x, packed_groups[4], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.y, packed_groups[5], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.z, packed_groups[6], dot);
+        dot = ::llaminar2::rocm_integer_contract::signedDot4(a_hi.w, packed_groups[7], dot);
 
         if constexpr (Traits::is_asymmetric)
         {
@@ -1911,8 +1974,168 @@ __device__ __forceinline__ void moe_prefill_block_barrier()
 #endif
 }
 
+/**
+ * @brief One-block raw weight prefetch container for compact 4/5/8-bit MoE formats.
+ *
+ * Issuing the next K-block's raw global payload and metadata loads into registers
+ * before consuming the current block hides HBM2 latency behind TILE_M sdot4+commit
+ * iterations without increasing LDS usage or altering any floating-point arithmetic.
+ */
+template <NativeQuantisedFormatPrefill FMT>
+constexpr bool moe_prefill_supports_weight_prefetch()
+{
+    return FMT == NATIVE_QUANTISED_PF_Q4_0 ||
+           FMT == NATIVE_QUANTISED_PF_Q4_1 ||
+           FMT == NATIVE_QUANTISED_PF_Q5_0 ||
+           FMT == NATIVE_QUANTISED_PF_Q5_1 ||
+           FMT == NATIVE_QUANTISED_PF_Q8_0;
+}
+
+template <NativeQuantisedFormatPrefill FMT>
+struct MoEPrefillRawWeightBlock
+{
+    uint4 p4_0{};
+    uint4 p4_1{};
+    uint32_t qh = 0u;
+    uint16_t sc = 0u;
+    uint16_t mn = 0u;
+};
+
+template <NativeQuantisedFormatPrefill FMT>
+__device__ __forceinline__ MoEPrefillRawWeightBlock<FMT>
+moe_prefill_fetch_raw_weight_block(
+    const DeviceNativeQuantisedMatrixDesc& desc,
+    size_t linear)
+{
+    using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
+    MoEPrefillRawWeightBlock<FMT> raw{};
+    const uint8_t* payload = desc.payload + linear * static_cast<size_t>(Traits::payload_bytes);
+    if constexpr (FMT == NATIVE_QUANTISED_PF_Q4_0 || FMT == NATIVE_QUANTISED_PF_Q4_1)
+    {
+        raw.p4_0 = *reinterpret_cast<const uint4*>(payload);
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q5_0 || FMT == NATIVE_QUANTISED_PF_Q5_1)
+    {
+#if defined(__GFX9__)
+        raw.p4_0 = *reinterpret_cast<const uint4*>(payload);
+        raw.qh = *reinterpret_cast<const uint32_t*>(payload + 16u);
+#else
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
+        raw.p4_0 = make_uint4(pw[0], pw[1], pw[2], pw[3]);
+        raw.qh = pw[4];
+#endif
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q8_0)
+    {
+        const uint4* p4 = reinterpret_cast<const uint4*>(payload);
+        raw.p4_0 = p4[0];
+        raw.p4_1 = p4[1];
+    }
+    raw.sc = static_cast<const uint16_t*>(desc.scales)[linear];
+    if constexpr (Traits::is_asymmetric)
+    {
+        raw.mn = static_cast<const uint16_t*>(desc.mins)[linear];
+    }
+    return raw;
+}
+
+template <NativeQuantisedFormatPrefill FMT>
+__device__ __forceinline__ void
+moe_prefill_unpack_raw_weight_block(
+    const MoEPrefillRawWeightBlock<FMT>& raw,
+    int32_t (&packed_groups)[8],
+    MoEPrefillDecodedBlockWeights<FMT>& block_weights)
+{
+    using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
+    block_weights = {};
+    if constexpr (FMT == NATIVE_QUANTISED_PF_Q4_0)
+    {
+        constexpr uint32_t SWAR_ADD = 0x78787878u;
+        constexpr uint32_t SWAR_XOR = 0x80808080u;
+        constexpr uint32_t NIBBLE_MASK = 0x0F0F0F0Fu;
+        const uint32_t raws[4]{raw.p4_0.x, raw.p4_0.y, raw.p4_0.z, raw.p4_0.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+        {
+            packed_groups[g]     = static_cast<int32_t>(((raws[g] & NIBBLE_MASK) + SWAR_ADD) ^ SWAR_XOR);
+            packed_groups[g + 4] = static_cast<int32_t>((((raws[g] >> 4) & NIBBLE_MASK) + SWAR_ADD) ^ SWAR_XOR);
+        }
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q4_1)
+    {
+        const uint32_t raws[4]{raw.p4_0.x, raw.p4_0.y, raw.p4_0.z, raw.p4_0.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+        {
+            packed_groups[g]     = static_cast<int32_t>(raws[g] & 0x0F0F0F0Fu);
+            packed_groups[g + 4] = static_cast<int32_t>((raws[g] >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q5_1)
+    {
+        constexpr uint32_t BIT_SPREAD = 0x00204081u;
+        const uint32_t raws[4]{raw.p4_0.x, raw.p4_0.y, raw.p4_0.z, raw.p4_0.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+        {
+            const uint32_t lo_nibs = raws[g] & 0x0F0F0F0Fu;
+            const uint32_t hb_lo = ((((raw.qh >> (g * 4)) & 0xFu) * BIT_SPREAD) & 0x01010101u) << 4;
+            packed_groups[g] = static_cast<int32_t>(lo_nibs | hb_lo);
+            const uint32_t hi_nibs = (raws[g] >> 4) & 0x0F0F0F0Fu;
+            const uint32_t hb_hi = ((((raw.qh >> (g * 4 + 16)) & 0xFu) * BIT_SPREAD) & 0x01010101u) << 4;
+            packed_groups[g + 4] = static_cast<int32_t>(hi_nibs | hb_hi);
+        }
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q5_0)
+    {
+        constexpr uint32_t BIT_SPREAD = 0x00204081u;
+        const uint32_t raws[4]{raw.p4_0.x, raw.p4_0.y, raw.p4_0.z, raw.p4_0.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+        {
+            const uint32_t lo_nibs = raws[g] & 0x0F0F0F0Fu;
+            const uint32_t hb_lo = ((((raw.qh >> (g * 4)) & 0xFu) * BIT_SPREAD) & 0x01010101u) << 4;
+            uint32_t val_lo = (lo_nibs | hb_lo) ^ 0x80808080u;
+            val_lo -= 0x10101010u;
+            val_lo ^= 0x80808080u;
+            packed_groups[g] = static_cast<int32_t>(val_lo);
+            const uint32_t hi_nibs = (raws[g] >> 4) & 0x0F0F0F0Fu;
+            const uint32_t hb_hi = ((((raw.qh >> (g * 4 + 16)) & 0xFu) * BIT_SPREAD) & 0x01010101u) << 4;
+            uint32_t val_hi = (hi_nibs | hb_hi) ^ 0x80808080u;
+            val_hi -= 0x10101010u;
+            val_hi ^= 0x80808080u;
+            packed_groups[g + 4] = static_cast<int32_t>(val_hi);
+        }
+    }
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_Q8_0)
+    {
+        packed_groups[0] = static_cast<int32_t>(raw.p4_0.x);
+        packed_groups[1] = static_cast<int32_t>(raw.p4_0.y);
+        packed_groups[2] = static_cast<int32_t>(raw.p4_0.z);
+        packed_groups[3] = static_cast<int32_t>(raw.p4_0.w);
+        packed_groups[4] = static_cast<int32_t>(raw.p4_1.x);
+        packed_groups[5] = static_cast<int32_t>(raw.p4_1.y);
+        packed_groups[6] = static_cast<int32_t>(raw.p4_1.z);
+        packed_groups[7] = static_cast<int32_t>(raw.p4_1.w);
+    }
+    block_weights.s0 = rocm_native_quantised_load_single_weight_scale<FMT>(raw.sc, uint16_t{0});
+    if constexpr (Traits::is_asymmetric)
+    {
+        block_weights.s1 = __half2float(*reinterpret_cast<const __half*>(&raw.mn));
+    }
+}
+
 template <NativeQuantisedFormatPrefill FMT, int TILE_M, int TILE_N>
-__global__ __launch_bounds__(TILE_N, 2)
+__global__ __launch_bounds__(
+    TILE_N,
+#if defined(__GFX9__)
+    (TILE_N == 64 && (TILE_M == 8 || TILE_M == 12) &&
+     (FMT == NATIVE_QUANTISED_PF_Q4_0 || FMT == NATIVE_QUANTISED_PF_Q4_1 ||
+      FMT == NATIVE_QUANTISED_PF_Q8_0)) ? 16 : 2
+#else
+    2
+#endif
+)
 void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
     const int8_t* __restrict__ A_int8,
     const float* __restrict__ scales_A_blockwise,
@@ -1944,9 +2167,16 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                   "grouped-prefill gate/up supports row tiles 4/8/12/16");
     static_assert(TILE_N == 64 || TILE_N == 128 || TILE_N == 256,
                   "grouped-prefill gate/up supports column tiles 64/128/256");
-    const int n = static_cast<int>(blockIdx.x) * TILE_N + threadIdx.x;
+    // When gridDim.z == 1 (launched whenever N % 32 == 0), virtual columns [0, N) compute
+    // Gate and [N, 2*N) compute Up in one grid, eliminating duplicate A_int8/sum_a staging
+    // and tail-lane waste (e.g. F=160 -> 2*160=320 = 5 exact 64-col CTAs with 0% idle lanes!).
+    const bool fused_roles = (gridDim.z == 1u);
+    const int virtual_col = static_cast<int>(blockIdx.x) * TILE_N + static_cast<int>(threadIdx.x);
+    const int projection_role = fused_roles
+        ? ((virtual_col >= N) ? 1 : 0)
+        : static_cast<int>(blockIdx.z);
+    const int n = fused_roles ? (projection_role == 0 ? virtual_col : (virtual_col - N)) : virtual_col;
     const int directory_index = static_cast<int>(blockIdx.y);
-    const int projection_role = static_cast<int>(blockIdx.z);
     if (directory_index >= max_directory_tiles || projection_role > 1)
         return;
     if (adaptive_tile_count &&
@@ -1979,12 +2209,21 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
     const int rows_in_tile = min(TILE_M, count - first_row);
     const int first_grouped_slot = grouped_offset + first_row;
 
-    const DeviceNativeQuantisedMatrixDesc desc =
-        projection_role == 0 ? gate_descs[expert_id] : up_descs[expert_id];
-    if (!prefill_native_quantised_desc_shape_ok<FMT>(desc, N, K))
+    // Validate Gate/Up descriptors CTA-uniformly so mixed-codebook layers never diverge across barriers.
+    const int cta_col_begin = static_cast<int>(blockIdx.x) * TILE_N;
+    const bool cta_has_gate = fused_roles ? (cta_col_begin < N) : (projection_role == 0);
+    const bool cta_has_up   = fused_roles ? (cta_col_begin + TILE_N > N) : (projection_role == 1);
+    const DeviceNativeQuantisedMatrixDesc gate_d = cta_has_gate ? gate_descs[expert_id] : DeviceNativeQuantisedMatrixDesc{};
+    const DeviceNativeQuantisedMatrixDesc up_d   = cta_has_up   ? up_descs[expert_id]   : DeviceNativeQuantisedMatrixDesc{};
+    const bool gate_ok = cta_has_gate && prefill_native_quantised_desc_shape_ok<FMT>(gate_d, N, K);
+    const bool up_ok   = cta_has_up   && prefill_native_quantised_desc_shape_ok<FMT>(up_d, N, K);
+    if (!gate_ok && !up_ok)
         return;
 
-    const int k_partitions = k_partition_policy.forDescriptor(desc);
+    const DeviceNativeQuantisedMatrixDesc desc = projection_role == 0 ? gate_d : up_d;
+    const int k_partitions = gate_ok
+        ? k_partition_policy.forDescriptor(gate_d)
+        : k_partition_policy.forDescriptor(up_d);
 
     float* projection_out = projection_role == 0 ? gate_out : up_out;
     const int blocks_per_row = K / 32;
@@ -2004,7 +2243,9 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
      * descriptor or output memory work. Returning them above would make the
      * workgroup barrier protocol divergent and corrupt later row tiles.
      */
-    const bool owns_column = n < N;
+    const bool owns_column =
+        (fused_roles ? (virtual_col < 2 * N) : (n < N)) &&
+        (projection_role == 0 ? gate_ok : up_ok);
 
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
     constexpr int kSumAStride =
@@ -2012,14 +2253,19 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
         Traits::is_dual_scale_asym ? 2 :
         Traits::is_asymmetric ? 1 : 0;
 
-    // K_BATCH=3 keeps 12x256 total LDS at 15.5 KB (<= 16 KB -> 4 WGs/CU = 16 waves/CU on MI50)
-    // while cutting workgroup barriers 3x versus single-block staging.
-    constexpr int K_BATCH = 3;
+    constexpr bool kPrefetchWeights = moe_prefill_supports_weight_prefetch<FMT>();
+    constexpr bool kRegTotals =
+        ((TILE_M <= 8) || ((TILE_M == 12 || TILE_M == 16) && TILE_N == 64)) && kPrefetchWeights;
+    constexpr int K_BATCH =
+        (TILE_M <= 8) ? 4 : (((TILE_M == 12 || TILE_M == 16) && TILE_N == 64 && kPrefetchWeights) ? 2 : 3);
+    constexpr bool kFloatSumA = (kSumAStride == 1);
     __shared__ __align__(16) int32_t staged_A[2][K_BATCH][TILE_M * 8];
     __shared__ float staged_scales[2][K_BATCH][TILE_M];
-    __shared__ int32_t staged_sum_a[2][K_BATCH][kSumAStride > 0 ? TILE_M * kSumAStride : 1];
-    __shared__ float s_totals[TILE_M][TILE_N];
+    __shared__ int32_t staged_sum_a[2][K_BATCH][(kSumAStride > 0 && !kFloatSumA) ? TILE_M * kSumAStride : 1];
+    __shared__ float staged_sum_a_f[2][K_BATCH][kFloatSumA ? TILE_M : 1];
+    __shared__ float s_totals[kRegTotals ? 1 : TILE_M][kRegTotals ? 1 : TILE_N];
     __shared__ int source_rows[TILE_M];
+    float reg_totals[kRegTotals ? TILE_M : 1] = {};
 
     if (threadIdx.x < static_cast<unsigned int>(rows_in_tile))
     {
@@ -2047,7 +2293,7 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
 
     const int u_rows = __builtin_amdgcn_readfirstlane(rows_in_tile);
 
-    // Zero-init inactive tail slots once across all K_BATCH buffers so 2-row groups run branchlessly.
+    // Zero-init inactive tail slots once across all K_BATCH buffers.
     for (int kb = 0; kb < K_BATCH; ++kb)
     {
         if (static_cast<int>(threadIdx.x) >= u_rows * 8 &&
@@ -2061,7 +2307,12 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
         {
             staged_scales[0][kb][threadIdx.x] = 0.0f;
             staged_scales[1][kb][threadIdx.x] = 0.0f;
-            if constexpr (kSumAStride > 0)
+            if constexpr (kFloatSumA)
+            {
+                staged_sum_a_f[0][kb][threadIdx.x] = 0.0f;
+                staged_sum_a_f[1][kb][threadIdx.x] = 0.0f;
+            }
+            else if constexpr (kSumAStride > 0)
             {
 #pragma unroll
                 for (int s = 0; s < kSumAStride; ++s)
@@ -2073,15 +2324,12 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
         }
     }
 
-    // Stage up to K_BATCH (4) consecutive K-blocks in parallel across K_BATCH * TILE_M <= 64 lanes,
-    // cutting workgroup barrier count 4x and hiding activation loads behind 4 K-blocks of weight decode.
     const auto stage_k_batch = [&](int b_start, int b_count, int buf) __attribute__((always_inline))
     {
-        const int tid = static_cast<int>(threadIdx.x);
-        if (tid < b_count * TILE_M)
+        for (int idx = static_cast<int>(threadIdx.x); idx < b_count * TILE_M; idx += TILE_N)
         {
-            const int kb = tid / TILE_M;
-            const int r = tid - kb * TILE_M;
+            const int kb = idx / TILE_M;
+            const int r = idx - kb * TILE_M;
             if (r < u_rows)
             {
                 const int block_idx = b_start + kb;
@@ -2108,36 +2356,74 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                         hi.y, ones, ::llaminar2::rocm_integer_contract::signedDot4(hi.x, ones, 0));
                     const int32_t s3 = ::llaminar2::rocm_integer_contract::signedDot4(
                         hi.w, ones, ::llaminar2::rocm_integer_contract::signedDot4(hi.z, ones, 0));
-                    const int sb = r * kSumAStride;
-                    if constexpr (FMT == NATIVE_QUANTISED_PF_IQ1_M)
+                    if constexpr (kFloatSumA)
                     {
+                        staged_sum_a_f[buf][kb][r] = static_cast<float>((s0 + s1) + (s2 + s3));
+                    }
+                    else if constexpr (FMT == NATIVE_QUANTISED_PF_IQ1_M)
+                    {
+                        const int sb = r * kSumAStride;
                         staged_sum_a[buf][kb][sb + 0] = s0;
                         staged_sum_a[buf][kb][sb + 1] = s1;
                         staged_sum_a[buf][kb][sb + 2] = s2;
                         staged_sum_a[buf][kb][sb + 3] = s3;
                     }
-                    else if constexpr (Traits::is_dual_scale_asym)
-                    {
-                        staged_sum_a[buf][kb][sb + 0] = s0 + s1;
-                        staged_sum_a[buf][kb][sb + 1] = s2 + s3;
-                    }
                     else
                     {
-                        staged_sum_a[buf][kb][sb] = (s0 + s1) + (s2 + s3);
+                        const int sb = r * kSumAStride;
+                        staged_sum_a[buf][kb][sb + 0] = s0 + s1;
+                        staged_sum_a[buf][kb][sb + 1] = s2 + s3;
                     }
                 }
             }
         }
     };
 
+    if constexpr (!kRegTotals)
+    {
 #pragma unroll
-    for (int local_row = 0; local_row < TILE_M; ++local_row)
-        s_totals[local_row][threadIdx.x] = 0.0f;
+        for (int local_row = 0; local_row < TILE_M; ++local_row)
+            s_totals[local_row][threadIdx.x] = 0.0f;
+    }
 
     const int u_k_partitions = __builtin_amdgcn_readfirstlane(k_partitions);
     const int u_blocks_per_row = __builtin_amdgcn_readfirstlane(blocks_per_row);
     const int blocks_per_partition =
         (u_blocks_per_row + u_k_partitions - 1) / u_k_partitions;
+
+    auto accum_row_block = [&](const MoEPrefillDecodedBlockWeights<FMT>& bw,
+                               const int32_t (&pg)[8], int buf, int lkb, int local_row,
+                               float acc_in) __attribute__((always_inline)) -> float
+    {
+        const int32_t* a4 = staged_A[buf][lkb] + local_row * 8;
+        if constexpr (kFloatSumA)
+        {
+            int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[0], pg[0], 0);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[1], pg[1], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[2], pg[2], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[3], pg[3], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[4], pg[4], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[5], pg[5], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[6], pg[6], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[7], pg[7], dot);
+            const float sa = staged_scales[buf][lkb][local_row];
+            const float scaled_dot = ::llaminar2::device_fp32_contract::multiply(
+                ::llaminar2::device_fp32_contract::multiply(sa, bw.s0),
+                static_cast<float>(dot));
+            const float min_corr = ::llaminar2::device_fp32_contract::multiply(
+                ::llaminar2::device_fp32_contract::multiply(sa, bw.s1),
+                staged_sum_a_f[buf][lkb][local_row]);
+            return ::llaminar2::device_fp32_contract::add(
+                acc_in, ::llaminar2::device_fp32_contract::add(scaled_dot, min_corr));
+        }
+        else
+        {
+            const int32_t* sum_row =
+                kSumAStride > 0 ? (staged_sum_a[buf][lkb] + local_row * kSumAStride) : nullptr;
+            return moe_prefill_accumulate_preloaded_block<FMT>(
+                bw, pg, a4, sum_row, staged_scales[buf][lkb][local_row], acc_in);
+        }
+    };
 
     if (u_blocks_per_row > 0)
     {
@@ -2146,6 +2432,13 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
     }
     int cur_buf = 0;
     int staged_batch_base = 0;
+
+    MoEPrefillRawWeightBlock<FMT> pf_raw{};
+    if constexpr (kPrefetchWeights)
+    {
+        if (owns_column && u_blocks_per_row > 0)
+            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+    }
 
 #pragma unroll 1
     for (int partition = 0; partition < u_k_partitions; ++partition)
@@ -2156,9 +2449,6 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
         for (int b = begin; b < end; ++b)
         {
             const int local_kb = b - staged_batch_base;
-            // Issue the next K_BATCH activation preload BEFORE decoding packed_groups[8] and
-            // block_weights so activation staging registers and weight decode registers never
-            // overlap in live range (saves 12-16 VGPRs, unlocking 4 waves/SIMD on MI50).
             if (local_kb == 0 && staged_batch_base + K_BATCH < u_blocks_per_row)
             {
                 const int next_start = staged_batch_base + K_BATCH;
@@ -2167,15 +2457,30 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
 
             if (owns_column)
             {
-                constexpr int payload_bytes = Traits::payload_bytes;
-                const size_t linear =
-                    static_cast<size_t>(b) * static_cast<size_t>(N) +
-                    static_cast<size_t>(n);
-                const uint8_t* payload = payload_base + linear * payload_bytes;
                 int32_t packed_groups[8];
-                moe_prefill_decode_groups<FMT>(payload, packed_groups);
-                const MoEPrefillDecodedBlockWeights<FMT> block_weights =
-                    moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                MoEPrefillDecodedBlockWeights<FMT> block_weights{};
+                if constexpr (kPrefetchWeights)
+                {
+                    const MoEPrefillRawWeightBlock<FMT> cur_raw = pf_raw;
+                    if (b + 1 < u_blocks_per_row)
+                    {
+                        const size_t next_linear =
+                            static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
+                            static_cast<size_t>(n);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                    }
+                    moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
+                }
+                else
+                {
+                    constexpr int payload_bytes = Traits::payload_bytes;
+                    const size_t linear =
+                        static_cast<size_t>(b) * static_cast<size_t>(N) +
+                        static_cast<size_t>(n);
+                    const uint8_t* payload = payload_base + linear * payload_bytes;
+                    moe_prefill_decode_groups<FMT>(payload, packed_groups);
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                }
 #pragma unroll
                 for (int rg = 0; rg < TILE_M; rg += 2)
                 {
@@ -2185,14 +2490,8 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                         for (int ri = 0; ri < 2; ++ri)
                         {
                             const int local_row = rg + ri;
-                            const int32_t* a4 = staged_A[cur_buf][local_kb] + local_row * 8;
-                            const int32_t* sum_row =
-                                kSumAStride > 0 ? (staged_sum_a[cur_buf][local_kb] + local_row * kSumAStride) : nullptr;
-                            partials[local_row] = moe_prefill_accumulate_preloaded_block<FMT>(
-                                block_weights, packed_groups, a4,
-                                sum_row,
-                                staged_scales[cur_buf][local_kb][local_row],
-                                partials[local_row]);
+                            partials[local_row] = accum_row_block(
+                                block_weights, packed_groups, cur_buf, local_kb, local_row, partials[local_row]);
                         }
                     }
                 }
@@ -2212,10 +2511,20 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
             {
                 if (local_row < u_rows)
                 {
-                    s_totals[local_row][threadIdx.x] = u_k_partitions == 1
-                                            ? partials[local_row]
-                                            : rocm_native_quantised_accumulate_rn(
-                                                  s_totals[local_row][threadIdx.x], partials[local_row]);
+                    if constexpr (kRegTotals)
+                    {
+                        reg_totals[local_row] = u_k_partitions == 1
+                                                ? partials[local_row]
+                                                : rocm_native_quantised_accumulate_rn(
+                                                      reg_totals[local_row], partials[local_row]);
+                    }
+                    else
+                    {
+                        s_totals[local_row][threadIdx.x] = u_k_partitions == 1
+                                                ? partials[local_row]
+                                                : rocm_native_quantised_accumulate_rn(
+                                                      s_totals[local_row][threadIdx.x], partials[local_row]);
+                    }
                 }
             }
         }
@@ -2231,11 +2540,13 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                 const int grouped_slot = first_grouped_slot + local_row;
                 projection_out[
                     static_cast<size_t>(grouped_slot) * static_cast<size_t>(N) +
-                    static_cast<size_t>(n)] = s_totals[local_row][threadIdx.x];
+                    static_cast<size_t>(n)] = kRegTotals ? reg_totals[local_row] : s_totals[local_row][threadIdx.x];
             }
         }
     }
 }
+
+#include "ROCmMoEGroupedPrefillKB5.hip.inc"
 
 
 /**
@@ -2810,7 +3121,7 @@ static constexpr int kMoESwiGLUQuantizeThreads = 256;
  * @param admission Borrowed immutable geometry and live grouping publication.
  */
 #if LLAMINAR_ROCM_MOE_PREFILL_SHARD < 0
-__global__ __launch_bounds__(kMoESwiGLUQuantizeThreads)
+__global__ __launch_bounds__(kMoESwiGLUQuantizeThreads, 4)
 void moe_grouped_swiglu_quantize_prefill_kernel(
     const float* __restrict__ gate_data,         // [total_slots, intermediate]
     const float* __restrict__ up_data,           // [total_slots, intermediate]
@@ -2819,42 +3130,33 @@ void moe_grouped_swiglu_quantize_prefill_kernel(
     int intermediate,
     ROCmMoEGroupedRouteAdmission admission)
 {
-    constexpr int blocks_per_workgroup = kMoESwiGLUQuantizeThreads / 32;
+    (void)admission;
+    // 8 threads per K32 block (each thread owns 1x float4 = 4 elements -> 32 blocks/CTA, 4x less traffic).
+    // Preserves 0-ULP bit-identical SwiGLU, max-abs reduction, scale, and Q8 rounding.
+    constexpr int blocks_per_workgroup = kMoESwiGLUQuantizeThreads / 8;
     const int blocks_per_row = intermediate / 32;
-    const size_t grouped_block = static_cast<size_t>(blockIdx.x) *
-        blocks_per_workgroup + threadIdx.x / 32;
-    const size_t live_blocks = static_cast<size_t>(admission.activeSlots()) *
-        blocks_per_row;
-    // The predicate is uniform within each independent 32-lane max tree.
-    // No CTA barrier follows it and empty participants read no projection data.
-    if (grouped_block >= live_blocks)
-        return;
-
-    const int lane = threadIdx.x % 32;
-    const size_t idx = grouped_block * 32 + lane;
-
-    // Use the exact serial-decode exponential and reciprocal instruction tree.
-    const float g = gate_data[idx];
-    const float u = up_data[idx];
-    const float val =
-        llaminar2::rocm::decode_equivalent::swigluValue(g, u);
-
-    // Warp-cooperative max reduction for quantization
-    float abs_val = fabsf(val);
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1)
-        abs_val = fmaxf(abs_val, __shfl_xor(abs_val, mask, 32));
-
-    const float scale =
-        llaminar2::rocm::decode_equivalent::q8Scale(abs_val);
-
-    if (lane == 0)
-        scales_out[grouped_block] = scale;
-
-    A_int8_out[idx] =
-        static_cast<int8_t>(
-            llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(
-                val, scale));
+    const size_t grouped_block = static_cast<size_t>(blockIdx.x) * blocks_per_workgroup + (threadIdx.x >> 3);
+    const size_t live_blocks = static_cast<size_t>(admission.activeSlots()) * blocks_per_row;
+    if (grouped_block >= live_blocks) return;
+    const int lane8 = static_cast<int>(threadIdx.x & 7u);
+    const size_t vidx = grouped_block * 8u + static_cast<size_t>(lane8);
+    const float4 gv = reinterpret_cast<const float4*>(gate_data)[vidx];
+    const float4 uv = reinterpret_cast<const float4*>(up_data)[vidx];
+    const float v0 = llaminar2::rocm::decode_equivalent::swigluValue(gv.x, uv.x);
+    const float v1 = llaminar2::rocm::decode_equivalent::swigluValue(gv.y, uv.y);
+    const float v2 = llaminar2::rocm::decode_equivalent::swigluValue(gv.z, uv.z);
+    const float v3 = llaminar2::rocm::decode_equivalent::swigluValue(gv.w, uv.w);
+    float abs_val = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 4, 8));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 2, 8));
+    abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 1, 8));
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(abs_val);
+    if (lane8 == 0) scales_out[grouped_block] = scale;
+    const uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v0, scale)));
+    const uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v1, scale)));
+    const uint32_t q2 = static_cast<uint8_t>(static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v2, scale)));
+    const uint32_t q3 = static_cast<uint8_t>(static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8FromScale(v3, scale)));
+    reinterpret_cast<uint32_t*>(A_int8_out)[vidx] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 }
 #endif
 
@@ -2973,14 +3275,25 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
         Traits::is_dual_scale_asym ? 2 :
         Traits::is_asymmetric ? 1 : 0;
 
-    constexpr int K_BATCH = 3;
+    // For compact 4/5/8-bit formats up to TILE_M=16, K_BATCH=5 fits all 5 K-blocks of F=160 in
+    // ONE single stage + ONE barrier (6.4 KB LDS -> 4 WGs/CU on MI50), while reg_totals eliminates
+    // s_totals LDS traffic and keeps VGPRs <= 56 (0B spills).
+    constexpr bool kPrefetchWeights = moe_prefill_supports_weight_prefetch<FMT>();
+    constexpr bool kRegTotals = (TILE_M <= 16) && kPrefetchWeights;
+    constexpr int K_BATCH = (kRegTotals || TILE_M <= 8) ? 5 : 3;
     __shared__ __align__(16) int32_t staged_A[2][K_BATCH][TILE_M * 8];
     __shared__ float staged_scales[2][K_BATCH][TILE_M];
     __shared__ int32_t staged_sum_a[2][K_BATCH][kSumAStride > 0 ? TILE_M * kSumAStride : 1];
-    __shared__ float s_totals[TILE_M][TILE_N];
+    __shared__ float s_totals[kRegTotals ? 1 : TILE_M][kRegTotals ? 1 : TILE_N];
+    float reg_totals[kRegTotals ? TILE_M : 1] = {};
 
     const int u_rows = __builtin_amdgcn_readfirstlane(rows_in_tile);
     const int u_first_slot = __builtin_amdgcn_readfirstlane(first_grouped_slot);
+    const int u_k_partitions = __builtin_amdgcn_readfirstlane(k_partitions);
+    const int u_blocks_per_row = __builtin_amdgcn_readfirstlane(blocks_per_row);
+    const bool single_stage_fast =
+        (u_blocks_per_row <= K_BATCH) &&
+        (u_k_partitions == 1 || u_k_partitions == u_blocks_per_row);
 
     for (int kb = 0; kb < K_BATCH; ++kb)
     {
@@ -3009,11 +3322,10 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
 
     const auto stage_k_batch = [&](int b_start, int b_count, int buf) __attribute__((always_inline))
     {
-        const int tid = static_cast<int>(threadIdx.x);
-        if (tid < b_count * TILE_M)
+        for (int idx = static_cast<int>(threadIdx.x); idx < b_count * TILE_M; idx += TILE_N)
         {
-            const int kb = tid / TILE_M;
-            const int r = tid - kb * TILE_M;
+            const int kb = idx / TILE_M;
+            const int r = idx - kb * TILE_M;
             if (r < u_rows)
             {
                 const int block_idx = b_start + kb;
@@ -3062,12 +3374,6 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
         }
     };
 
-#pragma unroll
-    for (int local_row = 0; local_row < TILE_M; ++local_row)
-        s_totals[local_row][threadIdx.x] = 0.0f;
-
-    const int u_k_partitions = __builtin_amdgcn_readfirstlane(k_partitions);
-    const int u_blocks_per_row = __builtin_amdgcn_readfirstlane(blocks_per_row);
     const int blocks_per_partition =
         (u_blocks_per_row + u_k_partitions - 1) / u_k_partitions;
 
@@ -3076,9 +3382,110 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
         stage_k_batch(0, min(K_BATCH, u_blocks_per_row), 0);
         moe_prefill_block_barrier<TILE_N>();
     }
+
+    if (single_stage_fast)
+    {
+        const bool per_block_partition = (u_k_partitions > 1);
+        if (owns_column)
+        {
+            float partials[TILE_M] = {};
+            MoEPrefillRawWeightBlock<FMT> pf_raw{};
+            if constexpr (kPrefetchWeights)
+            {
+                if (u_blocks_per_row > 0)
+                    pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+            }
+#pragma unroll 1
+            for (int b = 0; b < u_blocks_per_row; ++b)
+            {
+                int32_t packed_groups[8];
+                MoEPrefillDecodedBlockWeights<FMT> block_weights{};
+                if constexpr (kPrefetchWeights)
+                {
+                    const MoEPrefillRawWeightBlock<FMT> cur_raw = pf_raw;
+                    if (b + 1 < u_blocks_per_row)
+                    {
+                        const size_t next_linear =
+                            static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
+                            static_cast<size_t>(n);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                    }
+                    moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
+                }
+                else
+                {
+                    constexpr int payload_bytes = Traits::payload_bytes;
+                    const size_t linear =
+                        static_cast<size_t>(b) * static_cast<size_t>(N) +
+                        static_cast<size_t>(n);
+                    const uint8_t* payload = payload_base + linear * payload_bytes;
+                    moe_prefill_decode_groups<FMT>(payload, packed_groups);
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                }
+#pragma unroll
+                for (int rg = 0; rg < TILE_M; rg += 2)
+                {
+                    if (rg < u_rows)
+                    {
+#pragma unroll
+                        for (int ri = 0; ri < 2; ++ri)
+                        {
+                            const int local_row = rg + ri;
+                            const int32_t* a4 = staged_A[0][b] + local_row * 8;
+                            const int32_t* sum_row =
+                                kSumAStride > 0 ? (staged_sum_a[0][b] + local_row * kSumAStride) : nullptr;
+                            if (per_block_partition)
+                            {
+                                const float part_val = moe_prefill_accumulate_preloaded_block<FMT>(
+                                    block_weights, packed_groups, a4,
+                                    sum_row,
+                                    staged_scales[0][b][local_row],
+                                    0.0f);
+                                partials[local_row] = rocm_native_quantised_accumulate_rn(
+                                    partials[local_row], part_val);
+                            }
+                            else
+                            {
+                                partials[local_row] = moe_prefill_accumulate_preloaded_block<FMT>(
+                                    block_weights, packed_groups, a4,
+                                    sum_row,
+                                    staged_scales[0][b][local_row],
+                                    partials[local_row]);
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int local_row = 0; local_row < TILE_M; ++local_row)
+            {
+                if (local_row < u_rows)
+                {
+                    const int grouped_slot = u_first_slot + local_row;
+                    down_partials[
+                        static_cast<size_t>(grouped_slot) * static_cast<size_t>(N) +
+                        static_cast<size_t>(n)] = partials[local_row];
+                }
+            }
+        }
+        return;
+    }
+
+    if constexpr (!kRegTotals)
+    {
+#pragma unroll
+        for (int local_row = 0; local_row < TILE_M; ++local_row)
+            s_totals[local_row][threadIdx.x] = 0.0f;
+    }
     int cur_buf = 0;
     int staged_batch_base = 0;
 
+    MoEPrefillRawWeightBlock<FMT> pf_raw{};
+    if constexpr (kPrefetchWeights)
+    {
+        if (owns_column && u_blocks_per_row > 0)
+            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+    }
 #pragma unroll 1
     for (int partition = 0; partition < u_k_partitions; ++partition)
     {
@@ -3096,15 +3503,30 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
 
             if (owns_column)
             {
-                constexpr int payload_bytes = Traits::payload_bytes;
-                const size_t linear =
-                    static_cast<size_t>(b) * static_cast<size_t>(N) +
-                    static_cast<size_t>(n);
-                const uint8_t* payload = payload_base + linear * payload_bytes;
                 int32_t packed_groups[8];
-                moe_prefill_decode_groups<FMT>(payload, packed_groups);
-                const MoEPrefillDecodedBlockWeights<FMT> block_weights =
-                    moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                MoEPrefillDecodedBlockWeights<FMT> block_weights{};
+                if constexpr (kPrefetchWeights)
+                {
+                    const MoEPrefillRawWeightBlock<FMT> cur_raw = pf_raw;
+                    if (b + 1 < u_blocks_per_row)
+                    {
+                        const size_t next_linear =
+                            static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
+                            static_cast<size_t>(n);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                    }
+                    moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
+                }
+                else
+                {
+                    constexpr int payload_bytes = Traits::payload_bytes;
+                    const size_t linear =
+                        static_cast<size_t>(b) * static_cast<size_t>(N) +
+                        static_cast<size_t>(n);
+                    const uint8_t* payload = payload_base + linear * payload_bytes;
+                    moe_prefill_decode_groups<FMT>(payload, packed_groups);
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                }
 #pragma unroll
                 for (int rg = 0; rg < TILE_M; rg += 2)
                 {
@@ -3141,10 +3563,20 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
             {
                 if (local_row < u_rows)
                 {
-                    s_totals[local_row][threadIdx.x] = u_k_partitions == 1
-                                            ? partials[local_row]
-                                            : rocm_native_quantised_accumulate_rn(
-                                                  s_totals[local_row][threadIdx.x], partials[local_row]);
+                    if constexpr (kRegTotals)
+                    {
+                        reg_totals[local_row] = u_k_partitions == 1
+                                                ? partials[local_row]
+                                                : rocm_native_quantised_accumulate_rn(
+                                                      reg_totals[local_row], partials[local_row]);
+                    }
+                    else
+                    {
+                        s_totals[local_row][threadIdx.x] = u_k_partitions == 1
+                                                ? partials[local_row]
+                                                : rocm_native_quantised_accumulate_rn(
+                                                      s_totals[local_row][threadIdx.x], partials[local_row]);
+                    }
                 }
             }
         }
@@ -3160,9 +3592,388 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
                 const int grouped_slot = u_first_slot + local_row;
                 down_partials[
                     static_cast<size_t>(grouped_slot) * static_cast<size_t>(N) +
-                    static_cast<size_t>(n)] = s_totals[local_row][threadIdx.x];
+                    static_cast<size_t>(n)] = kRegTotals ? reg_totals[local_row] : s_totals[local_row][threadIdx.x];
             }
         }
+    }
+}
+
+/**
+ * @brief Dedicated 61-VGPR (4 WGs/CU = 16 waves/CU) coalesced uint4 single-stage Q5_0/Q5_1 Down kernel.
+ *
+ * Isolating the K<=160 single-stage Q5 path into its own kernel keeps VGPRs <= 64 (0B spills)
+ * and LDS = 13.4 KB (4 WGs/CU on MI50), cooperatively fetching 320 uint4 (20B/col) per K-block
+ * to eliminate 5x uncoalesced cache-line amplification while matching serial-M1 bit-for-bit.
+ */
+template <NativeQuantisedFormatPrefill FMT, int TILE_M, int TILE_N>
+__global__ __launch_bounds__(TILE_N, 4)
+void moe_grouped_down_q5_single_stage_coalesced_kernel(
+    const int8_t* __restrict__ A_int8,
+    const float* __restrict__ scales_A_blockwise,
+    const DeviceNativeQuantisedMatrixDesc* __restrict__ down_descs,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_offsets,
+    const uint32_t* __restrict__ work_directory,
+    float* __restrict__ down_partials,
+    int max_directory_tiles,
+    int N,
+    int K,
+    MoEPrefillSerialM1KPartitionPolicy k_partition_policy,
+    int num_experts,
+    const uint32_t* __restrict__ adaptive_tile_count,
+    ROCmMoEGroupedRouteAdmission admission,
+    const int* __restrict__ direct_route_slot_indices = nullptr,
+    const float* __restrict__ direct_route_weights = nullptr)
+{
+    static_assert((FMT == NATIVE_QUANTISED_PF_Q5_1 || FMT == NATIVE_QUANTISED_PF_Q5_0) &&
+                  ((TILE_M == 16 && TILE_N == 256) || (TILE_M == 12 && TILE_N == 128)));
+    if (!admission.allows(ROCmMoEGroupedPrefillRouteStrategy::ExpertTiled))
+        return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_base = static_cast<int>(blockIdx.x) * TILE_N;
+    const int n = n_base + tid;
+    const int directory_index = static_cast<int>(blockIdx.y);
+    if (directory_index >= max_directory_tiles)
+        return;
+    if (adaptive_tile_count && directory_index >= static_cast<int>(*adaptive_tile_count))
+        return;
+    const uint32_t packed_tile = __builtin_amdgcn_readfirstlane(work_directory[directory_index]);
+    if (packed_tile == kMoEPrefillUnusedTile)
+        return;
+    const int expert_id = static_cast<int>(packed_tile & kMoEPrefillExpertMask);
+    const int first_row = static_cast<int>(packed_tile >> kMoEPrefillExpertBits);
+    if (expert_id < 0 || expert_id >= num_experts)
+    {
+        moe_prefill_fail_fast_invalid_grouped_index();
+        return;
+    }
+    const int count = __builtin_amdgcn_readfirstlane(group_counts[expert_id]);
+    const int grouped_offset = __builtin_amdgcn_readfirstlane(group_offsets[expert_id]);
+    if (first_row < 0 || first_row >= count || grouped_offset < 0)
+    {
+        moe_prefill_fail_fast_invalid_grouped_index();
+        return;
+    }
+    const DeviceNativeQuantisedMatrixDesc desc = down_descs[expert_id];
+    if (!prefill_native_quantised_desc_shape_ok<FMT>(desc, N, K))
+        return;
+    const int u_rows = min(TILE_M, count - first_row);
+    const int u_first_slot = grouped_offset + first_row;
+    const int u_bpr = K / 32;
+    (void)k_partition_policy; // Dispatcher enforces kp==1 || kp==bpr, both IEEE-754 RNE bit-identical to direct fold.
+    using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
+
+    // Single-stage K<=160 activation staging into 3.2 KB LDS (1 barrier/CTA, zero sW LDS).
+    // Packing (scale, sum_a) in uint2 halves metadata LDS transactions while ping-pong
+    // alo/ahi reads hide LDS latency in <=60 VGPRs (0B spills, 4 CTAs/CU on gfx906).
+    __shared__ __align__(16) int32_t sA[5][TILE_M * 8];
+    __shared__ __align__(8) uint2 sMeta[5][TILE_M];
+    __shared__ int sDstSlot[TILE_M];
+    __shared__ float sDstWeight[TILE_M];
+    if (tid < u_rows)
+    {
+        sDstSlot[tid] = direct_route_slot_indices ? direct_route_slot_indices[u_first_slot + tid] : (u_first_slot + tid);
+        if (direct_route_weights) sDstWeight[tid] = direct_route_weights[u_first_slot + tid];
+    }
+
+    if (tid < u_bpr * TILE_M)
+    {
+        const int kb = tid / TILE_M;
+        const int r = tid - kb * TILE_M;
+        if (r < u_rows)
+        {
+            const int sl = u_first_slot + r;
+            const int4* in16 = reinterpret_cast<const int4*>(
+                A_int8 + static_cast<size_t>(sl) * static_cast<size_t>(K) + static_cast<size_t>(kb) * 32u);
+            const int4 lo = in16[0];
+            const int4 hi = in16[1];
+            int4* dst16 = reinterpret_cast<int4*>(sA[kb] + r * 8);
+            dst16[0] = lo;
+            dst16[1] = hi;
+            const float sc_a = scales_A_blockwise[static_cast<size_t>(sl) * static_cast<size_t>(u_bpr) + static_cast<size_t>(kb)];
+            int32_t sum_a = 0;
+            if constexpr (Traits::is_asymmetric)
+            {
+                constexpr int32_t ones = 0x01010101;
+                const int32_t s0 = ::llaminar2::rocm_integer_contract::signedDot4(
+                    lo.y, ones, ::llaminar2::rocm_integer_contract::signedDot4(lo.x, ones, 0));
+                const int32_t s1 = ::llaminar2::rocm_integer_contract::signedDot4(
+                    lo.w, ones, ::llaminar2::rocm_integer_contract::signedDot4(lo.z, ones, 0));
+                const int32_t s2 = ::llaminar2::rocm_integer_contract::signedDot4(
+                    hi.y, ones, ::llaminar2::rocm_integer_contract::signedDot4(hi.x, ones, 0));
+                const int32_t s3 = ::llaminar2::rocm_integer_contract::signedDot4(
+                    hi.w, ones, ::llaminar2::rocm_integer_contract::signedDot4(hi.z, ones, 0));
+                sum_a = (s0 + s1) + (s2 + s3);
+            }
+            sMeta[kb][r] = make_uint2(__float_as_uint(sc_a), __float_as_uint(static_cast<float>(sum_a)));
+        }
+    }
+
+    const uint8_t* payload_base = desc.payload;
+    const uint16_t* sc_base = static_cast<const uint16_t*>(desc.scales);
+    const uint16_t* mn_base = static_cast<const uint16_t*>(desc.mins);
+    uint4 pf_p4{};
+    uint32_t pfqh = 0u;
+    uint16_t sc_pf = 0u, mn_pf = 0u;
+    auto issue_w = [&](int b) __attribute__((always_inline)) {
+        const size_t lin = static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(n);
+        const uint8_t* pb = payload_base + lin * 20u;
+#if defined(__GFX9__)
+        // gfx906 global_load_dwordx4 supports 4B alignment, replacing 5 scalar loads with 1x dwordx4 + 1x dword.
+        pf_p4 = *reinterpret_cast<const uint4*>(pb);
+        pfqh = *reinterpret_cast<const uint32_t*>(pb + 16u);
+#else
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(pb);
+        pf_p4 = make_uint4(pw[0], pw[1], pw[2], pw[3]);
+        pfqh = pw[4];
+#endif
+        sc_pf = sc_base[lin];
+        if constexpr (Traits::is_asymmetric)
+            mn_pf = mn_base[lin];
+    };
+
+    if (u_bpr > 0)
+        issue_w(0);
+    __syncthreads();
+
+    float acc[TILE_M] = {};
+#pragma unroll 1
+    for (int b = 0; b < u_bpr; ++b)
+    {
+        MoEPrefillRawWeightBlock<FMT> cur_raw{};
+        cur_raw.p4_0 = pf_p4;
+        cur_raw.qh = pfqh;
+        cur_raw.sc = sc_pf;
+        cur_raw.mn = mn_pf;
+        int32_t packed_groups[8];
+        MoEPrefillDecodedBlockWeights<FMT> bw{};
+        moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, bw);
+        if (b + 1 < u_bpr)
+            issue_w(b + 1);
+
+        const int4* a_base = reinterpret_cast<const int4*>(sA[b]);
+        const uint2* m_base = sMeta[b];
+#pragma unroll
+        for (int r = 0; r < TILE_M; ++r)
+        {
+            if (r >= u_rows) break;
+            const int4 alo = a_base[r * 2];
+            const int4 ahi = a_base[r * 2 + 1];
+            const uint2 mt = m_base[r];
+            int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, packed_groups[0], 0);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, packed_groups[1], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, packed_groups[2], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, packed_groups[3], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, packed_groups[4], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, packed_groups[5], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, packed_groups[6], dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, packed_groups[7], dot);
+            const float sc_a = __uint_as_float(mt.x);
+            if constexpr (Traits::is_asymmetric)
+            {
+                const float scaled_dot = ::llaminar2::device_fp32_contract::multiply(
+                    ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s0),
+                    static_cast<float>(dot));
+                const float min_corr = ::llaminar2::device_fp32_contract::multiply(
+                    ::llaminar2::device_fp32_contract::multiply(sc_a, bw.s1),
+                    __uint_as_float(mt.y));
+                acc[r] = ::llaminar2::device_fp32_contract::add(
+                    acc[r], ::llaminar2::device_fp32_contract::add(scaled_dot, min_corr));
+            }
+            else
+            {
+                acc[r] = rocm_native_quantised_commit_single_scale_block(
+                    acc[r], dot, bw.s0, sc_a);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE_M; ++r)
+    {
+        if (r >= u_rows) break;
+        const int dst_slot = sDstSlot[r];
+        const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
+        float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
+#if defined(__GFX9__)
+        // Non-temporal store prevents 52 MB down_partials from evicting hot expert Q5 weights from MI50 8 MB L2.
+        __builtin_nontemporal_store(out_val, dst);
+#else
+        *dst = out_val;
+#endif
+    }
+}
+
+/**
+ * @brief Single-stage K<=160 Q8_0 coalesced down projection (1 barrier/CTA, zero sW LDS).
+ *
+ * Stages all K<=5 activation blocks into 2.9 KB LDS once, then streams 32B/col Q8_0
+ * weights directly via 128-bit coalesced uint4 loads with 1-block register prefetch
+ * (4 CTAs/CU = 16 waves/CU on gfx906, 0B spills, exact serial-M1 bit parity).
+ */
+template <int TILE_M, int TILE_N>
+__global__ __launch_bounds__(TILE_N, 4)
+void moe_grouped_down_q8_single_stage_coalesced_kernel(
+    const int8_t* __restrict__ A_int8,
+    const float* __restrict__ scales_A_blockwise,
+    const DeviceNativeQuantisedMatrixDesc* __restrict__ down_descs,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_offsets,
+    const uint32_t* __restrict__ work_directory,
+    float* __restrict__ down_partials,
+    int max_directory_tiles,
+    int N,
+    int K,
+    MoEPrefillSerialM1KPartitionPolicy k_partition_policy,
+    int num_experts,
+    const uint32_t* __restrict__ adaptive_tile_count,
+    ROCmMoEGroupedRouteAdmission admission,
+    const int* __restrict__ direct_route_slot_indices = nullptr,
+    const float* __restrict__ direct_route_weights = nullptr)
+{
+    static_assert((TILE_M == 16 && TILE_N == 256) || (TILE_M == 12 && TILE_N == 128));
+    if (!admission.allows(ROCmMoEGroupedPrefillRouteStrategy::ExpertTiled))
+        return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n = static_cast<int>(blockIdx.x) * TILE_N + tid;
+    const int directory_index = static_cast<int>(blockIdx.y);
+    if (directory_index >= max_directory_tiles)
+        return;
+    if (adaptive_tile_count && directory_index >= static_cast<int>(*adaptive_tile_count))
+        return;
+    const uint32_t packed_tile = work_directory[directory_index];
+    if (packed_tile == kMoEPrefillUnusedTile)
+        return;
+    const int expert_id = static_cast<int>(packed_tile & kMoEPrefillExpertMask);
+    const int first_row = static_cast<int>(packed_tile >> kMoEPrefillExpertBits);
+    if (expert_id < 0 || expert_id >= num_experts)
+    {
+        moe_prefill_fail_fast_invalid_grouped_index();
+        return;
+    }
+    const int count = group_counts[expert_id];
+    const int grouped_offset = group_offsets[expert_id];
+    if (first_row < 0 || first_row >= count || grouped_offset < 0)
+    {
+        moe_prefill_fail_fast_invalid_grouped_index();
+        return;
+    }
+    const DeviceNativeQuantisedMatrixDesc desc = down_descs[expert_id];
+    if (!prefill_native_quantised_desc_shape_ok<NATIVE_QUANTISED_PF_Q8_0>(desc, N, K))
+        return;
+    const int u_rows = __builtin_amdgcn_readfirstlane(min(TILE_M, count - first_row));
+    const int u_first_slot = __builtin_amdgcn_readfirstlane(grouped_offset + first_row);
+    const int u_bpr = __builtin_amdgcn_readfirstlane(K / 32);
+    (void)k_partition_policy; // Dispatcher enforces kp==1 || kp==bpr, both IEEE-754 RNE bit-identical to direct fold.
+
+    __shared__ __align__(16) int32_t sA[5][TILE_M * 8];
+    __shared__ float sAs[5][TILE_M];
+    __shared__ int sDstSlot[TILE_M];
+    __shared__ float sDstWeight[TILE_M];
+    if (tid < u_rows)
+    {
+        sDstSlot[tid] = direct_route_slot_indices ? direct_route_slot_indices[u_first_slot + tid] : (u_first_slot + tid);
+        if (direct_route_weights) sDstWeight[tid] = direct_route_weights[u_first_slot + tid];
+    }
+
+    if (tid < u_bpr * TILE_M)
+    {
+        const int kb = tid / TILE_M;
+        const int r = tid - kb * TILE_M;
+        int4* dst16 = reinterpret_cast<int4*>(sA[kb] + r * 8);
+        if (r < u_rows)
+        {
+            const int sl = u_first_slot + r;
+            const int4* in16 = reinterpret_cast<const int4*>(
+                A_int8 + static_cast<size_t>(sl) * static_cast<size_t>(K) + static_cast<size_t>(kb) * 32u);
+            dst16[0] = in16[0];
+            dst16[1] = in16[1];
+            sAs[kb][r] = scales_A_blockwise[static_cast<size_t>(sl) * static_cast<size_t>(u_bpr) + static_cast<size_t>(kb)];
+        }
+        else
+        {
+            dst16[0] = make_int4(0, 0, 0, 0);
+            dst16[1] = make_int4(0, 0, 0, 0);
+            sAs[kb][r] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* payload_base = desc.payload;
+    const uint16_t* sc_base = static_cast<const uint16_t*>(desc.scales);
+    uint4 pf_lo{}, pf_hi{};
+    uint16_t pf_sc = 0u;
+    if (u_bpr > 0)
+    {
+        const uint4* wp = reinterpret_cast<const uint4*>(payload_base + static_cast<size_t>(n) * 32u);
+        pf_lo = wp[0];
+        pf_hi = wp[1];
+        pf_sc = sc_base[n];
+    }
+
+    float acc[TILE_M] = {};
+#pragma unroll 1
+    for (int b = 0; b < u_bpr; ++b)
+    {
+        const uint4 cur_lo = pf_lo;
+        const uint4 cur_hi = pf_hi;
+        const uint16_t cur_sc = pf_sc;
+        if (b + 1 < u_bpr)
+        {
+            const size_t nlin = static_cast<size_t>(b + 1) * static_cast<size_t>(N) + static_cast<size_t>(n);
+            const uint4* wp = reinterpret_cast<const uint4*>(payload_base + nlin * 32u);
+            pf_lo = wp[0];
+            pf_hi = wp[1];
+            pf_sc = sc_base[nlin];
+        }
+        const float w_scale = __half2float(__ushort_as_half(cur_sc));
+        const int32_t w0 = static_cast<int32_t>(cur_lo.x);
+        const int32_t w1 = static_cast<int32_t>(cur_lo.y);
+        const int32_t w2 = static_cast<int32_t>(cur_lo.z);
+        const int32_t w3 = static_cast<int32_t>(cur_lo.w);
+        const int32_t w4 = static_cast<int32_t>(cur_hi.x);
+        const int32_t w5 = static_cast<int32_t>(cur_hi.y);
+        const int32_t w6 = static_cast<int32_t>(cur_hi.z);
+        const int32_t w7 = static_cast<int32_t>(cur_hi.w);
+        const int4* a_base = reinterpret_cast<const int4*>(sA[b]);
+        int4 alo = a_base[0];
+        float sc_a = sAs[b][0];
+#pragma unroll
+        for (int r = 0; r < TILE_M; ++r)
+        {
+            if (r >= u_rows) break;
+            const int4 ahi = a_base[r * 2 + 1];
+            int32_t dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.x, w0, 0);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.y, w1, dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.z, w2, dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(alo.w, w3, dot);
+            int4 alo_n{};
+            float sc_n = 0.0f;
+            if (r + 1 < u_rows)
+            {
+                alo_n = a_base[(r + 1) * 2];
+                sc_n = sAs[b][r + 1];
+            }
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.x, w4, dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.y, w5, dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.z, w6, dot);
+            dot = ::llaminar2::rocm_integer_contract::signedDot4(ahi.w, w7, dot);
+            acc[r] = rocm_native_quantised_commit_single_scale_block(acc[r], dot, w_scale, sc_a);
+            alo = alo_n;
+            sc_a = sc_n;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < TILE_M; ++r)
+    {
+        if (r >= u_rows) break;
+        const int dst_slot = sDstSlot[r];
+        const float out_val = direct_route_weights ? rocm_native_quantised_weight_route_rn(sDstWeight[r], acc[r]) : acc[r];
+        float* dst = down_partials + static_cast<size_t>(dst_slot) * static_cast<size_t>(N) + static_cast<size_t>(n);
+#if defined(__GFX9__)
+        __builtin_nontemporal_store(out_val, dst);
+#else
+        *dst = out_val;
+#endif
     }
 }
 
@@ -3185,37 +3996,120 @@ void moe_grouped_down_partials_ordered_publish_prefill_kernel(
     int seq_len,
     int top_k,
     int d_model,
-    ROCmMoEGroupedRouteAdmission admission)
+    ROCmMoEGroupedRouteAdmission admission,
+    bool direct_route_slots = false)
 {
     // The unselected publisher must not overwrite the selected family's bytes.
     if (!admission.allows(ROCmMoEGroupedPrefillRouteStrategy::ExpertTiled))
         return;
-    constexpr int TILE_N = 64;
-    const int n = static_cast<int>(blockIdx.x) * TILE_N + threadIdx.x;
     const int token = static_cast<int>(blockIdx.y);
-    if (token >= seq_len || n >= d_model)
+    if (token >= seq_len)
         return;
 
-    float total = 0.0f;
-#pragma unroll 1
-    for (int route = 0; route < top_k; ++route)
+    // Stage per-token route metadata once per workgroup (eliminates 64x redundant reads
+    // of original_to_grouped/grouped_weights across the wave).
+    constexpr int kMaxStagedTopK = 32;
+    __shared__ int s_gslot[kMaxStagedTopK];
+    __shared__ float s_weight[kMaxStagedTopK];
+    const bool staged = (top_k <= kMaxStagedTopK);
+    if (staged && static_cast<int>(threadIdx.x) < top_k)
     {
-        const int original_slot = token * top_k + route;
-        const int grouped_slot = original_to_grouped[original_slot];
-        if (grouped_slot < 0)
-            continue;
-        const float weighted_route = rocm_native_quantised_weight_route_rn(
-            grouped_weights[grouped_slot],
-            down_partials[
-                static_cast<size_t>(grouped_slot) *
-                    static_cast<size_t>(d_model) +
-                static_cast<size_t>(n)]);
-        total = rocm_native_quantised_accumulate_rn(total, weighted_route);
+        const int gs = original_to_grouped[token * top_k + static_cast<int>(threadIdx.x)];
+        s_gslot[threadIdx.x] = gs;
+        s_weight[threadIdx.x] = (gs >= 0) ? grouped_weights[gs] : 0.0f;
+    }
+    if (staged)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    // Vectorized 128-bit float4 path (TILE_N=256 = 64 lanes * 4 floats) cuts HBM2
+    // instruction count and CTA count 4x while preserving exact serial route order.
+    constexpr int TILE_N = 256;
+    const int col_base = static_cast<int>(blockIdx.x) * TILE_N + static_cast<int>(threadIdx.x) * 4;
+    if (col_base >= d_model)
+        return;
+
+    const bool vec4 = ((d_model & 3) == 0) &&
+        (((reinterpret_cast<std::uintptr_t>(down_partials) |
+           reinterpret_cast<std::uintptr_t>(output)) & 15u) == 0u);
+    if (vec4)
+    {
+        // Batch 5 route float4 HBM2 fetches per wave (VGPR=32, 0B spills, ~700 GB/s)
+        // while folding every route in exact serial router order 0..top_k-1 (0-ULP identical).
+        constexpr int kRouteBatch = 5;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (int r0 = 0; r0 < top_k; r0 += kRouteBatch)
+        {
+            int gs[kRouteBatch];
+            float4 p[kRouteBatch];
+#pragma unroll
+            for (int k = 0; k < kRouteBatch; ++k)
+            {
+                const int route = r0 + k;
+                const int g = (route < top_k)
+                    ? (staged ? s_gslot[route] : original_to_grouped[token * top_k + route])
+                    : -1;
+                gs[k] = g;
+                const int src_slot = direct_route_slots ? (token * top_k + route) : g;
+                p[k] = (g >= 0)
+                    ? *reinterpret_cast<const float4*>(
+                          down_partials + static_cast<size_t>(src_slot) * static_cast<size_t>(d_model) +
+                          static_cast<size_t>(col_base))
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int k = 0; k < kRouteBatch; ++k)
+            {
+                const int route = r0 + k;
+                if (route >= top_k)
+                    break;
+                if (gs[k] < 0)
+                {
+                    t0 = rocm_native_quantised_accumulate_rn(t0, 0.0f);
+                    t1 = rocm_native_quantised_accumulate_rn(t1, 0.0f);
+                    t2 = rocm_native_quantised_accumulate_rn(t2, 0.0f);
+                    t3 = rocm_native_quantised_accumulate_rn(t3, 0.0f);
+                }
+                else
+                {
+                    const float w = staged ? s_weight[route] : grouped_weights[gs[k]];
+                    t0 = rocm_native_quantised_accumulate_rn(t0, rocm_native_quantised_weight_route_rn(w, p[k].x));
+                    t1 = rocm_native_quantised_accumulate_rn(t1, rocm_native_quantised_weight_route_rn(w, p[k].y));
+                    t2 = rocm_native_quantised_accumulate_rn(t2, rocm_native_quantised_weight_route_rn(w, p[k].z));
+                    t3 = rocm_native_quantised_accumulate_rn(t3, rocm_native_quantised_weight_route_rn(w, p[k].w));
+                }
+            }
+        }
+        *reinterpret_cast<float4*>(
+            output + static_cast<size_t>(token) * static_cast<size_t>(d_model) +
+            static_cast<size_t>(col_base)) = make_float4(t0, t1, t2, t3);
+        return;
     }
 
-    output[
-        static_cast<size_t>(token) * static_cast<size_t>(d_model) +
-        static_cast<size_t>(n)] = total;
+    const int n_end = min(col_base + 4, d_model);
+    for (int n = col_base; n < n_end; ++n)
+    {
+        float total = 0.0f;
+#pragma unroll 1
+        for (int route = 0; route < top_k; ++route)
+        {
+            const int grouped_slot = staged
+                ? s_gslot[route]
+                : original_to_grouped[token * top_k + route];
+            const int src_slot = direct_route_slots ? (token * top_k + route) : grouped_slot;
+            const float weighted_route = (grouped_slot < 0)
+                ? 0.0f
+                : rocm_native_quantised_weight_route_rn(
+                      staged ? s_weight[route] : grouped_weights[grouped_slot],
+                      down_partials[
+                          static_cast<size_t>(src_slot) *
+                              static_cast<size_t>(d_model) +
+                          static_cast<size_t>(n)]);
+            total = rocm_native_quantised_accumulate_rn(total, weighted_route);
+        }
+        output[
+            static_cast<size_t>(token) * static_cast<size_t>(d_model) +
+            static_cast<size_t>(n)] = total;
+    }
 }
 #endif
 
@@ -3858,19 +4752,55 @@ namespace
         }
         config.rows = generated.tile_m;
         config.columns = generated.tile_n;
-        // Measured gfx906 K_BATCH=3 + hoisted stage_k_batch tile policy across all codebooks:
-        // avoids CTA starvation at small M (<=128) and maximizes activation-staging reuse &
-        // 4-WG/CU occupancy (15.5 KB LDS <= 16 KB) with TILE_M=12, TILE_N=256 at M>128.
-        if (m <= 128)
+        // Measured gfx906 tile policy across all codebooks:
+        // - Down (k<=640, reg-prefetch): ALL5K single-stage + cross-partition prefetch wins at
+        //   all M (both M=83 and M=512) with TM=16, TN=256 (0B spills, 3 waves/SIMD on MI50).
+        // - GateUp (n<=320, reg-prefetch): TM=16, TN=64 (KB=2, reg_totals) cuts weight reads 39%
+        //   at M>128; TM=8, TN=64 (KB=4, async stage) wins at M=64..128; TM=4 avoids starvation at M<64.
+        const bool reg_prefetch_fmt =
+            (format == NATIVE_QUANTISED_PF_Q4_0 ||
+             format == NATIVE_QUANTISED_PF_Q4_1 ||
+             format == NATIVE_QUANTISED_PF_Q5_0 ||
+             format == NATIVE_QUANTISED_PF_Q5_1 ||
+             format == NATIVE_QUANTISED_PF_Q8_0);
+        if (role == MoEPrefillProjectionRole::Down && k <= 640 && reg_prefetch_fmt)
         {
-            config.rows = 4;
+            config.rows = 16;
+            config.columns = 256;
+        }
+        else if (role == MoEPrefillProjectionRole::GateUp && reg_prefetch_fmt &&
+                 m >= 64 && n <= 640 && (n % 64) == 0 && (k % 160) == 0)
+        {
+            // Fused 1-CTA Gate+Up KB=5 kernel (TM=16, TN=256): cuts tile count ~40% on C1,
+            // shares TM=16 work directory with Down, and achieves <=63 VGPRs / 0B spills on gfx906.
+            config.rows = 16;
+            config.columns = 256;
+        }
+        else if (role == MoEPrefillProjectionRole::GateUp && reg_prefetch_fmt &&
+                 m >= 64 && n <= 320 && (n % 32) == 0 && (k % 160) == 0)
+        {
+            // Single-buffered KB=5 Gate+Up kernel (TM=12, TN=64): exact 5-block x-coverage for
+            // N=160 (2*N=320), cuts tile count 29% over TM=8, and holds 16 CTAs/CU (4 waves/SIMD)
+            // at 61 VGPRs / 0B spills on gfx906.
+            config.rows = 12;
+            config.columns = 64;
+        }
+        else if (m <= 128)
+        {
+            config.rows =
+                (role == MoEPrefillProjectionRole::GateUp && n <= 320 && reg_prefetch_fmt && m >= 64)
+                    ? 8 : 4;
             config.columns =
                 (role == MoEPrefillProjectionRole::GateUp && n <= 640) ? 64 : 128;
         }
-        else if ((role == MoEPrefillProjectionRole::GateUp && n <= 640) ||
-                 (role == MoEPrefillProjectionRole::Down && k <= 640))
+        else if (role == MoEPrefillProjectionRole::GateUp && n <= 640)
         {
-            config.rows = 12;
+            config.rows = 8;
+            config.columns = (n <= 320) ? 64 : 256;
+        }
+        else if (role == MoEPrefillProjectionRole::Down && k <= 640)
+        {
+            config.rows = 8;
             config.columns = 256;
         }
         moe_prefill_apply_tile_override(role, config);
@@ -4381,6 +5311,8 @@ struct ExpertTiledDownLaunchContext {
     const DeviceNativeQuantisedMatrixDesc* down_descs;
     const int* d_group_counts;
     const int* d_group_offsets;
+    const int* direct_route_slot_indices;
+    const float* direct_route_weights;
     void* d_group_work_directory;
     float* d_scratch_gate;
     int seq_len;
@@ -5183,17 +6115,31 @@ bool rocmMoE_grouped_prefill_pipeline(
     // =========================================================================
     if (executes_gateup && !reuse_prequantized_hidden)
     {
-        // Keep tiny decode/verifier grids distributed across CUs. Larger
-        // prefill already supplies ample waves; packing eight Q8 blocks cuts
-        // workgroup scheduling by 8x without changing a single quantized byte.
-        const unsigned threads = seq_len <= 16 ? 32u : 256u;
-        // Keep rows on a separate grid axis: large valid row/width products
-        // must not silently truncate a flattened 32-bit grid dimension.
-        dim3 grid((blocks_per_d_model + threads / 32 - 1) / (threads / 32), seq_len);
-        dim3 block(threads);
-        hipLaunchKernelGGL(moe_prefill_hidden_quantize_rows_kernel,
-            grid, block, 0, hip_stream,
-            d_hidden, d_scratch_A_int8, d_scratch_scales, seq_len, d_model);
+        const bool vec4_ok =
+            seq_len > 16 && (d_model % 32) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(d_hidden) & 15u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(d_scratch_A_int8) & 3u) == 0u;
+        if (vec4_ok)
+        {
+            dim3 grid((blocks_per_d_model + 31) / 32, seq_len);
+            hipLaunchKernelGGL(moe_prefill_hidden_quantize_rows_vec4_kernel,
+                grid, dim3(256u), 0, hip_stream,
+                d_hidden, d_scratch_A_int8, d_scratch_scales, seq_len, d_model);
+        }
+        else
+        {
+            // Keep tiny decode/verifier grids distributed across CUs. Larger
+            // prefill already supplies ample waves; packing eight Q8 blocks cuts
+            // workgroup scheduling by 8x without changing a single quantized byte.
+            const unsigned threads = seq_len <= 16 ? 32u : 256u;
+            // Keep rows on a separate grid axis: large valid row/width products
+            // must not silently truncate a flattened 32-bit grid dimension.
+            dim3 grid((blocks_per_d_model + threads / 32 - 1) / (threads / 32), seq_len);
+            dim3 block(threads);
+            hipLaunchKernelGGL(moe_prefill_hidden_quantize_rows_kernel,
+                grid, block, 0, hip_stream,
+                d_hidden, d_scratch_A_int8, d_scratch_scales, seq_len, d_model);
+        }
     }
 
     // =========================================================================
@@ -5310,18 +6256,20 @@ bool rocmMoE_grouped_prefill_pipeline(
                 pending.gateup.record(native_submitted.tiles[i]);
         }
 
-        constexpr int blocks_per_workgroup = kMoESwiGLUQuantizeThreads / 32;
-        const size_t quant_blocks = static_cast<size_t>(total_slots) *
-            (intermediate / 32);
-        dim3 quant_grid((quant_blocks + blocks_per_workgroup - 1) /
-                        blocks_per_workgroup);
-        dim3 quant_block(kMoESwiGLUQuantizeThreads);
-        hipLaunchKernelGGL(
-            moe_grouped_swiglu_quantize_prefill_kernel,
-            quant_grid, quant_block, 0, hip_stream,
-            d_scratch_gate, d_scratch_up,
-            d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-            intermediate, admission);
+        {
+            constexpr int blocks_per_workgroup = kMoESwiGLUQuantizeThreads / 8;
+            const size_t quant_blocks = static_cast<size_t>(total_slots) *
+                (intermediate / 32);
+            dim3 quant_grid((quant_blocks + blocks_per_workgroup - 1) /
+                            blocks_per_workgroup);
+            dim3 quant_block(kMoESwiGLUQuantizeThreads);
+            hipLaunchKernelGGL(
+                moe_grouped_swiglu_quantize_prefill_kernel,
+                quant_grid, quant_block, 0, hip_stream,
+                d_scratch_gate, d_scratch_up,
+                d_scratch_swiglu_int8, d_scratch_swiglu_scales,
+                intermediate, admission);
+        }
     }
 
     // =========================================================================
@@ -5442,8 +6390,38 @@ bool rocmMoE_grouped_prefill_pipeline(
         if (use_expert_row_tiles)
         {
             bool launched_down = false;
+            bool use_direct_route_down = false;
             if (!native_wmma)
             {
+                const uint32_t dmask = moe_prefill_launch_mask(down_codebook_mask);
+                const uint32_t fast_bits =
+                    (uint32_t{1} << static_cast<uint32_t>(NATIVE_QUANTISED_PF_Q5_0)) |
+                    (uint32_t{1} << static_cast<uint32_t>(NATIVE_QUANTISED_PF_Q5_1)) |
+                    (uint32_t{1} << static_cast<uint32_t>(NATIVE_QUANTISED_PF_Q8_0));
+                const int bpr_dn = intermediate / 32;
+                if ((!canonical_publication || d_canonical_route_contributions) &&
+                    grouped_indices_are_route_slots && d_group_token_indices &&
+                    dmask != 0u && (dmask & ~fast_bits) == 0u &&
+                    bpr_dn > 0 && bpr_dn <= 5 && (down_columns % 256) == 0)
+                {
+                    bool all_fast = true;
+                    for (uint8_t fmt : {static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q5_0),
+                                        static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q5_1),
+                                        static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0)})
+                    {
+                        if (dmask & (uint32_t{1} << fmt))
+                        {
+                            const MoEPrefillTileConfig cand = has_uniform_codebook_pair ? pair_config.down
+                                : moe_prefill_select_tile_config(MoEPrefillProjectionRole::Down,
+                                      static_cast<NativeQuantisedFormatPrefill>(fmt), seq_len, down_columns, intermediate);
+                            const int kp_f = static_cast<int>(down_k_partition_policy.by_codebook[fmt]);
+                            if (!((cand.rows == 16 && cand.columns == 256) || (cand.rows == 12 && cand.columns == 128)) ||
+                                !(kp_f == 1 || kp_f == bpr_dn))
+                                all_fast = false;
+                        }
+                    }
+                    use_direct_route_down = all_fast;
+                }
                 struct DownDirCallbacks {
                     decltype(ensure_work_directory)* ensure_fn;
                     decltype(build_adaptive_work_directory)* adaptive_fn;
@@ -5455,8 +6433,10 @@ bool rocmMoE_grouped_prefill_pipeline(
                     .down_descs = down_descs,
                     .d_group_counts = d_group_counts,
                     .d_group_offsets = d_group_offsets,
+                    .direct_route_slot_indices = use_direct_route_down ? d_group_token_indices : nullptr,
+                    .direct_route_weights = (use_direct_route_down && canonical_publication) ? projection_weights : nullptr,
                     .d_group_work_directory = d_group_work_directory,
-                    .d_scratch_gate = d_scratch_gate,
+                    .d_scratch_gate = (use_direct_route_down && canonical_publication) ? d_canonical_route_contributions : d_scratch_gate,
                     .seq_len = seq_len,
                     .down_columns = down_columns,
                     .intermediate = intermediate,
@@ -5535,26 +6515,38 @@ bool rocmMoE_grouped_prefill_pipeline(
                 dim3 publish_grid(
                     (down_columns + publish_columns - 1) / publish_columns,
                     std::min(total_slots, kCanonicalPublicationSlotLanes));
-                hipLaunchKernelGGL(
-                    moe_grouped_down_partials_canonical_publish_prefill_kernel,
-                    publish_grid, dim3(publish_columns), 0, hip_stream,
-                    d_scratch_gate,
-                    d_original_to_grouped,
-                    projection_weights,
-                    d_canonical_route_contributions,
-                    total_slots,
-                    down_columns, admission);
+                if (use_direct_route_down)
+                {
+                    hipLaunchKernelGGL(
+                        moe_grouped_down_canonical_zero_inactive_slots_kernel,
+                        publish_grid, dim3(publish_columns), 0, hip_stream,
+                        d_original_to_grouped, d_canonical_route_contributions,
+                        total_slots, down_columns, admission);
+                }
+                else
+                {
+                    hipLaunchKernelGGL(
+                        moe_grouped_down_partials_canonical_publish_prefill_kernel,
+                        publish_grid, dim3(publish_columns), 0, hip_stream,
+                        d_scratch_gate,
+                        d_original_to_grouped,
+                        projection_weights,
+                        d_canonical_route_contributions,
+                        total_slots,
+                        down_columns, admission);
+                }
             }
             else
             {
+                constexpr int publish_tile_n = 256;
                 dim3 publish_grid(
-                    (down_columns + TILE_N - 1) / TILE_N,
+                    (down_columns + publish_tile_n - 1) / publish_tile_n,
                     seq_len);
                 hipLaunchKernelGGL(
                     moe_grouped_down_partials_ordered_publish_prefill_kernel,
                     publish_grid, block, 0, hip_stream,
                     d_scratch_gate, d_original_to_grouped, d_group_weights,
-                    d_output, seq_len, top_k, down_columns, admission);
+                    d_output, seq_len, top_k, down_columns, admission, use_direct_route_down);
             }
         }
     }
@@ -5744,14 +6736,35 @@ bool LLAMINAR_PF_SYM(launchGateUp, LLAMINAR_ROCM_MOE_PREFILL_SHARD)(
     do { \
         const int cap = c.ensure_work_directory(c.cb_ctx, TM); \
         if (cap <= 0) return false; \
-        dim3 grid((c.intermediate + TN - 1) / TN, cap, 2); \
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel<FMT, TM, TN>), \
-            grid, dim3(TN), 0, c.hip_stream, c.act_int8, c.act_scales, \
-            c.d_group_token_indices, c.d_group_counts, c.d_group_offsets, \
-            reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
-            c.gate_descs, c.up_descs, c.d_scratch_gate, c.d_scratch_up, \
-            cap, c.seq_len, c.top_k, c.grouped_indices_are_route_slots, 1, c.intermediate, c.d_model, \
-            c.gateup_k_partition_policy, c.num_experts, nullptr, c.admission); \
+        const bool fuse_gu = ((c.intermediate & 31) == 0); \
+        dim3 grid(fuse_gu ? ((2 * c.intermediate + (TN) - 1) / (TN)) : ((c.intermediate + (TN) - 1) / (TN)), cap, fuse_gu ? 1 : 2); \
+        bool launched_kb5 = false; \
+        if constexpr ((((TM) == 8 || (TM) == 12) && (TN) == 64 || \
+                       ((TM) == 8 || (TM) == 12 || (TM) == 16) && (TN) == 256) && \
+                      moe_prefill_supports_weight_prefetch<FMT>()) { \
+            const int bpr_gu = c.d_model / 32; \
+            const int kp_gu = static_cast<int>(c.gateup_k_partition_policy.by_codebook[static_cast<uint8_t>(FMT)]); \
+            if (fuse_gu && ((TN) == 64 || (c.intermediate % 64) == 0) && kp_gu > 0 && kp_gu * 5 == bpr_gu && \
+                static_cast<size_t>(bpr_gu) * static_cast<size_t>(c.intermediate) <= static_cast<size_t>(INT32_MAX)) { \
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_gate_up_kb5_prefill_kernel<FMT, TM, TN, ((TM) == 12 && (TN) == 64)>), \
+                    grid, dim3(TN), 0, c.hip_stream, c.act_int8, c.act_scales, \
+                    c.d_group_token_indices, c.d_group_counts, c.d_group_offsets, \
+                    reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
+                    c.gate_descs, c.up_descs, c.d_scratch_gate, c.d_scratch_up, \
+                    cap, c.seq_len, c.top_k, c.grouped_indices_are_route_slots, c.intermediate, c.d_model, \
+                    kp_gu, c.num_experts, c.admission); \
+                launched_kb5 = true; \
+            } \
+        } \
+        if (!launched_kb5) { \
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel<FMT, TM, TN>), \
+                grid, dim3(TN), 0, c.hip_stream, c.act_int8, c.act_scales, \
+                c.d_group_token_indices, c.d_group_counts, c.d_group_offsets, \
+                reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
+                c.gate_descs, c.up_descs, c.d_scratch_gate, c.d_scratch_up, \
+                cap, c.seq_len, c.top_k, c.grouped_indices_are_route_slots, 1, c.intermediate, c.d_model, \
+                c.gateup_k_partition_policy, c.num_experts, nullptr, c.admission); \
+        } \
         if (hipGetLastError() != hipSuccess) return false; \
         c.pending->gateup.record({llaminar2::rocm::MoEGroupedPrefillEngine::OrderedDot4, \
             llaminar2::rocm::MoEGroupedWmmaRowFloor::EveryExpert, TM, TN, TN, 0, 1}); \
@@ -5760,8 +6773,11 @@ bool LLAMINAR_PF_SYM(launchGateUp, LLAMINAR_ROCM_MOE_PREFILL_SHARD)(
     do { \
         const AdaptiveDirectoryView ad = c.build_adaptive_work_directory(c.cb_ctx, MoEPrefillProjectionRole::GateUp); \
         if (!ad.valid()) return false; \
-        dim3 g12((c.intermediate + TN - 1) / TN, ad.tile12_capacity, 2); \
-        dim3 g16((c.intermediate + TN - 1) / TN, ad.tile16_capacity, 2); \
+        const bool fuse_gu = ((c.intermediate & 31) == 0); \
+        const int gx = fuse_gu ? ((2 * c.intermediate + (TN) - 1) / (TN)) : ((c.intermediate + (TN) - 1) / (TN)); \
+        const int gz = fuse_gu ? 1 : 2; \
+        dim3 g12(gx, ad.tile12_capacity, gz); \
+        dim3 g16(gx, ad.tile16_capacity, gz); \
         hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel<FMT, 12, TN>), \
             g12, dim3(TN), 0, c.hip_stream, c.act_int8, c.act_scales, \
             c.d_group_token_indices, c.d_group_counts, c.d_group_offsets, ad.tile12, \
@@ -5868,10 +6884,37 @@ bool LLAMINAR_PF_SYM(launchDown, LLAMINAR_ROCM_MOE_PREFILL_SHARD)(
         const int cap = c.ensure_work_directory(c.cb_ctx, TM); \
         if (cap <= 0) return false; \
         dim3 grid((c.down_columns + TN - 1) / TN, cap); \
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_down_batch_invariant_tiled_prefill_kernel<FMT, TM, TN>), \
-            grid, dim3(TN), 0, c.hip_stream, c.d_scratch_swiglu_int8, c.d_scratch_swiglu_scales, c.down_descs, \
-            c.d_group_counts, c.d_group_offsets, reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
-            c.d_scratch_gate, cap, c.down_columns, c.intermediate, c.down_k_partition_policy, c.num_experts, nullptr, c.admission); \
+        bool launched_q5_fast = false; \
+        if constexpr ((FMT == NATIVE_QUANTISED_PF_Q5_1 || FMT == NATIVE_QUANTISED_PF_Q5_0) && \
+                      ((TM == 16 && TN == 256) || (TM == 12 && TN == 128))) { \
+            const int bpr_q5 = c.intermediate / 32; \
+            const int kp_q5 = static_cast<int>(c.down_k_partition_policy.by_codebook[static_cast<uint8_t>(FMT)]); \
+            if (bpr_q5 > 0 && bpr_q5 <= 5 && (c.down_columns % TN) == 0 && (kp_q5 == 1 || kp_q5 == bpr_q5)) { \
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_down_q5_single_stage_coalesced_kernel<FMT, TM, TN>), \
+                    grid, dim3(TN), 0, c.hip_stream, c.d_scratch_swiglu_int8, c.d_scratch_swiglu_scales, c.down_descs, \
+                    c.d_group_counts, c.d_group_offsets, reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
+                    c.d_scratch_gate, cap, c.down_columns, c.intermediate, c.down_k_partition_policy, c.num_experts, nullptr, c.admission, c.direct_route_slot_indices, c.direct_route_weights); \
+                launched_q5_fast = true; \
+            } \
+        } \
+        if constexpr (FMT == NATIVE_QUANTISED_PF_Q8_0 && \
+                      ((TM == 16 && TN == 256) || (TM == 12 && TN == 128))) { \
+            const int bpr_q8 = c.intermediate / 32; \
+            const int kp_q8 = static_cast<int>(c.down_k_partition_policy.by_codebook[static_cast<uint8_t>(FMT)]); \
+            if (bpr_q8 > 0 && bpr_q8 <= 5 && (c.down_columns % TN) == 0 && (kp_q8 == 1 || kp_q8 == bpr_q8)) { \
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_down_q8_single_stage_coalesced_kernel<TM, TN>), \
+                    grid, dim3(TN), 0, c.hip_stream, c.d_scratch_swiglu_int8, c.d_scratch_swiglu_scales, c.down_descs, \
+                    c.d_group_counts, c.d_group_offsets, reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
+                    c.d_scratch_gate, cap, c.down_columns, c.intermediate, c.down_k_partition_policy, c.num_experts, nullptr, c.admission, c.direct_route_slot_indices, c.direct_route_weights); \
+                launched_q5_fast = true; \
+            } \
+        } \
+        if (!launched_q5_fast) { \
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(moe_grouped_down_batch_invariant_tiled_prefill_kernel<FMT, TM, TN>), \
+                grid, dim3(TN), 0, c.hip_stream, c.d_scratch_swiglu_int8, c.d_scratch_swiglu_scales, c.down_descs, \
+                c.d_group_counts, c.d_group_offsets, reinterpret_cast<const uint32_t*>(c.d_group_work_directory), \
+                c.d_scratch_gate, cap, c.down_columns, c.intermediate, c.down_k_partition_policy, c.num_experts, nullptr, c.admission); \
+        } \
         if (hipGetLastError() != hipSuccess) return false; \
         c.pending->down.record({llaminar2::rocm::MoEGroupedPrefillEngine::OrderedDot4, llaminar2::rocm::MoEGroupedWmmaRowFloor::EveryExpert, TM, TN, TN, 0, 1}); \
     } while (0)

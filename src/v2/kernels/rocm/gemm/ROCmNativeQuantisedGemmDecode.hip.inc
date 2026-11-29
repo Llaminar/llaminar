@@ -211,9 +211,22 @@ __device__ __forceinline__ void load_payload(const uint8_t* __restrict__ src,
     constexpr int FULL_DW = PB / 4;
     constexpr int TAIL = PB % 4;
 
-    if constexpr (PB >= 16) {
+    if constexpr (PB >= 32) {
+        // Full 32 bytes as two 128-bit vector loads (Q8_0 / EXPANDED_INT8_MIN).
+        const uint4 p0 = *reinterpret_cast<const uint4*>(src);
+        const uint4 p1 = *reinterpret_cast<const uint4*>(src + 16);
+        out[0] = p0.x; out[1] = p0.y; out[2] = p0.z; out[3] = p0.w;
+        out[4] = p1.x; out[5] = p1.y; out[6] = p1.z; out[7] = p1.w;
+    } else if constexpr (PB >= 24) {
+        // 24 bytes as uint4 + uint2 (Q6_K).
+        const uint4 p0 = *reinterpret_cast<const uint4*>(src);
+        const uint2 p1 = *reinterpret_cast<const uint2*>(src + 16);
+        out[0] = p0.x; out[1] = p0.y; out[2] = p0.z; out[3] = p0.w;
+        out[4] = p1.x; out[5] = p1.y;
+        if constexpr (FULL_DW >= 7) out[6] = *reinterpret_cast<const uint32_t*>(src + 24);
+    } else if constexpr (PB >= 16) {
         // First 16 bytes as uint4
-        uint4 p = *reinterpret_cast<const uint4*>(src);
+        const uint4 p = *reinterpret_cast<const uint4*>(src);
         out[0] = p.x; out[1] = p.y; out[2] = p.z; out[3] = p.w;
         if constexpr (FULL_DW >= 5) out[4] = *reinterpret_cast<const uint32_t*>(src + 16);
         if constexpr (FULL_DW >= 6) out[5] = *reinterpret_cast<const uint32_t*>(src + 20);

@@ -444,6 +444,27 @@ namespace llaminar2
         /** @brief Reject unsealed/mismatched recording before native event emission. */
         void requireReadAheadRecordingSealed(void* actual)const
         {if(read_ahead_branch_)read_ahead_recording_binding_.requireSealed(actual);}
+        /** @brief Declarative two-lane concurrent side branch (fork -> side producer -> join) inside one native graph. */
+        struct GraphConcurrentSideBranch
+        {
+            std::string fork_node;     ///< Primary-lane node whose completion forks the side producer.
+            std::string producer_node; ///< Side-lane node recorded concurrently with primary-lane siblings.
+            std::string join_node;     ///< Primary-lane node that waits for @ref producer_node before executing.
+        };
+
+        /** @brief Declare one memory-disjoint side-lane branch to overlap within a single native graph. */
+        void addConcurrentSideBranch(GraphConcurrentSideBranch branch);
+        /** @return All declared concurrent side-lane branches in registration order. */
+        const std::vector<GraphConcurrentSideBranch>& concurrentSideBranches() const noexcept
+        {return concurrent_side_branches_;}
+        /** @brief Bind the cache-owned primary and side streams before capture preparation. */
+        void bindConcurrentSideLaneStream(void* primary, void* side_stream);
+        /** @brief Clear any bound concurrent side-lane stream (e.g., when a graph is segmented). */
+        void clearConcurrentSideLaneStream() noexcept
+        {concurrent_side_primary_stream_ = nullptr; concurrent_side_stream_ = nullptr;}
+        /** @return True when @p name executes on a declared side lane (read-ahead or concurrent branch). */
+        bool isSideLaneProducer(const std::string& name) const noexcept;
+
         /** @brief Resolve the executor-owned exact lane, rejecting parent-stream drift.
          * @param name Existing stage name.
          * @param primary Exact current native recording stream; parent submission is a separate authority.
@@ -947,6 +968,10 @@ namespace llaminar2
         std::uint64_t read_ahead_phase_identity_=0; ///< Typed phase and selected implementation, independent of M.
         std::optional<RetainedGraphParticipantAuxiliaryRange> participant_auxiliary_range_; ///< Immutable same-parent finite body, never live cache state.
         std::optional<GraphReadAheadBranch> read_ahead_branch_; ///< Immutable native stream/event topology. ///< Explicit retained native I/O lane.
+        std::vector<GraphConcurrentSideBranch> concurrent_side_branches_; ///< Declarative two-lane overlap branches.
+        std::unordered_set<std::string> concurrent_side_producers_;       ///< Fast lookup of side-lane producer nodes.
+        void* concurrent_side_primary_stream_ = nullptr;                  ///< Bound primary capture stream when active.
+        void* concurrent_side_stream_ = nullptr;                          ///< Bound side stream owned by GraphSegmentCache.
         std::optional<RetainedGraphParticipantDefinitionDomain> participant_definition_domain_;
         std::vector<std::shared_ptr<const RetainedGraphParticipantPreparationStream>> participant_source_variants_;
     };

@@ -28,6 +28,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include "../../../backends/rocm/HipDeviceGuard.h"
@@ -194,6 +195,67 @@ __global__ void rocm_rmsnorm_fp32_kernel(
     {
         row_output[i] = row_input[i] * inv_rms * gamma[i];
     }
+}
+
+/**
+ * @brief Single-wave64 register-cached FP32 RMSNorm for compact rows (`cols <= 256`).
+ *
+ * Eliminates the Pass-2 HBM re-read of `input`, both cross-warp barriers, and LDS
+ * traffic while preserving 0-ULP bit-exact arithmetic with `rocm_rmsnorm_fp32_kernel`
+ * on wave64 hardware (`cols <= 256`, `cols % 4 == 0`, 16B-aligned buffers).
+ */
+__global__ __launch_bounds__(64, 8)
+void rocm_rmsnorm_fp32_wave64_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ gamma,
+    float* __restrict__ output,
+    int cols,
+    float epsilon)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int cols4 = cols >> 2;
+    const size_t row_off4 = static_cast<size_t>(row) * static_cast<size_t>(cols4);
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sum_sq = 0.0f;
+    if (lane < cols4)
+    {
+        v = reinterpret_cast<const float4*>(input)[row_off4 + lane];
+        sum_sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    const float total_sum = warp_reduce_sum(sum_sq);
+    const float inv_cols = 1.0f / static_cast<float>(cols);
+    const float inv_rms = rsqrtf(total_sum * inv_cols + epsilon);
+
+    if (lane < cols4)
+    {
+        const float4 g = reinterpret_cast<const float4*>(gamma)[lane];
+        float4 result;
+        result.x = v.x * inv_rms * g.x;
+        result.y = v.y * inv_rms * g.y;
+        result.z = v.z * inv_rms * g.z;
+        result.w = v.w * inv_rms * g.w;
+        reinterpret_cast<float4*>(output)[row_off4 + lane] = result;
+    }
+}
+
+int rocm_rmsnorm_cached_wave_width(int device_idx)
+{
+    static std::atomic<int> cached[64]{};
+    if (device_idx < 0 || device_idx >= 64) return 0;
+    int width = cached[device_idx].load(std::memory_order_relaxed);
+    if (width == 0)
+    {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeWarpSize, device_idx) == hipSuccess && attr > 0)
+        {
+            cached[device_idx].store(attr, std::memory_order_relaxed);
+            width = attr;
+        }
+    }
+    return width;
 }
 
 // ============================================================================
@@ -406,8 +468,23 @@ extern "C" bool hipOps_rmsnorm_fp32(
     // Clear any stale error from previous operations (e.g., heterogeneous backend tests)
     (void)hipGetLastError();
 
-    rocm_rmsnorm_fp32_kernel<<<grid, block, 0, hip_stream>>>(
-        input, gamma, output, cols, epsilon);
+    const bool use_wave64_regcache =
+        cols <= 256 && (cols & 3) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(input) |
+          reinterpret_cast<std::uintptr_t>(gamma) |
+          reinterpret_cast<std::uintptr_t>(output)) & 15u) == 0u &&
+        rocm_rmsnorm_cached_wave_width(device_idx) == 64;
+
+    if (use_wave64_regcache)
+    {
+        rocm_rmsnorm_fp32_wave64_kernel<<<grid, dim3(64), 0, hip_stream>>>(
+            input, gamma, output, cols, epsilon);
+    }
+    else
+    {
+        rocm_rmsnorm_fp32_kernel<<<grid, block, 0, hip_stream>>>(
+            input, gamma, output, cols, epsilon);
+    }
 
     err = hipGetLastError();
     if (err != hipSuccess)

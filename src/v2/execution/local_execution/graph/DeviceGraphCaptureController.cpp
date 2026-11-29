@@ -1785,7 +1785,7 @@ namespace llaminar2
             auto *node = graph.getNode(stage_name);
             if (node && node->stage)
             {
-                node->stage->setGPUStream(capture_stream);
+                node->stage->setGPUStream(graph.executionStreamForNode(stage_name, capture_stream));
             }
         }
 

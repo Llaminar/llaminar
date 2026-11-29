@@ -159,11 +159,13 @@ Qwen4ExpPrimitiveStage::Qwen4ExpPrimitiveStage(Params params)
             require(a.input_role == BranchNormInputRole::Ordinary ||
                     a.input_role == BranchNormInputRole::PredictorHidden,
                     "QFN branch norm has an unknown mathematical input role");
-            if(a.single_q8)require(device().is_gpu()&&params_.rows.capacity==1&&!params_.rows.liveRows&&
+            if(a.single_q8)require(device().is_gpu()&&params_.rows.capacity>=1&&
+                (params_.rows.capacity==1?!params_.rows.liveRows:device().is_rocm())&&
                 a.hidden%32==0&&a.single_q8->device()==device()&&a.single_q8->width()==4*a.hidden&&
+                a.single_q8->rows()==params_.rows.capacity&&
                 a.diagnostic_input_publication==DiagnosticInputPublication::None&&a.input_role==BranchNormInputRole::Ordinary&&
                 a.input.byteOffset==0&&a.output.byteOffset==0,
-                "HC norm SingleQ8 requires its exact original ordinary fully-active M1 producer");
+                "HC norm SingleQ8 requires its exact original ordinary GPU producer");
             const bool predictor = a.input_role == BranchNormInputRole::PredictorHidden;
             if (predictor)
             {
@@ -217,7 +219,8 @@ Qwen4ExpPrimitiveStage::Qwen4ExpPrimitiveStage(Params params)
                     "Qwen4Exp fused next-branch RMS epsilon must be finite and positive");
             add(a.residual,rows,4*h,Access::Input,"residual",AliasPolicy::ExactOutputAliasAllowed);
             add(a.block,rows,h,Access::Input,"block");
-            add(a.gateLogits,rows,4,Access::Input,"gate_logits");
+            add(a.gateLogits,rows,4,Access::Input,"gate_logits",
+                a.write_projection ? AliasPolicy::ExactOutputAliasAllowed : AliasPolicy::Disjoint);
             add(a.output,rows,4*h,Access::Output,"output");
             addWeight(a.gain,4,h,"gain");
             add(a.normalized,rows,4*h,Access::Output,"normalized");
@@ -227,6 +230,24 @@ Qwen4ExpPrimitiveStage::Qwen4ExpPrimitiveStage(Params params)
                     a.normalized.byteOffset + rows*4*h*sizeof(float) <= a.residual.byteOffset ||
                     a.residual.byteOffset + rows*4*h*sizeof(float) <= a.normalized.byteOffset,
                     "Qwen4Exp fused normalized output must not overwrite original residual bytes");
+            if (a.single_q8)
+                require(device().is_gpu() && params_.rows.capacity >= 1 &&
+                        a.hidden % 32 == 0 && a.single_q8->device() == device() &&
+                        a.single_q8->width() == 4 * a.hidden &&
+                        a.single_q8->rows() == params_.rows.capacity &&
+                        a.output.byteOffset == 0 && a.normalized.byteOffset == 0,
+                        "HC write+branch norm SingleQ8 requires its exact original GPU producer");
+            if (a.write_projection)
+            {
+                require(device().is_rocm() && a.single_q8 && params_.rows.capacity > 1 &&
+                        a.hidden <= 2560 && (a.hidden % 256) == 0 &&
+                        a.write_projection->weight_lifetime &&
+                        a.write_projection->device_weight != nullptr &&
+                        reinterpret_cast<std::uintptr_t>(a.write_projection->device_weight) % alignof(float) == 0 &&
+                        a.write_projection->output.byteOffset == 0,
+                        "HC fused write+branch norm+inject requires ROCm prefill SingleQ8 with prepared FP32 weight and 256-aligned hidden <= 2560");
+                add(a.write_projection->output, rows, 4, Access::Output, "inject_logits");
+            }
         },
         [&](const NgramHash &a) {
             a.policy.validate();
@@ -320,8 +341,23 @@ bool Qwen4ExpPrimitiveStage::prepareGraphLaunch(IDeviceContext* context,void* st
     if(stream)setGPUStream(stream);
     if(const auto* norm=std::get_if<BranchRMSNorm>(&params_.operation);norm&&norm->single_q8) {
         if(isGraphCaptureActive())throw std::logic_error("HC norm SingleQ8 preparation belongs outside capture");
+        const int* livePtr = params_.rows.liveRows ? intInput(*params_.rows.liveRows) : nullptr;
         norm->single_q8->prepare(stream);
-        norm->single_q8->requireProducer(*norm->input.tensor,*norm->gain.tensor,*norm->output.tensor,norm->hidden,norm->epsilon,stream);
+        norm->single_q8->requireProducer(*norm->input.tensor,*norm->gain.tensor,*norm->output.tensor,
+            norm->hidden,norm->epsilon,stream,params_.rows.capacity,livePtr);
+    }
+    if(const auto* writeNorm=std::get_if<ResidualWriteBranchRMSNorm>(&params_.operation);writeNorm&&writeNorm->single_q8) {
+        if(isGraphCaptureActive())throw std::logic_error("HC write+norm SingleQ8 preparation belongs outside capture");
+        const int* livePtr = params_.rows.liveRows ? intInput(*params_.rows.liveRows) : nullptr;
+        writeNorm->single_q8->prepare(stream);
+        writeNorm->single_q8->requireProducer(*writeNorm->output.tensor,*writeNorm->gain.tensor,*writeNorm->normalized.tensor,
+            writeNorm->hidden,writeNorm->epsilon,stream,params_.rows.capacity,livePtr);
+        if (writeNorm->write_projection)
+        {
+            const auto needed = static_cast<std::size_t>(params_.rows.capacity) * 16u * sizeof(float);
+            require(writeNorm->single_q8->scatterScratchBytes() >= needed,
+                    "HC fused write+norm+inject requires sufficient leased ROCM_SCATTER_PARTIAL capacity");
+        }
     }
     if(hash_prepared_)hash_prepared_->seal();
     return true;
@@ -422,7 +458,8 @@ bool Qwen4ExpPrimitiveStage::execute(IDeviceContext *context)
                         "QFN MTP diagnostic input must retain disjoint original physical bytes");
             }
             if(a.single_q8) {
-                a.single_q8->requireProducer(*a.input.tensor,*a.gain.tensor,*a.output.tensor,a.hidden,a.epsilon,stream);
+                a.single_q8->requireProducer(*a.input.tensor,*a.gain.tensor,*a.output.tensor,
+                    a.hidden,a.epsilon,stream,params_.rows.capacity,rows.liveRows);
                 kernels_->branchRMSNormSingleQ8({{rows,a.hidden,a.epsilon,input,weightPointer(a.gain),out(a.output)},
                     a.single_q8->codes(),a.single_q8->scales()},stream);
                 a.single_q8->recordProducer();
@@ -433,8 +470,21 @@ bool Qwen4ExpPrimitiveStage::execute(IDeviceContext *context)
         [&](const ResidualRead &a) { kernels_->residualRead({rows,a.hidden,f(a.normalized),f(a.gateLogits),out(a.output)},stream); },
         [&](const ResidualWrite &a) { kernels_->residualWrite({rows,a.hidden,f(a.residual),f(a.block),f(a.gateLogits),out(a.output)},stream); },
         [&](const ResidualWriteBranchRMSNorm &a) {
-            kernels_->residualWriteBranchRMSNorm({rows,a.hidden,a.epsilon,f(a.residual),f(a.block),
-                f(a.gateLogits),out(a.output),weightPointer(a.gain),out(a.normalized)},stream);
+            if (a.single_q8) {
+                a.single_q8->requireProducer(*a.output.tensor, *a.gain.tensor, *a.normalized.tensor,
+                    a.hidden, a.epsilon, stream, params_.rows.capacity, rows.liveRows);
+                const float *injectW = a.write_projection ? a.write_projection->device_weight : nullptr;
+                float *injectOut = a.write_projection ? out(a.write_projection->output) : nullptr;
+                float *injectPart = a.write_projection ? a.single_q8->scatterScratch() : nullptr;
+                kernels_->residualWriteBranchRMSNormSingleQ8({
+                    {rows, a.hidden, a.epsilon, f(a.residual), f(a.block), f(a.gateLogits),
+                     out(a.output), weightPointer(a.gain), out(a.normalized)},
+                    a.single_q8->codes(), a.single_q8->scales(), injectW, injectOut, injectPart}, stream);
+                a.single_q8->recordProducer();
+            } else {
+                kernels_->residualWriteBranchRMSNorm({rows,a.hidden,a.epsilon,f(a.residual),f(a.block),
+                    f(a.gateLogits),out(a.output),weightPointer(a.gain),out(a.normalized)},stream);
+            }
         },
         [&](const NgramHash &a) {
             auto* output=pointer<std::int64_t>(a.outputWords,Access::Output);
@@ -495,6 +545,16 @@ uint64_t Qwen4ExpPrimitiveStage::graphCaptureVariantSignature() const
             },params_.rows.liveRows->value);
         binding(fused->residual);binding(fused->block);binding(fused->gateLogits);binding(fused->output);
         tensor(fused->gain.tensor);binding(fused->normalized);
+        if (fused->single_q8) {
+            fused->single_q8->validateIfPrepared(hasGPUStream() ? requireGPUStream() : nullptr);
+            mix(0x574e4f524d513801ULL);
+            mix(reinterpret_cast<std::uintptr_t>(fused->single_q8.get()));
+        }
+        if (fused->write_projection) {
+            mix(0x574e4f524d494e4aULL);
+            mix(reinterpret_cast<std::uintptr_t>(fused->write_projection->device_weight));
+            binding(fused->write_projection->output);
+        }
         return value?value:1;
     }
     const auto *norm = std::get_if<BranchRMSNorm>(&params_.operation);
@@ -551,7 +611,7 @@ std::size_t Qwen4ExpPrimitiveStage::estimatedFlops() const
         [=](const ResidualDown &a) { return rows*a.lowRank*6; },
         [=](const ResidualRead &a) { return rows*a.hidden*4*7; },
         [=](const ResidualWrite &a) { return rows*4*(a.hidden*2+6); },
-        [=](const ResidualWriteBranchRMSNorm &a) { return rows*4*(a.hidden*7+6); },
+        [=](const ResidualWriteBranchRMSNorm &a) { return rows*4*(a.hidden*(a.write_projection?15:7)+6); },
         [=](const NgramHash &) { return std::size_t{0}; },
         [=](const PLEGate &a) { return rows*4*(a.hidden*3+8); },
         [=](const PLEConv &a) { return rows*a.channels*15; },

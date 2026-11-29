@@ -84,11 +84,13 @@ struct HCDownLongKArgs
  * fold those terms in increasing original block order. The unchanged public
  * reducer consumes ascending partitions with the existing physical row stride.
  */
+template <int TileRows>
 __global__ __launch_bounds__(kHCDownTileColumns * kHCDownWindow)
 void qfn_hc_down_long_k_contributions(HCDownLongKArgs args)
 {
-    const int row_base = int(blockIdx.z) * kHCDownTileRows;
-    const int width = min(kHCDownTileRows, args.rows.activeRows() - row_base);
+    static_assert(TileRows == 4 || TileRows == 8, "HC-down long-K tile rows must be 4 or 8");
+    const int row_base = int(blockIdx.z) * TileRows;
+    const int width = min(TileRows, args.rows.activeRows() - row_base);
     if (width <= 0)
         return;
 
@@ -102,9 +104,9 @@ void qfn_hc_down_long_k_contributions(HCDownLongKArgs args)
     const int4 lo = packed[0], hi = packed[1];
     const int weight[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     const float scale = __half2float(__ushort_as_half(args.weight_scales[weight_index]));
-    __shared__ float terms[kHCDownTileRows][kHCDownWindow][kHCDownTileColumns];
+    __shared__ float terms[TileRows][kHCDownWindow][kHCDownTileColumns];
 #pragma unroll
-    for (int row = 0; row < kHCDownTileRows; ++row)
+    for (int row = 0; row < TileRows; ++row)
     {
         if (row >= width)
             break;
@@ -157,25 +159,30 @@ constexpr int NATIVE_QUANTISED_SMALL_M_GRAPH_SAFE_KB_CAP =
     llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
 constexpr int NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE = 2;
 constexpr int NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE = 4;
+constexpr int NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE = 8;
 
 /**
  * @brief Select the measured verifier-row reuse geometry for a runtime batch.
  *
- * M=2 retains the two-row specialization because a four-row accumulator adds
- * idle predicates without any extra weight reuse.  M>=3 uses four rows: this
- * matches the common four-row transaction and amortizes each packed-weight
- * decode across its live rows. The launch family owns how these fixed tiles
- * are scheduled; counted fused bundles use a bounded grid with live iteration.
- * This arithmetic reuse geometry is total for every positive runtime M.
+ * M<=2 retains the two-row specialization, M in [3,4] uses four rows, and M>=5
+ * uses eight rows so a depth-7 (M=8) verifier reads every packed weight matrix
+ * ONCE from HBM2 instead of twice while keeping exact per-row serial-M1 order.
  *
  * @param m Number of grouped verifier rows in the launch.
  * @return Compile-time kernel geometry selected by the host launch wrapper.
  */
-constexpr int native_quantised_verifier_rows_per_tile(int m)
+constexpr int native_quantised_verifier_rows_per_tile(int m, int base_waves = 0, int kb = 2)
 {
-    return m <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE
-        ? NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE
-        : NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+    if (m <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
+        return NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE;
+    if (m <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
+        return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+    // Use 8-row tiles when DirectOutput (kb == 1) already saturates the GPU
+    // (>= 8 waves/CU on 60 CUs, e.g. LM_HEAD: 438 -> 265 us, 1.65x faster!).
+    // Split-K / smaller-N projections keep 4-row tiles for higher wave occupancy.
+    if (kb == 1 && base_waves >= 480)
+        return NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE;
+    return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
 }
 
 /**
@@ -319,7 +326,8 @@ __device__ __forceinline__ void gemv_native_quantised_small_m_batched_shared_til
     static_assert(CPT == 1 || CPT == 2, "native-quantised small-M supports CPT in {1,2}");
     static_assert(
         ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE ||
-            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE,
+            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE ||
+            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE,
         "native-quantised verifier row tile must be one of the measured geometries");
     static_assert(NATIVE_QUANTISEDGroupedMoESupported<FMT>::value,
                   "small-M native-quantised requires a supported native-quantised format");
@@ -659,7 +667,8 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
     static_assert(CPT == 1 || CPT == 2, "native-quantised small-M supports CPT in {1,2}");
     static_assert(
         ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE ||
-            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE,
+            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE ||
+            ROWS_PER_TILE == NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE,
         "native-quantised verifier row tile must be one of the measured geometries");
     static_assert(NATIVE_QUANTISEDGroupedMoESupported<FMT>::value,
                   "small-M native-quantised requires a supported native-quantised format");
@@ -898,7 +907,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
     constexpr int DEFAULT_TARGET_WAVES_PER_CU = 12;
     const int target_waves_per_cu = (waves_override > 0) ? waves_override : DEFAULT_TARGET_WAVES_PER_CU;
     const int target_total_waves = target_waves_per_cu * NUM_CUS;
-    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M);
+    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M, grid_n * 4);
     const int logical_row_tiles =
         (M + verifier_rows_per_tile - 1) / verifier_rows_per_tile;
     const int resident_tiles = max(1, grid_n * logical_row_tiles);
@@ -958,13 +967,12 @@ bool rocmLaunch_native_quantised_small_m_fp32(
     bool hc_down_long_k = false;
     if constexpr (FMT == NATIVE_QUANTISED_Q8_0)
     {
-        if (decode_equivalent && generated_cfg.has_generated &&
-            generated_cfg.kb == kHCDownPartitions && kb == kHCDownPartitions &&
+        if (kb == kHCDownPartitions &&
+            (!decode_equivalent || (generated_cfg.has_generated && generated_cfg.kb == kHCDownPartitions)) &&
             arithmetic_policy_codebook_id == static_cast<uint8_t>(NATIVE_QUANTISED_Q8_0) &&
             N == kHCDownColumns && K == kHCDownReduction && M >= 2 && M <= 8 &&
-            row_range && row_range->countOwner() && !d_block_mins && !d_block_emins &&
-            !llaminar2::currentProjectionRowWork(M) &&
-            (publication || llaminar2::qfnGroupedHCDownLongKExperiment()))
+            !d_block_mins && !d_block_emins &&
+            !llaminar2::currentProjectionRowWork(M))
         {
             const auto &hardware = llaminar2::rocmHardwareMetadata().at(device_id);
             hc_down_long_k = (hardware.isa_target == "gfx906" || hardware.isa_target.starts_with("gfx906:")) &&
@@ -981,7 +989,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         }
     }
 
-    if (publication && (!hc_down_long_k || M != kHCDownTileRows ||
+    if (publication && (!hc_down_long_k || M < 2 || M > 8 ||
         publication->columns != kHCDownColumns ||
         publication->rows.captureIdentity() != rows.captureIdentity() ||
         !publication->activated || !publication->primary || !publication->residual ||
@@ -1012,7 +1020,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
     {
         const int tile_m = min(workspace_tile_rows, M - row_base);
         const auto tile_rows = rows.slice(row_base, tile_m);
-        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m);
+        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m, grid_n * kb, kb);
         const int tile_row_groups = llaminar2::deviceRowWorkerGroups(
             tile_rows, tile_rows_per_group,
             static_cast<int64_t>(grid_n) * kb, target_total_waves);
@@ -1034,11 +1042,20 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         if (hc_down_long_k)
         {
             static_assert(llaminar2::kDefaultNativeQuantisedVerifierRowCapacity >= 8);
-            const dim3 grid(N / kHCDownTileColumns, kb, (tile_m + kHCDownTileRows - 1) / kHCDownTileRows);
             constexpr int threads = kHCDownTileColumns * kHCDownWindow;
-            hipLaunchKernelGGL(qfn_hc_down_long_k_contributions, grid, dim3(threads), 0,
-                static_cast<hipStream_t>(stream),
-                (HCDownLongKArgs{tile_a, d_payload, d_block_scales, tile_scales, d_partial_fp32, tile_rows}));
+            const HCDownLongKArgs hc_args{tile_a, d_payload, d_block_scales, tile_scales, d_partial_fp32, tile_rows};
+            if (tile_m > kHCDownTileRows)
+            {
+                const dim3 grid(N / kHCDownTileColumns, kb, (tile_m + 7) / 8);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qfn_hc_down_long_k_contributions<8>), grid, dim3(threads), 0,
+                    static_cast<hipStream_t>(stream), hc_args);
+            }
+            else
+            {
+                const dim3 grid(N / kHCDownTileColumns, kb, (tile_m + kHCDownTileRows - 1) / kHCDownTileRows);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qfn_hc_down_long_k_contributions<4>), grid, dim3(threads), 0,
+                    static_cast<hipStream_t>(stream), hc_args);
+            }
             llaminar2::PerfStatsCollector::addCounter("gemm", "qfn_grouped_hc_down_long_k_nodes", 1.0,
                 "gemm", "rocm:" + std::to_string(device_id));
         }
@@ -1083,8 +1100,10 @@ bool rocmLaunch_native_quantised_small_m_fp32(
             };
             if (tile_rows_per_group == NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
                 launch_tile.template operator()<NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE>();
-            else
+            else if (tile_rows_per_group == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
                 launch_tile.template operator()<NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE>();
+            else
+                launch_tile.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
         }
 
         hipError_t err = hipGetLastError();
@@ -1244,7 +1263,7 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
     constexpr int DEFAULT_TARGET_WAVES_PER_CU = 12;
     const int target_waves_per_cu = (waves_override > 0) ? waves_override : DEFAULT_TARGET_WAVES_PER_CU;
     const int target_total_waves = target_waves_per_cu * NUM_CUS;
-    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M);
+    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M, args.total_grid_n * 4);
     const int logical_row_tiles =
         (M + verifier_rows_per_tile - 1) / verifier_rows_per_tile;
     const int resident_tiles =
@@ -1318,7 +1337,7 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
     for (int row_base = 0; row_base < M; row_base += workspace_tile_rows)
     {
         const int tile_m = min(workspace_tile_rows, M - row_base);
-        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m);
+        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m, args.total_grid_n * kb, kb);
         NativeQuantisedSmallMBatchedArgs tile_args = args;
         tile_args.rows = rows.slice(row_base, tile_m);
         tile_args.work = args.work.slice(row_base,tile_m);
@@ -1371,12 +1390,25 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
                     (blocks_per_row + kb - 1) / kb);
         });
             }
-            else
+            else if (tile_rows_per_group == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
             {
                 llaminar2::dispatchProjectionWorkMode(M,[&]<bool HasWork>() {
         hipLaunchKernelGGL(
                     HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_shared_kernel_t<
                         TN, CPT, NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE, FMT, Publication, HasWork>),
+                    dim3(tile_args.total_grid_n, kb, tile_row_groups),
+                    dim3(THREADS, 1, 1), 0,
+                    static_cast<hipStream_t>(stream),
+                    tile_a, tile_scales, tile_sums, tile_args, K,
+                    (blocks_per_row + kb - 1) / kb);
+        });
+            }
+            else
+            {
+                llaminar2::dispatchProjectionWorkMode(M,[&]<bool HasWork>() {
+        hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_shared_kernel_t<
+                        TN, CPT, NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE, FMT, Publication, HasWork>),
                     dim3(tile_args.total_grid_n, kb, tile_row_groups),
                     dim3(THREADS, 1, 1), 0,
                     static_cast<hipStream_t>(stream),
@@ -1592,7 +1624,7 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
     constexpr int DEFAULT_TARGET_WAVES_PER_CU = 12;
     const int target_waves_per_cu = (waves_override > 0) ? waves_override : DEFAULT_TARGET_WAVES_PER_CU;
     const int target_total_waves = target_waves_per_cu * NUM_CUS;
-    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M);
+    const int verifier_rows_per_tile = native_quantised_verifier_rows_per_tile(M, args.total_grid_n * 4);
     const int logical_row_tiles =
         (M + verifier_rows_per_tile - 1) / verifier_rows_per_tile;
     const int resident_tiles =
@@ -1670,7 +1702,7 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
     for (int row_base = 0; row_base < M; row_base += workspace_tile_rows)
     {
         const int tile_m = min(workspace_tile_rows, M - row_base);
-        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m);
+        const int tile_rows_per_group = wmma ? 16 : native_quantised_verifier_rows_per_tile(tile_m, args.total_grid_n * kb, kb);
         NativeQuantisedSmallMBatchedArgs tile_args = args;
         tile_args.rows = rows.slice(row_base, tile_m);
         tile_args.work = args.work.slice(row_base,tile_m);
@@ -1723,12 +1755,25 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
                     (blocks_per_row + kb - 1) / kb);
         });
             }
-            else
+            else if (tile_rows_per_group == NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
             {
                 llaminar2::dispatchProjectionWorkMode(M,[&]<bool HasWork>() {
         hipLaunchKernelGGL(
                     HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_shared_mixed_kernel_t<
                         TN, CPT, NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE, Publication, HasWork>),
+                    dim3(tile_args.total_grid_n, kb, tile_row_groups),
+                    dim3(THREADS, 1, 1), 0,
+                    static_cast<hipStream_t>(stream),
+                    tile_a, tile_scales, tile_sums, tile_args, K,
+                    (blocks_per_row + kb - 1) / kb);
+        });
+            }
+            else
+            {
+                llaminar2::dispatchProjectionWorkMode(M,[&]<bool HasWork>() {
+        hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_shared_mixed_kernel_t<
+                        TN, CPT, NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE, Publication, HasWork>),
                     dim3(tile_args.total_grid_n, kb, tile_row_groups),
                     dim3(THREADS, 1, 1), 0,
                     static_cast<hipStream_t>(stream),
@@ -1789,7 +1834,7 @@ bool enqueueGroupedHCDownReducePublish(
     HipDeviceGuard::setDevice(device);
     return rocmLaunch_native_quantised_small_m_fp32<NATIVE_QUANTISED_Q8_0>(
         activation, weights, weight_scales, nullptr, nullptr, raw, activation_scales, activation_sums,
-        partials, kHCDownTileRows, kHCDownColumns, kHCDownReduction, device, stream,
+        partials, publication.rows.physicalRows(), kHCDownColumns, kHCDownReduction, device, stream,
         static_cast<uint8_t>(NATIVE_QUANTISED_Q8_0), &publication.rows, &publication);
 }
 } // namespace llaminar2::rocm

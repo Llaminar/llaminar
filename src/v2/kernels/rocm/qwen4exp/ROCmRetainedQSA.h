@@ -90,6 +90,7 @@ namespace llaminar2::rocm::retained_qsa
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
         bool has_previous_write = true;
+        bool reserve_coresidency = true;
     };
 
     /** @brief Complete Post-Attention invocation sealed before HIP graph capture. */
@@ -102,6 +103,7 @@ namespace llaminar2::rocm::retained_qsa
         ROCmRetainedQSAProjection wo;
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;
+        bool reserve_coresidency = true;
     };
 
     /** @brief Admitted ROCm QSA Pre-Attention megakernel ready for HIP graph capture. */

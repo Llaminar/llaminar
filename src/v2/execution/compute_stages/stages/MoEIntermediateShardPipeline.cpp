@@ -376,6 +376,17 @@ namespace
             prepared.reset();
         }
 
+        /** @return True when Compute publishes folded routed output directly and Fold is a publication-only no-op. */
+        bool directRoutedPublish() const noexcept
+        {
+            return params.down_publication == MoEDownPublicationPolicy::LastProducerRouteFold ||
+                (local_result == LocalResult::FoldedPartial &&
+                 params.row_mode == MoEIntermediateShardRowMode::Grouped &&
+                 params.phase == MoEOverlayServicePhaseHint::Prefill &&
+                 device_id.is_rocm() &&
+                 !deviceMoEWeightFormatIsFloating(format));
+        }
+
         /** @brief Enqueue actual production fragment math or its deterministic local slot fold. */
         bool execute(Phase phase, void *stream)
         {
@@ -391,7 +402,7 @@ namespace
             // sole coherence/publication authority and dependency seen by shared
             // FFN and the explicit collective; no consumer can observe an early
             // value, and no native clearing/fold node is submitted here.
-            if(phase==Phase::Fold&&params.down_publication==MoEDownPublicationPolicy::LastProducerRouteFold)
+            if (phase == Phase::Fold && directRoutedPublish())
                 return true;
             if (phase == Phase::Fold)
                 return requireOperation(kernel.reduceCanonicalRouteContributions(params.route_partials.tensor, params.output.tensor,
@@ -422,10 +433,11 @@ namespace
                 params.routing_weights.tensor, params.rows, params.rows, int(descriptors.size()), params.top_k,
                 prepared->gate, prepared->down, true, params.demand, DeviceMoEProjectionSet::IntermediateShard),
                 "complete local fragment grouped-plan publication");
+            const bool direct = directRoutedPublish();
             return requireOperation(kernel.executeGroupedPrefillProjectionFromPublishedRuntimePlan(runtime, params.runtime->hostLayerState(layer),
-                params.hidden.tensor, nullptr, prepared->gate, prepared->down, params.rows, h, f,
+                params.hidden.tensor, direct ? params.output.tensor : nullptr, prepared->gate, prepared->down, params.rows, h, f,
                 int(descriptors.size()), params.top_k, MoEPrefillProjectionExecution::intermediateShard(h, weighting),
-                params.route_partials.tensor),
+                direct ? nullptr : params.route_partials.tensor),
                 "runtime-published local fragment grouped projection");
         }
 
@@ -591,14 +603,14 @@ namespace
             const auto execution = gpuExecution();
             for (const auto &input : inputs()) execution.requirePreparedInput(input.tensor);
             execution.requirePreparedOutput(output().tensor);
-            if(phase_==Phase::Compute&&binding_->params.down_publication==MoEDownPublicationPolicy::LastProducerRouteFold)
+            if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 execution.requirePreparedOutput(binding_->params.output.tensor);
             if (!binding_->execute(phase_, execution.nativeStream())) return false;
             if (phase_ == Phase::Fold)
                 PerfStatsCollector::addCounter("moe_intermediate_shard",
-                    binding_->params.down_publication==MoEDownPublicationPolicy::Staged?"local_route_fold_enqueued":"local_route_fold_published",1.0,
+                    binding_->directRoutedPublish() ? "local_route_fold_published" : "local_route_fold_enqueued", 1.0,
                     "graph_capture", binding_->device().toString(),
-                    {{"publication", binding_->params.down_publication==MoEDownPublicationPolicy::Staged?"local_partial":"last_producer_route_fold"}, {"layer", std::to_string(binding_->layer)},
+                    {{"publication", binding_->directRoutedPublish() ? "last_producer_route_fold" : "local_partial"}, {"layer", std::to_string(binding_->layer)},
                      {"physical_rows", std::to_string(binding_->params.rows)},
                      {"local_f", std::to_string(binding_->original.localIntermediateColumns())}});
             execution.publish(output().tensor);
@@ -612,7 +624,7 @@ namespace
             // Declare the physical early write at Compute so arena liveness
             // cannot recycle an input interval before the terminal Fold stage
             // publishes routed coherence. Both stages keep their original DAG.
-            if(phase_==Phase::Compute&&binding_->params.down_publication==MoEDownPublicationPolicy::LastProducerRouteFold)
+            if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 contract.addOutput(binding_->params.output.id);
             return contract.addOutput(output().id);
         }
@@ -624,8 +636,8 @@ namespace
             for (const auto &input : inputs()) requirements.addInput("fragment_input_" + std::to_string(index++),
                 input.tensor->shape(), toBufferTensorType(input.tensor->native_type()));
             requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
-            if(phase_==Phase::Compute&&binding_->params.down_publication==MoEDownPublicationPolicy::LastProducerRouteFold)
-                requirements.addOutput("fragment_early_routed",binding_->params.output.tensor->shape(),BufferTensorType::FP32);
+            if (phase_ == Phase::Compute && binding_->directRoutedPublish())
+                requirements.addOutput("fragment_early_routed", binding_->params.output.tensor->shape(), BufferTensorType::FP32);
             return requirements;
         }
         /** @return Existing backend MoE workspace with actual local F and physical rows. */

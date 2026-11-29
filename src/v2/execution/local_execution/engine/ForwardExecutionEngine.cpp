@@ -341,6 +341,27 @@ namespace llaminar2
                         input.device.toString(),
                         std::move(tags));
                 }
+                if (debugEnv().gpu_stage_timing_detail)
+                {
+                    if (StageTimeline *captured_tl = cache.capturedStageTimeline(key);
+                        captured_tl && captured_tl->hasValidRecords())
+                    {
+                        captured_tl->collectAlreadySynchronized(gpu_ctx);
+                        captured_tl->printSummary(
+                            "PREFILL_CAPTURED",
+                            static_cast<size_t>(real_seq_len),
+                            static_cast<double>(elapsed_ms),
+                            input.device.toString().c_str());
+                        captured_tl->recordPerfStats(
+                            "prefill",
+                            input.device.toString().c_str(),
+                            "stage_gpu",
+                            {{"bucket_seq_len", std::to_string(key.seq_len)},
+                             {"real_token_count", std::to_string(real_seq_len)},
+                             {"source", "prefill_captured_stage_timeline"},
+                             {"graph_capture_scope", "captured_per_stage_events"}});
+                    }
+                }
             }
             destroy_gpu_events();
 
@@ -394,7 +415,8 @@ namespace llaminar2
             {
                 ComputeNode *node = forward_cache.graph->getNode(node_name);
                 if (node && node->stage)
-                    node->stage->setGPUStream(stream);
+                    node->stage->setGPUStream(
+                        forward_cache.graph->executionStreamForNode(node_name, stream));
             }
         };
 
@@ -420,7 +442,9 @@ namespace llaminar2
                  * H2D inside capture is a correctness bug because future graph
                  * replays would bake the first request's metadata.
                  */
-                if (!node->stage->prepareGraphLaunch(ctx, stream))
+                void *const stage_stream =
+                    forward_cache.graph->executionStreamForNode(node_name, stream);
+                if (!node->stage->prepareGraphLaunch(ctx, stage_stream))
                 {
                     LOG_ERROR("[ForwardExecutionEngine] Prefill graph "
                               << (phase_name ? phase_name : "launch")
@@ -523,6 +547,7 @@ namespace llaminar2
             }
 
             void *const stream = forward_cache.segment_cache.capture_stream;
+            forward_cache.graph->clearConcurrentSideLaneStream();
             bindPrefillStreamToStages(stream);
             forward_cache.segment_cache.perf_context =
                 input.bucket_seq_len > 0 ? "prefill_bucket" : "prefill";
@@ -703,6 +728,7 @@ namespace llaminar2
                 LOG_ERROR("[ForwardExecutionEngine] Prefill graph replay missing explicit capture stream");
                 return false;
             }
+            forward_cache.graph->clearConcurrentSideLaneStream();
             bindPrefillStreamToStages(stream);
 
             const bool transaction_zero_after_setup =
@@ -819,13 +845,39 @@ namespace llaminar2
                 return false;
             }
 
+            DeviceGraphExecutor::ConcurrentSideLanePlan side_lane_plan{};
+            const DeviceGraphExecutor::ConcurrentSideLanePlan *side_lane_ptr = nullptr;
+            if (!forward_cache.graph->readAheadBranch() &&
+                !forward_cache.graph->concurrentSideBranches().empty())
+            {
+                const size_t branch_count =
+                    forward_cache.graph->concurrentSideBranches().size();
+                if (!forward_cache.prefill_capture_stream.ensureSideLane(
+                        gpu_ctx, branch_count))
+                {
+                    LOG_ERROR("[ForwardExecutionEngine] Prefill graph capture failed to allocate concurrent side lane");
+                    return false;
+                }
+                forward_cache.graph->bindConcurrentSideLaneStream(
+                    stream, forward_cache.prefill_capture_stream.side_stream);
+                side_lane_plan.side_stream =
+                    forward_cache.prefill_capture_stream.side_stream;
+                side_lane_plan.events =
+                    forward_cache.prefill_capture_stream.side_events;
+                side_lane_plan.event_worker = gpu_ctx;
+                side_lane_ptr = &side_lane_plan;
+            }
+            else
+            {
+                forward_cache.graph->clearConcurrentSideLaneStream();
+            }
+
             /*
-             * Apply the dedicated prefill stream to every stage before capture.
+             * Apply the dedicated prefill stream (or side-lane stream for
+             * declared concurrent side branches) to every stage before capture.
              * The warmup, metadata preparation, snapshot preparation, and
-             * captured launch all use this same explicit stream. CUDA/HIP
-             * stream order therefore supplies the complete producer-to-capture
-             * dependency; a host stream drain here would only serialize the
-             * Warmup -> Capture transition.
+             * captured launch all use this explicit stream topology; fork/join
+             * events captured inside the graph order every side branch cleanly.
             */
             bindPrefillStreamToStages(stream);
             if (materialize_without_launch &&
@@ -939,7 +991,8 @@ namespace llaminar2
                     ? GraphCaptureDependencyLedger::ExternalInputAuthority::
                           BindDeclaredAddressesOnly
                     : GraphCaptureDependencyLedger::ExternalInputAuthority::
-                          RequireReadyBytes);
+                          RequireReadyBytes,
+                side_lane_ptr);
             if (!dependency_ledger)
             {
                 LOG_ERROR(
@@ -983,12 +1036,18 @@ namespace llaminar2
             ScopedGraphCaptureStageActivity stage_capture_activity(
                 capture_stages, ctx, stream, "monolithic prefill capture");
             if (!stage_capture_activity.begin()) return false;
+            std::unique_ptr<StageTimeline> captured_stage_timeline;
+            if (debugEnv().gpu_stage_timing_detail && key.participant_id == 0)
+                captured_stage_timeline = std::make_unique<StageTimeline>();
+            StageTimeline *captured_stage_timeline_ptr = captured_stage_timeline.get();
             if (!cache.captureAndInstantiate(
                     key,
                     gpu_ctx,
                     stream,
                     [&]() -> bool
                     {
+                        DeviceGraphExecutor::ScopedCapturedStageTimeline timeline_scope(
+                            executor_, captured_stage_timeline_ptr);
                         if (materialize_without_launch)
                         {
                             return executor_.recordSetupGraphMaterialization(
@@ -1003,7 +1062,8 @@ namespace llaminar2
                             &forward_cache.collective_nodes,
                             &forward_cache.snapshot_manifest);
                     },
-                    dependency_ledger.get()))
+                    dependency_ledger.get(),
+                    std::move(captured_stage_timeline)))
             {
                 LOG_ERROR(
                     "[ForwardExecutionEngine] Mandatory prefill graph capture transaction failed for seq_len="
@@ -1171,6 +1231,7 @@ namespace llaminar2
                 // Warm up lazy allocations on the same explicit stream that the
                 // next request will capture on. This mirrors decode segmented
                 // capture and avoids capture-unsafe first-use work.
+                forward_cache.graph->clearConcurrentSideLaneStream();
                 bindPrefillStreamToStages(stream);
                 cold_stream_ready = true;
             }

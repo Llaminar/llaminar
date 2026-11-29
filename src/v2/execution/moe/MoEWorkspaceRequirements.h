@@ -82,6 +82,7 @@ namespace llaminar2
 
         constexpr const char *ROCM_SHARED_GATE = "rocm_moe_shared_gate";
         constexpr const char *ROCM_ROUTE_LOGITS_PARTIALS = "rocm_moe_route_logits_partials";
+        constexpr const char *ROCM_ROUTER_FP16_HIDDEN = "rocm_moe_router_fp16_hidden";
         constexpr const char *ROCM_ROUTER_Q8_HIDDEN = "rocm_moe_router_q8_hidden";
         constexpr const char *ROCM_ROUTER_Q8_SCALES = "rocm_moe_router_q8_scales";
         constexpr const char *ROCM_ROUTER_Q8_GATE_WEIGHTS = "rocm_moe_router_q8_gate_weights";
@@ -391,9 +392,16 @@ namespace llaminar2
 
             const int d_model_blocks = ceilDiv(d_model, 32);
             constexpr int kMaxRouterPartitions = 16;
+            constexpr std::size_t kFP16RouterSplitK = 8u;
+            const std::size_t partials_floats = std::max(
+                static_cast<std::size_t>(num_experts) * kMaxRouterPartitions,
+                static_cast<std::size_t>(max_seq_len) * static_cast<std::size_t>(num_experts) * kFP16RouterSplitK);
 
             add(reqs, ROCM_ROUTE_LOGITS_PARTIALS,
-                static_cast<std::size_t>(num_experts) * kMaxRouterPartitions * sizeof(float));
+                partials_floats * sizeof(float));
+            add(reqs, ROCM_ROUTER_FP16_HIDDEN,
+                static_cast<std::size_t>(max_seq_len) *
+                    static_cast<std::size_t>(d_model) * sizeof(uint16_t));
             add(reqs, ROCM_ROUTER_Q8_HIDDEN,
                 static_cast<std::size_t>(max_seq_len) *
                     static_cast<std::size_t>(d_model) * sizeof(int8_t));

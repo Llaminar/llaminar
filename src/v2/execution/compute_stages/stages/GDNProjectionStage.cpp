@@ -17,6 +17,10 @@
 
 #include "GDNProjectionStage.h"
 #include "kernels/common/VerifierGDNBundle.h"
+#include "kernels/common/Q8ResidualCorrection.h"
+#ifdef HAVE_ROCM
+#include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#endif
 #include "../ComputeStageUtils.h"
 #include "../../../loaders/PreparedWeightStore.h"
 #include "../../../tensors/Tensors.h"
@@ -296,7 +300,8 @@ namespace llaminar2
 
     uint64_t GDNProjectionStage::graphCaptureVariantSignature() const
     {
-        if (params_.qkv_operand_precision == QuantizedActivationOperandPrecision::SingleQ8)
+        if (params_.qkv_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
+            !params_.prefill_live_rows.has_value())
             return 0; // Preserve the existing default bundle recording contract.
         uint64_t signature = 0x47444e514b560001ULL;
         const auto mix = [&](uint64_t value)
@@ -364,6 +369,7 @@ namespace llaminar2
         mix(params_.force_decode_equivalent_verifier_prefill);
         mixRows(params_.verifier_row_range);
         mixRows(params_.qkv_row_range);
+        mixRows(params_.prefill_live_rows);
         return signature ? signature : 1;
     }
 
@@ -764,6 +770,12 @@ namespace llaminar2
             return false;
         }
 
+        std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+        if (params_.prefill_live_rows.has_value() && M > 1 && params_.device_id.is_gpu())
+        {
+            prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
+        }
+
         const bool homogeneous_projection_kernels = !corrected_qkv &&
             fusedProjectionCompatible(gemm_qkv, gemm_z, native_codebooks[0], native_codebooks[1]) &&
             fusedProjectionCompatible(gemm_qkv, gemm_a, native_codebooks[0], native_codebooks[2]) &&
@@ -865,8 +877,22 @@ namespace llaminar2
                 return true;
             };
 
+#ifdef HAVE_ROCM
+            std::optional<rocm::ROCmPreQuantizedPrimaryQ8Scope> reuse_primary_q8_scope;
+            if (corrected_qkv && params_.device_id.is_rocm() && M > 1 && bound_workspace_)
+            {
+                reuse_primary_q8_scope.emplace(
+                    A_base->gpu_data_ptr(),
+                    bound_workspace_->getBuffer(kGPUProjectionPrimaryQ8),
+                    bound_workspace_->getBuffer(kGPUProjectionPrimaryQ8Scales),
+                    M, K, params_.device_id.ordinal, gpuStream());
+            }
+#endif
             if (!runFusedSubgroups(/*require_native_compatibility=*/true))
                 return false;
+#ifdef HAVE_ROCM
+            reuse_primary_q8_scope.reset();
+#endif
             if (!runFusedSubgroups(/*require_native_compatibility=*/false))
                 return false;
 

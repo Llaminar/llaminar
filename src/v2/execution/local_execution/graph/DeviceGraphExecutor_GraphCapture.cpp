@@ -1815,6 +1815,59 @@ namespace llaminar2
         return true;
     }
 
+    bool DeviceGraphExecutor::GraphSegmentCache::ensureConcurrentSideLaneResources(
+        IWorkerGPUContext *ctx,
+        size_t branch_count)
+    {
+        if (!ctx || branch_count == 0)
+            return false;
+        if (!concurrent_side_stream)
+        {
+            concurrent_side_stream = ctx->createStream();
+            if (!concurrent_side_stream)
+                return false;
+        }
+        const size_t needed_events = branch_count * 2u;
+        while (concurrent_side_events.size() < needed_events)
+        {
+            void *ev = ctx->createEvent();
+            if (!ev)
+                return false;
+            concurrent_side_events.push_back(ev);
+        }
+        return true;
+    }
+
+    void DeviceGraphExecutor::GraphSegmentCache::destroyConcurrentSideLaneResources()
+    {
+        if (!concurrent_side_stream && concurrent_side_events.empty())
+            return;
+        IWorkerGPUContext *ctx =
+            requireLifecycleContext("concurrent side-lane resource destruction");
+        try
+        {
+            for (void *ev : concurrent_side_events)
+            {
+                if (ev)
+                    ctx->destroyEvent(ev);
+            }
+            if (concurrent_side_stream)
+                ctx->destroyStream(concurrent_side_stream);
+        }
+        catch (const std::exception &e)
+        {
+            terminateGraphSegmentCacheLifecycle(
+                std::string("concurrent side-lane resource destruction threw: ") + e.what());
+        }
+        catch (...)
+        {
+            terminateGraphSegmentCacheLifecycle(
+                "concurrent side-lane resource destruction threw an unknown exception");
+        }
+        concurrent_side_events.clear();
+        concurrent_side_stream = nullptr;
+    }
+
     void DeviceGraphExecutor::GraphSegmentCache::destroySyncEvent()
     {
         if (!sync_event && !capture_input_event)
@@ -1940,7 +1993,8 @@ namespace llaminar2
         const char *context,
         std::span<const BufferId> retained_parent_input_ids,
         GraphCaptureDependencyLedger::ExternalInputAuthority
-            external_input_authority)
+            external_input_authority,
+        const ConcurrentSideLanePlan *concurrent_side_lane)
     {
         if (!capture_device.is_gpu() || !capture_stream)
         {
@@ -2113,6 +2167,57 @@ namespace llaminar2
             // parent input. Their existing native child edge follows this joined
             // unit; no second gather, host readback or fabricated authority exists.
         }
+        else if (concurrent_side_lane && concurrent_side_lane->side_stream &&
+                 concurrent_side_lane->event_worker && !graph.concurrentSideBranches().empty())
+        {
+            const auto &branches = graph.concurrentSideBranches();
+            if (concurrent_side_lane->events.size() < branches.size() * 2u)
+                throw std::logic_error("Concurrent side-lane capture has insufficient persistent events");
+            std::unordered_map<std::string, size_t> stage_index_by_name;
+            stage_index_by_name.reserve(stage_names.size());
+            for (size_t i = 0; i < stage_names.size(); ++i)
+                stage_index_by_name.emplace(stage_names[i], i);
+            for (size_t b = 0; b < branches.size(); ++b)
+            {
+                const auto &branch = branches[b];
+                const auto it_fork = stage_index_by_name.find(branch.fork_node);
+                const auto it_prod = stage_index_by_name.find(branch.producer_node);
+                const auto it_join = stage_index_by_name.find(branch.join_node);
+                if (it_fork == stage_index_by_name.end() &&
+                    it_prod == stage_index_by_name.end() &&
+                    it_join == stage_index_by_name.end())
+                {
+                    continue;
+                }
+                if (it_fork == stage_index_by_name.end() ||
+                    it_prod == stage_index_by_name.end() ||
+                    it_join == stage_index_by_name.end())
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch crosses a capture segment boundary: " + branch.producer_node);
+                }
+                const size_t fork = it_fork->second;
+                const size_t prod = it_prod->second;
+                const size_t join = it_join->second;
+                if (stage_plans[prod].recording_stream != concurrent_side_lane->side_stream ||
+                    stage_plans[fork].recording_stream != capture_stream ||
+                    stage_plans[join].recording_stream != capture_stream)
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch stream binding mismatch for " + branch.producer_node);
+                }
+                if (stage_plans[fork].completion_event || stage_plans[join].wait_for_stage)
+                {
+                    throw std::logic_error(
+                        "Concurrent side branch collides on fork/join event slot for " + branch.producer_node);
+                }
+                stage_plans[fork].completion_event = concurrent_side_lane->events[b * 2u];
+                stage_plans[prod].wait_for_stage = fork;
+                stage_plans[prod].completion_event = concurrent_side_lane->events[b * 2u + 1u];
+                stage_plans[join].wait_for_stage = prod;
+                event_worker = concurrent_side_lane->event_worker;
+            }
+        }
 
         try
         {
@@ -2123,11 +2228,17 @@ namespace llaminar2
                 capture_context,
                 external_input_authority,
                 nullptr,event_worker);
-            if(event_worker)
+            if(event_worker && graph.readAheadBranch())
                 PerfStatsCollector::addCounter("forward_graph","read_ahead_dag_materializations",1.0,
                     "graph_setup",capture_device.toString(),
                     {{"side_lanes","1"},{"event_operations","4"},
                      {"capture_identity",std::to_string(graph.readAheadCaptureIdentity())}});
+            else if(event_worker && !graph.concurrentSideBranches().empty())
+                PerfStatsCollector::addCounter("forward_graph","concurrent_side_lane_materializations",1.0,
+                    "graph_setup",capture_device.toString(),
+                    {{"side_lanes","1"},
+                     {"branch_count",std::to_string(graph.concurrentSideBranches().size())},
+                     {"event_operations",std::to_string(graph.concurrentSideBranches().size() * 4u)}});
             return ledger;
         }
         catch (const std::exception &e)
@@ -2934,6 +3045,24 @@ namespace llaminar2
             if(branch->resources->device()!=ctx->deviceId() || has_collective_nodes ||
                 (plan_policy!=GraphReplayPlanPolicy::RequireFullGraph && !isRetainedParentPlanPolicy(plan_policy)) || force_recapture)
                 throw std::logic_error("Resident read-ahead requires one unchanged participant-local retained native parent; unsupported segmentation/TP/PP/MTP/recapture is fatal");
+        }
+        else if (!graph.concurrentSideBranches().empty() &&
+                 plan_policy == GraphReplayPlanPolicy::RequireFullGraph &&
+                 segment_cache.capture_stream && gpu_ctx)
+        {
+            if (!segment_cache.ensureConcurrentSideLaneResources(
+                    gpu_ctx, graph.concurrentSideBranches().size()))
+            {
+                LOG_ERROR("[DeviceGraphExecutor] Failed to allocate persistent concurrent side-lane stream/events");
+                return false;
+            }
+            graph.bindConcurrentSideLaneStream(
+                segment_cache.capture_stream,
+                segment_cache.concurrent_side_stream);
+        }
+        else
+        {
+            graph.clearConcurrentSideLaneStream();
         }
 
         if(const auto &storage=graph.retainedStorageBoundary())
@@ -3853,7 +3982,7 @@ namespace llaminar2
         // One source-derived boundary selects both policy and callback owner.
         const auto snapshot_boundary_for_node = [&](const ComputeNode& node)
         {
-            return graph.readAheadBranch() && node.name==graph.readAheadBranch()->producer_node
+            return graph.isSideLaneProducer(node.name)
                 ? SnapshotPublicationBoundary::NativeEventClosedProducer
                 : SnapshotPublicationBoundary::ControllerStage;
         };
@@ -4154,6 +4283,17 @@ namespace llaminar2
         auto plan_capture_dependencies = [&](const GraphSegment &seg)
             -> std::unique_ptr<GraphCaptureDependencyLedger>
         {
+            ConcurrentSideLanePlan side_lane_plan{};
+            const ConcurrentSideLanePlan *side_lane_ptr = nullptr;
+            if (!graph.readAheadBranch() &&
+                !graph.concurrentSideBranches().empty() &&
+                segment_cache.concurrent_side_stream && gpu_ctx)
+            {
+                side_lane_plan.side_stream = segment_cache.concurrent_side_stream;
+                side_lane_plan.events = segment_cache.concurrent_side_events;
+                side_lane_plan.event_worker = gpu_ctx;
+                side_lane_ptr = &side_lane_plan;
+            }
             return planGraphCaptureDependencies(
                 graph,
                 std::span<const std::string>(
@@ -4168,7 +4308,8 @@ namespace llaminar2
                     ? GraphCaptureDependencyLedger::ExternalInputAuthority::
                           BindDeclaredAddressesOnly
                     : GraphCaptureDependencyLedger::ExternalInputAuthority::
-                          RequireReadyBytes);
+                          RequireReadyBytes,
+                side_lane_ptr);
         };
 
         // The finite body retains the same declared nodes, roots and setup

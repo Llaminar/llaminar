@@ -60,14 +60,16 @@ namespace llaminar2
             /** @brief Seal the original source and output declarations before any graph mutation. */
             RetainedGDNPreAttentionStage(const GDNProjectionStage::Params &params,
                                         std::shared_ptr<Qwen4ExpHCReadPhaseOwner> hc, native::HalfGDNPolicy halfPolicy,
-                                        std::optional<FullGDNDeclaration> fullGdn = std::nullopt)
+                                        std::optional<FullGDNDeclaration> fullGdn = std::nullopt,
+                                        bool reserveCoresidency = true)
                 : IComputeStage(params.device_id), projection_(params), hc_(std::move(hc)),
                   columns_{params.n_qkv, params.n_z, params.n_a, params.n_b},
                   inputs_{params.w_qkv, params.w_z, params.w_a, params.w_b},
                   refs_{params.prepared_ref_qkv, params.prepared_ref_z,
                         params.prepared_ref_a, params.prepared_ref_b},
                   cached_{params.gemm_qkv, params.gemm_z, params.gemm_a, params.gemm_b},
-                  half_policy_(halfPolicy), full_gdn_(std::move(fullGdn))
+                  half_policy_(halfPolicy), full_gdn_(std::move(fullGdn)),
+                  reserve_coresidency_(reserveCoresidency)
             {
                 require(hc_ && device().is_rocm() && hc_->phaseDeclaration().device() == device() &&
                     params.m == 1 && params.k == hidden &&
@@ -352,7 +354,8 @@ namespace llaminar2
                     .scratch_bytes = native::scratchBytes(),
                     .trunk_source = hc_->trunkSource() == Qwen4ExpHCTrunkSource::PreviousWrite
                         ? native::TrunkSource::PreviousWrite : native::TrunkSource::PublishedTrunk,
-                    .half_policy = half_policy_};
+                    .half_policy = half_policy_,
+                    .reserve_coresidency = reserve_coresidency_};
                 if (retainsHalf())
                 {
                     invocation.half = {
@@ -653,6 +656,7 @@ namespace llaminar2
             const std::array<ITensorGemm *, 4> cached_;
             const native::HalfGDNPolicy half_policy_;
             std::optional<FullGDNDeclaration> full_gdn_;
+            bool reserve_coresidency_ = true;
             std::array<Output, 4> outputs_{};
             std::array<Output, 3> full_outputs_{};
             std::optional<std::array<Qwen4ExpFloatBinding, 2>> optional_; ///< Original omitted diagnostic ports.
@@ -693,7 +697,8 @@ namespace llaminar2
             native::HalfGDNPolicy::RetainedPreparedFP16RNE);
     }
     void lowerRetainedQwenGDNPreAttention(ComputeGraph &graph, const std::string &gdnProjectionName,
-                                        const std::string &previousInputBoundary)
+                                        const std::string &previousInputBoundary,
+                                        bool reserve_coresidency)
     {
         using Primitive = Qwen4ExpPrimitiveStage;
         const auto *target = graph.getNode(gdnProjectionName);
@@ -825,7 +830,8 @@ namespace llaminar2
 
         auto phase = Qwen4ExpHyperconnectionBuilder::retainFullNativeReadPhase(graph, region, source);
         auto replacement = std::make_unique<RetainedGDNPreAttentionStage>(
-            params, std::move(phase), native::HalfGDNPolicy::RetainedPreparedFP16RNE, std::move(full_gdn));
+            params, std::move(phase), native::HalfGDNPolicy::RetainedPreparedFP16RNE, std::move(full_gdn),
+            reserve_coresidency);
         GraphComposer composer(graph);
         std::vector<GraphNodeRef> members;
         if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));

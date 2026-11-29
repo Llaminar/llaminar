@@ -59,7 +59,7 @@ __device__ __forceinline__ uint16_t float_to_fp16(float f)
 // 1. Fused SwiGLU + Blockwise INT8 Quantization
 // =========================================================================
 
-template<bool Counted>
+template<bool Counted, bool WithSums>
 __global__ void rocm_fused_swiglu_quantize_blockwise_kernel(
     const float *__restrict__ gate,
     const float *__restrict__ up,
@@ -83,15 +83,15 @@ __global__ void rocm_fused_swiglu_quantize_blockwise_kernel(
     const int num_blocks = K / BLOCK_SIZE;
     const int lane = threadIdx.x & 31;
     const int warp_id = threadIdx.x >> 5;
-    constexpr int NUM_WARPS = 8;
+    const int num_warps = blockDim.x >> 5;
 
-    const float *row_gate = gate + row * K;
-    const float *row_up = up + row * K;
-    int8_t *row_int8 = A_int8 + row * K;
-    float *row_scales = scales_A_blockwise + row * num_blocks;
-    int32_t *row_sums = sums_A_blockwise ? sums_A_blockwise + row * num_blocks : nullptr;
+    const float *row_gate = gate + static_cast<size_t>(row) * static_cast<size_t>(K);
+    const float *row_up = up + static_cast<size_t>(row) * static_cast<size_t>(K);
+    int8_t *row_int8 = A_int8 + static_cast<size_t>(row) * static_cast<size_t>(K);
+    float *row_scales = scales_A_blockwise + static_cast<size_t>(row) * static_cast<size_t>(num_blocks);
+    int32_t *row_sums = WithSums ? (sums_A_blockwise + static_cast<size_t>(row) * static_cast<size_t>(num_blocks)) : nullptr;
 
-    for (int b = warp_id; b < num_blocks; b += NUM_WARPS)
+    for (int b = warp_id; b < num_blocks; b += num_warps)
     {
         const int k_start = b * BLOCK_SIZE;
 
@@ -107,7 +107,7 @@ __global__ void rocm_fused_swiglu_quantize_blockwise_kernel(
         #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1)
         {
-            abs_val = fmaxf(abs_val, __shfl_xor(abs_val, mask));
+            abs_val = fmaxf(abs_val, __shfl_xor(abs_val, mask, 32));
         }
 
         const float scale =
@@ -119,18 +119,24 @@ __global__ void rocm_fused_swiglu_quantize_blockwise_kernel(
                 val, inv_scale);
         row_int8[k_start + lane] = static_cast<int8_t>(q);
 
-        int q_sum = q;
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1)
+        if constexpr (WithSums)
         {
-            q_sum += __shfl_xor(q_sum, mask);
-        }
-
-        if (lane == 0)
-        {
-            row_scales[b] = scale;
-            if (row_sums)
+            int q_sum = q;
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1)
+            {
+                q_sum += __shfl_xor(q_sum, mask, 32);
+            }
+            if (lane == 0)
+            {
+                row_scales[b] = scale;
                 row_sums[b] = q_sum;
+            }
+        }
+        else
+        {
+            if (lane == 0)
+                row_scales[b] = scale;
         }
     }
 }
@@ -372,15 +378,17 @@ extern "C"
         llaminar2::HipDeviceGuard::setDevice(device_idx);
         (void)hipGetLastError(); // Clear stale errors
 
+        const int num_blocks_k = K / 32;
+        const int active_threads = std::min(256, std::max(64, ((num_blocks_k + 1) / 2) * 64));
         dim3 grid(M);
-        dim3 block(256);
+        dim3 block(static_cast<unsigned int>(active_threads));
 
         if (countedRows) {
-            hipLaunchKernelGGL(rocm_fused_swiglu_quantize_blockwise_kernel<true>,
+            hipLaunchKernelGGL((rocm_fused_swiglu_quantize_blockwise_kernel<true, false>),
                 grid, block, 0, static_cast<hipStream_t>(stream),
                 gate, up, A_int8, scales_A_blockwise, nullptr, M, K, rowAuthority);
         } else {
-            hipLaunchKernelGGL(rocm_fused_swiglu_quantize_blockwise_kernel<false>,
+            hipLaunchKernelGGL((rocm_fused_swiglu_quantize_blockwise_kernel<false, false>),
                 grid, block, 0, static_cast<hipStream_t>(stream),
                 gate, up, A_int8, scales_A_blockwise, nullptr, M, K, rowAuthority);
         }
@@ -428,15 +436,17 @@ extern "C"
         llaminar2::HipDeviceGuard::setDevice(device_idx);
         (void)hipGetLastError();
 
+        const int num_blocks_k = K / 32;
+        const int active_threads = std::min(256, std::max(64, ((num_blocks_k + 1) / 2) * 64));
         dim3 grid(M);
-        dim3 block(256);
+        dim3 block(static_cast<unsigned int>(active_threads));
 
         if (countedRows) {
-            hipLaunchKernelGGL(rocm_fused_swiglu_quantize_blockwise_kernel<true>,
+            hipLaunchKernelGGL((rocm_fused_swiglu_quantize_blockwise_kernel<true, true>),
                 grid, block, 0, static_cast<hipStream_t>(stream),
                 gate, up, A_int8, scales_A_blockwise, sums_A_blockwise, M, K, rowAuthority);
         } else {
-            hipLaunchKernelGGL(rocm_fused_swiglu_quantize_blockwise_kernel<false>,
+            hipLaunchKernelGGL((rocm_fused_swiglu_quantize_blockwise_kernel<false, true>),
                 grid, block, 0, static_cast<hipStream_t>(stream),
                 gate, up, A_int8, scales_A_blockwise, sums_A_blockwise, M, K, rowAuthority);
         }

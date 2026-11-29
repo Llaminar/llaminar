@@ -56,6 +56,19 @@ namespace llaminar2
         append(params_.original_output_slice_q);
         append(params_.original_output_slice_k);
         append(params_.original_output_slice_v);
+        if (params_.prefill_live_rows)
+        {
+            const auto mix = [&](uint64_t word) { signature = (signature ^ word) * 1099511628211ULL; };
+            const auto row_identity = params_.prefill_live_rows->captureIdentity();
+            declared = true;
+            mix(0x50524546494c4c02ULL);
+            mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
+            mix(row_identity.count_capacity);
+            mix(row_identity.first_physical_row);
+            mix(row_identity.physical_rows);
+            mix(row_identity.repeats_per_row);
+            mix(row_identity.schema_version);
+        }
         return declared ? signature : 0;
     }
 
@@ -409,6 +422,11 @@ namespace llaminar2
         }
         else
         {
+            std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+            if (params_.prefill_live_rows.has_value() && params_.m > 1 && params_.device_id.is_gpu())
+            {
+                prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
+            }
             success = anchorKernel()->multiply_fused_tensor(
                 input_base,
                 cached_projections_,

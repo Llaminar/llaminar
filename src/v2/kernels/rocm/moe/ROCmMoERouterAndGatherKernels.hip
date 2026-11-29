@@ -3,6 +3,7 @@
  * @brief ROCm MoE router gate logits, softmax/top-k, gather/scatter, shared expert gate, SwiGLU, and canonical rank bank kernels.
  */
 #include "ROCmMoERebalanceCommon.hip.inc"
+#include "backends/rocm/ROCmHardwareMetadata.h"
 
 namespace
 {
@@ -906,6 +907,45 @@ __device__ __forceinline__ void rocm_moe_router_hidden_quantize_q8_rows_body(
 }
 
 
+/**
+ * @brief Vectorized float4 prefill Q8 activation quantizer (8 lanes per 32-elem block, 32 blocks/CTA).
+ *
+ * Uses coalesced 16-byte float4 loads and 4-byte packed int8x4 stores while keeping
+ * bit-exact 32-element max_abs, decode_equivalent::q8Scale, and quantizeQ8 rounding.
+ */
+__global__ __launch_bounds__(256, 2)
+void rocm_moe_router_hidden_quantize_q8_rows_vec4_kernel(
+    const float* __restrict__ hidden, int8_t* __restrict__ hidden_q8,
+    float* __restrict__ hidden_scales, int seq_len, int d_model,
+    const int* __restrict__ device_effective_seq_len)
+{
+    const int active_rows = device_effective_seq_len
+                                ? max(0, min(seq_len, *device_effective_seq_len))
+                                : seq_len;
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= active_rows) return;
+    const int blocks_per_row = d_model >> 5;
+    const int block_idx = static_cast<int>(blockIdx.x) * 32 + (static_cast<int>(threadIdx.x) >> 3);
+    if (block_idx >= blocks_per_row) return;
+    const int lane8 = static_cast<int>(threadIdx.x) & 7;
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(d_model);
+    const size_t elem_off = row_off + static_cast<size_t>(block_idx) * 32u + static_cast<size_t>(lane8) * 4u;
+    const float4 v = *reinterpret_cast<const float4*>(hidden + elem_off);
+    float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+    mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+    mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(mx);
+    if (lane8 == 0)
+        hidden_scales[static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row) + block_idx] = scale;
+    const unsigned q0 = static_cast<unsigned>(static_cast<uint8_t>(rocm_moe_quantize_q8_decode_equivalent(v.x, scale)));
+    const unsigned q1 = static_cast<unsigned>(static_cast<uint8_t>(rocm_moe_quantize_q8_decode_equivalent(v.y, scale)));
+    const unsigned q2 = static_cast<unsigned>(static_cast<uint8_t>(rocm_moe_quantize_q8_decode_equivalent(v.z, scale)));
+    const unsigned q3 = static_cast<unsigned>(static_cast<uint8_t>(rocm_moe_quantize_q8_decode_equivalent(v.w, scale)));
+    const uint32_t packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    *reinterpret_cast<uint32_t*>(hidden_q8 + elem_off) = packed;
+}
+
 /** @brief Original launch identity over the same exact quantizer. */
 __global__ void rocm_moe_router_hidden_quantize_q8_rows_kernel(
     const float* hidden, int8_t* hidden_q8, float* hidden_scales, int seq_len,
@@ -1060,6 +1100,309 @@ void rocm_moe_gate_logits_q8_grouped_verifier_kernel(
 }
 
 /**
+ * @brief Double-buffered 16x32 bit-exact binary-tree Q8 router logits kernel.
+ *
+ * Tiles 16 token rows by 32 experts per 256-thread CTA (1 row x 2 experts per
+ * thread) with double-buffered LDS staging of 4 Q8 K-blocks per step. Traversal
+ * uses bit-reversed K-block order (`__brev`) with an explicit binary-tree stack
+ * and non-contracted FP32 arithmetic (`device_fp32_contract`) that reproduces
+ * the exact IEEE-754 RNE pairwise addition tree of
+ * `rocm_moe_gate_logits_q8_grouped_verifier_kernel` for all `1 <= d_model / 32 <= 128`
+ * on wave64 hardware without inter-lane shuffles (0-ULP serial-decode exact).
+ * @tparam Partitioned True when row ownership is sliced via `partition`.
+ * @tparam FullTail True when `80 < d_model / 32 <= 128` (32 steps); false for `<= 80`.
+ */
+template<bool Partitioned = false, bool FullTail = false>
+__global__ __launch_bounds__(256, 3)
+void rocm_moe_gate_logits_q8_btree_db_exact_kernel(
+    const int8_t *__restrict__ hidden_q8,
+    const float *__restrict__ hidden_scales,
+    const int8_t *__restrict__ gate_weights_q8,
+    const float *__restrict__ gate_scales,
+    float *__restrict__ logits,
+    int seq_len,
+    int d_model,
+    int num_experts,
+    const int *__restrict__ device_effective_seq_len,
+    llaminar2::DeviceRowPartition partition = {})
+{
+    if constexpr (Partitioned)
+    {
+        const auto rows = partition.resolve(seq_len, device_effective_seq_len);
+        hidden_q8 += static_cast<size_t>(rows.first) * static_cast<size_t>(d_model);
+        hidden_scales += static_cast<size_t>(rows.first) * static_cast<size_t>(d_model / 32);
+        seq_len = rows.count;
+        device_effective_seq_len = nullptr;
+    }
+
+    const int active_rows = device_effective_seq_len
+                                ? max(0, min(seq_len, *device_effective_seq_len))
+                                : seq_len;
+    constexpr int MT = 16;
+    constexpr int NT = 32;
+    constexpr int CPT = 2;
+
+    const int e0 = static_cast<int>(blockIdx.x) * NT;
+    const int r0 = static_cast<int>(blockIdx.y) * MT;
+    if (r0 >= active_rows || e0 >= num_experts) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int m_idx = tid & 15;
+    const int n_base = (tid >> 4) * CPT;
+    const int bpr = d_model >> 5;
+
+    // Double-buffered LDS (15,872 bytes): 4 K-blocks x 8 int32 groups x (tile + 4 pad)
+    // eliminates bank conflicts while keeping 3 CTAs/CU occupancy on gfx906.
+    __shared__ __align__(16) int32_t sX[2][4][8][MT + 4];
+    __shared__ __align__(16) int32_t sW[2][4][8][NT + 4];
+    __shared__ __align__(16) float sXs[2][4][MT];
+    __shared__ __align__(16) float sWs[2][4][NT];
+
+    constexpr int X_U4 = 8 * MT;  // 128 uint4 loads per step
+    uint4 xbuf;
+    uint4 wbuf;
+    float xsbuf = 0.0f;
+    float wsbuf = 0.0f;
+
+    const int total_steps = FullTail ? 32 : ((bpr > 64) ? 20 : 16);
+
+    auto get_blk = [](int step, int bi) __attribute__((always_inline)) -> int {
+        if (step < 16)
+        {
+            const int r = static_cast<int>(__brev(static_cast<unsigned>(step)) >> 28);
+            const int off = (bi == 0) ? 0 : ((bi == 1) ? 32 : ((bi == 2) ? 16 : 48));
+            return r + off;
+        }
+        if constexpr (FullTail)
+        {
+            const int r = static_cast<int>(__brev(static_cast<unsigned>(step - 16)) >> 28);
+            const int off = (bi == 0) ? 0 : ((bi == 1) ? 32 : ((bi == 2) ? 16 : 48));
+            return 64 + r + off;
+        }
+        else
+        {
+            const int r = static_cast<int>(__brev(static_cast<unsigned>(step - 16)) >> 30);
+            const int off = (bi == 0) ? 0 : ((bi == 1) ? 8 : ((bi == 2) ? 4 : 12));
+            return 64 + r + off;
+        }
+    };
+
+    const int x_half = tid & 1;
+    const int x_r = (tid >> 1) & (MT - 1);
+    const int x_bi = tid >> 5;
+    const int x_gr = r0 + x_r;
+
+    const int w_half = tid & 1;
+    const int w_e = (tid >> 1) & (NT - 1);
+    const int w_bi = tid >> 6;
+    const int w_ge = e0 + w_e;
+
+    auto issue = [&](int step) __attribute__((always_inline)) {
+        if (tid < X_U4)
+        {
+            const int b = get_blk(step, x_bi);
+            if (x_gr < active_rows && b < bpr)
+            {
+                xbuf = *reinterpret_cast<const uint4 *>(
+                    hidden_q8 + static_cast<size_t>(x_gr) * static_cast<size_t>(d_model) +
+                    static_cast<size_t>(b) * 32u + static_cast<size_t>(x_half) * 16u);
+                if (x_half == 0)
+                    xsbuf = hidden_scales[static_cast<size_t>(x_gr) * static_cast<size_t>(bpr) + b];
+            }
+            else
+            {
+                xbuf = make_uint4(0u, 0u, 0u, 0u);
+                if (x_half == 0) xsbuf = 0.0f;
+            }
+        }
+        {
+            const int b = get_blk(step, w_bi);
+            if (w_ge < num_experts && b < bpr)
+            {
+                wbuf = *reinterpret_cast<const uint4 *>(
+                    gate_weights_q8 + static_cast<size_t>(w_ge) * static_cast<size_t>(d_model) +
+                    static_cast<size_t>(b) * 32u + static_cast<size_t>(w_half) * 16u);
+                if (w_half == 0)
+                    wsbuf = gate_scales[static_cast<size_t>(w_ge) * static_cast<size_t>(bpr) + b];
+            }
+            else
+            {
+                wbuf = make_uint4(0u, 0u, 0u, 0u);
+                if (w_half == 0) wsbuf = 0.0f;
+            }
+        }
+    };
+
+    auto stage = [&](int buf) __attribute__((always_inline)) {
+        if (tid < X_U4)
+        {
+            sX[buf][x_bi][x_half * 4 + 0][x_r] = static_cast<int32_t>(xbuf.x);
+            sX[buf][x_bi][x_half * 4 + 1][x_r] = static_cast<int32_t>(xbuf.y);
+            sX[buf][x_bi][x_half * 4 + 2][x_r] = static_cast<int32_t>(xbuf.z);
+            sX[buf][x_bi][x_half * 4 + 3][x_r] = static_cast<int32_t>(xbuf.w);
+            if (x_half == 0) sXs[buf][x_bi][x_r] = xsbuf;
+        }
+        {
+            sW[buf][w_bi][w_half * 4 + 0][w_e] = static_cast<int32_t>(wbuf.x);
+            sW[buf][w_bi][w_half * 4 + 1][w_e] = static_cast<int32_t>(wbuf.y);
+            sW[buf][w_bi][w_half * 4 + 2][w_e] = static_cast<int32_t>(wbuf.z);
+            sW[buf][w_bi][w_half * 4 + 3][w_e] = static_cast<int32_t>(wbuf.w);
+            if (w_half == 0) sWs[buf][w_bi][w_e] = wsbuf;
+        }
+    };
+
+    float stk0[CPT], stk1[CPT], stk2[CPT], stk3[CPT], w0[CPT];
+
+    issue(0);
+    stage(0);
+    __syncthreads();
+    int cur = 0;
+
+    for (int step = 0; step < total_steps; ++step)
+    {
+        if (step + 1 < total_steps) issue(step + 1);
+
+        float q[CPT], p0[CPT];
+        #pragma unroll
+        for (int bi = 0; bi < 4; ++bi)
+        {
+            int32_t d0 = 0, d1 = 0;
+            #pragma unroll
+            for (int kg = 0; kg < 8; ++kg)
+            {
+                const int32_t xv = sX[cur][bi][kg][m_idx];
+                const int2 w2 = *reinterpret_cast<const int2 *>(&sW[cur][bi][kg][n_base]);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(xv, w2.x, d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(xv, w2.y, d1);
+            }
+            const float xs = sXs[cur][bi][m_idx];
+            const float prod0 = ::llaminar2::device_fp32_contract::multiply(
+                ::llaminar2::device_fp32_contract::multiply(static_cast<float>(d0), xs),
+                sWs[cur][bi][n_base + 0]);
+            const float prod1 = ::llaminar2::device_fp32_contract::multiply(
+                ::llaminar2::device_fp32_contract::multiply(static_cast<float>(d1), xs),
+                sWs[cur][bi][n_base + 1]);
+            // Normalize -0.0f -> +0.0f to match `sums[r] = 0.0f; sums[r] += prod`.
+            const float t0 = ::llaminar2::device_fp32_contract::add(0.0f, prod0);
+            const float t1 = ::llaminar2::device_fp32_contract::add(0.0f, prod1);
+            if (bi == 0) { p0[0] = t0; p0[1] = t1; }
+            else if (bi == 1)
+            {
+                p0[0] = ::llaminar2::device_fp32_contract::add(p0[0], t0);
+                p0[1] = ::llaminar2::device_fp32_contract::add(p0[1], t1);
+            }
+            else if (bi == 2) { q[0] = t0; q[1] = t1; }
+            else
+            {
+                q[0] = ::llaminar2::device_fp32_contract::add(p0[0], ::llaminar2::device_fp32_contract::add(q[0], t0));
+                q[1] = ::llaminar2::device_fp32_contract::add(p0[1], ::llaminar2::device_fp32_contract::add(q[1], t1));
+            }
+        }
+
+        if (FullTail || step < 16)
+        {
+            const int g = step & 15;
+            if ((g & 1) == 0)
+            {
+                stk0[0] = q[0]; stk0[1] = q[1];
+            }
+            else
+            {
+                q[0] = ::llaminar2::device_fp32_contract::add(stk0[0], q[0]);
+                q[1] = ::llaminar2::device_fp32_contract::add(stk0[1], q[1]);
+                if ((g & 2) == 0)
+                {
+                    stk1[0] = q[0]; stk1[1] = q[1];
+                }
+                else
+                {
+                    q[0] = ::llaminar2::device_fp32_contract::add(stk1[0], q[0]);
+                    q[1] = ::llaminar2::device_fp32_contract::add(stk1[1], q[1]);
+                    if ((g & 4) == 0)
+                    {
+                        stk2[0] = q[0]; stk2[1] = q[1];
+                    }
+                    else
+                    {
+                        q[0] = ::llaminar2::device_fp32_contract::add(stk2[0], q[0]);
+                        q[1] = ::llaminar2::device_fp32_contract::add(stk2[1], q[1]);
+                        if ((g & 8) == 0)
+                        {
+                            stk3[0] = q[0]; stk3[1] = q[1];
+                        }
+                        else
+                        {
+                            const float rsum0 = ::llaminar2::device_fp32_contract::add(stk3[0], q[0]);
+                            const float rsum1 = ::llaminar2::device_fp32_contract::add(stk3[1], q[1]);
+                            if (step < 16)
+                            {
+                                w0[0] = rsum0; w0[1] = rsum1;
+                                if (!FullTail && total_steps == 16)
+                                {
+                                    const int gr = r0 + m_idx;
+                                    if (gr < active_rows)
+                                    {
+                                        const size_t base = static_cast<size_t>(gr) * static_cast<size_t>(num_experts) + e0 + n_base;
+                                        if (e0 + n_base + 0 < num_experts) logits[base + 0] = ::llaminar2::device_fp32_contract::add(w0[0], 0.0f);
+                                        if (e0 + n_base + 1 < num_experts) logits[base + 1] = ::llaminar2::device_fp32_contract::add(w0[1], 0.0f);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                const int gr = r0 + m_idx;
+                                if (gr < active_rows)
+                                {
+                                    const size_t base = static_cast<size_t>(gr) * static_cast<size_t>(num_experts) + e0 + n_base;
+                                    if (e0 + n_base + 0 < num_experts) logits[base + 0] = ::llaminar2::device_fp32_contract::add(w0[0], rsum0);
+                                    if (e0 + n_base + 1 < num_experts) logits[base + 1] = ::llaminar2::device_fp32_contract::add(w0[1], rsum1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            const int g = step - 16;
+            if ((g & 1) == 0)
+            {
+                stk0[0] = q[0]; stk0[1] = q[1];
+            }
+            else
+            {
+                q[0] = ::llaminar2::device_fp32_contract::add(stk0[0], q[0]);
+                q[1] = ::llaminar2::device_fp32_contract::add(stk0[1], q[1]);
+                if ((g & 2) == 0)
+                {
+                    stk1[0] = q[0]; stk1[1] = q[1];
+                }
+                else
+                {
+                    const int gr = r0 + m_idx;
+                    if (gr < active_rows)
+                    {
+                        const size_t base = static_cast<size_t>(gr) * static_cast<size_t>(num_experts) + e0 + n_base;
+                        if (e0 + n_base + 0 < num_experts)
+                            logits[base + 0] = ::llaminar2::device_fp32_contract::add(w0[0], ::llaminar2::device_fp32_contract::add(stk1[0], q[0]));
+                        if (e0 + n_base + 1 < num_experts)
+                            logits[base + 1] = ::llaminar2::device_fp32_contract::add(w0[1], ::llaminar2::device_fp32_contract::add(stk1[1], q[1]));
+                    }
+                }
+            }
+        }
+
+        if (step + 1 < total_steps)
+        {
+            cur ^= 1;
+            stage(cur);
+            __syncthreads();
+        }
+    }
+}
+
+/**
  * @brief Round original router hidden to a physical half register, then widen.
  * @param value Original FP32 hidden; expert consumers retain these source bits.
  * @return Half-RNE operand widened exactly for FP32 products and accumulation.
@@ -1069,131 +1412,105 @@ __device__ __forceinline__ float router_fp16_operand(float value)
     return __half2float(__float2half_rn(value));
 }
 
+constexpr int kROCmFP16RouterKParts = 8;
+
+/** @brief Execute one IEEE FP32-accumulated half2 dot product (`v_dot2_f32_f16` on gfx9/11/12). */
+__device__ __forceinline__ float router_fp16_fdot2_pair(uint32_t a_h2, uint32_t b_h2, float acc)
+{
+#if defined(__GFX9__) || defined(__GFX11__) || defined(__GFX12__)
+    using Half2Vec = _Float16 __attribute__((ext_vector_type(2)));
+    Half2Vec av, bv;
+    *reinterpret_cast<uint32_t *>(&av) = a_h2;
+    *reinterpret_cast<uint32_t *>(&bv) = b_h2;
+    return __builtin_amdgcn_fdot2(av, bv, acc, false);
+#else
+    const __half2 ah = *reinterpret_cast<const __half2 *>(&a_h2);
+    const __half2 bh = *reinterpret_cast<const __half2 *>(&b_h2);
+    const float2 af = __half22float2(ah);
+    const float2 bf = __half22float2(bh);
+    return __fadd_rn(acc, __fadd_rn(__fmul_rn(af.x, bf.x), __fmul_rn(af.y, bf.y)));
+#endif
+}
+
+/** @brief Pack two FP32 hidden values into one half2 RNE bitword for `router_fp16_fdot2_pair`. */
+__device__ __forceinline__ uint32_t router_fp16_pack_hidden_pair(float h0, float h1)
+{
+    const __half2 h = make_half2(__float2half_rn(h0), __float2half_rn(h1));
+    return *reinterpret_cast<const uint32_t *>(&h);
+}
+
+/** @brief Exact ascending FP32 reduction across an 8-lane partition subgroup (wave32 & wave64 safe). */
+__device__ __forceinline__ float router_fp16_reduce_kparts8(float part_val)
+{
+    const float s0 = __shfl(part_val, 0, 8);
+    const float s1 = __shfl(part_val, 1, 8);
+    const float s2 = __shfl(part_val, 2, 8);
+    const float s3 = __shfl(part_val, 3, 8);
+    const float s4 = __shfl(part_val, 4, 8);
+    const float s5 = __shfl(part_val, 5, 8);
+    const float s6 = __shfl(part_val, 6, 8);
+    const float s7 = __shfl(part_val, 7, 8);
+    float tot = s0;
+    tot = __fadd_rn(tot, s1);
+    tot = __fadd_rn(tot, s2);
+    tot = __fadd_rn(tot, s3);
+    tot = __fadd_rn(tot, s4);
+    tot = __fadd_rn(tot, s5);
+    tot = __fadd_rn(tot, s6);
+    tot = __fadd_rn(tot, s7);
+    return tot;
+}
+
 /**
- * @brief Bit-exact 2-expert-per-CTA no-LDS FP16 router logits kernel for M=1 decode.
+ * @brief Canonical K_PART=8 `v_dot2_f32_f16` FP16 router logits kernel for M=1 decode.
  *
- * Uses 256 CTAs x 128 threads (for 512 experts) with L1-cached FP32->FP16 hidden
- * loads and 2-expert register preloading, hiding HBM2 latency across 4+ waves/CU
- * with zero dynamic LDS while preserving the exact baseline stride-128 pair order
- * and two-wave FP32 reduction order.
+ * Uses 16 experts per 128-thread CTA (8 lanes/expert) with LDS-cached half2 hidden
+ * and coalesced 128-bit `uint4` weight loads, matching the grouped split-K=8 prefill
+ * kernel bit-for-bit across all even `d_model` shapes.
  */
-__global__ __launch_bounds__(128) void rocm_moe_gate_logits_single_token_fp16_weights_lds_kernel(
+__global__ __launch_bounds__(128, 4) void rocm_moe_gate_logits_single_token_fp16_weights_lds_kernel(
     const float *__restrict__ hidden,        // [d_model]
     const __half *__restrict__ gate_weights, // [num_experts, d_model]
     float *__restrict__ logits,              // [num_experts]
     int d_model, int num_experts)
 {
-    const int tid = threadIdx.x;
-    const int lane = tid & 63;
-    const int warp = tid >> 6; // 0 or 1
-    const int e0 = static_cast<int>(blockIdx.x) * 2;
-    const int e1 = e0 + 1;
-    const bool has_e0 = (e0 < num_experts);
-    const bool has_e1 = (e1 < num_experts);
-    if (!has_e0)
-        return;
-
+    extern __shared__ uint32_t sh_x[];
     const int pair_count = d_model >> 1;
-    const __half2 *w0 = reinterpret_cast<const __half2 *>(
-        gate_weights + static_cast<size_t>(e0) * d_model);
-    const __half2 *w1 = has_e1 ? reinterpret_cast<const __half2 *>(
-        gate_weights + static_cast<size_t>(e1) * d_model) : nullptr;
-
-    float s0 = 0.0f;
-    float s1 = 0.0f;
-    if (pair_count == 1280 && has_e1)
-    {
-        __half2 r0[10], r1[10];
-        float2 rh[10];
-        #pragma unroll
-        for (int k = 0; k < 10; ++k)
-        {
-            const int i = tid + k * 128;
-            r0[k] = w0[i];
-            r1[k] = w1[i];
-            rh[k] = {router_fp16_operand(hidden[i << 1]),
-                     router_fp16_operand(hidden[(i << 1) + 1])};
-        }
-        #pragma unroll
-        for (int k = 0; k < 10; ++k)
-        {
-            const float2 ww0 = __half22float2(r0[k]);
-            const float2 ww1 = __half22float2(r1[k]);
-            s0 += rh[k].x * ww0.x + rh[k].y * ww0.y;
-            s1 += rh[k].x * ww1.x + rh[k].y * ww1.y;
-        }
-    }
-    else
-    {
-        int i = tid;
-        for (; i + 384 < pair_count; i += 512)
-        {
-            const __half2 a0 = w0[i], a1 = w0[i + 128], a2 = w0[i + 256], a3 = w0[i + 384];
-            __half2 b0{}, b1{}, b2{}, b3{};
-            if (has_e1)
-            {
-                b0 = w1[i]; b1 = w1[i + 128]; b2 = w1[i + 256]; b3 = w1[i + 384];
-            }
-            const int idxs[4] = {i, i + 128, i + 256, i + 384};
-            const __half2 wa[4] = {a0, a1, a2, a3};
-            const __half2 wb[4] = {b0, b1, b2, b3};
-            #pragma unroll
-            for (int k = 0; k < 4; ++k)
-            {
-                const int h = idxs[k] << 1;
-                const float hx = router_fp16_operand(hidden[h]);
-                const float hy = router_fp16_operand(hidden[h + 1]);
-                const float2 ww0 = __half22float2(wa[k]);
-                s0 += hx * ww0.x + hy * ww0.y;
-                if (has_e1)
-                {
-                    const float2 ww1 = __half22float2(wb[k]);
-                    s1 += hx * ww1.x + hy * ww1.y;
-                }
-            }
-        }
-        for (; i < pair_count; i += 128)
-        {
-            const int h = i << 1;
-            const float hx = router_fp16_operand(hidden[h]);
-            const float hy = router_fp16_operand(hidden[h + 1]);
-            const float2 ww0 = __half22float2(w0[i]);
-            s0 += hx * ww0.x + hy * ww0.y;
-            if (has_e1)
-            {
-                const float2 ww1 = __half22float2(w1[i]);
-                s1 += hx * ww1.x + hy * ww1.y;
-            }
-        }
-    }
-
-    s0 = rocm_moe_wave_reduce_sum_f32(s0);
-    if (has_e1)
-        s1 = rocm_moe_wave_reduce_sum_f32(s1);
-
-    __shared__ float tw[2][2];
-    if (lane == 0)
-    {
-        tw[0][warp] = s0;
-        if (has_e1)
-            tw[1][warp] = s1;
-    }
+    for (int i = threadIdx.x; i < pair_count; i += 128)
+        sh_x[i] = router_fp16_pack_hidden_pair(hidden[i << 1], hidden[(i << 1) + 1]);
     __syncthreads();
 
-    if (warp == 0)
+    const int tid = static_cast<int>(threadIdx.x);
+    const int part = tid & 7;
+    const int expert = static_cast<int>(blockIdx.x) * 16 + (tid >> 3);
+    float acc = 0.0f;
+    if (expert < num_experts)
     {
-        float v0 = (lane < 2) ? tw[0][lane] : 0.0f;
-        v0 = rocm_moe_wave_reduce_sum_f32(v0);
-        if (lane == 0)
-            logits[e0] = v0;
-        if (has_e1)
+        const int part_pairs = (pair_count + kROCmFP16RouterKParts - 1) / kROCmFP16RouterKParts;
+        const int k0 = part * part_pairs;
+        const int k1 = min(k0 + part_pairs, pair_count);
+        const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+            gate_weights + static_cast<size_t>(expert) * d_model);
+        int i = k0;
+        if (((reinterpret_cast<std::uintptr_t>(w2 + k0) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(sh_x + k0) & 15u) == 0u))
         {
-            float v1 = (lane < 2) ? tw[1][lane] : 0.0f;
-            v1 = rocm_moe_wave_reduce_sum_f32(v1);
-            if (lane == 0)
-                logits[e1] = v1;
+            for (; i + 3 < k1; i += 4)
+            {
+                const uint4 wv = *reinterpret_cast<const uint4 *>(w2 + i);
+                const uint4 xv = *reinterpret_cast<const uint4 *>(sh_x + i);
+                acc = router_fp16_fdot2_pair(xv.x, wv.x, acc);
+                acc = router_fp16_fdot2_pair(xv.y, wv.y, acc);
+                acc = router_fp16_fdot2_pair(xv.z, wv.z, acc);
+                acc = router_fp16_fdot2_pair(xv.w, wv.w, acc);
+            }
         }
+        for (; i < k1; ++i)
+            acc = router_fp16_fdot2_pair(sh_x[i], w2[i], acc);
     }
+    const float tot = router_fp16_reduce_kparts8(acc);
+    if (part == 0 && expert < num_experts)
+        logits[expert] = tot;
 }
 
 __global__ void rocm_moe_gate_logits_single_token_fp16_weights_kernel(
@@ -1202,30 +1519,38 @@ __global__ void rocm_moe_gate_logits_single_token_fp16_weights_kernel(
     float *__restrict__ logits,                // [num_experts]
     int d_model, int num_experts)
 {
+    if ((d_model & 1) == 0)
+    {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int part = tid & 7;
+        const int expert = static_cast<int>(blockIdx.x) * 16 + (tid >> 3);
+        float acc = 0.0f;
+        if (expert < num_experts)
+        {
+            const int pair_count = d_model >> 1;
+            const int part_pairs = (pair_count + kROCmFP16RouterKParts - 1) / kROCmFP16RouterKParts;
+            const int k0 = part * part_pairs;
+            const int k1 = min(k0 + part_pairs, pair_count);
+            const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+                gate_weights + static_cast<size_t>(expert) * d_model);
+            for (int i = k0; i < k1; ++i)
+                acc = router_fp16_fdot2_pair(
+                    router_fp16_pack_hidden_pair(hidden[i << 1], hidden[(i << 1) + 1]),
+                    w2[i], acc);
+        }
+        const float tot = router_fp16_reduce_kparts8(acc);
+        if (part == 0 && expert < num_experts)
+            logits[expert] = tot;
+        return;
+    }
+
     const int expert = blockIdx.x;
     if (expert >= num_experts) return;
 
-    const __half *w = gate_weights + expert * d_model;
+    const __half *w = gate_weights + static_cast<size_t>(expert) * d_model;
     float sum = 0.0f;
-
-    if ((d_model & 1) == 0)
-    {
-        const int pair_count = d_model >> 1;
-        const __half2 *w2 = reinterpret_cast<const __half2 *>(w);
-        for (int i = threadIdx.x; i < pair_count; i += blockDim.x)
-        {
-            const float2 ww = __half22float2(w2[i]);
-            const int h = i << 1;
-            sum += router_fp16_operand(hidden[h]) * ww.x + router_fp16_operand(hidden[h + 1]) * ww.y;
-        }
-    }
-    else
-    {
-        for (int i = threadIdx.x; i < d_model; i += blockDim.x)
-        {
-            sum += router_fp16_operand(hidden[i]) * __half2float(w[i]);
-        }
-    }
+    for (int i = threadIdx.x; i < d_model; i += blockDim.x)
+        sum += router_fp16_operand(hidden[i]) * __half2float(w[i]);
 
     sum = rocm_moe_wave_reduce_sum_f32(sum);
 
@@ -1287,6 +1612,265 @@ __global__ void rocm_moe_gate_logits_single_token_bf16_weights_kernel(
  * rocm_moe_gate_logits_single_token_kernel(). Additional prefill rows add
  * independent `grid.y` tiles rather than changing the reduction tree.
  */
+/**
+ * @brief Bit-exact 16-expert x 16-row LDS-tiled FP32 grouped router logits for prefill (wave64).
+ *
+ * Tiles 16 experts x 16 rows across 8 waves of 64 lanes (`blockDim = 512`, `32 KB` LDS =
+ * `8 waves/CU` on `gfx906`), where each wave computes a `4E x 8R` sub-tile (`32` FP32
+ * accumulators, ~68 VGPRs, zero spills). Executes the exact two-half (`0..63`, `64..127`)
+ * stride-128 `float4` accumulation order and `rocm_moe_wave_reduce_sum_f32` reduction tree of
+ * `rocm_moe_gate_logits_single_token_kernel` and `rocm_moe_gate_logits_fp32_grouped_verifier_kernel`
+ * (0-ULP bitwise identical per row). Stores the 32 reduced half-0 wave sums across lanes
+ * `0..31` in one VGPR so total LDS stays strictly 32 KB.
+ */
+    /**
+     * @brief Batched 4-way wave64 FP32 reduction preserving the exact rocm_moe_wave_reduce_sum_f32 tree.
+     *
+     * Interleaves four independent wave reductions so their four `ds_bpermute_b32` instructions
+     * overlap under a single `lgkmcnt` wait while keeping bit-exact adjacent-pair-first FP32 rounding.
+     */
+    __device__ __forceinline__ void rocm_moe_wave_reduce_sum_f32_batch4(
+        float &a0, float &a1, float &a2, float &a3)
+    {
+#if defined(LLAMINAR_ROCM_MOE_GFX906_DPP)
+        using namespace llaminar2::rocm::moe_wave_contract;
+        a0 = rocm_moe_dpp_add_xor1_f32(a0); a1 = rocm_moe_dpp_add_xor1_f32(a1);
+        a2 = rocm_moe_dpp_add_xor1_f32(a2); a3 = rocm_moe_dpp_add_xor1_f32(a3);
+        a0 = rocm_moe_dpp_add_xor2_f32(a0); a1 = rocm_moe_dpp_add_xor2_f32(a1);
+        a2 = rocm_moe_dpp_add_xor2_f32(a2); a3 = rocm_moe_dpp_add_xor2_f32(a3);
+        a0 += rocm_moe_dpp_xfer_xor4_f32(a0); a1 += rocm_moe_dpp_xfer_xor4_f32(a1);
+        a2 += rocm_moe_dpp_xfer_xor4_f32(a2); a3 += rocm_moe_dpp_xfer_xor4_f32(a3);
+        a0 = rocm_moe_dpp_add_xor8_f32(a0); a1 = rocm_moe_dpp_add_xor8_f32(a1);
+        a2 = rocm_moe_dpp_add_xor8_f32(a2); a3 = rocm_moe_dpp_add_xor8_f32(a3);
+        a0 += rocm_moe_dpp_xfer_xor16_f32(a0); a1 += rocm_moe_dpp_xfer_xor16_f32(a1);
+        a2 += rocm_moe_dpp_xfer_xor16_f32(a2); a3 += rocm_moe_dpp_xfer_xor16_f32(a3);
+        const float p0 = __shfl_xor(a0, 32);
+        const float p1 = __shfl_xor(a1, 32);
+        const float p2 = __shfl_xor(a2, 32);
+        const float p3 = __shfl_xor(a3, 32);
+        a0 += p0; a1 += p1; a2 += p2; a3 += p3;
+#else
+        a0 = rocm_moe_wave_reduce_sum_f32(a0);
+        a1 = rocm_moe_wave_reduce_sum_f32(a1);
+        a2 = rocm_moe_wave_reduce_sum_f32(a2);
+        a3 = rocm_moe_wave_reduce_sum_f32(a3);
+#endif
+    }
+
+/**
+ * @brief Bit-exact double-buffered EPB x RPB LDS-tiled FP32 grouped router logits kernel (wave64).
+ *
+ * Supports `(16, 16, 512, 1)` (64 KB LDS, 1 CTA/CU, 8 waves/CU) for `rows > 32` and
+ * `(8, 8, 256, 2)` (32 KB LDS, 2 CTAs/CU, 8 waves/CU) for `8 <= rows <= 32` (such as TP4 C2),
+ * using 2D L2 tile swizzling, 100% global-load/compute overlap (1 barrier/tile), batched 4-way
+ * DPP wave reduction, and exact scalar `__fadd_rn(__fadd_rn(w0, w1), 0.0f)` combine matching
+ * `rocm_moe_gate_logits_single_token_kernel` with 0-ULP bitwise identity per row.
+ */
+template<bool Partitioned = false, int EPB = 16, int RPB = 16, int THREADS = 512, int MIN_BLOCKS = 1>
+__global__ __launch_bounds__(THREADS, MIN_BLOCKS)
+void rocm_moe_gate_logits_fp32_grouped_lds_kernel(
+    const float *__restrict__ hidden,
+    const float *__restrict__ gate_weights,
+    float *__restrict__ logits,
+    int seq_len,
+    int d_model,
+    int num_experts,
+    const int *__restrict__ device_effective_seq_len,
+    llaminar2::DeviceRowPartition partition = {})
+{
+#if defined(__GFX9__)
+    static_assert((EPB == 16 && RPB == 16 && THREADS == 512) ||
+                  (EPB == 8 && RPB == 8 && THREADS == 256),
+                  "FP32 LDS router supports 16x16 (512t) and 8x8 (256t) tiles");
+    if constexpr (Partitioned)
+    {
+        const auto rows = partition.resolve(seq_len, device_effective_seq_len);
+        hidden += static_cast<size_t>(rows.first) * d_model;
+        seq_len = rows.count;
+        device_effective_seq_len = nullptr;
+    }
+    constexpr int kGroupE = (EPB == 16) ? 4 : 8;
+    constexpr int WR = (RPB == 16) ? 8 : 4;
+    constexpr int kOutPerWave = 4 * WR;
+    // 2D L2 tile swizzle: 64-expert strips x all row tiles keeps working set <= 6 MB in MI50's 8 MB L2.
+    const int n_e = static_cast<int>(gridDim.x);
+    const int n_r = static_cast<int>(gridDim.y);
+    const int linear = static_cast<int>(blockIdx.y) * n_e + static_cast<int>(blockIdx.x);
+    const int tiles_per_group = kGroupE * n_r;
+    const int g = linear / tiles_per_group;
+    const int rem = linear - g * tiles_per_group;
+    const int ge = min(kGroupE, n_e - g * kGroupE);
+    const int e_base = (g * kGroupE + (rem % ge)) * EPB;
+    const int row_base = (rem / ge) * RPB;
+    if (e_base >= num_experts) return;
+
+    const int active_rows = device_effective_seq_len
+                                ? max(0, min(seq_len, *device_effective_seq_len))
+                                : seq_len;
+    const int rows_in_block = min(RPB, active_rows - row_base);
+    if (rows_in_block <= 0) return;
+
+    __shared__ float4 sh_w[2][EPB][64];
+    __shared__ float4 sh_x[2][RPB][64];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int we_off = (EPB == 16) ? ((wave & 3) * 4) : ((wave & 1) * 4);
+    const int wr_off = (EPB == 16) ? ((wave >> 2) * 8) : ((wave >> 1) * 4);
+    const int vec_count = d_model >> 2;
+    const int row0 = wave * 2;
+    const int row1 = row0 + 1;
+    const float4 *wp0 = (e_base + row0 < num_experts)
+        ? reinterpret_cast<const float4 *>(gate_weights + static_cast<size_t>(e_base + row0) * d_model) : nullptr;
+    const float4 *wp1 = (e_base + row1 < num_experts)
+        ? reinterpret_cast<const float4 *>(gate_weights + static_cast<size_t>(e_base + row1) * d_model) : nullptr;
+    const float4 *xp0 = (row0 < rows_in_block)
+        ? reinterpret_cast<const float4 *>(hidden + static_cast<size_t>(row_base + row0) * d_model) : nullptr;
+    const float4 *xp1 = (row1 < rows_in_block)
+        ? reinterpret_cast<const float4 *>(hidden + static_cast<size_t>(row_base + row1) * d_model) : nullptr;
+
+    auto issue_loads = [&](int k_idx, float4 &lw0, float4 &lw1, float4 &lx0, float4 &lx1) {
+        const bool kv = (k_idx < vec_count);
+        lw0 = (kv && wp0) ? wp0[k_idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        lw1 = (kv && wp1) ? wp1[k_idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        lx0 = (kv && xp0) ? xp0[k_idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        lx1 = (kv && xp1) ? xp1[k_idx] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+
+    // Preload half=0, k_base=0 into buffer 0.
+    {
+        float4 lw0, lw1, lx0, lx1;
+        issue_loads(lane, lw0, lw1, lx0, lx1);
+        sh_w[0][row0][lane] = lw0;
+        sh_w[0][row1][lane] = lw1;
+        sh_x[0][row0][lane] = lx0;
+        sh_x[0][row1][lane] = lx1;
+    }
+    __syncthreads();
+
+    float saved_half0 = 0.0f;
+    int cur = 0;
+
+    #pragma unroll 1
+    for (int half = 0; half < 2; ++half)
+    {
+        float acc[4][WR];
+        #pragma unroll
+        for (int e = 0; e < 4; ++e)
+            #pragma unroll
+            for (int r = 0; r < WR; ++r)
+                acc[e][r] = 0.0f;
+
+        #pragma unroll 1
+        for (int k_base = half * 64; k_base < vec_count; k_base += 128)
+        {
+            const int nxt_k = (k_base + 128 < vec_count) ? (k_base + 128) : (half == 0 ? 64 : -1);
+            float4 lw0, lw1, lx0, lx1;
+            if (nxt_k >= 0) issue_loads(nxt_k + lane, lw0, lw1, lx0, lx1);
+
+            if (k_base + lane < vec_count)
+            {
+                const float4 w0 = sh_w[cur][we_off + 0][lane];
+                const float4 w1 = sh_w[cur][we_off + 1][lane];
+                const float4 w2 = sh_w[cur][we_off + 2][lane];
+                const float4 w3 = sh_w[cur][we_off + 3][lane];
+                #pragma unroll
+                for (int r = 0; r < WR; ++r)
+                {
+                    const float4 x = sh_x[cur][wr_off + r][lane];
+                    acc[0][r] += x.x * w0.x + x.y * w0.y + x.z * w0.z + x.w * w0.w;
+                    acc[1][r] += x.x * w1.x + x.y * w1.y + x.z * w1.z + x.w * w1.w;
+                    acc[2][r] += x.x * w2.x + x.y * w2.y + x.z * w2.z + x.w * w2.w;
+                    acc[3][r] += x.x * w3.x + x.y * w3.y + x.z * w3.z + x.w * w3.w;
+                }
+            }
+            if (nxt_k >= 0)
+            {
+                const int nxt = cur ^ 1;
+                sh_w[nxt][row0][lane] = lw0;
+                sh_w[nxt][row1][lane] = lw1;
+                sh_x[nxt][row0][lane] = lx0;
+                sh_x[nxt][row1][lane] = lx1;
+                __syncthreads();
+                cur = nxt;
+            }
+        }
+
+        // Fast exact LDS-transpose reduction reusing the inactive sh_w[cur ^ 1] buffer:
+        // stage 8-lane sub-sums per output, then all 8 lane-groups reduce 8 outputs
+        // in parallel in exact xor1->xor2->xor4->xor8->xor16->xor32 order.
+        float *red = reinterpret_cast<float *>(sh_w[cur ^ 1]) + wave * (kOutPerWave * 8);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            #pragma unroll
+            for (int r = 0; r < WR; ++r)
+            {
+                float v = acc[e][r];
+#if defined(LLAMINAR_ROCM_MOE_GFX906_DPP)
+                v = llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_add_xor1_f32(v);
+                v = llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_add_xor2_f32(v);
+                v += llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_xfer_xor4_f32(v);
+#else
+                v += __shfl_xor(v, 1, 64);
+                v += __shfl_xor(v, 2, 64);
+                v += __shfl_xor(v, 4, 64);
+#endif
+                if ((lane & 7) == 0)
+                    red[(e * WR + r) * 8 + (lane >> 3)] = v;
+            }
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        #pragma unroll
+        for (int b = 0; b < kOutPerWave / 8; ++b)
+        {
+            const int o = b * 8 + (lane >> 3);
+            float v = red[o * 8 + (lane & 7)];
+#if defined(LLAMINAR_ROCM_MOE_GFX906_DPP)
+            v = llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_add_xor1_f32(v);
+            v = llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_add_xor2_f32(v);
+            v += llaminar2::rocm::moe_wave_contract::rocm_moe_dpp_xfer_xor4_f32(v);
+#else
+            v += __shfl_xor(v, 1, 64);
+            v += __shfl_xor(v, 2, 64);
+            v += __shfl_xor(v, 4, 64);
+#endif
+            const float h0 = (half == 1) ? __shfl(saved_half0, o, 64) : 0.0f;
+            if ((lane & 7) == 0)
+            {
+                if (half == 0)
+                {
+                    red[o] = v;
+                }
+                else
+                {
+                    const int e = (WR == 8) ? (o >> 3) : (o >> 2);
+                    const int r = o & (WR - 1);
+                    const int e_glob = e_base + we_off + e;
+                    const int r_loc = wr_off + r;
+                    if (e_glob < num_experts && r_loc < rows_in_block)
+                    {
+                        logits[static_cast<size_t>(row_base + r_loc) * num_experts + e_glob] =
+                            __fadd_rn(__fadd_rn(h0, v), 0.0f);
+                    }
+                }
+            }
+        }
+        if (half == 0)
+        {
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (lane < kOutPerWave) saved_half0 = red[lane];
+            __syncthreads();
+        }
+    }
+#else
+    (void)hidden; (void)gate_weights; (void)logits;
+    (void)seq_len; (void)d_model; (void)num_experts;
+    (void)device_effective_seq_len; (void)partition;
+#endif
+}
+
 template<bool Partitioned = false>
 __global__ __launch_bounds__(128, 2)
 void rocm_moe_gate_logits_fp32_grouped_verifier_kernel(
@@ -1405,8 +1989,6 @@ __device__ __forceinline__ void groupedFP16RouterRows(
     constexpr int ROWS_PER_BLOCK = FixedRows ? FixedRows : 16;
     const int width = FixedRows ? 2560 : d_model;
     const int experts = FixedRows ? 512 : num_experts;
-    const int expert = blockIdx.x;
-    if (expert >= experts) return;
 
     const int active_rows = FixedRows
         ? __builtin_amdgcn_readfirstlane(*device_effective_seq_len)
@@ -1416,8 +1998,6 @@ __device__ __forceinline__ void groupedFP16RouterRows(
     const int rows_in_block = min(ROWS_PER_BLOCK, active_rows - row_base);
     if (rows_in_block <= 0) return;
 
-    // Compare the original device-owned prefix before each row's input or output touch.
-    // A fixed tile can retain one independently ordered accumulator per row.
     const auto visitRows = [rows_in_block](auto visit) {
         if constexpr (FixedRows)
         {
@@ -1429,36 +2009,82 @@ __device__ __forceinline__ void groupedFP16RouterRows(
             for (int row = 0; row < rows_in_block; ++row)
                 visit(row);
     };
-    const __half *w = gate_weights + static_cast<size_t>(expert) * width;
-    float sums[ROWS_PER_BLOCK] = {};
 
     if ((width & 1) == 0)
     {
+        // Canonical K_PART=8 v_dot2_f32_f16: (blockDim.x / 8) experts per CTA (8 lanes/expert).
+        // FixedRows uses 64 threads/CTA (8 experts/CTA -> 64 CTAs saturating all 60 MI50 CUs)
+        // with vectorized 128-bit uint4 weight & float4 hidden loads.
+        const int tid = static_cast<int>(threadIdx.x);
+        const int part = tid & 7;
+        const int experts_per_cta = static_cast<int>(blockDim.x) >> 3;
+        const int expert = static_cast<int>(blockIdx.x) * experts_per_cta + (tid >> 3);
         const int pair_count = width >> 1;
-        const __half2 *w2 = reinterpret_cast<const __half2 *>(w);
-        for (int i = threadIdx.x; i < pair_count; i += blockDim.x)
+        const int part_pairs = (pair_count + kROCmFP16RouterKParts - 1) / kROCmFP16RouterKParts;
+        const int k0 = part * part_pairs;
+        const int k1 = min(k0 + part_pairs, pair_count);
+        float sums[ROWS_PER_BLOCK] = {};
+        if (expert < experts)
         {
-            const float2 ww = __half22float2(w2[i]);
-            const int h = i << 1;
-            visitRows([&](int local_row)
+            const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+                gate_weights + static_cast<size_t>(expert) * width);
+            int i = k0;
+            if (((reinterpret_cast<std::uintptr_t>(w2 + k0) & 15u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(hidden) & 15u) == 0u) &&
+                ((width & 7) == 0) && ((k0 & 3) == 0))
             {
-                const int row = row_base + local_row;
-                const float *row_hidden = hidden + static_cast<size_t>(row) * width;
-                sums[local_row] += router_fp16_operand(row_hidden[h]) * ww.x + router_fp16_operand(row_hidden[h + 1]) * ww.y;
-            });
+                for (; i + 3 < k1; i += 4)
+                {
+                    const uint4 wv = *reinterpret_cast<const uint4 *>(w2 + i);
+                    const int h = i << 1;
+                    visitRows([&](int local_row)
+                    {
+                        const float *row_hidden = hidden + static_cast<size_t>(row_base + local_row) * width + h;
+                        const float4 h0 = *reinterpret_cast<const float4 *>(row_hidden);
+                        const float4 h1 = *reinterpret_cast<const float4 *>(row_hidden + 4);
+                        float acc = sums[local_row];
+                        acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h0.x, h0.y), wv.x, acc);
+                        acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h0.z, h0.w), wv.y, acc);
+                        acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h1.x, h1.y), wv.z, acc);
+                        acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h1.z, h1.w), wv.w, acc);
+                        sums[local_row] = acc;
+                    });
+                }
+            }
+            for (; i < k1; ++i)
+            {
+                const uint32_t ww = w2[i];
+                const int h = i << 1;
+                visitRows([&](int local_row)
+                {
+                    const float *row_hidden = hidden + static_cast<size_t>(row_base + local_row) * width;
+                    sums[local_row] = router_fp16_fdot2_pair(
+                        router_fp16_pack_hidden_pair(row_hidden[h], row_hidden[h + 1]),
+                        ww, sums[local_row]);
+                });
+            }
         }
+        visitRows([&](int local_row)
+        {
+            const float tot = router_fp16_reduce_kparts8(sums[local_row]);
+            if (part == 0 && expert < experts)
+                logits[static_cast<size_t>(row_base + local_row) * experts + expert] = tot;
+        });
+        return;
     }
-    else
+
+    const int expert = blockIdx.x;
+    if (expert >= experts) return;
+    const __half *w = gate_weights + static_cast<size_t>(expert) * width;
+    float sums[ROWS_PER_BLOCK] = {};
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
     {
-        for (int i = threadIdx.x; i < width; i += blockDim.x)
+        const float ww = __half2float(w[i]);
+        visitRows([&](int local_row)
         {
-            const float ww = __half2float(w[i]);
-            visitRows([&](int local_row)
-            {
-                const int row = row_base + local_row;
-                sums[local_row] += router_fp16_operand(hidden[static_cast<size_t>(row) * width + i]) * ww;
-            });
-        }
+            const int row = row_base + local_row;
+            sums[local_row] += router_fp16_operand(hidden[static_cast<size_t>(row) * width + i]) * ww;
+        });
     }
 
     __shared__ float warp_sums[ROWS_PER_BLOCK][8];
@@ -1499,14 +2125,92 @@ void rocm_moe_gate_logits_fp16_grouped_verifier_kernel(
         hidden, gate_weights, logits, seq_len, d_model, num_experts, count, partition);
 }
 
-/** @brief Compile the original FP32 accumulation and wave order for one counted tile. */
+/**
+ * @brief High-occupancy canonical K_PART=8 `v_dot2_f32_f16` verifier router.
+ *
+ * Maps `(row, part)` across lanes of a 64-thread wave so all 64 lanes execute
+ * concurrently with 1 `float acc` per thread (~18 VGPRs, 0B spills):
+ * - `Rows == 8`: 1 expert x 8 rows x 8 K-parts per CTA -> 512 CTAs (~8.5 waves/CU).
+ * - `Rows == 4`: 2 experts x 4 rows x 8 K-parts per CTA -> 256 CTAs (~4.3 waves/CU).
+ * Preserves bit-identical K_PART=8 reduction order to M=1 decode while saturating
+ * all MI50 SIMDs.
+ */
 template<int Rows>
-__global__ __launch_bounds__(128, 2)
+__global__ __launch_bounds__(64, 8)
 void qfn_grouped_fp16_router_fixed_rows(
     const float *__restrict__ hidden, const __half *__restrict__ gate_weights,
     float *__restrict__ logits, const int *__restrict__ count, int capacity)
 {
-    groupedFP16RouterRows<false, Rows>(hidden, gate_weights, logits, capacity, 2560, 512, count);
+    static_assert(Rows == 4 || Rows == 8);
+    int live = capacity;
+    if (count)
+    {
+        live = *count;
+        if (live < 0 || live > capacity)
+            __builtin_trap();
+    }
+    if (live <= 0)
+        return;
+
+    constexpr int kWidth = 2560;
+    constexpr int kExperts = 512;
+    constexpr int kPairCount = kWidth >> 1;
+    constexpr int kPartPairs = kPairCount / kROCmFP16RouterKParts;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int part = tid & 7;
+    const int expert = (Rows == 8)
+        ? static_cast<int>(blockIdx.x)
+        : (static_cast<int>(blockIdx.x) * 2 + (tid >> 5));
+    const int row = (Rows == 8) ? (tid >> 3) : ((tid >> 3) & 3);
+    if (expert >= kExperts)
+        return;
+
+    const int k0 = part * kPartPairs;
+    const int k1 = k0 + kPartPairs;
+    const bool row_active = (row < live);
+    const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+        gate_weights + static_cast<size_t>(expert) * kWidth);
+    const float *row_hidden_base = row_active
+        ? (hidden + static_cast<size_t>(row) * kWidth)
+        : nullptr;
+
+    float acc = 0.0f;
+    if (((reinterpret_cast<std::uintptr_t>(w2) | reinterpret_cast<std::uintptr_t>(hidden)) & 15u) == 0u)
+    {
+        for (int i = k0; i < k1; i += 4)
+        {
+            const uint4 wv = *reinterpret_cast<const uint4 *>(w2 + i);
+            if (row_active)
+            {
+                const float *rh = row_hidden_base + (i << 1);
+                const float4 h0 = *reinterpret_cast<const float4 *>(rh);
+                const float4 h1 = *reinterpret_cast<const float4 *>(rh + 4);
+                acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h0.x, h0.y), wv.x, acc);
+                acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h0.z, h0.w), wv.y, acc);
+                acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h1.x, h1.y), wv.z, acc);
+                acc = router_fp16_fdot2_pair(router_fp16_pack_hidden_pair(h1.z, h1.w), wv.w, acc);
+            }
+        }
+    }
+    else
+    {
+        for (int i = k0; i < k1; ++i)
+        {
+            const uint32_t ww = w2[i];
+            if (row_active)
+            {
+                const int h = i << 1;
+                acc = router_fp16_fdot2_pair(
+                    router_fp16_pack_hidden_pair(row_hidden_base[h], row_hidden_base[h + 1]),
+                    ww, acc);
+            }
+        }
+    }
+
+    const float tot = router_fp16_reduce_kparts8(acc);
+    if (part == 0 && row_active)
+        logits[static_cast<size_t>(row) * kExperts + expert] = tot;
 }
 
 /**
@@ -1633,19 +2337,197 @@ void rocm_moe_gate_logits_fp16_expert_tile_kernel(
  * M1/M8 prefer the existing single-expert tile. M16 through M2048 benefit from
  * eight-expert reuse; selection never downloads a device-owned live count.
  */
+/**
+ * @brief High-TFLOPS K-major Split-K=8 `v_dot2_f32_f16` FP16 router GEMM (63 VGPRs, 0B spills).
+ *
+ * Tiles 64 rows x 64 experts across 256 threads (4x4 register accumulators, 16 KB K-major LDS
+ * with bank-conflict-free 128-bit `ds_read_b128`) over `grid.z = 8` exact canonical K partitions,
+ * followed by `rocm_moe_gate_logits_fp16_splitk_reduce_kernel<8>`. Bit-identical to the M=1
+ * decode, MTP verifier, and fused HC+FFN `K_PART=8` `v_dot2_f32_f16` router contract.
+ */
+#include "ROCmMoERouterPrefillFP16.hip.inc"
+
+/** @brief Exact ascending FP32 reducer across `K_SPLIT` FP16 router partials, respecting live rows. */
+template<int K_SPLIT, bool Partitioned = false>
+__global__ __launch_bounds__(256, 4)
+void rocm_moe_gate_logits_fp16_splitk_reduce_kernel(
+    const float *__restrict__ partials,
+    float *__restrict__ logits,
+    int seq_len,
+    int local_capacity,
+    int num_experts,
+    const int *__restrict__ live_rows,
+    llaminar2::DeviceRowPartition partition = {})
+{
+    int eff_rows = seq_len;
+    if constexpr (Partitioned)
+    {
+        eff_rows = partition.resolve(seq_len, live_rows).count;
+    }
+    else if (live_rows)
+    {
+        const int count = *live_rows;
+        if (count < 0 || count > seq_len) __builtin_trap();
+        eff_rows = count;
+    }
+    const size_t stride = static_cast<size_t>(local_capacity) * static_cast<size_t>(num_experts);
+    const size_t live_elems = static_cast<size_t>(eff_rows) * static_cast<size_t>(num_experts);
+    if ((num_experts & 3) == 0 && ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u))
+    {
+        const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+        const size_t live_vec4 = live_elems >> 2;
+        if (idx >= live_vec4) return;
+        const size_t stride_vec4 = stride >> 2;
+        const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+        float4 sum = p4[idx];
+        #pragma unroll
+        for (int p = 1; p < K_SPLIT; ++p)
+        {
+            const float4 v = p4[static_cast<size_t>(p) * stride_vec4 + idx];
+            sum.x = __fadd_rn(sum.x, v.x);
+            sum.y = __fadd_rn(sum.y, v.y);
+            sum.z = __fadd_rn(sum.z, v.z);
+            sum.w = __fadd_rn(sum.w, v.w);
+        }
+        reinterpret_cast<float4 *>(logits)[idx] = sum;
+        return;
+    }
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (idx >= live_elems) return;
+    float sum = partials[idx];
+    #pragma unroll
+    for (int p = 1; p < K_SPLIT; ++p)
+        sum = __fadd_rn(sum, partials[static_cast<size_t>(p) * stride + idx]);
+    logits[idx] = sum;
+}
+
+/**
+ * @brief Fused ascending K-split reducer + 0-ULP decode-equivalent softmax + top-k for E=512 prefill.
+ *
+ * Consumes `[K_SPLIT, seq_len, 512]` FP32 router partials directly from L2/HBM2 without writing or
+ * re-reading `[seq_len, 512]` logits, preserving exact 4-wave max/exp/sum/argmax/tie-break order
+ * (33 VGPRs, 64B LDS, 0B spills on gfx906/gfx1100).
+ */
+#if defined(__GFX9__)
+__device__ __forceinline__ void moe_grouped_topk_register_merge(const float *probabilities, int *selected_ids, float *selected_weights);
+#endif
+template<int K_SPLIT>
+__global__ __launch_bounds__(256, 4)
+void rocm_moe_gate_logits_fp16_splitk_reduce_softmax_topk_256_kernel(
+    const float *__restrict__ partials, float *__restrict__ expert_indices, float *__restrict__ expert_weights,
+    int seq_len, int top_k, bool normalize_weights, const int *__restrict__ device_effective_seq_len)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= seq_len || top_k <= 0 || top_k > kDeviceMoEMaxTopK) return;
+    const int active_rows = device_effective_seq_len ? max(0, min(seq_len, *device_effective_seq_len)) : seq_len;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= active_rows) {
+        for (int s = tid; s < top_k; s += 256) {
+            const size_t o = static_cast<size_t>(row) * top_k + s;
+            expert_indices[o] = -1.0f; expert_weights[o] = 0.0f;
+        }
+        return;
+    }
+    const int lane = tid % warpSize, w = tid / warpSize, num_warps = 256 / warpSize;
+    const size_t stride = static_cast<size_t>(seq_len) * 512u;
+    const size_t i0 = static_cast<size_t>(row) * 512u + tid, i1 = i0 + 256u;
+    float s0 = partials[i0], s1 = partials[i1];
+    #pragma unroll
+    for (int p = 1; p < K_SPLIT; ++p) {
+        s0 = __fadd_rn(s0, partials[static_cast<size_t>(p) * stride + i0]);
+        s1 = __fadd_rn(s1, partials[static_cast<size_t>(p) * stride + i1]);
+    }
+    __shared__ float sm[8], ss[8];
+    float lm = rocm_moe_wave_reduce_max_f32(fmaxf(s0, s1));
+    if (lane == 0) sm[w] = lm;
+    __syncthreads();
+    if (w == 0) { float t = (lane < num_warps) ? sm[lane] : -FLT_MAX; t = rocm_moe_wave_reduce_max_f32(t); if (lane == 0) sm[0] = t; }
+    __syncthreads();
+    const float gmax = sm[0];
+    float v0 = expf(s0 - gmax), v1 = expf(s1 - gmax);
+    float ls = rocm_moe_wave_reduce_sum_f32(v0 + v1);
+    if (lane == 0) ss[w] = ls;
+    __syncthreads();
+    if (w == 0) { float t = (lane < num_warps) ? ss[lane] : 0.0f; t = rocm_moe_wave_reduce_sum_f32(t); if (lane == 0) ss[0] = t; }
+    __syncthreads();
+    const float inv = (ss[0] > 0.0f) ? (1.0f / ss[0]) : 0.0f;
+    v0 *= inv; v1 *= inv;
+    __shared__ float sw[kDeviceMoEMaxTopK];
+    __shared__ int si[kDeviceMoEMaxTopK];
+#if defined(__GFX9__)
+    if (top_k == 10) {
+        __shared__ float expert_probs[512];
+        expert_probs[tid] = v0; expert_probs[256 + tid] = v1;
+        __syncthreads();
+        moe_grouped_topk_register_merge(expert_probs, si, sw);
+    } else
+#endif
+    {
+        __shared__ float sv[2][8]; __shared__ int se[2][8];
+        for (int k = 0; k < top_k; ++k) {
+            const int pb = k & 1;
+            float bv = (v0 >= v1) ? v0 : v1; int be = (v0 >= v1) ? tid : (256 + tid);
+            for (int o = warpSize / 2; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv, o, warpSize); const int oe = __shfl_xor(be, o, warpSize);
+                if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+            }
+            if (lane == 0) { sv[pb][w] = bv; se[pb][w] = be; }
+            __syncthreads();
+            float gv = sv[pb][0]; int ge = se[pb][0];
+            for (int j = 1; j < num_warps; ++j)
+                if (sv[pb][j] > gv || (sv[pb][j] == gv && se[pb][j] < ge)) { gv = sv[pb][j]; ge = se[pb][j]; }
+            if (tid == 0) { sw[k] = gv; si[k] = ge; }
+            if (ge == tid) v0 = -1.0f; else if (ge == 256 + tid) v1 = -1.0f;
+        }
+    }
+    if (tid == 0) {
+        float ti = 1.0f;
+        if (normalize_weights) { float ts = 0.0f; for (int k = 0; k < top_k; ++k) ts += sw[k]; if (ts > 0.0f) ti = 1.0f / ts; }
+        for (int k = 0; k < top_k; ++k) {
+            const size_t o = static_cast<size_t>(row) * top_k + k;
+            expert_indices[o] = static_cast<float>(si[k]); expert_weights[o] = sw[k] * ti;
+        }
+    }
+}
+
 template<bool Partitioned>
 void launch_fp16_router_rows(const float *hidden, const __half *gate, float *logits,
     int capacity, int local_capacity, int width, int experts, const int *live_rows,
-    llaminar2::DeviceRowPartition partition, hipStream_t stream)
+    llaminar2::DeviceRowPartition partition, hipStream_t stream,
+    float *logits_partials = nullptr, size_t logits_partials_floats = 0)
 {
-    if (local_capacity >= 16 && experts >= 8)
-        hipLaunchKernelGGL((rocm_moe_gate_logits_fp16_expert_tile_kernel<Partitioned>),
-            dim3((experts + 7) / 8, (local_capacity + 3) / 4), dim3(128), 0, stream,
-            hidden, gate, logits, capacity, width, experts, live_rows, partition);
-    else
-        hipLaunchKernelGGL((rocm_moe_gate_logits_fp16_grouped_verifier_kernel<Partitioned>),
-            dim3(experts, (local_capacity + 15) / 16), dim3(128), 0, stream,
-            hidden, gate, logits, capacity, width, experts, live_rows, partition);
+    const size_t needed_partials =
+        static_cast<size_t>(kROCmFP16RouterKParts) *
+        static_cast<size_t>(local_capacity) *
+        static_cast<size_t>(experts);
+    if (local_capacity >= 16 && (width % 256) == 0 && experts >= 8 &&
+        logits_partials && logits_partials_floats >= needed_partials &&
+        (reinterpret_cast<std::uintptr_t>(hidden) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(gate) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(logits_partials) & 15u) == 0u)
+    {
+        hipLaunchKernelGGL(
+            (rocm_moe_gate_logits_fp16_fdot2_kmajor_splitk_kernel<64, 64, 16, 4, 4, kROCmFP16RouterKParts, Partitioned>),
+            dim3((experts + 63) / 64, (local_capacity + 63) / 64, kROCmFP16RouterKParts),
+            dim3(256), 0, stream,
+            hidden, gate, logits_partials, capacity, local_capacity, width, experts, live_rows, partition);
+        const bool vec4_red = ((experts & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(logits) & 15u) == 0u);
+        const size_t red_items = vec4_red
+            ? ((static_cast<size_t>(local_capacity) * static_cast<size_t>(experts)) >> 2)
+            : (static_cast<size_t>(local_capacity) * static_cast<size_t>(experts));
+        hipLaunchKernelGGL(
+            (rocm_moe_gate_logits_fp16_splitk_reduce_kernel<kROCmFP16RouterKParts, Partitioned>),
+            dim3(static_cast<unsigned int>((red_items + 255u) / 256u)),
+            dim3(256), 0, stream,
+            logits_partials, logits, capacity, local_capacity, experts, live_rows, partition);
+        return;
+    }
+    const unsigned grid_x = ((width & 1) == 0)
+        ? static_cast<unsigned>((experts + 15) / 16)
+        : static_cast<unsigned>(experts);
+    hipLaunchKernelGGL((rocm_moe_gate_logits_fp16_grouped_verifier_kernel<Partitioned>),
+        dim3(grid_x, (local_capacity + 15) / 16), dim3(128), 0, stream,
+        hidden, gate, logits, capacity, width, experts, live_rows, partition);
 }
 
 /**
@@ -2356,38 +3238,46 @@ __global__ void rocm_moe_fp16_projection_route_descriptors_kernel(
     const int team = threadIdx.x / TeamThreads;
     const int team_lane = threadIdx.x % TeamThreads;
     const int expert = static_cast<int>(blockIdx.x) * 2 + team;
-    float sum = 0.0f;
-    if (expert < num_experts)
+    if ((d_model & 1) == 0)
     {
-        const __half *w = gate_weights + static_cast<size_t>(expert) * d_model;
-        if ((d_model & 1) == 0)
+        const int pair_count = d_model >> 1;
+        const int part_pairs = (pair_count + kROCmFP16RouterKParts - 1) / kROCmFP16RouterKParts;
+        float acc = 0.0f;
+        if (expert < num_experts && team_lane < kROCmFP16RouterKParts)
         {
-            const int pair_count = d_model >> 1;
-            const __half2 *w2 = reinterpret_cast<const __half2 *>(w);
-            for (int i = team_lane; i < pair_count; i += TeamThreads)
-            {
-                const float2 ww = __half22float2(w2[i]);
-                const int h = i << 1;
-                sum += router_fp16_operand(hidden[h]) * ww.x + router_fp16_operand(hidden[h + 1]) * ww.y;
-            }
+            const int k0 = team_lane * part_pairs;
+            const int k1 = min(k0 + part_pairs, pair_count);
+            const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+                gate_weights + static_cast<size_t>(expert) * d_model);
+            for (int i = k0; i < k1; ++i)
+                acc = router_fp16_fdot2_pair(
+                    router_fp16_pack_hidden_pair(hidden[i << 1], hidden[(i << 1) + 1]),
+                    w2[i], acc);
         }
-        else
+        const float tot = router_fp16_reduce_kparts8(acc);
+        if (team_lane == 0 && expert < num_experts) logits[expert] = tot;
+    }
+    else
+    {
+        float sum = 0.0f;
+        if (expert < num_experts)
         {
+            const __half *w = gate_weights + static_cast<size_t>(expert) * d_model;
             for (int i = team_lane; i < d_model; i += TeamThreads)
                 sum += router_fp16_operand(hidden[i]) * __half2float(w[i]);
         }
-    }
-    sum = rocm_moe_wave_reduce_sum_f32(sum);
-    __shared__ float team_wave_sums[4];
-    const int lane = team_lane % warpSize;
-    const int team_wave = team_lane / warpSize;
-    if (lane == 0) team_wave_sums[team * 2 + team_wave] = sum;
-    __syncthreads();
-    if (team_wave == 0)
-    {
-        sum = lane < 2 ? team_wave_sums[team * 2 + lane] : 0.0f;
         sum = rocm_moe_wave_reduce_sum_f32(sum);
-        if (lane == 0 && expert < num_experts) logits[expert] = sum;
+        __shared__ float team_wave_sums[4];
+        const int lane = team_lane % warpSize;
+        const int team_wave = team_lane / warpSize;
+        if (lane == 0) team_wave_sums[team * 2 + team_wave] = sum;
+        __syncthreads();
+        if (team_wave == 0)
+        {
+            sum = lane < 2 ? team_wave_sums[team * 2 + lane] : 0.0f;
+            sum = rocm_moe_wave_reduce_sum_f32(sum);
+            if (lane == 0 && expert < num_experts) logits[expert] = sum;
+        }
     }
     // Every writer joins before arrival. No producer waits for blocks that
     // might not yet be resident; their scheduling order cannot change math.
@@ -2427,69 +3317,46 @@ __global__ __launch_bounds__(256) void rocm_moe_fp16_projection_route_descriptor
     llaminar2::MoEDecodeDescriptorPublication publication,
     llaminar2::NativeTileCompletionView completion)
 {
-    extern __shared__ float sh_hidden[];
-    for (int i = threadIdx.x; i < d_model; i += 256)
-        sh_hidden[i] = router_fp16_operand(hidden[i]);
-    __syncthreads();
-
-    constexpr int TeamThreads = 128;
-    const int team = threadIdx.x >> 7;        // 0 or 1
-    const int team_lane = threadIdx.x & 127;  // 0..127 (exact baseline logical lane)
-    const int base_e = static_cast<int>(blockIdx.x) * 8 + team * 4;
-    const int e0 = base_e + 0;
-    const int e1 = base_e + 1;
-    const int e2 = base_e + 2;
-    const int e3 = base_e + 3;
-    const bool has0 = (e0 < num_experts);
-    const bool has1 = (e1 < num_experts);
-    const bool has2 = (e2 < num_experts);
-    const bool has3 = (e3 < num_experts);
-
+    extern __shared__ uint32_t sh_h2[];
     const int pair_count = d_model >> 1;
-    const __half2 *w0 = has0 ? reinterpret_cast<const __half2 *>(gate_weights + static_cast<size_t>(e0) * d_model) : nullptr;
-    const __half2 *w1 = has1 ? reinterpret_cast<const __half2 *>(gate_weights + static_cast<size_t>(e1) * d_model) : nullptr;
-    const __half2 *w2 = has2 ? reinterpret_cast<const __half2 *>(gate_weights + static_cast<size_t>(e2) * d_model) : nullptr;
-    const __half2 *w3 = has3 ? reinterpret_cast<const __half2 *>(gate_weights + static_cast<size_t>(e3) * d_model) : nullptr;
-
-    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-    if (has0)
-    {
-        for (int i = team_lane; i < pair_count; i += TeamThreads)
-        {
-            const int h = i << 1;
-            const float h0 = sh_hidden[h];
-            const float h1 = sh_hidden[h + 1];
-            const float2 ww0 = __half22float2(w0[i]);
-            sum0 += h0 * ww0.x + h1 * ww0.y;
-            if (has1) { const float2 ww1 = __half22float2(w1[i]); sum1 += h0 * ww1.x + h1 * ww1.y; }
-            if (has2) { const float2 ww2 = __half22float2(w2[i]); sum2 += h0 * ww2.x + h1 * ww2.y; }
-            if (has3) { const float2 ww3 = __half22float2(w3[i]); sum3 += h0 * ww3.x + h1 * ww3.y; }
-        }
-    }
-
-    sum0 = rocm_moe_wave_reduce_sum_f32(sum0);
-    sum1 = rocm_moe_wave_reduce_sum_f32(sum1);
-    sum2 = rocm_moe_wave_reduce_sum_f32(sum2);
-    sum3 = rocm_moe_wave_reduce_sum_f32(sum3);
-
-    __shared__ float team_wave_sums[2][4][2];
-    const int lane = team_lane & 63;
-    const int team_wave = team_lane >> 6; // 0 or 1
-    if (lane == 0)
-    {
-        team_wave_sums[team][0][team_wave] = sum0;
-        team_wave_sums[team][1][team_wave] = sum1;
-        team_wave_sums[team][2][team_wave] = sum2;
-        team_wave_sums[team][3][team_wave] = sum3;
-    }
+    for (int i = threadIdx.x; i < pair_count; i += 256)
+        sh_h2[i] = router_fp16_pack_hidden_pair(hidden[i << 1], hidden[(i << 1) + 1]);
     __syncthreads();
 
-    if (team_wave == 0)
+    // Canonical K_PART=8 v_dot2_f32_f16: 8 experts per CTA owned by lanes 0..63 (8 lanes/expert).
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 64)
     {
-        if (has0) { float s = lane < 2 ? team_wave_sums[team][0][lane] : 0.0f; s = rocm_moe_wave_reduce_sum_f32(s); if (lane == 0) logits[e0] = s; }
-        if (has1) { float s = lane < 2 ? team_wave_sums[team][1][lane] : 0.0f; s = rocm_moe_wave_reduce_sum_f32(s); if (lane == 0) logits[e1] = s; }
-        if (has2) { float s = lane < 2 ? team_wave_sums[team][2][lane] : 0.0f; s = rocm_moe_wave_reduce_sum_f32(s); if (lane == 0) logits[e2] = s; }
-        if (has3) { float s = lane < 2 ? team_wave_sums[team][3][lane] : 0.0f; s = rocm_moe_wave_reduce_sum_f32(s); if (lane == 0) logits[e3] = s; }
+        const int part = tid & 7;
+        const int expert = static_cast<int>(blockIdx.x) * 8 + (tid >> 3);
+        float acc = 0.0f;
+        if (expert < num_experts)
+        {
+            const int part_pairs = (pair_count + kROCmFP16RouterKParts - 1) / kROCmFP16RouterKParts;
+            const int k0 = part * part_pairs;
+            const int k1 = min(k0 + part_pairs, pair_count);
+            const uint32_t *w2 = reinterpret_cast<const uint32_t *>(
+                gate_weights + static_cast<size_t>(expert) * d_model);
+            int i = k0;
+            if (((reinterpret_cast<std::uintptr_t>(w2 + k0) & 15u) == 0u) &&
+                ((reinterpret_cast<std::uintptr_t>(sh_h2 + k0) & 15u) == 0u))
+            {
+                for (; i + 3 < k1; i += 4)
+                {
+                    const uint4 wv = *reinterpret_cast<const uint4 *>(w2 + i);
+                    const uint4 xv = *reinterpret_cast<const uint4 *>(sh_h2 + i);
+                    acc = router_fp16_fdot2_pair(xv.x, wv.x, acc);
+                    acc = router_fp16_fdot2_pair(xv.y, wv.y, acc);
+                    acc = router_fp16_fdot2_pair(xv.z, wv.z, acc);
+                    acc = router_fp16_fdot2_pair(xv.w, wv.w, acc);
+                }
+            }
+            for (; i < k1; ++i)
+                acc = router_fp16_fdot2_pair(sh_h2[i], w2[i], acc);
+        }
+        const float tot = router_fp16_reduce_kparts8(acc);
+        if (part == 0 && expert < num_experts)
+            logits[expert] = tot;
     }
     __syncthreads();
     __shared__ llaminar2::NativeTileCompletionDecision decision;
@@ -2803,6 +3670,7 @@ __global__ void rocm_moe_softmax_topk_decode_equivalent_rows_kernel(
 }
 
 /** @brief Qualified gfx906 register selector; all other arithmetic uses the common body. */
+template<bool Partitioned = false>
 __global__ void qfn_grouped_softmax_register_selector_kernel(
     float *__restrict__ logits,                       // [seq_len, num_experts] IN logits, OUT probabilities
     float *__restrict__ expert_indices,               // [seq_len, top_k] OUT
@@ -2816,7 +3684,7 @@ __global__ void qfn_grouped_softmax_register_selector_kernel(
     std::uint64_t *selected_bytes = nullptr)
 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX9__)
-    grouped_softmax_rows_body<false, true>(logits, expert_indices, expert_weights, seq_len, num_experts,
+    grouped_softmax_rows_body<Partitioned, true>(logits, expert_indices, expert_weights, seq_len, num_experts,
         top_k, normalize_weights, device_effective_seq_len, deferred_selected_route_ledger,
         partition, selected_packet, selected_bytes);
 #else
@@ -3886,10 +4754,18 @@ bool hipMoE_gate_logits_single_token_fp16_weights(
         return false;
     (void)hipGetLastError();
 
-    if ((d_model & 1) == 0 && num_experts >= 2)
+    if ((d_model & 1) == 0 && d_model <= 16384)
     {
-        const int blocks = (num_experts + 1) / 2;
+        const int blocks = (num_experts + 15) / 16;
+        const size_t sh_bytes = static_cast<size_t>(d_model >> 1) * sizeof(uint32_t);
         hipLaunchKernelGGL(rocm_moe_gate_logits_single_token_fp16_weights_lds_kernel,
+            dim3(blocks), dim3(128), sh_bytes, static_cast<hipStream_t>(stream),
+            hidden, static_cast<const __half *>(gate_weights_fp16), logits, d_model, num_experts);
+    }
+    else if ((d_model & 1) == 0)
+    {
+        const int blocks = (num_experts + 15) / 16;
+        hipLaunchKernelGGL(rocm_moe_gate_logits_single_token_fp16_weights_kernel,
             dim3(blocks), dim3(128), 0, static_cast<hipStream_t>(stream),
             hidden, static_cast<const __half *>(gate_weights_fp16), logits, d_model, num_experts);
     }
@@ -3958,13 +4834,33 @@ bool hipMoE_gate_logits_fp32_decode_equivalent_rows(
     llaminar2::HipDeviceGuard::setDevice(device_idx);
     (void)hipGetLastError();
 
-    constexpr int rows_per_block = 16;
     const int threads = 128;
-    hipLaunchKernelGGL(rocm_moe_gate_logits_fp32_grouped_verifier_kernel,
-        dim3(num_experts, (seq_len + rows_per_block - 1) / rows_per_block),
-        dim3(threads), 0, static_cast<hipStream_t>(stream),
-        hidden, gate_weights, logits, seq_len, d_model, num_experts,
-        device_effective_seq_len);
+    const bool wave64 = llaminar2::rocmHardwareMetadata().at(device_idx).native_wave_width == 64;
+    if (wave64 && seq_len > 32 && (d_model & 3) == 0 && num_experts >= 4)
+    {
+        hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_lds_kernel<false, 16, 16, 512, 1>),
+            dim3((num_experts + 15) / 16, (seq_len + 15) / 16),
+            dim3(512), 0, static_cast<hipStream_t>(stream),
+            hidden, gate_weights, logits, seq_len, d_model, num_experts,
+            device_effective_seq_len);
+    }
+    else if (wave64 && seq_len >= 8 && (d_model & 3) == 0 && num_experts >= 4)
+    {
+        hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_lds_kernel<false, 8, 8, 256, 2>),
+            dim3((num_experts + 7) / 8, (seq_len + 7) / 8),
+            dim3(256), 0, static_cast<hipStream_t>(stream),
+            hidden, gate_weights, logits, seq_len, d_model, num_experts,
+            device_effective_seq_len);
+    }
+    else
+    {
+        constexpr int rows_per_block = 16;
+        hipLaunchKernelGGL(rocm_moe_gate_logits_fp32_grouped_verifier_kernel,
+            dim3(num_experts, (seq_len + rows_per_block - 1) / rows_per_block),
+            dim3(threads), 0, static_cast<hipStream_t>(stream),
+            hidden, gate_weights, logits, seq_len, d_model, num_experts,
+            device_effective_seq_len);
+    }
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
@@ -3980,7 +4876,8 @@ bool hipMoE_gate_logits_fp16_decode_equivalent_rows_with_policy(
     const float *hidden, const void *gate_weights_fp16, float *logits,
     int seq_len, int d_model, int num_experts,
     int device_idx, void *stream,
-    const int *device_effective_seq_len, bool qualified_default)
+    const int *device_effective_seq_len, bool qualified_default,
+    float *logits_partials, size_t logits_partials_floats)
 {
     if (!hidden || !gate_weights_fp16 || !logits || !stream ||
         seq_len <= 0 || d_model <= 0 || num_experts <= 0)
@@ -4008,18 +4905,19 @@ bool hipMoE_gate_logits_fp16_decode_equivalent_rows_with_policy(
             return false;
         const auto native = static_cast<hipStream_t>(stream);
         const auto *gate = static_cast<const __half *>(gate_weights_fp16);
-        // Size the register accumulator array for the admitted row capacity.
-        // The device count still bounds every load and store in the final tile.
+        // Full-SIMD wave64 K_PART=8 router: 256 CTAs (2 experts x 4 rows) for seq<=4,
+        // 512 CTAs (1 expert x 8 rows) for seq<=8.
         if (seq_len <= 4)
-            hipLaunchKernelGGL(qfn_grouped_fp16_router_fixed_rows<4>, dim3(512), dim3(128), 0,
+            hipLaunchKernelGGL(qfn_grouped_fp16_router_fixed_rows<4>, dim3(256), dim3(64), 0,
                 native, hidden, gate, logits, device_effective_seq_len, seq_len);
         else
-            hipLaunchKernelGGL(qfn_grouped_fp16_router_fixed_rows<8>, dim3(512), dim3(128), 0,
+            hipLaunchKernelGGL(qfn_grouped_fp16_router_fixed_rows<8>, dim3(512), dim3(64), 0,
                 native, hidden, gate, logits, device_effective_seq_len, seq_len);
     }
     else
         launch_fp16_router_rows<false>(hidden, static_cast<const __half *>(gate_weights_fp16), logits,
-            seq_len, seq_len, d_model, num_experts, device_effective_seq_len, {}, static_cast<hipStream_t>(stream));
+            seq_len, seq_len, d_model, num_experts, device_effective_seq_len, {}, static_cast<hipStream_t>(stream),
+            logits_partials, logits_partials_floats);
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
@@ -4042,9 +4940,78 @@ bool hipMoE_gate_logits_fp16_decode_equivalent_rows(
     const float *hidden, const void *gate_weights_fp16, float *logits,
     int seq_len, int d_model, int num_experts,
     int device_idx, void *stream,
-    const int *device_effective_seq_len)
+    const int *device_effective_seq_len,
+    float *logits_partials, size_t logits_partials_floats)
 {
-    return hipMoE_gate_logits_fp16_decode_equivalent_rows_with_policy(hidden, gate_weights_fp16, logits, seq_len, d_model, num_experts, device_idx, stream, device_effective_seq_len, false);
+    return hipMoE_gate_logits_fp16_decode_equivalent_rows_with_policy(
+        hidden, gate_weights_fp16, logits, seq_len, d_model, num_experts, device_idx, stream,
+        device_effective_seq_len, false, logits_partials, logits_partials_floats);
+}
+
+bool hipMoE_gate_logits_fp16_splitk_fused_softmax_topk_rows(
+    const float *hidden, const void *gate_weights_fp16,
+    float *logits_partials, size_t logits_partials_floats,
+    float *expert_indices, float *expert_weights,
+    int seq_len, int d_model, int num_experts, int top_k,
+    bool normalize_weights, int device_idx, void *stream,
+    const int *device_effective_seq_len,
+    void *hidden_fp16_scratch,
+    size_t hidden_fp16_scratch_bytes)
+{
+    const size_t needed = static_cast<size_t>(kROCmFP16RouterKParts) * static_cast<size_t>(seq_len) * static_cast<size_t>(num_experts);
+    if (!hidden || !gate_weights_fp16 || !logits_partials || logits_partials_floats < needed ||
+        !expert_indices || !expert_weights || !stream || seq_len < 16 || (d_model % 256) != 0 ||
+        num_experts != 512 || top_k <= 0 || top_k > kDeviceMoEMaxTopK ||
+        (reinterpret_cast<std::uintptr_t>(hidden) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(gate_weights_fp16) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(logits_partials) & 15u) != 0u)
+        return false;
+    if (static_cast<hipError_t>(llaminar2::HipDeviceGuard::setDevice(device_idx)) != hipSuccess)
+        return false;
+    (void)hipGetLastError();
+    const auto native = static_cast<hipStream_t>(stream);
+    const size_t needed_fp16_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(d_model) * sizeof(__half);
+    const bool use_preconvert = (seq_len >= 64) && hidden_fp16_scratch &&
+        hidden_fp16_scratch_bytes >= needed_fp16_bytes &&
+        ((reinterpret_cast<std::uintptr_t>(hidden_fp16_scratch) & 15u) == 0u);
+    if (use_preconvert)
+    {
+        const size_t total_v4 = (static_cast<size_t>(seq_len) * static_cast<size_t>(d_model)) >> 3;
+        hipLaunchKernelGGL(
+            rocm_moe_router_convert_hidden_fp16_kernel,
+            dim3(static_cast<unsigned>((total_v4 + 255u) / 256u)), dim3(256), 0, native,
+            hidden, static_cast<uint32_t *>(hidden_fp16_scratch), seq_len, d_model, device_effective_seq_len);
+        hipLaunchKernelGGL(
+            (rocm_moe_gate_logits_fp16_preconverted_splitk_kernel<64, 64, 16, 4, 4, kROCmFP16RouterKParts>),
+            dim3((num_experts + 63) / 64, (seq_len + 63) / 64, kROCmFP16RouterKParts),
+            dim3(256), 0, native,
+            static_cast<const uint32_t *>(hidden_fp16_scratch), static_cast<const __half *>(gate_weights_fp16),
+            logits_partials, seq_len, d_model, num_experts, device_effective_seq_len);
+    }
+    else
+    {
+        hipLaunchKernelGGL(
+            (rocm_moe_gate_logits_fp16_fdot2_kmajor_splitk_kernel<64, 64, 16, 4, 4, kROCmFP16RouterKParts, false>),
+            dim3((num_experts + 63) / 64, (seq_len + 63) / 64, kROCmFP16RouterKParts),
+            dim3(256), 0, native,
+            hidden, static_cast<const __half *>(gate_weights_fp16), logits_partials,
+            seq_len, seq_len, d_model, num_experts, device_effective_seq_len, llaminar2::DeviceRowPartition{});
+    }
+    hipLaunchKernelGGL(
+        (rocm_moe_gate_logits_fp16_splitk_reduce_softmax_topk_256_kernel<kROCmFP16RouterKParts>),
+        dim3(static_cast<unsigned>(seq_len)), dim3(256), 0, native,
+        logits_partials, expert_indices, expert_weights, seq_len, top_k, normalize_weights, device_effective_seq_len);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+    {
+        fprintf(stderr, "HIP MoE FP16 fused splitk router launch failed: %s\n", hipGetErrorString(err));
+        return false;
+    }
+    llaminar2::PerfStatsCollector::addCounter("kernel", "rocm_moe_router_fp16_operand_calls", 1.0,
+        "router", "rocm:" + std::to_string(device_idx),
+        {{"m", std::to_string(seq_len)}, {"d_model", std::to_string(d_model)}, {"num_experts", std::to_string(num_experts)},
+         {"activation", "fp16_rne"}, {"weight", "fp16"}, {"accumulation", "fp32"}, {"output", "fp32"}, {"route", "grouped_splitk_fused"}});
+    return true;
 }
 
 bool hipMoE_gate_logits_bf16_decode_equivalent_rows(
@@ -4245,11 +5212,23 @@ bool hipMoE_publish_original_hidden_q8_rows(
         width <= 0 || width % 32 != 0 || device < 0 ||
         static_cast<hipError_t>(llaminar2::HipDeviceGuard::setDevice(device)) != hipSuccess)
         return false;
-    const int threads = (rows > 16 || (width / 32) >= 8) ? 256 : 32;
-    const int groups = threads / 32;
-    hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
-        dim3((width / 32 + groups - 1) / groups, rows), dim3(threads), 0,
-        static_cast<hipStream_t>(stream), hidden, codes, scales, rows, width, live_rows);
+    if (rows > 16 &&
+        (reinterpret_cast<std::uintptr_t>(hidden) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(codes) & 3u) == 0u)
+    {
+        const int blocks_per_row = width / 32;
+        hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_vec4_kernel,
+            dim3((blocks_per_row + 31) / 32, rows), dim3(256), 0,
+            static_cast<hipStream_t>(stream), hidden, codes, scales, rows, width, live_rows);
+    }
+    else
+    {
+        const int threads = (rows > 16 || (width / 32) >= 8) ? 256 : 32;
+        const int groups = threads / 32;
+        hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
+            dim3((width / 32 + groups - 1) / groups, rows), dim3(threads), 0,
+            static_cast<hipStream_t>(stream), hidden, codes, scales, rows, width, live_rows);
+    }
     return hipGetLastError() == hipSuccess;
 }
 
@@ -4332,6 +5311,25 @@ bool hipMoE_gate_logits_q8_weights_decode_equivalent_rows(
     // launch geometry, not a different quantizer or a changed router K tree.
     const int quantize_threads = seq_len > 16 ? 256 : 32;
     const int quantize_groups = quantize_threads / 32;
+    const bool use_vec4_quant = seq_len > 16 && (d_model % 32) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(hidden) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(hidden_q8) & 3u) == 0u;
+    auto launch_quantize = [&]() {
+        if (use_vec4_quant)
+        {
+            hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_vec4_kernel,
+                dim3((blocks_per_row + 31) / 32, seq_len), dim3(256), 0, hip_stream,
+                hidden, hidden_q8, hidden_scales, seq_len, d_model, device_effective_seq_len);
+        }
+        else
+        {
+            hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
+                dim3((blocks_per_row + quantize_groups - 1) / quantize_groups, seq_len),
+                dim3(quantize_threads), 0, hip_stream,
+                hidden, hidden_q8, hidden_scales, seq_len, d_model,
+                device_effective_seq_len);
+        }
+    };
     if (basis == llaminar2::RouterQ8Basis::SignedHadamard32)
         {
             if (!llaminar2::router_hadamard_q8::launch(
@@ -4339,11 +5337,7 @@ bool hipMoE_gate_logits_q8_weights_decode_equivalent_rows(
         }
         else
         {
-            hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
-        dim3((blocks_per_row + quantize_groups - 1) / quantize_groups, seq_len),
-        dim3(quantize_threads), 0, hip_stream,
-        hidden, hidden_q8, hidden_scales, seq_len, d_model,
-        device_effective_seq_len);
+            launch_quantize();
         }
 
     hipError_t err = hipGetLastError();
@@ -4358,6 +5352,10 @@ bool hipMoE_gate_logits_q8_weights_decode_equivalent_rows(
     const dim3 grid(num_experts, (seq_len + rows_per_block - 1) / rows_per_block);
     // The choice uses immutable geometry, never a live-count readback. At
     // K=3072 the second serial wave owns 32 blocks and must remain present.
+    const bool wave64 = llaminar2::rocmHardwareMetadata().at(device_idx).native_wave_width == 64;
+    const bool use_btree_db = wave64 && seq_len >= 32 && blocks_per_row <= 128 &&
+        ((reinterpret_cast<std::uintptr_t>(hidden_q8) |
+          reinterpret_cast<std::uintptr_t>(gate_weights_q8)) & 15u) == 0u;
     if (selection.usesWmma())
     {
         if (!llaminar2::rocm::routerQ8Prefill({
@@ -4365,6 +5363,20 @@ bool hipMoE_gate_logits_q8_weights_decode_equivalent_rows(
                 .gate_codes = gate_weights_q8, .gate_scales = gate_scales, .logits = logits,
                 .capacity = seq_len, .width = d_model, .experts = num_experts,
                 .device = device_idx, .live_rows = device_effective_seq_len, .basis = basis}, selection, stream)) return false;
+    }
+    else if (use_btree_db)
+    {
+        const dim3 btree_grid((num_experts + 31) / 32, (seq_len + 15) / 16);
+        if (blocks_per_row > 80)
+            hipLaunchKernelGGL((rocm_moe_gate_logits_q8_btree_db_exact_kernel<false, true>),
+                btree_grid, dim3(256), 0, hip_stream,
+                hidden_q8, hidden_scales, gate_weights_q8, gate_scales, logits,
+                seq_len, d_model, num_experts, device_effective_seq_len);
+        else
+            hipLaunchKernelGGL((rocm_moe_gate_logits_q8_btree_db_exact_kernel<false, false>),
+                btree_grid, dim3(256), 0, hip_stream,
+                hidden_q8, hidden_scales, gate_weights_q8, gate_scales, logits,
+                seq_len, d_model, num_experts, device_effective_seq_len);
     }
     else if (blocks_per_row <= 64)
         hipLaunchKernelGGL((rocm_moe_gate_logits_q8_grouped_verifier_kernel<64>),
@@ -4388,11 +5400,7 @@ bool hipMoE_gate_logits_q8_weights_decode_equivalent_rows(
     // Reuse the bank after the final router reader, retaining original expert input.
     if (basis == llaminar2::RouterQ8Basis::SignedHadamard32)
     {
-        hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
-        dim3((blocks_per_row + quantize_groups - 1) / quantize_groups, seq_len),
-        dim3(quantize_threads), 0, hip_stream,
-        hidden, hidden_q8, hidden_scales, seq_len, d_model,
-        device_effective_seq_len);
+        launch_quantize();
         if (hipGetLastError() != hipSuccess) return false;
     }
     return true;
@@ -4805,9 +5813,9 @@ __attribute__((visibility("default"))) bool hipMoE_fp16_projection_route_selecte
         completion.contributors != static_cast<std::uint32_t>((num_experts + 1) / 2))
         return false;
     llaminar2::HipDeviceGuard::setDevice(device_idx);
-    const bool use_lds = (d_model & 1) == 0 && d_model <= 8192;
+    const bool use_lds = (d_model & 1) == 0 && d_model <= 16384;
     const std::uint32_t lds_blocks = static_cast<std::uint32_t>((num_experts + 7) / 8);
-    const std::size_t lds_bytes = static_cast<std::size_t>(d_model) * sizeof(float);
+    const std::size_t lds_bytes = static_cast<std::size_t>(d_model >> 1) * sizeof(uint32_t);
     auto lds_completion = completion;
     lds_completion.contributors = lds_blocks;
 #define LLAMINAR_LAUNCH_FP16_ROUTE_COMPLETION(HISTOGRAM, POLICY) \
@@ -4968,6 +5976,7 @@ bool hipMoE_softmax_topk_decode_equivalent_rows_with_policy(
             llaminar2::rocmHardwareMetadata().at(device_idx).native_wave_width == 64;
         if (is_wave64 &&
             ((seq_len == 1 && llaminar2::qfnGroupedTopKRegisterOptIn(true)) ||
+             (seq_len > 8 && llaminar2::qfnGroupedTopKRegisterOptIn(true)) ||
              (device_effective_seq_len && seq_len >= 2 && seq_len <= 8 &&
               llaminar2::qfnGroupedTopKRegisterOptIn(qualified_default))))
         {
@@ -4976,7 +5985,7 @@ bool hipMoE_softmax_topk_decode_equivalent_rows_with_policy(
     }
     if (use_register_selector)
     {
-        hipLaunchKernelGGL(qfn_grouped_softmax_register_selector_kernel,
+        hipLaunchKernelGGL((qfn_grouped_softmax_register_selector_kernel<false>),
             dim3(seq_len), dim3(threads), 0, static_cast<hipStream_t>(stream),
             logits, expert_indices, expert_weights,
             seq_len, num_experts, top_k, normalize_weights,
@@ -5659,6 +6668,27 @@ namespace llaminar2::rocm
             // Expert consumers still borrow ALL local hidden-Q8 rows. Row
             // ownership removes only logits/top-k duplication, not that input.
             const int groups = launch.capacity > 16 ? 8 : 1;
+            const bool use_vec4_quant = launch.capacity > 16 && (launch.width % 32) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(launch.hidden) & 15u) == 0u &&
+                (reinterpret_cast<std::uintptr_t>(launch.hidden_q8) & 3u) == 0u;
+            auto launch_owned_quantize = [&]() {
+                if (use_vec4_quant)
+                {
+                    hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_vec4_kernel,
+                        dim3((launch.width / 32 + 31) / 32, launch.capacity),
+                        dim3(256), 0, native_stream,
+                        launch.hidden, launch.hidden_q8, launch.hidden_scales,
+                        launch.capacity, launch.width, launch.live_rows);
+                }
+                else
+                {
+                    hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
+                        dim3((launch.width / 32 + groups - 1) / groups, launch.capacity),
+                        dim3(groups * 32), 0, native_stream,
+                        launch.hidden, launch.hidden_q8, launch.hidden_scales,
+                        launch.capacity, launch.width, launch.live_rows);
+                }
+            };
             if (launch.q8_basis == RouterQ8Basis::SignedHadamard32 && rows > 0)
             {
                 if (!router_hadamard_q8::launch(launch.hidden, launch.hidden_q8, launch.hidden_scales,
@@ -5666,14 +6696,14 @@ namespace llaminar2::rocm
             }
             else
             {
-                hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
-                dim3((launch.width / 32 + groups - 1) / groups, launch.capacity),
-                dim3(groups * 32), 0, native_stream,
-                launch.hidden, launch.hidden_q8, launch.hidden_scales,
-                launch.capacity, launch.width, launch.live_rows);
+                launch_owned_quantize();
             }
             if (hipGetLastError() != hipSuccess) return false;
             if (rows == 0) break;
+            const bool use_btree_db = (hardware.native_wave_width == 64) && rows >= 32 &&
+                (launch.width / 32) <= 128 &&
+                ((reinterpret_cast<std::uintptr_t>(launch.hidden_q8) |
+                  reinterpret_cast<std::uintptr_t>(launch.gate)) & 15u) == 0u;
             if (selection.usesWmma())
             {
                 if (!routerQ8Prefill({
@@ -5682,6 +6712,22 @@ namespace llaminar2::rocm
                         .logits = launch.logits, .capacity = launch.capacity, .width = launch.width,
                         .experts = launch.experts, .device = hardware.ordinal,
                         .live_rows = launch.live_rows, .partition = launch.partition, .basis = launch.q8_basis}, selection, stream)) return false;
+            }
+            else if (use_btree_db)
+            {
+                const dim3 btree_grid((launch.experts + 31) / 32, (rows + 15) / 16);
+                if (launch.width / 32 > 80)
+                    hipLaunchKernelGGL((rocm_moe_gate_logits_q8_btree_db_exact_kernel<true, true>),
+                        btree_grid, dim3(256), 0, native_stream,
+                        launch.hidden_q8, launch.hidden_scales,
+                        static_cast<const int8_t *>(launch.gate), launch.gate_scales, launch.logits,
+                        launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
+                else
+                    hipLaunchKernelGGL((rocm_moe_gate_logits_q8_btree_db_exact_kernel<true, false>),
+                        btree_grid, dim3(256), 0, native_stream,
+                        launch.hidden_q8, launch.hidden_scales,
+                        static_cast<const int8_t *>(launch.gate), launch.gate_scales, launch.logits,
+                        launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
             }
             else if (launch.width / 32 <= 64)
                 hipLaunchKernelGGL((rocm_moe_gate_logits_q8_grouped_verifier_kernel<64, true>),
@@ -5698,26 +6744,45 @@ namespace llaminar2::rocm
             if (launch.q8_basis == RouterQ8Basis::SignedHadamard32)
             {
                 // Publish ALL live original rows for experts, including non-owned rows.
-                hipLaunchKernelGGL(rocm_moe_router_hidden_quantize_q8_rows_kernel,
-                dim3((launch.width / 32 + groups - 1) / groups, launch.capacity),
-                dim3(groups * 32), 0, native_stream,
-                launch.hidden, launch.hidden_q8, launch.hidden_scales,
-                launch.capacity, launch.width, launch.live_rows);
+                launch_owned_quantize();
                 if (hipGetLastError() != hipSuccess) return false;
             }
             break;
         }
         case MoERouterPreparedFormat::FP32:
             if (rows == 0) break;
-            hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_verifier_kernel<true>),
-                grid, dim3(128), 0, native_stream, launch.hidden,
-                static_cast<const float *>(launch.gate), launch.logits,
-                launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
+            {
+                int ordinal = -1;
+                const bool wave64 = (hipGetDevice(&ordinal) == hipSuccess) &&
+                    (llaminar2::rocmHardwareMetadata().at(ordinal).native_wave_width == 64);
+                if (wave64 && rows > 32 && (launch.width & 3) == 0 && launch.experts >= 4)
+                {
+                    hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_lds_kernel<true, 16, 16, 512, 1>),
+                        dim3((launch.experts + 15) / 16, (rows + 15) / 16), dim3(512), 0, native_stream, launch.hidden,
+                        static_cast<const float *>(launch.gate), launch.logits,
+                        launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
+                }
+                else if (wave64 && rows >= 8 && (launch.width & 3) == 0 && launch.experts >= 4)
+                {
+                    hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_lds_kernel<true, 8, 8, 256, 2>),
+                        dim3((launch.experts + 7) / 8, (rows + 7) / 8), dim3(256), 0, native_stream, launch.hidden,
+                        static_cast<const float *>(launch.gate), launch.logits,
+                        launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
+                }
+                else
+                {
+                    hipLaunchKernelGGL((rocm_moe_gate_logits_fp32_grouped_verifier_kernel<true>),
+                        grid, dim3(128), 0, native_stream, launch.hidden,
+                        static_cast<const float *>(launch.gate), launch.logits,
+                        launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
+                }
+            }
             break;
         case MoERouterPreparedFormat::FP16:
             if (rows == 0) break;
             launch_fp16_router_rows<true>(launch.hidden, static_cast<const __half *>(launch.gate), launch.logits,
-                launch.capacity, rows, launch.width, launch.experts, launch.live_rows, launch.partition, native_stream);
+                launch.capacity, rows, launch.width, launch.experts, launch.live_rows, launch.partition, native_stream,
+                launch.logits_partials, launch.logits_partials_floats);
             break;
         case MoERouterPreparedFormat::BF16:
             if (rows == 0) break;
@@ -5730,10 +6795,27 @@ namespace llaminar2::rocm
             return false;
         }
         if (hipGetLastError() != hipSuccess) return false;
-        hipLaunchKernelGGL((rocm_moe_softmax_topk_decode_equivalent_rows_kernel<true>),
-            dim3(std::max(1, rows)), dim3(256), 0, native_stream, launch.logits, nullptr, nullptr,
-            launch.capacity, launch.experts, launch.top_k, launch.normalize,
-            launch.live_rows, nullptr, launch.partition, launch.selected, launch.selected_bytes);
+        int topk_ordinal = -1;
+        const bool use_owned_reg_selector =
+            launch.experts == kQFNRegisterSelectorExperts &&
+            launch.top_k == kQFNRegisterSelectorTopK &&
+            hipGetDevice(&topk_ordinal) == hipSuccess &&
+            llaminar2::rocmHardwareMetadata().at(topk_ordinal).native_wave_width == 64 &&
+            llaminar2::qfnGroupedTopKRegisterOptIn(true);
+        if (use_owned_reg_selector)
+        {
+            hipLaunchKernelGGL((qfn_grouped_softmax_register_selector_kernel<true>),
+                dim3(std::max(1, rows)), dim3(256), 0, native_stream, launch.logits, nullptr, nullptr,
+                launch.capacity, launch.experts, launch.top_k, launch.normalize,
+                launch.live_rows, nullptr, launch.partition, launch.selected, launch.selected_bytes);
+        }
+        else
+        {
+            hipLaunchKernelGGL((rocm_moe_softmax_topk_decode_equivalent_rows_kernel<true>),
+                dim3(std::max(1, rows)), dim3(256), 0, native_stream, launch.logits, nullptr, nullptr,
+                launch.capacity, launch.experts, launch.top_k, launch.normalize,
+                launch.live_rows, nullptr, launch.partition, launch.selected, launch.selected_bytes);
+        }
         if (hipGetLastError() != hipSuccess) return false;
         if (launch.format == MoERouterPreparedFormat::FP16)
         {

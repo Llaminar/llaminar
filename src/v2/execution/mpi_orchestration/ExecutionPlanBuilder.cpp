@@ -204,25 +204,29 @@ namespace llaminar2
                 model.n_heads == 24 && model.n_kv_heads == 2 && model.head_dim == 256 &&
                 model.terminal_head_source.present && !model.terminal_head_source.is_superblock &&
                 model.terminal_head_source.codebook_id == native_quantised_formats::Q8_0.codebook_id;
-            bool distinct_local_four = devices.size() == 4 && ranks.size() == 4;
-            for (std::size_t index = 0; distinct_local_four && index < devices.size(); ++index)
-                distinct_local_four = devices[index].device_type == DeviceType::ROCm &&
+            bool distinct_local_gpu_domain = devices.size() >= 2 && ranks.size() == devices.size();
+            for (std::size_t index = 0; distinct_local_gpu_domain && index < devices.size(); ++index)
+                distinct_local_gpu_domain =
+                    (devices[index].device_type == DeviceType::ROCm ||
+                     devices[index].device_type == DeviceType::CUDA) &&
+                    devices[index].device_type == devices.front().device_type &&
                     ranks[index] == ranks.front() &&
                     std::none_of(devices.begin(), devices.begin() + index,
                         [&](const auto &prior) { return prior.device_type == devices[index].device_type &&
                             prior.device_ordinal == devices[index].device_ordinal; });
-            if (ordinary_qfn && !mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
-                ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow &&
-                distinct_local_four && profile == MTPDepthDefaultsProfile::ROCmMI50)
-                return MTPTerminalHeadPolicy::VocabularySharded;
             const bool measured_cards = profile == MTPDepthDefaultsProfile::CUDARTX3090 ||
                 profile == MTPDepthDefaultsProfile::ROCmMI50;
+            // Any homogeneous rank-local ROCm MI50 domain (>=2 distinct GPUs) benefits from
+            // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode.
+            if (ordinary_qfn && distinct_local_gpu_domain &&
+                profile == MTPDepthDefaultsProfile::ROCmMI50 &&
+                (ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow ||
+                 (mtp.enabled && mtp.max_request_batch == 1)))
+                return MTPTerminalHeadPolicy::VocabularySharded;
             if (measured_model && mtp.enabled && mtp.max_request_batch == 1 &&
                 mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic && measured_verifier &&
                 mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant &&
-                devices.size() == 2 && ranks.size() == 2 && ranks[0] == ranks[1] &&
-                devices[0] != devices[1] &&
-                measured_cards)
+                distinct_local_gpu_domain && measured_cards)
                 return MTPTerminalHeadPolicy::VocabularySharded;
             return std::all_of(devices.begin(), devices.end(), [](const auto &device)
                 { return device.device_type == DeviceType::CPU; })

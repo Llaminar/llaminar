@@ -27,6 +27,7 @@
  */
 
 #include "GDNRecurrenceStage.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include "transfer/TransferEngine.h"
 #include "backends/ExplicitGPUStream.h"
 #include "kernels/common/CPURequestStateBankView.h"
@@ -1114,7 +1115,15 @@ namespace llaminar2
 
         const size_t row_floats = static_cast<size_t>(params_.n_heads) *
                                   static_cast<size_t>((2 * params_.d_k) + params_.d_v);
-        return static_cast<size_t>(seq_len) * row_floats;
+        size_t total = static_cast<size_t>(seq_len) * row_floats;
+        if (params_.device_id.is_rocm() &&
+            params_.request_count <= 1 &&
+            requestedSpeculativeStateSlotRows() == 0)
+        {
+            total += gdn::gdnWYPrefillWorkspaceFloats(
+                seq_len, params_.n_heads, params_.d_k, params_.d_v);
+        }
+        return total;
     }
 
     bool GDNRecurrenceStage::ensureGpuDeinterleaveWorkspaceBound(int seq_len) const
@@ -1327,7 +1336,17 @@ namespace llaminar2
                 merged_qkv && params_.seq_len == 1 &&
                 (prepared_qk || nkh != params_.n_heads || params_.global_v_head_offset != 0);
 
-            if (merged_qkv && !direct_merged_m1)
+            const int prenorm_per_req = params_.request_count > 1 ? params_.request_seq_len : params_.seq_len;
+            const bool use_prenorm_merged_prefill =
+                merged_qkv && !direct_merged_m1 && params_.seq_len > 1 &&
+                (!params_.request_count || params_.request_count == 1 ||
+                 (params_.request_seq_len > 0 && params_.seq_len == params_.request_count * params_.request_seq_len &&
+                  params_.request_seq_lens_device != nullptr)) &&
+                params_.kernel->supportsPreNormMergedPrefill(
+                    params_.request_count, prenorm_per_req, params_.n_heads,
+                    params_.d_k, params_.d_v, params_.use_qk_l2norm);
+
+            if (merged_qkv && !direct_merged_m1 && !use_prenorm_merged_prefill)
             {
                 // Merged QKV buffer on device
                 const float *d_merged = static_cast<const float *>(q_base->gpu_data_ptr());
@@ -1393,7 +1412,28 @@ namespace llaminar2
             }
 
             bool ok;
-            if (direct_merged_m1)
+            if (use_prenorm_merged_prefill)
+            {
+                if (!ensureGpuDeinterleaveWorkspaceBound(params_.seq_len))
+                    return false;
+                const auto prenorm_rows = params_.request_seq_lens_device
+                    ? DeviceRequestRowRanges::deviceCounted(
+                          params_.request_count,
+                          params_.request_count > 1 ? params_.request_seq_len : params_.seq_len,
+                          params_.request_seq_lens_device)
+                    : DeviceRequestRowRanges::fullyActive(params_.seq_len);
+                if (prenorm_rows.physicalRows() != params_.seq_len)
+                {
+                    LOG_ERROR("[GDNRecurrenceStage] Pre-norm deinterleave request strides do not match captured row matrix");
+                    return false;
+                }
+                ok = params_.kernel->forwardPreNormMergedPrefill(
+                    static_cast<const float *>(q_base->gpu_data_ptr()),
+                    d_alpha, d_beta, d_alog, d_dtbias, d_output,
+                    prenorm_rows, nkh, params_.n_heads,
+                    params_.d_k, params_.d_v, params_.global_v_head_offset);
+            }
+            else if (direct_merged_m1)
             {
                 if (gdnDeinterleaveElementsPerRequest(
                         DeviceRequestRowRanges::fullyActive(1),

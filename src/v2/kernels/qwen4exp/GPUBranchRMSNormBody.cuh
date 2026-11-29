@@ -29,8 +29,13 @@ enum class SquareSumPublication { SharedEdge128, WaveOwnsBothRoots };
 template<SquareSumPublication Publication=SquareSumPublication::SharedEdge128>
 __device__ __forceinline__ float squareSum(float partial,float* sums,unsigned lane,bool member) {
     if (member) sums[lane] = partial;
-    __syncthreads();
 #if defined(__HIPCC__)
+    if constexpr(Publication==SquareSumPublication::WaveOwnsBothRoots) {
+        // Sums live strictly in LDS; avoid draining concurrent global write.output stores via vmcnt(0).
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    } else {
+        __syncthreads();
+    }
     if constexpr(Publication==SquareSumPublication::SharedEdge128) {
         // Publish edge128 across waves before wave0 reads both sides of edge64.
         if (member && lane < 128) sums[lane] = __fadd_rn(sums[lane], sums[lane + 128]);
@@ -59,8 +64,13 @@ __device__ __forceinline__ float squareSum(float partial,float* sums,unsigned la
     }
     // Unlike a lane0-only projection reducer, normalization has consumers in
     // all four waves. Publish lane0's result before any output lane reads it.
-    __syncthreads();
+    if constexpr(Publication==SquareSumPublication::WaveOwnsBothRoots) {
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    } else {
+        __syncthreads();
+    }
 #else
+    __syncthreads();
     // Warp zero acquires all eight aligned stripes after the producer join.
     // Combine the same left/right operands at strides 128, 64 and 32.
     if (member && lane < 32)

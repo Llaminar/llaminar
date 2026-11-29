@@ -152,6 +152,7 @@ namespace
         KVCacheAppendStage::Params kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        bool reserve_coresidency = true;
     };
 
     class RetainedROCmQSAPreAttentionStage final
@@ -430,6 +431,7 @@ namespace
             inv.scratch = scratch_->data();
             inv.scratch_bytes = native::retainedROCmQSAScratchBytes();
             inv.has_previous_write = hc_->trunkSource() == Qwen4ExpHCTrunkSource::PreviousWrite;
+            inv.reserve_coresidency = decl_.reserve_coresidency;
 
             native::ROCmRetainedQSAPreAdmission admitted{.invocation = inv};
             require(native::prepareROCmRetainedQSAPreAttention(inv, device().ordinal, admitted) == hipSuccess,
@@ -570,6 +572,7 @@ namespace
         std::optional<QwenSparseAttentionStage::CommitPartial> commit_partial;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
+        bool reserve_coresidency = true;
     };
 
     class RetainedROCmQSAPostAttentionStage final
@@ -835,7 +838,8 @@ namespace
                     static_cast<float *>(dynamic_cast<TensorBase *>(decl_.wo.C)->gpu_data_ptr()),
                     kHidden, kHidden, attn_sel_.queryHeads * kHeadDim, std::nullopt),
                 .scratch = scratch_->data(),
-                .scratch_bytes = native::retainedROCmQSAScratchBytes()};
+                .scratch_bytes = native::retainedROCmQSAScratchBytes(),
+                .reserve_coresidency = decl_.reserve_coresidency};
 
             native::ROCmRetainedQSAPostAdmission admitted{.invocation = inv};
             require(native::prepareROCmRetainedQSAPostAttention(inv, device().ordinal, admitted) == hipSuccess,
@@ -959,7 +963,8 @@ WorkspaceRequirements retainedROCmQSAAttentionWorkspace()
 
 void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
                                    const std::string &layerPrefix,
-                                   const std::string &previousInputBoundary)
+                                   const std::string &previousInputBoundary,
+                                   bool reserve_coresidency)
 {
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string qkv_name = layerPrefix + "qkv_proj";
@@ -1087,7 +1092,8 @@ void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
         .replay_stage = rprep_params,
         .kv_append = kva,
         .key_proj = kp,
-        .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt};
+        .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .reserve_coresidency = reserve_coresidency};
     auto pre_stage = std::make_unique<RetainedROCmQSAPreAttentionStage>(std::move(phase), std::move(pre_decl));
 
     {
@@ -1162,7 +1168,8 @@ void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
         .attn_stage = ap,
         .commit_partial = std::move(commit_partial),
         .gate = gp,
-        .wo = wp});
+        .wo = wp,
+        .reserve_coresidency = reserve_coresidency});
 
     {
         GraphComposer composer(graph);

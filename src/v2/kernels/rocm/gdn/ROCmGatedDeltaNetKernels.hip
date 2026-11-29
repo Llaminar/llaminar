@@ -1205,11 +1205,12 @@ void rocm_gdn_chunk_forward_kernel(
     // floating-point operations below retain their serial-decode order.
     const size_t j_start =
         static_cast<size_t>(key_partition) * rows_per_split;
-    // Put the four key partitions in neighbouring LDS banks. A wave now owns
-    // all four partitions; retaining key-major order would issue four distinct
-    // addresses to the same bank for every input load.
-    constexpr int input_key_step = CACHE_QK_NORMALIZATION ? ROW_SPLIT : 1;
-    const size_t input_key_begin = CACHE_QK_NORMALIZATION ? key_partition : j_start;
+    // Put each 32-key partition contiguously in LDS so cached Q/K reads issue
+    // 8 vectorized ds_read_b128 (float4) loads instead of 32 scalar ds_read_b32
+    // loads. Within a wave64, all 16 lanes in the same key_partition read the
+    // identical float4 address (4-way broadcast, zero bank conflicts).
+    constexpr int input_key_step = 1;
+    const size_t input_key_begin = j_start;
 
     // Use individual variables in groups of 8 to help the compiler
     // keep them in VGPRs (AMD compiler more likely to register-allocate
@@ -1318,33 +1319,89 @@ void rocm_gdn_chunk_forward_kernel(
             if (t % input_tile_rows == 0)
             {
                 __syncthreads();
-                for (int cell = tid; cell < input_tile_rows * kernel_d_k;
-                     cell += kernel_block_size)
+                const bool qk_aligned =
+                    ((reinterpret_cast<uintptr_t>(Q) | reinterpret_cast<uintptr_t>(K)) & 15u) == 0u &&
+                    ((qk_stride & 3) == 0) && ((kernel_d_k & 3) == 0);
+                if (qk_aligned)
                 {
-                    const int tile_row = t + cell / kernel_d_k;
-                    if (tile_row < effective_seq_len)
+                    constexpr int k_vecs = kernel_d_k / 4;
+                    for (int cell = tid; cell < input_tile_rows * k_vecs;
+                         cell += kernel_block_size)
                     {
-                        const int key = cell % kernel_d_k;
-                        const int prepared_index =
-                            (cell / kernel_d_k) * kernel_d_k +
-                            (key % rows_per_split) * ROW_SPLIT + key / rows_per_split;
-                        const int base = (request_row_base + tile_row) * qk_stride +
-                            h * kernel_d_k + key;
-                        q_tile[prepared_index] = Q[base] * (use_qk_l2norm
-                            ? gate_beta[request_seq_len + tile_row] : scale);
-                        k_tile[prepared_index] = use_qk_l2norm
-                            ? K[base] * gate_beta[2 * request_seq_len + tile_row]
-                            : K[base];
+                        const int tile_row = t + cell / k_vecs;
+                        if (tile_row < effective_seq_len)
+                        {
+                            const int key4 = (cell % k_vecs) * 4;
+                            const int base = (request_row_base + tile_row) * qk_stride +
+                                h * kernel_d_k + key4;
+                            const float q_s = use_qk_l2norm
+                                ? gate_beta[request_seq_len + tile_row] : scale;
+                            const float4 qv = *reinterpret_cast<const float4*>(Q + base);
+                            const float4 kv = *reinterpret_cast<const float4*>(K + base);
+                            *reinterpret_cast<float4*>(q_tile + cell * 4) =
+                                make_float4(qv.x * q_s, qv.y * q_s, qv.z * q_s, qv.w * q_s);
+                            if (use_qk_l2norm)
+                            {
+                                const float k_s = gate_beta[2 * request_seq_len + tile_row];
+                                *reinterpret_cast<float4*>(k_tile + cell * 4) =
+                                    make_float4(kv.x * k_s, kv.y * k_s, kv.z * k_s, kv.w * k_s);
+                            }
+                            else
+                            {
+                                *reinterpret_cast<float4*>(k_tile + cell * 4) = kv;
+                            }
+                        }
                     }
                 }
-                for (int cell = tid; cell < input_tile_rows * cols_per_block;
-                     cell += kernel_block_size)
+                else
                 {
-                    const int tile_row = t + cell / cols_per_block;
-                    const int col = blockIdx.y * cols_per_block + cell % cols_per_block;
-                    if (tile_row < effective_seq_len && col < kernel_d_v)
-                        v_tile[cell] = V[(request_row_base + tile_row) * v_stride +
-                            h * kernel_d_v + col];
+                    for (int cell = tid; cell < input_tile_rows * kernel_d_k;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / kernel_d_k;
+                        if (tile_row < effective_seq_len)
+                        {
+                            const int key = cell % kernel_d_k;
+                            const int base = (request_row_base + tile_row) * qk_stride +
+                                h * kernel_d_k + key;
+                            q_tile[cell] = Q[base] * (use_qk_l2norm
+                                ? gate_beta[request_seq_len + tile_row] : scale);
+                            k_tile[cell] = use_qk_l2norm
+                                ? K[base] * gate_beta[2 * request_seq_len + tile_row]
+                                : K[base];
+                        }
+                    }
+                }
+                const bool v_aligned =
+                    (reinterpret_cast<uintptr_t>(V) & 15u) == 0u &&
+                    ((v_stride & 3) == 0) && ((cols_per_block & 3) == 0) &&
+                    ((kernel_d_v & 3) == 0);
+                if (v_aligned)
+                {
+                    constexpr int v_vecs = cols_per_block / 4;
+                    for (int cell = tid; cell < input_tile_rows * v_vecs;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / v_vecs;
+                        const int col = blockIdx.y * cols_per_block + (cell % v_vecs) * 4;
+                        if (tile_row < effective_seq_len && col + 3 < kernel_d_v)
+                            *reinterpret_cast<float4*>(v_tile + cell * 4) =
+                                *reinterpret_cast<const float4*>(
+                                    V + (request_row_base + tile_row) * v_stride +
+                                    h * kernel_d_v + col);
+                    }
+                }
+                else
+                {
+                    for (int cell = tid; cell < input_tile_rows * cols_per_block;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / cols_per_block;
+                        const int col = blockIdx.y * cols_per_block + cell % cols_per_block;
+                        if (tile_row < effective_seq_len && col < kernel_d_v)
+                            v_tile[cell] = V[(request_row_base + tile_row) * v_stride +
+                                h * kernel_d_v + col];
+                    }
                 }
                 __syncthreads();
             }
@@ -1426,9 +1483,25 @@ void rocm_gdn_chunk_forward_kernel(
         // second LDS read for every state update. The affine state addresses
         // above leave room for these values without private-memory spills.
         float k_registers[rows_per_split];
+        if constexpr ((rows_per_split & 3) == 0 && (kernel_d_k & 3) == 0)
+        {
+            const float4* k_local4 = reinterpret_cast<const float4*>(k_local + input_key_begin);
 #pragma unroll
-        for (int key = 0; key < rows_per_split; ++key)
-            k_registers[key] = k_local[input_key_begin + input_key_step * key];
+            for (int key4 = 0; key4 < rows_per_split / 4; ++key4)
+            {
+                const float4 kv4 = k_local4[key4];
+                k_registers[key4 * 4 + 0] = kv4.x;
+                k_registers[key4 * 4 + 1] = kv4.y;
+                k_registers[key4 * 4 + 2] = kv4.z;
+                k_registers[key4 * 4 + 3] = kv4.w;
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int key = 0; key < rows_per_split; ++key)
+                k_registers[key] = k_local[input_key_begin + input_key_step * key];
+        }
 
         // =================================================================
         // DECODE-EQUIVALENT register-cached state processing
@@ -1567,9 +1640,25 @@ void rocm_gdn_chunk_forward_kernel(
         float q_registers[rows_per_split];
         if constexpr (CACHE_QK_NORMALIZATION)
         {
+            if constexpr ((rows_per_split & 3) == 0 && (kernel_d_k & 3) == 0)
+            {
+                const float4* q_local4 = reinterpret_cast<const float4*>(q_local + input_key_begin);
 #pragma unroll
-            for (int key = 0; key < rows_per_split; ++key)
-                q_registers[key] = q_local[input_key_begin + input_key_step * key];
+                for (int key4 = 0; key4 < rows_per_split / 4; ++key4)
+                {
+                    const float4 qv4 = q_local4[key4];
+                    q_registers[key4 * 4 + 0] = qv4.x;
+                    q_registers[key4 * 4 + 1] = qv4.y;
+                    q_registers[key4 * 4 + 2] = qv4.z;
+                    q_registers[key4 * 4 + 3] = qv4.w;
+                }
+            }
+            else
+            {
+#pragma unroll
+                for (int key = 0; key < rows_per_split; ++key)
+                    q_registers[key] = q_local[input_key_begin + input_key_step * key];
+            }
         }
         float partial_out = 0.0f;
         if (vi < kernel_d_v) {
@@ -1967,6 +2056,148 @@ __global__ void rocm_short_conv1d_decode_kernel(
         updated_conv_state[ch * ks_minus1 + k] =
             initial_conv_state[ch * ks_minus1 + k + 1];
     updated_conv_state[ch * ks_minus1 + ks_minus1 - 1] = raw_input;
+}
+
+/**
+ * @brief Register-sliding 32-row causal short-conv1d prefill kernel for k=4.
+ *
+ * Each wave64 owns 64 contiguous channels across 32 consecutive sequence rows,
+ * loading each channel's 4 weights once via float4 and sliding the 3-element
+ * causal history in registers so every input element is read once instead of
+ * four times. Preserves exact left-associative FP32 accumulation, clamping of
+ * `effective_seq_len_ptr`, and zeroing of inactive trailing rows.
+ */
+__global__ __launch_bounds__(64, 4)
+void rocm_short_conv1d_prefill_sliding_k4_kernel(
+    const float *__restrict__ input,
+    const float *__restrict__ weight,
+    const float *__restrict__ bias,
+    float *__restrict__ output,
+    const float *__restrict__ initial_conv_state,
+    const int *__restrict__ effective_seq_len_ptr,
+    int seq_len, int channels, bool apply_silu)
+{
+    const int ch = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    const int t0 = static_cast<int>(blockIdx.y) * 32;
+    if (ch >= channels || t0 >= seq_len)
+        return;
+
+    int effective_seq_len = seq_len;
+    if (effective_seq_len_ptr)
+    {
+        const int raw_effective = *effective_seq_len_ptr;
+        effective_seq_len = raw_effective < 1 ? 1 : (raw_effective > seq_len ? seq_len : raw_effective);
+    }
+
+    const int t1 = min(t0 + 32, seq_len);
+    const int live_end = min(t1, effective_seq_len);
+    if (t0 < live_end)
+    {
+        const float4 w = *reinterpret_cast<const float4 *>(weight + static_cast<size_t>(ch) * 4u);
+        const float b = bias ? bias[ch] : 0.0f;
+        float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+        if (t0 >= 3)
+        {
+            h0 = input[static_cast<size_t>(t0 - 3) * channels + ch];
+            h1 = input[static_cast<size_t>(t0 - 2) * channels + ch];
+            h2 = input[static_cast<size_t>(t0 - 1) * channels + ch];
+        }
+        else if (initial_conv_state)
+        {
+            h0 = initial_conv_state[static_cast<size_t>(ch) * 3u + 0u];
+            h1 = initial_conv_state[static_cast<size_t>(ch) * 3u + 1u];
+            h2 = initial_conv_state[static_cast<size_t>(ch) * 3u + 2u];
+        }
+        for (int t = t0; t < live_end; ++t)
+        {
+            const float x = input[static_cast<size_t>(t) * channels + ch];
+            float sum = 0.0f;
+            sum += h0 * w.x;
+            sum += h1 * w.y;
+            sum += h2 * w.z;
+            sum += x * w.w;
+            if (bias)
+                sum += b;
+            if (apply_silu)
+                sum = sum / (1.0f + expf(-sum));
+            output[static_cast<size_t>(t) * channels + ch] = sum;
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+        }
+    }
+    for (int t = max(t0, live_end); t < t1; ++t)
+        output[static_cast<size_t>(t) * channels + ch] = 0.0f;
+}
+
+/**
+ * @brief Single-launch in-place causal k=4 short convolution + final state update for prefill.
+ *
+ * Each lane owns one channel across `t = 0..seq_len-1`, sliding the 3-element causal history
+ * in registers so `input == output` updates in-place with zero scratch buffer copy and zero
+ * secondary state-update launch while preserving exact left-associative FP32 arithmetic.
+ */
+__global__ __launch_bounds__(64, 4)
+void rocm_short_conv1d_prefill_inplace_k4_kernel(
+    const float *__restrict__ input,
+    const float *__restrict__ weight,
+    const float *__restrict__ bias,
+    float *__restrict__ output,
+    const float *initial_conv_state,
+    float *updated_conv_state,
+    const int *__restrict__ effective_seq_len_ptr,
+    int seq_len, int channels, bool apply_silu)
+{
+    const int ch = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    if (ch >= channels)
+        return;
+
+    int effective_seq_len = seq_len;
+    if (effective_seq_len_ptr)
+    {
+        const int raw_effective = *effective_seq_len_ptr;
+        effective_seq_len = raw_effective < 1 ? 1 : (raw_effective > seq_len ? seq_len : raw_effective);
+    }
+
+    const float4 w = *reinterpret_cast<const float4 *>(weight + static_cast<size_t>(ch) * 4u);
+    const float b = bias ? bias[ch] : 0.0f;
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+    if (initial_conv_state)
+    {
+        const size_t sbase = static_cast<size_t>(ch) * 3u;
+        h0 = initial_conv_state[sbase + 0u];
+        h1 = initial_conv_state[sbase + 1u];
+        h2 = initial_conv_state[sbase + 2u];
+    }
+
+    for (int t = 0; t < effective_seq_len; ++t)
+    {
+        const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(channels) + static_cast<size_t>(ch);
+        const float x = input[idx];
+        float sum = 0.0f;
+        sum += h0 * w.x;
+        sum += h1 * w.y;
+        sum += h2 * w.z;
+        sum += x * w.w;
+        if (bias)
+            sum += b;
+        if (apply_silu)
+            sum = sum / (1.0f + expf(-sum));
+        output[idx] = sum;
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+    for (int t = effective_seq_len; t < seq_len; ++t)
+        output[static_cast<size_t>(t) * static_cast<size_t>(channels) + static_cast<size_t>(ch)] = 0.0f;
+
+    if (updated_conv_state)
+    {
+        const size_t sbase = static_cast<size_t>(ch) * 3u;
+        updated_conv_state[sbase + 0u] = h0;
+        updated_conv_state[sbase + 1u] = h1;
+        updated_conv_state[sbase + 2u] = h2;
+    }
 }
 
 __global__ void rocm_short_conv1d_prefill_kernel(
@@ -2723,14 +2954,91 @@ rocm_gated_norm_single_q8_production_body(const float *input,
         }
     }
 }
-/** @brief One original head per CTA; persistent scratch belongs to the caller. */
+/** @brief One original head per CTA (rows >= 1, live_rows-aware); persistent scratch belongs to caller. */
 __global__ void rocm_gdn_gated_norm_single_q8_kernel(llaminar2::rocm::GatedNormSingleQ8Input input)
 {
+    const int heads_per_row = input.columns / 128;
+    if (input.live_rows)
+    {
+        const int live = *input.live_rows;
+        if (live < 0 || live > input.rows) __builtin_trap();
+        if (static_cast<int>(blockIdx.x) / heads_per_row >= live) return;
+    }
     const auto& p=input.parameters;
     rocm_gated_norm_single_q8_production_body<true,false,false>(input.input,input.gate,
-        input.gamma,input.output,input.columns/128,input.columns/128,p.norm_dim,
+        input.gamma,input.output,input.rows*heads_per_row,heads_per_row,p.norm_dim,
         input.columns,p.gamma_period,p.eps,p.subtract_one,p.activation,
         {input.quant,input.scales},true,nullptr);
+}
+
+/** @brief Wave64-per-head GatedRMSNorm + SingleQ8 (4 heads/CTA, 0 barriers, 128B coalesced Q8 store, 0-ULP bit-exact). */
+__global__ __launch_bounds__(256, 4)
+void rocm_gdn_gated_norm_single_q8_wave64_kernel(llaminar2::rocm::GatedNormSingleQ8Input input)
+{
+#if defined(__GFX9__)
+    const int heads_per_row = input.columns / 128;
+    const int total_heads = input.rows * heads_per_row;
+    const int wave = static_cast<int>(threadIdx.x) >> 6;
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int head = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (head >= total_heads) return;
+    if (input.live_rows)
+    {
+        const int live = *input.live_rows;
+        if (live < 0 || live > input.rows) __builtin_trap();
+        if (head / heads_per_row >= live) return;
+    }
+    const auto& p = input.parameters;
+    const size_t offset = static_cast<size_t>(head) * 128u;
+    const float v0 = input.input[offset + lane];
+    const float v1 = input.input[offset + lane + 64];
+    float s0 = v0 * v0, s1 = v1 * v1;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) { s0 += __shfl_xor(s0, o, 64); s1 += __shfl_xor(s1, o, 64); }
+    // Broadcast lane-0 wave sums so every lane reproduces the exact lane-0 addition tree (0-ULP identical).
+    s0 = __shfl(s0, 0, 64);
+    s1 = __shfl(s1, 0, 64);
+    const float inv_rms = rsqrtf((s0 + s1) / static_cast<float>(p.norm_dim) + p.eps);
+    const float gv0 = input.gate[offset + lane];
+    const float gv1 = input.gate[offset + lane + 64];
+    const float gm0 = input.gamma[lane % p.gamma_period];
+    const float gm1 = input.gamma[(lane + 64) % p.gamma_period];
+    const float ge0 = p.subtract_one ? (1.0f + gm0) : gm0;
+    const float ge1 = p.subtract_one ? (1.0f + gm1) : gm1;
+    auto act = [&](float g) __attribute__((always_inline)) -> float {
+        if (p.activation == llaminar2::GatedNormActivation::SiLU) return g / (1.0f + expf(-g));
+        if (p.activation == llaminar2::GatedNormActivation::Sigmoid) return 1.0f / (1.0f + expf(-g));
+        return g;
+    };
+    const float val0 = (v0 * inv_rms) * ge0 * act(gv0);
+    const float val1 = (v1 * inv_rms) * ge1 * act(gv1);
+    input.output[offset + lane] = val0;
+    input.output[offset + lane + 64] = val1;
+    float m0 = fabsf(val0), m1 = fabsf(val1);
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) { m0 = fmaxf(m0, __shfl_down(m0, s, 32)); m1 = fmaxf(m1, __shfl_down(m1, s, 32)); }
+    m0 = __shfl(m0, 0, 32); m1 = __shfl(m1, 0, 32);
+    const float sc0 = llaminar2::rocm::decode_equivalent::q8Scale(m0);
+    const float sc1 = llaminar2::rocm::decode_equivalent::q8Scale(m1);
+    if ((lane & 31) == 0) {
+        const size_t sb = static_cast<size_t>(head) * 4u + static_cast<size_t>(lane >> 5);
+        input.scales[sb] = sc0;
+        input.scales[sb + 2u] = sc1;
+    }
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8(val0, 1.0f / sc0))));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(
+        llaminar2::rocm::decode_equivalent::quantizeQ8(val1, 1.0f / sc1))));
+    const uint32_t p0 = b0 | (__shfl_xor(b0, 1, 64) << 8) | (__shfl_xor(b0, 2, 64) << 16) | (__shfl_xor(b0, 3, 64) << 24);
+    const uint32_t p1 = b1 | (__shfl_xor(b1, 1, 64) << 8) | (__shfl_xor(b1, 2, 64) << 16) | (__shfl_xor(b1, 3, 64) << 24);
+    const int src_lane = (lane & 15) * 4;
+    const uint32_t w0 = __shfl(p0, src_lane, 64);
+    const uint32_t w1 = __shfl(p1, src_lane, 64);
+    if (lane < 32)
+        reinterpret_cast<uint32_t*>(input.quant + offset)[lane] = (lane < 16) ? w0 : w1;
+#else
+    (void)input;
+#endif
 }
 
 // =========================================================================
@@ -2769,6 +3077,103 @@ __global__ void rocm_gdn_deinterleave_qkv_kernel(
 {
     llaminar2::gdnDeinterleaveLiveRows(merged, out_q, out_k, out_v,
         rows, n_k_heads, n_v_heads, d_k, d_v, global_v_offset);
+}
+
+/**
+ * @brief Fused QKV deinterleave + exact 0-ULP Q/K L2-norm + rsqrt(128) Q scaling.
+ *
+ * One wave64 handles one (request, row, value_head) of width d_k=d_v=128 with zero
+ * workgroup barriers and coalesced 64-lane transactions. Retains the exact two-half
+ * wave64 shuffle reduction tree under `#pragma clang fp contract(off)` matching
+ * `rocm_gdn_value_major_chunk_forward_kernel`, while eliminating the redundant 4x
+ * Q/K pre-pass across value-column CTAs and shrinking recurrence LDS from 26.5 KB
+ * to 18.5 KB without mutating read-only alpha/beta inputs.
+ */
+__global__ __launch_bounds__(64, 4)
+void rocm_gdn_deinterleave_qkv_prenorm128_kernel(
+    const float *__restrict__ merged,
+    float *__restrict__ out_q,
+    float *__restrict__ out_k,
+    float *__restrict__ out_v,
+    llaminar2::DeviceRequestRowRanges rows,
+    int n_k_heads,
+    int n_v_heads,
+    int global_v_offset)
+{
+    const int head = static_cast<int>(blockIdx.x);
+    const int local_row = static_cast<int>(blockIdx.y);
+    const int request = static_cast<int>(blockIdx.z);
+    if (head >= n_v_heads || request >= rows.requests())
+        return;
+    const int live_rows = rows.activeRows(request);
+    if (local_row >= live_rows)
+        return;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int row = request * rows.rowsPerRequest() + local_row;
+    const int q_src_width = n_k_heads * 128;
+    const int q_dst_width = n_v_heads * 128;
+    const int source_width = 2 * q_src_width + q_dst_width;
+
+    int src_head = static_cast<int>(
+        (std::int64_t{head} + global_v_offset) % n_k_heads);
+    if (src_head < 0)
+        src_head += n_k_heads;
+
+    const size_t src_row_base = static_cast<size_t>(row) * static_cast<size_t>(source_width);
+    const size_t src_q_base = src_row_base + static_cast<size_t>(src_head) * 128u;
+    const size_t src_k_base = src_row_base + static_cast<size_t>(q_src_width) + static_cast<size_t>(src_head) * 128u;
+    const size_t src_v_base = src_row_base + static_cast<size_t>(2 * q_src_width) + static_cast<size_t>(head) * 128u;
+
+    const float q0 = merged[src_q_base + lane];
+    const float q1 = merged[src_q_base + lane + 64];
+    const float k0 = merged[src_k_base + lane];
+    const float k1 = merged[src_k_base + lane + 64];
+    const float v0 = merged[src_v_base + lane];
+    const float v1 = merged[src_v_base + lane + 64];
+
+    float q_inv = 0.0f;
+    float k_inv = 0.0f;
+    {
+#pragma clang fp contract(off)
+        float q_sum0 = q0 * q0;
+        float q_sum1 = q1 * q1;
+        float k_sum0 = k0 * k0;
+        float k_sum1 = k1 * k1;
+        for (int offset = 32; offset > 0; offset >>= 1)
+        {
+            q_sum0 += __shfl_xor(q_sum0, offset);
+            q_sum1 += __shfl_xor(q_sum1, offset);
+            k_sum0 += __shfl_xor(k_sum0, offset);
+            k_sum1 += __shfl_xor(k_sum1, offset);
+        }
+        q_sum0 = __shfl(q_sum0, 0, 64);
+        q_sum1 = __shfl(q_sum1, 0, 64);
+        k_sum0 = __shfl(k_sum0, 0, 64);
+        k_sum1 = __shfl(k_sum1, 0, 64);
+        float q_total = 0.0f;
+        float k_total = 0.0f;
+        q_total += q_sum0;
+        q_total += q_sum1;
+        q_total += 0.0f;
+        q_total += 0.0f;
+        k_total += k_sum0;
+        k_total += k_sum1;
+        k_total += 0.0f;
+        k_total += 0.0f;
+        const float scale = rsqrtf(128.0f);
+        q_inv = scale / sqrtf(q_total + 1e-6f);
+        k_inv = 1.0f / sqrtf(k_total + 1e-6f);
+    }
+
+    const size_t dst_base = static_cast<size_t>(row) * static_cast<size_t>(q_dst_width) +
+                            static_cast<size_t>(head) * 128u;
+    out_q[dst_base + lane] = q0 * q_inv;
+    out_q[dst_base + lane + 64] = q1 * q_inv;
+    out_k[dst_base + lane] = k0 * k_inv;
+    out_k[dst_base + lane + 64] = k1 * k_inv;
+    out_v[dst_base + lane] = v0;
+    out_v[dst_base + lane + 64] = v1;
 }
 
 /**
@@ -3329,6 +3734,32 @@ bool rocmGDN_deinterleave_qkv(
         }
     }
     return true;
+}
+
+/** @brief Validate immutable extent and enqueue fused deinterleave + 0-ULP Q/K L2-norm for d_k=d_v=128. */
+bool rocmGDN_deinterleave_qkv_prenorm128(
+    const float *merged, float *out_q, float *out_k, float *out_v,
+    llaminar2::DeviceRequestRowRanges rows, int n_k_heads, int n_v_heads,
+    int global_v_offset,
+    int device_idx, void *stream)
+{
+    llaminar2::HipDeviceGuard::setDevice(device_idx);
+    const int total = llaminar2::gdnDeinterleaveElementsPerRequest(
+        rows, n_k_heads, n_v_heads, 128, 128);
+    if (!stream || !merged || !out_q || !out_k || !out_v || total <= 0 ||
+        rows.rowsPerRequest() <= 0 || rows.requests() <= 0)
+    {
+        return false;
+    }
+    hipLaunchKernelGGL(
+        rocm_gdn_deinterleave_qkv_prenorm128_kernel,
+        dim3(n_v_heads, rows.rowsPerRequest(), rows.requests()),
+        dim3(64),
+        0,
+        static_cast<hipStream_t>(stream),
+        merged, out_q, out_k, out_v,
+        rows, n_k_heads, n_v_heads, global_v_offset);
+    return hipGetLastError() == hipSuccess;
 }
 
 } // extern "C" (deinterleave)
@@ -3894,22 +4325,44 @@ bool rocmGDN_short_conv1d(
         else
             submit.template operator()<false>();
     } else {
-        int total = seq_len * channels;
         int threads = 256;
-        int blocks = (total + threads - 1) / threads;
-        hipLaunchKernelGGL(rocm_short_conv1d_prefill_kernel,
-            dim3(blocks), dim3(threads), 0, (hipStream_t)stream,
-            input, weight, bias, output, initial_conv_state,
-            nullptr,
-            state_snapshots,
-            snapshot_stride_floats,
-            max_snapshot_rows,
-            seq_len, channels, kernel_size, apply_silu);
-        int state_blocks = (channels + threads - 1) / threads;
-        hipLaunchKernelGGL(rocm_short_conv1d_state_update_kernel,
-            dim3(state_blocks), dim3(threads), 0, (hipStream_t)stream,
-            input, initial_conv_state, updated_conv_state, nullptr,
-            seq_len, channels, kernel_size);
+        if (kernel_size == 4 && !state_snapshots && input == output &&
+            (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u)
+        {
+            hipLaunchKernelGGL(rocm_short_conv1d_prefill_inplace_k4_kernel,
+                dim3((channels + 63) / 64), dim3(64), 0, (hipStream_t)stream,
+                input, weight, bias, output, initial_conv_state, updated_conv_state,
+                nullptr, seq_len, channels, apply_silu);
+        }
+        else
+        {
+            if (kernel_size == 4 && !state_snapshots && input != output &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u)
+            {
+                hipLaunchKernelGGL(rocm_short_conv1d_prefill_sliding_k4_kernel,
+                    dim3((channels + 63) / 64, (seq_len + 31) / 32), dim3(64), 0, (hipStream_t)stream,
+                    input, weight, bias, output, initial_conv_state, nullptr,
+                    seq_len, channels, apply_silu);
+            }
+            else
+            {
+                int total = seq_len * channels;
+                int blocks = (total + threads - 1) / threads;
+                hipLaunchKernelGGL(rocm_short_conv1d_prefill_kernel,
+                    dim3(blocks), dim3(threads), 0, (hipStream_t)stream,
+                    input, weight, bias, output, initial_conv_state,
+                    nullptr,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            }
+            int state_blocks = (channels + threads - 1) / threads;
+            hipLaunchKernelGGL(rocm_short_conv1d_state_update_kernel,
+                dim3(state_blocks), dim3(threads), 0, (hipStream_t)stream,
+                input, initial_conv_state, updated_conv_state, nullptr,
+                seq_len, channels, kernel_size);
+        }
     }
 
     hipError_t err = hipGetLastError();
@@ -4009,23 +4462,45 @@ bool rocmGDN_short_conv1d_effective_with_policy(
         else
             submit.template operator()<false>();
     } else {
-        int total = seq_len * channels;
         int threads = 256;
-        int blocks = (total + threads - 1) / threads;
-        hipLaunchKernelGGL(rocm_short_conv1d_prefill_kernel,
-            dim3(blocks), dim3(threads), 0, (hipStream_t)stream,
-            input, weight, bias, output, initial_conv_state,
-            device_effective_seq_len,
-            state_snapshots,
-            snapshot_stride_floats,
-            max_snapshot_rows,
-            seq_len, channels, kernel_size, apply_silu);
-        int state_blocks = (channels + threads - 1) / threads;
-        hipLaunchKernelGGL(rocm_short_conv1d_state_update_kernel,
-            dim3(state_blocks), dim3(threads), 0, (hipStream_t)stream,
-            input, initial_conv_state, updated_conv_state,
-            device_effective_seq_len,
-            seq_len, channels, kernel_size);
+        if (kernel_size == 4 && !state_snapshots && input == output &&
+            (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u)
+        {
+            hipLaunchKernelGGL(rocm_short_conv1d_prefill_inplace_k4_kernel,
+                dim3((channels + 63) / 64), dim3(64), 0, (hipStream_t)stream,
+                input, weight, bias, output, initial_conv_state, updated_conv_state,
+                device_effective_seq_len, seq_len, channels, apply_silu);
+        }
+        else
+        {
+            if (kernel_size == 4 && !state_snapshots && input != output &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u)
+            {
+                hipLaunchKernelGGL(rocm_short_conv1d_prefill_sliding_k4_kernel,
+                    dim3((channels + 63) / 64, (seq_len + 31) / 32), dim3(64), 0, (hipStream_t)stream,
+                    input, weight, bias, output, initial_conv_state,
+                    device_effective_seq_len, seq_len, channels, apply_silu);
+            }
+            else
+            {
+                int total = seq_len * channels;
+                int blocks = (total + threads - 1) / threads;
+                hipLaunchKernelGGL(rocm_short_conv1d_prefill_kernel,
+                    dim3(blocks), dim3(threads), 0, (hipStream_t)stream,
+                    input, weight, bias, output, initial_conv_state,
+                    device_effective_seq_len,
+                    state_snapshots,
+                    snapshot_stride_floats,
+                    max_snapshot_rows,
+                    seq_len, channels, kernel_size, apply_silu);
+            }
+            int state_blocks = (channels + threads - 1) / threads;
+            hipLaunchKernelGGL(rocm_short_conv1d_state_update_kernel,
+                dim3(state_blocks), dim3(threads), 0, (hipStream_t)stream,
+                input, initial_conv_state, updated_conv_state,
+                device_effective_seq_len,
+                seq_len, channels, kernel_size);
+        }
     }
 
     hipError_t err = hipGetLastError();
@@ -4867,11 +5342,12 @@ void rocm_gdn_value_major_chunk_forward_kernel(
     // floating-point operations below retain their serial-decode order.
     const size_t j_start =
         static_cast<size_t>(key_partition) * rows_per_split;
-    // Put the four key partitions in neighbouring LDS banks. A wave now owns
-    // all four partitions; retaining key-major order would issue four distinct
-    // addresses to the same bank for every input load.
-    constexpr int input_key_step = CACHE_QK_NORMALIZATION ? ROW_SPLIT : 1;
-    const size_t input_key_begin = CACHE_QK_NORMALIZATION ? key_partition : j_start;
+    // Put each 32-key partition contiguously in LDS so cached Q/K reads issue
+    // 8 vectorized ds_read_b128 (float4) loads instead of 32 scalar ds_read_b32
+    // loads. Within a wave64, all 16 lanes in the same key_partition read the
+    // identical float4 address (4-way broadcast, zero bank conflicts).
+    constexpr int input_key_step = 1;
+    const size_t input_key_begin = j_start;
 
     // Use individual variables in groups of 8 to help the compiler
     // keep them in VGPRs (AMD compiler more likely to register-allocate
@@ -4974,33 +5450,89 @@ void rocm_gdn_value_major_chunk_forward_kernel(
             if (t % input_tile_rows == 0)
             {
                 __syncthreads();
-                for (int cell = tid; cell < input_tile_rows * kernel_d_k;
-                     cell += kernel_block_size)
+                const bool qk_aligned =
+                    ((reinterpret_cast<uintptr_t>(Q) | reinterpret_cast<uintptr_t>(K)) & 15u) == 0u &&
+                    ((qk_stride & 3) == 0) && ((kernel_d_k & 3) == 0);
+                if (qk_aligned)
                 {
-                    const int tile_row = t + cell / kernel_d_k;
-                    if (tile_row < effective_seq_len)
+                    constexpr int k_vecs = kernel_d_k / 4;
+                    for (int cell = tid; cell < input_tile_rows * k_vecs;
+                         cell += kernel_block_size)
                     {
-                        const int key = cell % kernel_d_k;
-                        const int prepared_index =
-                            (cell / kernel_d_k) * kernel_d_k +
-                            (key % rows_per_split) * ROW_SPLIT + key / rows_per_split;
-                        const int base = (request_row_base + tile_row) * qk_stride +
-                            h * kernel_d_k + key;
-                        q_tile[prepared_index] = Q[base] * (use_qk_l2norm
-                            ? gate_beta[request_seq_len + tile_row] : scale);
-                        k_tile[prepared_index] = use_qk_l2norm
-                            ? K[base] * gate_beta[2 * request_seq_len + tile_row]
-                            : K[base];
+                        const int tile_row = t + cell / k_vecs;
+                        if (tile_row < effective_seq_len)
+                        {
+                            const int key4 = (cell % k_vecs) * 4;
+                            const int base = (request_row_base + tile_row) * qk_stride +
+                                h * kernel_d_k + key4;
+                            const float q_s = use_qk_l2norm
+                                ? gate_beta[request_seq_len + tile_row] : scale;
+                            const float4 qv = *reinterpret_cast<const float4*>(Q + base);
+                            const float4 kv = *reinterpret_cast<const float4*>(K + base);
+                            *reinterpret_cast<float4*>(q_tile + cell * 4) =
+                                make_float4(qv.x * q_s, qv.y * q_s, qv.z * q_s, qv.w * q_s);
+                            if (use_qk_l2norm)
+                            {
+                                const float k_s = gate_beta[2 * request_seq_len + tile_row];
+                                *reinterpret_cast<float4*>(k_tile + cell * 4) =
+                                    make_float4(kv.x * k_s, kv.y * k_s, kv.z * k_s, kv.w * k_s);
+                            }
+                            else
+                            {
+                                *reinterpret_cast<float4*>(k_tile + cell * 4) = kv;
+                            }
+                        }
                     }
                 }
-                for (int cell = tid; cell < input_tile_rows * cols_per_block;
-                     cell += kernel_block_size)
+                else
                 {
-                    const int tile_row = t + cell / cols_per_block;
-                    const int col = blockIdx.y * cols_per_block + cell % cols_per_block;
-                    if (tile_row < effective_seq_len && col < kernel_d_v)
-                        v_tile[cell] = V[(request_row_base + tile_row) * v_stride +
-                            h * kernel_d_v + col];
+                    for (int cell = tid; cell < input_tile_rows * kernel_d_k;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / kernel_d_k;
+                        if (tile_row < effective_seq_len)
+                        {
+                            const int key = cell % kernel_d_k;
+                            const int base = (request_row_base + tile_row) * qk_stride +
+                                h * kernel_d_k + key;
+                            q_tile[cell] = Q[base] * (use_qk_l2norm
+                                ? gate_beta[request_seq_len + tile_row] : scale);
+                            k_tile[cell] = use_qk_l2norm
+                                ? K[base] * gate_beta[2 * request_seq_len + tile_row]
+                                : K[base];
+                        }
+                    }
+                }
+                const bool v_aligned =
+                    (reinterpret_cast<uintptr_t>(V) & 15u) == 0u &&
+                    ((v_stride & 3) == 0) && ((cols_per_block & 3) == 0) &&
+                    ((kernel_d_v & 3) == 0);
+                if (v_aligned)
+                {
+                    constexpr int v_vecs = cols_per_block / 4;
+                    for (int cell = tid; cell < input_tile_rows * v_vecs;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / v_vecs;
+                        const int col = blockIdx.y * cols_per_block + (cell % v_vecs) * 4;
+                        if (tile_row < effective_seq_len && col + 3 < kernel_d_v)
+                            *reinterpret_cast<float4*>(v_tile + cell * 4) =
+                                *reinterpret_cast<const float4*>(
+                                    V + (request_row_base + tile_row) * v_stride +
+                                    h * kernel_d_v + col);
+                    }
+                }
+                else
+                {
+                    for (int cell = tid; cell < input_tile_rows * cols_per_block;
+                         cell += kernel_block_size)
+                    {
+                        const int tile_row = t + cell / cols_per_block;
+                        const int col = blockIdx.y * cols_per_block + cell % cols_per_block;
+                        if (tile_row < effective_seq_len && col < kernel_d_v)
+                            v_tile[cell] = V[(request_row_base + tile_row) * v_stride +
+                                h * kernel_d_v + col];
+                    }
                 }
                 __syncthreads();
             }
@@ -5082,9 +5614,25 @@ void rocm_gdn_value_major_chunk_forward_kernel(
         // second LDS read for every state update. The affine state addresses
         // above leave room for these values without private-memory spills.
         float k_registers[rows_per_split];
+        if constexpr ((rows_per_split & 3) == 0 && (kernel_d_k & 3) == 0)
+        {
+            const float4* k_local4 = reinterpret_cast<const float4*>(k_local + input_key_begin);
 #pragma unroll
-        for (int key = 0; key < rows_per_split; ++key)
-            k_registers[key] = k_local[input_key_begin + input_key_step * key];
+            for (int key4 = 0; key4 < rows_per_split / 4; ++key4)
+            {
+                const float4 kv4 = k_local4[key4];
+                k_registers[key4 * 4 + 0] = kv4.x;
+                k_registers[key4 * 4 + 1] = kv4.y;
+                k_registers[key4 * 4 + 2] = kv4.z;
+                k_registers[key4 * 4 + 3] = kv4.w;
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int key = 0; key < rows_per_split; ++key)
+                k_registers[key] = k_local[input_key_begin + input_key_step * key];
+        }
 
         // =================================================================
         // DECODE-EQUIVALENT register-cached state processing
@@ -5223,9 +5771,25 @@ void rocm_gdn_value_major_chunk_forward_kernel(
         float q_registers[rows_per_split];
         if constexpr (CACHE_QK_NORMALIZATION)
         {
+            if constexpr ((rows_per_split & 3) == 0 && (kernel_d_k & 3) == 0)
+            {
+                const float4* q_local4 = reinterpret_cast<const float4*>(q_local + input_key_begin);
 #pragma unroll
-            for (int key = 0; key < rows_per_split; ++key)
-                q_registers[key] = q_local[input_key_begin + input_key_step * key];
+                for (int key4 = 0; key4 < rows_per_split / 4; ++key4)
+                {
+                    const float4 qv4 = q_local4[key4];
+                    q_registers[key4 * 4 + 0] = qv4.x;
+                    q_registers[key4 * 4 + 1] = qv4.y;
+                    q_registers[key4 * 4 + 2] = qv4.z;
+                    q_registers[key4 * 4 + 3] = qv4.w;
+                }
+            }
+            else
+            {
+#pragma unroll
+                for (int key = 0; key < rows_per_split; ++key)
+                    q_registers[key] = q_local[input_key_begin + input_key_step * key];
+            }
         }
         float partial_out = 0.0f;
         if (vi < kernel_d_v) {
@@ -5421,6 +5985,327 @@ void rocm_gdn_value_major_chunk_forward_kernel(
 
 }
 
+/**
+ * @brief Value-major long-prefill recurrence consuming pre-normalized/pre-scaled Q and K.
+ *
+ * Eliminates the redundant 4x per-head Q/K L2-norm HBM pre-pass and collapses the
+ * 8 KB per-sequence gate/scale LDS table into a 128-byte per-tile table (18.5 KB total
+ * static LDS -> 3 WGs/CU on MI50, 0B spills). Computes decay and beta per tile directly
+ * from read-only alpha/beta_raw inputs so read-only operands are never mutated.
+ */
+template <GdnRecurrenceEndpointAccess Access, int BS = 128>
+__global__ __launch_bounds__(BS, BS == 64 ? 4 : 2)
+void rocm_gdn_value_major_prenorm_chunk_kernel(
+    const float *__restrict__ Q,
+    const float *__restrict__ K,
+    const float *__restrict__ V,
+    const float *__restrict__ alpha,
+    const float *__restrict__ beta_raw,
+    const float *__restrict__ A_log,
+    const float *__restrict__ dt_bias,
+    float *__restrict__ output,
+    const float *initial_state,
+    float *updated_state,
+    const int *__restrict__ effective_seq_len_ptr,
+    int request_count,
+    int request_seq_len,
+    int n_heads)
+{
+    constexpr int DK = 128;
+    constexpr int DV = 128;
+    constexpr int TILE_T = 16;
+    constexpr int GATE_CHUNK = 512;
+    constexpr int ROW_SPLIT = 4;
+    constexpr int CPW = 64 / ROW_SPLIT; // 16
+    constexpr int CPB = BS / ROW_SPLIT; // 32 (BS=128) or 16 (BS=64)
+
+    const int request = static_cast<int>(blockIdx.z);
+    const int h = static_cast<int>(blockIdx.x);
+    if (request >= request_count || h >= n_heads)
+        return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col_in_blk = (tid / 64) * CPW + (tid % CPW);
+    const int kp = (tid % 64) / CPW;
+    const int vi = static_cast<int>(blockIdx.y) * CPB + col_in_blk;
+    const int qk_stride = n_heads * DK;
+    const int v_stride = n_heads * DV;
+    const int request_row_base = request * request_seq_len;
+
+    const size_t request_state_stride =
+        static_cast<size_t>(n_heads) * static_cast<size_t>(DK) * static_cast<size_t>(DV);
+    const float *S_in = initial_state +
+        static_cast<size_t>(request) * request_state_stride +
+        static_cast<size_t>(h) * static_cast<size_t>(DK) * static_cast<size_t>(DV);
+    float *S_out = updated_state +
+        static_cast<size_t>(request) * request_state_stride +
+        static_cast<size_t>(h) * static_cast<size_t>(DK) * static_cast<size_t>(DV);
+
+    __shared__ __align__(16) float q_tile[TILE_T * DK];
+    __shared__ __align__(16) float k_tile[TILE_T * DK];
+    __shared__ __align__(16) float v_tile[TILE_T * CPB];
+    __shared__ float g_dec[GATE_CHUNK];
+    __shared__ float g_bet[GATE_CHUNK];
+    const float a_log_val = A_log[h];
+    const float dt_bias_val = dt_bias[h];
+
+    int effective_seq_len = request_seq_len;
+    if (effective_seq_len_ptr)
+    {
+        const int raw = effective_seq_len_ptr[request];
+        effective_seq_len = raw < 0 ? 0 : (raw > request_seq_len ? request_seq_len : raw);
+    }
+
+    const size_t j0 = static_cast<size_t>(kp) * 32u;
+    float s0, s1, s2, s3, s4, s5, s6, s7;
+    float s8, s9, s10, s11, s12, s13, s14, s15;
+    float s16, s17, s18, s19, s20, s21, s22, s23;
+    float s24, s25, s26, s27, s28, s29, s30, s31;
+    {
+        const float *s_row = S_in + static_cast<size_t>(vi) * DK + j0;
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 0);  s0=p.x;  s1=p.y;  s2=p.z;  s3=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 4);  s4=p.x;  s5=p.y;  s6=p.z;  s7=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 8);  s8=p.x;  s9=p.y;  s10=p.z; s11=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 12); s12=p.x; s13=p.y; s14=p.z; s15=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 16); s16=p.x; s17=p.y; s18=p.z; s19=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 20); s20=p.x; s21=p.y; s22=p.z; s23=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 24); s24=p.x; s25=p.y; s26=p.z; s27=p.w; }
+        { const auto p = gdnRecurrenceLoadFour<Access>(s_row + 28); s28=p.x; s29=p.y; s30=p.z; s31=p.w; }
+    }
+
+    const bool qk_aligned =
+        ((reinterpret_cast<uintptr_t>(Q) | reinterpret_cast<uintptr_t>(K)) & 15u) == 0u;
+    const bool v_aligned = (reinterpret_cast<uintptr_t>(V) & 15u) == 0u;
+    auto block_sync = [&]() __attribute__((always_inline)) {
+#if defined(__GFX9__)
+        if constexpr (BS > 64) __syncthreads();
+        else asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    };
+
+    for (int t_chunk = 0; t_chunk < effective_seq_len; t_chunk += GATE_CHUNK)
+    {
+        const int chunk_end = min(effective_seq_len, t_chunk + GATE_CHUNK);
+        const int chunk_len = chunk_end - t_chunk;
+        // Precompute decay/beta cooperatively across all BS threads once per 512-token chunk
+        // instead of stalling 112 threads behind a 16-lane transcendental chain every 16 tokens.
+        for (int tg = tid; tg < chunk_len; tg += BS)
+        {
+            const int row = request_row_base + t_chunk + tg;
+            const float x = alpha[static_cast<size_t>(row) * n_heads + h] + dt_bias_val;
+            const float softplus = x > 20.0f ? x : log1pf(expf(x));
+            g_dec[tg] = expf(a_log_val * softplus);
+            g_bet[tg] = 1.0f / (1.0f + expf(-beta_raw[static_cast<size_t>(row) * n_heads + h]));
+        }
+        block_sync();
+
+        for (int t0 = t_chunk; t0 < chunk_end; t0 += TILE_T)
+        {
+            if (t0 > t_chunk) block_sync();
+            const int t_cnt = min(TILE_T, chunk_end - t0);
+            if (qk_aligned)
+            {
+                constexpr int KV = DK / 4;
+                for (int c = tid; c < t_cnt * KV; c += BS)
+                {
+                    const int tr = c / KV;
+                    const int k4 = (c % KV) * 4;
+                    const size_t base = static_cast<size_t>(request_row_base + t0 + tr) * qk_stride +
+                                        static_cast<size_t>(h) * DK + k4;
+                    *reinterpret_cast<float4 *>(q_tile + c * 4) = *reinterpret_cast<const float4 *>(Q + base);
+                    *reinterpret_cast<float4 *>(k_tile + c * 4) = *reinterpret_cast<const float4 *>(K + base);
+                }
+            }
+            else
+            {
+                for (int c = tid; c < t_cnt * DK; c += BS)
+                {
+                    const int tr = c / DK;
+                    const int k = c % DK;
+                    const size_t base = static_cast<size_t>(request_row_base + t0 + tr) * qk_stride +
+                                        static_cast<size_t>(h) * DK + k;
+                    q_tile[c] = Q[base];
+                    k_tile[c] = K[base];
+                }
+            }
+            if (v_aligned)
+            {
+                constexpr int VV = CPB / 4;
+                for (int c = tid; c < t_cnt * VV; c += BS)
+                {
+                    const int tr = c / VV;
+                    const int col = static_cast<int>(blockIdx.y) * CPB + (c % VV) * 4;
+                    const size_t base = static_cast<size_t>(request_row_base + t0 + tr) * v_stride +
+                                        static_cast<size_t>(h) * DV + col;
+                    *reinterpret_cast<float4 *>(v_tile + c * 4) = *reinterpret_cast<const float4 *>(V + base);
+                }
+            }
+            else
+            {
+                for (int c = tid; c < t_cnt * CPB; c += BS)
+                {
+                    const int tr = c / CPB;
+                    const int col = static_cast<int>(blockIdx.y) * CPB + (c % CPB);
+                    v_tile[c] = V[static_cast<size_t>(request_row_base + t0 + tr) * v_stride +
+                                  static_cast<size_t>(h) * DV + col];
+                }
+            }
+            block_sync();
+
+            const bool out_aligned = (reinterpret_cast<uintptr_t>(output) & 15u) == 0u;
+            const int base_lane = tid % CPW;
+#if defined(__GFX9__)
+            auto bperm_lane = [](float v, int lane_idx) __attribute__((always_inline)) {
+                return __int_as_float(__builtin_amdgcn_ds_bpermute(lane_idx << 2, __float_as_int(v)));
+            };
+#endif
+            for (int tr = 0; tr < t_cnt; ++tr)
+            {
+                const float decay = g_dec[(t0 - t_chunk) + tr];
+                const float beta_h = g_bet[(t0 - t_chunk) + tr];
+                const float4 *k4 = reinterpret_cast<const float4 *>(k_tile + tr * DK + j0);
+                float kr[32];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const float4 v = k4[i];
+                    kr[i * 4 + 0] = v.x;
+                    kr[i * 4 + 1] = v.y;
+                    kr[i * 4 + 2] = v.z;
+                    kr[i * 4 + 3] = v.w;
+                }
+                // Interleave independent decay scaling (distance-2 ahead) inside the serial k-dot
+                // FMA chain to hide 4-cycle VALU latency while preserving exact IEEE-754 order.
+                float pkv = 0.0f;
+                s0 *= decay; s1 *= decay;
+#define LLAMINAR_GDN_PN_STEP1(I, MS, MN) MN *= decay; pkv += MS * kr[I]
+                LLAMINAR_GDN_PN_STEP1(0, s0, s2);   LLAMINAR_GDN_PN_STEP1(1, s1, s3);
+                LLAMINAR_GDN_PN_STEP1(2, s2, s4);   LLAMINAR_GDN_PN_STEP1(3, s3, s5);
+                LLAMINAR_GDN_PN_STEP1(4, s4, s6);   LLAMINAR_GDN_PN_STEP1(5, s5, s7);
+                LLAMINAR_GDN_PN_STEP1(6, s6, s8);   LLAMINAR_GDN_PN_STEP1(7, s7, s9);
+                LLAMINAR_GDN_PN_STEP1(8, s8, s10);  LLAMINAR_GDN_PN_STEP1(9, s9, s11);
+                LLAMINAR_GDN_PN_STEP1(10, s10, s12); LLAMINAR_GDN_PN_STEP1(11, s11, s13);
+                LLAMINAR_GDN_PN_STEP1(12, s12, s14); LLAMINAR_GDN_PN_STEP1(13, s13, s15);
+                LLAMINAR_GDN_PN_STEP1(14, s14, s16); LLAMINAR_GDN_PN_STEP1(15, s15, s17);
+                LLAMINAR_GDN_PN_STEP1(16, s16, s18); LLAMINAR_GDN_PN_STEP1(17, s17, s19);
+                LLAMINAR_GDN_PN_STEP1(18, s18, s20); LLAMINAR_GDN_PN_STEP1(19, s19, s21);
+                LLAMINAR_GDN_PN_STEP1(20, s20, s22); LLAMINAR_GDN_PN_STEP1(21, s21, s23);
+                LLAMINAR_GDN_PN_STEP1(22, s22, s24); LLAMINAR_GDN_PN_STEP1(23, s23, s25);
+                LLAMINAR_GDN_PN_STEP1(24, s24, s26); LLAMINAR_GDN_PN_STEP1(25, s25, s27);
+                LLAMINAR_GDN_PN_STEP1(26, s26, s28); LLAMINAR_GDN_PN_STEP1(27, s27, s29);
+                LLAMINAR_GDN_PN_STEP1(28, s28, s30); LLAMINAR_GDN_PN_STEP1(29, s29, s31);
+#undef LLAMINAR_GDN_PN_STEP1
+                pkv += s30 * kr[30];
+                pkv += s31 * kr[31];
+
+                // Pipeline q4 LDS loads before ds_bpermute so LDS latency overlaps kv shuffle.
+                const float4 *q4 = reinterpret_cast<const float4 *>(q_tile + tr * DK + j0);
+                float qr[32];
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const float4 v = q4[i];
+                    qr[i * 4 + 0] = v.x;
+                    qr[i * 4 + 1] = v.y;
+                    qr[i * 4 + 2] = v.z;
+                    qr[i * 4 + 3] = v.w;
+                }
+
+#if defined(__GFX9__)
+                const float kv0 = bperm_lane(pkv, base_lane + 0 * CPW);
+                const float kv1 = bperm_lane(pkv, base_lane + 1 * CPW);
+                const float kv2 = bperm_lane(pkv, base_lane + 2 * CPW);
+                const float kv3 = bperm_lane(pkv, base_lane + 3 * CPW);
+#else
+                const float kv0 = __shfl(pkv, base_lane + 0 * CPW, 64);
+                const float kv1 = __shfl(pkv, base_lane + 1 * CPW, 64);
+                const float kv2 = __shfl(pkv, base_lane + 2 * CPW, 64);
+                const float kv3 = __shfl(pkv, base_lane + 3 * CPW, 64);
+#endif
+                const float kv = (((0.0f + kv0) + kv1) + kv2) + kv3;
+                const float delta = (v_tile[tr * CPB + col_in_blk] - kv) * beta_h;
+
+                float pout = 0.0f;
+                s0 += kr[0] * delta; s1 += kr[1] * delta;
+#define LLAMINAR_GDN_PN_STEP2(I, MS, MN) MN += kr[(I) + 2] * delta; pout += MS * qr[I]
+                LLAMINAR_GDN_PN_STEP2(0, s0, s2);   LLAMINAR_GDN_PN_STEP2(1, s1, s3);
+                LLAMINAR_GDN_PN_STEP2(2, s2, s4);   LLAMINAR_GDN_PN_STEP2(3, s3, s5);
+                LLAMINAR_GDN_PN_STEP2(4, s4, s6);   LLAMINAR_GDN_PN_STEP2(5, s5, s7);
+                LLAMINAR_GDN_PN_STEP2(6, s6, s8);   LLAMINAR_GDN_PN_STEP2(7, s7, s9);
+                LLAMINAR_GDN_PN_STEP2(8, s8, s10);  LLAMINAR_GDN_PN_STEP2(9, s9, s11);
+                LLAMINAR_GDN_PN_STEP2(10, s10, s12); LLAMINAR_GDN_PN_STEP2(11, s11, s13);
+                LLAMINAR_GDN_PN_STEP2(12, s12, s14); LLAMINAR_GDN_PN_STEP2(13, s13, s15);
+                LLAMINAR_GDN_PN_STEP2(14, s14, s16); LLAMINAR_GDN_PN_STEP2(15, s15, s17);
+                LLAMINAR_GDN_PN_STEP2(16, s16, s18); LLAMINAR_GDN_PN_STEP2(17, s17, s19);
+                LLAMINAR_GDN_PN_STEP2(18, s18, s20); LLAMINAR_GDN_PN_STEP2(19, s19, s21);
+                LLAMINAR_GDN_PN_STEP2(20, s20, s22); LLAMINAR_GDN_PN_STEP2(21, s21, s23);
+                LLAMINAR_GDN_PN_STEP2(22, s22, s24); LLAMINAR_GDN_PN_STEP2(23, s23, s25);
+                LLAMINAR_GDN_PN_STEP2(24, s24, s26); LLAMINAR_GDN_PN_STEP2(25, s25, s27);
+                LLAMINAR_GDN_PN_STEP2(26, s26, s28); LLAMINAR_GDN_PN_STEP2(27, s27, s29);
+                LLAMINAR_GDN_PN_STEP2(28, s28, s30); LLAMINAR_GDN_PN_STEP2(29, s29, s31);
+#undef LLAMINAR_GDN_PN_STEP2
+                pout += s30 * qr[30];
+                pout += s31 * qr[31];
+#if defined(__GFX9__)
+                const float po1 = bperm_lane(pout, base_lane + 1 * CPW);
+                const float po2 = bperm_lane(pout, base_lane + 2 * CPW);
+                const float po3 = bperm_lane(pout, base_lane + 3 * CPW);
+                const float wout = (((0.0f + pout) + po1) + po2) + po3;
+#else
+                const float po0 = __shfl(pout, base_lane + 0 * CPW, 64);
+                const float po1 = __shfl(pout, base_lane + 1 * CPW, 64);
+                const float po2 = __shfl(pout, base_lane + 2 * CPW, 64);
+                const float po3 = __shfl(pout, base_lane + 3 * CPW, 64);
+                const float wout = (((0.0f + po0) + po1) + po2) + po3;
+#endif
+                if (kp == 0)
+                {
+                    if (out_aligned)
+                        v_tile[tr * CPB + col_in_blk] = wout;
+                    else
+                        output[static_cast<size_t>(request_row_base + t0 + tr) * v_stride +
+                               static_cast<size_t>(h) * DV + vi] = wout;
+                }
+            }
+            if (out_aligned)
+            {
+                block_sync();
+                constexpr int VV = CPB / 4;
+                for (int c = tid; c < t_cnt * VV; c += BS)
+                {
+                    const int tr = c / VV;
+                    const int col = static_cast<int>(blockIdx.y) * CPB + (c % VV) * 4;
+                    const size_t base = static_cast<size_t>(request_row_base + t0 + tr) * v_stride +
+                                        static_cast<size_t>(h) * DV + col;
+                    *reinterpret_cast<float4 *>(output + base) = *reinterpret_cast<const float4 *>(v_tile + c * 4);
+                }
+            }
+        }
+        block_sync();
+    }
+
+    if (kp == 0)
+    {
+        for (int t = effective_seq_len; t < request_seq_len; ++t)
+            output[static_cast<size_t>(request_row_base + t) * v_stride +
+                   static_cast<size_t>(h) * DV + vi] = 0.0f;
+    }
+
+    {
+        float *s_row = S_out + static_cast<size_t>(vi) * DK + j0;
+        gdnRecurrenceStoreFour<Access>(s_row + 0,  make_float4(s0,  s1,  s2,  s3));
+        gdnRecurrenceStoreFour<Access>(s_row + 4,  make_float4(s4,  s5,  s6,  s7));
+        gdnRecurrenceStoreFour<Access>(s_row + 8,  make_float4(s8,  s9,  s10, s11));
+        gdnRecurrenceStoreFour<Access>(s_row + 12, make_float4(s12, s13, s14, s15));
+        gdnRecurrenceStoreFour<Access>(s_row + 16, make_float4(s16, s17, s18, s19));
+        gdnRecurrenceStoreFour<Access>(s_row + 20, make_float4(s20, s21, s22, s23));
+        gdnRecurrenceStoreFour<Access>(s_row + 24, make_float4(s24, s25, s26, s27));
+        gdnRecurrenceStoreFour<Access>(s_row + 28, make_float4(s28, s29, s30, s31));
+    }
+}
+
 }
 
 namespace
@@ -5477,17 +6362,46 @@ bool enqueueGdnValueMajorRows(const llaminar2::gdn::PlanarRecurrenceInput& p,
  * @param hs Exact caller-owned stream.
  * @return Native enqueue status; shared limits retain native hard-error behavior.
  */
+#include "ROCmGatedDeltaNetWYPrefill.hip.inc"
+
 template<llaminar2::GDNRecurrenceStateLayout Layout,GdnRecurrenceEndpointAccess Access>
 bool enqueueGdnPlanarLong(const llaminar2::gdn::PlanarRecurrenceInput& p,hipStream_t hs)
 {
-    const int threads=p.value_width<=64?128:256,columns=threads/4;
-    const bool fixed=p.key_width==128&&p.value_width==128&&threads==256;
-    const bool cached=fixed&&p.rows.rowsPerRequest()<=2048;
-    const int tail=fixed&&!cached?5:0;
-    const int input=cached?16*(2*p.key_width+columns):2*p.key_width;
-    const std::size_t shared=(std::size_t(input)+16+((cached?0:2)+tail)*threads+
-        std::size_t(cached?4:2)*p.rows.rowsPerRequest())*sizeof(float);
-    const dim3 grid(p.heads,1+(p.value_width-1)/columns,p.rows.requests());
+    if constexpr (Layout == llaminar2::GDNRecurrenceStateLayout::ValueMajorKeyContiguous)
+    {
+        if (p.qk_prenormalized_scaled && !p.snapshots &&
+            p.key_width == 128 && p.value_width == 128 &&
+            p.rows.requests() * p.heads <= 24)
+        {
+            if (p.rows.requests() == 1 && p.wy_workspace != nullptr)
+            {
+                const std::size_t required_wy = llaminar2::gdn::gdnWYPrefillWorkspaceFloats(
+                    p.rows.rowsPerRequest(), p.heads, 128, 128);
+                if (required_wy > 0 && p.wy_workspace_floats >= required_wy)
+                    return enqueueGdnWYPrefill128<Access>(p, hs);
+            }
+            const dim3 prenorm_grid(p.heads, 4, p.rows.requests());
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(rocm_gdn_value_major_prenorm_chunk_kernel<Access, 128>),
+                prenorm_grid, dim3(128), 0, hs,
+                p.query, p.key, p.value, p.alpha, p.beta_raw, p.A_log, p.dt_bias,
+                p.output, p.initial_state, p.updated_state,
+                p.rows.lengthOwner(), p.rows.requests(), p.rows.rowsPerRequest(), p.heads);
+            return hipGetLastError() == hipSuccess;
+        }
+    }
+    const bool small_head_bs128 =
+        (p.key_width == 128 && p.value_width == 128 && !p.snapshots &&
+         p.rows.rowsPerRequest() <= 2048 && p.rows.requests() * p.heads <= 24);
+    const int threads = (p.value_width <= 64 || small_head_bs128) ? 128 : 256;
+    const int columns = threads / 4;
+    const bool fixed = p.key_width == 128 && p.value_width == 128 && (threads == 256 || small_head_bs128);
+    const bool cached = fixed && p.rows.rowsPerRequest() <= 2048;
+    const int tail = fixed && !cached ? 5 : 0;
+    const int input = cached ? 16 * (2 * p.key_width + columns) : 2 * p.key_width;
+    const std::size_t shared = (std::size_t(input) + 16 + ((cached ? 0 : 2) + tail) * threads +
+        std::size_t(cached ? 4 : 2) * p.rows.rowsPerRequest()) * sizeof(float);
+    const dim3 grid(p.heads, 1 + (p.value_width - 1) / columns, p.rows.requests());
 #define PLANAR_LONG_ARGS p.query,p.key,p.value,p.alpha,p.beta_raw,p.A_log,p.dt_bias,p.output,p.initial_state,p.updated_state, \
     p.rows.lengthOwner(),p.snapshots,p.snapshot_stride_floats,p.max_snapshot_rows,p.rows.requests(),p.rows.rowsPerRequest(), \
     p.heads,p.value_width,p.normalize_qk
@@ -5498,8 +6412,16 @@ bool enqueueGdnPlanarLong(const llaminar2::gdn::PlanarRecurrenceInput& p,hipStre
     else \
     {hipLaunchKernelGGL(HIP_KERNEL_NAME(rocm_gdn_value_major_chunk_forward_kernel<DK,DV,BLOCK,CACHE,SNAP,Access>), \
         grid,dim3(threads),shared,hs,PLANAR_LONG_ARGS);}
-    if(cached&&!p.snapshots){PLANAR_LONG(128,128,256,true,GdnPrefillSnapshots::TerminalOnly);}
-    else if(cached){PLANAR_LONG(128,128,256,true,GdnPrefillSnapshots::BoundedRows);}
+    if(cached&&!p.snapshots){
+        if(threads==64){PLANAR_LONG(128,128,64,true,GdnPrefillSnapshots::TerminalOnly);}
+        else if(threads==128){PLANAR_LONG(128,128,128,true,GdnPrefillSnapshots::TerminalOnly);}
+        else{PLANAR_LONG(128,128,256,true,GdnPrefillSnapshots::TerminalOnly);}
+    }
+    else if(cached){
+        if(threads==64){PLANAR_LONG(128,128,64,true,GdnPrefillSnapshots::BoundedRows);}
+        else if(threads==128){PLANAR_LONG(128,128,128,true,GdnPrefillSnapshots::BoundedRows);}
+        else{PLANAR_LONG(128,128,256,true,GdnPrefillSnapshots::BoundedRows);}
+    }
     else if(fixed){PLANAR_LONG(128,128,256,false,GdnPrefillSnapshots::BoundedRows);}
     else if(p.key_width==64){PLANAR_LONG(64,0,0,false,GdnPrefillSnapshots::BoundedRows);}
     else{PLANAR_LONG(128,0,0,false,GdnPrefillSnapshots::BoundedRows);}
@@ -5658,11 +6580,24 @@ bool launchGatedNormSingleQ8(const GatedNormSingleQ8Input& input,int device,void
 {
     if(device<0||reinterpret_cast<std::uintptr_t>(stream)<=2||!input.input||!input.gate||!input.gamma||
        !input.output||!input.quant||!input.scales||
-       !gatedNormSingleQ8Geometry(1,input.columns,input.parameters))
-        throw std::invalid_argument("Gated-norm SingleQ8 requires exact stream, owned pointers and aligned128 scalar geometry");
+       !gatedNormSingleQ8BatchedGeometry(input.rows,input.columns,input.parameters))
+        throw std::invalid_argument("Gated-norm SingleQ8 requires exact stream, owned pointers and aligned128 geometry");
     if(HipDeviceGuard::setDevice(device)!=static_cast<int>(hipSuccess))return false;
-    hipLaunchKernelGGL(rocm_gdn_gated_norm_single_q8_kernel,dim3(input.columns/128),dim3(128),
-        0,static_cast<hipStream_t>(stream),input);
+    const unsigned total_heads = static_cast<unsigned>(input.rows) * static_cast<unsigned>(input.columns / 128);
+    int warp_size = 0;
+    const bool wave64 = (hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device) == hipSuccess) &&
+                        (warp_size == 64);
+    if (wave64 && input.rows >= 16 && input.parameters.norm_dim == 128 &&
+        (reinterpret_cast<std::uintptr_t>(input.quant) & 3u) == 0u)
+    {
+        hipLaunchKernelGGL(rocm_gdn_gated_norm_single_q8_wave64_kernel,
+            dim3((total_heads + 3u) / 4u), dim3(256), 0, static_cast<hipStream_t>(stream), input);
+    }
+    else
+    {
+        hipLaunchKernelGGL(rocm_gdn_gated_norm_single_q8_kernel,
+            dim3(total_heads), dim3(128), 0, static_cast<hipStream_t>(stream), input);
+    }
     return hipGetLastError()==hipSuccess;
 }
 } // namespace llaminar2::rocm

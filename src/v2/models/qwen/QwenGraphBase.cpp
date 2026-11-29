@@ -3872,6 +3872,8 @@ namespace llaminar2
                     force_decode_equivalent_ffn_verifier_prefill,
                 .verifier_row_range = projectionVerifierRows(
                     device, seq_len, batch_size, sequence_lengths_device),
+                .prefill_live_rows = (!force_decode_equivalent_ffn_verifier_prefill && total_tokens > 1)
+                    ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                 .prepared_ref = preparedRefForGraphWeight(down_proj_binding, device),
                 .prepared_store = prepared_weight_store_};
 
@@ -5429,6 +5431,8 @@ namespace llaminar2
                           .c_buffer_id = buffers.idFor(BufferId::ATTN_PROJ),
                           .force_decode_equivalent_verifier_prefill = force_decode_equivalent_wo_verifier_prefill,
                           .verifier_row_range = verifier_rows,
+                          .prefill_live_rows = (!verifier_rows && !force_decode_equivalent_wo_verifier_prefill && total_tokens > 1)
+                              ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                           .prepared_ref = preparedRefForGraphWeight(wo_binding, device),
                           .prepared_store = prepared_weight_store_,
                           .quantized_operand_precision = activation_precision,

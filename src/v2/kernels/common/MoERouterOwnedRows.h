@@ -44,6 +44,8 @@ namespace llaminar2
         std::int8_t *hidden_q8 = nullptr; ///< Full-row side product, never a partial publication.
         float *hidden_scales = nullptr;
         float *logits = nullptr; ///< Compact local rows, same expert order and FP32 bits.
+        float *logits_partials = nullptr; ///< Optional split-K partials scratch for FP16 prefill router.
+        std::size_t logits_partials_floats = 0; ///< Capacity of @p logits_partials in FP32 elements.
         MoERouterSelectedRoute *selected = nullptr; ///< Compact pairs in original top-k order.
         std::uint64_t *selected_bytes = nullptr; ///< Canonical local collective extent, written even when empty.
 
