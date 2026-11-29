@@ -79,7 +79,7 @@ add_v2_test(V2_Integration_MoEOwnedSharedBackingNativeStartup
         --helper $<TARGET_FILE:llaminar_mpi_session> --probe $<TARGET_FILE:v2_moe_owned_shared_startup_probe>
         --mpirun ${MPIEXEC_EXECUTABLE}
     LABELS "V2;Integration;ProductionTestPreflight;CPU;MoE;MPI;SharedMemory;Lifecycle;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 240 ENVIRONMENT "${_owned_shared_cpu_env}")
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120 ENVIRONMENT "${_owned_shared_cpu_env}")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MPIOwnedSharedFileIdentity V2_Integration_MoEOwnedSharedBackingStartupReplay
     V2_Integration_MoEOwnedSharedRankBatchStartup V2_Integration_MPIOwnedSharedBorrow
