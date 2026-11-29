@@ -59,6 +59,8 @@ public:
         bool needs_feed = false;          ///< last_token is not yet in KV.
         bool has_logits = false;          ///< Decision row holds next logits.
         int grant = 0;                    ///< Paced tokens still allowed.
+        bool paced = false;               ///< Original pacing law (R56: restored exactly).
+        std::vector<int32_t> stop_tokens; ///< Original stop tokens (R56: restored exactly).
         std::vector<int32_t> forced;      ///< Tokens committed instead of sampling.
         bool cancelled = false;
         int cached_prompt_tokens = 0;     ///< Restored prefix-cache tokens.
@@ -155,7 +157,8 @@ private:
         const std::vector<int32_t> &sampler_history = {},
         const std::vector<std::byte> &kv_payload = {},
         const Sampler::State *sampler_state = nullptr,
-        std::string *error = nullptr);
+        std::string *error = nullptr,
+        bool paced = false, const std::vector<int32_t> &stop_tokens = {});
 
     /** @brief Consume the single-use seal (session on successful restore). */
     void consume() noexcept { used_ = true; }

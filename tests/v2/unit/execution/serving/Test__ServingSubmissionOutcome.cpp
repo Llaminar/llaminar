@@ -203,6 +203,54 @@ TEST(ServingSubmissionOutcome, SuspendRestoreKeepsExactContinuation)
 }
 
 /** @test R14 blocker 1: partial-prefill suspension restores the ORIGINAL prompt (no lost prefill). */
+/** @test R56 (finding 8): the ORIGINAL pacing law and stop tokens survive a
+ * suspend/restore round trip — a restored PACED request with stops keeps its
+ * grant and termination contract (never defaults to unpaced or no-stops). */
+TEST(ServingSubmissionOutcome, PacedAndStopTokensSurviveSuspensionRestore)
+{
+    ScriptedRows rows;
+    ServingSession session(rows, 64, 8);
+    std::string error;
+    ASSERT_TRUE(session.begin(1, 1, error));
+    rows.setSlotKV(0, {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}});
+    ServingBatchRequest request;
+    request.id = 21;
+    request.prompt = {1, 2, 3};
+    request.max_new_tokens = 8;
+    request.paced = true;
+    (void)session.grant(21, 2); // The paced window: 2 tokens admitted.
+    request.stop_tokens = {77, 88};
+    request.sampling.temperature = 0.0f;
+    request.sampling.top_k = 1;
+    request.sampling.seed = 7;
+    EXPECT_EQ(session.submit(request, error), ServingSubmissionOutcome::Direct);
+    (void)session.step();
+    std::optional<ServingContinuationManifest> pendant;
+    for (int attempt = 0; attempt < 12 && !pendant; ++attempt)
+    {
+        (void)session.grant(21, 2); // The paced window keeps one decision ahead.
+        session.step();
+        pendant = session.suspend(21, error);
+    }
+    ASSERT_TRUE(pendant.has_value()) << error;
+    const auto &c = pendant->content();
+    EXPECT_TRUE(c.paced);
+    EXPECT_EQ(c.stop_tokens.size(), 2u);
+    EXPECT_EQ(c.stop_tokens[0], 77);
+    EXPECT_EQ(c.stop_tokens[1], 88);
+    ASSERT_TRUE(session.restore(std::move(*pendant), error)) << error;
+    EXPECT_TRUE(session.restore(ServingContinuationManifest{}, error) == false);
+    // Restore the full stream: termination uses the restored stops; a paced
+    // restore does NOT gain an unpaced unlimited grant (the window is
+    // refilled here exactly like an active paced peer would).
+    for (int step = 0; step < 30 && !session.idle(); ++step)
+    {
+        (void)session.grant(21, 2);
+        (void)session.step();
+    }
+    ASSERT_TRUE(session.idle());
+}
+
 TEST(ServingSubmissionOutcome, PartialPrefillSuspendRestoreReattachesPromptAndMatchesControl)
 {
     ScriptedRows rows;

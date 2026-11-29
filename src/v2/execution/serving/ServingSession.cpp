@@ -723,7 +723,8 @@ namespace llaminar2
                 row.prefix_admission.supported,
                 row.prefix_admission.block_size,
                 row.prefix_admission.fingerprint_key,
-                row.sampler_decisions, *kv, &row.sampler_state, &error))
+                row.sampler_decisions, *kv, &row.sampler_state, &error,
+                row.request.paced, row.request.stop_tokens))
             return std::nullopt;
         // Retire the slot: reset the executor row and release the resident
         // record (the request keeps its original S record/response lease
@@ -828,6 +829,11 @@ namespace llaminar2
         // partial-prefill suspension would restore with an empty prompt and
         // silently lose the remaining prompt tokens.
         row.request.prompt = content.prompt;
+        // R56 (finding 8): the ORIGINAL pacing law and stop tokens travel in
+        // the manifest — restore exactly, never a default (a lost 'paced'
+        // would grant unlimited tokens; lost stops would change termination).
+        row.request.paced = content.paced;
+        row.request.stop_tokens = content.stop_tokens;
         row.slot = content.slot;
         row.sampler = manifest.restoreSampler();
         row.sampler_state = content.sampler_state;

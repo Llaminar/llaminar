@@ -65,10 +65,23 @@ numeric default changes beyond those additions.
 | Existing runner and DecodeWindow seam | Keep runner/session ownership; refactor `ServingWindowDecode`/DecodeWindow identity as required, without reviving `GroupedServingEngine` or parallel proof machinery |
 | Preserve portability and request contracts | Keep cached/injectable NUMA-less handling and agreeing observations; preserve sampler/window/reasoning semantics or version and qualify explicit changes |
 | Standard client retention intent (2026-11-26) | Accept only served-API standard fields (`prompt_cache_key`, `prompt_cache_retention`; Responses/Anthropic fields only if those APIs are served); unexpired class outranks value within a tier; minimum lifetime, never a pin; tail-first, deficit-only demotion |
+| Configurable, aligned serving geometry (review-sealed wording) | Physical KV page size and per-request prefill compute chunk size are SEPARATE configurable token counts (not kernel constants, not an aggregate scheduler token budget); resolved once through the canonical config + admission path; nominal full chunks aligned to whole pages (one page or a positive integer multiple); a partial prefix hit, final prompt tail or short request executes ONLY its actual live tokens (no padding of partial work); incompatible authored geometry REJECTED explicitly (never rounding up useful work); resolved values used consistently for memory pricing, page maps, chunk selection, kernels, capture identity and test receipts; page-map metadata and SSD extent sizes have their own units (need not equal either token count) |
 
 The owner did **not** choose numeric RAM/disk capacities, page sizes, staging
 counts, worker counts, watermarks, retention-class durations or defaults, or a
-universal disk directory. P0 must map the
+universal disk directory.
+"2,048 tokens" is an operator-preferred DEPLOYMENT COMPARISON POINT, not a
+universal default (review-sealed wording): record the actual vLLM setting and
+unit before comparison (physical block size vs per-request chunk vs
+scheduler-wide batched-token budget are NOT interchangeable); compare equal and
+aligned multi-page configurations at equal useful capacity; qualify numerical
+parity, peak physical bytes, useful throughput and queue-inclusive TTFT /
+active-decode tail latency before selecting defaults. Controls stay 16/16 vs
+16/64 (page/chunk); the 2,048 point is a separate comparison with the
+deployment unit recorded first. No new execution mode. The emitted geometry is
+verified at runtime after parameterization (single-source probe + assertion
+that the emitted pair equals the configured pair) so an A/B is measured on what
+actually ran. P0 must map the
 existing canonical configuration into the new typed intents and explicitly
 resolve any proposed default change. Do not invent a new public option table or
 silently reinterpret a prefix-only VRAM cap as the entire live KV pool cap.
@@ -334,6 +347,11 @@ a small witness is not a whole-backend exit.
 COW, collision-resolving ancestry/trust checks, coherent terminal/recurrent
 boundaries and deduplicated nonresident import. Define typed portable archive
 sections; reject incompatible format/numerical provenance before payload access.
+The configurable page/chunk serving geometry (§2) resolves ONCE through the
+canonical config + admission path; every resolved value is used consistently for
+memory pricing, page maps, chunk selection, kernels, capture identity and test
+receipts, incompatible authored geometry is REJECTED explicitly, and the EMITTED
+pair is asserted equal to the configured pair at runtime (single-source probe).
 New prefix attachment must not restore another request's sampler or domain-wide
 expert placement state.
 

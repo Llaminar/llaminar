@@ -29,13 +29,15 @@ struct ServingContinuationManifestTestAccess
         int prefix_block_size = 0, std::uint64_t prefix_fingerprint_key = 0,
         const std::vector<int32_t> &history = {},
         const std::vector<std::byte> &kv = {},
-        const Sampler::State *state = nullptr, std::string *error = nullptr)
+        const Sampler::State *state = nullptr, std::string *error = nullptr,
+        bool paced = false, const std::vector<int32_t> &stop_tokens = {})
     {
         return m.capture(nonce, id, slot, law, std::move(prompt), max_new_tokens,
             prompt_consumed, cached_tokens, completion_tokens, last_token, needs_feed,
             has_logits, grant, forced, cancelled, cached_prompt_tokens,
             prefix_cache_enabled, prefix_supported, prefix_block_size,
-            prefix_fingerprint_key, history, kv, state, error);
+            prefix_fingerprint_key, history, kv, state, error,
+            paced, stop_tokens);
     }
     static void consume(ServingContinuationManifest &m) { m.consume(); }
 };

@@ -16,7 +16,7 @@ bool ServingContinuationManifest::capture(std::uint64_t issuer_session_nonce,
     std::uint64_t prefix_fingerprint_key,
     const std::vector<int32_t> &sampler_history,
     const std::vector<std::byte> &kv_payload, const Sampler::State *sampler_state,
-    std::string *error)
+    std::string *error, bool paced, const std::vector<int32_t> &stop_tokens)
 {
     // Capture is the SOLE mint: full identity + the ORIGINAL policy are part
     // of the continuation at mint time, never patched later.
@@ -57,6 +57,10 @@ bool ServingContinuationManifest::capture(std::uint64_t issuer_session_nonce,
     content_.needs_feed = needs_feed;
     content_.has_logits = has_logits;
     content_.grant = grant;
+    content_.paced = paced;
+    content_.stop_tokens = stop_tokens;
+    content_.paced = paced;
+    content_.stop_tokens = stop_tokens;
     content_.forced = forced;
     content_.cancelled = cancelled;
     content_.cached_prompt_tokens = cached_prompt_tokens;
