@@ -22,11 +22,20 @@ namespace llaminar2
 /** @brief Explicit admitted table metadata and concurrent snapshot envelope. */
 struct CPUFP32PagedKVTableGeometry
 {
-    size_t page_capacity = 0;
-    size_t bank_count = 0;
+    size_t page_capacity = 0;   ///< Root page-list capacity (max pages per publication).
+    size_t bank_count = 0;      ///< Concurrent publication/reader root capacity.
     size_t readers_per_bank = 0;
     int page_tokens = 0;
-    /** @brief Finite nonce issuance budget (metadata). Zero or headroom>=budget is invalid. */
+    /** @brief S4/D4: frame descriptor capacity = the pool's admitted frame
+     * count. One descriptor per LIVE frame (owned exactly once); publication
+     * roots reference frame ordinals — the per-token full-page-map copy is
+     * gone, so table metadata is proportional to live frames, never to
+     * lifetime issuance. */
+    size_t frame_capacity = 0;
+    /** @brief Retained for ABI/tests: finite nonce issuance budget. The D4
+     * implementation uses a monotonic u64 serial (never exhausted in
+     * practice); the field documents the OLD budget contract and is ignored
+     * by the new identity model (invalid combos still rejected). */
     std::uint64_t issuance_budget = 0;
     /** @brief Maximum outstanding reservation capacity; must be < budget. */
     std::uint64_t issuance_headroom = 0;
