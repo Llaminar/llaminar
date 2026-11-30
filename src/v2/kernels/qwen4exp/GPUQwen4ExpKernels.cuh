@@ -216,6 +216,21 @@ __global__ __launch_bounds__(kThreads, 2) void expandKernel(ResidualExpandArgs a
     if (i < static_cast<std::size_t>(liveRows(a.extent)) * 4 * hidden)
         a.output[i] = a.input[(i / (4 * hidden)) * hidden + i % hidden];
 }
+/** @brief Vectorized 2D float4 expansion into four branch-major streams with zero 64-bit divisions. */
+__global__ __launch_bounds__(kThreads, 4) void expandKernel2DVec4(ResidualExpandArgs a)
+{
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    if (row >= static_cast<std::size_t>(liveRows(a.extent))) return;
+    const auto vh = static_cast<std::size_t>(a.hidden >> 2);
+    const auto c = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+    if (c >= vh) return;
+    const float4 v = reinterpret_cast<const float4 *>(a.input + row * static_cast<std::size_t>(a.hidden))[c];
+    auto *out4 = reinterpret_cast<float4 *>(a.output + row * 4u * static_cast<std::size_t>(a.hidden));
+    out4[0u * vh + c] = v;
+    out4[1u * vh + c] = v;
+    out4[2u * vh + c] = v;
+    out4[3u * vh + c] = v;
+}
 /** @brief Apply the checkpoint's divide-by-four bottleneck SiLU. */
 __global__ __launch_bounds__(kThreads, 2) void downKernel(ResidualDownArgs a)
 {
@@ -1051,6 +1066,17 @@ public:
     void residualExpand(const ResidualExpandArgs &a, void *stream) const override
     {
         detail::validate(a);
+        const bool vec4 = ((a.hidden & 3) == 0) &&
+            (((reinterpret_cast<std::uintptr_t>(a.input) |
+               reinterpret_cast<std::uintptr_t>(a.output)) & 15u) == 0u);
+        if (vec4 && a.extent.rows <= 65535)
+        {
+            const unsigned vh = static_cast<unsigned>(a.hidden >> 2);
+            const dim3 grid((vh + kThreads - 1) / kThreads, static_cast<unsigned>(a.extent.rows));
+            expandKernel2DVec4<<<grid, kThreads, 0, explicitStream(stream)>>>(a);
+            checkLaunch();
+            return;
+        }
         expandKernel<<<blocks(static_cast<std::size_t>(a.extent.rows) * 4 * a.hidden), kThreads, 0,
                        explicitStream(stream)>>>(a);
         checkLaunch();

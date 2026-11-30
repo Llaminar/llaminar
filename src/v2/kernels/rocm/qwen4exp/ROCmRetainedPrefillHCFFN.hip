@@ -910,7 +910,16 @@ namespace
                     const unsigned i = lane + k * kThreads;
                     if (i < vh)
                     {
-                        float4 v = res4[i];
+                        float4 v;
+                        if (live_rows > 128)
+                        {
+                            const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(&res4[i]));
+                            v = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                        }
+                        else
+                        {
+                            v = res4[i];
+                        }
                         if (inv.has_previous_write)
                         {
                             const float4 bv = blk4[i];
@@ -1411,8 +1420,19 @@ namespace
                         const unsigned gr = rowBase + static_cast<unsigned>(localRow + r);
                         if (mFull || gr < uLive)
                         {
+                            using f32x4 = float __attribute__((ext_vector_type(4)));
                             const std::size_t br_task = static_cast<std::size_t>(gr) * 4u + br;
-                            const float4 tv = *reinterpret_cast<const float4 *>(inv.trunk_out + br_task * uH + gc_h);
+                            float4 tv;
+                            if (uLive > 128u)
+                            {
+                                const f32x4 tv4 = __builtin_nontemporal_load(
+                                    reinterpret_cast<const f32x4 *>(inv.trunk_out + br_task * uH + gc_h));
+                                tv = make_float4(tv4[0], tv4[1], tv4[2], tv4[3]);
+                            }
+                            else
+                            {
+                                tv = *reinterpret_cast<const float4 *>(inv.trunk_out + br_task * uH + gc_h);
+                            }
                             const float ir = inv_rms_buf[br_task];
                             const float n0 = qwen4exp::branch_norm_native::normalizedElement(tv.x, ir, gv.x);
                             const float n1 = qwen4exp::branch_norm_native::normalizedElement(tv.y, ir, gv.y);
@@ -1449,7 +1469,10 @@ namespace
                             mixed_acc[r][0] * 0.25f, mixed_acc[r][1] * 0.25f,
                             mixed_acc[r][2] * 0.25f, mixed_acc[r][3] * 0.25f);
                         const std::size_t out_base = static_cast<std::size_t>(gr) * uH;
-                        *reinterpret_cast<float4 *>(inv.hc_mixed_out + out_base + gc_h) = mv;
+                        using f32x4 = float __attribute__((ext_vector_type(4)));
+                        __builtin_nontemporal_store(
+                            f32x4{mv.x, mv.y, mv.z, mv.w},
+                            reinterpret_cast<f32x4 *>(inv.hc_mixed_out + out_base + gc_h));
                         auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + out_base);
                         float *sc_out = mixed_scales + (out_base >> 5);
                         std::int32_t *sm_out = mixed_sums + (out_base >> 5);
@@ -2405,33 +2428,66 @@ namespace
         uint16_t mn = 0u;
     };
 
+    __device__ __forceinline__ uint4 loadGlobalU4(const void *p)
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+        const u32x4 v = *reinterpret_cast<const u32x4 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *reinterpret_cast<const uint4 *>(p);
+#endif
+    }
+
+    __device__ __forceinline__ uint32_t loadGlobalU32(const void *p)
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        return *reinterpret_cast<const uint32_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(p));
+#else
+        return *reinterpret_cast<const uint32_t *>(p);
+#endif
+    }
+
+    __device__ __forceinline__ uint16_t loadGlobalU16(const void *p)
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        return *reinterpret_cast<const uint16_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(p));
+#else
+        return *reinterpret_cast<const uint16_t *>(p);
+#endif
+    }
+
     template <int CB>
     __device__ __forceinline__ void fetchFastWeightBlock(
         const DeviceNativeQuantisedMatrixDesc &desc,
         std::size_t lin,
         FastWeightBlock<CB> &raw)
     {
-        // Cached loads outperform SLC=1 non-temporal loads by ~11% on gfx906:
-        // 2-byte FP16 scales/mins coalesce in L2 and multi-tile hot experts hit L2.
+        // Explicit addrspace(1) emits global_load_* instead of flat_load_* on gfx906:
+        // flat_load increments lgkmcnt, which would serialize HBM weight prefetch against ds_read!
         if constexpr (CB == 5)
         {
-            raw.p0 = *reinterpret_cast<const uint4 *>(desc.payload + lin * 16u);
-            raw.sc = static_cast<const uint16_t *>(desc.scales)[lin];
-            raw.mn = static_cast<const uint16_t *>(desc.mins)[lin];
+            raw.p0 = loadGlobalU4(desc.payload + lin * 16u);
+            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
+            raw.mn = loadGlobalU16(static_cast<const uint16_t *>(desc.mins) + lin);
         }
         else if constexpr (CB == 7)
         {
             const uint8_t *p = desc.payload + lin * 20u;
-            raw.p0 = *reinterpret_cast<const uint4 *>(p);
-            raw.qh = *reinterpret_cast<const uint32_t *>(p + 16u);
-            raw.sc = static_cast<const uint16_t *>(desc.scales)[lin];
-            raw.mn = static_cast<const uint16_t *>(desc.mins)[lin];
+            raw.p0 = loadGlobalU4(p);
+            raw.qh = loadGlobalU32(p + 16u);
+            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
+            raw.mn = loadGlobalU16(static_cast<const uint16_t *>(desc.mins) + lin);
         }
         else if constexpr (CB == 19)
         {
-            const uint4 *pv = reinterpret_cast<const uint4 *>(desc.payload + lin * 32u);
-            raw.p0 = pv[0]; raw.p1 = pv[1];
-            raw.sc = static_cast<const uint16_t *>(desc.scales)[lin];
+            const uint8_t *p = desc.payload + lin * 32u;
+            raw.p0 = loadGlobalU4(p);
+            raw.p1 = loadGlobalU4(p + 16u);
+            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
         }
     }
 
@@ -2487,23 +2543,24 @@ namespace
     {
         if constexpr (CB == 5)
         {
-            raw.p0 = *reinterpret_cast<const uint4 *>(payload + lin * 16u);
-            raw.sc = scales[lin];
-            raw.mn = mins[lin];
+            raw.p0 = loadGlobalU4(payload + lin * 16u);
+            raw.sc = loadGlobalU16(scales + lin);
+            raw.mn = loadGlobalU16(mins + lin);
         }
         else if constexpr (CB == 7)
         {
             const uint8_t *p = payload + lin * 20u;
-            raw.p0 = *reinterpret_cast<const uint4 *>(p);
-            raw.qh = *reinterpret_cast<const uint32_t *>(p + 16u);
-            raw.sc = scales[lin];
-            raw.mn = mins[lin];
+            raw.p0 = loadGlobalU4(p);
+            raw.qh = loadGlobalU32(p + 16u);
+            raw.sc = loadGlobalU16(scales + lin);
+            raw.mn = loadGlobalU16(mins + lin);
         }
         else if constexpr (CB == 19)
         {
-            const uint4 *pv = reinterpret_cast<const uint4 *>(payload + lin * 32u);
-            raw.p0 = pv[0]; raw.p1 = pv[1];
-            raw.sc = scales[lin];
+            const uint8_t *p = payload + lin * 32u;
+            raw.p0 = loadGlobalU4(p);
+            raw.p1 = loadGlobalU4(p + 16u);
+            raw.sc = loadGlobalU16(scales + lin);
         }
     }
 
