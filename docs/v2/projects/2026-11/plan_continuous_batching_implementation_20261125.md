@@ -106,8 +106,10 @@ disk boolean and disk-journal controls are dropped. The remaining
 existing prefix-cache disk budget and directory. The retention ceiling,
 optional response leases and the pool meaning of the RAM/VRAM budgets are
 still under owner discussion. `--prefix-cache-storage` takes
-`device|ram|disk|tiered` (default `device`, with extra tiers opt-in; when the
-flip happens is open) with the design §4.3 per-platform
+`device|ram|disk|tiered` (default `device`, with extra tiers opt-in; it lands with
+the ring replacement, not on the old ring). Each prefix-cache budget bounds all
+KV in its tier. VRAM defaults to the remaining admitted memory, while RAM and
+disk are finite limits, and oversize values are refused. with the design §4.3 per-platform
 meaning. `disabled` is not accepted, and an unsupported combination refuses at
 startup.
 These implementation details do not reopen the selected architectural direction.

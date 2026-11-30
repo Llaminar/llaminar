@@ -274,16 +274,20 @@ budgets represent the pool bound, and the engine derives disk-journal
 membership. `--paged-kv-disk-cap-mb` and `--paged-kv-disk-dir` are dropped too:
 the pool reads `--prefix-cache-disk-budget-mb` and `--prefix-cache-disk-dir`.
 The pool consumes the prefix-cache configuration, so `--no-prefix-cache` turns
-pooled prefix reuse off. Still under owner discussion:
-`--paged-kv-retention-ceiling`, an optional `--serving-response-leases`, and
-what the RAM/VRAM budgets bound under the pool.
+pooled prefix reuse off. Each prefix-cache budget bounds all KV in its tier,
+covering running requests and idle prefixes alike. The VRAM budget defaults to
+everything left after the rest of the BOM is admitted. The RAM and disk budgets
+are always finite upper limits. A value larger than the machine can admit is
+refused, never clamped. Still under owner discussion: whether the existing RAM
+and disk defaults satisfy the required limit, `--paged-kv-retention-ceiling` and
+an optional `--serving-response-leases`.
 
 `--prefix-cache-storage` (owner decision) takes `device`, `ram`, `disk` or
 `tiered`, with `device` as the default. GPU inference keeps KV and cached
 prefixes isolated on its device, and CPU inference keeps them in RAM only.
-The RAM tier under a GPU and the disk tier are opt-in. When the default flips is
-still open, because `device` must be implemented on the GPU ring path first or
-the flip waits for the GPU pool. On/off belongs to `--prefix-cache` and
+The RAM tier under a GPU and the disk tier are opt-in. The old ring path does not
+gain these values. It is replaced in this PR, so the `device` default lands with
+the replacement. On/off belongs to `--prefix-cache` and
 `--no-prefix-cache`, so `disabled` is not an accepted value; passing it is
 refused with a pointer to `--no-prefix-cache`.
 
