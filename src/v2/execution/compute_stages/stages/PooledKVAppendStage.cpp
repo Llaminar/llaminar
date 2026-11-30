@@ -269,6 +269,8 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
         extend_partial;
 
     int written = 0;
+    bool in_place_succeeded = false;
+    bool priors_shared = false;
     if (in_place)
     {
         // M2: share EVERY prior full page first (0..n-2), then extend the
@@ -281,6 +283,7 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
             auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
             update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
         }
+        priors_shared = true;
         const int tail_room = params_.page_tokens - prior_last_rows;
         // M4: extend the partial tail as far as it fits, then split the
         // remainder into fresh pages (never refuse rows>remaining).
@@ -290,10 +293,15 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
             static_cast<std::size_t>(tail_rows) * geometry.row_stride);
         if (!tail_write)
         {
-            LOG_ERROR("[PooledKVAppendStage] Pooled in-place tail extension refused");
-            return false;
+            // D4: the exclusive-tail plan refused (the tail frame is
+            // shared/retiring/reowned by the slot lifecycle) — fall through
+            // to the COW/fresh path below with the SAME rows; the prior
+            // shares above stay published in this update.
+            LOG_WARN("[PooledKVAppendStage] In-place tail unavailable; COW fallback");
         }
-        writePageRows(*tail_write, k, v, 0, tail_rows, geometry);
+        else
+        {
+            writePageRows(*tail_write, k, v, 0, tail_rows, geometry);
         // P2 economy: recorded in-place extension copies ONLY the fresh rows
         // (never the prior tail bytes — the whole point of the private tail).
         PerfStatsCollector::addCounter(
@@ -317,13 +325,18 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
         // cached rows (a strict prefix), so old snapshots remain valid.
         update->append(CPUFP32KVPage(std::move(committed), params_.kv_heads, params_.head_dim));
         written = tail_rows;
+        in_place_succeeded = true;
+        }
     }
-    else if (extend_partial)
+    else if (extend_partial && !in_place_succeeded)
     {
-        // COW path (shared/foreign tail): copy prior last page + new rows.
+        // COW path (shared/foreign tail or the D4 fallback): copy prior last
+        // page + new rows. The full pages were already shared above when the
+        // in-place attempt ran (priors_shared), so this loop runs only for
+        // the pure-COW path.
         const auto &view = params_.prior->snapshot.view();
         const auto page_count = view.pageCount();
-        for (int page = 0; page < prior_full_pages; ++page)
+        for (int page = priors_shared ? prior_full_pages : 0; page < prior_full_pages; ++page)
         {
             auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
             update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);

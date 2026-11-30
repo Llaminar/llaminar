@@ -480,6 +480,8 @@ private:
     std::optional<AppendPlan> prepareExclusiveTail(const Grant &grant, FrameHandle handle,
         const CommittedPage &prior, std::size_t bytes);
     Frame &requireFrame(FrameHandle handle);
+    /** @brief Read-side frame validation (owned/shared OR retiring-but-pinned). */
+    Frame &requireFrameReadable(FrameHandle handle);
     ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
     std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);
