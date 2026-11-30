@@ -233,9 +233,16 @@ retirement unless a separately proved resize contract is implemented.
 
 ### 4.3 Configuration contract
 
-The following are required typed intents, **not new installed CLI spellings**.
-Resolve them through the canonical parser, lossless configuration, MPI/startup
-publication and PMA path; no frontend-private defaults or duplicate budget.
+The following are required typed intents. They began without new CLI spellings
+for simplicity. Review rounds then showed that adjustable controls make tuning
+and matched A/B comparison practical, so they now have installed CLI and YAML
+spellings: `--serving-*` capacity (8f496b10b/b15813bfb), the `--paged-kv-*` tier
+controls and `paged_kv_tiers` (3e06b06f1/45665b488), and the configurable
+page/chunk geometry (8bb9ecc9f). One canonical parser owns them, and README/help
+document them. Resolve them through that parser, lossless configuration,
+MPI/startup publication and the PMA path, with no frontend-private defaults or
+duplicate budget. Impossible combinations fail typed; they are never
+normalised.
 
 | Intent | Supported meaning |
 |---|---|
