@@ -137,6 +137,47 @@ public:
      * @return False on incompatible identity/shape or publication/frame pressure.
      */
     bool attachPrefix(const PooledKVBlockForward &source, int rows);
+
+    /**
+     * @brief Cache-owned, immutable backing of one exact whole-block boundary.
+     *
+     * The bounded table root owns the original PMA frame references, not a
+     * producer seat or a copy of its KV bytes. An index must prove compatible
+     * token ancestry and trust before lending this backing to an attachment.
+     */
+    class ResidentPrefix final
+    {
+    public:
+        ResidentPrefix(ResidentPrefix &&) noexcept = default;
+        ResidentPrefix &operator=(ResidentPrefix &&) noexcept = default;
+        /** @return The visible row boundary, or zero after custody has moved. */
+        int rows() const noexcept { return snapshot_.valid() ? rows_ : 0; }
+        /** @return The original producer publication, not the backing's replica incarnation. */
+        PagedKVSnapshotRef producer() const noexcept { return rows() ? producer_ : PagedKVSnapshotRef{}; }
+        /** @return The retained replica's incarnation for effective-use ordering. */
+        std::uint64_t backingVersion() const noexcept { return rows() ? snapshot_.version() : 0; }
+    private:
+        friend class PooledKVBlockForward;
+        ResidentPrefix(const PooledKVBlockForward &owner,
+            CPUFP32PagedKVTable::Snapshot snapshot, int rows);
+        CPUFP32PagedKVTable::Snapshot snapshot_;
+        const CPUFP32PagedKVTable *table_;
+        const PhysicalPagePool *pool_;
+        PagedKVSnapshotRef producer_;
+        int rows_, heads_, dimension_;
+    };
+    /**
+     * @brief Retain exactly @p rows of completed whole blocks, excluding all suffix frames.
+     * @return An owned backing, or empty on invalid shape or root pressure; the seat is unchanged.
+     */
+    std::optional<ResidentPrefix> retainResidentPrefix(int rows) const;
+    /**
+     * @brief Attach a proven resident extent to an empty seat, with private COW for a clipped block.
+     * @param source Original cache-owned backing, which may outlive the producer.
+     * @param rows Requested positive prefix extent, not greater than the backing boundary.
+     * @return False on incompatible authorities, geometry or admitted resource pressure.
+     */
+    bool attachPrefix(const ResidentPrefix &source, int rows);
     /**
      * @brief Replace the current root with its exact prefix, preserving old readers.
      * @return False if the extent is invalid or the replacement cannot be admitted.

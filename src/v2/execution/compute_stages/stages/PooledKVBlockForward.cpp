@@ -351,6 +351,35 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
     return replaceFrom(source.current_.snapshot, rows, source.current_.ref);
 }
 
+PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward &owner,
+    CPUFP32PagedKVTable::Snapshot snapshot, int rows)
+    : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
+      producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_), dimension_(owner.dimension_)
+{
+}
+
+std::optional<PooledKVBlockForward::ResidentPrefix>
+PooledKVBlockForward::retainResidentPrefix(int rows) const
+{
+    if (!current_.live() || update_ || rows <= 0 || rows > position_ || rows % block_)
+        return std::nullopt;
+    // Give the cache its own immutable frontier. Holding the producer's root
+    // would pin every suffix frame and couple reuse to that seat's lifetime.
+    auto backing = table_.tryBeginUpdate(0);
+    if (!backing) return std::nullopt;
+    backing->retainFullPrefix(current_.snapshot, static_cast<std::size_t>(rows / block_));
+    return ResidentPrefix(*this, backing->commit(), rows);
+}
+
+bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
+{
+    if (current_.live() || rows <= 0 || rows > source.rows() ||
+        source.table_ != &table_ || source.pool_ != &pool_ ||
+        source.heads_ != heads_ || source.dimension_ != dimension_)
+        return false;
+    return replaceFrom(source.snapshot_, rows, source.producer_);
+}
+
 bool PooledKVBlockForward::truncate(int rows)
 {
     if (!request_ || update_ || rows < 0 || rows > position_) return false;

@@ -144,6 +144,90 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
     EXPECT_TRUE(pool->tryAdmit(pool_geometry.frames));
 }
 
+/** @test Indexed backing retains only its prefix and remains attachable after producer retirement. */
+TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffix)
+{
+    constexpr int dimension = 4, block = 4, layers = 3;
+    using Layer = PhysicalPagePool::FrameLayer;
+    const auto device = DeviceId::cpu();
+    const auto placement = CPUStoragePlacement::local();
+    const PhysicalPagePoolGeometry pg{4, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
+    const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
+        CPUFP32PagedKVTable::physicalBytes(tg, device) +
+        3 * PooledKVBlockForward::physicalBytes(3, device, placement);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes,
+        .admission_available_bytes=bytes}, PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pg, placement);
+    auto table = CPUFP32PagedKVTable::create(authority, device, tg);
+    PooledKVBlockForward producer(*pool, *table, device, placement, 3, 0, 1, dimension);
+    PooledKVBlockForward aligned(*pool, *table, device, placement, 3, 1, 1, dimension);
+    PooledKVBlockForward clipped(*pool, *table, device, placement, 3, 2, 1, dimension);
+    producer.open(1);
+    ASSERT_TRUE(producer.prepare(10));
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        std::array<float, 10 * dimension> keys{}, values{};
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            keys[i] = static_cast<float>(100 * layer + i);
+            values[i] = -1 - keys[i];
+        }
+        producer.writeLayer(Layer{layer}, keys, values);
+        ASSERT_TRUE(producer.consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+    }
+    producer.commit();
+    const auto original = producer.publication().ref;
+    const auto shared_first = producer.publication().snapshot.pageAt(0)->frameIdentity();
+    const auto shared_second = producer.publication().snapshot.pageAt(1)->frameIdentity();
+    EXPECT_FALSE(producer.retainResidentPrefix(7));
+    EXPECT_FALSE(producer.retainResidentPrefix(12));
+    auto backing = producer.retainResidentPrefix(8);
+    ASSERT_TRUE(backing);
+    EXPECT_EQ(backing->producer(), original);
+    const auto replica = backing->backingVersion();
+    EXPECT_NE(replica, original.publication_version);
+    producer.clear();
+    EXPECT_FALSE(table->resolveSnapshotRef(original));
+    EXPECT_TRUE(pool->tryAdmit(2)); // The producer's third frame retired; the exact first two stayed.
+    EXPECT_FALSE(pool->tryAdmit(3));
+
+    aligned.open(2);
+    clipped.open(3);
+    std::optional<PooledKVBlockForward::ResidentPrefix> index_value{std::move(*backing)};
+    EXPECT_EQ(backing->rows(), 0);
+    EXPECT_FALSE(aligned.attachPrefix(*backing, 8));
+    EXPECT_FALSE(aligned.attachPrefix(*index_value, 9));
+    ASSERT_TRUE(aligned.attachPrefix(*index_value, 8));
+    EXPECT_EQ(aligned.position(), 8);
+    EXPECT_EQ(aligned.prefixAncestor(), original);
+    EXPECT_EQ(aligned.publication().snapshot.pageAt(0)->frameIdentity(), shared_first);
+    EXPECT_EQ(aligned.publication().snapshot.pageAt(1)->frameIdentity(), shared_second);
+    EXPECT_FALSE(table->effectiveUseMayEvict(replica));
+    ASSERT_TRUE(clipped.attachPrefix(*index_value, 5));
+    EXPECT_EQ(clipped.position(), 5);
+    EXPECT_EQ(clipped.publication().snapshot.pageAt(0)->frameIdentity(), shared_first);
+    EXPECT_NE(clipped.publication().snapshot.pageAt(1)->frameIdentity(), shared_second);
+    EXPECT_EQ(clipped.publication().snapshot.view(Layer{2}).key(4, 0)[0], 216.0f);
+    EXPECT_EQ(clipped.publication().snapshot.view(Layer{2}).value(4, 0)[0], -217.0f);
+    auto reader = table->resolveSnapshotRef(clipped.publication().ref);
+    ASSERT_TRUE(reader);
+    EXPECT_FALSE(pool->tryAdmit(2)); // Two original frames plus one clipped private frame.
+    index_value.reset();
+    aligned.clear();
+    EXPECT_FALSE(table->effectiveUseMayEvict(replica)); // A second receipt still owns the ordering edge.
+    clipped.clear();
+    EXPECT_TRUE(table->effectiveUseMayEvict(replica)); // Abandon returns both ordering pins.
+    EXPECT_EQ(reader->pageAt(0)->frameIdentity(), shared_first);
+    EXPECT_TRUE(pool->tryAdmit(2));
+    EXPECT_FALSE(pool->tryAdmit(3));
+    reader.reset();
+    EXPECT_TRUE(pool->tryAdmit(pg.frames));
+}
+
 /** @test Packed roots share whole frames, copy clipped tails and restore authenticated layer extents. */
 TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
 {

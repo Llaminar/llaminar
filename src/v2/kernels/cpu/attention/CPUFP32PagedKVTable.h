@@ -62,6 +62,8 @@ public:
         std::size_t pageCount() const;
         /** @return A new bounded borrower, or empty when the declared reader envelope is exhausted. */
         std::optional<Snapshot> tryBorrow() const;
+        /** @return Whether this snapshot still holds its original bank. */
+        bool valid() const noexcept { return table_ != nullptr; }
         /** @return Non-reused bank incarnation for identity checks and evidence. */
         std::uint64_t version() const noexcept { return version_; }
     private:
