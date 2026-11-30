@@ -134,9 +134,6 @@ private:
      * (equals its own identity for miss/disk/ram-owner admissions; names an
      * older record for a shared-stem attach). */
     std::vector<std::pair<std::uint64_t, std::uint64_t>> flow_record_;
-    /** @brief D1 exact-token stem compatibility (collision-resolving). */
-    static bool stemMatches(const std::vector<int32_t> &candidate,
-        const std::vector<int32_t> &boundary, std::size_t need) noexcept;
     /** @brief Close a seat without record operations (holder already dropped). */
     void clearSeat(int slot) noexcept;
     /** @brief Complete a RAM-observation admission on @p slot. */

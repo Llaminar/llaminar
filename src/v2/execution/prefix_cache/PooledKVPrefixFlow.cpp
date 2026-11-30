@@ -178,12 +178,25 @@ bool PooledKVPrefixFlow::dropHolder(std::uint64_t ns, std::uint64_t prefix)
     return owner_.setLive(rec->owner_key, !blank);
 }
 
-std::size_t PooledKVPrefixFlow::ramCount() const noexcept
+std::size_t PooledKVPrefixFlow::diskOwnedBytes() const
 {
-    std::size_t count = 0;
+    std::size_t bytes = 0;
     for (std::size_t i = 0; i < count_; ++i)
-        if (records_[i].ram != nullptr) ++count;
-    return count;
+    {
+        for (const auto &e : records_[i].head_extents) bytes += e.bytes;
+        for (const auto &e : records_[i].tail_extents) bytes += e.bytes;
+        for (const auto &e : records_[i].pending_retire) bytes += e.bytes;
+    }
+    return bytes;
+}
+
+std::size_t PooledKVPrefixFlow::ramFrames() const noexcept
+{
+    std::size_t frames = 0;
+    for (std::size_t i = 0; i < count_; ++i)
+        if (records_[i].ram != nullptr)
+            frames += records_[i].ram->framePages();
+    return frames;
 }
 
 bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept
@@ -192,25 +205,30 @@ bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) co
         rec.ram->rows() == static_cast<int>(rows);
 }
 
-bool PooledKVPrefixFlow::storeRamBacking(PooledPrefixRecord &rec)
+bool PooledKVPrefixFlow::setRecordTokens(std::uint64_t ns, std::uint64_t prefix,
+    const std::vector<int32_t> &tokens)
 {
-    if (!rec.ram)
-        return true; // Nothing to write; custody already released.
+    auto *rec = findRecord(ns, prefix);
+    if (!rec) return false;
+    rec->record_tokens = tokens;
+    return true;
+}
+
+bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
+{
+    // Identity-based custody: the record may be RELOCATED by a cascade
+    // compaction (swap-remove), so every mutation re-locates by identity.
     auto *store = instance_.diskStore();
-    const auto ns = rec.namespace_id;
-    const auto prefix = rec.prefix_id;
-    const auto layers = rec.ram->layerCount();
+    auto *rec = findRecord(ns, prefix);
+    if (rec == nullptr || !rec->ram)
+        return true; // Nothing to write; custody already released.
+    const auto layers = rec->ram->layerCount();
     std::vector<PagedKVArchive> sections;
     for (int layer = 0; layer < layers; ++layer)
     {
-        auto section = rec.ram->exportLayer(layer);
+        auto section = rec->ram->exportLayer(layer);
         if (!section)
-        {
-            rec.ram.reset(); // Refuse to half-store: nothing written yet.
-            rec.ram_rows = 0;
-            rec.ram_tokens.clear();
-            return false;
-        }
+            return false; // Export failure: the backing STAYS (no half-store).
         sections.push_back(section->withProvenance(trust_domain_, prefix));
     }
     std::size_t total_needed = 0;
@@ -243,16 +261,22 @@ bool PooledKVPrefixFlow::storeRamBacking(PooledPrefixRecord &rec)
         }
         published.push_back(*key);
     }
-    // Success: the disk extent owns the durable bytes; the RAM backing
-    // releases its frames (pressure-only write completed exactly once).
-    rec.head_extents = std::move(published);
-    rec.tail_extents.clear();
-    rec.stored_rows = rec.ram_rows;
-    rec.trust_domain = trust_domain_;
-    rec.ancestry_id = prefix;
-    rec.ram.reset();
-    rec.ram_rows = 0;
-    rec.ram_tokens.clear();
+    // A cascade may have compacted the record array: re-locate by identity
+    // BEFORE transferring ownership (never write into a vacated cell).
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        return false;
+    }
+    rec->head_extents = std::move(published);
+    rec->tail_extents.clear();
+    rec->stored_rows = rec->ram_rows;
+    rec->trust_domain = trust_domain_;
+    rec->ancestry_id = prefix;
+    rec->ram.reset();
+    rec->ram_rows = 0;
+    rec->ram_tokens.clear();
     PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_evictions", 1.0,
         "pooled_prefix", "cpu");
     return true;
@@ -268,57 +292,134 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     // holds the complete boundary (a stem holder never calls this).
     if (!rec) return false;
     if (hasRamFor(*rec, static_cast<std::size_t>(rows)))
-        return true; // Strict identity already retained.
-    // Pressure: the RAM cap is reached — write the OLDEST backing to disk
-    // exactly once before retaining the new one (never eager writes).
-    if (ramCount() >= ram_capacity_)
     {
-        for (std::size_t i = 0; i < count_; ++i)
-        {
-            if (!records_[i].ram) continue;
-            if (!storeRamBacking(records_[i]) &&
-                ramCount() >= ram_capacity_)
-                return false; // Could not free; caller falls back to the durable path.
-            break;
-        }
+        rec->record_tokens = tokens; // Refresh the canonical ancestry.
+        return true;
     }
+    // TYPED physical deficit: retained backing FRAMES bound the RAM tier.
+    // A protected (live) backing is never a victim: pick the victim by the
+    // retention owner's order among IDLE ram-backed records.
+    const auto page_tokens = instance_.table().tableGeometry().page_tokens;
+    const auto candidate_frames =
+        (static_cast<std::size_t>(rows) + page_tokens - 1) / page_tokens;
+    const bool over_provision =
+        ramFrames() >= ram_capacity_ || ramFrames() + candidate_frames > ram_capacity_;
+    if (over_provision)
+    {
+        // Full owner-order victim list (never a fixed small deficit: the
+        // eviction candidate is the lowest-ranked IDLE RAM holder, which may
+        // rank after every disk-backed idle record).
+        const auto victims = owner_.selectVictims(ordinal(), count_);
+        bool evicted = false;
+        for (const auto &key : victims)
+        {
+            auto *victim = findRecord(key.namespace_id, key.entry_id);
+            if (victim == nullptr || victim->ram == nullptr || victim->holders != 0)
+                continue;
+            if (key.namespace_id == ns && key.entry_id == prefix)
+                continue;
+            if (storeRamBacking(key.namespace_id, key.entry_id))
+            {
+                evicted = true;
+                break;
+            }
+        }
+        if (!evicted && ramFrames() >= ram_capacity_)
+            return false; // No legal, enough victim: fail closed, no fallback.
+    }
+    rec = findRecord(ns, prefix); // Re-locate after any compaction.
+    if (rec == nullptr) return false;
     auto backing = binding.retainResidentPrefix(rows);
     if (!backing) return false;
     rec->ram = std::make_shared<const PooledKVBlockForward::ResidentPrefix>(
         std::move(*backing));
     rec->ram_rows = rows;
     rec->ram_tokens = tokens;
+    rec->record_tokens = tokens;
     return true;
 }
 
-PooledPrefixRecord *PooledKVPrefixFlow::ramStemMatch(std::uint64_t ns,
+PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
     const std::vector<int32_t> &prompt, std::size_t &shared_rows)
 {
+    // LP: p0 = p0; p1 = p1; p2 = p2; p3 = p3
+    const auto cheapest = [](const std::vector<int32_t> &a,
+                              const std::vector<int32_t> &b) {
+        const auto n = std::min(a.size(), b.size());
+        std::size_t k = 0;
+        while (k < n && a[k] == b[k]) ++k;
+        return k;
+    };
     shared_rows = 0;
     PooledPrefixRecord *best = nullptr;
     for (std::size_t i = 0; i < count_; ++i)
     {
         auto &rec = records_[i];
-        if (!rec.ram || rec.namespace_id != ns || rec.ram_rows <= 0)
-            continue;
-        // EXACT token ancestry: a hash is only an accelerator; the semantic
-        // proof is the byte-equal token stem. `ram_rows` bounds the shared
-        // extent; the request's needed rows = prompt.size()-1.
-        const auto need = prompt.size() - 1;
-        if (need == 0 || static_cast<std::size_t>(rec.ram_rows) < need) continue;
-        if (rec.ram_tokens.size() < need) continue;
-        if (!std::equal(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(need),
-                rec.ram_tokens.begin()))
-            continue; // Collision-resolution: computed hash match is not enough.
-        if (static_cast<std::size_t>(rec.ram_rows) > shared_rows)
+        if (rec.namespace_id != ns) continue;
+        const bool has_content = rec.ram != nullptr ||
+            !rec.head_extents.empty() || rec.stored_rows > 0;
+        if (!has_content || rec.record_tokens.empty()) continue;
+        const auto cap = rec.ram != nullptr ? rec.ram->rows()
+            : rec.stored_rows;
+        if (cap <= 0) continue;
+        const auto common = std::min(cheapest(rec.record_tokens, prompt),
+            static_cast<std::size_t>(cap));
+        if (common > shared_rows || (common > 0 && best == nullptr))
         {
-            shared_rows = static_cast<std::size_t>(rec.ram_rows);
+            shared_rows = common;
             best = &rec;
         }
     }
     return best;
 }
 
+void PooledKVPrefixFlow::registerLiveStem(std::uint64_t ns,
+    std::uint64_t prefix, int slot, const std::vector<int32_t> &tokens)
+{
+    for (auto &entry : live_stems_)
+        if (entry.namespace_id == ns && entry.prefix_id == prefix &&
+            entry.slot == slot)
+        {
+            entry.tokens = tokens;
+            return;
+        }
+    live_stems_.push_back(PooledLiveStem{ns, prefix, slot, tokens});
+}
+
+void PooledKVPrefixFlow::unregisterLiveStem(std::uint64_t ns,
+    std::uint64_t prefix, int slot)
+{
+    for (std::size_t i = 0; i < live_stems_.size(); ++i)
+        if (live_stems_[i].namespace_id == ns && live_stems_[i].prefix_id == prefix &&
+            live_stems_[i].slot == slot)
+        {
+            live_stems_[i] = std::move(live_stems_.back());
+            live_stems_.pop_back();
+            return;
+        }
+}
+
+std::optional<std::pair<int, std::size_t>>
+PooledKVPrefixFlow::findLiveSharedStem(std::uint64_t ns,
+    const std::vector<int32_t> &prompt)
+{
+    int best_slot = -1;
+    std::size_t best = 0;
+    for (const auto &entry : live_stems_)
+    {
+        if (entry.namespace_id != ns || entry.tokens.empty()) continue;
+        const auto n = std::min(entry.tokens.size(), prompt.size());
+        std::size_t k = 0;
+        while (k < n && entry.tokens[k] == prompt[k]) ++k;
+        if (k > best && k > 0)
+        {
+            best = k;
+            best_slot = entry.slot;
+        }
+    }
+    if (best_slot < 0) return std::nullopt;
+    return std::make_pair(best_slot, best);
+}
 bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
 {
     for (std::size_t i = 0; i < count_; ++i)
@@ -948,6 +1049,11 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     // succeeds) keeps that extent in the record's pending_retire (admitted
     // and OWNED, never anonymous) and is reported in the refusal string; the
     // return value stays true because the restore itself succeeded.
+    // D1: a record that STILL owns a valid RAM backing keeps its durable
+    // extents (the disk copy is not unlinked while a valid replica remains —
+    // a later RAM eviction still has the durable fallback).
+    if (rec->ram != nullptr)
+        return true;
     auto *store_retire = instance_.diskStore();
     std::vector<PagedKVArchiveExtentKey> failed;
     for (const auto &head : rec->head_extents)

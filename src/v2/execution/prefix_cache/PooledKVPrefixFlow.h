@@ -67,6 +67,10 @@ struct PooledPrefixRecord
      * writes. It is written to disk only when the RAM cap is reached
      * (pressure), never eagerly. */
     std::shared_ptr<const PooledKVBlockForward::ResidentPrefix> ram;
+    /** @brief D1 exact token ancestry of the record's content boundary
+     * (any class). Used by the canonical stem index and by disk-restore
+     * identity verification; a hash is only an accelerator. */
+    std::vector<int32_t> record_tokens;
     /** @return True while the record holds a cache-owned immutable backing. */
     bool ramResident() const noexcept { return ram != nullptr; }
     int ram_rows = 0;
@@ -90,6 +94,15 @@ struct PooledPrefixDemotionOutcome
     int head_rows = 0;                    ///< New RAM-resident row count.
     std::string refusal;                  ///< Nonempty = nothing moved/truncated.
     bool ok() const noexcept { return refusal.empty(); }
+};
+
+/** @brief D1 canonical live-stem index entry (one authority for live sharing). */
+struct PooledLiveStem
+{
+    std::uint64_t namespace_id = 0;
+    std::uint64_t prefix_id = 0;
+    int slot = -1;
+    std::vector<int32_t> tokens;
 };
 
 class PooledKVPrefixFlow final
@@ -200,15 +213,33 @@ public:
         const std::vector<int32_t> &tokens, PooledKVBlockForward &binding,
         int rows);
     /**
-     * @brief D1 longest-compatible stem lookup over RAM custody records.
-     * @return The record with the longest exact-token stem this prompt shares
-     * (collision-resolved by byte compare; the prefix hash is only an
-     * accelerator and never the semantic key), plus the shared row count.
-     * Namespace partitions the scan; trust is instance-wide. Different-key
-     * and divergent-suffix requests never alias.
+     * @brief D1 canonical longest-compatible stem index (ONE authority for
+     * RAM, disk and live sharing).
+     * @return The record whose content shares the LONGEST exact-token prefix
+     * with the request (collision-resolved by byte compare; hashes only
+     * accelerate record lookup), plus the shared row count capped by the
+     * record's content rows. Namespace partitions the index. A request with
+     * a LONGER different suffix shares the common stem and prefills the rest
+     * fresh; no partial-prefix alias ever shares beyond the common prefix.
      */
-    PooledPrefixRecord *ramStemMatch(std::uint64_t namespace_id,
+    PooledPrefixRecord *findSharedStem(std::uint64_t namespace_id,
         const std::vector<int32_t> &prompt, std::size_t &shared_rows);
+    /** @brief Register the exact token ancestry of a live seat (canonical
+     * live-stem index). */
+    void registerLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
+        int slot, const std::vector<int32_t> &tokens);
+    /** @brief Retire a live-stem index entry (seat closed). */
+    void unregisterLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
+        int slot);
+    /** @brief Canonical live-stem lookup: longest exact-token prefix over
+     * registered live seats in the namespace. @return slot + shared rows. */
+    std::optional<std::pair<int, std::size_t>> findLiveSharedStem(
+        std::uint64_t namespace_id, const std::vector<int32_t> &prompt);
+    /** @brief Set the record's exact token ancestry (caller-authoritative
+     * at admission/demotion time). Records without tokens refuse shared
+     * attaches (fail closed). */
+    bool setRecordTokens(std::uint64_t namespace_id, std::uint64_t prefix_id,
+        const std::vector<int32_t> &tokens);
 
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
@@ -234,17 +265,23 @@ public:
 
     /** @return Admitted record count. */
     std::size_t count() const noexcept { return count_; }
+    /** @return Sum of every record's admitted disk bytes (head+tail+pending).
+     * Must equal the store quota exactly at any quiescent point — a
+     * relocation/cascade bug shows up as an orphan difference. */
+    std::size_t diskOwnedBytes() const;
     /** @return Admitted record membership. */
     std::size_t capacity() const noexcept { return records_.size(); }
 
 private:
     PooledPrefixRecord *findRecord(std::uint64_t namespace_id, std::uint64_t prefix_id);
-    /** @brief Write every RAM backing layer to disk (per-layer typed extents,
-     * provenance stamped by the route), then release the backing. @return
-     * False with the backing intact when any store step fails. */
-    bool storeRamBacking(PooledPrefixRecord &rec);
-    /** @brief Number of RAM backings currently retained (bounded ledger). */
-    std::size_t ramCount() const noexcept;
+    /** @brief Write the record's RAM backing to disk (per-layer typed
+     * extents, provenance stamped by the route), then release the backing.
+     * Identity-based: the record may relocate across a cascade compaction,
+     * so ownership transfer always re-locates before mutation. @return False
+     * with the backing INTACT (never discarded) when any step fails. */
+    bool storeRamBacking(std::uint64_t ns, std::uint64_t prefix);
+    /** @brief Total retained backing FRAMES (typed physical RAM deficit). */
+    std::size_t ramFrames() const noexcept;
     /** @param replacement Equal-exact backing already present (strict identity). */
     bool hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept;
     /** @brief §8.4 ordinal clock: monotonic, caller-owned by the flow (no
@@ -255,7 +292,8 @@ private:
     std::uint64_t ordinal_ = 0;
     RetentionIntentResolver resolver_;
     std::uint64_t trust_domain_ = 0;
-    const std::size_t ram_capacity_; ///< D1 RAM backing cap (={retention_capacity}).
+    const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
+    std::vector<PooledLiveStem> live_stems_;
     std::vector<PooledPrefixRecord> records_;
     std::size_t count_ = 0;
 };
