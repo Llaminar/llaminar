@@ -1721,4 +1721,582 @@ __global__ __launch_bounds__(64 * GroupHeads, 2) void selectedAttentionFP16Prefi
         __syncthreads();
     }
 }
+
+/**
+ * @brief High-occupancy direct-output FP16 prefill FlashAttention (2x4 QK^T + 2x4 PV).
+ *
+ * Keeps register usage <= 80 VGPRs and static LDS at 16,128 B (4 CTAs/CU = 12 waves/CU on gfx906)
+ * while eliminating the 8-partition `gpu_partials` round-trip (~1.23 GB across 12 layers) and
+ * separate reduction kernel launch. Uses heavy-first causal tile ordering (`gridDim.x - 1 - blockIdx.x`),
+ * 2-way D-split 2x4 outer-product `fdot2` for `QK^T`, and direct non-shuffled `hfma2` for `PV`.
+ * Handles both contiguous causal prefixes (`allVisibleAll`) and general sparse index lists (`>2048` ctx)
+ * natively within one single-pass kernel.
+ */
+template<int GroupHeads, int BQ, int MinBlocks>
+__global__ __launch_bounds__(64 * GroupHeads, MinBlocks)
+void selectedAttentionFP16PrefillFlashDirect(QwenSparseAttention p)
+{
+    static_assert(BQ == 2 || BQ == 4, "Closed FlashDirect prefill row tile");
+    static_assert(GroupHeads == 3 || GroupHeads == 6, "Closed FlashDirect head group");
+    constexpr int Threads = 64 * GroupHeads;
+    constexpr int R_PV = (BQ == 4) ? 2 : 1;
+    using NativePair = _Float16 __attribute__((ext_vector_type(2)));
+
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int qBlk = int(gridDim.x) - 1 - int(blockIdx.x);
+    const int r0 = qBlk * BQ;
+    const int lane = int(threadIdx.x) & 63;
+    const int wave = int(threadIdx.x) >> 6;
+    const int group = (p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads;
+    const int head = group + wave - p.query_head_start;
+    const bool owned = head >= 0 && head < p.query_heads;
+    const bool firstConsumer = (group + wave == max(group, p.query_head_start));
+    if (r0 >= r.live_rows)
+    {
+        if (owned && lane == 0 && p.observations)
+        {
+#pragma unroll
+            for (int ri = 0; ri < BQ; ++ri)
+            {
+                const int row = r0 + ri;
+                if (row < p.row_capacity)
+                    p.observations[row * p.query_heads + head] = {};
+            }
+        }
+        return;
+    }
+
+    const int kvHead = group / 12 - p.kv_head_start;
+
+    const int liveCount = min(BQ, r.live_rows - r0);
+    int totals_cnt[BQ];
+    int origin0 = 0, capacity0 = 0;
+    bool allVisibleAll = true;
+    int maxTotal = 0;
+#pragma unroll
+    for (int ri = 0; ri < BQ; ++ri)
+    {
+        const int row = r0 + ri;
+        if (ri < liveCount)
+        {
+            const int tot = p.selected_count[row];
+            require(tot > 0 && tot <= QwenSparseSelected);
+            totals_cnt[ri] = tot;
+            if (tot > maxTotal) maxTotal = tot;
+            int org = 0, cap = 0;
+            require(detail::resolveMapping(p.kv, r, row, p.token_capacity, org, cap));
+            if (ri == 0) { origin0 = org; capacity0 = cap; }
+            else if (org != origin0 || cap != capacity0) allVisibleAll = false;
+            if (tot != r.prefix_tokens + row + 1) allVisibleAll = false;
+        }
+        else
+        {
+            totals_cnt[ri] = 0;
+        }
+    }
+
+    // G=3, BQ=4: 6,144 + 8,448 + 1,536 = 16,128 B (4 CTAs/CU = 12 waves/CU on gfx906)
+    // G=6, BQ=2: 6,144 + 8,448 + 1,536 = 16,128 B (4 CTAs/CU on gfx906)
+    __shared__ __align__(16) half2 sQ[GroupHeads][128][BQ];
+    __shared__ __align__(16) union
+    {
+        uint2 k[32][33];                  // 8,448 B: 2 D-halves x 16 pairs x 32 key-pairs (+1 pad -> 0 bank conflicts)
+        uint4 v[16][32];                  // 8,192 B: 16 tokens x 32 dim-quads
+        float sc[GroupHeads][BQ][65];     // 3,120 B (G=3,BQ=4 or G=6,BQ=2)
+    } sKV;
+    __shared__ __align__(16) half sP[GroupHeads][64][BQ];
+
+    const auto *keyHeadBase = static_cast<const std::byte *>(p.kv.keys.data) +
+                              std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+    const auto *valHeadBase = static_cast<const std::byte *>(p.kv.values.data) +
+                              std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+    const std::size_t keyTokStride = p.kv.keys.token_stride_bytes;
+    const std::size_t valTokStride = p.kv.values.token_stride_bytes;
+
+    if (allVisibleAll)
+    {
+        const int baseTotal = r.prefix_tokens + r0 + 1;
+#pragma unroll 1
+        for (int ri = 0; ri < BQ; ++ri)
+        {
+            if (ri < liveCount && owned)
+            {
+                const float *src = p.query + (std::size_t(r0 + ri) * p.query_heads + head) * 256;
+                sQ[wave][lane][ri]      = __floats2half2_rn(src[lane * 2] * 0.0625f, src[lane * 2 + 1] * 0.0625f);
+                sQ[wave][lane + 64][ri] = __floats2half2_rn(src[(lane + 64) * 2] * 0.0625f, src[(lane + 64) * 2 + 1] * 0.0625f);
+            }
+            else
+            {
+                sQ[wave][lane][ri] = __float2half2_rn(0.0f);
+                sQ[wave][lane + 64][ri] = __float2half2_rn(0.0f);
+            }
+        }
+
+        float maximum[R_PV], denominator[R_PV];
+        float2 totals[R_PV][4];
+#pragma unroll
+        for (int r_i = 0; r_i < R_PV; ++r_i)
+        {
+            maximum[r_i] = -INFINITY;
+            denominator[r_i] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) totals[r_i][c] = make_float2(0.0f, 0.0f);
+        }
+
+#pragma unroll 1
+        for (int begin = 0; begin < maxTotal; begin += 64)
+        {
+            const int maxCount = min(64, maxTotal - begin);
+#pragma unroll
+            for (int ri = 0; ri < BQ; ++ri)
+            {
+                const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                if (begin < tot)
+                {
+                    const int count = min(64, tot - begin);
+                    if (lane < count)
+                    {
+                        const auto *indices = p.selected + std::size_t(r0 + ri) * QwenSparseSelected;
+                        require(indices[begin + lane] == begin + lane);
+                    }
+                }
+            }
+
+            float r_tm[R_PV], r_td[R_PV];
+            {
+                const int dh = lane >> 5, kp = lane & 31;
+                float sc0[BQ]{}, sc1[BQ]{};
+                auto *sKh = reinterpret_cast<half2 (*)[66]>(sKV.k);
+#pragma unroll 1
+                for (int p0 = 0; p0 < 64; p0 += 16)
+                {
+#pragma unroll 1
+                    for (int idx = int(threadIdx.x); idx < maxCount * 8; idx += Threads)
+                    {
+                        const int tok = idx >> 3, side = (idx >> 2) & 1, v4 = idx & 3;
+                        const int phys = detail::physicalRow(begin + tok, origin0, capacity0);
+                        const std::size_t byteOff = std::size_t((side * 64 + p0 + v4 * 4) * 2) * sizeof(half);
+                        const uint4 kv = *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(phys) * keyTokStride + byteOff);
+                        const int bp = side * 16 + v4 * 4;
+                        sKh[bp + 0][tok] = __builtin_bit_cast(half2, kv.x);
+                        sKh[bp + 1][tok] = __builtin_bit_cast(half2, kv.y);
+                        sKh[bp + 2][tok] = __builtin_bit_cast(half2, kv.z);
+                        sKh[bp + 3][tok] = __builtin_bit_cast(half2, kv.w);
+                    }
+                    __syncthreads();
+                    if (owned)
+                    {
+                        const int qb = dh * 64 + p0, kb = dh * 16;
+#pragma unroll 2
+                        for (int dp = 0; dp < 16; ++dp)
+                        {
+                            const uint2 k2 = sKV.k[kb + dp][kp];
+                            const NativePair k0 = __builtin_bit_cast(NativePair, k2.x);
+                            const NativePair k1 = __builtin_bit_cast(NativePair, k2.y);
+                            if constexpr (BQ == 4)
+                            {
+                                const uint4 q4 = *reinterpret_cast<const uint4 *>(&sQ[wave][qb + dp][0]);
+                                const NativePair q0 = __builtin_bit_cast(NativePair, q4.x);
+                                const NativePair q1 = __builtin_bit_cast(NativePair, q4.y);
+                                const NativePair q2 = __builtin_bit_cast(NativePair, q4.z);
+                                const NativePair q3 = __builtin_bit_cast(NativePair, q4.w);
+                                sc0[0] = __builtin_amdgcn_fdot2(q0, k0, sc0[0], false);
+                                sc1[0] = __builtin_amdgcn_fdot2(q0, k1, sc1[0], false);
+                                sc0[1] = __builtin_amdgcn_fdot2(q1, k0, sc0[1], false);
+                                sc1[1] = __builtin_amdgcn_fdot2(q1, k1, sc1[1], false);
+                                sc0[2] = __builtin_amdgcn_fdot2(q2, k0, sc0[2], false);
+                                sc1[2] = __builtin_amdgcn_fdot2(q2, k1, sc1[2], false);
+                                sc0[3] = __builtin_amdgcn_fdot2(q3, k0, sc0[3], false);
+                                sc1[3] = __builtin_amdgcn_fdot2(q3, k1, sc1[3], false);
+                            }
+                            else
+                            {
+                                const uint2 q2 = *reinterpret_cast<const uint2 *>(&sQ[wave][qb + dp][0]);
+                                const NativePair q0 = __builtin_bit_cast(NativePair, q2.x);
+                                const NativePair q1 = __builtin_bit_cast(NativePair, q2.y);
+                                sc0[0] = __builtin_amdgcn_fdot2(q0, k0, sc0[0], false);
+                                sc1[0] = __builtin_amdgcn_fdot2(q0, k1, sc1[0], false);
+                                sc0[1] = __builtin_amdgcn_fdot2(q1, k0, sc0[1], false);
+                                sc1[1] = __builtin_amdgcn_fdot2(q1, k1, sc1[1], false);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (owned)
+                {
+#pragma unroll
+                    for (int ri = 0; ri < BQ; ++ri)
+                    {
+                        const float a = sc0[ri] + __shfl_xor(sc0[ri], 32, 64);
+                        const float b = sc1[ri] + __shfl_xor(sc1[ri], 32, 64);
+                        if (dh == 0)
+                        {
+                            sKV.sc[wave][ri][kp * 2] = a;
+                            sKV.sc[wave][ri][kp * 2 + 1] = b;
+                        }
+                    }
+                }
+#if defined(__GFX9__)
+                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
+            }
+
+            const int rp_pv = lane >> 5, dc_pv = lane & 31;
+            if (owned)
+            {
+#pragma unroll 1
+                for (int ri = 0; ri < BQ; ++ri)
+                {
+                    const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                    const int cnt = (begin < tot) ? min(64, tot - begin) : 0;
+                    if (cnt > 0)
+                    {
+                        const float sc = (lane < cnt) ? sKV.sc[wave][ri][lane] : -INFINITY;
+                        float tm = sc;
+#pragma unroll
+                        for (int d = 32; d; d >>= 1) tm = fmaxf(tm, __shfl_xor(tm, d, 64));
+                        const float ex = (lane < cnt) ? expf(sc - tm) : 0.0f;
+                        sP[wave][lane][ri] = __float2half_rn(ex * 0x1p-7f);
+                        float td = ex;
+#pragma unroll
+                        for (int d = 32; d; d >>= 1) td += __shfl_xor(td, d, 64);
+                        if constexpr (BQ == 4)
+                        {
+                            if ((ri >> 1) == rp_pv) { r_tm[ri & 1] = tm; r_td[ri & 1] = td * 0x1p-7f; }
+                        }
+                        else
+                        {
+                            if (ri == rp_pv) { r_tm[0] = tm; r_td[0] = td * 0x1p-7f; }
+                        }
+                    }
+                    else
+                    {
+                        sP[wave][lane][ri] = __float2half_rn(0.0f);
+                        if constexpr (BQ == 4)
+                        {
+                            if ((ri >> 1) == rp_pv) { r_tm[ri & 1] = -INFINITY; r_td[ri & 1] = 0.0f; }
+                        }
+                        else
+                        {
+                            if (ri == rp_pv) { r_tm[0] = -INFINITY; r_td[0] = 0.0f; }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            {
+                half2 weighted[R_PV][4];
+#pragma unroll
+                for (int r_i = 0; r_i < R_PV; ++r_i)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) weighted[r_i][c] = __float2half2_rn(0.0f);
+
+#pragma unroll 1
+                for (int tc = 0; tc < maxCount; tc += 16)
+                {
+                    const int tlim = min(16, maxCount - tc);
+#pragma unroll 1
+                    for (int idx = int(threadIdx.x); idx < tlim * 32; idx += Threads)
+                    {
+                        const int tok = idx >> 5, vec = idx & 31;
+                        const int phys = detail::physicalRow(begin + tc + tok, origin0, capacity0);
+                        sKV.v[tok][vec] = *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(phys) * valTokStride + vec * 16);
+                    }
+                    __syncthreads();
+                    if (owned)
+                    {
+#pragma unroll 2
+                        for (int t = 0; t < tlim; ++t)
+                        {
+                            const uint4 vv = sKV.v[t][dc_pv];
+                            const half2 v0 = __builtin_bit_cast(half2, vv.x);
+                            const half2 v1 = __builtin_bit_cast(half2, vv.y);
+                            const half2 v2 = __builtin_bit_cast(half2, vv.z);
+                            const half2 v3 = __builtin_bit_cast(half2, vv.w);
+                            if constexpr (BQ == 4)
+                            {
+                                const half2 pp = *reinterpret_cast<const half2 *>(&sP[wave][tc + t][rp_pv * 2]);
+                                const half2 pr0 = __low2half2(pp), pr1 = __high2half2(pp);
+                                weighted[0][0] = __hfma2(pr0, v0, weighted[0][0]);
+                                weighted[0][1] = __hfma2(pr0, v1, weighted[0][1]);
+                                weighted[0][2] = __hfma2(pr0, v2, weighted[0][2]);
+                                weighted[0][3] = __hfma2(pr0, v3, weighted[0][3]);
+                                weighted[1][0] = __hfma2(pr1, v0, weighted[1][0]);
+                                weighted[1][1] = __hfma2(pr1, v1, weighted[1][1]);
+                                weighted[1][2] = __hfma2(pr1, v2, weighted[1][2]);
+                                weighted[1][3] = __hfma2(pr1, v3, weighted[1][3]);
+                            }
+                            else
+                            {
+                                const half2 pr0 = __half2half2(sP[wave][tc + t][rp_pv]);
+                                weighted[0][0] = __hfma2(pr0, v0, weighted[0][0]);
+                                weighted[0][1] = __hfma2(pr0, v1, weighted[0][1]);
+                                weighted[0][2] = __hfma2(pr0, v2, weighted[0][2]);
+                                weighted[0][3] = __hfma2(pr0, v3, weighted[0][3]);
+                            }
+                        }
+                    }
+                    if (tc + 16 < maxCount || begin + 64 < maxTotal) __syncthreads();
+                }
+
+                if (owned)
+                {
+#pragma unroll
+                    for (int r_i = 0; r_i < R_PV; ++r_i)
+                    {
+                        const int ri = rp_pv * R_PV + r_i;
+                        const int tot = (ri < liveCount) ? (baseTotal + ri) : 0;
+                        if (begin < tot)
+                        {
+                            const float nextMaximum = fmaxf(maximum[r_i], r_tm[r_i]);
+                            const auto scales = sparseHalfOnlineScales(maximum[r_i], r_tm[r_i], denominator[r_i], nextMaximum);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                const float2 val = __half22float2(weighted[r_i][c]);
+                                totals[r_i][c].x = fmaf(totals[r_i][c].x, scales.previous, val.x * scales.tile);
+                                totals[r_i][c].y = fmaf(totals[r_i][c].y, scales.previous, val.y * scales.tile);
+                            }
+                            denominator[r_i] = fmaf(denominator[r_i], scales.previous, r_td[r_i] * scales.tile);
+                            maximum[r_i] = nextMaximum;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (owned)
+        {
+            const int rp_pv = lane >> 5, dc_pv = lane & 31;
+#pragma unroll
+            for (int r_i = 0; r_i < R_PV; ++r_i)
+            {
+                const int ri = rp_pv * R_PV + r_i;
+                if (ri < liveCount)
+                {
+                    require(isfinite(denominator[r_i]) && denominator[r_i] > 0.0f);
+                    const int row = r0 + ri;
+                    const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + head) * 256 + dc_pv * 8;
+                    float *outRow = p.output + rowHeadOff;
+                    const float *gateRow = p.gate ? (p.gate + rowHeadOff) : nullptr;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        float v0 = totals[r_i][c].x / denominator[r_i];
+                        float v1 = totals[r_i][c].y / denominator[r_i];
+                        if (gateRow)
+                        {
+                            v0 *= 1.0f / (1.0f + expf(-gateRow[c * 2]));
+                            v1 *= 1.0f / (1.0f + expf(-gateRow[c * 2 + 1]));
+                        }
+                        outRow[c * 2] = v0;
+                        outRow[c * 2 + 1] = v1;
+                    }
+                    if (dc_pv == 0 && p.observations)
+                    {
+                        const int tot = baseTotal + ri;
+                        QwenSparseAttentionObservation obs{};
+                        obs.selected_tokens = static_cast<std::uint32_t>(tot);
+                        obs.key_elements = firstConsumer ? static_cast<std::uint64_t>(tot) * 256u : 0u;
+                        obs.value_elements = firstConsumer ? static_cast<std::uint64_t>(tot) * 256u : 0u;
+                        p.observations[row * p.query_heads + head] = obs;
+                    }
+                }
+                else if (dc_pv == 0 && p.observations && (r0 + ri) < p.row_capacity)
+                {
+                    p.observations[(r0 + ri) * p.query_heads + head] = {};
+                }
+            }
+        }
+        return;
+    }
+
+    // General sparse path (>2048 contexts where selected lists diverge across rows):
+    // single-pass direct output reusing sQ, sKV, sP with exact sparse selected-ID validation.
+    for (int ri = 0; ri < liveCount; ++ri)
+    {
+        const int row = r0 + ri;
+        const int total = totals_cnt[ri];
+        int origin = 0, capacity = 0;
+        require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+        if (owned)
+        {
+            const float *src = p.query + (std::size_t(row) * p.query_heads + head) * 256;
+            sQ[wave][lane][0]      = __floats2half2_rn(src[lane * 2] * 0.0625f, src[lane * 2 + 1] * 0.0625f);
+            sQ[wave][lane + 64][0] = __floats2half2_rn(src[(lane + 64) * 2] * 0.0625f, src[(lane + 64) * 2 + 1] * 0.0625f);
+        }
+        float maximum = -INFINITY, denominator = 0.0f;
+        float2 totals[4]{};
+        const auto *indices = p.selected + std::size_t(row) * QwenSparseSelected;
+        const int rp_pv = lane >> 5, dc_pv = lane & 31;
+#pragma unroll 1
+        for (int begin = 0; begin < total; begin += 64)
+        {
+            const int count = min(64, total - begin);
+            if (lane < count)
+            {
+                const int logical = indices[begin + lane];
+                require(logical >= 0 && logical < r.prefix_tokens + row + 1 &&
+                    (begin + lane == 0 || logical > indices[begin + lane - 1]));
+            }
+            float tileMaximum = -INFINITY, tileDenominator = 0.0f;
+            {
+                const int dh = lane >> 5, kp = lane & 31;
+                float sc0 = 0.0f, sc1 = 0.0f;
+                auto *sKh = reinterpret_cast<half2 (*)[66]>(sKV.k);
+#pragma unroll 1
+                for (int p0 = 0; p0 < 64; p0 += 16)
+                {
+#pragma unroll 1
+                    for (int idx = int(threadIdx.x); idx < count * 8; idx += Threads)
+                    {
+                        const int tok = idx >> 3, side = (idx >> 2) & 1, v4 = idx & 3;
+                        const int phys = detail::physicalRow(indices[begin + tok], origin, capacity);
+                        const std::size_t byteOff = std::size_t((side * 64 + p0 + v4 * 4) * 2) * sizeof(half);
+                        const uint4 kv = *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(phys) * keyTokStride + byteOff);
+                        const int bp = side * 16 + v4 * 4;
+                        sKh[bp + 0][tok] = __builtin_bit_cast(half2, kv.x);
+                        sKh[bp + 1][tok] = __builtin_bit_cast(half2, kv.y);
+                        sKh[bp + 2][tok] = __builtin_bit_cast(half2, kv.z);
+                        sKh[bp + 3][tok] = __builtin_bit_cast(half2, kv.w);
+                    }
+                    __syncthreads();
+                    if (owned)
+                    {
+                        const int qb = dh * 64 + p0, kb = dh * 16;
+#pragma unroll 2
+                        for (int dp = 0; dp < 16; ++dp)
+                        {
+                            const NativePair q0 = __builtin_bit_cast(NativePair, sQ[wave][qb + dp][0]);
+                            const uint2 k2 = sKV.k[kb + dp][kp];
+                            sc0 = __builtin_amdgcn_fdot2(q0, __builtin_bit_cast(NativePair, k2.x), sc0, false);
+                            sc1 = __builtin_amdgcn_fdot2(q0, __builtin_bit_cast(NativePair, k2.y), sc1, false);
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (owned)
+                {
+                    const float a = sc0 + __shfl_xor(sc0, 32, 64);
+                    const float b = sc1 + __shfl_xor(sc1, 32, 64);
+                    if (dh == 0) { sKV.sc[wave][0][kp * 2] = a; sKV.sc[wave][0][kp * 2 + 1] = b; }
+                }
+#if defined(__GFX9__)
+                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+                __syncthreads();
+#endif
+                if (owned)
+                {
+                    const float sc = (lane < count) ? sKV.sc[wave][0][lane] : -INFINITY;
+                    tileMaximum = sc;
+#pragma unroll
+                    for (int d = 32; d; d >>= 1) tileMaximum = fmaxf(tileMaximum, __shfl_xor(tileMaximum, d, 64));
+                    const float ex = (lane < count) ? expf(sc - tileMaximum) : 0.0f;
+                    sP[wave][lane][0] = __float2half_rn(ex * 0x1p-7f);
+                    tileDenominator = ex;
+#pragma unroll
+                    for (int d = 32; d; d >>= 1) tileDenominator += __shfl_xor(tileDenominator, d, 64);
+                    tileDenominator *= 0x1p-7f;
+                }
+            }
+            __syncthreads();
+
+            half2 weighted[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) weighted[c] = __float2half2_rn(0.0f);
+#pragma unroll 1
+            for (int tc = 0; tc < count; tc += 16)
+            {
+                const int tlim = min(16, count - tc);
+#pragma unroll 1
+                for (int idx = int(threadIdx.x); idx < tlim * 32; idx += Threads)
+                {
+                    const int tok = idx >> 5, vec = idx & 31;
+                    const int phys = detail::physicalRow(indices[begin + tc + tok], origin, capacity);
+                    sKV.v[tok][vec] = *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(phys) * valTokStride + vec * 16);
+                }
+                __syncthreads();
+                if (owned)
+                {
+#pragma unroll 2
+                    for (int t = 0; t < tlim; ++t)
+                    {
+                        if ((t & 1) == rp_pv)
+                        {
+                            const half2 pr = __half2half2(sP[wave][tc + t][0]);
+                            const uint4 vv = sKV.v[t][dc_pv];
+                            weighted[0] = __hfma2(pr, __builtin_bit_cast(half2, vv.x), weighted[0]);
+                            weighted[1] = __hfma2(pr, __builtin_bit_cast(half2, vv.y), weighted[1]);
+                            weighted[2] = __hfma2(pr, __builtin_bit_cast(half2, vv.z), weighted[2]);
+                            weighted[3] = __hfma2(pr, __builtin_bit_cast(half2, vv.w), weighted[3]);
+                        }
+                    }
+                }
+                if (tc + 16 < count || begin + 64 < total) __syncthreads();
+            }
+            if (owned)
+            {
+                const float nextMaximum = fmaxf(maximum, tileMaximum);
+                const auto scales = sparseHalfOnlineScales(maximum, tileMaximum, denominator, nextMaximum);
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                {
+                    const float2 val = __half22float2(weighted[c]);
+                    totals[c].x = fmaf(totals[c].x, scales.previous, val.x * scales.tile);
+                    totals[c].y = fmaf(totals[c].y, scales.previous, val.y * scales.tile);
+                }
+                denominator = fmaf(denominator, scales.previous, tileDenominator * scales.tile);
+                maximum = nextMaximum;
+            }
+        }
+        if (owned)
+        {
+            require(isfinite(denominator) && denominator > 0.0f);
+            const std::size_t rowHeadOff = (std::size_t(row) * p.query_heads + head) * 256 + dc_pv * 8;
+            float *outRow = p.output + rowHeadOff;
+            const float *gateRow = p.gate ? (p.gate + rowHeadOff) : nullptr;
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const float tx = totals[c].x + __shfl_xor(totals[c].x, 32, 64);
+                const float ty = totals[c].y + __shfl_xor(totals[c].y, 32, 64);
+                if (rp_pv == 0)
+                {
+                    float v0 = tx / denominator;
+                    float v1 = ty / denominator;
+                    if (gateRow)
+                    {
+                        v0 *= 1.0f / (1.0f + expf(-gateRow[c * 2]));
+                        v1 *= 1.0f / (1.0f + expf(-gateRow[c * 2 + 1]));
+                    }
+                    outRow[c * 2] = v0;
+                    outRow[c * 2 + 1] = v1;
+                }
+            }
+            if (lane == 0 && p.observations)
+            {
+                QwenSparseAttentionObservation obs{};
+                obs.selected_tokens = static_cast<std::uint32_t>(total);
+                obs.key_elements = firstConsumer ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                obs.value_elements = firstConsumer ? static_cast<std::uint64_t>(total) * 256u : 0u;
+                p.observations[row * p.query_heads + head] = obs;
+            }
+        }
+        __syncthreads();
+    }
+    if (owned && lane == 0 && p.observations)
+    {
+        for (int ri = liveCount; ri < BQ; ++ri)
+        {
+            const int row = r0 + ri;
+            if (row < p.row_capacity)
+                p.observations[row * p.query_heads + head] = {};
+        }
+    }
+}
 } // namespace llaminar2::qwen4exp::rocm_sparse_detail
