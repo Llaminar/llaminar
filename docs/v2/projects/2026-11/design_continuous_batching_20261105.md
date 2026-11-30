@@ -262,6 +262,17 @@ this document. An old prefix-only VRAM budget is not silently reinterpreted as
 the entire live KV pool cap. Remove replaced names with a documented migration,
 rather than retaining a second independent prefix-payload allocator.
 
+**Owner decision (2026-11-30):** the README `--paged-kv-*` set is the only
+agreed control surface for the pool, host tier, disk tier and retention. The
+overlapping `--prefix-cache-ram-budget-mb`, `--prefix-cache-vram-budget-mb`,
+`--prefix-cache-disk-budget-mb` and `--prefix-cache-disk-dir` controls are
+retired: CLI, YAML, help, document and tests, with no alias and no second
+prefix store. `--paged-kv-pool-mode` bounds the pool and never selects the
+ring or packed implementation; topology and codec facts select the route.
+Whether the remaining non-budget `--prefix-cache*` flags (enable, block size,
+storage, MoE policy, terminal state) stay in scope is still open with the
+owner.
+
 Disk enablement validates the configured location, ownership, finite quota and
 admitted persistence route before readiness. Never silently substitute a system,
 network or another volume. The engine owns only its namespace/files and never

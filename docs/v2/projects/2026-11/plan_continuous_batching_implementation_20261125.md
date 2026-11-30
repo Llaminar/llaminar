@@ -98,9 +98,11 @@ resolve any proposed default change. The typed intents have installed
 `--serving-*` and `--paged-kv-*` CLI/YAML spellings, added deliberately for
 tuning and A/B comparison (design §4.3). Do not add further option tables
 outside that canonical parser, and do not silently reinterpret a prefix-only
-VRAM cap as the entire live KV pool cap. How the existing `--prefix-cache-*`
-budgets relate to the `--paged-kv-*` controls, and when the replaced names
-retire, is an open P0 item (design §4.3).
+VRAM cap as the entire live KV pool cap. Owner decision (2026-11-30, design
+§4.3): the overlapping `--prefix-cache-{ram,vram,disk}-budget-mb` and
+`--prefix-cache-disk-dir` controls are retired in favour of the `--paged-kv-*`
+set, and pool mode never selects the ring or packed route. The scope of the
+non-budget `--prefix-cache*` flags is still open.
 These implementation details do not reopen the selected architectural direction.
 
 The pressure guarantee is precise: admitted physical ownership is never
