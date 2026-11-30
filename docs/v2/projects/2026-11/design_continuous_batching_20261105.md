@@ -288,11 +288,13 @@ TurboQuant metadata, alignment and guards. A logical interval can require
 several physical classes. Hybrid main and shifted predictor roles stay distinct;
 an all-recurrent participant receives no dummy attention pages.
 
-P0/P1 must model AQ8 request-origin basis lifetime, asymmetric V codecs, QFN
-compressed/indexer history and raw partial tails, selected-read metadata and
-model-owned shifted-MTP origins explicitly. A second page is not a new AQ8
-sequence; shifted origin is not universally main minus one. Paging dense K/V
-while retaining an unaccounted full-context auxiliary bank is incomplete.
+P0/P1 must model QFN compressed/indexer history and raw partial tails,
+selected-read metadata and model-owned shifted-MTP origins explicitly; shifted
+origin is not universally main minus one. Paging dense K/V while retaining an
+unaccounted full-context auxiliary bank is incomplete. AQ8 request-origin bases
+and asymmetric quantized V codecs remain current ring inventory only. §7.1
+excludes them from pooled/tier paths, so admission refuses them. Paging them
+would require a separate owner decision and its own basis-lifetime contract.
 
 Model-defined state formats (§7.1) follow the same rule. DeepSeek-V4 keeps its
 attention state in model-owned banks: a raw sliding-window ring, compressor
@@ -529,8 +531,8 @@ Require three typed interfaces, not a generic mutable “page view”:
 Reserve → write → operation-readable publication → accepted commit are distinct
 transitions. Reserve is not readability; a ready tentative suffix is not
 committed history. Per-query masks/lengths cannot expose unwritten or rejected
-positions. Every table snapshot retains its payload, AQ8 basis, QFN auxiliary
-history and checkpoint dependencies—not just a copied header.
+positions. Every table snapshot retains its payload, QFN auxiliary history,
+model-owned state references and checkpoint dependencies—not just a copied header.
 
 Access registration is atomic against closing the old view. Its lifetime starts
 **before enqueue**: a registered but not yet submitted reader remains a borrower.
@@ -632,8 +634,8 @@ are disk compression, or an exact layout permutation inside declared
 pack/scatter.
 
 The format comes from the model, not the tier. Ordinary attention models
-prescribe no KV storage format; storing their FP32 K/V reproduces the model
-exactly, and everything else is an engine trade-off. Where a model defines its
+prescribe no KV storage format. FP32 storage preserves the emitted FP32 K/V
+exactly; every other storage format is an engine trade-off. Where a model defines its
 state format, that format is fixed and carried unchanged.
 
 **Pooled/tier codec set (needed and practical):**
@@ -643,13 +645,14 @@ state format, that format is fixed and carried unchanged.
 | Model-defined formats | DeepSeek-V4 FP8/BF16 KV records and MXFP4 indexer keys (QAT-defined); QFN FP16 sparse-attention program | Fixed by the model; carried unchanged; own page classes (§4.4) |
 | FP32 | Exact reference and parity oracle | All backends |
 | FP16 | General production codec; next pooled codec after FP32 | All backends; byte-copy movement, no basis or codebook |
-| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: resident pool, RAM and disk tiers (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. |
+| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: resident pool, RAM and disk tiers (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. At 4e2a7aee8 only the resident packed pool exists. The implementer reports byte parity with the ring as focused AVX-512 Integration diagnostics at 781449d14 (external MPI, no canonical CTest), not full qualification. Q16_1 RAM/disk archive, import and attach are required but not implemented. |
 | TQ8/TQ4, AQ8, Q8_1, BF16 | Existing ring codecs | Not extended to pooled/tier paths. Pooled admission refuses them with a typed diagnostic; admitting one requires per-platform evidence. |
 
 **Auto default.** Unchanged: Q16_1 on CPU, FP16 on GPU. Once the supported
-codecs are fully implemented, a production evaluation selects the Auto default
-per platform and architecture (implementation plan P9). Harness results are
-input to that evaluation, never its substitute.
+codecs are fully implemented, a production evaluation (implementation plan P9)
+may change the Auto default only for eligible codec/platform/topology cells it
+actually qualifies. Unqualified cells keep the current default. Harness results
+are input to that evaluation, never its substitute.
 
 **Not adopted (owner approval required):** using the RAM tier as a CPU attention
 tier would have the CPU attend RAM-resident pages as canonical summaries and
@@ -1249,7 +1252,7 @@ These are qualification contracts, not claims that named tests already exist:
 | Conservation | Every debit/convert/return through shared partial tails, COW, speculation, cancellation, retired/reused grants and actual final borrower retirement; exact-fit negative controls |
 | Progress | All live requests need growth; tiers off/full; finite staging/event/table shortage; safe-order and displacement witnesses; no circular evacuation dependency or independent maxima simply moved into RAM |
 | Admission / fairness | Pressure with spare records, Q=0 direct admit, queue full, stale pre-record cancel, bounded bypass/drain, cold long requests versus hot arrivals, repeated suspension and actual wakes |
-| Sharing / provenance | Identical physical frames, divergent tails, surviving aliases, deduplicated import, AQ8 second page, QFN selected history, model-specific shifted origin, incompatible/trust/archive rejection before payload access |
+| Sharing / provenance | Identical physical frames, divergent tails, surviving aliases, deduplicated import, QFN selected history, model-specific shifted origin, typed refusal of codecs outside §7.1, incompatible/trust/archive rejection before payload access |
 | Three visibility states | Unwritten/tentative/committed distinction, registered-not-enqueued readers, late borrower refusal, rollback/reappend within one frame, abort/version burn, table/native referent lifetime |
 | Native arithmetic | Noncontiguous/permuted frames; partial pages; all supported formats/codebooks, live M/N/K and CPU ISA/thread geometry; optimized ordinary/MTP paths |
 | Continuation | Full recurrent/MTP/sampler/DRY/handoff/grant state; same-request restore versus new-prefix attachment; zero/some/all acceptance and exactly-once correction; repeated movement without duplicate output |

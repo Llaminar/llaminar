@@ -175,7 +175,7 @@ unrelated process groups or infer a final result from the wrapper alone.
 | E2/E3: complete gates and numerical matrix | P8: complete Unit/preflight and canonical receipts, AVX2/AVX512/applicable ARM, native captures and canonical frozen-history panels |
 | E4: economy | P9: matched dedicated-host Release useful-throughput/latency under real pressure and tier routes, plus isolated native profiling |
 | Runtime custody | Exact source/build/runtime/loaded-code identities and exits; hashes and registration alone do not establish execution origin or retirement |
-| Chunk invariance and fingerprint (PR #73) | P3/P8: restored pages equal cold prefill only with chunk-invariant producers. PR #73 makes GDN/explicit-operand GPU prefill projections fixed-K and bumps the prefix fingerprint to v19; merge to one version above both changes and verify the remaining K/V producers |
+| Chunk invariance and fingerprint (PR #73) | P3/P8: restored pages equal cold prefill only with chunk-invariant producers. PR #73 fences v18 archives with prefix-cache v19 for its fixed-K GDN/explicit-operand GPU prefill projections. PR #67 adopts one coordinated prefix/archive compatibility identity with #73. It bumps the shared domain only when its own semantics are genuinely incompatible with that identity, not automatically at merge. Verify the remaining K/V producers for chunk invariance |
 
 The last independently reviewed complete AVX512 gate remained FAIL; complete
 AVX2 and accepted complete preflight evidence remained open. Reconcile later
@@ -192,7 +192,7 @@ installed interfaces. Inspect the exact implementation head before modifying.
 | Configuration / admission | `src/v2/config/OrchestrationConfigParser.cpp`, `OrchestrationConfigDocument.*`; `execution/config/ServingCapacity.h`; planning `PhysicalMemoryAuthority.*`, `PhysicalMemoryBOM.h`, `KVCacheMemoryEstimator.*`, `RankMemoryPlanInputs.*`, `MoEOverlayMemoryPlanInputs.*` | Typed tier intents, S/Q/R versus residency, physical-domain identities, complete BOM and maximal legal pool |
 | Page authority | `src/v2/planning/PhysicalPagePool.*` and PMA | Finite grants, exact conservation and original-incarnation returns, three visibility interfaces and bounded retirement; no second live ledger |
 | Kernel/cache seam | `src/v2/kernels/IKVCache.h`, CPU ring/hybrid implementations, CUDA/ROCm KV implementations and `KernelFactory` | Native append/attention/COW/truncate/import/export for real layouts; no full-history gather or fixed-stride payload owner |
-| Native auxiliary history | `kernels/cpu/CPURingKVCacheAnchored.inl`, `kernels/qwen4exp/QwenSparseAttention.h`, `kernels/kvcache/CacheAuxiliaryState.h`, `execution/mtp/MTPShiftedCacheOrigin.h` | AQ8 basis, QFN compressed/selected history and partial tails, model-owned shifted coordinates and portable provenance |
+| Native auxiliary history | `kernels/cpu/CPURingKVCacheAnchored.inl`, `kernels/qwen4exp/QwenSparseAttention.h`, `kernels/kvcache/CacheAuxiliaryState.h`, `execution/mtp/MTPShiftedCacheOrigin.h` | QFN compressed/selected history and partial tails, model-owned shifted coordinates and portable provenance. AQ8 anchored ring state is current ring inventory only, excluded from pooled/tier paths (design §7.1) |
 | Session / continuation | `src/v2/execution/serving/ServingSession.*`, `ServingWindowDecode*`; runner/device/rank/global orchestration | Request lifetime independent of residency; complete continuation manifests and authority-owned progress selection |
 | Graph / movement | `src/v2/memory/BufferArena.*`, stages/model graph builders, `TransferEngine` and retained transfer channels | Stable native bindings, exact live work, registered access frontiers, admitted pack/scatter and immutable storage completion |
 | Prefix / tiers | `src/v2/execution/prefix_cache/`, host arena and disk persistence implementations | Actual sharing, coherent archive sections, protected live references, replica directory, effective-use ordering and finite storage quota |
@@ -212,7 +212,7 @@ revision-5 contracts and required evidence; it is **not** blanket closure:
 | PKV-03 write/read/commit | §6: three typed objects, registered-before-enqueue accesses and same-frame content versions | P1/P2; native GPU and transfer proofs P6 |
 | PKV-04 early GPU feasibility | §7: CUDA and ROCm live-shape/captured-copy vertical witnesses before irreversible freeze | P2 native feasibility track; complete P6 remains mandatory |
 | PKV-05 queue and fairness | §§4.1, 5.1, 5.4, 13.1: direct/queued/refused outcomes, original response incarnation, bounded bypass/wakes | P5, with early P0/P1 interface bounds |
-| PKV-06 native family/provenance | §§4.4, 8.1, 9: AQ8/QFN/shifted origins and neutral authenticated archive sections | P0/P1 geometry, P2/P3 formats, P4 continuation |
+| PKV-06 native family/provenance | §§4.4, 7.1, 8.1, 9: QFN/model-defined state and shifted origins, neutral authenticated archive sections. AQ8 stays as current ring inventory, refused by pooled admission | P0/P1 geometry, P2/P3 formats, P4 continuation |
 | PKV-07 effective-use ordering | §8.2: successful attachment, replica-bound receipts, retention watermark and no-copy refresh | P3/P6, integrated P8 eviction after pins release |
 | PKV-08 topology agreement | §13.2: common usable state, exact decision/participants, prepare/commit/abort or seal | P0/P1 protocol model; P7 native composition |
 | PKV-09 final HTTP borrower | §12: bounded intake, complete simultaneous allocations, transferred response lease and cancellable delivery | P5/P8 production HTTP custody |
@@ -342,7 +342,11 @@ track. Unavailable native hardware is explicitly unqualified.
 **Format expansion:** the design §7.1 pooled/tier codec set, in this order:
 
 1. FP32, which exists today.
-2. The landed CPU-only packed Q16_1 exception, which has byte parity with the ring.
+2. The landed CPU-only packed Q16_1 exception (resident pool only at
+   4e2a7aee8). The implementer reports byte parity with the ring as focused
+   AVX-512 Integration diagnostics at 781449d14, not full qualification. Its
+   RAM/disk archive, import and attach are required (P3) but not yet
+   implemented.
 3. FP16 next: page geometry, view, append, CPU native16 attention, archive
    section, disk put/import and prefix attach.
 4. The model-defined formats with their own page classes: QFN selected/compressed
@@ -371,8 +375,10 @@ COW, collision-resolving ancestry/trust checks, coherent terminal/recurrent
 boundaries and deduplicated nonresident import. Define typed portable archive
 sections; reject incompatible format/numerical provenance before payload access.
 Archives carry the instance codec's native bytes. FP32, FP16 and the CPU-only
-Q16_1 exception get archive sections, disk put/import and prefix attach. A
+Q16_1 exception require archive sections, disk put/import and prefix attach. A
 CPU-only Q16_1 instance uses its RAM pool and disk tier like any other codec.
+At 4e2a7aee8 only FP32 has this route; FP16 and Q16_1 are required but not yet
+implemented.
 A codec mismatch is refused at attach, import and restore; nothing transcodes.
 The configurable page/chunk serving geometry (§2) resolves ONCE through the
 canonical config + admission path; every resolved value is used consistently for
@@ -643,8 +649,9 @@ every platform and architecture class:
 - Topology classes: CPU-only, GPU-only, mixed CPU/GPU, tiers on and off, and UMA.
 
 Report throughput, queue-inclusive TTFT, decode tail latency, capacity,
-tier-move cost and first-logit/KLD. That evidence selects the Auto default per
-platform. Harness results are input only.
+tier-move cost and first-logit/KLD. That evidence may change the Auto default
+only for eligible codec/platform/topology cells it actually qualifies.
+Unqualified cells keep the current default. Harness results are input only.
 
 Keep CPU physical-core/NUMA scaling, isolated GPU profiling, all-target spill
 builds and actual submitted launch/communication evidence separate from canonical
