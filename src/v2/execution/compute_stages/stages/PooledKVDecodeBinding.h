@@ -1088,8 +1088,8 @@ public:
                 LOG_ERROR("[PooledKVDecodeBinding] Shared prefix bank refused at layer " << layer);
                 return false;
             }
-            const auto &src_view = source.priorFor(static_cast<int>(layer))
-                                       ->snapshot.view();
+            const auto &source_snapshot = source.priorFor(static_cast<int>(layer))->snapshot;
+            const auto src_view = source_snapshot.view();
             const auto src_page_count = static_cast<int>(src_view.pageCount());
             if (full_pages > src_page_count ||
                 (tail_rows > 0 && full_pages >= src_page_count))
@@ -1097,11 +1097,7 @@ public:
                 LOG_ERROR("[PooledKVDecodeBinding] Shared prefix page geometry malformed");
                 return false;
             }
-            for (int p = 0; p < full_pages; ++p)
-            {
-                auto shared = src_view.pageAt(static_cast<std::size_t>(p)).share();
-                update->appendShared(std::move(shared), kv_heads_, head_dim_);
-            }
+            update->retainFullPrefix(source_snapshot, static_cast<std::size_t>(full_pages));
             if (tail_rows > 0)
             {
                 // Partial COW: copy ONLY the prefix remainder rows into a

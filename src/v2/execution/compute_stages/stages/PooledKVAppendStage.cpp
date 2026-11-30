@@ -228,166 +228,80 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
         return false;
     }
 
-    // Publication-source model (immutable sharing + private COW tail):
-    // - every prior FULL page is shared verbatim into the new bank;
-    // - the prior LAST page, when PARTIAL, is COW-extended: the new bank
-    //   shares pages 0..n-2, and ONE fresh private page holds the prior last
-    //   page's rows plus this step's new rows (M2: history beyond one page is
-    //   never lost);
-    // - a new page is started only when the prior last page was FULL, or when
-    //   there is no prior publication at all (initial prefill), in which case
-    //   the row count is split across any number of full/partial pages (M4).
-    // EXCLUSIVE TAIL (P2 economy, design line 43 "every writer owns an
-    // exclusive tail or COW destination"): when the prior last page is the
-    // request's OWN current private publication of its PERSISTENT tail frame,
-    // the step extends THAT frame in place — no copy of the prior tail rows is
-    // performed. The prior bank page (in the previous bank's snapshot) is then
-    // pin-relinquished so the frame is not double-unpinned when that bank is
-    // dropped. When the tail becomes full (or the step starts fresh) and ends
-    // with a partial page, the final partial page is written into a FRESH tail
-    // frame (rolled at prepareStep); its rows are not copied either.
-    // M4: multi-row splitting is supported FROM a partial tail (the caller
-    // boundary refuses continued prefill before execution for ATTENTION
-    // correctness; the append itself must never refuse rows>remaining).
-    const bool prior_live = params_.prior && params_.prior->live();
-    const bool has_prior = prior_live;
-    int prior_full_pages = 0;
-    int prior_last_rows = 0;
+    // Complete history enters the next publication as shared map chunks,
+    // not by republishing its descriptors. A partial last page is excluded
+    // from the retained prefix and replaced by exactly one new incarnation.
     const CPUFP32KVPage *prior_last = nullptr;
-    if (has_prior)
+    if (params_.prior && params_.prior->live())
     {
-        const auto &view = params_.prior->snapshot.view();
-        const auto page_count = view.pageCount();
-        prior_full_pages = static_cast<int>(page_count) - 1;
-        prior_last_rows = page_count == 0 ? 0 : view.pageAt(page_count - 1).rows();
-        prior_last = page_count == 0 ? nullptr : &view.pageAt(page_count - 1);
+        const auto &prior = params_.prior->snapshot;
+        prior_last = prior.pageAt(prior.pageCount() - 1);
+        const auto partial = prior_last->rows() < params_.page_tokens;
+        update->retainFullPrefix(prior, prior.pageCount() - (partial ? 1 : 0));
     }
-    const bool extend_partial =
-        has_prior && prior_last_rows > 0 && prior_last_rows < params_.page_tokens;
-    const bool in_place =
-        exclusive_tail && prior_last && prior_last->privatePublication() &&
-        extend_partial;
 
     int written = 0;
-    bool in_place_succeeded = false;
-    bool priors_shared = false;
-    if (in_place)
+    if (prior_last && prior_last->rows() < params_.page_tokens)
     {
-        // M2: share EVERY prior full page first (0..n-2), then extend the
-        // request's own tail frame in place. The old prior page is pin
-        // relinquished AFTER the commit so this bank never double-unpins.
-        const auto &view = params_.prior->snapshot.view();
-        const auto page_count = view.pageCount();
-        for (int page = 0; page < prior_full_pages; ++page)
+        const int tail_rows = std::min(params_.page_tokens - prior_last->rows(), rows);
+        const auto fresh = static_cast<std::size_t>(tail_rows) * geometry.row_stride;
+        if (exclusive_tail && prior_last->privatePublication())
         {
-            auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
-            update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
-        }
-        priors_shared = true;
-        const int tail_room = params_.page_tokens - prior_last_rows;
-        // M4: extend the partial tail as far as it fits, then split the
-        // remainder into fresh pages (never refuse rows>remaining).
-        const int tail_rows = std::min(tail_room, rows);
-        auto tail_write = tail_grant->prepareExclusiveTail(
-            *tail_frame, *prior_last->privatePublication(),
-            static_cast<std::size_t>(tail_rows) * geometry.row_stride);
-        if (!tail_write)
-        {
-            // D4: the exclusive-tail plan refused (the tail frame is
-            // shared/retiring/reowned by the slot lifecycle) — fall through
-            // to the COW/fresh path below with the SAME rows; the prior
-            // shares above stay published in this update.
-            LOG_WARN("[PooledKVAppendStage] In-place tail unavailable; COW fallback");
+            auto tail_write = tail_grant->prepareExclusiveTail(
+                *tail_frame, *prior_last->privatePublication(), fresh);
+            if (!tail_write)
+            {
+                // This step was admitted for an exclusive tail, not a COW
+                // destination. Do not silently switch the pre-admitted work.
+                LOG_ERROR("[PooledKVAppendStage] Admitted exclusive tail is no longer writable");
+                return false;
+            }
+            writePageRows(*tail_write, k, v, 0, tail_rows, geometry);
+            PerfStatsCollector::addCounter(
+                "pooled_kv_decode", "in_place_tail_bytes_per_step", static_cast<double>(fresh),
+                "decode", params_.device_id.toString(),
+                {{"layer", std::to_string(params_.layer_idx)}, {"rows", std::to_string(rows)}});
+            PerfStatsCollector::addCounter(
+                "pooled_kv_decode", "in_place_tail_bytes_per_token", static_cast<double>(fresh) / rows,
+                "decode", params_.device_id.toString(), {{"layer", std::to_string(params_.layer_idx)}});
+            auto committed = tail_write->commit();
+            if (prior_last->rows() + tail_rows == params_.page_tokens)
+            {
+                // Transfer a newly full tail out of its original writable
+                // grant before it becomes immutable history. Old snapshots
+                // still own their exact prefix of the frame.
+                update->appendShared(committed.share(), params_.kv_heads, params_.head_dim);
+            }
+            else
+                update->append(CPUFP32KVPage(std::move(committed), params_.kv_heads, params_.head_dim));
         }
         else
         {
+            if (!params_.grant)
+            {
+                LOG_ERROR("[PooledKVAppendStage] Admitted copy-on-write tail lacks a destination grant");
+                return false;
+            }
+            auto source = prior_last->share();
+            auto tail_write = params_.grant->prepareCOW(source, fresh);
+            if (!tail_write)
+            {
+                LOG_ERROR("[PooledKVAppendStage] Pooled COW extension preparation refused");
+                return false;
+            }
+            tail_write->copySource();
             writePageRows(*tail_write, k, v, 0, tail_rows, geometry);
-        // P2 economy: recorded in-place extension copies ONLY the fresh rows
-        // (never the prior tail bytes — the whole point of the private tail).
-        PerfStatsCollector::addCounter(
-            "pooled_kv_decode", "in_place_tail_bytes_per_step",
-            static_cast<double>(tail_rows) * geometry.row_stride,
-            "decode", params_.device_id.toString(),
-            {{"layer", std::to_string(params_.layer_idx)},
-             {"rows", std::to_string(rows)}});
-        PerfStatsCollector::addCounter(
-            "pooled_kv_decode", "in_place_tail_bytes_per_token",
-            (static_cast<double>(tail_rows) * geometry.row_stride) /
-                static_cast<double>(rows),
-            "decode", params_.device_id.toString(),
-            {{"layer", std::to_string(params_.layer_idx)}});
-        auto committed = tail_write->commit();
-        // Two-pin model: the prior publication keeps its own pin; the new
-        // publication holds the plan's pin. When the prior bank snapshot is
-        // dropped at advanceStep, its unpin leaves exactly one pin — the new
-        // publication's — so no double-unpin exists and no relinquish is
-        // needed. The prior page (same frame) only ever reads its ORIGINAL
-        // cached rows (a strict prefix), so old snapshots remain valid.
-        update->append(CPUFP32KVPage(std::move(committed), params_.kv_heads, params_.head_dim));
+            const auto copied = static_cast<double>(prior_last->storage().size() + fresh);
+            PerfStatsCollector::addCounter(
+                "pooled_kv_decode", "cow_tail_bytes_per_step", copied,
+                "decode", params_.device_id.toString(),
+                {{"layer", std::to_string(params_.layer_idx)}, {"rows", std::to_string(rows)}});
+            PerfStatsCollector::addCounter(
+                "pooled_kv_decode", "cow_tail_bytes_per_token", copied / rows,
+                "decode", params_.device_id.toString(), {{"layer", std::to_string(params_.layer_idx)}});
+            update->appendShared(tail_write->commit().share(), params_.kv_heads, params_.head_dim);
+        }
         written = tail_rows;
-        in_place_succeeded = true;
-        }
-    }
-    else if (extend_partial && !in_place_succeeded)
-    {
-        // COW path (shared/foreign tail or the D4 fallback): copy prior last
-        // page + new rows. The full pages were already shared above when the
-        // in-place attempt ran (priors_shared), so this loop runs only for
-        // the pure-COW path.
-        const auto &view = params_.prior->snapshot.view();
-        const auto page_count = view.pageCount();
-        for (int page = priors_shared ? prior_full_pages : 0; page < prior_full_pages; ++page)
-        {
-            auto shared = view.pageAt(static_cast<std::size_t>(page)).share();
-            update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
-        }
-        auto prior_shared = view.pageAt(page_count - 1).share();
-        const int tail_room = params_.page_tokens - prior_last_rows;
-        // M4: extend the partial tail as far as it fits, then split the
-        // remainder into fresh pages (never refuse rows>remaining).
-        const int tail_rows = std::min(tail_room, rows);
-        auto tail_write = params_.grant->prepareCOW(
-            prior_shared, static_cast<std::size_t>(tail_rows) * geometry.row_stride);
-        if (!tail_write)
-        {
-            LOG_ERROR("[PooledKVAppendStage] Pooled COW extension preparation refused");
-            return false;
-        }
-        tail_write->copySource();
-        writePageRows(*tail_write, k, v, 0, tail_rows, geometry);
-        // R25 economy: the private COW tail copies the prior last page bytes
-        // plus the fresh rows. Record the exact bytes copied per token so the
-        // copy cost is measurable (maxim 21/26) instead of silent.
-        PerfStatsCollector::addCounter(
-            "pooled_kv_decode", "cow_tail_bytes_per_step",
-            static_cast<double>(view.pageAt(page_count - 1).storage().size()) +
-                static_cast<double>(tail_rows) * geometry.row_stride,
-            "decode", params_.device_id.toString(),
-            {{"layer", std::to_string(params_.layer_idx)},
-             {"rows", std::to_string(rows)}});
-        PerfStatsCollector::addCounter(
-            "pooled_kv_decode", "cow_tail_bytes_per_token",
-            (static_cast<double>(view.pageAt(page_count - 1).storage().size()) +
-                static_cast<double>(tail_rows) * geometry.row_stride) /
-                static_cast<double>(rows),
-            "decode", params_.device_id.toString(),
-            {{"layer", std::to_string(params_.layer_idx)}});
-        auto committed = tail_write->commit();
-        auto shared = committed.share();
-        update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
-        written = tail_rows;
-    }
-    else if (has_prior)
-    {
-        // The prior tail was FULL (or an empty-history edge): share EVERY
-        // prior page verbatim; the fresh loop then appends new full pages.
-        const auto &view = params_.prior->snapshot.view();
-        const auto page_count = view.pageCount();
-        for (std::size_t page = 0; page < page_count; ++page)
-        {
-            auto shared = view.pageAt(page).share();
-            update->appendShared(std::move(shared), params_.kv_heads, params_.head_dim);
-        }
     }
     // Fresh pages for the remainder. With an exclusive tail, the step's LAST
     // partial page is written into the (rolled) TAIL frame — never shared
@@ -430,8 +344,7 @@ bool PooledKVAppendStage::execute(IDeviceContext *ctx)
                 << " (written=" << written << " rows=" << rows
                 << " exclusive=" << exclusive_tail
                 << " tail_last=" << tail_finishes_last_page
-                << " prior_rows=" << prior_last_rows
-                << " has_prior=" << has_prior << ")");
+                << " prior_rows=" << (prior_last ? prior_last->rows() : 0) << ")");
             return false;
         }
         llaminar2::PhysicalPagePool::FrameHandle frame;

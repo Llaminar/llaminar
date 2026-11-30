@@ -14,6 +14,7 @@
 #include "kernels/kvcache/KVStorageLayout.h"
 #include <cstdint>
 #include <limits>
+#include <array>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -175,6 +176,28 @@ private:
     int heads_ = 0, dimension_ = 0, rows_ = 0;
 };
 
+/** @brief One PMA-backed radix chunk of a paged history.
+ *
+ * At height zero entries are immutable descriptor ordinals; otherwise they
+ * are child chunk ordinals. Only the CPU table updates ownership, while an
+ * attention view borrows a const span for the lifetime of its snapshot.
+ */
+struct CPUFP32KVPageMapChunk
+{
+    static constexpr unsigned kBits = 4;
+    static constexpr std::size_t kFanout = std::size_t{1} << kBits;
+    static constexpr auto kEmpty = std::numeric_limits<std::uint32_t>::max();
+
+    std::array<std::uint32_t, kFanout> entries;
+    std::uint32_t owners; ///< A free chunk threads its successor through entries[0].
+
+    /** @return The radix digit for a logical page at this chunk height. */
+    static std::size_t digit(std::size_t page, unsigned height) noexcept
+    {
+        return (page >> (height * kBits)) & (kFanout - 1);
+    }
+};
+
 /** @brief Operation-borrowed logical page order; no payload copy or table allocation. */
 class CPUFP32PagedKVView final
 {
@@ -211,9 +234,7 @@ public:
             throw std::invalid_argument("Native paged view prefix requires an exact nonempty visible extent");
         auto clipped = *this;
         const auto keep = 1 + (visible_rows - 1) / static_cast<std::size_t>(page_tokens_);
-        if (!ordinals_.empty())
-            clipped.ordinals_ = ordinals_.first(keep);
-        else
+        if (chunks_.empty())
             clipped.pages_ = pages_.first(keep);
         clipped.rows_ = static_cast<int>(visible_rows);
         return clipped;
@@ -234,30 +255,42 @@ public:
     {
         return page(logical_row).value(logical_row % page_tokens_, head);
     }
-    /** @brief One logical page by index (both forms; the ordinal form is
-     * the D4 publication-root resolution — never allocates/reconstructs). */
+    /** @return One native page borrowed by logical ordinal. */
     const CPUFP32KVPage &pageAt(std::size_t index) const
     {
         if (index >= pageCount())
             throw std::out_of_range("Native paged FP32 page index exceeds the live extent");
-        if (!ordinals_.empty())
-            return resolve(ordinals_[index]);
-        return pages_[index];
+        if (chunks_.empty())
+            return pages_[index];
+        return resolve(chunkOrdinal(chunks_, root_, height_, index));
     }
-    /** @return Logically ordered page count of this view. */
+    /** @return Number of pages intersecting the exact visible row extent. */
     std::size_t pageCount() const noexcept
     {
-        return !ordinals_.empty() ? ordinals_.size() : pages_.size();
+        return 1 + (static_cast<std::size_t>(rows_) - 1) / static_cast<std::size_t>(page_tokens_);
     }
 private:
     friend class CPUFP32PagedKVTable;
+    using Chunk = CPUFP32KVPageMapChunk;
 
-    /** @brief Borrow the table's incrementally validated, nonempty publication. */
-    CPUFP32PagedKVView(std::span<const std::uint32_t> ordinals,
+    /** @brief Borrow a validated nonempty chunk root from its table. */
+    CPUFP32PagedKVView(std::span<const Chunk> chunks, std::uint32_t root, unsigned height,
         std::span<const std::byte> frame_storage, std::size_t frame_stride,
         int page_tokens, int rows) noexcept
-        : ordinals_(ordinals), frame_storage_(frame_storage),
+        : chunks_(chunks), root_(root), height_(height), frame_storage_(frame_storage),
           frame_stride_(frame_stride), page_tokens_(page_tokens), rows_(rows) {}
+
+    /** @return Native descriptor ordinal at a table-authenticated logical page index. */
+    static std::uint32_t chunkOrdinal(std::span<const Chunk> chunks, std::uint32_t root,
+        unsigned height, std::size_t page) noexcept
+    {
+        while (height != 0)
+        {
+            root = chunks[root].entries[Chunk::digit(page, height)];
+            --height;
+        }
+        return chunks[root].entries[Chunk::digit(page, 0)];
+    }
 
     /** @return The immutable descriptor at one table-authenticated ordinal. */
     const CPUFP32KVPage &resolve(std::uint32_t ordinal) const noexcept
@@ -271,15 +304,12 @@ private:
     {
         if (logical_row < 0 || logical_row >= rows_)
             throw std::out_of_range("Native paged FP32 access exceeds live history");
-        if (!ordinals_.empty())
-        {
-            const auto ordinal = ordinals_[static_cast<size_t>(logical_row / page_tokens_)];
-            return resolve(ordinal);
-        }
-        return pages_[static_cast<size_t>(logical_row / page_tokens_)];
+        return pageAt(static_cast<std::size_t>(logical_row / page_tokens_));
     }
     std::span<const CPUFP32KVPage> pages_;
-    std::span<const std::uint32_t> ordinals_;
+    std::span<const Chunk> chunks_;
+    std::uint32_t root_ = Chunk::kEmpty;
+    unsigned height_ = 0;
     std::span<const std::byte> frame_storage_;
     std::size_t frame_stride_ = 0;
     int page_tokens_ = 0;

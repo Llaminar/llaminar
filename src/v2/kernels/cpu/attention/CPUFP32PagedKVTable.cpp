@@ -15,14 +15,37 @@ void CPUFP32PagedKVTableGeometry::validate() const
 {
     if (!page_capacity || !bank_count || !readers_per_bank || page_tokens <= 0)
         throw std::invalid_argument("CPU page table requires positive exact metadata/concurrency geometry");
-    if (bank_count > std::numeric_limits<size_t>::max() / page_capacity ||
-        bank_count * page_capacity > std::numeric_limits<size_t>::max() / sizeof(CPUFP32KVPage))
-        throw std::overflow_error("CPU page-table object storage overflows");
+    if (bank_count > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        bank_count > std::numeric_limits<std::size_t>::max() / readers_per_bank)
+        throw std::overflow_error("CPU page-table bank hint or reader capacity overflows");
     // Tagged 32-bit index links reserve the high bit for branches. Zero
     // descriptors is valid only for provisional BOMs; create() rejects it.
     if (frame_capacity > (std::uint64_t{1} << 31))
         throw std::overflow_error("CPU page-table descriptors exceed tagged ordinal range");
 }
+std::size_t CPUFP32PagedKVTable::chunkCapacity(const CPUFP32PagedKVTableGeometry &geometry)
+{
+    // Each live bank could own a completely independent dense history. A
+    // shared subtree occupies fewer cells than those independent histories,
+    // including during a copy: the old path already belongs to a live root.
+    auto count = 1 + (geometry.page_capacity - 1) / Chunk::kFanout;
+    std::size_t per_root = count;
+    while (count > 1)
+    {
+        count = 1 + (count - 1) / Chunk::kFanout;
+        per_root += count; // Geometric series bounded by page_capacity.
+    }
+    if (per_root > Chunk::kEmpty / geometry.bank_count)
+        throw std::overflow_error("CPU page-table chunk capacity exceeds its ordinal range");
+    return per_root * geometry.bank_count;
+}
+
+unsigned CPUFP32PagedKVTable::chunkHeight(std::size_t page_capacity) noexcept
+{
+    const auto bits = std::bit_width(page_capacity - 1);
+    return bits ? static_cast<unsigned>(bits - 1) / Chunk::kBits : 0;
+}
+
 size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, DeviceId device, CPUStoragePlacement placement)
 {
     geometry.validate();
@@ -36,9 +59,8 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
     const auto index_cells = CPUStorageRoot<DescriptorBranch>(
         geometry.frame_capacity ? geometry.frame_capacity - 1 : 0,
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
-    const auto ordinal_cells = CPUStorageRoot<std::uint32_t>(
-        geometry.bank_count * geometry.page_capacity,
-        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
+    const auto map_cells = CPUStorageRoot<Chunk>(
+        chunkCapacity(geometry), PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     const auto banks = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     // The effective-use journal is admitted metadata of THIS instance: one
     // slot per live incarnation, priced by the same authority so the instance
@@ -51,7 +73,7 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     auto total = frame_cells;
     // Checked accumulation (no overflow on any metadata term).
-    for (const auto term : {index_cells, ordinal_cells, banks})
+    for (const auto term : {index_cells, map_cells, banks})
     {
         if (total > std::numeric_limits<size_t>::max() - term)
             throw std::overflow_error("CPU page-table physical BOM overflows");
@@ -97,10 +119,14 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
     descriptor_branches_ = CPUStorageRoot<DescriptorBranch>(
         geometry.frame_capacity - 1, PhysicalMemoryOwner::KVCache, device, placement,
         CPUStorageInitialization::Uninitialized).allocate(authority);
-    ordinals_ = CPUStorageRoot<std::uint32_t>(
-        geometry.bank_count * geometry.page_capacity,
-        PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
-    banks_ = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement).allocate(authority);
+    chunk_height_ = chunkHeight(geometry.page_capacity);
+    chunks_ = CPUStorageRoot<Chunk>(
+        chunkCapacity(geometry), PhysicalMemoryOwner::KVCache, device, placement,
+        CPUStorageInitialization::Uninitialized).allocate(authority);
+    banks_ = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement,
+        CPUStorageInitialization::Uninitialized).allocate(authority);
+    // Zeroed bytes would denote chunk 0, not an empty root.
+    std::fill_n(banks_.data(), banks_.size(), Bank{});
     // Lease cells (concurrency) and replica records (retained incarnations)
     // are both admitted by the same authority and priced in physicalBytes, so
     // no heap allocation exists outside PMA and the instance BOM is exact.
@@ -124,7 +150,12 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         descriptor_branches_[i].children[0] = free_branch_;
         free_branch_ = kBranchTag | static_cast<DescriptorLink>(i);
     }
-    std::fill_n(ordinals_.data(), geometry.bank_count * geometry.page_capacity, 0u);
+    for (auto i = chunks_.size(); i-- != 0;)
+    {
+        chunks_[i].owners = 0;
+        chunks_[i].entries[0] = free_chunk_;
+        free_chunk_ = static_cast<ChunkLink>(i);
+    }
 }
 CPUFP32PagedKVTable::~CPUFP32PagedKVTable()
 {
@@ -265,11 +296,135 @@ void CPUFP32PagedKVTable::releaseOrdinal(DescriptorLink ordinal) noexcept
     free_descriptor_ = ordinal;
 }
 
+CPUFP32PagedKVTable::ChunkLink CPUFP32PagedKVTable::acquireChunk() noexcept
+{
+    // The admitted dense geometry seats even disjoint full roots. Exhaustion
+    // at this point signals corrupted ownership, not recoverable pressure.
+    if (free_chunk_ == Chunk::kEmpty) std::terminate();
+    const auto link = free_chunk_;
+    auto &chunk = chunks_[link];
+    free_chunk_ = chunk.entries[0];
+    chunk.entries.fill(Chunk::kEmpty);
+    chunk.owners = 1;
+    return link;
+}
+
+void CPUFP32PagedKVTable::retainChunk(ChunkLink link) noexcept
+{
+    if (link == Chunk::kEmpty) return;
+    auto &chunk = chunks_[link];
+    if (!chunk.owners || chunk.owners == Chunk::kEmpty) std::terminate();
+    ++chunk.owners;
+}
+
+void CPUFP32PagedKVTable::releaseChunk(ChunkLink link, unsigned height) noexcept
+{
+    if (link == Chunk::kEmpty) return;
+    auto &chunk = chunks_[link];
+    if (!chunk.owners) std::terminate();
+    if (--chunk.owners) return;
+    for (const auto child : chunk.entries)
+    {
+        if (child == Chunk::kEmpty) break; // Dense prefix, no live entries after a gap.
+        if (height) releaseChunk(child, height - 1);
+        else releaseOrdinal(child);
+    }
+    chunk.entries[0] = free_chunk_;
+    free_chunk_ = link;
+}
+
+CPUFP32PagedKVTable::Chunk &CPUFP32PagedKVTable::writableChunk(ChunkLink &link, unsigned height) noexcept
+{
+    if (link == Chunk::kEmpty)
+        link = acquireChunk();
+    else if (chunks_[link].owners > 1)
+    {
+        const auto shared = link;
+        link = acquireChunk();
+        auto &copy = chunks_[link];
+        copy.entries = chunks_[shared].entries;
+        // Only the edited path is copied. Unchanged subtrees keep their
+        // counts; a copied leaf retains its existing descriptors directly.
+        for (const auto child : copy.entries)
+        {
+            if (child == Chunk::kEmpty) break;
+            if (height) retainChunk(child);
+            else
+            {
+                auto &count = descriptor(child).references;
+                if (!count || count == std::numeric_limits<std::size_t>::max()) std::terminate();
+                ++count;
+            }
+        }
+        --chunks_[shared].owners;
+        ++descriptor_lookup_work_.map_chunk_copies;
+    }
+    return chunks_[link];
+}
+
+void CPUFP32PagedKVTable::appendOrdinal(Bank &bank, DescriptorLink ordinal) noexcept
+{
+    auto *link = &bank.root;
+    for (auto height = chunk_height_;; --height)
+    {
+        auto &chunk = writableChunk(*link, height);
+        auto &entry = chunk.entries[Chunk::digit(bank.pages, height)];
+        if (!height)
+        {
+            if (entry != Chunk::kEmpty) std::terminate();
+            entry = ordinal;
+            ++bank.pages;
+            ++descriptor_lookup_work_.page_entries_installed;
+            return;
+        }
+        link = &entry;
+    }
+}
+
+void CPUFP32PagedKVTable::trimChunks(ChunkLink &root, unsigned height, std::size_t last_page) noexcept
+{
+    auto &chunk = writableChunk(root, height);
+    const auto keep = Chunk::digit(last_page, height);
+    for (auto i = keep + 1; i < Chunk::kFanout; ++i)
+    {
+        const auto child = std::exchange(chunk.entries[i], Chunk::kEmpty);
+        if (child == Chunk::kEmpty) break;
+        if (height) releaseChunk(child, height - 1);
+        else releaseOrdinal(child);
+    }
+    if (height)
+    {
+        const auto mask = (std::size_t{1} << (height * Chunk::kBits)) - 1;
+        if ((last_page & mask) != mask)
+            trimChunks(chunk.entries[keep], height - 1, last_page);
+    }
+}
+
+void CPUFP32PagedKVTable::retainFullPrefix(Bank &destination, const Snapshot &source, std::size_t pages)
+{
+    if (destination.pages || source.table_.get() != this)
+        throw std::invalid_argument("CPU page-table prefix requires an empty update and an original snapshot");
+    const auto &prior = require(source.bank_, source.version_, Phase::Published);
+    if (pages > static_cast<std::size_t>(prior.rows / geometry_.page_tokens))
+        throw std::invalid_argument("CPU page-table prefix contains an incomplete or absent page");
+    if (!pages) return;
+    destination.root = prior.root;
+    retainChunk(destination.root);
+    if (pages != prior.pages)
+        trimChunks(destination.root, chunk_height_, pages - 1);
+    destination.pages = pages;
+    destination.rows = static_cast<int>(pages * geometry_.page_tokens);
+}
+
+CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::pageOrdinal(const Bank &bank, std::size_t page) const noexcept
+{
+    return CPUFP32PagedKVView::chunkOrdinal(chunks_, bank.root, chunk_height_, page);
+}
+
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept
 {
     auto &state = banks_[bank];
-    for (size_t page = 0; page < state.pages; ++page)
-        releaseOrdinal(ordinals_[bank * geometry_.page_capacity + page]);
+    releaseChunk(std::exchange(state.root, Chunk::kEmpty), chunk_height_);
     state.pages = state.readers = 0;
     state.rows = 0;
     state.accepting_readers = false;
@@ -390,16 +545,20 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     if (ancestry_id != archive.meta().ancestry_id)
         throw std::invalid_argument("Archived prefix ancestry disagrees with the required exact provenance");
     auto &state = table_->require(bank_, version_, Phase::Preparing);
-    if (page_tokens != table_->geometry_.page_tokens ||
-        state.rows % page_tokens != 0 ||
+    const auto block = table_->geometry_.page_tokens;
+    // A portable archive may supply one final page shorter than either block
+    // size: both partitions then name the same extent. Reject a different
+    // multi-page partition before materializing any payload.
+    if (page_tokens <= 0 || state.rows % block != 0 ||
+        (page_tokens != block &&
+         archive.meta().rows > static_cast<std::size_t>(std::min(page_tokens, block))) ||
         archive.meta().rows > static_cast<std::size_t>(std::numeric_limits<int>::max() - state.rows))
         throw std::invalid_argument("Archived prefix is incompatible with the table's admitted shape");
     // Complete checks precede payload writes, including shape agreement
     // with any page already staged in the destination.
     if (state.pages)
     {
-        const auto first_ordinal =
-            table_->ordinals_[bank_ * table_->geometry_.page_capacity];
+        const auto first_ordinal = table_->pageOrdinal(state, 0);
         if (first_ordinal >= table_->geometry_.frame_capacity ||
             table_->descriptor(first_ordinal).page.heads() != archive.meta().heads ||
             table_->descriptor(first_ordinal).page.dimension() != archive.meta().dimension)
@@ -432,14 +591,23 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     {
         // Roll back only the appended entries. The caller still owns the
         // destination grant and the original staged prefix is untouched.
-        while (state.pages > original_pages)
+        if (state.pages != original_pages)
         {
-            --state.pages;
-            table_->releaseOrdinal(table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages]);
+            if (original_pages)
+                table_->trimChunks(state.root, table_->chunk_height_, original_pages - 1);
+            else
+                table_->releaseChunk(std::exchange(state.root, Chunk::kEmpty), table_->chunk_height_);
+            state.pages = original_pages;
+            state.rows = original_rows;
         }
-        state.rows = original_rows;
         throw;
     }
+}
+
+void CPUFP32PagedKVTable::Update::retainFullPrefix(const Snapshot &source, std::size_t full_pages)
+{
+    if (!table_) throw std::logic_error("CPU page-table prefix fork uses an empty update");
+    table_->retainFullPrefix(table_->require(bank_, version_, Phase::Preparing), source, full_pages);
 }
 
 void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension)
@@ -466,15 +634,14 @@ void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
     if (rows <= 0 || rows > block || state.rows % block != 0 ||
         rows > std::numeric_limits<int>::max() - state.rows)
         throw std::invalid_argument("CPU page-table append has a partial predecessor or invalid live rows");
-    const auto base = bank_ * table_->geometry_.page_capacity;
     if (state.pages)
     {
-        const auto &first = table_->descriptor(table_->ordinals_[base]).page;
+        const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
         if (page.heads() != first.heads() || page.dimension() != first.dimension())
             throw std::invalid_argument("CPU page-table append has incompatible native geometry");
     }
     const auto ordinal = table_->frameOrdinal(std::move(page));
-    table_->ordinals_[base + state.pages++] = ordinal;
+    table_->appendOrdinal(state, ordinal);
     state.rows += rows;
 }
 CPUFP32PagedKVTable::Snapshot CPUFP32PagedKVTable::Update::commit()
@@ -515,12 +682,8 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
 {
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
-    const auto ordinals = std::span<const std::uint32_t>(
-        table_->ordinals_.data() + bank_ * table_->geometry_.page_capacity, state.pages);
-    const auto frames_bytes = std::span<const std::byte>(
-        table_->frames_bytes_.data(), table_->frames_bytes_.size());
-    return CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
-        table_->geometry_.page_tokens, state.rows);
+    return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
+        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows);
 }
 const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {
@@ -528,7 +691,7 @@ const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) co
     const auto &state = table_->require(bank_, version_, Phase::Published);
     if (index >= state.pages)
         throw std::out_of_range("CPU page-table page index exceeds the retained bank extent");
-    const auto ordinal = table_->ordinals_[bank_ * table_->geometry_.page_capacity + index];
+    const auto ordinal = table_->pageOrdinal(state, index);
     return &table_->descriptor(ordinal).page;
 }
 std::size_t CPUFP32PagedKVTable::Snapshot::pageCount() const

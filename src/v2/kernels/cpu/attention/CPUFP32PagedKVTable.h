@@ -83,6 +83,13 @@ public:
         Update &operator=(Update &&other) noexcept;
         Update(const Update &) = delete;
         Update &operator=(const Update &) = delete;
+        /**
+         * @brief Start an empty update from complete pages of an original snapshot.
+         * @param source Exact same-table published snapshot, retained by the caller.
+         * @param full_pages Number of complete logical pages to retain, excluding a partial tail.
+         * @throws std::invalid_argument On foreign source or an incomplete prefix.
+         */
+        void retainFullPrefix(const Snapshot &source, std::size_t full_pages);
         /** @brief Transfer one immutable page publication into the next logical table position. */
         void append(CPUFP32KVPage &&page);
         /** @brief Adopt one shared immutable page reference into the next logical table position. */
@@ -235,17 +242,22 @@ public:
     {
         std::uint64_t branch_steps = 0; ///< Critical-bit nodes visited during insertion.
         std::uint64_t candidates = 0;   ///< Existing descriptors compared for an exact key.
+        std::uint64_t page_entries_installed = 0; ///< New logical entries, never inherited subtrees.
+        std::uint64_t map_chunk_copies = 0; ///< Shared chunks copied by path mutation.
     };
     /** @return Cumulative work done by descriptor insertion or matching on this table. */
     DescriptorLookupWork descriptorLookupWork() const noexcept { return descriptor_lookup_work_; }
 
 private:
     enum class Phase : std::uint8_t { Free, Preparing, Published };
+    using Chunk = CPUFP32KVPageMapChunk;
+    using ChunkLink = std::uint32_t;
     /** @brief Exact CPU ownership state within the charged metadata root. */
     struct Bank
     {
         std::uint64_t version = 0;
         size_t pages = 0;
+        ChunkLink root = Chunk::kEmpty;
         int rows = 0; ///< Exact live shape, validated as pages enter the root.
         size_t readers = 0;
         Phase phase = Phase::Free;
@@ -293,6 +305,26 @@ private:
     void releaseOrdinal(DescriptorLink ordinal) noexcept;
     /** @return One descriptor slot in the stable placement-constructed root. */
     FrameDescriptor &descriptor(std::size_t ordinal) noexcept;
+    /** @return Worst-case total chunks for distinct full roots in the admitted bank geometry. */
+    static std::size_t chunkCapacity(const CPUFP32PagedKVTableGeometry &geometry);
+    /** @return Admitted radix height (a one-chunk history has height zero). */
+    static unsigned chunkHeight(std::size_t page_capacity) noexcept;
+    /** @return A fresh empty chunk, owned by exactly one root or parent link. */
+    ChunkLink acquireChunk() noexcept;
+    /** @brief Retain one root or child reference; empty links have no owner. */
+    void retainChunk(ChunkLink link) noexcept;
+    /** @brief Retire a reference, releasing children only when the chunk loses its last owner. */
+    void releaseChunk(ChunkLink link, unsigned height) noexcept;
+    /** @brief Authenticate exclusive mutation by cloning a referenced chunk once when shared. */
+    Chunk &writableChunk(ChunkLink &link, unsigned height) noexcept;
+    /** @brief Insert an already retained descriptor at the end of an unpublished map. */
+    void appendOrdinal(Bank &bank, DescriptorLink ordinal) noexcept;
+    /** @brief Trim an owned unpublished path without altering any old reader. */
+    void trimChunks(ChunkLink &root, unsigned height, std::size_t last_page) noexcept;
+    /** @brief Fork a validated run of complete same-table pages into an empty bank. */
+    void retainFullPrefix(Bank &destination, const Snapshot &source, std::size_t pages);
+    /** @return One descriptor ordinal in a validated map. */
+    DescriptorLink pageOrdinal(const Bank &bank, std::size_t page) const noexcept;
     /** @brief Authenticate an original bank incarnation and lifecycle phase. */
     Bank &require(size_t bank, std::uint64_t version, Phase phase);
     /** @brief Retire page referents and free one original bank, never its physical storage. */
@@ -311,7 +343,9 @@ private:
     DescriptorLink free_descriptor_ = kNoLink;
     DescriptorLink free_branch_ = kNoLink;
     DescriptorLookupWork descriptor_lookup_work_;
-    AlignedVector<std::uint32_t> ordinals_;
+    AlignedVector<Chunk> chunks_;
+    ChunkLink free_chunk_ = Chunk::kEmpty;
+    unsigned chunk_height_ = 0;
     AlignedVector<Bank> banks_;
     AlignedVector<EffectiveUseJournal::LeaseCell> use_cells_; ///< PMA-admitted lease cells.
     AlignedVector<EffectiveUseJournal::ReplicaRecord> use_records_; ///< PMA-admitted replica records.

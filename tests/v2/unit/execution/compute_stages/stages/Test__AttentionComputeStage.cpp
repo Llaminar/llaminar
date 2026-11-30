@@ -1921,6 +1921,116 @@ TEST(PooledStageConsumption, PartialTailExtensionKeepsPriorPagesAndBytes)
         << "COW tail bytes differ from the contiguous control";
 }
 
+/** @test One-token publication work is bounded by edited map depth, not prior pages or unused slots. */
+TEST(PooledStageConsumption, SingleTokenAppendRetainsCompleteChunksAcrossPinnedReaders)
+{
+    constexpr int dim = 8, page_tokens = 4;
+    constexpr std::size_t frame_bytes = page_tokens * 2 * dim * sizeof(float);
+    const auto device = DeviceId::cpu();
+    for (const std::size_t capacity : {64u, 512u})
+    for (const int full_pages : {3, 15, 16, 17, 49, 255, 256, 257})
+    for (const int tail_rows : {0, 1})
+    {
+        if (static_cast<std::size_t>(full_pages + 2) > capacity) continue;
+        SCOPED_TRACE(::testing::Message() << capacity << "/" << full_pages << "/" << tail_rows);
+        const PhysicalPagePoolGeometry pool_geometry{capacity, frame_bytes, 3, capacity};
+        const CPUFP32PagedKVTableGeometry table_geometry{capacity, 3, 3, page_tokens, capacity};
+        const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
+            CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
+        PhysicalMemoryPlanBuilder plan;
+        plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+            PhysicalMemoryOwner::KVCache, bytes);
+        auto authority = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+        auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
+        auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
+        EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+            PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+
+        const auto rows = full_pages * page_tokens + tail_rows;
+        MPIContext mpi{0, 1, MPI_COMM_WORLD};
+        TensorFactory factory(mpi);
+        auto k = factory.createFP32({rows, dim}, device);
+        auto v = factory.createFP32({rows, dim}, device);
+        for (int row = 0; row < rows; ++row)
+        {
+            std::fill_n(k->mutable_data() + row * dim, dim, static_cast<float>(row));
+            std::fill_n(v->mutable_data() + row * dim, dim, static_cast<float>(-row));
+        }
+
+        auto source_grant = pool->tryAdmit(full_pages + (tail_rows != 0));
+        ASSERT_TRUE(source_grant);
+        PooledPublicationCell history, next;
+        PooledKVAppendStage::Params append;
+        append.device_id = device;
+        append.K = k.get();
+        append.V = v.get();
+        append.pool = pool.get();
+        append.table = table.get();
+        append.ref_out = &history;
+        append.grant = &*source_grant;
+        append.request_id = 19;
+        append.slot = 0;
+        append.layer_idx = 0;
+        append.kv_heads = 1;
+        append.head_dim = dim;
+        append.page_tokens = page_tokens;
+        append.live_rows = rows;
+        ASSERT_TRUE(PooledKVAppendStage(append).execute(nullptr));
+        source_grant.reset();
+        auto old_reader = history.snapshot.tryBorrow();
+        ASSERT_TRUE(old_reader);
+
+        auto next_grant = pool->tryAdmit(1);
+        ASSERT_TRUE(next_grant);
+        auto k1 = factory.createFP32({1, dim}, device);
+        auto v1 = factory.createFP32({1, dim}, device);
+        std::fill_n(k1->mutable_data(), dim, 700.f);
+        std::fill_n(v1->mutable_data(), dim, -700.f);
+        append.K = k1.get();
+        append.V = v1.get();
+        append.prior = &history;
+        append.ref_out = &next;
+        append.grant = &*next_grant;
+        append.live_rows = 1;
+        const auto before = table->descriptorLookupWork();
+        ASSERT_TRUE(PooledKVAppendStage(append).execute(nullptr));
+        const auto after = table->descriptorLookupWork();
+        next_grant.reset();
+        EXPECT_EQ(after.page_entries_installed - before.page_entries_installed, 1u);
+        EXPECT_EQ(after.candidates - before.candidates, 1u);
+        EXPECT_LE(after.map_chunk_copies - before.map_chunk_copies, capacity <= 256 ? 2u : 3u);
+        RecordProperty("capacity_" + std::to_string(capacity) + "_prefix_" +
+                std::to_string(full_pages) + "_tail_" + std::to_string(tail_rows),
+            "entries=" + std::to_string(after.page_entries_installed - before.page_entries_installed) +
+            " candidates=" + std::to_string(after.candidates - before.candidates) +
+            " branch_steps=" + std::to_string(after.branch_steps - before.branch_steps) +
+            " chunk_copies=" + std::to_string(after.map_chunk_copies - before.map_chunk_copies));
+
+        history = {}; // The old version now survives only through its reader.
+        const auto old_view = old_reader->view();
+        const auto current = next.snapshot.view();
+        EXPECT_EQ(old_view.rows(), rows);
+        ASSERT_EQ(current.rows(), rows + 1);
+        for (int i = 0; i < full_pages; ++i)
+            EXPECT_EQ(&old_view.pageAt(i), &current.pageAt(i));
+        if (tail_rows)
+            EXPECT_NE(old_view.pageAt(full_pages).frameIdentity(), current.pageAt(full_pages).frameIdentity());
+        for (int row = 0; row < rows; ++row)
+        {
+            EXPECT_EQ(old_view.key(row, 0)[0], static_cast<float>(row));
+            EXPECT_EQ(current.value(row, 0)[0], static_cast<float>(-row));
+        }
+        EXPECT_EQ(current.key(rows, 0)[0], 700.f);
+        EXPECT_EQ(current.value(rows, 0)[0], -700.f);
+
+        next = {};
+        EXPECT_FALSE(pool->tryAdmit(capacity));
+        old_reader.reset();
+        EXPECT_TRUE(pool->tryAdmit(capacity));
+    }
+}
+
 /** @test R24 M4: the caller boundary refuses a continued pooled prefill
  * (prior live, rows>1) before graph execution; the append stage itself never
  * refuses rows>remaining (it splits). The refusal is implemented in the

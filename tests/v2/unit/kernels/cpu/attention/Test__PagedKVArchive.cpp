@@ -225,7 +225,7 @@ TEST(PagedKVArchive, AttachArchivedPrefixStagesPrivatePagesAndGatesProvenance)
     ASSERT_TRUE(grant);
     auto update = fx.table->tryBeginUpdate();
     ASSERT_TRUE(update);
-    EXPECT_THROW(update->attachArchivedPrefix(archive, *grant, 8), std::invalid_argument);
+    EXPECT_THROW(update->attachArchivedPrefix(archive, *grant, 3), std::invalid_argument);
     EXPECT_EQ(grant->remainingCommitment(), 1u);
     update->attachArchivedPrefix(archive, *grant, 4);
     auto attached = update->commit();
