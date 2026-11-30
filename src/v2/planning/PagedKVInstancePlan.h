@@ -91,4 +91,15 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const PagedKVTierConfig &config, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
+/**
+ * @brief Resolve a CPU serving-only packed instance against the authored complete cap.
+ *
+ * The returned bytes replace the ordinary cache line in the rank BOM. The
+ * original PMA admits that line together with every other participant owner;
+ * the cap is not a second balance or a claim outside rank admission.
+ */
+std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
+    const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    int seats, int context, int layers, int heads, int dimension, DeviceId device,
+    CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

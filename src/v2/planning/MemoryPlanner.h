@@ -247,8 +247,13 @@ resolveCapturedServingGraphMemoryInventory(
 /// Configuration for a single device in a memory plan.
 class NativeContextPreparation;
 
+struct PagedKVInstancePlan;
+
 struct DevicePlanConfig
 {
+    /** Exact startup-owned packed replacement for the ordinary CPU KV-cache BOM. */
+    std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv;
+
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
     /** Immutable event-program certificate source; production selects installed rows lazily.

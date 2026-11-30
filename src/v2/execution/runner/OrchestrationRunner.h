@@ -313,7 +313,7 @@ namespace llaminar2
         using IOrchestrationRunner::beginServingBatch;
         bool beginServingBatch(int capacity,
                                std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage) override;
-        bool setupPooledServing(int capacity, int supported, std::string &error);
+        bool setupPooledServing(int capacity, std::string &error);
         bool submitServingRequest(ServingBatchRequest request) override;
         void cancelServingRequest(std::uint64_t id) override;
         void grantServingTokens(std::uint64_t id, int tokens) override;
@@ -2386,6 +2386,7 @@ namespace llaminar2
         /** @brief R52 pooled serving: the composed instance + per-slot pool
          * binding owner (present only when the operator configured an
          * explicit paged-KV pool cap; the default ring path is untouched). */
+        std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_kv_; ///< Frozen rank BOM input, never repriced per session.
         std::unique_ptr<PagedKVInstance> pooled_instance_;
         std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
         std::shared_ptr<IServingTraceRecorder> serving_trace_recorder_;

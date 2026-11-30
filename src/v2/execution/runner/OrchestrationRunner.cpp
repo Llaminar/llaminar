@@ -22691,6 +22691,40 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size)),
         });
 
+        std::shared_ptr<const PagedKVInstancePlan> packed_cpu_kv;
+        const auto &paged_tiers = plan_.runtime.paged_kv_tiers;
+        if (paged_tiers.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
+        {
+            if (device_configs.size() != 1 || !device_configs.front().device.is_cpu() ||
+                plan_.usesGlobalTP() || plan_.usesLocalTP() || plan_.usesLocalPP() ||
+                (mpi_ctx_ && mpi_ctx_->world_size() != 1) || config_.moe_routed_expert_plan ||
+                retained_prepared_weight_plan_validated_)
+                return setError("Packed CPU serving requires one original, non-retained CPU continuation participant");
+            if (plan_.runtime.kv_cache_precision != KVCachePrecision::FP32)
+                return setError("Packed CPU serving requires explicit fp32 KV storage");
+            if (!paged_tiers.disk_enabled)
+                return setError("Packed CPU serving without a retained disk route is not yet implemented");
+            auto &participant = device_configs.front();
+            if (participant.mtp_enabled || profile.expert_count > 0 || profile.gdn_state_size > 0 || profile.flash_next)
+                return setError("Packed CPU serving currently requires a dense attention-only model without MTP");
+            try
+            {
+                const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
+                auto candidate = planPackedCPUServingKV(paged_tiers, plan_.runtime.serving_geometry,
+                    participant.batch_size, context, profile.mainLayerCount(), profile.n_kv_heads,
+                    profile.head_dim, participant.device);
+                if (!candidate)
+                    return setError("Packed CPU serving cap cannot hold the complete native KV BOM");
+                packed_cpu_kv = std::make_shared<const PagedKVInstancePlan>(std::move(*candidate));
+                participant.packed_cpu_serving_kv = packed_cpu_kv;
+                participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
+            }
+            catch (const std::exception &error)
+            {
+                return setError(std::string("Packed CPU serving startup planning refused: ") + error.what());
+            }
+        }
+
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
         // declarations precede quotas; actual CPU0 map/object/pthread birth is
         // normal final-Admitted materialization before source/graph capture.
@@ -22955,6 +22989,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const PhysicalMemoryPlanAdmissionCertificate>(final_plan);
         if (!publishPhysicalMemoryAuthority())
             return false;
+        admitted_packed_serving_kv_ = std::move(packed_cpu_kv);
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);
 
@@ -25244,8 +25279,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             LOG_DEBUG("[OrchestrationRunner]   Backend: ROCm (GPU " << device.ordinal << ")");
         }
 
-        // Build config from execution plan via canonical factory
+        // Build config from execution plan via canonical factory.
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
+        runner_config.packed_cpu_serving_kv = admitted_packed_serving_kv_;
+        if (runner_config.packed_cpu_serving_kv)
+            runner_config.prefix_cache.enabled = false;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =
@@ -26839,6 +26877,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             }
             bool resetServingRow(int slot) override
             {
+                if (pooled_) pooled_->releaseSlot(slot);
                 return runner_.resetServingRow(slot);
             }
             int restoreServingRowPrefix(int slot, const std::vector<int32_t> &prompt,
@@ -26894,150 +26933,49 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         constexpr std::uint64_t kLocalCPURouteTrustDomain = 1;
     } // namespace
 
-    bool OrchestrationRunner::setupPooledServing(int capacity, int supported,
-        std::string &error)
+    bool OrchestrationRunner::setupPooledServing(int capacity, std::string &error)
     {
         const auto &tiers = plan_.runtime.paged_kv_tiers;
-        // Unselected packed storage must not impose its format on an ordinary
-        // pre-cutover CPU serving session.
         if (tiers.pool_budget_mode != PagedKVPoolBudgetMode::Cap)
             return true;
-        // Fable B2: the pooled paged table is FP32 by type. A configured KV
-        // precision other than FP32 + a pooled cap would silently change the
-        // numerical contract AND double the bytes — REFUSE the combination
-        // precisely (no silent format switch).
-        if (plan_.runtime.kv_cache_precision != KVCachePrecision::FP32)
+        const auto &packed = admitted_packed_serving_kv_;
+        if (!runner_ || !packed || !packed->forward_workspaces || !physical_memory_authority_)
         {
-            error = std::string("pooled serving requires FP32 KV precision (configured: ") +
-                    kvCachePrecisionToString(plan_.runtime.kv_cache_precision) +
-                    "); refusing the numeric switch";
+            error = "packed CPU serving is missing its startup-admitted KV owner";
             return false;
         }
-        if (!tiers.disk_enabled)
-        {
-            error = "packed CPU serving without a retained disk route is not yet implemented";
-            return false;
-        }
-        if (!physical_memory_authority_)
-        {
-            error = "packed CPU serving requires its original admitted physical memory authority";
-            return false;
-        }
-        int kv_heads = 0, head_dim = 0, layers = 0;
-        if (!runner_ ||
-            !runner_->pooledKVCacheGeometry(kv_heads, head_dim, layers))
-        {
-            error = "pooled serving requires a CPU dense runner with an "
-                    "admitted KV geometry (CPU paged pooling only)";
-            return false;
-        }
-        const int context = plan_.runtime.max_seq_len > 0
-            ? plan_.runtime.max_seq_len
-            : config_.max_seq_len;
-        // R55d (review-sealed geometry): the physical page size + the
-        // per-request prefill chunk are the TYPED CONFIGURABLE pair, resolved
-        // once through the canonical config + admission path (never kernel
-        // constants). kPooledPageTokens is retired as a separate authority.
         const auto &geometry = plan_.runtime.serving_geometry;
-        const int kPageTokens = geometry.page_tokens; // Single-sourced (F4).
-        const auto seats = static_cast<std::size_t>(capacity);
-        // A seat may retain current and preparing roots plus one retired
-        // reader root. Extra roots admit the original retention transaction,
-        // independent of both layer count and number of previously served tokens.
-        const auto policy = PagedKVInstancePolicy{
-            .page_tokens = kPageTokens,
-            .bank_count = 3 * seats + 2,
-            .readers_per_bank = 4,
-            .request_records = 2 * seats + 2,
-            .forward_workspaces = PagedKVForwardWorkspacePlan{
-                .seats = seats,
-                .max_rows = std::min(context, geometry.chunk_tokens),
-                .heads = kv_heads,
-                .dimension = head_dim,
-            },
-        };
-
-        if (tiers.host_tier_mode != PagedKVHostTierMode::Off)
+        const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
+        const auto &workspace = *packed->forward_workspaces;
+        int kv_heads = 0, head_dim = 0, layers = 0;
+        if (capacity <= 0 || static_cast<std::size_t>(capacity) > workspace.seats ||
+            !runner_->pooledKVCacheGeometry(kv_heads, head_dim, layers) ||
+            kv_heads != workspace.heads || head_dim != workspace.dimension ||
+            static_cast<std::size_t>(layers) != packed->pool_geometry.layers ||
+            packed->table_geometry.page_tokens != geometry.page_tokens ||
+            workspace.max_rows != std::min(context, geometry.chunk_tokens))
         {
-            // R54c: the host retained tier is a parsed-but-unconsumed control
-            // on this route — an inert operator surface is a forbidden
-            // capability grant; refuse precisely BEFORE any instance or
-            // session state (the typed planner refuses the same intent).
-            error = "paged KV host retained tier (auto/cap) is the discrete "
-                    "GPU/RAM tier's consumer (O3); CPU pooled serving admits "
-                    "host_tier_mode=off only";
+            error = "packed CPU serving geometry differs from the startup-admitted KV owner";
             return false;
         }
-        PagedKVPoolBudget budget;
-        std::optional<PagedKVInstancePlan> plan;
         try
         {
-            const auto layout = KVNativeStorageLayout::resolve(
-                KVCacheFamily::AttentionOnly, kv_heads, head_dim, "fp32", DeviceId::cpu());
-            budget = pricePagedKVAttentionFrames(tiers.pool_cap_bytes, layout, kPageTokens,
-                static_cast<std::size_t>(layers), policy.request_records,
-                (static_cast<std::size_t>(context) + kPageTokens - 1) / kPageTokens + 4);
-            plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
+            auto instance = PagedKVInstance::create(physical_memory_authority_, *packed,
+                runner_->primaryDeviceId(), CPUStoragePlacement::local(), &error);
+            if (!instance) return false;
+            auto admitted = std::make_unique<PagedKVInstance>(std::move(*instance));
+            auto slots = std::make_unique<PooledServingSlotOwner>(
+                *admitted, capacity, tiers.retention_classes_ceiling,
+                kLocalCPURouteTrustDomain, capacity, capacity);
+            pooled_instance_ = std::move(admitted);
+            pooled_slots_ = std::move(slots);
+            return true;
         }
-        catch (const std::exception &e)
+        catch (const std::exception &refusal)
         {
-            // A typed planner refusal is a PRECISE admission diagnostic —
-            // never a throw escaping the serving driver thread into the HTTP
-            // request path (fail-closed, no partial state).
-            error = std::string("pooled serving plan refused: ") + e.what();
+            error = std::string("pooled serving memory admission failed: ") + refusal.what();
             return false;
         }
-        if (!plan)
-        {
-            error = "pooled serving plan refused (paged KV geometry does not "
-                    "admit the configured pool cap)";
-            return false;
-        }
-        PagedKVInstanceOutcome outcome;
-        try
-        {
-            outcome = admitConfiguredPagedKVInstance(
-                physical_memory_authority_, tiers, budget, policy, DeviceId::cpu());
-        }
-        catch (const std::exception &e)
-        {
-            error = std::string("pooled serving memory admission failed: ") + e.what();
-            return false;
-        }
-        if (!outcome.ok())
-        {
-            error = "pooled serving memory admission refused: " + outcome.refusal;
-            return false;
-        }
-        if (!outcome.instance)
-        {
-            error = "pooled serving instance outcome is empty after a success receipt";
-            return false;
-        }
-        // R55d (review-sealed): verify the EMITTED geometry equals the
-        // configured pair BEFORE the session uses it — a single-source probe,
-        // never a silently diverged constant. Mismatch = fatal admission
-        // refusal (never a mode change).
-        const auto &admitted = *outcome.instance;
-        const auto &pool_geom = admitted.pool().geometry();
-        const auto emitted_page_tokens = admitted.table().tableGeometry().page_tokens;
-        if (emitted_page_tokens != geometry.page_tokens ||
-            pool_geom.frame_bytes != budget.frame_bytes || pool_geom.layers != budget.layers)
-        {
-            error = "pooled serving admitted page tokens or frame layout differ from the priced geometry";
-            return false;
-        }
-        pooled_instance_ = std::make_unique<PagedKVInstance>(
-            std::move(*outcome.instance));
-        pooled_slots_ = std::make_unique<PooledServingSlotOwner>(
-            *pooled_instance_, capacity, tiers.retention_classes_ceiling,
-            /*trust_domain=*/kLocalCPURouteTrustDomain,
-            static_cast<std::size_t>(capacity), static_cast<std::size_t>(capacity));
-        // Re-create the row adapter with the pooled owner (the DGO per-phase
-        // wiring and the flow hooks are active for the whole session).
-        serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
-            *runner_, pooled_slots_.get());
-        return true;
     }
 
     bool OrchestrationRunner::beginServingBatch(
@@ -27058,14 +26996,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         runner_->clear_cache();
         const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
         std::string error;
-        // R55a (independent-review finding 1, executor lifetime): the pooled
-        // setup creates the row adapter WITH the pooled slot owner — the
-        // session holds a reference to that adapter for its WHOLE lifetime.
-        // Setup runs BEFORE the session exists, so no replacement can ever
-        // destroy an adapter the session still references. A pooled refusal
-        // fails the whole batch open (typeless partial pooled serving is not
-        // a state) with no session or adapter created.
-        if (!setupPooledServing(capacity, supported, error))
+        // The physical owner comes first. The session borrows one adapter
+        // that retains the exact owner pointer for the whole serving lifetime.
+        if (!setupPooledServing(capacity, error))
             return setError(error);
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, pooled_slots_.get());
@@ -27083,6 +27016,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         {
             serving_session_.reset();
             serving_rows_adapter_.reset();
+            pooled_slots_.reset();
+            pooled_instance_.reset();
             return setError(error);
         }
         return true;

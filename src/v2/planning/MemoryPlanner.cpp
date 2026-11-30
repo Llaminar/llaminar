@@ -42,6 +42,7 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
@@ -2013,6 +2014,25 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 persistent_state.checkpoint_state_bytes;
             sequence_metadata_bytes =
                 persistent_state.sequence_metadata_bytes;
+
+            if (const auto &packed = cfg.packed_cpu_serving_kv)
+            {
+                if (!cfg.device.is_cpu() ||
+                    parseKVStorageFormat(cfg.kv_precision) != KVStorageFormat::FP32 ||
+                    cfg.total_shards != 1 || cfg.first_layer != 0 ||
+                    last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled ||
+                    persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
+                    profile.flash_next || !packed->forward_workspaces || !packed->total_bytes ||
+                    packed->pool_geometry.layers != static_cast<std::size_t>(profile.mainLayerCount()) ||
+                    packed->forward_workspaces->seats != static_cast<std::size_t>(cfg.batch_size) ||
+                    packed->forward_workspaces->heads != local_kv_heads ||
+                    packed->forward_workspaces->dimension != profile.head_dim)
+                    throw std::invalid_argument("Packed CPU serving plan differs from its dense single-participant rank geometry");
+                // One KV owner line and no ring payload on this route. The
+                // same candidate is materialized after PMA admits the rank.
+                kv_cache_bytes = packed->total_bytes;
+                sequence_metadata_bytes = 0;
+            }
 
             /*
              * Prefix restore owns a second, concurrent GPU memory surface:

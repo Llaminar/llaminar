@@ -115,6 +115,8 @@ namespace llaminar2
     {
         int max_seq_len = 4096;
         int activation_seq_len = 0;
+        /** Serving-only CPU state, replacing rather than duplicating the ring cache. */
+        std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv;
         /// Exact frozen CPU endpoint/worker root declarations retained with admission.
         std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         /// Immutable admitted participant programs, copied into both factory paths.

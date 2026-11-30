@@ -167,4 +167,37 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     }
     return plan;
 }
+std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
+    const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    int seats, int context, int layers, int heads, int dimension, DeviceId device,
+    CPUStoragePlacement placement)
+{
+    if (config.pool_budget_mode != PagedKVPoolBudgetMode::Cap || !device.is_cpu() ||
+        seats <= 0 || context <= 0 || layers <= 0 || heads <= 0 || dimension <= 0)
+        throw std::invalid_argument("Packed CPU serving requires explicit cap and positive model/seat geometry");
+    std::string refusal;
+    if (!geometry.aligned(&refusal)) throw std::invalid_argument(refusal);
+    const auto count = static_cast<std::size_t>(seats);
+    if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
+        throw std::overflow_error("Packed CPU serving seat envelope overflows");
+    const auto page_tokens = geometry.page_tokens;
+    const PagedKVInstancePolicy policy{
+        .page_tokens = page_tokens,
+        // Current, preparing and retired-reader roots per seat, plus one
+        // retention transition and one reader-qualified replacement root.
+        .bank_count = 3 * count + 2,
+        .readers_per_bank = 4,
+        .request_records = 2 * count + 2,
+        .forward_workspaces = PagedKVForwardWorkspacePlan{
+            .seats = count, .max_rows = std::min(context, geometry.chunk_tokens),
+            .heads = heads, .dimension = dimension,
+        },
+    };
+    const auto native = KVNativeStorageLayout::resolve(
+        KVCacheFamily::AttentionOnly, heads, dimension, "fp32", device);
+    const auto context_blocks = 1 + static_cast<std::size_t>(context - 1) / page_tokens;
+    const auto budget = pricePagedKVAttentionFrames(config.pool_cap_bytes, native, page_tokens,
+        static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);
+    return planPagedKVInstance(config, budget, policy, device, placement);
+}
 } // namespace llaminar2

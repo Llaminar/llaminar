@@ -19,6 +19,7 @@
 #include "models/qwen/LayerGraphIdentity.h"
 #include <gtest/gtest.h>
 #include "planning/MemoryPlanner.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "fixtures/backends/NativeOrderingEventGroupReplayAccess.h"
 #include "fixtures/backends/NativeContextPreparationReplayAccess.h"
 #include "backends/NativeContextRuntimePolicy.h"
@@ -386,6 +387,50 @@ TEST(Test__MemoryPlanner, DistributedTPDoesNotInventLocalCollective)
 }
 
 
+
+/** @test One CPU cache owner line replaces exactly the ring quote at the same useful context. */
+TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    PagedKVTierConfig tiers;
+    tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    tiers.pool_cap_bytes = std::size_t{1} << 30;
+    for (const int seats : {1, 3})
+    {
+        DevicePlanConfig cfg;
+        cfg.world_rank = 0;
+        cfg.device = cpu;
+        cfg.device_total_bytes = 8ull << 30;
+        cfg.device_free_bytes = cfg.device_total_bytes;
+        cfg.max_seq_len = 1024;
+        cfg.batch_size = seats;
+        cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        cfg.device_compute_units = 4;
+        cfg.kv_precision = "FP32";
+        const auto ordinary = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(ordinary.fits());
+        ASSERT_GT(ordinary.devices.at(0).kv_cache_bytes(), 0u);
+
+        auto packed = planPackedCPUServingKV(tiers, {8, 64}, seats, cfg.max_seq_len,
+            profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim, cpu);
+        ASSERT_TRUE(packed);
+        EXPECT_EQ(packed->pool_geometry.layers, 24u);
+        EXPECT_EQ(packed->table_geometry.page_tokens, 8);
+        EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(3 * seats + 2));
+        EXPECT_GE(packed->pool_geometry.frames, static_cast<std::size_t>(seats * (cfg.max_seq_len / 8)));
+        cfg.packed_cpu_serving_kv = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+        const auto selected = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(selected.fits());
+        const auto *bom = selected.physicalPlan().find({0, cpu});
+        ASSERT_NE(bom, nullptr);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), cfg.packed_cpu_serving_kv->total_bytes);
+        EXPECT_EQ(selected.devices.at(0).kv_cache_bytes(), cfg.packed_cpu_serving_kv->total_bytes);
+        EXPECT_LE(selected.devices.at(0).kv_cache_bytes(), tiers.pool_cap_bytes);
+        cfg.kv_precision = "Q16_1";
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
+    }
+}
 
 /** @brief SERVING POOL admission: the designated config admits the
  *  ServingResponsePool owner line EXACTLY once per rank (CPU device BOM and

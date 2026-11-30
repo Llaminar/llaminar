@@ -27,6 +27,7 @@
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "DeviceGraphOrchestrator.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "execution/qwen4exp/QwenSparseQueryProgramObservation.h"
 #include "loaders/ModelContext.h"
 #include "MTPGraphPolicyScopes.h"
@@ -4485,7 +4486,8 @@ namespace llaminar2
     DeviceGraphOrchestrator::DeviceGraphOrchestrator(
         Dependencies deps,
         MemoryAuthorityMode memory_authority_mode)
-        : graph_builder_(std::move(deps.graph_builder)),
+        : packed_cpu_serving_kv_(std::move(deps.packed_cpu_serving_kv)),
+          graph_builder_(std::move(deps.graph_builder)),
           mpi_ctx_(std::move(deps.mpi_ctx)),
           cache_config_(deps.cache_config),
           injected_model_ctx_(std::move(deps.model_ctx)),
@@ -16383,7 +16385,21 @@ namespace llaminar2
             local_mpi_ctx = std::make_shared<MPIContext>(0, 1, MPI_COMM_NULL);
         }
 
-        if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
+        if (packed_cpu_serving_kv_)
+        {
+            const auto &packed = *packed_cpu_serving_kv_;
+            if (!device.is_cpu() || !packed.forward_workspaces || config.hasGDN() ||
+                config.isMoE() || config.flash_next || pp_stage_config_ ||
+                retainsMTPGraphCapacity(config.mtp) ||
+                packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
+                packed.pool_geometry.layers != static_cast<std::size_t>(n_layers) ||
+                packed.forward_workspaces->heads != config.n_kv_heads ||
+                packed.forward_workspaces->dimension != config.head_dim)
+                throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry");
+            if (state_.kv_cache)
+                throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache");
+        }
+        else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {
             return false;
         }
@@ -17683,6 +17699,12 @@ namespace llaminar2
         if (!state_.isInitialized())
         {
             LOG_ERROR("[DeviceGraphOrchestrator] forward() called without initialized state");
+            return std::nullopt;
+        }
+
+        if (packed_cpu_serving_kv_ && !pooled_kv_binding_ && pooled_kv_binding_group_.empty())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Serving-only packed CPU graph has no admitted request seats");
             return std::nullopt;
         }
 
@@ -61722,7 +61744,7 @@ namespace llaminar2
         // Each resident slot owns one KV sequence addressed by slot index.
         // Missing per-slot state (GPU retained execution, recurrent hybrid
         // state, MTP draft caches) fails closed with its precise reason.
-        if (!state_.isInitialized() || state_.kv_cache == nullptr)
+        if (!state_.isInitialized() || (!state_.kv_cache && !packed_cpu_serving_kv_))
             return "the runner is not initialized";
         if (!state_.device_id.is_cpu())
             return "continuous batching on " + state_.device_id.toString() +
@@ -61748,7 +61770,7 @@ namespace llaminar2
         admission = {};
         if (!supportsServingRows() || slot < 0 || slot >= state_.batch_size)
             return -1;
-        if (!graph_builder_ || !graph_builder_->config().prefix_cache.enabled)
+        if (packed_cpu_serving_kv_ || !graph_builder_ || !graph_builder_->config().prefix_cache.enabled)
             return 0;
         PrefixLookupResult hit = lookupPrefix(prompt);
         if (!hit.cache_enabled || !hit.supported)
@@ -62138,7 +62160,9 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
         IKVCache::StateResetContext context;
         context.boundary = IKVCache::StateResetBoundary::SequenceRetirement;
         context.reason = "serving slot retirement";
-        if (!state_.kv_cache->resetSequenceState(slot, context))
+        // Packed byte custody belongs to the serving seat owner, not to a
+        // second sequence cache. The row adapter retires that seat first.
+        if (!packed_cpu_serving_kv_ && !state_.kv_cache->resetSequenceState(slot, context))
             return false;
         serving_slot_positions_.resize(static_cast<size_t>(state_.batch_size), 0);
         serving_slot_positions_[static_cast<size_t>(slot)] = 0;

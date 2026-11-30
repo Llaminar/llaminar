@@ -700,6 +700,8 @@ namespace llaminar2
         /** @brief Project only original declarative storage owner and host request epoch for complete TP source admission. */
         std::pair<std::shared_ptr<IRetainedGraphStorageBoundary>,std::uint64_t> retainedStorageSourceAdmission() const;
     private:
+        /** Startup-selected physical cache ownership; never negotiated per forward. */
+        std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv_;
         /** Original startup-owned packed CPU seat for this request. */
         PooledKVBlockForward *pooled_kv_binding_ = nullptr;
         /** Original seats for one compact grouped decoder forward. */
@@ -837,8 +839,8 @@ namespace llaminar2
              * a concrete weight-manager downcast because arenas, caches, and
              * workspaces are peer allocation owners rather than weight details.
              */
-    std::shared_ptr<PhysicalMemoryAuthority>
-                physical_memory_authority;
+            std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority;
+            std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv;
         };
 
         // =========================================================================
@@ -4670,9 +4672,15 @@ namespace llaminar2
         bool pooledKVCacheGeometry(int &kv_heads, int &head_dim,
                                    int &layers) const override
         {
-            if (!graph_builder_ || !state_.kv_cache ||
-                !state_.device_id.is_cpu())
-                return false;
+            if (!graph_builder_ || !state_.device_id.is_cpu()) return false;
+            if (packed_cpu_serving_kv_)
+            {
+                kv_heads = n_kv_heads();
+                head_dim = graph_builder_->config().head_dim;
+                layers = n_layers();
+                return kv_heads > 0 && head_dim > 0 && layers > 0;
+            }
+            if (!state_.kv_cache) return false;
             const int heads = n_kv_heads();
             const int dim = state_.kv_cache->local_kv_dim();
             if (heads <= 0 || dim <= 0 || dim % heads != 0)
