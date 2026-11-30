@@ -24,7 +24,7 @@ numeric default changes beyond those additions.
 **Amendment, 2026-11-30 (owner-decided).** Adds the KV codec policy (design §7.1)
 to §2, §3.3, P2, P3, P8 and P9. It covers one immutable codec per instance
 without transcoding, the narrowed pooled/tier codec set, the CPU-only Q16_1
-exception including the RAM and disk tiers, and the per-platform Auto evaluation.
+exception covering the resident pool (the RAM tier on CPU) and the disk tier, and the per-platform Auto evaluation.
 The Auto default itself is unchanged.
 
 ## 1. Direction and operating constraints
@@ -72,7 +72,7 @@ The Auto default itself is unchanged.
 | Preserve portability and request contracts | Keep cached/injectable NUMA-less handling and agreeing observations; preserve sampler/window/reasoning semantics or version and qualify explicit changes |
 | Standard client retention intent (2026-11-26) | Accept only served-API standard fields (`prompt_cache_key`, `prompt_cache_retention`; Responses/Anthropic fields only if those APIs are served); unexpired class outranks value within a tier; minimum lifetime, never a pin; tail-first, deficit-only demotion |
 | One immutable KV codec per instance (2026-11-30) | Resolved once into the sealed plan; part of prefix/archive/continuation identity; every tier move, suspension/restore and archive carries native bytes unchanged; no path transcodes; mismatch refused before payload access |
-| Pooled/tier codec set (2026-11-30) | Model-defined formats (DeepSeek-V4 records, QFN FP16), FP32 oracle and FP16 production codec. Q16_1 is a CPU-only exception covering pool, RAM and disk, refused on GPU/mixed routes, with no new Q16_1 features. TQ/AQ8/Q8_1/BF16 are not extended and are refused by pooled admission with a typed diagnostic |
+| Pooled/tier codec set (2026-11-30) | Model-defined formats (DeepSeek-V4 KV/indexer records including their BF16 rope channels, QFN FP16), FP32 oracle and FP16 production codec. Q16_1 is a CPU-only exception covering the resident pool (the RAM tier on CPU) and disk, refused on GPU/mixed routes, with no new Q16_1 features. TQ/AQ8/Q8_1 and engine-selected BF16 are not extended and are refused by pooled admission with a typed diagnostic. Basis/codebook wording elsewhere (P1, P4) applies only if such a codec is later admitted |
 | Auto KV default (2026-11-30) | Unchanged (Q16_1 CPU, FP16 GPU) until the P9 per-platform production evaluation selects it |
 | Configurable, aligned serving geometry (review-sealed wording) | Physical KV page size and per-request prefill compute chunk size are SEPARATE configurable token counts (not kernel constants, not an aggregate scheduler token budget); resolved once through the canonical config + admission path; nominal full chunks aligned to whole pages (one page or a positive integer multiple); a partial prefix hit, final prompt tail or short request executes ONLY its actual live tokens (no padding of partial work); incompatible authored geometry REJECTED explicitly (never rounding up useful work); resolved values used consistently for memory pricing, page maps, chunk selection, kernels, capture identity and test receipts; page-map metadata and SSD extent sizes have their own units (need not equal either token count) |
 

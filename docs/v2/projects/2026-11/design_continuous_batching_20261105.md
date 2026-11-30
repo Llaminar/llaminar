@@ -20,8 +20,8 @@ implemented capability, a new public option table or a numeric default.
 
 **Amendment, 2026-11-30 (owner-decided).** §7.1 fixes the KV codec policy
 across tiers: one immutable native codec per instance that is never
-transcoded, a narrowed pooled/tier codec set, a CPU-only Q16_1 exception that
-includes the RAM and disk tiers, and an Auto default deferred to a
+transcoded, a narrowed pooled/tier codec set, a CPU-only Q16_1 exception covering
+the resident pool (the RAM tier on CPU) and the disk tier, and an Auto default deferred to a
 post-implementation per-platform evaluation. It amends §§4.4 and 7.
 
 This is a detailed design, not a dashboard or capability certificate. The
@@ -644,11 +644,20 @@ state format, that format is fixed and carried unchanged.
 
 | Codec | Role | Scope |
 |---|---|---|
-| Model-defined formats | DeepSeek-V4 FP8/BF16 KV records and MXFP4 indexer keys (QAT-defined); QFN FP16 sparse-attention program | Fixed by the model; carried unchanged; own page classes (§4.4) |
+| Model-defined formats | DeepSeek-V4 KV records (FP8 values with BF16 rope channels) and MXFP4 indexer keys, QAT-defined; QFN FP16 sparse-attention program | Fixed by the model; carried unchanged; own page classes (§4.4) |
 | FP32 | Exact reference and parity oracle | All backends |
 | FP16 | General production codec; next pooled codec after FP32 | All backends; byte-copy movement, no basis or codebook |
-| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: the resident pool, which is the RAM tier on CPU (§4.4: no separate retained RAM tier), plus the disk tier (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. State at 4e2a7aee8: the packed resident pool and disk-off in-pool retain/reattach (format- and stride-preserving) are wired. Disk archive export, import and restore are required but absent (FP32-only guard). The implementer reports byte parity with the ring as focused AVX-512 Integration diagnostics at 781449d14 (external MPI, no canonical CTest). All of this is unqualified. |
+| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: the resident pool, which is the RAM tier on CPU (§4.4: no separate retained RAM tier), plus the disk tier (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. Implementation status lives in the implementation plan (P2/P3). |
 | TQ8/TQ4, AQ8, Q8_1, BF16 | Existing ring codecs | Not extended to pooled/tier paths. Pooled admission refuses them with a typed diagnostic; admitting one requires per-platform evidence. |
+
+BF16 as an engine-selected KV codec is refused. BF16 channels inside a
+model-defined DeepSeek-V4 record are part of that record and are carried
+unchanged with its page class.
+
+The admitted codecs carry no request basis or codebook. Wherever this design
+mentions bases, anchors or codebooks (§§6, 7, 8.1, 11.1, 14), those
+obligations apply only if a basis- or codebook-carrying codec is later
+admitted by an owner decision.
 
 **Auto default.** Unchanged: Q16_1 on CPU, FP16 on GPU. Once the supported
 codecs are fully implemented, a production evaluation (implementation plan P9)
