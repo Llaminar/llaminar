@@ -35,7 +35,7 @@ std::uint64_t issuePoolIdentity()
 void PhysicalPagePoolGeometry::validate() const
 {
     if (!frames || !frame_bytes || !request_records || !max_pages_per_request ||
-        max_pages_per_request > frames)
+        !layers || frame_bytes % layers != 0 || max_pages_per_request > frames)
         throw std::invalid_argument("Page pool requires positive exact geometry within frame capacity");
     if (frames > std::numeric_limits<std::size_t>::max() / frame_bytes ||
         request_records > std::numeric_limits<std::size_t>::max() / max_pages_per_request)
@@ -459,6 +459,20 @@ PhysicalPagePool::Frame &PhysicalPagePool::requireFrame(FrameHandle handle)
     return frame;
 }
 
+std::byte *PhysicalPagePool::layerData(FrameHandle frame, FrameLayer layer)
+{
+    if (layer.index >= geometry_.layers)
+        throw std::out_of_range("Physical frame layer is outside the admitted layout");
+    return backing_.data() + frame.index * geometry_.frame_bytes + layer.index * geometry_.layerBytes();
+}
+
+void PhysicalPagePool::requireWriter(FrameHandle handle, std::uint64_t version)
+{
+    const auto &frame = requireFrame(handle);
+    if (!frame.writer || frame.retiring || frame.next_content_version != version)
+        throw std::logic_error("Physical frame write ownership was revoked or reused");
+}
+
 std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTail(
     const Grant &grant, FrameHandle handle, const CommittedPage &prior, std::size_t bytes)
 {
@@ -476,14 +490,14 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
         frame.committed_version != prior.version_ || frame.valid_bytes != prior.bytes_ ||
         frame.record != grant.record_ || frame.request_generation != grant.generation_)
         return std::nullopt;
-    if (!bytes || bytes > geometry_.frame_bytes - frame.valid_bytes)
+    if (!bytes || bytes > geometry_.layerBytes() - frame.valid_bytes)
         return std::nullopt;
     if (frame.next_content_version == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("Page content version exhausted");
     auto self = shared_from_this();
     ++frame.next_content_version;
     frame.writer = true;
-    frame.readers_closed = true;
+    const bool was_closed = std::exchange(frame.readers_closed, true);
     // The plan ADDS one pin: during the step the frame has TWO publications
     // (the prior prefix + the extending writer). The prior stays fully valid
     // (its bytes are an unchanged prefix; its read/share only refuse because
@@ -492,7 +506,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     // pin, leaving one (the new publication) — never a double-unpin.
     ++frame.pins;
     return AppendPlan(std::move(self), handle, frame.next_content_version,
-        frame.valid_bytes, bytes);
+        frame.valid_bytes, bytes, was_closed);
 }
 std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     const Grant &grant, FrameHandle handle, std::size_t bytes)
@@ -500,7 +514,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     (void)require(grant);
     auto &frame = requireFrame(handle);
     if (frame.shared || frame.record != grant.record_ || frame.request_generation != grant.generation_ ||
-        frame.retiring || !bytes || bytes > geometry_.frame_bytes - frame.valid_bytes)
+        frame.retiring || !bytes || bytes > geometry_.layerBytes() - frame.valid_bytes)
         throw std::invalid_argument("Page append lacks private ownership or exceeds its exact writable extent");
     if (frame.writer || frame.pins) return std::nullopt;
     if (frame.next_content_version == std::numeric_limits<std::uint64_t>::max())
@@ -508,45 +522,45 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     auto self = shared_from_this();
     ++frame.next_content_version;
     frame.writer = true;
-    frame.readers_closed = true;
+    const bool was_closed = std::exchange(frame.readers_closed, true);
     frame.pins = 1;
-    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_bytes, bytes);
+    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_bytes, bytes, was_closed);
 }
 
 PhysicalPagePool::AppendPlan::AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-    std::uint64_t version, std::size_t start, std::size_t count, bool inherits_pin)
+    std::uint64_t version, std::size_t start, std::size_t count, bool readers_were_closed)
     : pool_(std::move(pool)), handle_(handle), version_(version), start_(start), count_(count),
-      inherits_pin_(inherits_pin) {}
+      readers_were_closed_(readers_were_closed) {}
 PhysicalPagePool::AppendPlan::~AppendPlan() { release(); }
 PhysicalPagePool::AppendPlan::AppendPlan(AppendPlan &&other) noexcept
     : pool_(std::move(other.pool_)), handle_(other.handle_), version_(other.version_),
-      start_(other.start_), count_(other.count_), copied_(other.copied_),
-      inherits_pin_(other.inherits_pin_) {}
+      start_(other.start_), count_(other.count_), frontier_(other.frontier_),
+      readers_were_closed_(other.readers_were_closed_) {}
 PhysicalPagePool::AppendPlan &PhysicalPagePool::AppendPlan::operator=(AppendPlan &&other) noexcept
 {
     if (this != &other)
     {
         release();
         pool_ = std::move(other.pool_); handle_ = other.handle_; version_ = other.version_;
-        start_ = other.start_; count_ = other.count_; copied_ = other.copied_;
-        inherits_pin_ = other.inherits_pin_;
+        start_ = other.start_; count_ = other.count_; frontier_ = other.frontier_;
+        readers_were_closed_ = other.readers_were_closed_;
     }
     return *this;
 }
 void PhysicalPagePool::AppendPlan::copyFrom(std::span<const std::byte> source)
 {
-    if (!pool_ || copied_ || source.size() != count_)
+    if (!pool_ || frontier_.layer || frontier_.copied || source.size() != count_)
         throw std::logic_error("Page append copy requires one complete original write extent");
     copyNext(source);
 }
 bool PhysicalPagePool::AppendPlan::overlaps(std::span<const std::byte> source) const
 {
     if (!pool_) throw std::logic_error("Page append alias query uses an empty write plan");
-    const auto &frame = pool_->requireFrame(handle_);
-    if (!frame.writer || frame.retiring || frame.next_content_version != version_)
-        throw std::logic_error("Page append copy has revoked or obsolete write ownership");
-    const auto target = reinterpret_cast<std::uintptr_t>(pool_->backing_.data() +
-        handle_.index * pool_->geometry_.frame_bytes + start_);
+    pool_->requireWriter(handle_, version_);
+    // Alias checks refer to the next layer's exact write extent; a later
+    // layer can consume a finished, disjoint layer of this same frame.
+    const auto layer = FrameLayer{frontier_.layer};
+    const auto target = reinterpret_cast<std::uintptr_t>(pool_->layerData(handle_, layer) + start_);
     const auto input = reinterpret_cast<std::uintptr_t>(source.data());
     if (source.empty()) return false;
     return input <= target ? target - input < source.size() : input - target < count_;
@@ -555,22 +569,35 @@ bool PhysicalPagePool::AppendPlan::destinationAligned(std::size_t alignment) con
 {
     if (!alignment) throw std::invalid_argument("CPU page destination alignment must be positive");
     (void)overlaps({}); // Authenticate the original exclusive write before observing its address.
-    return reinterpret_cast<std::uintptr_t>(pool_->backing_.data() +
-        handle_.index * pool_->geometry_.frame_bytes + start_) % alignment == 0;
+    return reinterpret_cast<std::uintptr_t>(
+        pool_->layerData(handle_, FrameLayer{frontier_.layer}) + start_) % alignment == 0;
 }
 void PhysicalPagePool::AppendPlan::copyNext(std::span<const std::byte> source)
 {
-    if (!pool_ || !source.data() || source.empty() || source.size() > count_ - copied_)
-        throw std::logic_error("Page append fragment exceeds its remaining original write extent");
+    if (!pool_ || pool_->geometry_.layers != 1)
+        throw std::logic_error("Layered append requires a named layer");
+    copyLayerNext(FrameLayer{0}, source);
+}
+void PhysicalPagePool::AppendPlan::copyLayerNext(FrameLayer layer, std::span<const std::byte> source)
+{
+    if (!pool_ || layer.index != frontier_.layer || layer.index >= pool_->geometry_.layers ||
+        !source.data() || source.empty() || source.size() > count_ - frontier_.copied)
+        throw std::logic_error("Page append fragment does not match the next original layer extent");
     if (overlaps(source)) throw std::invalid_argument("Page append source aliases its exclusive destination");
-    std::memcpy(pool_->backing_.data() + handle_.index * pool_->geometry_.frame_bytes + start_ + copied_,
-        source.data(), source.size());
-    copied_ += source.size();
+    std::memcpy(pool_->layerData(handle_, layer) + start_ + frontier_.copied, source.data(), source.size());
+    frontier_.advance(source.size(), count_);
+}
+std::span<const std::byte> PhysicalPagePool::AppendPlan::stagedLayer(FrameLayer layer) const
+{
+    if (!pool_ || layer.index >= frontier_.layer)
+        throw std::logic_error("CPU attention cannot borrow an unfinished layer write");
+    pool_->requireWriter(handle_, version_);
+    return {pool_->layerData(handle_, layer), start_ + count_};
 }
 PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
 {
-    if (!pool_ || copied_ != count_)
-        throw std::logic_error("Page publication requires a completed original CPU write");
+    if (!pool_ || frontier_.layer != pool_->geometry_.layers)
+        throw std::logic_error("Page publication requires every exact layer write to complete");
     auto &frame = pool_->requireFrame(handle_);
     if (!frame.writer || frame.retiring || frame.next_content_version != version_ || frame.valid_bytes != start_)
         throw std::logic_error("Page publication has revoked or obsolete write ownership");
@@ -578,9 +605,8 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
     frame.committed_version = version_;
     frame.writer = false;
     frame.readers_closed = false;
-    // Transfer the plan's pin, without an unowned interval, to the publication.
-    // An inherited-pin plan does NOT add a pin: the prior's single pin becomes
-    // the new publication's pin (the caller must relinquish the prior page).
+    // Transfer this plan's pin without an unowned interval. The old
+    // publication, if any, retains its own pin and original byte extent.
     return CommittedPage(std::move(pool_), handle_, version_, start_ + count_);
 }
 void PhysicalPagePool::AppendPlan::release() noexcept
@@ -590,6 +616,7 @@ void PhysicalPagePool::AppendPlan::release() noexcept
     if (!frame.writer || frame.generation != handle_.generation || frame.next_content_version != version_)
         std::terminate();
     frame.writer = false;
+    frame.readers_closed = readers_were_closed_;
     pool_->unpin(handle_);
     pool_.reset();
 }
@@ -626,14 +653,22 @@ PhysicalPagePool::ReadAccess &PhysicalPagePool::ReadAccess::operator=(ReadAccess
 }
 std::span<const std::byte> PhysicalPagePool::ReadAccess::beginCPU()
 {
+    if (!pool_ || pool_->geometry_.layers != 1)
+        throw std::logic_error("Layered CPU page access requires a named layer");
+    return beginCPU(FrameLayer{0});
+}
+std::span<const std::byte> PhysicalPagePool::ReadAccess::beginCPU(FrameLayer layer)
+{
     if (!pool_ || phase_ != Phase::Registered)
         throw std::logic_error("CPU page access must begin from its original registered lease");
     const auto &frame = pool_->requireFrame(handle_);
     if (frame.writer || frame.committed_version != version_ || frame.valid_bytes != bytes_)
         throw std::logic_error("Registered CPU page reader lost its immutable content");
-    // Closure/retirement rejects new readers, never an already registered one.
+    const auto *data = pool_->layerData(handle_, layer);
+    // Closure rejects new readers, never an already registered one. Bind
+    // the named slice before advancing the reader's completion obligation.
     phase_ = Phase::Executing;
-    return {pool_->backing_.data() + handle_.index * pool_->geometry_.frame_bytes, bytes_};
+    return {data, bytes_};
 }
 void PhysicalPagePool::ReadAccess::completeCPU()
 {
@@ -670,11 +705,19 @@ PhysicalPagePool::CommittedPage &PhysicalPagePool::CommittedPage::operator=(Comm
 }
 std::span<const std::byte> PhysicalPagePool::CommittedPage::read() const
 {
+    if (!pool_ || pool_->geometry_.layers != 1)
+        throw std::logic_error("Layered CPU publication requires a named layer");
+    return readLayer(FrameLayer{0});
+}
+std::span<const std::byte> PhysicalPagePool::CommittedPage::readLayer(FrameLayer layer) const
+{
     if (!pool_) throw std::logic_error("Page read uses an empty publication");
     const auto &frame = pool_->requireFrame(handle_);
-    if (frame.writer || frame.committed_version != version_ || frame.valid_bytes != bytes_)
+    if (frame.writer || frame.committed_version < version_ || frame.valid_bytes < bytes_)
         throw std::logic_error("Page read uses an incomplete or obsolete content publication");
-    return {pool_->backing_.data() + handle_.index * pool_->geometry_.frame_bytes, bytes_};
+    // In-place append never overwrites the prior extent. The old pin still
+    // authenticates that extent after a newer commit on this same frame.
+    return {pool_->layerData(handle_, layer), bytes_};
 }
 const PhysicalMemoryAuthority *PhysicalPagePool::CommittedPage::issuer() const noexcept
 {
@@ -760,11 +803,17 @@ PhysicalPagePool::SharedPage &PhysicalPagePool::SharedPage::operator=(SharedPage
 }
 std::span<const std::byte> PhysicalPagePool::SharedPage::read() const
 {
+    if (!pool_ || pool_->geometry_.layers != 1)
+        throw std::logic_error("Layered shared publication requires a named layer");
+    return readLayer(FrameLayer{0});
+}
+std::span<const std::byte> PhysicalPagePool::SharedPage::readLayer(FrameLayer layer) const
+{
     if (!pool_) throw std::logic_error("Shared page read uses an empty reference");
     const auto &frame = pool_->requireFrame(handle_);
     if (!frame.shared || frame.writer || frame.committed_version != version_ || frame.valid_bytes != bytes_)
         throw std::logic_error("Shared page read lost its immutable content");
-    return {pool_->backing_.data() + handle_.index * pool_->geometry_.frame_bytes, bytes_};
+    return {pool_->layerData(handle_, layer), bytes_};
 }
 const PhysicalMemoryAuthority *PhysicalPagePool::SharedPage::issuer() const noexcept
 {
@@ -853,8 +902,8 @@ std::optional<PhysicalPagePool::COWPlan> PhysicalPagePool::prepareCOW(
         throw std::logic_error("Copy-on-write requires an open, current shared source");
     if (source_frame.shared_references == std::numeric_limits<std::size_t>::max())
         throw std::overflow_error("Copy-on-write source reference count exhausted");
-    if (!fresh_bytes || source.bytes_ > geometry_.frame_bytes ||
-        fresh_bytes > geometry_.frame_bytes - source.bytes_)
+    if (!fresh_bytes || source.bytes_ > geometry_.layerBytes() ||
+        fresh_bytes > geometry_.layerBytes() - source.bytes_)
         throw std::invalid_argument("Copy-on-write fresh extent exceeds the destination frame");
     auto &request = requests_[grant.record_];
     if (!request.remaining)
@@ -903,7 +952,7 @@ PhysicalPagePool::COWPlan::~COWPlan() { release(); }
 PhysicalPagePool::COWPlan::COWPlan(COWPlan &&other) noexcept
     : pool_(std::move(other.pool_)), destination_(other.destination_), source_(other.source_),
       destination_version_(other.destination_version_), source_version_(other.source_version_),
-      source_bytes_(other.source_bytes_), fresh_bytes_(other.fresh_bytes_), copied_(other.copied_),
+      source_bytes_(other.source_bytes_), fresh_bytes_(other.fresh_bytes_), frontier_(other.frontier_),
       source_copied_(other.source_copied_) {}
 PhysicalPagePool::COWPlan &PhysicalPagePool::COWPlan::operator=(COWPlan &&other) noexcept
 {
@@ -913,54 +962,62 @@ PhysicalPagePool::COWPlan &PhysicalPagePool::COWPlan::operator=(COWPlan &&other)
         pool_ = std::move(other.pool_); destination_ = other.destination_;
         source_ = other.source_; destination_version_ = other.destination_version_;
         source_version_ = other.source_version_; source_bytes_ = other.source_bytes_;
-        fresh_bytes_ = other.fresh_bytes_; copied_ = other.copied_;
+        fresh_bytes_ = other.fresh_bytes_; frontier_ = other.frontier_;
         source_copied_ = other.source_copied_;
     }
     return *this;
 }
 void PhysicalPagePool::COWPlan::copySource()
 {
-    if (!pool_ || copied_ || source_copied_)
+    if (!pool_ || source_copied_)
         throw std::logic_error("Copy-on-write source copy must start once from its original empty destination");
-    auto &destination = pool_->requireFrame(destination_);
-    auto &source = pool_->requireFrame(source_);
-    if (!destination.writer || destination.retiring || destination.next_content_version != destination_version_)
-        throw std::logic_error("Copy-on-write destination write ownership was revoked");
+    pool_->requireWriter(destination_, destination_version_);
+    const auto &source = pool_->requireFrame(source_);
     if (!source.shared || source.committed_version != source_version_ || source.valid_bytes != source_bytes_)
         throw std::logic_error("Copy-on-write source lost its immutable shared content");
-    std::memcpy(pool_->backing_.data() + destination_.index * pool_->geometry_.frame_bytes,
-        pool_->backing_.data() + source_.index * pool_->geometry_.frame_bytes, source_bytes_);
-    copied_ = source_bytes_;
+    for (std::size_t layer = 0; layer < pool_->geometry_.layers; ++layer)
+        std::memcpy(pool_->layerData(destination_, FrameLayer{layer}),
+            pool_->layerData(source_, FrameLayer{layer}), source_bytes_);
     source_copied_ = true;
 }
 bool PhysicalPagePool::COWPlan::overlaps(std::span<const std::byte> source) const
 {
     if (!pool_) throw std::logic_error("Copy-on-write alias query uses an empty plan");
-    const auto &destination = pool_->requireFrame(destination_);
-    if (!destination.writer || destination.retiring || destination.next_content_version != destination_version_)
-        throw std::logic_error("Copy-on-write destination write ownership was revoked");
-    const auto target = reinterpret_cast<std::uintptr_t>(pool_->backing_.data() +
-        destination_.index * pool_->geometry_.frame_bytes + source_bytes_);
+    pool_->requireWriter(destination_, destination_version_);
+    const auto target = reinterpret_cast<std::uintptr_t>(
+        pool_->layerData(destination_, FrameLayer{frontier_.layer}) + source_bytes_);
     const auto input = reinterpret_cast<std::uintptr_t>(source.data());
     if (source.empty()) return false;
     return input <= target ? target - input < source.size() : input - target < fresh_bytes_;
 }
 void PhysicalPagePool::COWPlan::copyNext(std::span<const std::byte> source)
 {
-    if (!pool_ || !source.data() || source.empty())
-        throw std::logic_error("Copy-on-write fresh fragment has no original bytes");
-    // Typed phase: fresh rows may only follow the authenticated shared source copy.
-    if (!source_copied_ || !source.data() || source.size() > fresh_bytes_ - (copied_ - source_bytes_))
-        throw std::logic_error("Copy-on-write fresh fragment precedes its source copy or exceeds the remaining extent");
+    if (!pool_ || pool_->geometry_.layers != 1)
+        throw std::logic_error("Layered copy-on-write requires a named layer");
+    copyLayerNext(FrameLayer{0}, source);
+}
+void PhysicalPagePool::COWPlan::copyLayerNext(FrameLayer layer, std::span<const std::byte> source)
+{
+    if (!pool_ || !source_copied_ || layer.index != frontier_.layer ||
+        layer.index >= pool_->geometry_.layers || !source.data() ||
+        source.empty() || source.size() > fresh_bytes_ - frontier_.copied)
+        throw std::logic_error("Copy-on-write fragment requires its exact next layer and authenticated source");
     if (overlaps(source)) throw std::invalid_argument("Copy-on-write fresh rows alias the destination frame");
-    std::memcpy(pool_->backing_.data() + destination_.index * pool_->geometry_.frame_bytes +
-        source_bytes_ + (copied_ - source_bytes_), source.data(), source.size());
-    copied_ += source.size();
+    std::memcpy(pool_->layerData(destination_, layer) + source_bytes_ + frontier_.copied,
+        source.data(), source.size());
+    frontier_.advance(source.size(), fresh_bytes_);
+}
+std::span<const std::byte> PhysicalPagePool::COWPlan::stagedLayer(FrameLayer layer) const
+{
+    if (!pool_ || layer.index >= frontier_.layer)
+        throw std::logic_error("CPU attention cannot borrow an unfinished copy-on-write layer");
+    pool_->requireWriter(destination_, destination_version_);
+    return {pool_->layerData(destination_, layer), source_bytes_ + fresh_bytes_};
 }
 PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commit()
 {
-    if (!pool_ || copied_ != source_bytes_ + fresh_bytes_)
-        throw std::logic_error("Copy-on-write publication requires the complete shared and fresh bytes");
+    if (!pool_ || !source_copied_ || frontier_.layer != pool_->geometry_.layers)
+        throw std::logic_error("Copy-on-write publication requires every shared and fresh layer");
     auto &destination = pool_->requireFrame(destination_);
     auto &source = pool_->requireFrame(source_);
     if (!destination.writer || destination.retiring || destination.next_content_version != destination_version_ ||

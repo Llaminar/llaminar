@@ -24,6 +24,7 @@ namespace llaminar2
 /** @brief Explicit admitted table metadata and concurrent snapshot envelope. */
 struct CPUFP32PagedKVTableGeometry
 {
+    static constexpr std::size_t kMaximumDescriptorCapacity = std::size_t{1} << 31;
     size_t page_capacity = 0;   ///< Root page-list capacity (max pages per publication).
     size_t bank_count = 0;      ///< Concurrent publication/reader root capacity.
     size_t readers_per_bank = 0;

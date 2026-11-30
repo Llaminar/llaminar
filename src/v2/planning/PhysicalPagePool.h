@@ -27,6 +27,9 @@ struct PhysicalPagePoolGeometry
     std::size_t frame_bytes = 0;
     std::size_t request_records = 0;
     std::size_t max_pages_per_request = 0;
+    std::size_t layers = 1; ///< Equal, layer-major slices within each physical frame.
+    /** @return Byte stride of one layer in an already validated frame layout. */
+    std::size_t layerBytes() const noexcept { return frame_bytes / layers; }
     /** @brief Reject empty, overflowing or internally inconsistent declarations. */
     void validate() const;
 };
@@ -40,7 +43,26 @@ struct PhysicalPagePoolGeometry
  */
 class PhysicalPagePool final : public std::enable_shared_from_this<PhysicalPagePool>
 {
+    /** @brief Progress of one uncommitted, layer-major write; no per-layer frame owners. */
+    struct WriteFrontier
+    {
+        std::size_t layer = 0;
+        std::size_t copied = 0;
+        /** @brief Retire a copied fragment and advance only on an exact layer boundary. */
+        void advance(std::size_t bytes, std::size_t extent) noexcept
+        {
+            copied += bytes;
+            if (copied == extent)
+            {
+                ++layer;
+                copied = 0;
+            }
+        }
+    };
+
 public:
+    /** @brief Exact native layer ordinal within one PMA-owned frame, never a raw byte offset. */
+    struct FrameLayer { std::size_t index; };
     /** @return Original PMA instance this pool was issued from (same authority as the table). */
     [[nodiscard]] const std::shared_ptr<PhysicalMemoryAuthority> &admissionAuthority() const noexcept
     {
@@ -84,8 +106,10 @@ public:
         ReadAccess &operator=(ReadAccess &&other) noexcept;
         ReadAccess(const ReadAccess &) = delete;
         ReadAccess &operator=(const ReadAccess &) = delete;
-        /** @brief Start the original CPU access; it must complete before destruction. */
+        /** @brief Start the original single-layer CPU access; it must complete before destruction. */
         std::span<const std::byte> beginCPU();
+        /** @brief Start the original lease on one explicit layer of its retained frame. */
+        std::span<const std::byte> beginCPU(FrameLayer layer);
         /** @brief Retire an actually completed synchronous CPU consumer, never a queued GPU operation. */
         void completeCPU();
     private:
@@ -113,8 +137,10 @@ public:
         CommittedPage &operator=(CommittedPage &&other) noexcept;
         CommittedPage(const CommittedPage &) = delete;
         CommittedPage &operator=(const CommittedPage &) = delete;
-        /** @return Only the completed valid byte extent, never unwritten capacity. */
+        /** @return Completed bytes of a single-layer frame; layered storage requires a named layer. */
         std::span<const std::byte> read() const;
+        /** @return Completed immutable extent of one original layer. */
+        std::span<const std::byte> readLayer(FrameLayer layer) const;
         /** @return Original allocation/suballocation issuer identity, never a free-capacity observation. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT frame incarnation (pool identity + frame index +
@@ -132,7 +158,7 @@ public:
         SharedPage share() const;
         /** @return The immutable content version; aborted write versions are never reused. */
         std::uint64_t version() const noexcept { return version_; }
-        /** @return Exact valid byte extent of this publication. */
+        /** @return Exact valid byte extent per layer of this publication. */
         std::size_t bytes() const noexcept { return bytes_; }
     private:
         friend class PhysicalPagePool;
@@ -155,8 +181,10 @@ public:
         SharedPage &operator=(SharedPage &&other) noexcept;
         SharedPage(const SharedPage &) = delete;
         SharedPage &operator=(const SharedPage &) = delete;
-        /** @return Shared original byte extent; never unwritten capacity. */
+        /** @return Shared single-layer byte extent; no implicit layer zero for a layered frame. */
         std::span<const std::byte> read() const;
+        /** @return Shared immutable live extent of the named layer. */
+        std::span<const std::byte> readLayer(FrameLayer layer) const;
         /** @return Original physical issuer, never a second capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT shared frame incarnation (the D4 descriptor key). */
@@ -165,7 +193,7 @@ public:
         ReadAccess registerRead() const;
         /** @return Immutable shared content version. */
         std::uint64_t version() const noexcept { return version_; }
-        /** @return Shared valid byte extent. */
+        /** @return Shared valid byte extent per layer. */
         std::size_t bytes() const noexcept { return bytes_; }
         /** @return Another logical reference to the same immutable shared content. */
         SharedPage cloneForBorrow() const;
@@ -192,8 +220,12 @@ public:
         COWPlan &operator=(const COWPlan &) = delete;
         /** @brief Copy the shared source's complete valid extent into the new empty destination. */
         void copySource();
-        /** @brief Copy the writer's fresh private rows after the shared source bytes. */
+        /** @brief Copy fresh rows of a single-layer destination. */
         void copyNext(std::span<const std::byte> source);
+        /** @brief Copy the next fresh fragment of the current layer after its retained prefix. */
+        void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
+        /** @return A finished layer of this writer, borrowed synchronously until commit or abort. */
+        std::span<const std::byte> stagedLayer(FrameLayer layer) const;
         /** @return Whether fresh rows alias any byte of the exclusive destination. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @brief Publish the completed copy-on-write page as this writer's private publication. */
@@ -212,7 +244,7 @@ public:
         std::uint64_t source_version_ = 0;
         std::size_t source_bytes_ = 0;
         std::size_t fresh_bytes_ = 0;
-        std::size_t copied_ = 0; ///< Shared bytes plus completed fresh rows.
+        WriteFrontier frontier_; ///< Fresh progress; copied prefixes are independently authenticated.
         bool source_copied_ = false; ///< Typed phase: fresh fragments require the authenticated source first.
     };
     /** @brief Exclusive CPU append destination; not a readable page or committed history. */
@@ -227,8 +259,12 @@ public:
         AppendPlan &operator=(const AppendPlan &) = delete;
         /** @brief Copy exactly the granted new byte extent; old committed bytes are never overwritten. */
         void copyFrom(std::span<const std::byte> source);
-        /** @brief Copy one next nonempty fragment; publication still requires the complete original extent. */
+        /** @brief Copy the next fragment of the original single-layer write extent. */
         void copyNext(std::span<const std::byte> source);
+        /** @brief Copy the next exact fragment of the current named layer, rejecting holes and repeats. */
+        void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
+        /** @return A finished layer of this writer, borrowed synchronously until commit or abort. */
+        std::span<const std::byte> stagedLayer(FrameLayer layer) const;
         /** @return Whether source aliases any byte of this original exclusive write extent. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @return Whether the original CPU destination satisfies the producer's positive byte alignment. */
@@ -239,15 +275,15 @@ public:
         friend class PhysicalPagePool;
         AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
             std::uint64_t version, std::size_t start, std::size_t count,
-            bool inherits_pin = false);
+            bool readers_were_closed);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
         std::uint64_t version_ = 0;
         std::size_t start_ = 0;
         std::size_t count_ = 0;
-        std::size_t copied_ = 0; ///< Completed sequential bytes, never a readiness guess.
-        bool inherits_pin_ = false;
+        WriteFrontier frontier_; ///< Monotonic per-layer writes of the original append extent.
+        bool readers_were_closed_ = false; ///< Restore only on transaction cancellation.
     };
 
     /** @brief Move-only unpublished request commitment; destruction rolls it back. */
@@ -401,7 +437,7 @@ public:
             return frame.owned && !frame.shared && !frame.retiring && !frame.writer &&
                 frame.record == grant.record_ && frame.request_generation == grant.generation_ &&
                 frame.pins == (frame.valid_bytes ? 1u : 0u) &&
-                frame.valid_bytes < geometry_.frame_bytes;
+                frame.valid_bytes < geometry_.layerBytes();
         }
         catch (...)
         {
@@ -440,7 +476,7 @@ private:
         std::size_t pins = 0;
         std::uint64_t next_content_version = 0;
         std::uint64_t committed_version = 0;
-        std::size_t valid_bytes = 0;
+        std::size_t valid_bytes = 0; ///< Same live extent in every layer of the committed frame.
         bool writer = false;
         bool readers_closed = false;
         bool owned = false;
@@ -481,6 +517,10 @@ private:
         const CommittedPage &prior, std::size_t bytes);
     /** @return One exact live or retiring-but-pinned frame, never a reused incarnation. */
     Frame &requireFrame(FrameHandle handle);
+    /** @return Original address of a named layer, after typed bounds validation. */
+    std::byte *layerData(FrameHandle frame, FrameLayer layer);
+    /** @brief Authenticate the current live write before touching its exact physical window. */
+    void requireWriter(FrameHandle frame, std::uint64_t version);
     ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
     std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);

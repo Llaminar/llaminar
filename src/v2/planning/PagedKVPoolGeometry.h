@@ -24,12 +24,27 @@ namespace llaminar2
 struct PagedKVPoolBudget
 {
     std::size_t remaining_budget_bytes = 0; ///< PMA-reported bytes after the complete non-pool BOM.
-    std::size_t frame_bytes = 0;            ///< Exact one-page frame byte cost (native layout priced).
+    std::size_t frame_bytes = 0;            ///< Exact byte cost of the whole block frame.
     std::size_t request_records = 0;        ///< Concurrent record slots (owner policy, not inferred).
     std::size_t max_pages_per_request = 0;  ///< Admitted per-request bound.
     bool capped = false;                    ///< False: `auto` maximizes; true: cap is authoritative.
     std::size_t cap_bytes = 0;              ///< Explicit cap; ignored when capped == false.
+    std::size_t layers = 1;                ///< Equal native layer slices in one frame.
 };
+
+/**
+ * @brief Price an attention frame from the canonical per-layer native layout.
+ * @param remaining_bytes Exact available BOM envelope from the caller.
+ * @param layout Participant-local native K/V storage geometry.
+ * @param page_tokens Tokens in one logical block.
+ * @param layers Layers packed into each frame (one for a layer-local frame).
+ * @param request_records Concurrent request commitments.
+ * @param max_pages_per_request Approved whole-block completion bound.
+ * @return One budget whose payload pricing and emitted layer stride agree.
+ */
+PagedKVPoolBudget pricePagedKVAttentionFrames(std::size_t remaining_bytes,
+    const KVNativeStorageLayout &layout, int page_tokens, std::size_t layers,
+    std::size_t request_records, std::size_t max_pages_per_request);
 
 /** @brief Resolved candidate geometry plus exact admitted byte cost. */
 struct PagedKVPoolResolution

@@ -196,6 +196,100 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
     }
 }
 
+/** @test One frame writes and retires exact layer slices, preserving the old extent and COW source. */
+TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
+{
+    const auto device = DeviceId::cpu();
+    const PhysicalPagePoolGeometry geometry{2, 3 * 16, 2, 1, 3};
+    const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
+    PhysicalMemoryPlanBuilder memory;
+    memory.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(memory.build()), 0);
+    auto pool = authority->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
+    EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+        PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+
+    using Layer = PhysicalPagePool::FrameLayer;
+    const std::byte first[3][3]{{std::byte{11}}, {std::byte{22}}, {std::byte{33}}};
+    const std::byte fresh[2]{std::byte{12}, std::byte{13}};
+    auto grant = pool->tryAdmit(1);
+    ASSERT_TRUE(grant);
+    const auto frame = grant->assignFrame();
+    ASSERT_EQ(grant->assignedFrames().size(), 1u);
+    EXPECT_THROW(grant->prepareFreshWrite(frame, 17), std::invalid_argument);
+    auto write = grant->prepareFreshWrite(frame, sizeof first[0]);
+    ASSERT_TRUE(write);
+    EXPECT_THROW(write->copyNext(first[0]), std::logic_error);
+    EXPECT_THROW(write->copyLayerNext(Layer{1}, first[1]), std::logic_error);
+    write->copyLayerNext(Layer{0}, std::span(first[0]).first(1));
+    EXPECT_THROW(write->stagedLayer(Layer{0}), std::logic_error);
+    write->copyLayerNext(Layer{0}, std::span(first[0]).subspan(1));
+    ASSERT_EQ(write->stagedLayer(Layer{0}).size(), sizeof first[0]);
+    EXPECT_THROW(write->commit(), std::logic_error);
+    EXPECT_THROW(write->copyLayerNext(Layer{0}, first[0]), std::logic_error);
+    write->copyLayerNext(Layer{1}, first[1]);
+    write->copyLayerNext(Layer{2}, first[2]);
+    auto old = write->commit();
+    EXPECT_EQ(old.frameIdentity(), frame);
+    EXPECT_THROW(old.read(), std::logic_error);
+    EXPECT_THROW(old.readLayer(Layer{3}), std::out_of_range);
+    for (std::size_t i = 0; i < geometry.layers; ++i)
+    {
+        const auto extent = old.readLayer(Layer{i});
+        EXPECT_EQ(extent.size(), sizeof first[0]);
+        EXPECT_EQ(extent.data() - old.readLayer(Layer{0}).data(),
+            static_cast<std::ptrdiff_t>(i * geometry.layerBytes()));
+        EXPECT_EQ(std::memcmp(extent.data(), first[i], extent.size()), 0);
+    }
+
+    auto reader = old.registerRead();
+    EXPECT_FALSE(grant->prepareExclusiveTail(frame, old, sizeof fresh));
+    EXPECT_THROW(reader.beginCPU(Layer{3}), std::out_of_range);
+    EXPECT_EQ(reader.beginCPU(Layer{2})[0], std::byte{33});
+    reader.completeCPU();
+    auto cancelled = grant->prepareExclusiveTail(frame, old, sizeof fresh);
+    ASSERT_TRUE(cancelled);
+    cancelled->copyLayerNext(Layer{0}, fresh);
+    cancelled.reset();
+    auto recovered = old.registerRead();
+    EXPECT_EQ(recovered.beginCPU(Layer{0}).size(), sizeof first[0]);
+    recovered.completeCPU();
+
+    auto extension = grant->prepareExclusiveTail(frame, old, sizeof fresh);
+    ASSERT_TRUE(extension);
+    for (std::size_t i = 0; i < geometry.layers; ++i)
+        extension->copyLayerNext(Layer{i}, fresh);
+    auto current = extension->commit();
+    EXPECT_EQ(current.frameIdentity(), old.frameIdentity());
+    EXPECT_GT(current.version(), old.version());
+    EXPECT_EQ(old.readLayer(Layer{2}).size(), sizeof first[0]);
+    EXPECT_EQ(current.readLayer(Layer{2})[sizeof first[0]], fresh[0]);
+    EXPECT_THROW(old.share(), std::logic_error);
+
+    auto source = current.share();
+    auto destination = pool->tryAdmit(1);
+    ASSERT_TRUE(destination);
+    auto cow = destination->prepareCOW(source, sizeof fresh);
+    ASSERT_TRUE(cow);
+    cow->copySource();
+    const auto preceding = source.bytes();
+    for (std::size_t i = 0; i < geometry.layers; ++i)
+        cow->copyLayerNext(Layer{i}, fresh);
+    auto derived = cow->commit();
+    for (std::size_t i = 0; i < geometry.layers; ++i)
+    {
+        const auto prefix = source.readLayer(Layer{i});
+        const auto result = derived.readLayer(Layer{i});
+        ASSERT_EQ(result.size(), preceding + sizeof fresh);
+        EXPECT_EQ(std::memcmp(result.data(), prefix.data(), preceding), 0);
+        EXPECT_EQ(std::memcmp(result.data() + preceding, fresh, sizeof fresh), 0);
+    }
+    EXPECT_NE(derived.frameIdentity(), source.frameIdentity());
+    EXPECT_EQ(destination->assignedFrames().size(), 1u);
+}
+
 /** @test A retained immutable pin can share without reopening a retired grant. */
 TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
 {

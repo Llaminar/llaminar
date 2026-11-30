@@ -26954,14 +26954,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         const auto policy = PagedKVInstancePolicy{kPageTokens,
             banks, /*readers_per_bank=*/4,
             /*request_records=*/capacity + 2};
-        PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = tiers.pool_cap_bytes;
-        budget.frame_bytes = static_cast<std::size_t>(kPageTokens) * 2 *
-            static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(head_dim) *
-            sizeof(float);
-        budget.request_records = capacity;
-        budget.max_pages_per_request =
-            (context + kPageTokens - 1) / kPageTokens + 4;
+
         if (tiers.host_tier_mode != PagedKVHostTierMode::Off)
         {
             // R54c: the host retained tier is a parsed-but-unconsumed control
@@ -26973,9 +26966,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     "host_tier_mode=off only";
             return false;
         }
+        PagedKVPoolBudget budget;
         std::optional<PagedKVInstancePlan> plan;
         try
         {
+            const auto layout = KVNativeStorageLayout::resolve(
+                KVCacheFamily::AttentionOnly, kv_heads, head_dim, "fp32", DeviceId::cpu());
+            budget = pricePagedKVAttentionFrames(tiers.pool_cap_bytes, layout, kPageTokens,
+                /*layers=*/1, static_cast<std::size_t>(capacity),
+                (static_cast<std::size_t>(context) + kPageTokens - 1) / kPageTokens + 4);
             plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
         }
         catch (const std::exception &e)
@@ -27008,15 +27007,13 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // configured pair BEFORE the session uses it — a single-source probe,
         // never a silently diverged constant. Mismatch = fatal admission
         // refusal (never a mode change).
-        const auto &pool_geom = pooled_instance_->pool().geometry();
-        const auto emitted_page_tokens = pool_geom.frame_bytes /
-            (2u * static_cast<std::size_t>(kv_heads) *
-             static_cast<std::size_t>(head_dim) * sizeof(float));
-        if (emitted_page_tokens != static_cast<std::size_t>(geometry.page_tokens))
+        const auto &admitted = *outcome.instance;
+        const auto &pool_geom = admitted.pool().geometry();
+        const auto emitted_page_tokens = admitted.table().tableGeometry().page_tokens;
+        if (emitted_page_tokens != geometry.page_tokens ||
+            pool_geom.frame_bytes != budget.frame_bytes || pool_geom.layers != budget.layers)
         {
-            error = "pooled serving emitted page geometry " +
-                    std::to_string(emitted_page_tokens) +
-                    " != configured " + std::to_string(geometry.page_tokens);
+            error = "pooled serving admitted page tokens or frame layout differ from the priced geometry";
             return false;
         }
         pooled_instance_ = std::make_unique<PagedKVInstance>(

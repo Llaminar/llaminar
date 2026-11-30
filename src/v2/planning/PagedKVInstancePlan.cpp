@@ -4,6 +4,8 @@
  */
 #include "PagedKVInstancePlan.h"
 #include "execution/prefix_cache/PagedKVArchiveStore.h"
+#include <algorithm>
+#include <numeric>
 
 namespace llaminar2
 {
@@ -25,106 +27,63 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");
     if (remaining.frame_bytes == 0 || remaining.max_pages_per_request == 0)
         throw std::invalid_argument("Paged KV instance budget requires exact frame and per-request geometry");
-    // One pooled-KV instance is ONE admitted consumer: table metadata and
-    // pool frames both compete for the same remaining budget, so the typed
-    // table metadata is priced FIRST and the pool frames come out of what is
-    // left. That keeps the complete BOM inside the supplied budget (the
-    // all-resource rule) and makes the metadata never cheaper than reality.
-    CPUFP32PagedKVTableGeometry table_geometry{
-        remaining.max_pages_per_request, policy.bank_count,
-        policy.readers_per_bank, policy.page_tokens,
-        0 /* frame_capacity: set from the exact-seated pool frames below */};
-    // S4/D4: the frame descriptor capacity is the POOL's resolved frame count
-    // (the table metadata is proportional to live frames, never lifetime
-    // issuance). The pool and table couple: resolve the pool against the
-    // base metadata first, seat it exactly, then build the table geometry
-    // (frame descriptors + root ordinals) against the resolved frames.
-    const auto seat_pool = [&](std::size_t table_bytes)
-        -> std::optional<PagedKVPoolResolution>
+    auto pool_budget = remaining;
+    pool_budget.request_records = policy.request_records;
+    if (config.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
     {
-        if (table_bytes >= remaining.remaining_budget_bytes)
-            return std::nullopt;
-        PagedKVPoolBudget pool_budget = remaining;
-        pool_budget.remaining_budget_bytes =
-            remaining.remaining_budget_bytes - table_bytes;
-        pool_budget.request_records = policy.request_records;
-        if (config.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
-        {
-            pool_budget.capped = true;
-            pool_budget.cap_bytes = config.pool_cap_bytes;
-            if (config.pool_cap_bytes / pool_budget.frame_bytes <
-                pool_budget.max_pages_per_request)
-                return std::nullopt;
-        }
-        return resolvePagedKVPoolGeometry(pool_budget);
-    };
-    const auto base_table_bytes = CPUFP32PagedKVTable::physicalBytes(
-        table_geometry, device, placement);
-    auto pool = seat_pool(base_table_bytes);
-    if (!pool || pool->geometry.frames < pool->geometry.max_pages_per_request)
-        return std::nullopt;
-    // (The exact-seat loop below adjusts the provisional pool.)
-    table_geometry.frame_capacity = pool->geometry.frames;
-    const auto full_table_bytes = CPUFP32PagedKVTable::physicalBytes(
-        table_geometry, device, placement);
-    auto refit = seat_pool(full_table_bytes);
-    if (refit)
-        pool = std::move(refit);
-    if (!pool || pool->geometry.frames < pool->geometry.max_pages_per_request)
-        return std::nullopt;
-    table_geometry.frame_capacity = pool->geometry.frames;
-
-    if (!pool || pool->geometry.frames < pool->geometry.max_pages_per_request)
-        return std::nullopt; // No frame or under-cap per-request bound: no instance.
-    // Exact seat (independent-review finding 6): the geometry resolves at the
-    // raw frame cost, but the complete BOM also prices per-frame allocator
-    // roots, fixed request/witness roots AND the D4 frame descriptors. Step
-    // the frame count down by the exact marginal cost so the planned BOM
-    // NEVER exceeds the admitted budget — price-all-metadata-before-choosing-
-    // frames. The table bytes track the provisional frame count (descriptors
-    // grow with seals) and are recomputed on every step.
-    for (;;)
-    {
-        // The descriptor slot capacity is 2x frames + 4 (the in-place content
-        // incarnations); the exact seat prices THAT geometry consistently.
-        table_geometry.frame_capacity = 2 * pool->geometry.frames + 4;
-        const auto seat_table_bytes = CPUFP32PagedKVTable::physicalBytes(
-            table_geometry, device, placement);
-        const auto candidate_bytes = PhysicalPagePool::physicalBytes(
-            pool->geometry, device, placement);
-        if (seat_table_bytes <= std::numeric_limits<std::size_t>::max() - candidate_bytes &&
-            seat_table_bytes + candidate_bytes <= remaining.remaining_budget_bytes)
-            break;
-        if (pool->geometry.frames <= pool->geometry.max_pages_per_request)
-            return std::nullopt; // The boundary itself cannot fit: no instance.
-        auto smaller = pool->geometry;
-        --smaller.frames;
-        const auto smaller_bytes = PhysicalPagePool::physicalBytes(
-            smaller, device, placement);
-        // The per-frame marginal can be zero when the allocator roots round
-        // whole allocations up; the byte root priced per geometry frame is
-        // the exact lower bound of the per-frame cost, so the seat uses the
-        // MAXIMUM of the observed diff and the geometric frame cost (never
-        // zero — an over-budget plan can always shed at least one frame).
-        const auto marginal = std::max<std::size_t>(
-            candidate_bytes - smaller_bytes, pool->geometry.frame_bytes);
-        const auto over = (seat_table_bytes + candidate_bytes >
-                           remaining.remaining_budget_bytes)
-            ? (seat_table_bytes + candidate_bytes -
-               remaining.remaining_budget_bytes)
-            : 0u;
-        const auto shrink = (over + marginal - 1u) / std::max<std::size_t>(marginal, 1u);
-        if (shrink == 0u || shrink >= pool->geometry.frames)
-            return std::nullopt;
-        pool->geometry.frames -= shrink;
+        pool_budget.cap_bytes = pool_budget.capped
+            ? std::min(pool_budget.cap_bytes, config.pool_cap_bytes)
+            : config.pool_cap_bytes;
+        pool_budget.capped = true;
     }
-    // Final D4 wiring: the descriptor SLOT capacity seats every (frame,
-    // content) incarnation — up to two live content versions per frame (the
-    // in-place tail extension keeps the frame while advancing content) plus
-    // reader headroom — so the table metadata prices the LIVE incarnations.
-    table_geometry.frame_capacity = 2 * pool->geometry.frames + 4;
-    const auto table_bytes = CPUFP32PagedKVTable::physicalBytes(
-        table_geometry, device, placement);
+    const auto raw_pool = resolvePagedKVPoolGeometry(pool_budget);
+    if (!raw_pool) return std::nullopt;
+
+    // Raw payload only bounds the search. Materialized table/map, pool
+    // frame handles, witness storage and allocator rounding are monotone
+    // with frame count. Find the largest legal seat against their exact BOM
+    // rather than applying a marginal-cost estimate to a rounded root.
+    auto pool_geometry = raw_pool->geometry;
+    const auto make_table = [&](std::size_t frames) {
+        // A retained version can outlive the next in-place content commit.
+        return CPUFP32PagedKVTableGeometry{remaining.max_pages_per_request,
+            policy.bank_count, policy.readers_per_bank, policy.page_tokens, 2 * frames + 4};
+    };
+    const auto price = [&](std::size_t frames) -> std::optional<std::size_t> {
+        auto candidate = pool_geometry;
+        candidate.frames = frames;
+        try
+        {
+            const auto pool = PhysicalPagePool::physicalBytes(candidate, device, placement);
+            const auto table = CPUFP32PagedKVTable::physicalBytes(make_table(frames), device, placement);
+            if (pool <= remaining.remaining_budget_bytes &&
+                table <= remaining.remaining_budget_bytes - pool)
+                return pool + table;
+        }
+        catch (const std::overflow_error &)
+        {
+            // An unrepresentable physical BOM cannot fit a size_t budget.
+        }
+        return std::nullopt;
+    };
+    const auto max_indexed_frames = (CPUFP32PagedKVTableGeometry::kMaximumDescriptorCapacity - 4) / 2;
+    auto largest = std::min(pool_geometry.frames, max_indexed_frames);
+    auto smallest = pool_geometry.max_pages_per_request;
+    if (smallest > largest || !price(smallest)) return std::nullopt;
+    while (smallest < largest)
+    {
+        // Round up so measuring the lower endpoint never stalls.
+        const auto candidate = std::midpoint(largest, smallest);
+        if (price(candidate))
+            smallest = candidate;
+        else
+            largest = candidate - 1;
+    }
+    pool_geometry.frames = smallest;
+    const auto table_geometry = make_table(smallest);
+    const auto total = price(smallest);
+    if (!total)
+        throw std::logic_error("Paged KV exact seat changed after pricing");
     if (config.disk_enabled)
     {
         // Composed route: the disk membership is sized from the PLANNED
@@ -139,14 +98,14 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
         // section, fails closed here with a precise diagnostic (never a
         // silent boundary, never a default).
         const std::size_t membership_need =
-            pool->geometry.frames + 4; // + in-flight + pending + old gen + rounding.
+            pool_geometry.frames + 4; // + in-flight + pending + old gen + rounding.
         if (config.disk_journal_membership < membership_need)
             throw std::invalid_argument("paged KV disk membership " +
                 std::to_string(config.disk_journal_membership) +
                 " is below the planned geometry's typed extent need (" +
                 std::to_string(membership_need) + ")");
         const auto smallest_extent =
-            pagedKVArchiveExtentBytes(pool->geometry.frame_bytes);
+            pagedKVArchiveExtentBytes(pool_geometry.layerBytes());
         if (config.disk_cap_bytes < smallest_extent)
             throw std::invalid_argument("paged KV disk quota " +
                 std::to_string(config.disk_cap_bytes) +
@@ -154,23 +113,9 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
                 std::to_string(smallest_extent) + " bytes)");
     }
     PagedKVInstancePlan plan;
-    plan.pool_geometry = pool->geometry;
+    plan.pool_geometry = pool_geometry;
     plan.table_geometry = table_geometry;
-    // The complete BOM is priced by the FACTORIES (exact object/allocator
-    // overhead), never by the raw frame-product estimate: PMA charges what
-    // the pool and table actually materialize, and admission must match it.
-    const auto pool_bytes = PhysicalPagePool::physicalBytes(pool->geometry, device, placement);
-    if (table_bytes > std::numeric_limits<std::size_t>::max() - pool_bytes)
-        throw std::overflow_error("Paged KV instance complete BOM overflows");
-    plan.total_bytes = pool_bytes + table_bytes;
-    // The advertised budget must BOUND the planned bytes (independent-review
-    // finding 6): the pool geometry resolved at raw frame cost, but the real
-    // BOM prices per-frame metadata and allocator backing. A complete BOM
-    // above the input budget is never an admitted candidate — fail closed
-    // here with a precise diagnostic, never return an over-budget plan that
-    // only later PMA materialization can refuse.
-    if (plan.total_bytes > remaining.remaining_budget_bytes)
-        return std::nullopt;
+    plan.total_bytes = *total;
     if (config.disk_enabled)
     {
         auto route = validatePagedKVDiskRoute(config);

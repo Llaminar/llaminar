@@ -20,7 +20,7 @@ void CPUFP32PagedKVTableGeometry::validate() const
         throw std::overflow_error("CPU page-table bank hint or reader capacity overflows");
     // Tagged 32-bit index links reserve the high bit for branches. Zero
     // descriptors is valid only for provisional BOMs; create() rejects it.
-    if (frame_capacity > (std::uint64_t{1} << 31))
+    if (frame_capacity > kMaximumDescriptorCapacity)
         throw std::overflow_error("CPU page-table descriptors exceed tagged ordinal range");
 }
 std::size_t CPUFP32PagedKVTable::chunkCapacity(const CPUFP32PagedKVTableGeometry &geometry)

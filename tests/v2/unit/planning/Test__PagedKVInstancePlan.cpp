@@ -78,6 +78,63 @@ TEST(PagedKVInstancePlan, InsufficientBudgetYieldsNoPartialPlan)
     EXPECT_FALSE(plan);
 }
 
+/** @test A 24-layer, four-seat frame BOM retains equal useful payload under a fixed 1-GiB envelope. */
+TEST(PagedKVInstancePlan, AllLayerFramesPriceEqualUsefulCapacity)
+{
+    constexpr int page_tokens = 8, context = 1024;
+    constexpr std::size_t layers = 24, seats = 4;
+    constexpr std::size_t pages = context / page_tokens + 4;
+    constexpr std::size_t useful_frames = seats * pages;
+    constexpr std::size_t limit = std::size_t{1} << 30;
+    const auto device = DeviceId::cpu();
+    const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 2, 64, "fp32", device);
+    const auto per_layer_bytes = layout.pagePayload(page_tokens).totalBytes();
+    const auto packed = pricePagedKVAttentionFrames(limit, layout, page_tokens, layers, seats + 2, pages);
+    EXPECT_EQ(packed.frame_bytes, layers * per_layer_bytes);
+
+    PagedKVTierConfig config;
+    config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    config.pool_cap_bytes = useful_frames * packed.frame_bytes;
+    const auto plan = planPagedKVInstance(config, packed,
+        PagedKVInstancePolicy{page_tokens, useful_frames + seats, 4, seats + 2}, device);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->pool_geometry.frames, useful_frames);
+    EXPECT_EQ(plan->pool_geometry.layers, layers);
+    EXPECT_EQ(plan->pool_geometry.layerBytes(), per_layer_bytes);
+    EXPECT_EQ(plan->table_geometry.page_capacity, pages);
+    EXPECT_EQ(plan->table_geometry.page_tokens, page_tokens);
+
+    // Same payload, not a comparison against fewer useful context tokens.
+    const auto layer_local = pricePagedKVAttentionFrames(limit, layout, page_tokens, 1, seats + 2, pages);
+    EXPECT_EQ(useful_frames * layers * layer_local.frame_bytes,
+        plan->pool_geometry.frames * plan->pool_geometry.frame_bytes);
+    EXPECT_EQ(plan->total_bytes,
+        PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
+        CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, device));
+    EXPECT_LT(plan->total_bytes, limit);
+}
+
+/** @test At an exact budget boundary, the allocator-rounded complete BOM owns the maximum. */
+TEST(PagedKVInstancePlan, CompleteBOMMaximizesUnderRoundedCapacity)
+{
+    const auto device = DeviceId::cpu();
+    auto budget = budgetFor();
+    const PagedKVInstancePolicy policy{8, 2, 4, 4};
+    auto geometry = PhysicalPagePoolGeometry{4, budget.frame_bytes, 4, budget.max_pages_per_request};
+    const auto quote = [&](std::size_t frames) {
+        geometry.frames = frames;
+        return PhysicalPagePool::physicalBytes(geometry, device) +
+            CPUFP32PagedKVTable::physicalBytes({4, 2, 4, 8, 2 * frames + 4}, device);
+    };
+    budget.remaining_budget_bytes = quote(5) - 1;
+    const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->pool_geometry.frames, 4u);
+    EXPECT_EQ(plan->total_bytes, quote(4));
+    budget.remaining_budget_bytes = quote(4) - 1;
+    EXPECT_FALSE(planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device));
+}
+
 /** @test Invalid intents and policies fail typed before any plan exists. */
 /** @test R54c: the host retained tier (auto/cap) is a parsed-but-unconsumed
  * operator surface on a CPU pooled route (the discrete GPU/RAM tier is the
