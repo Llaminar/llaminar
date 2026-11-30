@@ -26892,15 +26892,16 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
          * demotion stamps it; the restore expects the same — a different
          * route's values never match a record written here). */
         constexpr std::uint64_t kLocalCPURouteTrustDomain = 1;
-        /** @brief Pooled page granularity: ONE authority for the instance
-         * plan, the binding policy and the geometry probe (F4). */
-        constexpr int kPooledPageTokens = 8;
     } // namespace
 
     bool OrchestrationRunner::setupPooledServing(int capacity, int supported,
         std::string &error)
     {
         const auto &tiers = plan_.runtime.paged_kv_tiers;
+        // Unselected packed storage must not impose its format on an ordinary
+        // pre-cutover CPU serving session.
+        if (tiers.pool_budget_mode != PagedKVPoolBudgetMode::Cap)
+            return true;
         // Fable B2: the pooled paged table is FP32 by type. A configured KV
         // precision other than FP32 + a pooled cap would silently change the
         // numerical contract AND double the bytes — REFUSE the combination
@@ -26912,11 +26913,16 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     "); refusing the numeric switch";
             return false;
         }
-        // The typed intent gate: an EXPLICIT finite pool cap opts into pooled
-        // serving; the default (Auto) keeps the production ring path. The
-        // pooled replacement of the ring is never implicit.
-        if (tiers.pool_budget_mode != PagedKVPoolBudgetMode::Cap)
-            return true;
+        if (!tiers.disk_enabled)
+        {
+            error = "packed CPU serving without a retained disk route is not yet implemented";
+            return false;
+        }
+        if (!physical_memory_authority_)
+        {
+            error = "packed CPU serving requires its original admitted physical memory authority";
+            return false;
+        }
         int kv_heads = 0, head_dim = 0, layers = 0;
         if (!runner_ ||
             !runner_->pooledKVCacheGeometry(kv_heads, head_dim, layers))
@@ -26987,8 +26993,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     "admit the configured pool cap)";
             return false;
         }
-        auto outcome = admitConfiguredPagedKVInstance(
-            physical_memory_authority_, tiers, budget, policy, DeviceId::cpu());
+        PagedKVInstanceOutcome outcome;
+        try
+        {
+            outcome = admitConfiguredPagedKVInstance(
+                physical_memory_authority_, tiers, budget, policy, DeviceId::cpu());
+        }
+        catch (const std::exception &e)
+        {
+            error = std::string("pooled serving memory admission failed: ") + e.what();
+            return false;
+        }
         if (!outcome.ok())
         {
             error = "pooled serving memory admission refused: " + outcome.refusal;

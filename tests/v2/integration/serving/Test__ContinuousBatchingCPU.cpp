@@ -19,6 +19,7 @@
 #include "utils/TestOrchestrationHelper.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <unistd.h>
 #include <algorithm>
@@ -185,9 +186,9 @@ namespace llaminar2::test
             {
                 auto &tiers = config.paged_kv_tiers;
                 tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
-                // One GiB pool: seats the whole serve capacity's per-slot
-                // accepted-work envelope (banks = capacity * issuances) plus
-                // headroom for the model's own geometry on fixture models.
+                config.kv_cache_precision = "fp32";
+                // Do not increase this cap to make a particular topology fit.
+                // The planner must cover the packed whole-layer BOM.
                 tiers.pool_cap_bytes = 1024ull * 1024ull * 1024ull;
                 tiers.disk_enabled = true;
                 tiers.disk_cap_bytes = 64ull * 1024ull * 1024ull;
@@ -264,7 +265,176 @@ namespace llaminar2::test
                    "prompt row is recomputed — never a duplicated token)";
             EXPECT_EQ(outcomes[2].pooled_source_tier, "disk");
             EXPECT_FALSE(outcomes[2].tokens.empty());
-            EXPECT_EQ(outcomes[2].finish, ServingFinishReason::Stop);
+            EXPECT_EQ(outcomes[2].finish, outcomes[1].finish);
+            EXPECT_EQ(outcomes[2].tokens, outcomes[1].tokens);
+        }
+
+        /**
+         * @brief Capture authentic terminal-prefill output and the input intervals seen by the worker.
+         *
+         * This diagnostic owns byte copies in the test, not in the serving
+         * implementation. Slot reuse explicitly rebinds the active request.
+         */
+        class PackedBoundaryRecorder final : public IServingTraceRecorder
+        {
+        public:
+            struct Request
+            {
+                std::size_t prompt_tokens = 0;
+                std::size_t restored = 0;
+                std::size_t consumed = 0;
+                std::vector<std::pair<std::size_t, std::size_t>> prompt_forwards;
+                std::vector<float> first_logits;
+            };
+
+            /** @copydoc IServingTraceRecorder::admitted */
+            void admitted(const ServingBatchRequest &request, int slot, int restored) override
+            {
+                ASSERT_GE(restored, 0);
+                ASSERT_LT(static_cast<std::size_t>(restored), request.prompt.size());
+                slots_[slot] = request.id;
+                auto &data = requests[request.id];
+                data.prompt_tokens = request.prompt.size();
+                data.restored = static_cast<std::size_t>(restored);
+                data.consumed = data.restored;
+            }
+
+            /** @copydoc IServingTraceRecorder::forwarded */
+            void forwarded(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows,
+                const std::vector<const float *> &logits, int vocab) override
+            {
+                ASSERT_EQ(slots.size(), rows.size());
+                ASSERT_EQ(slots.size(), logits.size());
+                for (std::size_t row = 0; row < rows.size(); ++row)
+                {
+                    auto &data = requests.at(slots_.at(slots[row]));
+                    if (data.consumed >= data.prompt_tokens) continue;
+                    data.prompt_forwards.emplace_back(data.consumed, rows[row].size());
+                    data.consumed += rows[row].size();
+                    ASSERT_LE(data.consumed, data.prompt_tokens);
+                    if (data.consumed == data.prompt_tokens)
+                    {
+                        ASSERT_NE(logits[row], nullptr);
+                        ASSERT_GT(vocab, 0);
+                        data.first_logits.assign(logits[row], logits[row] + vocab);
+                    }
+                }
+            }
+
+            /** @copydoc IServingTraceRecorder::stepped */
+            void stepped(const std::vector<ServingBatchEvent> &) override {}
+
+            std::map<std::uint64_t, Request> requests;
+
+        private:
+            std::map<int, std::uint64_t> slots_;
+        };
+
+        /** @test S6 composed aligned, short and partial-block cold/warm terminal boundaries. */
+        TEST_F(PooledCPUBatching, PackedWarmBoundaryMatchesIndependentColdBytesAtOneAndThreeSeats)
+        {
+            const auto chunk = runner_->config().serving_geometry.chunk_tokens;
+            ASSERT_GT(chunk, 0);
+            for (const int capacity : {1, 3})
+            {
+                SCOPED_TRACE(capacity);
+                auto run = [&](const std::vector<ServingBatchRequest> &requests, bool together,
+                    std::map<std::uint64_t, Outcome> &out, PackedBoundaryRecorder &recorder) {
+                    std::size_t next = 0;
+                    for (int tick = 0; tick < 240 && (next < requests.size() || !runner_->servingBatchIdle()); ++tick)
+                    {
+                        if (next < requests.size() && runner_->servingBatchIdle())
+                        {
+                            const auto end = std::min(next + static_cast<std::size_t>(together ? capacity : 1), requests.size());
+                            while (next < end) ASSERT_TRUE(runner_->submitServingRequest(requests[next++])) << runner_->lastError();
+                        }
+                        for (const auto &event : runner_->stepServingBatch())
+                        {
+                            auto &result = out[event.id];
+                            result.tokens.insert(result.tokens.end(), event.tokens.begin(), event.tokens.end());
+                            result.cached_prompt_tokens = std::max(result.cached_prompt_tokens, event.cached_prompt_tokens);
+                            result.pooled_hit |= event.pooled_hit;
+                            if (event.pooled_hit) result.pooled_source_tier = event.pooled_source_tier;
+                            if (event.finished())
+                            {
+                                ASSERT_TRUE(event.error.empty()) << event.error;
+                                ASSERT_EQ(result.finish, ServingFinishReason::None);
+                                result.finish = event.finish;
+                            }
+                        }
+                    }
+                    ASSERT_TRUE(runner_->servingBatchIdle());
+                    ASSERT_EQ(out.size(), requests.size());
+                    for (const auto &request : requests)
+                    {
+                        EXPECT_NE(out.at(request.id).finish, ServingFinishReason::None);
+                        EXPECT_FALSE(recorder.requests.at(request.id).first_logits.empty());
+                    }
+                };
+
+                // Keep the anchors independent from each other and the churn.
+                // The first prompt spans two production chunks; the final
+                // prompt ends inside a block even though it crosses a chunk.
+                const std::vector<ServingBatchRequest> cold{
+                    makeRequest(101, 2 * chunk, 3, 0.7f, 912, 10),
+                    makeRequest(102, 6, 3, 0.7f, 913, 20),
+                    makeRequest(103, chunk + 5, 3, 0.7f, 914, 30),
+                };
+                auto serial_trace = std::make_shared<PackedBoundaryRecorder>();
+                runner_->setServingTraceRecorder(serial_trace);
+                ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
+                std::map<std::uint64_t, Outcome> cold_results;
+                ASSERT_NO_FATAL_FAILURE(run(cold, false, cold_results, *serial_trace));
+                runner_->endServingBatch();
+
+                for (const auto &anchor : cold)
+                {
+                    // Separate session (and cold record directory ownership):
+                    // more than S distinct requests churn through the slots
+                    // before publishing this anchor. Then admit a warm repeat
+                    // with unrelated live peers under the same sampler law.
+                    auto warm_trace = std::make_shared<PackedBoundaryRecorder>();
+                    runner_->setServingTraceRecorder(warm_trace);
+                    ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
+                    std::vector<ServingBatchRequest> replacements;
+                    for (int peer = 0; peer <= capacity; ++peer)
+                        replacements.push_back(makeRequest(200 + peer, chunk + peer + 8, 2,
+                            0.7f, 723 + peer, 90 + peer));
+                    std::map<std::uint64_t, Outcome> churn;
+                    ASSERT_NO_FATAL_FAILURE(run(replacements, true, churn, *warm_trace));
+
+                    std::map<std::uint64_t, Outcome> seed;
+                    ASSERT_NO_FATAL_FAILURE(run({anchor}, false, seed, *warm_trace));
+                    ASSERT_FALSE(seed.at(anchor.id).pooled_hit);
+                    auto repeat = anchor;
+                    repeat.id += 1000;
+                    std::vector<ServingBatchRequest> warm{repeat};
+                    for (int peer = 1; peer < capacity; ++peer)
+                        warm.push_back(makeRequest(300 + peer, chunk + peer + 16, 3,
+                            0.7f, 881 + peer, 500 + peer));
+                    std::map<std::uint64_t, Outcome> results;
+                    ASSERT_NO_FATAL_FAILURE(run(warm, true, results, *warm_trace));
+                    runner_->endServingBatch();
+
+                    const auto &result = results.at(repeat.id);
+                    ASSERT_TRUE(result.pooled_hit);
+                    EXPECT_EQ(result.pooled_source_tier, "disk");
+                    const auto last = anchor.prompt.size() - 1;
+                    EXPECT_EQ(result.cached_prompt_tokens, static_cast<int>(last));
+                    EXPECT_EQ(result.tokens, cold_results.at(anchor.id).tokens);
+                    EXPECT_EQ(result.finish, cold_results.at(anchor.id).finish);
+                    const auto &prior = serial_trace->requests.at(anchor.id);
+                    const auto &hit = warm_trace->requests.at(repeat.id);
+                    EXPECT_EQ(prior.restored, 0u);
+                    EXPECT_EQ(prior.prompt_forwards.front().first, 0u);
+                    ASSERT_EQ(hit.prompt_forwards.size(), 1u);
+                    EXPECT_EQ(hit.prompt_forwards.front(), std::make_pair(last, std::size_t{1}));
+                    ASSERT_EQ(hit.first_logits.size(), prior.first_logits.size());
+                    EXPECT_EQ(std::memcmp(hit.first_logits.data(), prior.first_logits.data(),
+                        hit.first_logits.size() * sizeof(float)), 0) << "first logits at prompt size " << anchor.prompt.size();
+                }
+                runner_->setServingTraceRecorder(nullptr);
+            }
         }
 
         /** @test P4: production suspend/restore matches an uninterrupted control. */
