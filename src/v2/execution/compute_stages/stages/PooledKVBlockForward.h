@@ -48,6 +48,24 @@ public:
     void commit();
     /** @brief Retire unpublished work without changing the committed root. */
     void cancel() noexcept;
+    /** @brief Close the published request root and return its holds after the final reader. */
+    void clear() noexcept;
+    /**
+     * @brief Attach an exact resident prefix of a live peer to an empty request.
+     * @return False on incompatible identity/shape or publication/frame pressure.
+     */
+    bool attachPrefix(const PooledKVBlockForward &source, int rows);
+    /**
+     * @brief Replace the current root with its exact prefix, preserving old readers.
+     * @return False if the extent is invalid or the replacement cannot be admitted.
+     */
+    bool truncate(int rows);
+    /**
+     * @brief Authenticate all layer sections before materializing any all-layer destination.
+     * @return False on provenance, geometry, membership or admission refusal.
+     */
+    bool importPrefix(std::span<const PagedKVArchive> layers,
+        std::uint64_t trust_domain, std::uint64_t ancestry);
     /** @return The original live publication, empty before the first successful forward. */
     const PooledPublicationCell &publication() const noexcept { return current_; }
     /** @return Absolute next append position from the committed root. */
@@ -63,6 +81,10 @@ private:
     void dropBorrows() noexcept;
     /** @brief Stage one ordered write with a known extent from an admitted grant. */
     void addWrite(PhysicalPagePool::AppendPlan write, int rows);
+    /** @brief Attach complete existing chunks, copying at most one clipped private block. */
+    bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows);
+    /** @brief Publish the complete root and retire the old admission frontier. */
+    void install(CPUFP32PagedKVTable::Snapshot next, int rows);
     /** @brief Retire every plan and transient grant in dependency order. */
     void retireWrites() noexcept;
 

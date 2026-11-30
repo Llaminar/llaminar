@@ -8,6 +8,7 @@
  */
 #include "v2/execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
+#include "v2/kernels/cpu/attention/PagedKVArchive.h"
 #include <gtest/gtest.h>
 #include <array>
 #include <vector>
@@ -133,10 +134,114 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
         EXPECT_EQ(snapshot.view(Layer{2}).key(5, 0)[0], 250.0f);
         EXPECT_EQ(reader->view(Layer{2}).rows(), 3);
         EXPECT_EQ(reader->view(Layer{2}).key(2, 0)[0], 220.0f);
+        EXPECT_FALSE(table->resolveSnapshotRef(first));
         EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
             PhysicalMemoryMaterializationKind::NewAllocation), bytes);
     }
     EXPECT_TRUE(pool->tryAdmit(pool_geometry.frames));
+}
+
+/** @test Packed roots share whole frames, copy clipped tails and restore authenticated layer extents. */
+TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
+{
+    constexpr int dimension = 4, block = 4, layers = 3;
+    using Layer = PhysicalPagePool::FrameLayer;
+    const auto device = DeviceId::cpu();
+    const auto placement = CPUStoragePlacement::local();
+    const PhysicalPagePoolGeometry pg{4, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
+    const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
+        CPUFP32PagedKVTable::physicalBytes(tg, device) +
+        3 * PooledKVBlockForward::physicalBytes(2, device, placement);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pg, placement);
+    auto table = CPUFP32PagedKVTable::create(authority, device, tg);
+    auto make_forward = [&](std::uint64_t id) {
+        return std::make_unique<PooledKVBlockForward>(*pool, *table, device, placement,
+            2, id, static_cast<int>(id), 1, dimension);
+    };
+    auto src = make_forward(1);
+    auto dst = make_forward(2);
+    auto restored = make_forward(3);
+    ASSERT_TRUE(src->prepare(6));
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        std::array<float, 6 * dimension> keys{}, values{};
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            keys[i] = static_cast<float>(100 * layer + i);
+            values[i] = -1 - keys[i];
+        }
+        src->writeLayer(Layer{layer}, keys, values);
+        ASSERT_TRUE(src->consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+    }
+    src->commit();
+    const auto &original = src->publication().snapshot;
+    const auto shared = original.pageAt(0)->frameIdentity();
+    ASSERT_TRUE(dst->attachPrefix(*src, 5));
+    EXPECT_EQ(dst->publication().snapshot.pageAt(0)->frameIdentity(), shared);
+    EXPECT_NE(dst->publication().snapshot.pageAt(1)->frameIdentity(), original.pageAt(1)->frameIdentity());
+    EXPECT_FALSE(pool->tryAdmit(2)); // Three live frames, not four.
+    auto prior = table->resolveSnapshotRef(dst->publication().ref);
+    ASSERT_TRUE(prior);
+    ASSERT_TRUE(dst->truncate(block));
+    EXPECT_FALSE(pool->tryAdmit(2)); // Clipped tail is still charged to the old reader.
+    EXPECT_EQ(prior->view(Layer{2}).key(4, 0)[0], 216.0f);
+    prior.reset();
+    EXPECT_TRUE(pool->tryAdmit(2));
+
+    std::vector<PagedKVArchive> sections;
+    for (std::size_t layer = 0; layer < layers; ++layer)
+        sections.push_back(PagedKVArchive::fromView(original.view(Layer{layer}), block)
+            .withProvenance(55, 111));
+    auto mismatched = sections;
+    mismatched.back() = mismatched.back().withProvenance(55, 112);
+    EXPECT_FALSE(restored->importPrefix(mismatched, 55, 111));
+    EXPECT_FALSE(restored->publication().live());
+    EXPECT_TRUE(pool->tryAdmit(2)); // No materialized prefix escaped the refused archive.
+    ASSERT_TRUE(restored->importPrefix(sections, 55, 111));
+    auto &imported = restored->publication().snapshot;
+    ASSERT_EQ(imported.pageCount(), 2u);
+    EXPECT_NE(imported.pageAt(0)->frameIdentity(), shared);
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        const auto actual = PagedKVArchive::fromView(imported.view(Layer{layer}), block);
+        EXPECT_TRUE(std::ranges::equal(actual.payload(), sections[layer].payload()));
+    }
+    EXPECT_FALSE(pool->tryAdmit(1)); // Whole imported blocks each charged once.
+    src.reset();
+    EXPECT_TRUE(pool->tryAdmit(1));
+    EXPECT_FALSE(pool->tryAdmit(2));
+    ASSERT_EQ(dst->publication().snapshot.pageAt(0)->frameIdentity(), shared);
+    dst.reset();
+    EXPECT_TRUE(pool->tryAdmit(2)); // Shared original frame returned only after its final owner.
+
+    const auto before_clear = restored->publication().ref;
+    auto retained = table->resolveSnapshotRef(before_clear);
+    ASSERT_TRUE(retained);
+    ASSERT_TRUE(restored->truncate(0));
+    EXPECT_FALSE(restored->publication().live());
+    EXPECT_FALSE(table->resolveSnapshotRef(before_clear));
+    EXPECT_EQ(retained->view(Layer{2}).key(5, 0)[0], 220.0f);
+    ASSERT_TRUE(restored->prepare(1));
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        std::array<float, dimension> kv{};
+        kv[0] = static_cast<float>(layer + 7);
+        restored->writeLayer(Layer{layer}, kv, kv);
+        ASSERT_TRUE(restored->consumeLayer(Layer{layer}, [&](const CPUFP32PagedKVView &view) {
+            EXPECT_EQ(view.rows(), 1);
+            EXPECT_EQ(view.key(0, 0)[0], kv[0]);
+            return true;
+        }));
+    }
+    restored->commit();
+    EXPECT_EQ(restored->position(), 1);
+    EXPECT_EQ(retained->view(Layer{2}).rows(), 6);
 }
 
 /** @test Two published table versions remain immutable until their original borrowers retire. */
