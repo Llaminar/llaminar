@@ -6,6 +6,7 @@
  * metadata pressure, old/new native reads, aborted publication and actual
  * storage release, without a model, GPU, contiguous gather or hot allocation.
  */
+#include "v2/execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
 #include <gtest/gtest.h>
 #include <array>
@@ -31,6 +32,111 @@ TEST(CPUFP32PagedKVTable, MetadataGeometryAndPartialConstructionRollback)
         EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
             PhysicalMemoryMaterializationKind::NewAllocation), 0u);
     }
+}
+
+/** @test Layered native attention sees staged rows but no partial root escapes, even on abort. */
+TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
+{
+    constexpr int dimension = 4, block = 4, layers = 3;
+    using Layer = PhysicalPagePool::FrameLayer;
+    const auto device = DeviceId::cpu();
+    const auto placement = CPUStoragePlacement::local();
+    const PhysicalPagePoolGeometry pool_geometry{3, layers * block * 2 * dimension * sizeof(float), 4, 3, layers};
+    const CPUFP32PagedKVTableGeometry table_geometry{3, 4, 4, block, 6};
+    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
+        CPUFP32PagedKVTable::physicalBytes(table_geometry, device) +
+        PooledKVBlockForward::physicalBytes(2, device, placement);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pool_geometry, placement);
+    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
+    {
+        PooledKVBlockForward forward(*pool, *table, device, placement, 2, 17, 0, 1, dimension);
+        EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+            PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+        auto write_one_layer = [&](int layer, int start, int rows)
+        {
+            std::array<float, 5 * dimension> keys{}, values{};
+            for (int row = 0; row < rows; ++row)
+                for (int col = 0; col < dimension; ++col)
+                {
+                    keys[row * dimension + col] = 100 * layer + 10 * (start + row) + col;
+                    values[row * dimension + col] = -1 - keys[row * dimension + col];
+                }
+            forward.writeLayer(Layer{static_cast<std::size_t>(layer)},
+                std::span(keys).first(rows * dimension), std::span(values).first(rows * dimension));
+        };
+        auto consume = [&](int layer, int total)
+        {
+            EXPECT_TRUE(forward.consumeLayer(Layer{static_cast<std::size_t>(layer)},
+                [&](const CPUFP32PagedKVView &view) {
+                    EXPECT_EQ(view.rows(), total);
+                    for (int row = 0; row < total; ++row)
+                        for (int col = 0; col < dimension; ++col)
+                        {
+                            const float k = 100 * layer + 10 * row + col;
+                            EXPECT_EQ(view.key(row, 0)[col], k);
+                            EXPECT_EQ(view.value(row, 0)[col], -1 - k);
+                        }
+                    return true;
+                }));
+        };
+
+        ASSERT_TRUE(forward.prepare(3));
+        for (int layer = 0; layer < layers; ++layer)
+        {
+            EXPECT_THROW(forward.consumeLayer(Layer{static_cast<std::size_t>(layer)}, [](const auto &) { return true; }),
+                std::logic_error);
+            write_one_layer(layer, 0, 3);
+            consume(layer, 3);
+            EXPECT_FALSE(forward.publication().live());
+        }
+        forward.commit();
+        ASSERT_EQ(forward.position(), 3);
+        const auto first = forward.publication().ref;
+        const auto first_tail = forward.publication().snapshot.pageAt(0)->frameIdentity();
+        auto reader = table->resolveSnapshotRef(first);
+        ASSERT_TRUE(reader);
+        auto seats = table->tryBeginUpdate(5); // 1 live descriptor + all 5 remaining seats.
+        ASSERT_TRUE(seats);
+        EXPECT_FALSE(forward.prepare(1));
+        EXPECT_EQ(forward.position(), 3);
+        seats.reset();
+
+        ASSERT_TRUE(forward.prepare(3)); // Complete the tail in place, then write a new partial block.
+        write_one_layer(0, 3, 3);
+        consume(0, 6);
+        EXPECT_THROW(forward.commit(), std::logic_error);
+        EXPECT_EQ(forward.publication().ref.publication_version, first.publication_version);
+        forward.cancel();
+        EXPECT_EQ(reader->view(Layer{2}).key(2, 0)[0], 220.0f);
+        EXPECT_EQ(reader->view(Layer{2}).rows(), 3);
+        EXPECT_EQ(forward.position(), 3);
+
+        ASSERT_TRUE(forward.prepare(3));
+        for (int layer = 0; layer < layers; ++layer)
+        {
+            write_one_layer(layer, 3, 3);
+            consume(layer, 6);
+        }
+        forward.commit();
+        EXPECT_EQ(forward.position(), 6);
+        EXPECT_GT(forward.publication().ref.publication_version, first.publication_version);
+        auto &snapshot = forward.publication().snapshot;
+        EXPECT_EQ(snapshot.pageAt(0)->frameIdentity(), first_tail);
+        EXPECT_EQ(snapshot.pageAt(0)->rows(), block);
+        EXPECT_EQ(snapshot.pageAt(1)->rows(), 2);
+        EXPECT_NE(snapshot.pageAt(1)->frameIdentity(), first_tail);
+        EXPECT_EQ(snapshot.view(Layer{2}).key(5, 0)[0], 250.0f);
+        EXPECT_EQ(reader->view(Layer{2}).rows(), 3);
+        EXPECT_EQ(reader->view(Layer{2}).key(2, 0)[0], 220.0f);
+        EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+            PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+    }
+    EXPECT_TRUE(pool->tryAdmit(pool_geometry.frames));
 }
 
 /** @test Two published table versions remain immutable until their original borrowers retire. */

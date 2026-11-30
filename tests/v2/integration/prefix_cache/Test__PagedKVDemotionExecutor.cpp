@@ -89,9 +89,7 @@ PagedKVArchive exportPage(PagedKVInstance &instance, int heads = 1,
     if (!write) throw std::logic_error("executor write refused");
     write->copyFrom(std::as_bytes(std::span(rows)));
     auto page = CPUFP32KVPage(write->commit(), heads, dimension);
-    auto reservation = instance.table().reserveAcceptedWork(1);
-    if (!reservation) throw std::logic_error("executor reservation refused");
-    auto update = instance.table().tryBeginReserved(*reservation);
+    auto update = instance.table().tryBeginUpdate(1);
     if (!update) throw std::logic_error("executor update refused");
     update->append(std::move(page));
     auto snapshot = update->commit();

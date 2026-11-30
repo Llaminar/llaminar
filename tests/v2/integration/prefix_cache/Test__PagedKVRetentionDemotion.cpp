@@ -303,9 +303,7 @@ TEST(PagedKVRetentionDemotion, ComposedRealExtentFlow)
     ASSERT_TRUE(write);
     write->copyFrom(std::as_bytes(std::span(rows)));
     auto page = CPUFP32KVPage(write->commit(), 1, 8);
-    auto reservation = fx.instance->table().reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
-    auto update = fx.instance->table().tryBeginReserved(*reservation);
+    auto update = fx.instance->table().tryBeginUpdate(1);
     ASSERT_TRUE(update);
     update->append(std::move(page));
     auto snapshot = update->commit();

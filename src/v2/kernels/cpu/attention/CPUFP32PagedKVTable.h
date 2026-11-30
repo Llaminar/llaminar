@@ -151,8 +151,8 @@ public:
         DeviceId device, CPUFP32PagedKVTableGeometry geometry,
         CPUStoragePlacement placement = CPUStoragePlacement::local());
     ~CPUFP32PagedKVTable();
-    /** @brief Reserve an unused metadata bank, or defer without changing any published bank. */
-    std::optional<Update> tryBeginUpdate();
+    /** @brief Admit a live root and optionally seat its exact new-descriptor demand until commit or abort. */
+    std::optional<Update> tryBeginUpdate(std::size_t new_descriptors = 0);
     /**
      * @brief Mint the exact typed reference of one live publication (owner only).
      * @param snapshot A live Snapshot of THIS table (the owner holds it; the
@@ -280,6 +280,7 @@ private:
         ChunkLink root = Chunk::kEmpty;
         int rows = 0; ///< Exact live shape, validated as pages enter the root.
         size_t readers = 0;
+        std::size_t descriptor_seat = 0; ///< Live-slot commitment of this unpublished update only.
         Phase phase = Phase::Free;
         bool accepting_readers = false;
         std::uint64_t request_id = 0; ///< Published request binding (L2: resolve checks it).
@@ -321,7 +322,9 @@ private:
     /** @return An internal branch at the index encoded in the link. */
     DescriptorBranch &branch(DescriptorLink link) noexcept { return descriptor_branches_[link & ~kBranchTag]; }
     /** @brief Intern or retain one exact descriptor and return its stable ordinal. */
-    DescriptorLink frameOrdinal(CPUFP32KVPage &&page);
+    DescriptorLink frameOrdinal(CPUFP32KVPage &&page, bool seated);
+    /** @brief Release an update's unconverted live descriptor commitments. */
+    void releaseDescriptorSeat(Bank &bank) noexcept;
     /** @brief Release one root reference; unlink and recycle the last owner. */
     void releaseOrdinal(DescriptorLink ordinal) noexcept;
     /** @return One descriptor slot in the stable placement-constructed root. */
@@ -363,6 +366,8 @@ private:
     DescriptorLink descriptor_root_ = kNoLink;
     DescriptorLink free_descriptor_ = kNoLink;
     DescriptorLink free_branch_ = kNoLink;
+    std::size_t free_descriptor_count_ = 0;
+    std::size_t seated_descriptors_ = 0;
     DescriptorLookupWork descriptor_lookup_work_;
     AlignedVector<Chunk> chunks_;
     ChunkLink free_chunk_ = Chunk::kEmpty;

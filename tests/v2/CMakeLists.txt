@@ -8978,6 +8978,13 @@ add_v2_test(V2_Integration_CPUFP32PagedKVTableLifecycle
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFP32PagedKVTableLifecycle)
+add_v2_test(V2_Integration_PooledKVBlockForwardLifecycle
+    COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
+        --gtest_filter=PooledKVBlockForward.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;KVCache;PagedKV;Pooled;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60
+    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PooledKVBlockForwardLifecycle)
 add_v2_test(V2_Integration_CPUFP32PagedKVAppendContract
     COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
         --gtest_filter=CPUFP32PagedKVAppend.*

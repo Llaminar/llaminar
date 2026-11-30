@@ -89,9 +89,7 @@ PagedKVArchive exportPage(PagedKVInstance &instance, int heads = 1, int dimensio
     if (!plan) throw std::logic_error("Composed fixture write refused");
     plan->copyFrom(std::as_bytes(std::span(rows)));
     auto page = CPUFP32KVPage(plan->commit(), heads, dimension);
-    auto reservation = instance.table().reserveAcceptedWork(1);
-    if (!reservation) throw std::logic_error("Composed fixture reservation refused");
-    auto update = instance.table().tryBeginReserved(*reservation);
+    auto update = instance.table().tryBeginUpdate(1);
     if (!update) throw std::logic_error("Composed fixture update refused");
     update->append(std::move(page));
     auto snapshot = update->commit();

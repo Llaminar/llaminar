@@ -145,6 +145,7 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         throw std::logic_error("CPU page-table effective-use journal bind failed");
     // Placement array construction starts real object lifetimes in the exact
     // admitted root; inactive cells own no pages and allocate no payload.
+    free_descriptor_count_ = geometry.frame_capacity;
     for (auto i = geometry.frame_capacity; i-- != 0;)
     {
         std::construct_at(&descriptor(i))->next_free = free_descriptor_;
@@ -192,7 +193,7 @@ unsigned CPUFP32PagedKVTable::keyBit(const DescriptorKey &key, unsigned bit) noe
     return static_cast<unsigned>((key[bit / 64] >> (63 - bit % 64)) & 1);
 }
 
-CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page)
+CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page, bool seated)
 {
     const auto key = descriptorKey(page);
     auto *insertion = &descriptor_root_;
@@ -242,8 +243,9 @@ CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVP
             insertion = &node.children[keyBit(key, node.bit)];
         }
     }
-    if (free_descriptor_ == kNoLink)
+    if (free_descriptor_ == kNoLink || (!seated && free_descriptor_count_ == seated_descriptors_))
         throw std::logic_error("CPU page-table frame descriptor capacity exhausted");
+    --free_descriptor_count_;
 
     const auto ordinal = free_descriptor_;
     auto &fresh = descriptor(ordinal);
@@ -300,6 +302,12 @@ void CPUFP32PagedKVTable::releaseOrdinal(DescriptorLink ordinal) noexcept
     entry.page = CPUFP32KVPage{};
     entry.next_free = free_descriptor_;
     free_descriptor_ = ordinal;
+    ++free_descriptor_count_;
+}
+
+void CPUFP32PagedKVTable::releaseDescriptorSeat(Bank &bank) noexcept
+{
+    seated_descriptors_ -= std::exchange(bank.descriptor_seat, 0u);
 }
 
 CPUFP32PagedKVTable::ChunkLink CPUFP32PagedKVTable::acquireChunk() noexcept
@@ -432,6 +440,7 @@ void CPUFP32PagedKVTable::clear(size_t bank) noexcept
     auto &state = banks_[bank];
     if (state.phase == Phase::Free || !occupied_banks_) std::terminate();
     releaseChunk(state.root, chunk_height_);
+    releaseDescriptorSeat(state);
     // The publication binding dies with the bank; touch leases retain their
     // independent receipt identity and are not retired by recycling a bank.
     state = Bank{.next_free = free_bank_};
@@ -439,9 +448,10 @@ void CPUFP32PagedKVTable::clear(size_t bank) noexcept
     --occupied_banks_;
 }
 
-std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
+std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate(std::size_t new_descriptors)
 {
-    if (free_bank_ < 0 || next_version_ == std::numeric_limits<std::uint64_t>::max())
+    if (free_bank_ < 0 || next_version_ == std::numeric_limits<std::uint64_t>::max() ||
+        new_descriptors > free_descriptor_count_ - seated_descriptors_)
         return std::nullopt;
     const auto bank = static_cast<std::size_t>(free_bank_);
     auto &state = banks_[bank];
@@ -451,6 +461,8 @@ std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
     ++occupied_banks_;
     state.version = ++next_version_;
     state.phase = Phase::Preparing;
+    state.descriptor_seat = new_descriptors;
+    seated_descriptors_ += new_descriptors;
     return Update(std::move(self), bank, state.version);
 }
 
@@ -673,7 +685,12 @@ void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
             page.layerCount() != first.layerCount())
             throw std::invalid_argument("CPU page-table append has incompatible native or layer geometry");
     }
-    const auto ordinal = table_->frameOrdinal(std::move(page));
+    const auto ordinal = table_->frameOrdinal(std::move(page), state.descriptor_seat != 0);
+    if (state.descriptor_seat)
+    {
+        --state.descriptor_seat;
+        --table_->seated_descriptors_;
+    }
     table_->appendOrdinal(state, ordinal);
     state.rows += rows;
 }
@@ -683,6 +700,7 @@ CPUFP32PagedKVTable::Snapshot CPUFP32PagedKVTable::Update::commit()
     auto &state = table_->require(bank_, version_, Phase::Preparing);
     if (!state.pages)
         throw std::invalid_argument("CPU page table cannot publish empty history");
+    table_->releaseDescriptorSeat(state);
     state.phase = Phase::Published;
     state.accepting_readers = true;
     state.readers = 1;

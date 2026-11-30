@@ -1120,6 +1120,9 @@ TEST(PooledDenseDecode, TailCopyBytesMeasurement)
     setenv("LLAMINAR_PERF_STATS_FILTER", "pooled_kv_decode", 1);
     setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
     PerfStatsCollector::reloadConfigurationFromEnvironment();
+    // The focused registration and Unit graph suite execute different
+    // preceding fixtures. Start from the same measurement epoch in both.
+    PerfStatsCollector::reset();
     const std::array<int32_t, 3> prompt{1, 5, 3};
     std::vector<int32_t> decode;
     for (int i = 0; i < 40; ++i)

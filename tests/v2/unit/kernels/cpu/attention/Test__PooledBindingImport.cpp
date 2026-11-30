@@ -27,8 +27,7 @@ struct ImportFixture
             static_cast<std::size_t>(page_tokens) * 2 * kv_heads * dimension *
                 sizeof(float),
             /*request_records=*/6, 4};
-        const CPUFP32PagedKVTableGeometry table_geometry{8, 4, 4, page_tokens,
-            32, 8};
+        const CPUFP32PagedKVTableGeometry table_geometry{8, 4, 4, page_tokens, 32};
         const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
         PhysicalMemoryPlanBuilder plan;
