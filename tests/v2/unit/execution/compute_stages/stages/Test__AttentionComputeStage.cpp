@@ -2307,97 +2307,72 @@ TEST(PooledStepGuard, MissingLayerPublicationCancelsWholeStep)
     EXPECT_FALSE(cell0->live());
 }
 
-/** @test R26 N2: a binding whose admitted envelope exceeds the table geometry
- * refuses at construction; a request that drains its envelope refuses further
- * steps before the graph runs. */
+/** @test R26 N2: the D4 admission gate is the LIVE-ROOT capacity (banks),
+ * never a lifetime issuance budget (identity is a monotonic u64 serial). A
+ * geometry with exactly two live roots admits two live steps; a third live
+ * step refuses BEFORE any graph work rather than stalling or corrupting. */
 TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
 {
     constexpr int heads = 2, kv_heads = 2, dimension = 16, page_tokens = 8;
     const auto device = DeviceId::cpu();
-    // Geometry whose headroom seats only 3 issuances but the request asks for
-    // 12: the binding must refuse at construction (headroom check).
+    // Two live roots (prior + next); a third step needs a FREE root.
     const PhysicalPagePoolGeometry pool_geometry{32,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 32};
-    const CPUFP32PagedKVTableGeometry small_geometry{4, 3, 4, page_tokens, 32};
+    const CPUFP32PagedKVTableGeometry two_banks{4, 2, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(small_geometry, device);
+        CPUFP32PagedKVTable::physicalBytes(two_banks, device);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
     auto authority = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
     auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
-    auto table = CPUFP32PagedKVTable::create(authority, device, small_geometry);
-    EXPECT_THROW(PooledKVDecodeBinding(pool.get(), table.get(), /*request_id=*/43,
+    auto table = CPUFP32PagedKVTable::create(authority, device, two_banks);
+    PooledKVDecodeBinding binding(pool.get(), table.get(), /*request_id=*/43,
         /*slot=*/0, kv_heads, dimension, page_tokens, /*layers=*/1,
-        /*admitted_issuances=*/12), std::invalid_argument);
-
-    // Correctly seated envelope: 3 issuances, then drain: steps 1..3 succeed,
-    // the 4th refuses BEFORE any graph (envelope exhausted) — a request drains
-    // instead of stalling mid-graph.
-    constexpr std::size_t issuances = 3;
-    const auto policy = PooledKVDecodeBinding::requestPolicy(page_tokens, /*layers=*/1,
-        issuances, /*readers_per_bank=*/4);
-    const PhysicalPagePoolGeometry pool_geometry2{policy.bank_count,
-        static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2,
-        policy.bank_count};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, policy.bank_count, 4,
-        page_tokens, 2 * policy.bank_count};
-    const auto bytes2 = PhysicalPagePool::physicalBytes(pool_geometry2, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
-    PhysicalMemoryPlanBuilder plan2;
-    plan2.add({.world_rank=0, .device=device, .total_bytes=bytes2, .admission_available_bytes=bytes2},
-        PhysicalMemoryOwner::KVCache, bytes2);
-    auto authority2 = std::make_shared<PhysicalMemoryAuthority>(
-        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan2.build()), 0);
-    auto pool2 = authority2->createCPUPagePool(device, pool_geometry2, CPUStoragePlacement::local());
-    auto table2 = CPUFP32PagedKVTable::create(authority2, device, table_geometry);
-    PooledKVDecodeBinding binding(pool2.get(), table2.get(), /*request_id=*/44,
-        /*slot=*/0, kv_heads, dimension, page_tokens, /*layers=*/1, issuances,
-        /*persistent_tail=*/false);
-
+        /*admitted_issuances=*/12, /*persistent_tail=*/false);
+    const size_t width = static_cast<size_t>(heads * dimension);
     MPIContext mpi{0, 1, MPI_COMM_WORLD};
     TensorFactory factory(mpi);
-    const size_t width = static_cast<size_t>(heads * dimension);
-    auto K = factory.createFP32({1, static_cast<long long>(width)}, device);
-    auto V = factory.createFP32({1, static_cast<long long>(width)}, device);
-    std::fill_n(K->mutable_data(), width, 0.5f);
-    std::fill_n(V->mutable_data(), width, -0.5f);
-
-    for (int step = 0; step < 3; ++step)
-    {
-        auto guard = binding.prepareStep(1);
-        ASSERT_TRUE(guard) << "step " << step << " must be admitted";
-        ASSERT_TRUE(binding.stepPrepared());
+    auto K = factory.createFP32({8, static_cast<long long>(width)}, device);
+    auto V = factory.createFP32({8, static_cast<long long>(width)}, device);
+    std::fill_n(K->mutable_data(), 8 * width, 0.5f);
+    std::fill_n(V->mutable_data(), 8 * width, -0.5f);
+    auto publish = [&](std::uint64_t request_id) {
+        auto guard = binding.prepareStep(8);
+        if (!guard) return false;
         auto *cell = binding.nextCell(0);
-        auto *prior = binding.priorFor(0); // M1: distinct prior (null on step 0).
         PooledKVAppendStage::Params append;
         append.device_id = device;
         append.K = K.get();
         append.V = V.get();
-        append.pool = pool2.get();
-        append.table = table2.get();
+        append.pool = pool.get();
+        append.table = table.get();
         append.ref_out = cell;
-        append.prior = prior;
+        append.prior = binding.priorFor(0);
         append.grant = binding.stepGrant();
-        append.request_id = 44;
+        append.request_id = request_id;
         append.slot = 0;
         append.layer_idx = 0;
         append.kv_heads = kv_heads;
         append.head_dim = dimension;
         append.page_tokens = page_tokens;
-        append.live_rows = 1;
+        append.live_rows = 8;
         PooledKVAppendStage stage(append);
-        ASSERT_TRUE(stage.execute(nullptr));
-        ASSERT_TRUE(cell->live());
-        EXPECT_TRUE(guard.completeAndAdvance());
-    }
-    EXPECT_EQ(binding.nextPosition(), 3);
-    // Drain complete: the next step refuses BEFORE any graph work.
+        if (!stage.execute(nullptr)) return false;
+        if (!cell->live()) return false;
+        return guard.completeAndAdvance();
+    };
+    // One live publication occupies the first root; the second root is also
+    // live while the step is prepared, so the admission math refuses.
+    ASSERT_TRUE(publish(43));
+    ASSERT_FALSE(binding.stepPrepared());
+    // Root headroom: one occupied bank + the required two live banks per layer
+    // exceeds the two-bank geometry — refuse BEFORE any graph work, never
+    // stall mid-graph.
     auto exhausted = binding.prepareStep(1);
     EXPECT_FALSE(exhausted);
     EXPECT_FALSE(binding.stepPrepared());
-    EXPECT_EQ(binding.nextPosition(), 3);
 }
 
 /** @test R26 P2 matrix: several/odd row counts, page-edge/partial extents,
@@ -2663,8 +2638,10 @@ TEST(PooledMatrix, LongDecodeWithinAdmittedEnvelopeDrainsCleanly)
     // 10 admitted - (1 prefill + 9 decode) = the envelope drains EXACTLY at
     // completion: the request was never stalled mid-graph.
     EXPECT_EQ(binding.nextPosition(), 12);
-    // A further forward refuses (the admitted envelope is drained) rather
-    // than stalling.
-    EXPECT_FALSE(do_step(1));
-    EXPECT_EQ(binding.nextPosition(), 12);
+    // D4: identity issuance is a monotonic u64 serial — the admitted envelope
+    // never "runs out" for a request whose storage is seated; the request
+    // continues to drain cleanly with a NEW serial instead of refusing or
+    // stalling (the live-root gate is the admission bound).
+    ASSERT_TRUE(do_step(1)) << "a continuing request is admitted under u64 serials";
+    EXPECT_EQ(binding.nextPosition(), 13);
 }
