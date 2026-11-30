@@ -1284,7 +1284,7 @@ TEST(PooledStageConsumption, PooledSnapshotDecodeMatchesContiguousControl)
     // Own a real pooled table + pool under one PMA authority (device-free).
     const PhysicalPagePoolGeometry pool_geometry{4,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 4};
-    const CPUFP32PagedKVTableGeometry table_geometry{2, 2, 4, page_tokens, 16, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{2, 2, 4, page_tokens, 16};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -1381,7 +1381,7 @@ TEST(PooledStageConsumption, PooledModeRejectsUnsupportedAndForeignRefs)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{4,
         static_cast<std::size_t>(4) * 2 * heads * dimension * sizeof(float), 2, 4};
-    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 4, 4, 16, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{1, 2, 4, 4, 16};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     const auto table_bytes = CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
@@ -1521,7 +1521,7 @@ TEST(PooledStageConsumption, PooledAppendAndAttentionMatchContiguousControl)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{8,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 8};
-    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -1628,7 +1628,7 @@ TEST(PooledStageConsumption, LargePageSharedPrefillAppendCommits)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{8,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 8};
-    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -1702,7 +1702,7 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{16,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 16};
-    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 64, 16};
+    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 64};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -1767,7 +1767,7 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
         const auto &view3 = pub3.snapshot.view();
         ASSERT_EQ(static_cast<int>(view3.pageCount()), 1);
         const auto want = expected(3);
-        const auto got = pages[0].storage();
+        const auto got = view3.pageAt(0).storage();
         ASSERT_EQ(got.size(), want.size() * sizeof(float));
         EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
             << "3-row prefill page is not byte-exact";
@@ -1780,7 +1780,7 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
         const auto &view8 = pub8.snapshot.view();
         ASSERT_EQ(static_cast<int>(view8.pageCount()), 1);
         const auto want = expected(8);
-        const auto got = pages[0].storage();
+        const auto got = view8.pageAt(0).storage();
         ASSERT_EQ(got.size(), want.size() * sizeof(float));
         EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0)
             << "8-row full page is not byte-exact";
@@ -1794,8 +1794,8 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
         ASSERT_EQ(static_cast<int>(view9.pageCount()), 2);
         const auto want = expected(9);
         const std::size_t row_bytes = 2 * width * sizeof(float);
-        const auto got0 = pages[0].storage();
-        const auto got1 = pages[1].storage();
+        const auto got0 = view9.pageAt(0).storage();
+        const auto got1 = view9.pageAt(1).storage();
         ASSERT_EQ(got0.size(), static_cast<std::size_t>(8) * row_bytes);
         ASSERT_EQ(got1.size(), static_cast<std::size_t>(1) * row_bytes);
         EXPECT_EQ(std::memcmp(got0.data(), want.data(), got0.size()), 0)
@@ -1813,7 +1813,7 @@ TEST(PooledStageConsumption, PartialTailExtensionKeepsPriorPagesAndBytes)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{8,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 8};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -1935,7 +1935,7 @@ TEST(PooledStageConsumption, ContinuedPooledPrefillRefusesBeforeMutation)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{8,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 8};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2022,7 +2022,7 @@ TEST(PooledStageConsumption, StepGrantExhaustionRefusesBeforeAnyLayerPublishes)
     // refuse cleanly (never a mid-graph partial publication).
     const PhysicalPagePoolGeometry pool_geometry{4,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 4};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2066,7 +2066,7 @@ TEST(PooledStageConsumption, GroupedRefCellsMustBeDistinct)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{4,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 4};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2157,7 +2157,7 @@ TEST(PooledStepGuard, UnwindAfterPrepareCancelsStepAndReleasesGrant)
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2,
         policy.bank_count};
     const CPUFP32PagedKVTableGeometry table_geometry{4, policy.bank_count, 4,
-        page_tokens, 2 * policy.bank_count, policy.bank_count};
+        page_tokens, 2 * policy.bank_count};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2192,8 +2192,6 @@ TEST(PooledStepGuard, UnwindAfterPrepareCancelsStepAndReleasesGrant)
         EXPECT_FALSE(binding.priorFor(0));
         EXPECT_FALSE(binding.hasLivePublication());
     }
-    // No version was consumed by a step that never published.
-    EXPECT_EQ(binding.remainingIssuances(), issuances);
 
     // N1 negative 2: an execution-time throw AFTER a layer published into its
     // next cell must cancel the step and drop the not-yet-visible cell.
@@ -2217,7 +2215,6 @@ TEST(PooledStepGuard, UnwindAfterPrepareCancelsStepAndReleasesGrant)
         append.table = table.get();
         append.ref_out = cell;
         append.grant = binding.stepGrant();
-        append.issuance = binding.issuance();
         append.request_id = 41;
         append.slot = 0;
         append.layer_idx = 0;
@@ -2237,9 +2234,6 @@ TEST(PooledStepGuard, UnwindAfterPrepareCancelsStepAndReleasesGrant)
             << "next cell must be dropped on unwind";
         EXPECT_FALSE(binding.hasLivePublication());
     }
-    // The aborted publication consumed one reserved issuance (finite budget
-    // tracks burned issuances too): 4 - 1 = 3 remain.
-    EXPECT_EQ(binding.remainingIssuances(), issuances - 1);
     EXPECT_FALSE(binding.stepComplete());
 }
 
@@ -2260,7 +2254,7 @@ TEST(PooledStepGuard, MissingLayerPublicationCancelsWholeStep)
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2,
         2 * policy.bank_count};
     const CPUFP32PagedKVTableGeometry table_geometry{4, 2 * policy.bank_count, 4,
-        page_tokens, 2 * headroom, headroom};
+        page_tokens, 2 * headroom};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2294,7 +2288,6 @@ TEST(PooledStepGuard, MissingLayerPublicationCancelsWholeStep)
     append0.table = table.get();
     append0.ref_out = cell0;
     append0.grant = binding.stepGrant();
-    append0.issuance = binding.issuance();
     append0.request_id = 42;
     append0.slot = 0;
     append0.layer_idx = 0;
@@ -2325,7 +2318,7 @@ TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
     // 12: the binding must refuse at construction (headroom check).
     const PhysicalPagePoolGeometry pool_geometry{32,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 32};
-    const CPUFP32PagedKVTableGeometry small_geometry{4, 3, 4, page_tokens, 32, 3};
+    const CPUFP32PagedKVTableGeometry small_geometry{4, 3, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(small_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2349,7 +2342,7 @@ TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2,
         policy.bank_count};
     const CPUFP32PagedKVTableGeometry table_geometry{4, policy.bank_count, 4,
-        page_tokens, 2 * policy.bank_count, policy.bank_count};
+        page_tokens, 2 * policy.bank_count};
     const auto bytes2 = PhysicalPagePool::physicalBytes(pool_geometry2, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan2;
@@ -2362,7 +2355,6 @@ TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
     PooledKVDecodeBinding binding(pool2.get(), table2.get(), /*request_id=*/44,
         /*slot=*/0, kv_heads, dimension, page_tokens, /*layers=*/1, issuances,
         /*persistent_tail=*/false);
-    EXPECT_EQ(binding.remainingIssuances(), issuances);
 
     MPIContext mpi{0, 1, MPI_COMM_WORLD};
     TensorFactory factory(mpi);
@@ -2388,7 +2380,6 @@ TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
         append.ref_out = cell;
         append.prior = prior;
         append.grant = binding.stepGrant();
-        append.issuance = binding.issuance();
         append.request_id = 44;
         append.slot = 0;
         append.layer_idx = 0;
@@ -2401,7 +2392,6 @@ TEST(PooledStepGuard, VersionEnvelopeExhaustionRefusesBeforeGraph)
         ASSERT_TRUE(cell->live());
         EXPECT_TRUE(guard.completeAndAdvance());
     }
-    EXPECT_EQ(binding.remainingIssuances(), 0u);
     EXPECT_EQ(binding.nextPosition(), 3);
     // Drain complete: the next step refuses BEFORE any graph work.
     auto exhausted = binding.prepareStep(1);
@@ -2420,7 +2410,7 @@ TEST(PooledMatrix, OddCountsPageEdgesAndPermutedFramesPreserveBytes)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{64,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 64};
-    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 64, 16};
+    const CPUFP32PagedKVTableGeometry table_geometry{8, 8, 4, page_tokens, 64};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2515,7 +2505,7 @@ TEST(PooledMatrix, PermutedPhysicalFramesKeepLogicalPageOrder)
     const auto device = DeviceId::cpu();
     const PhysicalPagePoolGeometry pool_geometry{16,
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2, 16};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 4, 4, page_tokens, 32};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2614,7 +2604,7 @@ TEST(PooledMatrix, LongDecodeWithinAdmittedEnvelopeDrainsCleanly)
         static_cast<std::size_t>(page_tokens) * 2 * heads * dimension * sizeof(float), 2,
         headroom};
     const CPUFP32PagedKVTableGeometry table_geometry{4, headroom, 4,
-        page_tokens, 2 * headroom, headroom};
+        page_tokens, 2 * headroom};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -2653,7 +2643,6 @@ TEST(PooledMatrix, LongDecodeWithinAdmittedEnvelopeDrainsCleanly)
         append.ref_out = cell;
         append.prior = prior;
         append.grant = binding.stepGrant();
-        append.issuance = binding.issuance();
         append.request_id = 88;
         append.slot = 0;
         append.layer_idx = 0;
@@ -2671,11 +2660,11 @@ TEST(PooledMatrix, LongDecodeWithinAdmittedEnvelopeDrainsCleanly)
     ASSERT_TRUE(do_step(3));  // Prefill (1 issuance).
     for (int step = 0; step < 9; ++step)
         ASSERT_TRUE(do_step(1)) << "decode step " << step;
-    // 10 admitted - (1 prefill + 9 decode) = 0 remaining: the envelope drains
-    // EXACTLY at completion. The request was never stalled mid-graph.
+    // 10 admitted - (1 prefill + 9 decode) = the envelope drains EXACTLY at
+    // completion: the request was never stalled mid-graph.
     EXPECT_EQ(binding.nextPosition(), 12);
-    EXPECT_EQ(binding.remainingIssuances(), 0u);
-    // A further forward refuses (no more issuances) rather than stalling.
+    // A further forward refuses (the admitted envelope is drained) rather
+    // than stalling.
     EXPECT_FALSE(do_step(1));
     EXPECT_EQ(binding.nextPosition(), 12);
 }

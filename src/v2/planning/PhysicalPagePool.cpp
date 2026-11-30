@@ -724,13 +724,21 @@ PhysicalPagePool::SharedPage PhysicalPagePool::share(const CommittedPage &page)
 {
     if (!page.pool_) throw std::logic_error("Page sharing uses an empty publication");
     auto &frame = requireFrame(page.handle_);
-    // D4 pin-order: a RETIRING-but-still-pinned frame's private publication is
-    // the exact immutable bytes — sharing it keeps the frame occupied through
-    // the new shared reference (the strict writer/already-shared/version gates
-    // stay); the total-retired (pins=0) and closed cases still refuse.
-    if (frame.writer || (frame.shared) || frame.retiring && frame.pins == 0 ||
+    // D4 pin-order: a RETIRING-but-still-pinned frame's publication is the
+    // exact immutable bytes — a new reader shares it without a private-grant
+    // walk (the frame left its private request group when it entered the
+    // shared group); the strict writer/total-retired/version gates stay.
+    if (frame.writer || frame.retiring && frame.pins == 0 ||
         frame.committed_version != page.version_ || frame.valid_bytes != page.bytes_)
         throw std::logic_error("Page sharing requires an original private committed publication");
+    if (frame.shared || frame.retiring)
+    {
+        if (frame.shared_references == std::numeric_limits<std::size_t>::max())
+            throw std::overflow_error("Page shared reference count exhausted");
+        frame.shared = true;
+        ++frame.shared_references;
+        return SharedPage(page.pool_, page.handle_, page.version_, page.bytes_);
+    }
     auto &request = requests_[frame.record];
     const size_t base = frame.record * geometry_.max_pages_per_request;
     size_t ordinal = 0;
