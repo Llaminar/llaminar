@@ -29,7 +29,6 @@
  */
 
 #pragma once
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/CPUResidentMTPHidden.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
@@ -701,14 +700,10 @@ namespace llaminar2
         /** @brief Project only original declarative storage owner and host request epoch for complete TP source admission. */
         std::pair<std::shared_ptr<IRetainedGraphStorageBoundary>,std::uint64_t> retainedStorageSourceAdmission() const;
     private:
-        /** Caller-owned pooled decode binding attached for the current serving interval. */
-        PooledKVDecodeBinding *pooled_kv_binding_ = nullptr;
-        /** Grouped pooled decode: N caller-owned bindings, ONE graph. */
-        std::vector<PooledKVDecodeBinding *> pooled_kv_binding_group_;
-        /** N1: RAII owner of the current pooled step (cancels on unwind). */
-        PooledKVDecodeBinding::StepGuard pooled_step_guard_;
-        /** N1 (grouped): one guard per member; all advance or all cancel. */
-        std::vector<PooledKVDecodeBinding::StepGuard> pooled_step_guards_;
+        /** Original startup-owned packed CPU seat for this request. */
+        PooledKVBlockForward *pooled_kv_binding_ = nullptr;
+        /** Original seats for one compact grouped decoder forward. */
+        std::vector<PooledKVBlockForward *> pooled_kv_binding_group_;
         /** Typed cursor lifecycle: last publication-epoch adopted per binding.
          * When a binding's epoch advances (truncate/import changed the row
          * counts) the orchestrator adopts the publication's authoritative
@@ -892,8 +887,9 @@ namespace llaminar2
          * fixture to drive the graph seam. Production attach arrives with the
          * P2 admission/runner milestone.
          */
-        void setPooledDecodeBinding(PooledKVDecodeBinding *binding) noexcept
+        void setPooledDecodeBinding(PooledKVBlockForward *binding) noexcept
         {
+            if (pooled_kv_binding_ != binding) pooled_cursor_epoch_seen_single_ = 0;
             pooled_kv_binding_ = binding;
         }
 
@@ -905,8 +901,9 @@ namespace llaminar2
          * the single-binding setter this has NO production caller while the
          * pooled decode path is under qualification.
          */
-        void setPooledDecodeGroup(std::vector<PooledKVDecodeBinding *> bindings) noexcept
+        void setPooledDecodeGroup(std::vector<PooledKVBlockForward *> bindings) noexcept
         {
+            if (pooled_kv_binding_group_ != bindings) pooled_cursor_epochs_seen_group_.clear();
             pooled_kv_binding_group_ = std::move(bindings);
         }
 
@@ -4661,12 +4658,12 @@ namespace llaminar2
         int n_kv_heads() const { return graph_builder_ ? graph_builder_->config().n_kv_heads : 0; }
 
         void setPooledServingGroup(
-            const std::vector<PooledKVDecodeBinding *> &bindings) override
+            const std::vector<PooledKVBlockForward *> &bindings) override
         {
             setPooledDecodeGroup(bindings);
         }
         void setPooledServingBinding(
-            PooledKVDecodeBinding *binding) override
+            PooledKVBlockForward *binding) override
         {
             setPooledDecodeBinding(binding);
         }

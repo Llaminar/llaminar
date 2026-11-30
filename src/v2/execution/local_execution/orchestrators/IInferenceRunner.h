@@ -1284,7 +1284,7 @@ namespace llaminar2
      *
      * Implemented by DeviceGraphOrchestrator for transformer model inference.
      */
-    class PooledKVDecodeBinding;
+    class PooledKVBlockForward;
     class IInferenceRunner
     {
     public:
@@ -3372,11 +3372,11 @@ namespace llaminar2
          * member; single = one prefill row-batch).
          */
         virtual void setPooledServingGroup(
-            const std::vector<PooledKVDecodeBinding *> &bindings)
+            const std::vector<PooledKVBlockForward *> &bindings)
         {
             (void)bindings;
         }
-        virtual void setPooledServingBinding(PooledKVDecodeBinding *binding)
+        virtual void setPooledServingBinding(PooledKVBlockForward *binding)
         {
             (void)binding;
         }

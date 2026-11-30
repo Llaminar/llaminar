@@ -421,22 +421,6 @@ public:
      */
     std::optional<Grant> tryAdmit(std::size_t pages);
     /**
-     * @brief Admit `pages` protected growth under an explicit larger peak.
-     *
-     * The declared peak is the request's admitted lifetime ceiling (its own
-     * page bound), while only `pages` frames are protected immediately. The
-     * rest is grown through `extendWithWitness` under the all-resource proof —
-     * never an unprotected hot-path allocation. This is the persistent-tail
-     * admission path: a request owns one small tail grant and proves each
-     * frame growth at the moment it is needed.
-     * @param pages Frames protected NOW (positive, <= declared_peak).
-     * @param declared_peak Request lifetime peak (<= max_pages_per_request).
-     * @return A grant, or empty with no mutation on pressure.
-     * @throws std::invalid_argument For zero pages, declared_peak < pages,
-     * declared_peak > max_pages_per_request, or an unrepresentable peak.
-     */
-    std::optional<Grant> tryAdmitTail(std::size_t pages, std::size_t declared_peak);
-    /**
      * @brief Try to admit under a bounded completion-order witness.
      * @param declared_peak Maximum pages the request may reach (design §5.3).
      * @param initial_grant Finite-operation pages granted immediately (G).
@@ -545,7 +529,7 @@ private:
     {
         return !frame.owned && !frame.shared && !frame.retiring && !frame.pins && !frame.writer;
     }
-    /** @brief Shared admission tail for tryAdmit and tryAdmitTail. */
+    /** @brief Protect a bounded request record after its caller validates the admission policy. */
     std::optional<Grant> admitLocked(std::size_t pages, std::size_t declared_peak);
     /** @brief Validate one original grant incarnation before observing its metadata. */
     const Request &require(const Grant &grant) const;

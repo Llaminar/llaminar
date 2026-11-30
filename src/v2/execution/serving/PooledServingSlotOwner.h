@@ -3,7 +3,7 @@
  * @brief R52 serving-side pooled slot lifecycle owner (P5-boundary wiring).
  *
  * ONE composed paged-KV instance + ONE prefix flow serve every resident
- * serving slot: each slot owns ONE PooledKVDecodeBinding for the lifetime of
+ * serving slot: each admitted seat owns one packed block root for the lifetime of
  * its request (created at slot admission over the instance's pool/table with
  * the pooled request policy), and the flow owns admission/restore/demotion
  * around it.
@@ -35,7 +35,7 @@
  * (exactly the composed-instance authority of P3 M11).
  */
 #pragma once
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
 #include "planning/PagedKVInstance.h"
 
@@ -69,13 +69,6 @@ public:
     /**
      * @param instance The composed instance (pool + table + disk route).
      * @param slots Resident serving slots (one binding per slot at a time).
-     * @param kv_heads/head_dim/layers The model's pooled KV geometry (the
-     *        same geometry as the admitted KV cache — the binding requests it
-     *        exactly at construction).
-     * @param page_tokens Pooled page granularity.
-     * @param admitted_issuances Per-request accepted-work envelope (>= the
-     *        request's forwards: prefill chunks + decode steps + margins).
-     * @param readers_per_bank Table reader headroom per bank.
      * @param ceiling Operator retention-class ceiling (the flow resolver
      *        enforces it at admission).
      * @param trust_domain The local route's authenticated trust domain
@@ -83,8 +76,6 @@ public:
      * @param metadata_capacity/retention_capacity Bounded flow membership.
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots,
-        int kv_heads, int head_dim, int layers, int page_tokens,
-        int admitted_issuances, int readers_per_bank,
         std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
         std::size_t metadata_capacity, std::size_t retention_capacity);
 
@@ -105,12 +96,7 @@ public:
     void releaseSlot(int slot);
 
     /** @return The slot's live binding (nullptr after release). */
-    PooledKVDecodeBinding *bindingFor(int slot) const noexcept
-    {
-        return slot >= 0 && static_cast<std::size_t>(slot) < bindings_.size()
-            ? bindings_[static_cast<std::size_t>(slot)].get()
-            : nullptr;
-    }
+    PooledKVBlockForward *bindingFor(int slot) const noexcept;
 
     /** @return The owned prefix flow (the one typed retention path). */
     PooledKVPrefixFlow &flow() noexcept { return *flow_; }
@@ -118,7 +104,7 @@ public:
 
     /** @return Sampled level count (no-op raw accounting; the flow owns the
      * record semantics). */
-    int slots() const noexcept { return static_cast<int>(bindings_.size()); }
+    int slots() const noexcept { return slots_; }
 
     /** @brief Phase classification for one serving forward call shape (the
      * DGO contract): true = pooled GROUP decode batch (every row one token);
@@ -131,14 +117,9 @@ public:
 
 private:
     PagedKVInstance &instance_;
-    int kv_heads_ = 0;
-    int head_dim_ = 0;
-    int layers_ = 0;
-    int page_tokens_ = 0;
-    int admitted_issuances_ = 0;
-    int readers_per_bank_ = 0;
-    std::uint64_t trust_domain_ = 0;
-    std::vector<std::unique_ptr<PooledKVDecodeBinding>> bindings_;
+    const int slots_;
+    const int page_tokens_;
+    const std::uint64_t trust_domain_;
     /** @brief R55 (architecture-review finding 3): the PROMPT row count per
      * slot (admission identity). Retirement archives the prompt boundary
      * ONLY — generated suffix rows are request-private and never stored

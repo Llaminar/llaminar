@@ -4,9 +4,11 @@
  */
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
 #include "execution/prefix_cache/BlockHash.h"
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "planning/PagedKVInstanceFactory.h"
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -32,25 +34,26 @@ struct TempDir
 
 struct FlowFixture
 {
+    // A fixture section uses one rounded block plus one metadata block.
+    static constexpr std::size_t kSectionBytes = 2 * 4096;
     TempDir dir;
     std::shared_ptr<PhysicalMemoryAuthority> authority;
     PagedKVPoolBudget budget;
-    PagedKVInstancePolicy policy{8, 2, 4, 4};
     std::optional<PagedKVInstance> instance;
+    static constexpr std::size_t kSeats = 7;
     std::size_t membership = 0;
+    std::size_t next_seat = 1; // seat zero produces deterministic archive inputs
     FlowFixture(int frames = 2, int records = 4,
                 std::size_t disk_cap = 1u << 20,
-                std::size_t frame_bytes = 512)
+                std::size_t layers = 1)
     {
-        // The BOM frame cost is the REAL page frame (page_tokens x 2 x kv
-        // heads x head_dim x 4); the budget admits the planned geometry's
-        // complete BOM (the planner refuses over-budget candidates — the
-        // cascade tests use the extent-rounding floor, never a fake frame).
-        budget.frame_bytes = frame_bytes;
-        budget.remaining_budget_bytes = frame_bytes * 8192;
-        budget.request_records = records * 2;
+        // Price the actual packed frame, not the rounded disk section extent.
+        budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float) * layers;
+        budget.layers = layers;
+        budget.remaining_budget_bytes = budget.frame_bytes * 8192;
         budget.max_pages_per_request = frames;
-        policy = PagedKVInstancePolicy{8, frames, 4, records};
+        const PagedKVInstancePolicy policy{8, kSeats * 2, 4,
+            std::max<std::size_t>(records, kSeats), PagedKVForwardWorkspacePlan{kSeats, 8, 1, 8}};
         const auto device = DeviceId::cpu();
         auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
         if (!plan) throw std::logic_error("flow fixture base plan refused");
@@ -72,46 +75,43 @@ struct FlowFixture
         if (!outcome.ok()) throw std::logic_error("flow fixture refuse: " + outcome.refusal);
         instance = std::move(*outcome.instance);
     }
-    PooledKVDecodeBinding binding(std::uint64_t request_id, int layers = 1,
-        std::size_t issuances = 2)
+    /** @brief Open one of the fixture's PMA-owned request seats. */
+    PooledKVBlockForward &open(std::uint64_t request_id)
     {
-        return PooledKVDecodeBinding(&instance->pool(), &instance->table(),
-            request_id, 0, /*kv_heads=*/1, /*dimension=*/8, /*page_tokens=*/8,
-            layers, issuances);
+        auto &forward = instance->forwardSeat(next_seat++);
+        forward.open(request_id);
+        return forward;
     }
 };
 
-/** @brief Publish `rows` rows (page-sized chunks) through the table. */
-PagedKVArchive publishArchive(FlowFixture &fx, int rows, int seed = 1,
-    int heads = 1, int dim = 8, int page_tokens = 8)
+/** @brief Generate recorded archive inputs using the fixture's independent scratch seat. */
+PagedKVArchive publishArchive(FlowFixture &fx, int rows, int seed = 1)
 {
-    const auto pages_needed = (rows + page_tokens - 1) / page_tokens;
-    auto grant = fx.instance->pool().tryAdmit(static_cast<std::size_t>(pages_needed));
-    if (!grant) throw std::logic_error("flow grant refused");
-    const auto width = static_cast<size_t>(heads) * static_cast<size_t>(dim);
-    std::vector<float> data(static_cast<size_t>(rows) * 2 * width);
-    for (size_t i = 0; i < data.size(); ++i)
-        data[i] = static_cast<float>((static_cast<int>(i + seed) % 13) - 6) * 0.5f;
-    auto update = fx.instance->table().tryBeginUpdate();
-    if (!update) throw std::logic_error("flow table refused");
-    std::size_t offset = 0;
-    int remaining = rows;
-    while (remaining > 0)
+    auto &forward = fx.instance->forwardSeat(0);
+    forward.open(1);
+    for (int offset = 0; offset < rows; offset += 8)
     {
-        const auto this_rows = remaining >= page_tokens ? page_tokens : remaining;
-        const auto bytes = static_cast<size_t>(this_rows) * 2 * width * sizeof(float);
-        auto frame = grant->assignFrame();
-        auto write = grant->prepareFreshWrite(frame, bytes);
-        if (!write) throw std::logic_error("flow write refused");
-        write->copyFrom(std::as_bytes(std::span(data).subspan(offset,
-            bytes / sizeof(float))));
-        offset += bytes / sizeof(float);
-        remaining -= this_rows;
-        auto page = CPUFP32KVPage(write->commit(), heads, dim);
-        update->append(std::move(page));
+        const int live = std::min(8, rows - offset);
+        std::vector<float> keys(live * 8), values(keys.size());
+        for (int row = 0; row < live; ++row)
+            for (int col = 0; col < 8; ++col)
+            {
+                const int element = 16 * (offset + row) + col + seed;
+                keys[8 * row + col] = float(element % 13 - 6) * 0.5f;
+                values[8 * row + col] = float((element + 8) % 13 - 6) * 0.5f;
+            }
+        if (!forward.prepare(live)) throw std::logic_error("Flow source prepare refused");
+        for (std::size_t layer = 0; layer < fx.budget.layers; ++layer)
+        {
+            forward.writeLayer({layer}, keys, values);
+            if (!forward.consumeLayer({layer}, [](const auto &) { return true; }))
+                throw std::logic_error("Flow source consume refused");
+        }
+        forward.commit();
     }
-    auto snapshot = update->commit();
-    return PagedKVArchive::fromView(snapshot.view());
+    auto archive = PagedKVArchive::fromView(forward.publication().snapshot.view({0}), 8);
+    forward.clear();
+    return archive;
 }
 } // namespace
 
@@ -145,15 +145,15 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
         auto rec = flow.admit(3, 99, "24h", "key");
         ASSERT_TRUE(rec.has_value());
         ASSERT_TRUE(flow.setLive(3, 99, false));
-        auto binding = fx.binding(801);
-        ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        auto &binding = fx.open(801);
+        ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
         auto outcome = flow.demoteTail(3, 99, binding, /*deficit_pages=*/1);
         ASSERT_TRUE(outcome.ok()) << outcome.refusal;
         EXPECT_EQ(outcome.head_rows, 8); // 12 rows -> last page is partial (4 rows).
         ASSERT_EQ(outcome.moved.size(), 1u);
         EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
         // The binding was truncated to the resident head (RAM retirement).
-        EXPECT_EQ(binding.priorFor(0)->snapshot.view().rows(), 8);
+        EXPECT_EQ(binding.position(), 8);
         // The record is fully store-resident (head + tail).
         const auto *r = flow.record(3, 99);
         ASSERT_TRUE(r != nullptr);
@@ -164,16 +164,15 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
 
         // RESTORE into a fresh binding: the route's expectation values are
         // passed as real parameters (stamped at write; enforced at import).
-        auto fresh = fx.binding(802);
+        auto &fresh = fx.open(802);
         std::string refusal;
         EXPECT_TRUE(flow.restore(3, 99, fresh, &refusal)) << refusal;
         // F2: the successful restore RETIRED the demoted extents — the store
         // quota returns to its PRE-demotion value (0); the disk tier credits
         // the source after preservation (no anonymous unowned quota).
         EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-        ASSERT_TRUE(fresh.hasLivePublication());
-        ASSERT_TRUE(fresh.priorFor(0));
-        EXPECT_EQ(fresh.priorFor(0)->snapshot.view().rows(), 12);
+        ASSERT_TRUE(fresh.publication().live());
+        EXPECT_EQ(fresh.position(), 12);
         auto reexport = fresh.exportLayer(0);
         ASSERT_TRUE(reexport.has_value());
         const auto a = source.serialize();
@@ -198,8 +197,8 @@ TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
-    auto binding = fx.binding(803);
-    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    auto &binding = fx.open(803);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
     auto outcome = flow.demoteTail(3, 99, binding, 1);
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     // Corrupt the tail extent file in place (the store's digest bind).
@@ -232,11 +231,11 @@ TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
         }
     }
     ASSERT_TRUE(corrupted) << "tail extent file not found";
-    auto fresh = fx.binding(804);
+    auto &fresh = fx.open(804);
     std::string refusal;
     EXPECT_FALSE(flow.restore(3, 99, fresh, &refusal));
     EXPECT_FALSE(refusal.empty());
-    EXPECT_FALSE(fresh.hasLivePublication());
+    EXPECT_FALSE(fresh.publication().live());
     const auto *r2 = flow.record(3, 99);
     ASSERT_TRUE(r2 != nullptr);
     EXPECT_EQ(r2->tail_extents.size(), 1u); // Kept: restore failed closed.
@@ -257,8 +256,8 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
-    auto binding = fx.binding(803);
-    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    auto &binding = fx.open(803);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
     auto outcome = flow.demoteTail(3, 99, binding, 1);
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     const auto quota_after_demote = fx.instance->diskStore()->quota().bytesAdmitted();
@@ -271,11 +270,11 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
         std::filesystem::perm_options::remove,
         ec);
     ASSERT_FALSE(ec) << ec.message();
-    auto fresh = fx.binding(804);
+    auto &fresh = fx.open(804);
     std::string refusal;
     EXPECT_FALSE(flow.restore(3, 99, fresh, &refusal));
     EXPECT_FALSE(refusal.empty());
-    EXPECT_FALSE(fresh.hasLivePublication());
+    EXPECT_FALSE(fresh.publication().live());
     const auto *r = flow.record(3, 99);
     ASSERT_TRUE(r != nullptr);
     EXPECT_EQ(r->head_extents.size() + r->tail_extents.size(), 2u)
@@ -285,10 +284,10 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
     std::filesystem::permissions(fx.dir.path,
         std::filesystem::perms::owner_all,
         std::filesystem::perm_options::add);
-    auto healed = fx.binding(805);
+    auto &healed = fx.open(805);
     ASSERT_TRUE(flow.restore(3, 99, healed, &refusal)) << refusal;
-    EXPECT_TRUE(healed.hasLivePublication());
-    EXPECT_EQ(healed.priorFor(0)->snapshot.view().rows(), 12);
+    EXPECT_TRUE(healed.publication().live());
+    EXPECT_EQ(healed.position(), 12);
 }
 
 /** @test P3 (plan §5.3): competing backing eviction AFTER a no-copy hit and
@@ -301,45 +300,44 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
  * quota conservation holds on every step. */
 TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
 {
-    // Planner BOM floor: 4 KiB frame -> 8 KiB rounded extents. Cap = 3 extents.
+    // Two extents per prefix; the second prefix would exceed this quota.
     FlowFixture fx(/*frames=*/16, /*records=*/10,
-                   /*disk_cap=*/3 * (4096 + 4096),
-                   /*frame_bytes=*/4096);
+                   /*disk_cap=*/3 * FlowFixture::kSectionBytes);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
     auto a = publishArchive(fx, 12, 2);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
-    auto ba = fx.binding(810);
-    ASSERT_TRUE(ba.attachStoredImport({a}, 0, 0));
+    auto &ba = fx.open(810);
+    ASSERT_TRUE(ba.importPrefix(std::array{a}, 0, 0));
     ASSERT_TRUE(flow.demoteTail(3, 99, ba, 1).ok());
     // No-copy hit: restore A (refreshes the receipt), then re-store A under a
     // fresh generation (the refresh proves the receipt survived the restore).
-    auto hit = fx.binding(811);
+    auto &hit = fx.open(811);
     ASSERT_TRUE(flow.restore(3, 99, hit, nullptr));
-    EXPECT_TRUE(hit.hasLivePublication());
-    EXPECT_EQ(hit.priorFor(0)->snapshot.view().rows(), 12);
+    EXPECT_TRUE(hit.publication().live());
+    EXPECT_EQ(hit.position(), 12);
     auto a2 = publishArchive(fx, 12, 9);
-    auto ba2 = fx.binding(812);
-    ASSERT_TRUE(ba2.attachStoredImport({a2}, 0, 0));
+    auto &ba2 = fx.open(812);
+    ASSERT_TRUE(ba2.importPrefix(std::array{a2}, 0, 0));
     ASSERT_TRUE(flow.demoteTail(3, 99, ba2, 1).ok());
     // B's demotion: 2 more extents overflow the 3-extent cap; the cascade
     // discards A (its receipt ordinal is older than B's recent store).
     auto b = publishArchive(fx, 12, 3);
     ASSERT_TRUE(flow.admit(4, 100, "24h", "b").has_value());
     ASSERT_TRUE(flow.setLive(4, 100, false));
-    auto bb = fx.binding(813);
-    ASSERT_TRUE(bb.attachStoredImport({b}, 0, 0));
+    auto &bb = fx.open(813);
+    ASSERT_TRUE(bb.importPrefix(std::array{b}, 0, 0));
     ASSERT_TRUE(flow.demoteTail(4, 100, bb, 1).ok());
     EXPECT_EQ(flow.record(3, 99), nullptr)
         << "A's extents were discarded as the lowest-value victim";
     ASSERT_TRUE(flow.record(4, 100) != nullptr);
     // Conservation: only B's two rounded extents remain admitted (A's two
     // were retired by the exact cascade — no quota residue).
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * (4096 + 4096));
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2 * FlowFixture::kSectionBytes);
     // A's next restore is a MISS (the store was consumed by the discard).
-    auto miss = fx.binding(814);
+    auto &miss = fx.open(814);
     ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
-    EXPECT_FALSE(miss.hasLivePublication());
+    EXPECT_FALSE(miss.publication().live());
 }
 
 /** @test R55 (finding 4c): a cascade discard COMPACTS the bounded record
@@ -349,34 +347,32 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
  * record) stay identifiable and the demoted prefix remains restorable. */
 TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
 {
-    // Floor 4 KiB -> 8192 extents; cap = 2 extents: after A stores (1 extent),
-    // B's store (victim slot 0 among [B, C]) leaves a compaction while A's
-    // demotion (a THIRD record, the last slot) is in flight.
+    // Each prefix stores two extents. The third demotion forces
+    // compaction while the last record is still in flight.
     FlowFixture fx(/*frames=*/12, /*records=*/8,
-                   /*disk_cap=*/4 * (4096 + 4096),
-                   /*frame_bytes=*/4096);
+                   /*disk_cap=*/4 * FlowFixture::kSectionBytes);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
     // B and C store first (2 extents each = the 4-extent cap), both idle.
     auto store = [&](std::uint64_t ns, std::uint64_t prefix, int seed) {
         auto source = publishArchive(fx, 16, seed);
         ASSERT_TRUE(flow.admit(ns, prefix, "", "").has_value());
         ASSERT_TRUE(flow.setLive(ns, prefix, false));
-        auto b = fx.binding(static_cast<std::uint64_t>(900 + seed));
-        ASSERT_TRUE(b.attachStoredImport({source}, 0, 0));
+        auto &b = fx.open(static_cast<std::uint64_t>(900 + seed));
+        ASSERT_TRUE(b.importPrefix(std::array{source}, 0, 0));
         const auto o = flow.demoteTail(ns, prefix, b, 1);
         ASSERT_TRUE(o.ok()) << o.refusal;
     };
     store(1, 100, 1);
     store(1, 200, 2);
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4u * (4096 + 4096));
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4 * FlowFixture::kSectionBytes);
     // A (the LAST record slot) demotes: its store must overflow the 4-extent
     // cap, discard the lowest idle victim (B, index 0), and the swap moves
     // A into B's slot — record identity is re-located, not stale.
     auto sourceA = publishArchive(fx, 16, 3);
     ASSERT_TRUE(flow.admit(2, 300, "", "").has_value());
     ASSERT_TRUE(flow.setLive(2, 300, false));
-    auto ba = fx.binding(903);
-    ASSERT_TRUE(ba.attachStoredImport({sourceA}, 0, 0));
+    auto &ba = fx.open(903);
+    ASSERT_TRUE(ba.importPrefix(std::array{sourceA}, 0, 0));
     const auto demoteA = flow.demoteTail(2, 300, ba, 1);
     ASSERT_TRUE(demoteA.ok()) << demoteA.refusal;
     // Identities: the demoting record survives identifiably; the victim is
@@ -388,9 +384,9 @@ TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
     EXPECT_TRUE(flow.record(1, 100) == nullptr) << "the lowest idle victim must be gone";
     ASSERT_TRUE(flow.record(1, 200) != nullptr) << "C stays identifiable";
     // The demoting prefix is restorable (byte-identically).
-    auto restore = fx.binding(904);
+    auto &restore = fx.open(904);
     ASSERT_TRUE(flow.restore(2, 300, restore, nullptr));
-    EXPECT_EQ(restore.priorFor(0)->snapshot.view().rows(), 16);
+    EXPECT_EQ(restore.position(), 16);
 }
 
 /** @test R54d (plan §5.3 persistence pre-admission): a MULTI-LAYER demotion
@@ -401,21 +397,19 @@ TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
  * is all-or-none at the persistence boundary, not partial. */
 TEST(PooledKVPrefixFlow, MultiLayerDemoteMidPutRefusalLeavesNoPersistence)
 {
-    // Planner floor 4 KiB -> 8 KiB rounded extents; cap = 3 extents: the
-    // two-layer demotion has FOUR sections (head0/head1/tail0/tail1) so the
-    // third put (tail0) succeeds and the fourth (tail1) overflows mid-way.
+    // The two-layer demotion writes four separately rounded sections. The
+    // fourth put exceeds the quota after three successful puts.
     FlowFixture fx(/*frames=*/12, /*records=*/8,
-                   /*disk_cap=*/3 * (4096 + 4096),
-                   /*frame_bytes=*/4096);
+                   /*disk_cap=*/3 * FlowFixture::kSectionBytes, /*layers=*/2);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
-    // Two layers, two KV heads: every layer has its own head/tail section.
-    auto source0 = publishArchive(fx, 12, 2, /*heads=*/1, /*dim=*/8);
-    auto source1 = publishArchive(fx, 12, 3, /*heads=*/1, /*dim=*/8);
-    auto binding = fx.binding(830, /*layers=*/2, /*issuances=*/4);
-    ASSERT_TRUE(binding.attachStoredImport({source0, source1}, 0, 0));
-    const auto rows_before = binding.priorFor(0)->snapshot.view().rows();
+    // Two layers share one root, but each has its own head/tail disk section.
+    auto source0 = publishArchive(fx, 12, 2);
+    auto source1 = publishArchive(fx, 12, 3);
+    auto &binding = fx.open(830);
+    ASSERT_TRUE(binding.importPrefix(std::array{source0, source1}, 0, 0));
+    const auto rows_before = binding.position();
     auto outcome = flow.demoteTail(3, 99, binding, 1);
     ASSERT_FALSE(outcome.ok());
     EXPECT_NE(outcome.refusal.find("store.put failed"),
@@ -436,7 +430,7 @@ TEST(PooledKVPrefixFlow, MultiLayerDemoteMidPutRefusalLeavesNoPersistence)
     EXPECT_TRUE(rec->head_extents.empty() && rec->tail_extents.empty());
     EXPECT_EQ(rec->stored_rows, 0);
     // The live binding kept every row (the atomic truncate never ran).
-    EXPECT_EQ(binding.priorFor(0)->snapshot.view().rows(), rows_before);
+    EXPECT_EQ(binding.position(), rows_before);
 }
 
 /** @test P3 (plan §5.3): a PUT whose directory writes fail (permission lost
@@ -482,25 +476,19 @@ TEST(PooledKVPrefixFlow, PutIOFailureLeavesNoPartialExtent)
     EXPECT_GT(store->quota().bytesAdmitted(), quota_before);
 }
 
-/** @test F1 NEGATIVE: a LATE-stage refusal — the second demotion's store puts
- * succeed but the atomic truncate's bank update refuses (the binding's
- * accepted-work envelope is exhausted) — refuses with NOTHING changed: the
- * NEW store extents are rolled back, the binding keeps the FIRST demotion's
- * 8 rows, and the record still holds ONLY the first demotion's extents. */
-TEST(PooledKVPrefixFlow, LateTruncateRefusalLeavesEverything)
+/** @test A deficit covering the complete resident root leaves the root and its disk records unchanged. */
+TEST(PooledKVPrefixFlow, WholePrefixDemotionRefusalLeavesEverything)
 {
     FlowFixture fx;
     auto source = publishArchive(fx, 12, 5);
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 95, false));
-    // The binding's accepted-work envelope: import consumes one issuance,
-    // the first atomic truncate one, the second has NONE left.
-    auto binding = fx.binding(807, 1, /*issuances=*/2);
-    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    auto &binding = fx.open(807);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
     auto first = flow.demoteTail(3, 95, binding, 1);
     ASSERT_TRUE(first.ok()) << first.refusal;
-    EXPECT_EQ(binding.priorFor(0)->snapshot.view().rows(), 8);
+    EXPECT_EQ(binding.position(), 8);
     const auto quota_after_first =
         fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_GT(quota_after_first, 0u);
@@ -514,7 +502,7 @@ TEST(PooledKVPrefixFlow, LateTruncateRefusalLeavesEverything)
     // demotion's), the binding still holds 8 rows, the record keeps ONLY the
     // first demotion's extents.
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_after_first);
-    EXPECT_EQ(binding.priorFor(0)->snapshot.view().rows(), 8);
+    EXPECT_EQ(binding.position(), 8);
     const auto *r = flow.record(3, 95);
     ASSERT_TRUE(r != nullptr);
     EXPECT_EQ(r->head_extents.size(), 1u);
@@ -541,8 +529,8 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 96, false));
-    auto binding = fx.binding(808);
-    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    auto &binding = fx.open(808);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
     auto demote = flow.demoteTail(3, 96, binding, 1);
     ASSERT_TRUE(demote.ok()) << demote.refusal;
     const auto quota_before = fx.instance->diskStore()->quota().bytesAdmitted();
@@ -550,7 +538,7 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
     // Make the store directory non-writable: read-back + import succeed
     // (the files stay readable), retire FAILS with EACCES.
     ASSERT_EQ(::chmod(fx.dir.path.c_str(), 0550), 0);
-    auto fresh = fx.binding(809, 1, /*issuances=*/2);
+    auto &fresh = fx.open(809);
     std::string refusal;
     ASSERT_TRUE(flow.restore(3, 96, fresh, &refusal)) << refusal;
     EXPECT_NE(refusal.find("could not be retired"), std::string::npos);
@@ -566,10 +554,10 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
     // Heal: restore write access -> a later flow operation re-attempts the
     // pending retires BEFORE any new work (the extents were superseded by
     // the successful restore — they are residue; retiring them is always
-    // safe). The second demotion itself is refused here (envelope), but the
-    // retry already released every pending admission.
+    // safe). The inadmissible deficit below leaves no resident head, but
+    // the retry must already have released every pending admission.
     ASSERT_EQ(::chmod(fx.dir.path.c_str(), 0755), 0);
-    auto second = flow.demoteTail(3, 96, fresh, 1);
+    auto second = flow.demoteTail(3, 96, fresh, 2);
     EXPECT_FALSE(second.ok());
     EXPECT_EQ(flow.record(3, 96)->pending_retire.size(), 0u);
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
@@ -582,9 +570,9 @@ TEST(PooledKVPrefixFlow, GateNegatives)
     FlowFixture fx;
     PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
     ASSERT_TRUE(flow.admit(3, 98, "24h", "k").has_value());
-    auto binding = fx.binding(805);
+    auto &binding = fx.open(805);
     auto source = publishArchive(fx, 12, 3);
-    ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
     auto outcome = flow.demoteTail(3, 98, binding, 1);
     EXPECT_FALSE(outcome.ok()); // Still live.
     EXPECT_TRUE(flow.setLive(3, 98, false));

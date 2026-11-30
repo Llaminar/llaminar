@@ -305,7 +305,7 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
 } // namespace
 
 PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
-    std::uint64_t ns, std::uint64_t prefix, PooledKVDecodeBinding &binding,
+    std::uint64_t ns, std::uint64_t prefix, PooledKVBlockForward &binding,
     std::size_t deficit_pages)
 {
     PooledPrefixDemotionOutcome outcome;
@@ -440,7 +440,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
     // truncate (F1) — every layer prechecked and published all-or-none; a
     // refusal means NOTHING changed (the store is rolled back and no layer
     // lost its rows).
-    if (!binding.truncateAllLayers(head_rows))
+    if (!binding.truncate(head_rows))
     {
         rollbackPublishedExtents(*this, *store, ns, prefix, published);
         outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back or kept owned pending)";
@@ -459,7 +459,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         return outcome;
     }
     rec->resident_head_rows = head_rows;
-    rec->stored_rows = binding.priorFor(0)->snapshot.view().rows();
+    rec->stored_rows = binding.position();
     // Split the published extents: the first `layers` are HEAD slices.
     for (std::size_t layer = 0; layer < static_cast<std::size_t>(layers); ++layer)
         rec->head_extents.push_back(published[layer]);
@@ -485,7 +485,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
 }
 
 bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
-    std::uint64_t prefix, PooledKVDecodeBinding &binding,
+    std::uint64_t prefix, PooledKVBlockForward &binding,
     std::string *refusal)
 {
     if (refusal) refusal->clear();
@@ -579,7 +579,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
 }
 
 bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
-    PooledKVDecodeBinding &binding, std::string *refusal)
+    PooledKVBlockForward &binding, std::string *refusal)
 {
     if (refusal) refusal->clear();
     auto *rec = findRecord(ns, prefix);
@@ -657,7 +657,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
             return false;
         }
     }
-    if (!binding.attachStoredImport(archives, rec->trust_domain, rec->ancestry_id))
+    if (!binding.importPrefix(archives, rec->trust_domain, rec->ancestry_id))
     {
         if (refusal)
             *refusal = "restored tail import refused (trust/ancestry or provenance gate)";

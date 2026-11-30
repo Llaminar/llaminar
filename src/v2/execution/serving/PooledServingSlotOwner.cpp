@@ -5,7 +5,7 @@
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/prefix_cache/BlockHash.h"
 
-#include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace llaminar2
@@ -19,20 +19,24 @@ std::uint64_t contentHash(const void *data, std::size_t bytes)
 } // namespace
 
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
-    int slots, int kv_heads, int head_dim, int layers, int page_tokens,
-    int admitted_issuances, int readers_per_bank,
-    std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
+    int slots, std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
     std::size_t metadata_capacity, std::size_t retention_capacity)
-    : instance_(instance),
-      kv_heads_(kv_heads), head_dim_(head_dim), layers_(layers),
-      page_tokens_(page_tokens), admitted_issuances_(admitted_issuances),
-      readers_per_bank_(readers_per_bank), trust_domain_(trust_domain),
-      bindings_(static_cast<std::size_t>(std::max(0, slots))),
-      identities_(static_cast<std::size_t>(std::max(0, slots))),
-      prompt_rows_(static_cast<std::size_t>(std::max(0, slots)), 0)
+    : instance_(instance), slots_(slots),
+      page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain)
 {
+    if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount())
+        throw std::invalid_argument("Pooled serving requires its original instance's complete admitted seats");
+    identities_.resize(static_cast<std::size_t>(slots_));
+    prompt_rows_.resize(static_cast<std::size_t>(slots_));
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, ceiling, trust_domain_);
+}
+
+PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
+{
+    if (slot < 0 || slot >= slots_) return nullptr;
+    auto &seat = instance_.forwardSeat(static_cast<std::size_t>(slot));
+    return seat.requestId() ? &seat : nullptr;
 }
 
 bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
@@ -43,27 +47,28 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     restored_tokens = 0;
     error.clear();
     if (observation) *observation = PooledServingObservation{};
-    if (slot < 0 || static_cast<std::size_t>(slot) >= bindings_.size())
+    if (slot < 0 || slot >= slots_ || !request_id)
     {
-        error = "pooled slot out of range: " + std::to_string(slot);
+        error = "pooled seat or request identity is invalid";
         return false;
     }
-    if (prompt.empty())
+    if (prompt.empty() || prompt.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     {
-        error = "pooled slot admission requires a nonempty prompt";
+        error = "pooled slot admission requires a representable nonempty prompt";
         return false;
     }
-    if (bindings_[static_cast<std::size_t>(slot)])
+    auto *binding = &instance_.forwardSeat(static_cast<std::size_t>(slot));
+    if (binding->requestId())
     {
         error = "pooled slot is already live (release before re-admit)";
         return false;
     }
-    prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
-    bindings_[static_cast<std::size_t>(slot)] =
-        std::make_unique<PooledKVDecodeBinding>(&instance_.pool(),
-            &instance_.table(), request_id, slot, kv_heads_, head_dim_,
-            page_tokens_, layers_, admitted_issuances_);
-    auto *binding = bindings_[static_cast<std::size_t>(slot)].get();
+    binding->open(request_id);
+    struct PendingSeat
+    {
+        PooledKVBlockForward *binding;
+        ~PendingSeat() { if (binding) binding->clear(); }
+    } pending{binding};
 
     // Typed identity policy (byte identity only — the outer layer owns trust
     // isolation): namespace = explicit key hash (0 = unkeyed domain);
@@ -91,7 +96,6 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         {
             error = "pooled prefix is in active use by another slot "
                     "(concurrent identical prompt)";
-            bindings_[static_cast<std::size_t>(slot)].reset();
             return false;
         }
         // R54e F1: pending_retire means the record OWNS admitted quota (a
@@ -109,7 +113,6 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
                 error = "pooled prefix has admitted quota pending retirement "
                         "(a prior retire failed); same-prefix admission is "
                         "refused until the pending retires succeed";
-                bindings_[static_cast<std::size_t>(slot)].reset();
                 return false;
             }
             rec = flow_->record(ns, prefix);
@@ -128,34 +131,33 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     {
         if (!flow_->restore(ns, prefix, *binding, &error))
         {
-            bindings_[static_cast<std::size_t>(slot)].reset();
             return false;
         }
-        if (!flow_->setLive(ns, prefix, true))
-        {
-            error = "pooled restored prefix could not be marked live";
-            bindings_[static_cast<std::size_t>(slot)].reset();
-            return false;
-        }
-        identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
         // Fable §I (aligned duplicate): a FULL hit restored P rows (the whole
         // prompt boundary); the session must consume only P-1 — its terminal
         // prefill writes the LAST prompt row at position P-1 — otherwise the
         // last prompt token appears twice and the first decision is one
         // position late (never equal to cold). Truncate the restored binding
         // to P-1 rows (atomic, all-or-none) and report P-1 restored.
-        restored_tokens = binding->nextPosition();
+        restored_tokens = binding->position();
         if (restored_tokens > 0 &&
             restored_tokens == static_cast<int>(prompt.size()))
         {
-            if (!binding->truncateAllLayers(restored_tokens - 1))
+            if (!binding->truncate(restored_tokens - 1))
             {
                 error = "pooled full-hit restore cannot seat the terminal prompt row";
-                bindings_[static_cast<std::size_t>(slot)].reset();
                 return false;
             }
             --restored_tokens;
         }
+        if (!flow_->setLive(ns, prefix, true))
+        {
+            error = "pooled restored prefix could not be marked live";
+            return false;
+        }
+        identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
+        prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
+        pending.binding = nullptr;
         if (observation)
         {
             observation->hit = true;
@@ -176,16 +178,16 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     {
         error = "pooled retention admission refused (unsupported value, "
                 "above the operator ceiling, duplicate or full metadata)";
-        bindings_[static_cast<std::size_t>(slot)].reset();
         return false;
     }
     if (!flow_->setLive(ns, prefix, true))
     {
         error = "pooled prefix could not be marked live";
-        bindings_[static_cast<std::size_t>(slot)].reset();
         return false;
     }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
+    prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
+    pending.binding = nullptr;
     if (observation)
     {
         observation->hit = false;
@@ -199,17 +201,14 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
 bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
 {
     error.clear();
-    if (slot < 0 || static_cast<std::size_t>(slot) >= bindings_.size())
+    if (slot < 0 || slot >= slots_)
     {
         error = "pooled slot out of range: " + std::to_string(slot);
         return false;
     }
-    auto &binding = bindings_[static_cast<std::size_t>(slot)];
-    if (!binding)
-        return true; // Nothing to demote (already released).
-    const int rows = binding->hasLivePublication()
-        ? binding->priorFor(0)->snapshot.view().rows()
-        : 0;
+    auto *binding = bindingFor(slot);
+    if (!binding) return true;
+    const int rows = binding->position();
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
     // R55 (finding 3): the archive stores the PROMPT boundary ONLY. The
     // binding's publication includes request-private generated suffix rows;
@@ -224,7 +223,7 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
                 std::to_string(prompt_rows) + " of " + std::to_string(rows) + " rows)";
         return false;
     }
-    if (prompt_rows < rows && !binding->truncateAllLayers(prompt_rows))
+    if (prompt_rows < rows && !binding->truncate(prompt_rows))
     {
         error = "pooled demotion cannot truncate to the prompt boundary";
         (void)flow_->setLive(ns, prefix, false); // Request retired: idle metadata.
@@ -277,7 +276,7 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
 
 void PooledServingSlotOwner::releaseSlot(int slot)
 {
-    if (slot < 0 || static_cast<std::size_t>(slot) >= bindings_.size())
+    if (slot < 0 || slot >= slots_)
         return;
     // A released slot's request has retired: its pooled record becomes IDLE
     // metadata (live-cold protection applies only while A REQUEST is in
@@ -285,7 +284,7 @@ void PooledServingSlotOwner::releaseSlot(int slot)
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
     if (ns != 0 || prefix != 0)
         (void)flow_->setLive(ns, prefix, false);
-    bindings_[static_cast<std::size_t>(slot)].reset();
+    instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_rows_[static_cast<std::size_t>(slot)] = 0;
 }

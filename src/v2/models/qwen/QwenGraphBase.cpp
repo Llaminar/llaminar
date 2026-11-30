@@ -37,6 +37,7 @@
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
+#include "../../execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "../../execution/moe/MoERebalanceController.h"
 #include "../../execution/mtp/MTPSpecDecodeMetadata.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
@@ -4948,140 +4949,39 @@ namespace llaminar2
         const int kv_stage_layer = kvCacheLayerForGraphStage(
             kv_cache, layer_idx, config_.pp_layer_offset, layer_idx_is_cache_local);
 
-        // P2 production caller: when the runner supplied a pooled decode
-        // binding (or a GROUPED binding set), the append and attention use
-        // pooled pages (CPU single-row dense decode only). The pooled branch
-        // is decided HERE, before any ring work, and refuses every other
-        // combination (never a fallback). GROUPED: N bindings, one graph; see
-        // IGraphBuilder.h for the genuine grouped-decode contract.
         auto *pooled = forward_input_construction_
-            ? forward_input_construction_->pooled_kv
-            : nullptr;
+            ? forward_input_construction_->pooled_kv : nullptr;
         const auto *pooled_group = forward_input_construction_
-            ? forward_input_construction_->pooled_kv_group
-            : nullptr;
-        if (pooled_group)
+            ? forward_input_construction_->pooled_kv_group : nullptr;
+        if (pooled || pooled_group)
         {
-            if (pooled)
-                throw std::invalid_argument("Pooled single binding and grouped bindings are mutually exclusive");
-            if (!device.is_cpu() || batch_size !=
-                    static_cast<int>(pooled_group->size()) ||
-                kv_cache != nullptr || predictor_layout != nullptr ||
-                pooled_group->empty())
+            if (!device.is_cpu() || kv_cache || predictor_layout || (pooled && pooled_group) ||
+                (pooled && batch_size != 1) ||
+                (pooled_group && (pooled_group->empty() || seq_len != 1 ||
+                    pooled_group->size() != static_cast<std::size_t>(batch_size))))
+                throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring or predictor cache");
+
+            const std::span<PooledKVBlockForward *const> members = pooled
+                ? std::span<PooledKVBlockForward *const>(&pooled, 1)
+                : std::span<PooledKVBlockForward *const>(*pooled_group);
+            if (!members.front()) throw std::invalid_argument("Packed KV forward has no owner");
+            std::string dependency = rope_dependency;
+            for (std::size_t row = 0; row < members.size(); ++row)
             {
-                std::ostringstream why;
-                why << "Pooled grouped decode requires CPU, one binding per decode row, no ring cache"
-                    << " (cpu=" << device.is_cpu() << " batch=" << batch_size
-                    << " group=" << pooled_group->size()
-                    << " seq=" << seq_len
-                    << " kv_cache=" << (kv_cache != nullptr)
-                    << " predictor=" << (predictor_layout != nullptr) << ")";
-                throw std::invalid_argument(why.str());
+                auto *member = members[row];
+                if (!member || member->pool() != members.front()->pool() || member->table() != members.front()->table())
+                    throw std::invalid_argument("Packed KV forward members must share one native authority");
+                const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
+                graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
+                    .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
+                    .layer_idx = kv_stage_layer, .live_rows = pooled ? total_tokens : 1,
+                    .row_offset = static_cast<int>(row),
+                }), device);
+                // The consumer executes once after every member wrote the named layer.
+                graph.addDependency(node, dependency);
+                dependency = node;
             }
-            // The group is ONE pool/table authority: a mixed pair would let
-            // two publications from different authorities be batched.
-            for (const auto *member : *pooled_group)
-            {
-                if (!member || member->pool() != pooled_group->front()->pool() ||
-                    member->table() != pooled_group->front()->table())
-                    throw std::invalid_argument("Pooled grouped decode members must share one pool/table authority");
-            }
-            // N per-request append stages: each member appends ITS OWN row of
-            // the batch K/V projection (row r of the N-row tensor).
-            std::vector<std::string> append_nodes;
-            for (int r = 0; r < batch_size; ++r)
-            {
-                auto *member = (*pooled_group)[static_cast<std::size_t>(r)];
-                auto *cell = member->nextCell(layer_idx);
-                if (!cell)
-                    throw std::invalid_argument("Pooled grouped decode member has no next cell");
-                const std::string node = prefix + "kv_append_r" + std::to_string(r);
-                graph.addNode(node,
-                              ComputeStageFactory::createPooledKVAppend({
-                                  .device_id = device,
-                                  .K = buffers.K,
-                                  .V = buffers.V,
-                                  .pool = member->pool(),
-                                  .table = member->table(),
-                                  .ref_out = cell,
-                                  .prior = member->priorFor(layer_idx),
-                                  .grant = member->stepGrant(),
-                                  .binding = member,
-                                  // S4 exit: the finite-issuance reservation is deleted.
-                                  .request_id = member->requestId(),
-                                  .slot = member->slot(),
-                                  .layer_idx = layer_idx,
-                                  .kv_heads = member->kvHeads(),
-                                  .head_dim = member->headDim(),
-                                  .page_tokens = member->pageTokens(),
-                                  // Each member appends exactly its own row.
-                                  .live_rows = 1,
-                                  .row_offset = r,
-                              }),
-                              device);
-                graph.addDependency(node, rope_dependency);
-                // Chain r+1 after r: execution order is deterministic (the
-                // row appends are independent but the single-row CPU graph
-                // device has one execution timeline; a chain keeps the
-                // attention fan-in single-source and never reorders row
-                // publication relative to the graph's own topological order).
-                if (r > 0)
-                    graph.addDependency(node, append_nodes.back());
-                append_nodes.push_back(node);
-            }
-            // Attention must wait for EVERY request append: the chain makes
-            // the LAST node's completion imply all prior appends published.
-            return append_nodes.back();
-        }
-        if (pooled)
-        {
-            if (!device.is_cpu() || batch_size != 1 ||
-                kv_cache != nullptr || predictor_layout != nullptr)
-            {
-                std::ostringstream why;
-                why << "Pooled decode binding supports only CPU single-request dense graphs without a ring cache"
-                    << " (cpu=" << device.is_cpu() << " batch=" << batch_size
-                    << " seq=" << seq_len << " kv_cache=" << (kv_cache != nullptr)
-                    << " predictor=" << (predictor_layout != nullptr) << ")";
-                throw std::invalid_argument(why.str());
-            }
-            // M4: a prompt longer than one page is split across pages by the
-            // append stage (no construction-time page-capacity refusal).
-            auto *cell = pooled->nextCell(layer_idx);
-            if (!cell)
-                throw std::invalid_argument("Pooled decode binding has no next cell for the layer");
-            // P2 exclusive tail: the append stage reads the LIVE tail plan
-            // from the binding at execute time (the binding is the single
-            // authority; per-forward graphs rebuild with stable pointers but
-            // the tail mode, rolled frames and row counts change between
-            // steps). Only the binding pointer is baked here.
-            // M1: the prior is the binding's CURRENT cell, a DISTINCT object
-            // from the next cell; the stage reads it at execute and never
-            // clears it. M6: all page frames come from the pre-admitted step
-            // grant; the graph never admits pages mid-execution.
-            graph.addNode(prefix + "kv_append",
-                          ComputeStageFactory::createPooledKVAppend({
-                              .device_id = device,
-                              .K = buffers.K,
-                              .V = buffers.V,
-                              .pool = pooled->pool(),
-                              .table = pooled->table(),
-                              .ref_out = cell,
-                              .prior = pooled->priorFor(layer_idx),
-                              .grant = pooled->stepGrant(),
-                              .binding = pooled,
-                              // S4 exit: the finite-issuance reservation is deleted.
-                              .request_id = pooled->requestId(),
-                              .slot = pooled->slot(),
-                              .layer_idx = layer_idx,
-                              .kv_heads = pooled->kvHeads(),
-                              .head_dim = pooled->headDim(),
-                              .page_tokens = pooled->pageTokens(),
-                              .live_rows = total_tokens,
-                          }),
-                          device);
-            graph.addDependency(prefix + "kv_append", rope_dependency);
-            return prefix + "kv_append";
+            return dependency;
         }
 
         if (kv_cache)
@@ -5511,98 +5411,19 @@ namespace llaminar2
              * null here. Explicit-mask kernel and stage callers retain their
              * separate API contract.
              */
-            // P2 pooled decode: the attention consumes the pooled publication
-            // written by the pooled append stage in the same graph. The ref is
-            // read from the cell at execute time; the ring cache is not used.
-            auto *pooled = forward_input_construction_
-                ? forward_input_construction_->pooled_kv
-                : nullptr;
-            const auto *pooled_group = forward_input_construction_
-                ? forward_input_construction_->pooled_kv_group
-                : nullptr;
-            if (pooled_group)
+            auto *pooled = forward_input_construction_ ? forward_input_construction_->pooled_kv : nullptr;
+            const auto *pooled_group = forward_input_construction_ ? forward_input_construction_->pooled_kv_group : nullptr;
+            if (pooled || pooled_group)
             {
-                // P2 GROUPED pooled decode attention: one graph, N per-request
-                // publication refs (one per decode row), consumed through the
-                // grouped pooled kernel entry. The append stages published all
-                // N cells in this graph chain before this node runs.
-                if (pooled)
-                    throw std::invalid_argument("Pooled single and grouped bindings are mutually exclusive");
-                if (!device.is_cpu() || total_tokens != batch_size ||
-                    pooled_group->size() != static_cast<std::size_t>(batch_size))
-                    throw std::invalid_argument("Pooled grouped attention requires one ref per decode row");
-                attn_params.kv_cache = nullptr;
-                attn_params.pooled_table = pooled_group->front()->table();
-                attn_params.n_kv_heads = pooled_group->front()->kvHeads();
-                attn_params.head_dim = pooled_group->front()->headDim();
-                attn_params.active_query_rows_device = nullptr;
-                attn_params.pooled_position_from_publication = true;
-                for (int r = 0; r < batch_size; ++r)
-                {
-                    auto *member = (*pooled_group)[static_cast<std::size_t>(r)];
-                    auto *cell = member->nextCell(layer_idx);
-                    if (!cell)
-                        throw std::invalid_argument("Pooled grouped member has no attention cell");
-                    attn_params.pooled_ref_cells.push_back(&cell->ref);
-                }
-            }
-            else if (pooled && total_tokens == 1)
-            {
-                // Pooled DECODE attention: the pooled append stage publishes
-                // the ref into the cell during graph execution; attention reads
-                // the cell at execute time. The pooled kernel is single-row
-                // decode only — this is the decoded-consumption vertical path.
-                auto *pooled_cell = pooled->nextCell(layer_idx);
-                if (!pooled_cell)
-                    throw std::invalid_argument("Pooled decode binding has no attention cell");
-                attn_params.kv_cache = nullptr;
-                attn_params.pooled_table = pooled->table();
-                attn_params.pooled_ref = pooled_cell->ref;
-                attn_params.pooled_ref_cell = &pooled_cell->ref;
-                attn_params.n_kv_heads = pooled->kvHeads();
-                attn_params.head_dim = pooled->headDim();
-                attn_params.active_query_rows_device = nullptr;
-                attn_params.pooled_position_from_publication = true;
-            }
-            else if (pooled)
-            {
-                // Pooled PREFILL. TWO legal shapes:
-                // 1. FRESH prefill (no live publication yet): the pooled
-                //    append stage writes the prompt's K/V into pooled pages;
-                //    attention consumes the explicit K/V projections of THIS
-                //    graph (kv_cache is null in pooled mode, so the ring path
-                //    is untouched). The pooled snapshot becomes the
-                //    decode-time source after this graph.
-                // 2. CONTINUED prefill (a live publication from a previous
-                //    prefill chunk or a restored attached prefix): the append
-                //    stage extends the publication with this chunk's rows and
-                //    publishes the new ref into the SAME next cell the
-                //    attention reads at execute time; attention runs over the
-                //    FULL publication [0 .. P+total_tokens) causally, with
-                //    the first query position P = the publication's row count
-                //    (position_offset; pooled_position_from_publication is
-                //    decode-only). This is the shared-prefix +
-                //    private-divergence vertical: a partial hit restores P
-                //    rows and the prompt remainder continues them.
-                auto *pooled_cell = pooled->nextCell(layer_idx);
-                if (!pooled_cell)
-                    throw std::invalid_argument("Pooled prefill binding has no attention cell");
-                attn_params.kv_cache = nullptr;
-                if (pooled->hasLivePublication())
-                {
-                    attn_params.pooled_table = pooled->table();
-                    attn_params.pooled_ref = pooled_cell->ref;
-                    attn_params.pooled_ref_cell = &pooled_cell->ref;
-                    attn_params.n_kv_heads = pooled->kvHeads();
-                    attn_params.head_dim = pooled->headDim();
-                    attn_params.active_query_rows_device = nullptr;
-                    attn_params.pooled_position_from_publication = false;
-                }
+                attn_params.pooled_forwards = pooled ? std::vector<PooledKVBlockForward *>{pooled} : *pooled_group;
+                attn_params.pooled_layer = kv_stage_layer;
+                // Staged layer data is the only attention source, including
+                // the first prompt chunk; never read transient K/V projections.
+                attn_params.K = nullptr;
+                attn_params.V = nullptr;
             }
             else
-            {
                 attn_params.kv_cache = kv_cache;
-            }
             attn_params.layer_idx = kv_stage_layer;
             attn_params.active_query_rows_device =
                 device.is_gpu() && batch_size == 1
@@ -5639,14 +5460,8 @@ namespace llaminar2
                 if (phase_split_handoff)
                     graph.addDependency(prefix + "attention", rope_dependency);
             }
-            else if (pooled_group && pooled_group->size() > 1)
-            {
-                // GROUPED pooled decode: the attention consumes the ref cells
-                // the N append stages publish at execute time, so it must wait
-                // for the CHAIN of all row appends (the last append in the
-                // chain implies every prior row published).
+            else if (pooled || pooled_group)
                 graph.addDependency(prefix + "attention", kv_append_dependency);
-            }
             else
                 graph.addDependency(prefix + "attention", rope_dependency);
         }

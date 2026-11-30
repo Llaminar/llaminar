@@ -17,7 +17,6 @@
 #pragma once
 
 #include "DeviceGraphExecutor.h"
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
 #include "ForwardGraphSubmissionIntent.h"
 #include "execution/mtp/MTPSidecarCaptureLayout.h"
 #include "DeviceDecodePositionBinding.h"
@@ -43,6 +42,7 @@
 namespace llaminar2
 {
     class PhysicalMemoryAuthority;
+    class PooledKVBlockForward;
     // Forward declarations
     class TensorBase;
     class ICPUKVCache;
@@ -767,7 +767,7 @@ namespace llaminar2
          * single-row decode; any other combination refuses during
          * construction (never falls back to the ring).
          */
-        PooledKVDecodeBinding *pooled_kv = nullptr;
+        PooledKVBlockForward *pooled_kv = nullptr;
         /**
          * @brief P2 GROUPED pooled decode: N bindings, one graph (CPU decode).
          *
@@ -779,7 +779,7 @@ namespace llaminar2
          * refs — never N separate graphs or a stage-level row-replay loop.
          * All bindings must share the SAME pool and table (one PMA instance).
          */
-        const std::vector<PooledKVDecodeBinding *> *pooled_kv_group = nullptr;
+        const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
 
         // ----- Pipeline Parallelism -----
 

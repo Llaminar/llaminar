@@ -8,6 +8,7 @@
  */
 
 #include "AttentionComputeStage.h"
+#include "PooledKVBlockForward.h"
 #include "../ComputeStageUtils.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
@@ -340,9 +341,21 @@ namespace llaminar2
         }
     } // namespace
 
-    // =============================================================================
-    // AttentionComputeStage Implementation
-    // =============================================================================
+    /** @brief One native read operand and its synchronous borrow per compact decoder row. */
+    struct AttentionComputeStage::PooledOperands
+    {
+        explicit PooledOperands(std::size_t rows)
+            : reads(rows), views(rows), pointers(rows), positions(rows)
+        {
+            for (std::size_t row = 0; row < rows; ++row) pointers[row] = &views[row];
+        }
+        std::vector<PooledKVBlockForward::PooledKVReadViewLease> reads;
+        std::vector<PagedKVReadView> views;
+        std::vector<const PagedKVReadView *> pointers;
+        std::vector<int> positions;
+    };
+
+    AttentionComputeStage::~AttentionComputeStage() = default;
 
     /**
      * @brief Bind immutable attention geometry and its sole optional KV authority.
@@ -358,6 +371,8 @@ namespace llaminar2
           cpu_grouped_kv_logical_views_(
               static_cast<size_t>(std::max(0, params_.batch_size)))
     {
+        if (params_.pooled_forwards.size() > 1)
+            pooled_operands_ = std::make_unique<PooledOperands>(params_.pooled_forwards.size());
         if (params_.device_id.is_cpu() && params_.kv_cache)
             for (int row = 0; row < params_.batch_size; ++row)
             {
@@ -928,6 +943,77 @@ namespace llaminar2
         return reqs;
     }
 
+    bool AttentionComputeStage::executePooled()
+    {
+        const auto &members = params_.pooled_forwards;
+        const bool grouped = members.size() > 1;
+        if (!params_.device_id.is_cpu() || params_.kv_cache || params_.kv_rotation ||
+            params_.active_query_rows_device || params_.execution_policy.key_cache.transformsOnRead() ||
+            !params_.Q || !params_.output || params_.pooled_layer < 0 || params_.seq_len <= 0 ||
+            params_.head_dim <= 0 || params_.batch_size <= 0 ||
+            members.size() != static_cast<std::size_t>(params_.batch_size) ||
+            (grouped && params_.seq_len != 1) ||
+            !attention::isValidHeadMapping({params_.n_heads, params_.n_kv_heads,
+                params_.head_start, params_.gqa_n_rep}))
+        {
+            LOG_ERROR("[AttentionComputeStage] Invalid CPU staged block attention binding");
+            return false;
+        }
+        for (const auto *member : members)
+        {
+            if (!member || member->kvHeads() != params_.n_kv_heads ||
+                member->headDim() != params_.head_dim)
+            {
+                LOG_ERROR("[AttentionComputeStage] Staged block attention has incompatible native heads");
+                return false;
+            }
+        }
+        auto *kernel = getOrCreateKernel();
+        if (!kernel) return false;
+        const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.pooled_layer)};
+        try
+        {
+            if (grouped)
+            {
+                auto &scratch = *pooled_operands_;
+                return PooledKVBlockForward::consumeLayerGroup(layer, members, scratch.reads, scratch.views,
+                    [&](std::span<const PagedKVReadView> views) {
+                        for (std::size_t row = 0; row < views.size(); ++row)
+                        {
+                            const int start = members[row]->position();
+                            if (views[row].rows - start != 1) return false;
+                            scratch.positions[row] = start;
+                        }
+                        return kernel->compute_pooled_request_batch_decoder(
+                            params_.Q, scratch.pointers.data(), scratch.positions.data(),
+                            params_.output, params_.batch_size, params_.n_heads,
+                            params_.n_kv_heads, params_.head_dim, params_.causal, params_.window_size,
+                            params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                    });
+            }
+
+            auto &member = *members.front();
+            return member.consumeLayer(layer, [&](const CPUFP32PagedKVView &native) {
+                const int start = member.position();
+                // A single request may supply a complete or continued prefill
+                // chunk. Its causal start is the pre-append logical frontier,
+                // not the graph bucket or an independently maintained cursor.
+                if (native.rows() - start != params_.seq_len) return false;
+                const PagedKVReadView view{.native_handle = &native, .rows = native.rows(),
+                    .heads = native.heads(), .dimension = native.dimension(), .page_tokens = member.pageTokens()};
+                return kernel->compute_pooled_snapshot_decoder(
+                    params_.Q, view, params_.output, params_.n_heads, params_.n_kv_heads,
+                    params_.head_dim, params_.causal, params_.window_size, start,
+                    params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+            });
+        }
+        catch (const std::logic_error &error)
+        {
+            LOG_ERROR("[AttentionComputeStage] Staged block attention refused: " << error.what());
+            return false;
+        }
+    }
+
     /**
      * @brief Attend to the bound post-append cache, or explicit cacheless operands.
      * @param ctx Participant execution context; CPU standalone tests may pass null.
@@ -939,6 +1025,7 @@ namespace llaminar2
      */
     bool AttentionComputeStage::execute(IDeviceContext *ctx)
     {
+        if (!params_.pooled_forwards.empty()) return executePooled();
         if (params_.kv_cache && params_.layer_idx < 0)
         {
             LOG_ERROR("[AttentionComputeStage] Cache-backed attention requires a valid layer binding");
@@ -1133,7 +1220,7 @@ namespace llaminar2
                         effective_K = const_cast<ITensor *>(cpu_grouped_k_views_.front());
                         effective_V = const_cast<ITensor *>(cpu_grouped_v_views_.front());
                         effective_kv_len = max_request_kv_len;
-                        cpu_grouped_request_cache = params_.pooled_table == nullptr;
+                        cpu_grouped_request_cache = true;
                     }
 
                     else
@@ -1329,46 +1416,9 @@ namespace llaminar2
                                                             << " V_type=" << (effective_V ? effective_V->dtype_name() : "null")
                                                             << " output=" << (void *)params_.output);
 
-        // Validate inputs. P2 pooled mode: K/V come from the pooled snapshot
-        // (borrowed below), so only Q/output and the owning table are required
-        // there; the ring K/V pointers are undefined and must NOT be validated
-        // (the pooled branch fails closed if the snapshot cannot be produced).
-        if (params_.pooled_table != nullptr)
-        {
-            // A production caller reads the ref from the live cell (published by
-            // the pooled append stage during this graph); a direct test supplies
-            // it in Params. Either source must be a valid exact ref.
-            // GROUPED: every per-request cell must be valid and DISTINCT.
-            bool ref_valid = params_.pooled_ref_cell
-                ? params_.pooled_ref_cell->valid()
-                : params_.pooled_ref.valid();
-            if (!params_.pooled_ref_cells.empty())
-            {
-                ref_valid = true;
-                for (const auto *cell : params_.pooled_ref_cells)
-                {
-                    if (!cell || !cell->valid())
-                    {
-                        ref_valid = false;
-                        break;
-                    }
-                }
-            }
-            if (!params_.Q || !params_.output || !ref_valid)
-            {
-                LOG_ERROR("[AttentionComputeStage] Pooled mode requires Q, output and an exact typed reference");
-                return false;
-            }
-        }
-        else if (!ensureRequiredPointers("AttentionComputeStage", {
-                                                                 {"Q", params_.Q},
-                                                                 {"K", effective_K},
-                                                                 {"V", effective_V},
-                                                                 {"output", params_.output},
-                                                             }))
-        {
+        if (!ensureRequiredPointers("AttentionComputeStage", {
+                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
             return false;
-        }
 
         if (params_.seq_len <= 0 || effective_kv_len <= 0 ||
             params_.n_heads <= 0 || params_.n_kv_heads <= 0 || params_.head_dim <= 0)
@@ -1417,129 +1467,7 @@ namespace llaminar2
          * grown-prefix replay, making the regime choice graph-stable and fully
          * device-owned.
          */
-        // J2: pooled mode is decided FIRST, before ANY ring branch. The pooled
-        // path supports ONLY CPU decode with one query row and an exact typed
-        // ref; every other combination (prefill, grouped, verifier, non-CPU)
-        // is rejected with an explicit diagnostic — it can never fall through
-        // to a ring compute with unvalidated null ring K/V.
-        const bool pooled_mode = params_.pooled_table != nullptr;
-        // GROUPED pooled decode: N refs, one graph (design §13.2 ordinary
-        // grouped decode remains genuinely grouped). Selected BEFORE the
-        // single-ref branch: when per-request cells are present the stage
-        // computes all rows through ONE grouped pooled kernel entry.
-        const bool pooled_grouped_mode =
-            pooled_mode && !params_.pooled_ref_cells.empty();
-        // Production caller: the ref is published by the pooled append stage
-        // into a stable cell DURING this graph. Read it at execute time once;
-        // a stale/empty cell fails closed exactly like an invalid Params ref.
-        const PagedKVSnapshotRef current_ref =
-            params_.pooled_ref_cell ? *params_.pooled_ref_cell : params_.pooled_ref;
-        bool pooled_ok = true;
-        std::optional<CPUFP32PagedKVTable::Snapshot> pooled_borrow;
-        if (pooled_grouped_mode)
-        {
-            if (!params_.device_id.is_cpu())
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled grouped decode requires a CPU device");
-            }
-            else if (!is_decode_mode || params_.seq_len != 1 ||
-                     static_cast<int>(params_.pooled_ref_cells.size()) !=
-                         params_.batch_size)
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled grouped decode requires one ref cell per decode row"
-                          << " (cells=" << params_.pooled_ref_cells.size()
-                          << " batch=" << params_.batch_size
-                          << " seq=" << params_.seq_len << ")");
-            }
-            else
-            {
-                // R1: distinct-publication validation. Each cell must name
-                // the exact publication of a DISTINCT request; two rows
-                // sharing one publication would double-attend the same
-                // rows (silent cross-request aliasing) and a cell also
-                // named by the single ref is a caller error. Duplicates are
-                // refused BEFORE any resolve or borrow — no row ever runs
-                // under ambiguous identity.
-                bool refs_distinct = true;
-                for (std::size_t r = 0; r < params_.pooled_ref_cells.size() && refs_distinct; ++r)
-                {
-                    const auto *cell = params_.pooled_ref_cells[r];
-                    if (!cell || !cell->valid())
-                    {
-                        refs_distinct = false;
-                        LOG_ERROR("[AttentionComputeStage] Pooled grouped ref cell " << r
-                                  << " is null or invalid");
-                        break;
-                    }
-                    if (params_.pooled_ref_cell && *cell == *params_.pooled_ref_cell)
-                    {
-                        refs_distinct = false;
-                        LOG_ERROR("[AttentionComputeStage] Pooled grouped ref cell " << r
-                                  << " duplicates the single pooled ref");
-                        break;
-                    }
-                    for (std::size_t q = r + 1; q < params_.pooled_ref_cells.size(); ++q)
-                    {
-                        const auto *other = params_.pooled_ref_cells[q];
-                        if (other && *cell == *other)
-                        {
-                            refs_distinct = false;
-                            LOG_ERROR("[AttentionComputeStage] Pooled grouped ref cells " << r
-                                      << " and " << q << " name the same publication");
-                            break;
-                        }
-                    }
-                }
-                if (!refs_distinct)
-                    pooled_ok = false;
-            }
-        }
-        else if (pooled_mode)
-        {
-            if (!params_.device_id.is_cpu())
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode requires a CPU device");
-            }
-            else if (params_.batch_size != 1 || params_.seq_len < 1)
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode requires one CPU request row-batch"
-                          << " (batch=" << params_.batch_size << " seq=" << params_.seq_len << ")");
-            }
-            else if (is_decode_mode && params_.seq_len != 1)
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot decode supports only a single row");
-            }
-            else if (!current_ref.valid())
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode requires an exact typed reference");
-            }
-            else if (params_.pooled_table->authorityIdentity() != current_ref.authority_id)
-            {
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot reference belongs to another table");
-            }
-            else if (params_.kv_rotation != nullptr)
-            {
-                // K2: rotating Q without rotating the pooled K/V pages would
-                // multiply unrotated references and silently corrupt attention.
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode does not support KV rotation");
-            }
-            else if (params_.active_query_rows_device != nullptr)
-            {
-                // Any device-owned row-transform is unsupported for pooled pages.
-                pooled_ok = false;
-                LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode does not support device query-row transforms");
-            }
-        }
         const bool gpu_grouped_request_decode =
-            !pooled_mode &&
             gpu_stage &&
             params_.kv_cache &&
             params_.layer_idx >= 0 &&
@@ -1672,18 +1600,9 @@ namespace llaminar2
         // Since compute_tensor() now takes ITensor*, we can pass Q/K/V directly without casting.
         // This allows GPU tensor wrappers (like GpuTensorView from CUDA KV cache) to work.
 
-        // P2 pooled mode: K/V are the pooled snapshot, never ring tensors —
-        // skip the ring pointer validation there (the pooled branch fails closed).
-        if (params_.pooled_table == nullptr &&
-            !ensureRequiredPointers("AttentionComputeStage", {
-                                                                 {"Q", params_.Q},
-                                                                 {"K", effective_K},
-                                                                 {"V", effective_V},
-                                                                 {"output", params_.output},
-                                                             }))
-        {
+        if (!ensureRequiredPointers("AttentionComputeStage", {
+                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
             return false;
-        }
 
         // Device coherence is now handled automatically by DeviceGraphExecutor at stage boundaries
         // based on the stage's coherencePolicy() (FULL by default)
@@ -1838,18 +1757,6 @@ namespace llaminar2
         }
 #endif
 
-        // L1: pooled mode with a rejected combination must return NOW, before
-        // ANY transform, dump or ring work — a rejected pooled combination
-        // (rotation, device row transform, wrong device, non-decode) would
-        // otherwise rotate Q in place against unrotated pooled K pages and
-        // dereference NULL ring K/V.
-        if (pooled_mode && !pooled_ok)
-        {
-            LOG_ERROR("[AttentionComputeStage] Pooled snapshot mode rejected an unsupported combination; "
-                      "no transform or ring work ran");
-            return false;
-        }
-
         // =================================================================
         // KV rotation: rotate Q before attention, inverse-rotate output after.
         // When K/V were rotated by ActivationRotation before Q16_1 quantization
@@ -1956,7 +1863,6 @@ namespace llaminar2
         }
 
         const bool small_verifier_decode =
-            !pooled_mode &&
             is_decode_mode &&
             params_.batch_size == 1 &&
             params_.causal &&
@@ -2081,152 +1987,6 @@ namespace llaminar2
                           << " rows=" << params_.seq_len
                           << " effective_kv_len=" << effective_kv_len
                           << " device=" << params_.device_id.to_string());
-            }
-        }
-        else if (pooled_grouped_mode)
-        {
-            if (!pooled_ok)
-            {
-                success = false; // J2: an unsupported pooled combination was rejected
-                                 // above BEFORE any ring branch ran.
-            }
-            else
-            {
-                // ONE grouped invocation, N exact per-request publications.
-                // Resolve every ref against the owning table FIRST (the
-                // borrows stay alive for the single kernel call), then run
-                // the grouped pooled kernel — no stage-level row loop, no
-                // ring fallback, no per-request dispatch crossing.
-                std::vector<PagedKVReadView> views(params_.pooled_ref_cells.size());
-                // The Snapshot owns the native view storage; keep the views in
-                // a STABLE buffer (Snapshots reallocate on push_back, and
-                // Snapshot::view() returns BY VALUE, so handles must point at
-                // stable storage owned by this call, never at temporaries).
-                std::vector<CPUFP32PagedKVView> stable_views;
-                stable_views.reserve(params_.pooled_ref_cells.size());
-                std::vector<CPUFP32PagedKVTable::Snapshot> borrows;
-                borrows.reserve(params_.pooled_ref_cells.size());
-                std::vector<int> positions(params_.pooled_ref_cells.size(), 0);
-                bool grouped_ok = true;
-                for (std::size_t r = 0; r < params_.pooled_ref_cells.size(); ++r)
-                {
-                    auto borrowed = params_.pooled_table->resolveSnapshotRef(
-                        *params_.pooled_ref_cells[r]);
-                    if (!borrowed)
-                    {
-                        grouped_ok = false;
-                        LOG_ERROR("[AttentionComputeStage] Pooled grouped resolve refused for request "
-                                  << r << " version "
-                                  << params_.pooled_ref_cells[r]->publication_version);
-                        break;
-                    }
-                    borrows.push_back(std::move(*borrowed));
-                    stable_views.push_back(borrows.back().view());
-                    const auto &borrowed_view = stable_views.back();
-                    PagedKVReadView view;
-                    view.native_handle = &borrowed_view;
-                    view.rows = borrowed_view.rows();
-                    view.heads = params_.n_kv_heads;
-                    view.dimension = params_.head_dim;
-                    view.page_tokens = params_.pooled_table->tableGeometry().page_tokens;
-                    views[r] = view;
-                    // The publication is the decode-position authority: a
-                    // decode row at row N attends with position N-1.
-                    positions[r] = borrowed_view.rows() - 1;
-                }
-                if (grouped_ok)
-                {
-                    std::vector<const PagedKVReadView *> view_ptrs;
-                    view_ptrs.reserve(views.size());
-                    for (const auto &view : views)
-                        view_ptrs.push_back(&view);
-                    success = kernel->compute_pooled_request_batch_decoder(
-                        params_.Q, view_ptrs.data(), positions.data(),
-                        params_.output, static_cast<int>(views.size()),
-                        params_.n_heads, params_.n_kv_heads, params_.head_dim,
-                        kernel_causal, params_.window_size,
-                        params_.head_start, params_.gqa_n_rep,
-                        params_.execution_policy);
-                    if (!success)
-                        LOG_ERROR("[AttentionComputeStage] Pooled grouped decode refused"
-                                  << " layer=" << params_.layer_idx
-                                  << " requests=" << views.size());
-                }
-                else
-                    success = false;
-            }
-        }
-        else if (pooled_mode)
-        {
-            if (!pooled_ok)
-            {
-                success = false; // J2: an unsupported pooled combination was rejected
-                                 // above BEFORE any ring branch ran (never fall through
-                                 // to a ring compute with null K/V).
-            }
-            else
-            {
-                // P2 stage-level pooled consumption: resolve the EXACT typed
-                // reference against the owning table (identity + monotonic
-                // version; a reused bank or superseded version refuses) and
-                // compute through the production pooled kernel. A resolution
-                // refusal fails the step (never a silent ring path).
-                auto borrowed = params_.pooled_table->resolveSnapshotRef(current_ref);
-                if (!borrowed)
-                {
-                    success = false;
-                    LOG_ERROR("[AttentionComputeStage] Pooled snapshot resolve refused for version "
-                              << current_ref.publication_version);
-                }
-                else
-                {
-                    // Retain the Snapshot for the call; its view() is stable for
-                    // the Snapshot's lifetime (we hold it in pooled_borrow), so
-                    // the native handle is its address and the CPU kernel
-                    // resolves it exactly (backend-neutral seam).
-                    pooled_borrow = std::move(*borrowed);
-                    const auto &borrowed_view = pooled_borrow->view();
-                    PagedKVReadView view;
-                    view.native_handle = &borrowed_view;
-                    view.rows = borrowed_view.rows();
-                    view.heads = params_.n_kv_heads;
-                    view.dimension = params_.head_dim;
-                    view.page_tokens = params_.pooled_table->tableGeometry().page_tokens;
-                    // Pooled position: DECODE uses the publication's row
-                    // count as the authority (the host cursor may not have
-                    // advanced). CONTINUED PREFILL is a row batch whose first
-                    // query position P is the publication row count — the
-                    // graph supplies it through position_offset (causal
-                    // masking then covers rows [0 .. P + r] per query row).
-                    const int pooled_position =
-                        params_.pooled_position_from_publication
-                            ? borrowed_view.rows() - 1
-                            : params_.position_offset;
-                    // N1 (R52): the stage itself bounds the query window to
-                    // the publication — a misuse (negative offset or a query
-                    // batch reaching past the borrowed view) is structurally
-                    // impossible, never a silent partial mask.
-                    const int pooled_query_span =
-                        is_decode_mode ? 1 : params_.seq_len;
-                    if (pooled_position < 0 ||
-                        pooled_position + pooled_query_span > borrowed_view.rows())
-                    {
-                        pooled_ok = false;
-                        LOG_ERROR("[AttentionComputeStage] Pooled query window outside the publication"
-                                  << " position=" << pooled_position
-                                  << " rows=" << pooled_query_span
-                                  << " publication=" << borrowed_view.rows());
-                    }
-                    if (pooled_ok)
-                        success = kernel->compute_pooled_snapshot_decoder(
-                            params_.Q, view, params_.output,
-                            params_.n_heads, params_.n_kv_heads, params_.head_dim,
-                            kernel_causal, params_.window_size, pooled_position,
-                            params_.head_start, params_.gqa_n_rep, params_.execution_policy);
-                    if (!success)
-                        LOG_ERROR("[AttentionComputeStage] Pooled snapshot decode refused"
-                                  << " layer=" << params_.layer_idx);
-                }
             }
         }
         else

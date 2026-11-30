@@ -264,16 +264,6 @@ std::optional<PhysicalPagePool::Grant> PhysicalPagePool::tryAdmit(std::size_t pa
     return admitLocked(pages, pages);
 }
 
-std::optional<PhysicalPagePool::Grant> PhysicalPagePool::tryAdmitTail(
-    std::size_t pages, std::size_t declared_peak)
-{
-    if (!pages || !declared_peak)
-        throw std::invalid_argument("Tail paper commitment requires positive pages and peak");
-    if (declared_peak < pages || declared_peak > geometry_.max_pages_per_request)
-        throw std::invalid_argument("Tail declared peak is outside the per-request bound");
-    return admitLocked(pages, declared_peak);
-}
-
 std::optional<PhysicalPagePool::Grant> PhysicalPagePool::admitLocked(
     std::size_t pages, std::size_t declared_peak)
 {

@@ -26796,7 +26796,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     }
                     else
                     {
-                        std::vector<PooledKVDecodeBinding *> group;
+                        std::vector<PooledKVBlockForward *> group;
                         group.reserve(slots.size());
                         for (const int slot : slots)
                         {
@@ -26934,26 +26934,22 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // constants). kPooledPageTokens is retired as a separate authority.
         const auto &geometry = plan_.runtime.serving_geometry;
         const int kPageTokens = geometry.page_tokens; // Single-sourced (F4).
-        // The accepted-work envelope covers the request's forwards: prefill
-        // chunks (context / kPrefillChunk rounded up) + decode steps
-        // (context) + margin.
-        const int issuances =
-            context + (context + 63) / 64 + 8;
-        // The instance plan seats the WHOLE serving capacity. ONE binding's
-        // accepted-work envelope is layers * issuances table credits (each
-        // layer's forward transaction, import and atomic truncate grant live
-        // under the same per-request envelope — the R50 joined-grant rule);
-        // the pool must hold capacity * that envelope, never a per-capacity
-        // flat issuance count. The two-banks-per-layer floor guards the
-        // degenerate singleton case.
-        const std::size_t per_binding = static_cast<std::size_t>(layers) *
-            static_cast<std::size_t>(issuances);
-        const std::size_t banks = std::max<std::size_t>(
-            static_cast<std::size_t>(capacity) * per_binding,
-            2 * static_cast<std::size_t>(layers));
-        const auto policy = PagedKVInstancePolicy{kPageTokens,
-            banks, /*readers_per_bank=*/4,
-            /*request_records=*/capacity + 2};
+        const auto seats = static_cast<std::size_t>(capacity);
+        // A seat may retain current and preparing roots plus one retired
+        // reader root. Extra roots admit the original retention transaction,
+        // independent of both layer count and number of previously served tokens.
+        const auto policy = PagedKVInstancePolicy{
+            .page_tokens = kPageTokens,
+            .bank_count = 3 * seats + 2,
+            .readers_per_bank = 4,
+            .request_records = 2 * seats + 2,
+            .forward_workspaces = PagedKVForwardWorkspacePlan{
+                .seats = seats,
+                .max_rows = std::min(context, geometry.chunk_tokens),
+                .heads = kv_heads,
+                .dimension = head_dim,
+            },
+        };
 
         if (tiers.host_tier_mode != PagedKVHostTierMode::Off)
         {
@@ -26973,7 +26969,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const auto layout = KVNativeStorageLayout::resolve(
                 KVCacheFamily::AttentionOnly, kv_heads, head_dim, "fp32", DeviceId::cpu());
             budget = pricePagedKVAttentionFrames(tiers.pool_cap_bytes, layout, kPageTokens,
-                /*layers=*/1, static_cast<std::size_t>(capacity),
+                static_cast<std::size_t>(layers), policy.request_records,
                 (static_cast<std::size_t>(context) + kPageTokens - 1) / kPageTokens + 4);
             plan = planPagedKVInstance(tiers, budget, policy, DeviceId::cpu());
         }
@@ -27019,9 +27015,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         pooled_instance_ = std::make_unique<PagedKVInstance>(
             std::move(*outcome.instance));
         pooled_slots_ = std::make_unique<PooledServingSlotOwner>(
-            *pooled_instance_, capacity, kv_heads, head_dim, layers,
-            kPageTokens, issuances, /*readers_per_bank=*/4,
-            tiers.retention_classes_ceiling,
+            *pooled_instance_, capacity, tiers.retention_classes_ceiling,
             /*trust_domain=*/kLocalCPURouteTrustDomain,
             static_cast<std::size_t>(capacity), static_cast<std::size_t>(capacity));
         // Re-create the row adapter with the pooled owner (the DGO per-phase

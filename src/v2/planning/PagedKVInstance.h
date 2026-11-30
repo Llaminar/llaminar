@@ -58,6 +58,8 @@ public:
     CPUFP32PagedKVTable &table() const { return *table_; }
     /** @return Stable block-transaction seat physically materialized under the original instance. */
     PooledKVBlockForward &forwardSeat(std::size_t seat);
+    /** @return Startup workspace seat count, zero on a storage-only instance. */
+    std::size_t forwardSeatCount() const noexcept { return constructed_forward_seats_; }
     /** @return Exact admitted complete BOM (pool, table and forward workspaces). */
     std::size_t admittedBytes() const noexcept { return plan_.total_bytes; }
     /** @return The PMA instance this instance was admitted from. */

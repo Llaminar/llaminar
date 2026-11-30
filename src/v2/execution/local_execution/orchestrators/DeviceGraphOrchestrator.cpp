@@ -26,6 +26,7 @@
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "DeviceGraphOrchestrator.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/qwen4exp/QwenSparseQueryProgramObservation.h"
 #include "loaders/ModelContext.h"
 #include "MTPGraphPolicyScopes.h"
@@ -18044,7 +18045,7 @@ namespace llaminar2
             {
                 pooled_cursor_epoch_seen_single_ = epoch;
                 if (!state_.positions.empty())
-                    state_.positions[0] = pooled_kv_binding_->nextPosition();
+                    state_.positions[0] = pooled_kv_binding_->position();
             }
         }
         if (!pooled_kv_binding_group_.empty())
@@ -18056,12 +18057,13 @@ namespace llaminar2
             for (std::size_t r = 0; r < pooled_kv_binding_group_.size(); ++r)
             {
                 auto *member = pooled_kv_binding_group_[r];
+                if (!member) return std::nullopt;
                 const std::uint64_t epoch = member->cursorEpoch();
                 if (epoch != pooled_cursor_epochs_seen_group_[r])
                 {
                     pooled_cursor_epochs_seen_group_[r] = epoch;
                     if (r < state_.positions.size())
-                        state_.positions[r] = member->nextPosition();
+                        state_.positions[r] = member->position();
                 }
             }
         }
@@ -18434,162 +18436,70 @@ namespace llaminar2
         const bool pooled_attached = pooled_kv_binding_ ||
             !pooled_kv_binding_group_.empty();
         input.kv_cache = pooled_attached ? nullptr : state_.kv_cache.get();
-        // P2 pooled decode: the runner attached a pooled binding (or GROUPED
-        // set); the pooled graph consumes pooled pages and must NOT use the
-        // ring cache (the graph builder refuses ring+pooled combinations).
         input.pooled_kv = pooled_kv_binding_;
-        if (!pooled_kv_binding_group_.empty())
-            input.pooled_kv_group = &pooled_kv_binding_group_;
-        /*
-         * R24 M6: admit the step's COMPLETE page demand (all layers, one pool
-         * grant) BEFORE the graph builds or runs. A page shortage refuses the
-         * forward here; no graph node ever admids mid-execution and no layer
-         * publishes alone. The binding's publication row count is ALSO the
-         * single decode-position authority (M1/R24): the graph's position
-         * offset comes from the pooled publication, and the host cursor must
-         * agree or the forward is refused (a shifted origin or prefix attach
-         * that would break rows-1 is rejected, not silently mis-attended).
-         */
-        if (!pooled_kv_binding_group_.empty())
+        if (!pooled_kv_binding_group_.empty()) input.pooled_kv_group = &pooled_kv_binding_group_;
+
+        // This forward owns exactly the prepared prefix of the member set.
+        // Any graph-build, execution or finalization exit unwinds it here;
+        // no guard survives as mutable state on the orchestrator.
+        struct PackedStepScope
         {
-            // P2 GROUPED pooled decode: N bindings, one graph. Every member is
-            // admitted for THIS step before graph execution (all-or-none):
-            // a single member's refusal cancels the whole group's step and
-            // refuses the forward. Positions are checked per request against
-            // the host cursor row state_.
-            if (pooled_kv_binding_)
+            std::span<PooledKVBlockForward *const> members;
+            std::size_t prepared = 0;
+            ~PackedStepScope()
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Pooled single and grouped bindings are mutually exclusive");
-                return std::nullopt;
+                while (prepared) members[--prepared]->cancel();
             }
-            if (static_cast<int>(pooled_kv_binding_group_.size()) != batch_size)
+            bool ready() const noexcept
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Pooled grouped decode requires one binding per decode row"
-                          << " (group=" << pooled_kv_binding_group_.size()
-                          << " batch=" << batch_size << ")");
-                return std::nullopt;
+                return std::ranges::all_of(members.first(prepared),
+                    [](const auto *member) { return member->ready(); });
             }
-            for (const auto *member : pooled_kv_binding_group_)
+            void commit() noexcept
             {
-                if (!member)
-                {
-                    LOG_ERROR("[DeviceGraphOrchestrator] Pooled grouped decode member is null");
-                    return std::nullopt;
-                }
+                // Called only after every member and the complete graph have
+                // passed their readiness checks. Breaking that invariant is fatal.
+                for (auto *member : members.first(prepared)) member->commit();
+                prepared = 0;
             }
-            // One authority: all members share one pool+table (a mixed pair
-            // would batch publications from different authorities).
-            const auto *first = pooled_kv_binding_group_.front();
-            for (const auto *member : pooled_kv_binding_group_)
-            {
-                if (member->pool() != first->pool() ||
-                    member->table() != first->table())
-                {
-                    LOG_ERROR("[DeviceGraphOrchestrator] Pooled grouped decode members must share one pool/table");
-                    return std::nullopt;
-                }
-            }
-            for (int r = 0; r < batch_size; ++r)
-            {
-                auto *member = pooled_kv_binding_group_[static_cast<std::size_t>(r)];
-                // R2: the host cursor vector must seat every grouped row.
-                // The adoption loop only re-seats indices STATE ALREADY SEATS;
-                // this gate indexes positions[r] directly, so refuse BEFORE
-                // any out-of-range access if the cursor vector is shorter
-                // than the batch.
-                if (static_cast<std::size_t>(r) >= state_.positions.size())
-                {
-                    LOG_ERROR(
-                        "[DeviceGraphOrchestrator] Pooled grouped host cursor vector is too small "
-                        "(positions=" << state_.positions.size()
-                        << " request=" << r << "); refusing pooled forward");
-                    return std::nullopt;
-                }
-                // M4: a continued/chunked prefill with live pooled history is
-                // refused (decode-only; per-request gate).
-                if (input.execution_phase == ForwardExecutionPhase::Prefill &&
-                    member->hasLivePublication())
-                {
-                    LOG_ERROR(
-                        "[DeviceGraphOrchestrator] Continued pooled prefill refused "
-                        "(live pooled history; pooled attention is decode-only)");
-                    return std::nullopt;
-                }
-                const int pooled_next_position = member->nextPosition();
-                if (pooled_next_position != state_.positions[static_cast<std::size_t>(r)])
-                {
-                    LOG_ERROR(
-                        "[DeviceGraphOrchestrator] Pooled grouped decode position authority "
-                        "disagrees with the host cursor (request=" << r
-                        << " publication=" << pooled_next_position
-                        << " cursor=" << state_.positions[static_cast<std::size_t>(r)]
-                        << "); refusing pooled forward");
-                    return std::nullopt;
-                }
-            }
-            // N1: every member gets its own StepGuard; any later throw
-            // unwinds through all guards (each cancels its own grant) and no
-            // layer publication becomes visible. Only a complete, successful
-            // forward completes ALL of them.
-            pooled_step_guards_.clear();
-            pooled_step_guards_.reserve(static_cast<std::size_t>(batch_size));
-            for (auto *member : pooled_kv_binding_group_)
-            {
-                auto guard = member->prepareStep(1);
-                if (!guard)
-                {
-                    LOG_ERROR(
-                        "[DeviceGraphOrchestrator] Pooled grouped step admission "
-                        "refused (page/version/bank headroom); refusing forward before graph execution");
-                    pooled_step_guards_.clear();
-                    return std::nullopt;
-                }
-                pooled_step_guards_.push_back(std::move(guard));
-            }
-        }
-        else if (pooled_kv_binding_)
+        } packed_step{};
+        if (pooled_attached)
         {
-            // M4 (amended): a continued/chunked prefill with live pooled
-            // history is LEGAL — the append stage extends the publication
-            // with this chunk's rows and the pooled attention consumes the
-            // full publication causally from the publication row count (the
-            // shared-prefix + private-divergence vertical). The graph builder
-            // refuses the combination it cannot support; the DGO only checks
-            // the position authority below.
-            // (Grouped pooled prefill remains decode-only: each group member
-            // is a one-row decode participant by contract.)
-            // F5 (R52): the pooled publication is the position authority —
-            // the host check below is a CONSISTENCY guard, not a fail-closed
-            // cursor mirror. The serving path seats state_.positions FROM
-            // nextPosition() (R30's host-cursor-fail-closed rule is
-            // superseded: the mirror can never disagree because it is
-            // derived); the forward() shape still re-seats on epoch change.
-            const int pooled_next_position = pooled_kv_binding_->nextPosition();
-            if (pooled_next_position != state_.positions[0])
+            if ((pooled_kv_binding_ && !pooled_kv_binding_group_.empty()) ||
+                (!pooled_kv_binding_group_.empty() && seq_len != 1))
             {
-                LOG_ERROR(
-                    "[DeviceGraphOrchestrator] Pooled decode position authority "
-                    "disagrees with the host cursor (publication="
-                    << pooled_next_position << " cursor=" << state_.positions[0]
-                    << "); refusing pooled forward");
+                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV requires one seat per compact decoder row");
                 return std::nullopt;
             }
-            const int live_rows =
-                input.execution_phase == ForwardExecutionPhase::Prefill
-                    ? seq_len
-                    : 1;
-            // N1: the StepGuard owns the step. Any throw after this point
-            // (graph construction, stage execution) unwinds through the guard
-            // and cancels the step: the grant returns and no layer publication
-            // becomes visible. Only a complete, successful forward may
-            // completeAndAdvance.
-            pooled_step_guard_ = pooled_kv_binding_->prepareStep(live_rows);
-            if (!pooled_step_guard_)
+            packed_step.members = pooled_kv_binding_
+                ? std::span<PooledKVBlockForward *const>(&pooled_kv_binding_, 1)
+                : std::span<PooledKVBlockForward *const>(pooled_kv_binding_group_);
+            if (packed_step.members.empty() || packed_step.members.size() != static_cast<std::size_t>(batch_size) ||
+                packed_step.members.size() > state_.positions.size() || !packed_step.members.front())
             {
-                LOG_ERROR(
-                    "[DeviceGraphOrchestrator] Pooled decode step admission "
-                    "refused (page/version/bank headroom); refusing forward before graph execution");
+                LOG_ERROR("[DeviceGraphOrchestrator] Packed KV forward has no matching live cursor vector");
                 return std::nullopt;
+            }
+            const auto *first = packed_step.members.front();
+            const int rows = input.execution_phase == ForwardExecutionPhase::Prefill ? seq_len : 1;
+            for (std::size_t index = 0; index < packed_step.members.size(); ++index)
+            {
+                const auto *member = packed_step.members[index];
+                if (!member || !member->requestId() || member->pool() != first->pool() ||
+                    member->table() != first->table() || member->position() != state_.positions[index])
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Packed KV request, authority or cursor mismatch at row " << index);
+                    return std::nullopt;
+                }
+            }
+            for (auto *member : packed_step.members)
+            {
+                if (!member->prepare(rows))
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Packed KV block or root admission refused before graph execution");
+                    return std::nullopt;
+                }
+                ++packed_step.prepared;
             }
         }
 
@@ -18902,37 +18812,11 @@ namespace llaminar2
         // Execute forward pass
         bool success = executeForward(input, output);
 
-        // R25 N1: pooled step publication. Only a completely successful
-        // forward advances next→current for EVERY layer (row-count check);
-        // any failure or missing layer cancels every not-yet-visible
-        // publication, so layers never disagree or lose history.
-        if (success && !pooled_step_guards_.empty())
+        if (success && !packed_step.ready())
         {
-            // Grouped: advance EVERY member or cancel ALL (all-or-none).
-            for (auto &guard : pooled_step_guards_)
-            {
-                if (!guard.completeAndAdvance())
-                {
-                    LOG_ERROR(
-                        "[DeviceGraphOrchestrator] Pooled grouped forward succeeded but a "
-                        "step publication is incomplete; cancelling every step");
-                    success = false;
-                    break;
-                }
-            }
+            LOG_ERROR("[DeviceGraphOrchestrator] Packed KV graph left an incomplete layer; no request was published");
+            success = false;
         }
-        if (success && pooled_step_guard_)
-        {
-            if (!pooled_step_guard_.completeAndAdvance())
-            {
-                LOG_ERROR(
-                    "[DeviceGraphOrchestrator] Pooled forward succeeded but the "
-                    "step publication is incomplete; cancelling the step");
-                success = false;
-            }
-        }
-        pooled_step_guard_ = PooledKVDecodeBinding::StepGuard{};
-        pooled_step_guards_.clear();
 
         std::string overlay_finish_error;
         if (!overlay_graph_scope.finish(
@@ -18945,6 +18829,7 @@ namespace llaminar2
             return std::nullopt;
         }
 
+        if (success) packed_step.commit();
         if (!success)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] forward() execution failed");
@@ -61986,7 +61871,7 @@ namespace llaminar2
         // Rows address arbitrary slots: positions are presented in row order
         // for this transaction and written back to each slot afterwards. In
         // POOLED serving the publication row count is the single authority:
-        // state_.positions is seated from each member's nextPosition() (the
+        // state_.positions is seated from each member's position() (the
         // graph-time pooled checks compare against exactly this), and the host
         // mirror is refreshed FROM the publication after the forward.
         state_.positions.assign(rows.size(), 0);
@@ -61994,9 +61879,9 @@ namespace llaminar2
         for (size_t row = 0; row < rows.size(); ++row)
         {
             if (pooled_group_serving)
-                state_.positions[row] = pooled_kv_binding_group_[row]->nextPosition();
+                state_.positions[row] = pooled_kv_binding_group_[row]->position();
             else if (pooled_single_serving)
-                state_.positions[row] = pooled_kv_binding_->nextPosition();
+                state_.positions[row] = pooled_kv_binding_->position();
             else
                 state_.positions[row] =
                     serving_slot_positions_[static_cast<size_t>(slots[row])];
@@ -62017,10 +61902,10 @@ namespace llaminar2
             {
                 if (pooled_group_serving)
                     serving_slot_positions_[static_cast<size_t>(slots[row])] =
-                        pooled_kv_binding_group_[row]->nextPosition();
+                        pooled_kv_binding_group_[row]->position();
                 else if (pooled_single_serving)
                     serving_slot_positions_[static_cast<size_t>(slots[row])] =
-                        pooled_kv_binding_->nextPosition();
+                        pooled_kv_binding_->position();
                 else
                     serving_slot_positions_[static_cast<size_t>(slots[row])] +=
                         static_cast<int>(rows[row].size());

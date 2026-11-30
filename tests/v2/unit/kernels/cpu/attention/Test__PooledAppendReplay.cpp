@@ -2,18 +2,11 @@
  * @file Test__PooledAppendReplay.cpp
  * @brief Recorded pooled append+decode replay through the PRODUCTION stage path.
  *
- * The recording (`pooled_append_decode_v1.txt`) was captured from the real
- * `PooledKVAppendStage` + `PooledKVDecodeBinding` implementation: a 1-layer
- * request with page_tokens=4 appends 6 rows (3 prefill-shaped + decode rows)
- * through `prepareStep`/`execute`/`completeAndAdvance`, recording the exact
- * K/V row bit patterns and each step's published page bytes (full pages shared
- * verbatim; partial tails COW-extended; the page split at rows 4→5).
- *
- * This test replays that recording through the same production implementation
- * and byte-compares every published page against the recorded expectation. It
- * is a RECORDED replay, not a constructed contract: the inputs and expected
- * bytes come from the fixture, and any divergence between the production path
- * today and the frozen recording fails.
+ * The recording (`pooled_append_decode_v1.txt`) contains six exact projected
+ * K/V rows and the resulting logical page bytes after each append. Replay
+ * those inputs through the current packed append stage and root transaction,
+ * comparing layer slices byte-for-byte without requiring the original layout
+ * or copy policy.
  *
  * Recording provenance: captured on aarch64 (Apple Silicon VM container),
  * g++-14, production `llaminar2_core` at revision R26 (N1/N2). The K/V rows
@@ -22,7 +15,7 @@
  * never reconstructed.
  */
 #include "execution/compute_stages/stages/PooledKVAppendStage.h"
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "v2/tensors/Tensors.h"
 #include "v2/tensors/TensorFactory.h"
 #include "v2/utils/MPIContext.h"
@@ -151,8 +144,10 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
         static_cast<std::size_t>(trace.page_tokens) * 2 * trace.heads *
             trace.dimension * sizeof(float), 2, 8};
     const CPUFP32PagedKVTableGeometry table_geometry{4, 8, 4, trace.page_tokens, 8};
-    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
+    const auto placement = CPUStoragePlacement::local();
+    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device, placement) +
+        CPUFP32PagedKVTable::physicalBytes(table_geometry, device, placement) +
+        PooledKVBlockForward::physicalBytes(1, device, placement);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
         PhysicalMemoryOwner::KVCache, bytes);
@@ -164,13 +159,11 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
     MPIContext mpi{0, 1, MPI_COMM_WORLD};
     TensorFactory factory(mpi);
     const size_t width = static_cast<size_t>(trace.kv_heads * trace.dimension);
-    PooledKVDecodeBinding binding(pool.get(), table.get(), /*request_id=*/5,
-        /*slot=*/0, trace.kv_heads, trace.dimension, trace.page_tokens,
-        /*layers=*/1, /*admitted_issuances=*/trace.total_rows,
-        // The frozen replay recording was captured on the COW path; the
-        // in-place tail is the production default but this fixture drives
-        // the recording's exact path.
-        /*persistent_tail=*/false);
+    const PhysicalPagePool::FrameLayer layer{0};
+    PooledKVBlockForward forward(*pool, *table, device, placement, 1,
+        /*slot=*/0, trace.kv_heads, trace.dimension);
+    forward.open(5);
+    ASSERT_EQ(trace.rows.size(), trace.steps.size());
 
     for (int step = 0; step < trace.total_rows; ++step)
     {
@@ -179,43 +172,33 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
         const auto &row = trace.rows[static_cast<std::size_t>(step)].values;
         std::memcpy(K->mutable_data(), row.data(), width * sizeof(float));
         std::memcpy(V->mutable_data(), row.data() + width, width * sizeof(float));
-        auto guard = binding.prepareStep(1);
-        ASSERT_TRUE(guard) << "step " << step << " admission refused";
-        auto *cell = binding.nextCell(0);
-        auto *prior = binding.priorFor(0);
+        ASSERT_TRUE(forward.prepare(1)) << "step " << step << " admission refused";
         PooledKVAppendStage::Params params;
         params.device_id = device;
         params.K = K.get();
         params.V = V.get();
-        params.pool = pool.get();
-        params.table = table.get();
-        params.ref_out = cell;
-        params.prior = prior;
-        params.grant = binding.stepGrant();
-        params.request_id = 5;
-        params.slot = 0;
+        params.forward = &forward;
         params.layer_idx = 0;
-        params.kv_heads = trace.kv_heads;
-        params.head_dim = trace.dimension;
-        params.page_tokens = trace.page_tokens;
         params.live_rows = 1;
         PooledKVAppendStage stage(params);
         ASSERT_TRUE(stage.execute(nullptr)) << "step " << step << " execute refused";
-        ASSERT_TRUE(cell->live()) << "step " << step << " cell not live";
-        ASSERT_TRUE(guard.completeAndAdvance()) << "step " << step << " advance refused";
-
-        // Byte-compare the CURRENT publication against the frozen recording.
-        // advanceStep moved the publication from the next cell into slot 0
-        // (the prior), so read the LIVE current cell here.
         const auto &expected = trace.steps[static_cast<std::size_t>(step)];
-        auto *current = binding.priorFor(0);
-        ASSERT_NE(current, nullptr);
-        const auto &current_view = current->snapshot.view();
+        ASSERT_TRUE(forward.consumeLayer(layer, [&](const CPUFP32PagedKVView &view) {
+            EXPECT_EQ(view.rows(), expected.rows);
+            return true;
+        }));
+        ASSERT_TRUE(forward.ready());
+        forward.commit();
+
+        ASSERT_TRUE(forward.publication().live());
+        const auto current_view = forward.publication().snapshot.view(layer);
         const auto current_pages = current_view.pageCount();
         ASSERT_EQ(current_pages, expected.pages.size()) << "current page count at step " << step;
         for (std::size_t p = 0; p < current_pages; ++p)
         {
-            const auto &got = current_view.pageAt(p).storage();
+            const auto &page = current_view.pageAt(p);
+            EXPECT_EQ(page.rows(), expected.pages[p].rows);
+            const auto got = page.storage(layer);
             const auto &want = expected.pages[p].bytes;
             ASSERT_EQ(got.size(), want.size() * sizeof(float))
                 << "page " << p << " byte count at step " << step;
@@ -223,5 +206,5 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
                 << "page " << p << " bytes diverge at step " << step;
         }
     }
-    EXPECT_EQ(binding.nextPosition(), trace.total_rows);
+    EXPECT_EQ(forward.position(), trace.total_rows);
 }

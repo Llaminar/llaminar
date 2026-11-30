@@ -6,12 +6,14 @@
  * (pooledAdmit replaces the ring restore; pooledDemote at retirement).
  */
 #include <gtest/gtest.h>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <span>
 
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/BlockHash.h"
 #include "execution/serving/ServingSession.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
@@ -47,24 +49,18 @@ struct SlotFixture
     TempDir dir;
     std::shared_ptr<PhysicalMemoryAuthority> authority;
     PagedKVPoolBudget budget;
-    PagedKVInstancePolicy policy{8, 2, 4, 4};
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
-    SlotFixture()
+    explicit SlotFixture(std::size_t seats)
     {
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
-        budget.frame_bytes = 64 * 1024;
+        budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float);
         budget.request_records = 24;
         budget.max_pages_per_request = 16;
         const auto device = DeviceId::cpu();
-        // The instance plan seats 12 issuances (banks/headroom from the
-        // request policy) with widened request records: the slot lifecycle
-        // holds the import grant + the demotion's atomic-truncate grant
-        // simultaneously (the composition's algebra, not the single-binding
-        // one).
-        const auto policy = PagedKVInstancePolicy{/*page_tokens=*/8,
-            /*bank_count=*/12 *12, /*readers_per_bank=*/4,
-            /*request_records=*/16};
+        // Materialize exactly the concurrently selectable slots.
+        const PagedKVInstancePolicy policy{8, 8, 4, 16,
+            PagedKVForwardWorkspacePlan{seats, 16, 1, 8}};
         const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget,
             policy, device);
         EXPECT_TRUE(plan.has_value()) << "slot fixture base plan refused";
@@ -94,10 +90,9 @@ struct TraceFixture
     TempDir dir;
     std::shared_ptr<PhysicalMemoryAuthority> authority;
     PagedKVPoolBudget budget;
-    PagedKVInstancePolicy policy{8, 12 * 12, 4, 64};
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
-    TraceFixture(std::size_t disk_cap = 1 << 20)
+    explicit TraceFixture(std::size_t disk_cap = 1 << 20, std::size_t seats = 4)
     {
         // The BOM frame cost is the REAL page frame (page_tokens x 2 x kv
         // heads x head_dim x 4); the budget must admit the planned geometry's
@@ -109,6 +104,7 @@ struct TraceFixture
         budget.request_records = 24;
         budget.max_pages_per_request = 16;
         const auto device = DeviceId::cpu();
+        const PagedKVInstancePolicy policy{8, 12, 4, 16, PagedKVForwardWorkspacePlan{seats, 16, 1, 8}};
         const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
         EXPECT_TRUE(plan.has_value());
         membership = plan->pool_geometry.frames + 4;
@@ -174,10 +170,8 @@ PagedKVArchive publishArchive(PagedKVInstance &inst, int rows, int seed = 1)
  * owner's lifecycle (no anonymous quota). */
 TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
 {
-    SlotFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, /*slots=*/2, /*kv_heads=*/1,
-        /*head_dim=*/8, /*layers=*/1, /*page_tokens=*/8,
-        /*admitted_issuances=*/12, /*readers_per_bank=*/4,
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, /*slots=*/2,
         std::nullopt, /*trust_domain=*/42, /*metadata_capacity=*/4,
         /*retention_capacity=*/8);
 
@@ -192,8 +186,8 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     // Publish a live publication into the slot binding (table-level import;
     // the same authority the DGO path uses — byte-exact seeded rows).
     auto source = publishArchive(*fx.instance, 12);
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
-    EXPECT_EQ(owner.bindingFor(0)->priorFor(0)->snapshot.view().rows(), 12);
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{source}, 0, 0));
+    EXPECT_EQ(owner.bindingFor(0)->position(), 12);
     // RETIREMENT demotes 1 of 2 pages (tail-first), releases the slot.
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
@@ -205,7 +199,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
         << error;
     EXPECT_EQ(restored, 11);
     EXPECT_TRUE(owner.bindingFor(1) != nullptr);
-    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 11);
+    EXPECT_EQ(owner.bindingFor(1)->position(), 11);
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     // Byte identity of the restored publication vs the original section.
     auto reexport = owner.bindingFor(1)->exportLayer(0);
@@ -226,15 +220,15 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
  * prompt is a different prefix (miss). */
 TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
 {
-    SlotFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3, 1, 8, 1, 8, 12, 4,
+    SlotFixture fx(3);
+    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 811, "24h", "tenant-a", prompt, restored, error)) << error;
     auto source = publishArchive(*fx.instance, 12);
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     // Same prompt, different key -> different namespace -> MISS.
     ASSERT_TRUE(owner.admitSlot(1, 812, "24h", "tenant-b", prompt, restored, error)) << error;
@@ -252,15 +246,15 @@ TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
  * refusal. */
 TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
 {
-    SlotFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 821, "24h", "k", prompt, restored, error)) << error;
     auto source = publishArchive(*fx.instance, 8); // Exactly one full page.
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({source}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{source}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
@@ -269,7 +263,7 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
         << error;
     EXPECT_EQ(restored, 7); // Full hit: the terminal row stays outstanding.
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    EXPECT_EQ(owner.bindingFor(1)->priorFor(0)->snapshot.view().rows(), 7);
+    EXPECT_EQ(owner.bindingFor(1)->position(), 7);
     // The restored publication is the first 7 rows of the exact section
     // (the 8th prompt row is re-computed by the terminal forward).
     auto reexport = owner.bindingFor(1)->exportLayer(0);
@@ -284,8 +278,8 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
  * is the outer layer's and remains). */
 TEST(PooledServingSlotOwner, CeilingRefusesAboveClass)
 {
-    SlotFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, 1, 1, 8, 1, 8, 12, 4,
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1,
         RetentionClass::InMemory, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7};
     std::string error;
@@ -473,8 +467,8 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
  * fresh (the record is idle metadata; no store content existed). */
 TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
 {
-    SlotFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
@@ -501,9 +495,9 @@ TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
  * the full-metadata gate) and the flow record count stays bounded. */
 TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
 {
-    SlotFixture fx;
+    SlotFixture fx(1);
     // Tiny metadata capacity (2) so the gate is exercised quickly.
-    PooledServingSlotOwner owner(*fx.instance, 1, 1, 8, 1, 8, 12, 4,
+    PooledServingSlotOwner owner(*fx.instance, 1,
         std::nullopt, 42, /*metadata_capacity=*/2, 8);
     std::string error;
     int restored = -1;
@@ -513,8 +507,7 @@ TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
         for (int j = 0; j < 8; ++j) prompt[j] = i * 8 + j + 1;
         ASSERT_TRUE(owner.admitSlot(0, 500 + i, "", "", prompt, restored, error))
             << "distinct prompt " << i << " must admit past the metadata cap: " << error;
-        ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
-            {publishArchive(*fx.instance, 8, i + 10)}, 0, 0));
+        ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 8, i + 10)}, 0, 0));
         ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
         EXPECT_TRUE(owner.flow().count() <= 2u) << "bounded metadata must stay bounded";
         owner.releaseSlot(0);
@@ -581,17 +574,17 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
     flow = std::make_unique<PooledKVPrefixFlow>(*fx.instance, 8, 16,
         std::nullopt, 42);
     const std::vector<int32_t> promptA{1, 3, 5, 7, 9, 11, 13, 15, 17, 2, 4, 6};
-    PooledKVDecodeBinding hit(&fx.instance->pool(), &fx.instance->table(),
-        902, 1, 1, 8, 8, 1, 12); // used by (1) restore and (2) re-demotion
+    auto &hit = fx.instance->forwardSeat(1);
+    hit.open(902); // used by (1) restore and (2) re-demotion
     // (1) record A: miss, publish 12 rows through a slot binding, demote
     // tail-first (deficit 1 of 2 pages -> head 8 stored + tail 4 stored).
     {
         auto rec = flow->admit(1, 100, "24h", "kA");
         ASSERT_TRUE(rec.has_value());
-        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
-            901, 0, 1, 8, 8, 1, 12);
+        auto &binding = fx.instance->forwardSeat(0);
+        binding.open(901);
         auto source = publishArchive(*fx.instance, 12, 5);
-        ASSERT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
         ASSERT_TRUE(flow->setLive(1, 100, false));
         auto demote = flow->demoteTail(1, 100, binding, 1);
         ASSERT_TRUE(demote.ok()) << demote.refusal;
@@ -602,7 +595,7 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
         // hit imports the tail before any dependent read) byte-exactly.
         std::string restore_refusal;
         ASSERT_TRUE(flow->restore(1, 100, hit, &restore_refusal)) << restore_refusal;
-        EXPECT_EQ(hit.priorFor(0)->snapshot.view().rows(), 12);
+        EXPECT_EQ(hit.position(), 12);
         EXPECT_EQ(flow->record(1, 100)->stored_rows, 0); // consumed by the hit
         // The hit REFRESHED the lifetime receipt (effective use): the record
         // remains and a re-demotion works after the restore.
@@ -624,16 +617,16 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
     {
         auto recC = flow->admit(3, 300, "", ""); // absent -> Default class
         ASSERT_TRUE(recC.has_value());
-        PooledKVDecodeBinding bindingC(&fx.instance->pool(), &fx.instance->table(),
-            904, 0, 1, 8, 8, 1, 12);
+        auto &bindingC = fx.instance->forwardSeat(2);
+        bindingC.open(904);
         auto sourceC = publishArchive(*fx.instance, 12, 9); // distinct content
-        ASSERT_TRUE(bindingC.attachStoredImport({sourceC}, 0, 0));
+        ASSERT_TRUE(bindingC.importPrefix(std::array{sourceC}, 0, 0));
         // LIVE demand: the record stays protected.
         ASSERT_TRUE(flow->setLive(3, 300, true));
-        PooledKVDecodeBinding bindingD(&fx.instance->pool(), &fx.instance->table(),
-            905, 0, 1, 8, 8, 1, 12);
+        auto &bindingD = fx.instance->forwardSeat(3);
+        bindingD.open(905);
         auto sourceD = publishArchive(*fx.instance, 12, 11); // distinct overflow content
-        ASSERT_TRUE(bindingD.attachStoredImport({sourceD}, 0, 0));
+        ASSERT_TRUE(bindingD.importPrefix(std::array{sourceD}, 0, 0));
         // Saturate the disk so a new demotion REALLY overflows.
         // (The exact overflow point is the store's quota; a demotion that
         // refuses with the quota diagnostic and a live lowest-class victim
@@ -659,12 +652,14 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
                            std::uint64_t request_id, int seed) {
         auto rec = flow.admit(ns, prefix, "", "");
         EXPECT_TRUE(rec.has_value());
-        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
-            request_id, 0, 1, 8, 8, 1, 12);
+        auto &binding = fx.instance->forwardSeat(0);
+        binding.open(request_id);
         auto source = publishArchive(*fx.instance, 12, seed);
-        EXPECT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        EXPECT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
         EXPECT_TRUE(flow.setLive(ns, prefix, false));
-        return flow.demoteTail(ns, prefix, binding, 1);
+        auto result = flow.demoteTail(ns, prefix, binding, 1);
+        binding.clear();
+        return result;
     };
     auto first = storePrefix(1, 100, 910, 1);
     ASSERT_TRUE(first.ok()) << first.refusal;
@@ -704,16 +699,15 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordIsRetriedNotSilentlyRetiredAndHea
     if (::geteuid() == 0)
         GTEST_SKIP() << "directory permissions are bypassed by root; the "
                         "failure-injection must run unprivileged";
-    TraceFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+    TraceFixture fx(1 << 20, 2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
     // A: miss -> live -> store (retire the request to disk).
     ASSERT_TRUE(owner.admitSlot(0, 201, "24h", "k", prompt, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
-        {publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
     // The R51 two-call window: remove directory WRITE so the restore's retires
@@ -753,15 +747,14 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
     if (::geteuid() == 0)
         GTEST_SKIP() << "directory permissions are bypassed by root; the "
                         "failure-injection must run unprivileged";
-    TraceFixture fx;
-    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+    TraceFixture fx(1 << 20, 2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
     ASSERT_TRUE(owner.admitSlot(0, 211, "24h", "k", prompt, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport(
-        {publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     std::error_code ec;
     std::filesystem::permissions(fx.dir.path,
@@ -798,8 +791,8 @@ TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
 TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
 {
     // Prompt-boundary storage: each 8-row prefix = ONE rounded extent.
-    TraceFixture fx(2 * 8192);
-    PooledServingSlotOwner owner(*fx.instance, 2, 1, 8, 1, 8, 12, 4,
+    TraceFixture fx(2 * 8192, 2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
         std::nullopt, 42, 4, 8);
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
@@ -814,10 +807,10 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     int restored = -1;
     // Fill the disk exactly: two retired prefixes (4 extents).
     ASSERT_TRUE(owner.admitSlot(0, 941, "24h", "ka", p1, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     ASSERT_TRUE(owner.admitSlot(1, 942, "24h", "kb", p2, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(1)->attachStoredImport({publishArchive(*fx.instance, 12, 2)}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2u * 8192u);
     // Protect BOTH stored records (live): the third demotion has NO cascade
@@ -827,7 +820,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
     const auto count_before = owner.flow().count();
     ASSERT_TRUE(owner.admitSlot(0, 943, "24h", "kc", p3, restored, error)) << error;
     EXPECT_EQ(owner.flow().count(), count_before + 1);
-    ASSERT_TRUE(owner.bindingFor(0)->attachStoredImport({publishArchive(*fx.instance, 12, 3)}, 0, 0));
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 3)}, 0, 0));
     EXPECT_FALSE(owner.demoteSlot(0, error));
     EXPECT_NE(error.find("store.put failed"), std::string::npos) << error;
     const auto *contentless = owner.flow().record(nsC, pfx3);
@@ -860,12 +853,14 @@ TEST(PooledServingSlotOwner, CascadeWithOnlyLiveRecordsRefusesIntact)
                            std::uint64_t request_id, int seed) {
         auto rec = flow.admit(ns, prefix, "", "");
         EXPECT_TRUE(rec.has_value());
-        PooledKVDecodeBinding binding(&fx.instance->pool(), &fx.instance->table(),
-            request_id, 0, 1, 8, 8, 1, 12);
+        auto &binding = fx.instance->forwardSeat(0);
+        binding.open(request_id);
         auto source = publishArchive(*fx.instance, 12, seed);
-        EXPECT_TRUE(binding.attachStoredImport({source}, 0, 0));
+        EXPECT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
         EXPECT_TRUE(flow.setLive(ns, prefix, false));
-        return flow.demoteTail(ns, prefix, binding, 1);
+        auto result = flow.demoteTail(ns, prefix, binding, 1);
+        binding.clear();
+        return result;
     };
     ASSERT_TRUE(storePrefix(1, 100, 920, 1).ok());
     ASSERT_TRUE(storePrefix(2, 200, 921, 2).ok());

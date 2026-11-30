@@ -295,7 +295,7 @@ void PooledKVBlockForward::clear() noexcept
 {
     cancel();
     if (current_.live()) table_.closeBorrowers(current_.snapshot);
-    current_ = PooledPublicationCell{};
+    current_ = Publication{};
     private_tail_grant_.reset();
     if (pending_prefix_use_)
     {
@@ -304,7 +304,20 @@ void PooledKVBlockForward::clear() noexcept
     }
     ancestor_ = {};
     position_ = 0;
-    request_ = 0;
+    if (std::exchange(request_, 0)) advanceCursorEpoch();
+}
+
+void PooledKVBlockForward::advanceCursorEpoch() noexcept
+{
+    if (cursor_epoch_ == std::numeric_limits<std::uint64_t>::max()) std::terminate();
+    ++cursor_epoch_;
+}
+
+std::optional<PagedKVArchive> PooledKVBlockForward::exportLayer(int layer) const
+{
+    if (layer < 0 || layer >= layerCount() || !current_.live()) return std::nullopt;
+    return PagedKVArchive::fromView(current_.snapshot.view(
+        PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
 
 void PooledKVBlockForward::install(CPUFP32PagedKVTable::Snapshot next, int rows)
@@ -383,6 +396,7 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
     }
     install(std::move(next), rows);
     private_tail_grant_ = std::move(grant);
+    advanceCursorEpoch();
     return true;
 }
 
@@ -431,6 +445,7 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     }
     install(replacement->commit(), static_cast<int>(first.rows));
     if (first.rows % block_) private_tail_grant_ = std::move(grant);
+    advanceCursorEpoch();
     return true;
 }
 } // namespace llaminar2

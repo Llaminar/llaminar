@@ -23,7 +23,7 @@
  * rule); storePrefix is meaningful only for fps ended (idle) requests.
  */
 #pragma once
-#include "execution/compute_stages/stages/PooledKVDecodeBinding.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/PagedKVDemotionExecutor.h"
 #include "execution/prefix_cache/RetentionIntentResolver.h"
 #include "execution/prefix_cache/RetentionOwner.h"
@@ -124,7 +124,7 @@ public:
      * head (RAM-side retirement at the call boundary).
      */
     PooledPrefixDemotionOutcome demoteTail(std::uint64_t namespace_id,
-        std::uint64_t prefix_id, PooledKVDecodeBinding &binding,
+        std::uint64_t prefix_id, PooledKVBlockForward &binding,
         std::size_t deficit_pages);
 
     /**
@@ -133,7 +133,7 @@ public:
      * the record untouched. @return The stored row count.
      */
     bool storeFullPrefix(std::uint64_t namespace_id,
-        std::uint64_t prefix_id, PooledKVDecodeBinding &binding,
+        std::uint64_t prefix_id, PooledKVBlockForward &binding,
         std::string *refusal = nullptr);
 
     /**
@@ -142,7 +142,7 @@ public:
      * @param binding Fresh destination binding (same pool/table authority).
      * @return True on success: every stamped head+tail extent reads back
      * through the store, concat-merges into one full per-layer section, and
-     * imports through attachStoredImport with the ROUTE's real
+     * imports into the packed block root with the route's real
      * trust/ancestry expectations (the authenticated attach enforces; a
      * tampered or wrong-domain extent refuses). The record's extents are
      * cleared only after the complete import succeeded. Then the demoted
@@ -152,7 +152,7 @@ public:
      * string — the return value stays true (the restore itself succeeded).
      */
     bool restore(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        PooledKVDecodeBinding &binding, std::string *refusal = nullptr);
+        PooledKVBlockForward &binding, std::string *refusal = nullptr);
 
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
@@ -186,7 +186,6 @@ private:
     /** @brief §8.4 ordinal clock: monotonic, caller-owned by the flow (no
      * wall clock; deterministic replay). */
     std::uint64_t ordinal() noexcept { return ++ordinal_; }
-    PooledKVDecodeBinding &requireBindingPtr(PooledKVDecodeBinding &binding);
     PagedKVInstance &instance_;
     RetentionOwner owner_;
     std::uint64_t ordinal_ = 0;

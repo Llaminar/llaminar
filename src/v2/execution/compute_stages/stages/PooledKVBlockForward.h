@@ -9,7 +9,7 @@
  * materialized once from PMA; neither a layer nor a token allocates scratch.
  */
 #pragma once
-#include "PooledKVAppendStage.h"
+#include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 
 namespace llaminar2
 {
@@ -137,8 +137,36 @@ public:
      */
     bool importPrefix(std::span<const PagedKVArchive> layers,
         std::uint64_t trust_domain, std::uint64_t ancestry);
+    /** @brief One authenticated root paired with its original retaining snapshot. */
+    struct Publication
+    {
+        PagedKVSnapshotRef ref;
+        CPUFP32PagedKVTable::Snapshot snapshot;
+        /** @return Whether this seat has a committed root. */
+        bool live() const noexcept { return ref.valid(); }
+    };
     /** @return The original live publication, empty before the first successful forward. */
-    const PooledPublicationCell &publication() const noexcept { return current_; }
+    const Publication &publication() const noexcept { return current_; }
+    /** @return One exact native layer for the retained tier, never in-flight data. */
+    std::optional<PagedKVArchive> exportLayer(int layer) const;
+    /** @return The original pool used for cross-seat graph admission. */
+    PhysicalPagePool *pool() const noexcept { return &pool_; }
+    /** @return The original publication authority. */
+    CPUFP32PagedKVTable *table() const noexcept { return &table_; }
+    /** @return The participant-local layer count sharing every logical block. */
+    int layerCount() const noexcept { return static_cast<int>(pool_.geometry().layers); }
+    /** @return Native local KV head count. */
+    int kvHeads() const noexcept { return heads_; }
+    /** @return Native coordinates per KV head. */
+    int headDim() const noexcept { return dimension_; }
+    /** @return Native tokens per packed block. */
+    int pageTokens() const noexcept { return block_; }
+    /** @return Current request identity, or zero for an idle admitted seat. */
+    std::uint64_t requestId() const noexcept { return request_; }
+    /** @return Stable admitted serving seat identity (not a publication bank). */
+    int slot() const noexcept { return slot_; }
+    /** @return Monotonic generation of out-of-forward cursor changes, including seat reuse. */
+    std::uint64_t cursorEpoch() const noexcept { return cursor_epoch_; }
     /** @return Absolute next append position from the committed root. */
     int position() const noexcept { return position_; }
     /** @return Exact source publication of a resident attachment, not a hash or a layer-list. */
@@ -157,6 +185,8 @@ private:
     /** @brief Attach complete existing chunks, copying at most one clipped private block. */
     bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
         PagedKVSnapshotRef ancestor);
+    /** @brief Notify graph cursor consumers of an out-of-forward positional change. */
+    void advanceCursorEpoch() noexcept;
     /** @brief Publish the complete root and retire the old admission frontier. */
     void install(CPUFP32PagedKVTable::Snapshot next, int rows);
     /** @brief Retire every plan and transient grant in dependency order. */
@@ -171,7 +201,8 @@ private:
     AlignedVector<std::byte> write_storage_, borrow_storage_;
     WriteCell *cells_ = nullptr;
     PhysicalPagePool::StagedLayer *borrows_ = nullptr;
-    PooledPublicationCell current_;
+    Publication current_;
+    std::uint64_t cursor_epoch_ = 0;
     PagedKVSnapshotRef ancestor_;
     std::optional<EffectiveUseLease> pending_prefix_use_; ///< Retires at the first committed consumer or abandonment.
     std::optional<PhysicalPagePool::Grant> private_tail_grant_;

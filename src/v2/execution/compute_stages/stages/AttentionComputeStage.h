@@ -14,8 +14,6 @@
 #include "../IWorkspaceConsumerStage.h"
 #include "../StageParamsBase.h"
 #include "kernels/IKVCache.h"
-#include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
-#include "kernels/PagedKVSnapshotRef.h"
 #include "../../../kernels/attention/AttentionExecutionPolicy.h"
 #include "../../../memory/BufferId.h"
 
@@ -28,6 +26,7 @@ namespace llaminar2
 {
     // Forward declarations
     class ITensorAttention;
+    class PooledKVBlockForward;
     class TurboQuantContext;
 
     /**
@@ -107,65 +106,9 @@ namespace llaminar2
             IKVCache *kv_cache = nullptr;
             int layer_idx = -1;
 
-            /**
-             * @brief P2 pooled consumption: the owning pooled table and the EXACT
-             * typed reference of this request's pooled publication.
-             *
-             * When @p pooled_table is non-null, the CPU decode path resolves
-             * @p pooled_ref (authority identity + MONOTONIC publication
-             * version; never a bank index) against the table and computes
-             * through the production pooled kernel — no contiguous adapter, no
-             * full-history gather, and never another bank's or a superseded
-             * version's history. The reference maps the REQUEST identity; the
-             * table performs the authentication (J3).
-             *
-             * NOTE (effective use): this resolve/borrow path does NOT yet mint
-             * an effective-use lease. When the production caller lands, the
-             * attachment must record effective use (design §8.2) through
-             * touchEffectiveUse; until then no lease claim is made and the
-             * comment is not a claim of one.
-             */
-            CPUFP32PagedKVTable *pooled_table = nullptr; ///< Owning pooled table.
-            /**
-             * @brief Exact typed publication reference (J3) for direct stage tests.
-             *
-             * A production caller instead supplies @p pooled_ref_cell: the
-             * pooled append stage writes the ref into a caller-owned cell
-             * during graph execution, and this stage reads that cell at
-             * execute time (a fixed value in Params would be stale because the
-             * publication only exists after the append ran).
-             */
-            PagedKVSnapshotRef pooled_ref;
-            /**
-             * @brief Caller-owned cell holding the CURRENT pooled publication ref.
-             *
-             * When non-null it takes precedence over @p pooled_ref and is read
-             * at execute time. The cell lives as long as the graph family
-             * (per request, per layer) and is written only by the owning
-             * pooled append stage; a refused resolve still fails closed.
-             */
-            const PagedKVSnapshotRef *pooled_ref_cell = nullptr;
-            /**
-             * @brief Per-request pooled ref cells for a GROUPED decode.
-             *
-             * When @p pooled_table is non-null and @p pooled_ref_cells is
-             * non-empty (size == @p batch_size), this stage consumes N pooled
-             * publications in ONE grouped pooled kernel invocation — one ref
-             * per decode row, never a stage-level row-replay loop. Each cell
-             * is a DISTINCT request's current publication; duplicate cells or
-             * a cell also named by @p pooled_ref_cell are refused during
-             * execution.
-             */
-            std::vector<const PagedKVSnapshotRef *> pooled_ref_cells;
-            /**
-             * @brief Derive the decode position from the pooled publication rows.
-             *
-             * The pooled runner's host position counter is not the authority:
-             * the publication's row count is. When set, the stage computes
-             * position_offset = live rows - 1 at execute (single-row decode),
-             * so a pooled decode at row N never depends on a host cursor.
-             */
-            bool pooled_position_from_publication = false;
+            /** @brief Original staged CPU block transactions, in compact query-row order. */
+            std::vector<PooledKVBlockForward *> pooled_forwards;
+            int pooled_layer = -1; ///< Named layer written by the preceding packed append node(s).
 
             /**
              * @brief Device-owned logical query width for a scalar GPU graph.
@@ -197,6 +140,8 @@ namespace llaminar2
         };
 
         explicit AttentionComputeStage(Params params);
+        /** @brief Release setup-owned transient native attention operands. */
+        ~AttentionComputeStage() override;
 
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
 
@@ -320,6 +265,10 @@ namespace llaminar2
         TensorType nativePrefillKVFormat() const;
 
         Params params_;
+        struct PooledOperands;
+        std::unique_ptr<PooledOperands> pooled_operands_; ///< Fixed graph-local grouped operand cells.
+        /** @brief Consume the exact pre-admitted CPU layer without entering ring dispatch. */
+        bool executePooled();
 
         /** @return The one physical read policy used by execution and diagnostics. */
         IKVCache::DeviceReadStorageKind deviceCacheReadKind() const;
