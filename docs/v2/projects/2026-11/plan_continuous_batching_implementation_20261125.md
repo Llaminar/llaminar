@@ -345,8 +345,9 @@ track. Unavailable native hardware is explicitly unqualified.
 2. The landed CPU-only packed Q16_1 exception. At 4e2a7aee8 the resident
    packed pool and disk-off in-pool retain/reattach (format- and
    stride-preserving) are wired. Disk archive export, import and restore are
-   required (P3) but absent. A distinct RAM retained tier is required but not
-   yet implemented. The implementer reports byte parity with the ring as
+   required (P3) but absent. On CPU the resident pool is the RAM tier, so no
+   separate retained RAM tier exists or is planned (design §4.4). The
+   implementer reports byte parity with the ring as
    focused AVX-512 Integration diagnostics at 781449d14. None of this is
    qualified.
 3. FP16 next: page geometry, view, append, CPU native16 attention, archive
@@ -378,7 +379,8 @@ boundaries and deduplicated nonresident import. Define typed portable archive
 sections; reject incompatible format/numerical provenance before payload access.
 Archives carry the instance codec's native bytes. FP32, FP16 and the CPU-only
 Q16_1 exception require archive sections, disk put/import and prefix attach. A
-CPU-only Q16_1 instance uses its RAM pool and disk tier like any other codec.
+CPU-only Q16_1 instance uses its RAM pool, which is its resident tier, and the
+disk tier like any other codec.
 At 4e2a7aee8 only FP32 has disk archive export/import. Q16_1 has disk-off
 in-pool RAM retain/reattach only, and FP16 has no pooled route yet. The missing
 routes are required but not yet implemented, and all remain unqualified.
