@@ -16,7 +16,8 @@ capability, a numerical size/default table, or a gate bypass.
 **Amendment, 2026-11-26 (owner-requested).** §8.4 adds client retention intent
 through the existing standard request fields only, and the tier ordering that
 intent selects. It amends §§4.3 and 14. It is a documented contract, not an
-implemented capability, a new public option table or a numeric default.
+implemented capability or a numeric default. Its operator ceiling was later
+installed as `--paged-kv-retention-ceiling` (§4.3).
 
 **Amendment, 2026-11-30 (owner-decided).** §7.1 fixes the KV codec policy
 across tiers: one immutable native codec per instance that is never
@@ -246,7 +247,7 @@ normalised.
 
 | Intent | Supported meaning |
 |---|---|
-| Resident GPU pool | `auto` or explicit byte cap; permit per-device caps using actual participant identities |
+| Resident GPU pool | `auto` or explicit byte cap; permit per-device caps using actual participant identities. The installed controls currently apply to the single-CPU-participant pool only; GPU and per-device caps are target behaviour |
 | Host retained tier | `off`, `auto` or explicit cap; bounded per real host/NUMA ownership, not duplicated per rank |
 | Disk tier | `off` or enabled with an explicit finite capacity and configured directory |
 | UMA placement | Canonical observed physical-memory-domain identity; automatic omission of a redundant retained RAM tier |

@@ -94,8 +94,13 @@ TTFT / active-decode tail latency before selecting defaults. Controls stay
 16/16 vs 16/64 (page/chunk); the 2,048 point is a separate comparison.
 No new execution mode. P0 must map the
 existing canonical configuration into the new typed intents and explicitly
-resolve any proposed default change. Do not invent a new public option table or
-silently reinterpret a prefix-only VRAM cap as the entire live KV pool cap.
+resolve any proposed default change. The typed intents have installed
+`--serving-*` and `--paged-kv-*` CLI/YAML spellings, added deliberately for
+tuning and A/B comparison (design §4.3). Do not add further option tables
+outside that canonical parser, and do not silently reinterpret a prefix-only
+VRAM cap as the entire live KV pool cap. How the existing `--prefix-cache-*`
+budgets relate to the `--paged-kv-*` controls, and when the replaced names
+retire, is an open P0 item (design §4.3).
 These implementation details do not reopen the selected architectural direction.
 
 The pressure guarantee is precise: admitted physical ownership is never
