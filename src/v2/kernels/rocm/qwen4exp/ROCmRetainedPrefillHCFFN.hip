@@ -1723,10 +1723,13 @@ namespace
                             mixed_acc[r][0] * 0.25f, mixed_acc[r][1] * 0.25f,
                             mixed_acc[r][2] * 0.25f, mixed_acc[r][3] * 0.25f);
                         const std::size_t out_base = static_cast<std::size_t>(gr) * uH;
-                        using f32x4 = float __attribute__((ext_vector_type(4)));
-                        __builtin_nontemporal_store(
-                            f32x4{mv.x, mv.y, mv.z, mv.w},
-                            reinterpret_cast<f32x4 *>(inv.hc_mixed_out + out_base + gc_h));
+                        if (inv.router_weights.encoding != WeightEncoding::NativeQuantised)
+                        {
+                            using f32x4 = float __attribute__((ext_vector_type(4)));
+                            __builtin_nontemporal_store(
+                                f32x4{mv.x, mv.y, mv.z, mv.w},
+                                reinterpret_cast<f32x4 *>(inv.hc_mixed_out + out_base + gc_h));
+                        }
                         auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + out_base);
                         float *sc_out = mixed_scales + (out_base >> 5);
                         std::int32_t *sm_out = mixed_sums + (out_base >> 5);
@@ -2848,17 +2851,20 @@ namespace
         }
         else if constexpr (CB == 7)
         {
+            // Keep p0 (bytes 0..15) and qh (bytes 16..19) L1-cached: they share the same 64B cache line,
+            // so slc (NT) on p0 evicts the line before qh reads the final 4 bytes (doubling HBM/L2 payload fetches!).
             const uint8_t *p = payload + lin * 20u;
-            raw.p0 = NT ? loadGlobalU4NT(p) : loadGlobalU4(p);
-            raw.qh = NT ? loadGlobalU32NT(p + 16u) : loadGlobalU32(p + 16u);
+            raw.p0 = loadGlobalU4(p);
+            raw.qh = loadGlobalU32(p + 16u);
             raw.sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
             raw.mn = NT ? loadGlobalU16NT(mins + lin) : loadGlobalU16(mins + lin);
         }
         else if constexpr (CB == 19)
         {
+            // Keep p0 (bytes 0..15) and p1 (bytes 16..31) L1-cached so p1 hits L1 from p0's 64B cache line.
             const uint8_t *p = payload + lin * 32u;
-            raw.p0 = NT ? loadGlobalU4NT(p) : loadGlobalU4(p);
-            raw.p1 = NT ? loadGlobalU4NT(p + 16u) : loadGlobalU4(p + 16u);
+            raw.p0 = loadGlobalU4(p);
+            raw.p1 = loadGlobalU4(p + 16u);
             raw.sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
         }
     }
@@ -3776,8 +3782,8 @@ namespace
         const int N = inv.hidden;
         const int K = inv.routed_intermediate;
         const int bpr = K >> 5;
-        // Dynamic col chunking: 1280 cols/work-item on large C1 (5x fewer sA stages/atomics), 256 on C2!
-        const int kDownChunkCols = (num_tiles >= 400) ? (kThreads * 5) : kThreads;
+        // Dynamic col chunking: 512 cols/work-item on large C1 (better load-balance & L1 reuse), 256 on C2!
+        const int kDownChunkCols = (num_tiles >= 400) ? (kThreads * 2) : kThreads;
         const int n_col_chunks = (N + kDownChunkCols - 1) / kDownChunkCols;
         const int total_work = num_tiles * n_col_chunks;
 
