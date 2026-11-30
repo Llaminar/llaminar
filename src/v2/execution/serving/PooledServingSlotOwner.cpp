@@ -28,8 +28,42 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
         throw std::invalid_argument("Pooled serving requires its original instance's complete admitted seats");
     identities_.resize(static_cast<std::size_t>(slots_));
     prompt_rows_.resize(static_cast<std::size_t>(slots_));
+    flow_owned_.assign(static_cast<std::size_t>(slots_), false);
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, ceiling, trust_domain_);
+}
+
+PooledKVBlockForward *PooledServingSlotOwner::livePeer(int slot,
+    std::uint64_t ns, std::uint64_t prefix, std::size_t needed) noexcept
+{
+    for (int s = 0; s < slots_; ++s)
+    {
+        if (s == slot) continue;
+        if (identities_[static_cast<std::size_t>(s)] != std::make_pair(ns, prefix))
+            continue;
+        auto *peer = bindingFor(s);
+        if (peer && peer->position() >= static_cast<int>(needed))
+            return peer;
+    }
+    return nullptr;
+}
+
+bool PooledServingSlotOwner::finishSharedAdmission(int slot,
+    std::uint64_t ns, std::uint64_t prefix, const std::vector<int32_t> &prompt,
+    int restored_rows, PooledServingObservation *observation)
+{
+    identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
+    prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
+    flow_owned_[static_cast<std::size_t>(slot)] = false;
+    if (observation)
+    {
+        observation->hit = true;
+        observation->restored_rows = restored_rows;
+        observation->matched_blocks =
+            (restored_rows + page_tokens_ - 1) / page_tokens_;
+        observation->source_tier = "ram";
+    }
+    return true;
 }
 
 PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
@@ -82,6 +116,30 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     // HIT: a record with store-resident extents restores into the fresh
     // binding (route trust/ancestry enforced by the authenticated attach).
     const auto *rec = flow_->record(ns, prefix);
+    // D1: a RETIRED identical prefix is first served from immutable backing
+    // (no store read), and an identical LIVE prefix is shared directly:
+    // both adopt the same full frames and a private clipped/divergent tail.
+    const auto prefix_rows = prompt.size() - 1; // Terminal prompt row stays outstanding.
+    if (prefix_rows > 0)
+    {
+        // D1: an overlapping request with the SAME prompt shares the live
+        // immutable prefix. Exact identity (trust + namespace + content hash)
+        // plus the live seat's position prove compatible ancestry before the
+        // attachment; whole blocks keep their original frame IDs and only a
+        // clipped boundary block is private. Final reader control comes from
+        // the retained snapshot refs: the frames return when the last holder
+        // (peer, co-holder or any retained reader) retires.
+        if (auto *peer = livePeer(slot, ns, prefix, prefix_rows))
+        {
+            if (binding->attachPrefix(*peer, static_cast<int>(prefix_rows)))
+            {
+                pending.binding = nullptr; // The seat keeps the shared root.
+                restored_tokens = static_cast<int>(prefix_rows);
+                return finishSharedAdmission(slot, ns, prefix, prompt,
+                    static_cast<int>(prefix_rows), observation);
+            }
+        }
+    }
     // A content-LESS record (a demotion/admission that failed before any
     // store write) is never a hit and must not block the fresh admission —
     // retire the empty record so the same prefix re-admits (the zombie class
@@ -142,6 +200,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         }
         identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
         prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
+        flow_owned_[static_cast<std::size_t>(slot)] = true;
         pending.binding = nullptr;
         if (observation)
         {
@@ -172,6 +231,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     }
     identities_[static_cast<std::size_t>(slot)] = {ns, prefix};
     prompt_rows_[static_cast<std::size_t>(slot)] = static_cast<int>(prompt.size());
+    flow_owned_[static_cast<std::size_t>(slot)] = true;
     pending.binding = nullptr;
     if (observation)
     {
@@ -221,6 +281,15 @@ bool PooledServingSlotOwner::demoteSlot(int slot, std::string &error)
         releaseSlot(slot);
         return true;
     }
+    // A shared co-holder never owns the mutable flow record: its prompt
+    // boundary is already preserved by the record-owning peer (or by a later
+    // demotion of the same identity), so it truncates its private suffix and
+    // drops only its own immutable references. No disk write, no record touch.
+    if (!flow_owned_[static_cast<std::size_t>(slot)])
+    {
+        releaseSlot(slot);
+        return true;
+    }
     // Tail-first deficit: demote every page except the final resident one
     // (the R49 tail-first semantics at the serving boundary). A SINGLE-page
     // prefix is stored WHOLE (storeFullPrefix — head-only store-resident
@@ -265,12 +334,14 @@ void PooledServingSlotOwner::releaseSlot(int slot)
         return;
     // A released slot's request has retired: its pooled record becomes IDLE
     // metadata (live-cold protection applies only while A REQUEST is in
-    // flight; a released request can never alias later admissions).
+    // flight; a released request can never alias later admissions). A shared
+    // co-holder owns no record and must never flip the peer's live flag.
     const auto [ns, prefix] = identities_[static_cast<std::size_t>(slot)];
-    if (ns != 0 || prefix != 0)
+    if (flow_owned_[static_cast<std::size_t>(slot)] && (ns != 0 || prefix != 0))
         (void)flow_->setLive(ns, prefix, false);
     instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_rows_[static_cast<std::size_t>(slot)] = 0;
+    flow_owned_[static_cast<std::size_t>(slot)] = false;
 }
 } // namespace llaminar2

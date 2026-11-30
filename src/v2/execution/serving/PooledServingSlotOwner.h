@@ -126,6 +126,19 @@ private:
      * under the prompt's identity. */
     std::vector<int> prompt_rows_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> identities_;
+    /** @brief True for slots admitted through the flow (disk/record path). A
+     * co-holder of an identical live prefix never touches the mutable flow
+     * record — its retirement releases only its own immutable references, so
+     * it can never flip another live request's record to idle. */
+    std::vector<bool> flow_owned_;
+    /** @return A live co-holding seat of the identical prefix with enough rows, or nullptr. */
+    PooledKVBlockForward *livePeer(int slot, std::uint64_t ns, std::uint64_t prefix,
+        std::size_t needed) noexcept;
+    /** @brief Complete a shared-(RAM) admission on @p slot. */
+    bool finishSharedAdmission(int slot, std::uint64_t ns, std::uint64_t prefix,
+        const std::vector<int32_t> &prompt, int restored_rows,
+        PooledServingObservation *observation);
+
     std::unique_ptr<PooledKVPrefixFlow> flow_;
 };
 } // namespace llaminar2

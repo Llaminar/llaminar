@@ -51,6 +51,7 @@ struct SlotFixture
     PagedKVPoolBudget budget;
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
+    std::size_t pool_frames = 0;
     explicit SlotFixture(std::size_t seats)
     {
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
@@ -64,6 +65,7 @@ struct SlotFixture
         const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget,
             policy, device);
         EXPECT_TRUE(plan.has_value()) << "slot fixture base plan refused";
+        pool_frames = plan->pool_geometry.frames;
         membership = plan->pool_geometry.frames + 4;
         PhysicalMemoryPlanBuilder builder0;
         builder0.add({.world_rank=0, .device=device,
@@ -215,6 +217,129 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
     EXPECT_NE(error.find("prompt boundary"), std::string::npos) << error;
 }
 
+/** @test D1 content sharing: an overlapping request with the SAME prompt
+ * attaches the live immutable prefix (same full-frame IDs, one private
+ * clipped block), keeps its own divergence private, and the original frames
+ * return only after the final holder retires. A shared co-holder retirement
+ * writes NO disk record and NEVER flips the peer's flow record. */
+TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls)
+{
+    SlotFixture fx(3);
+    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3,
+        std::nullopt, 42, 8, 8);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    std::string error;
+    int restored = -1;
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(0, 401, "24h", "k", prompt, restored, error, &seen))
+        << error;
+    EXPECT_FALSE(seen.hit);
+    auto *first = owner.bindingFor(0);
+    ASSERT_NE(first, nullptr);
+    const auto source = publishArchive(*fx.instance, static_cast<int>(prompt.size()));
+    ASSERT_TRUE(first->importPrefix(std::array{source}, 0, 0));
+    EXPECT_EQ(first->position(), 12);
+    // Concurrent identical prompt: attach from the LIVE prefix.
+    restored = -1;
+    seen = {};
+    ASSERT_TRUE(owner.admitSlot(1, 402, "24h", "k", prompt, restored, error, &seen))
+        << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.restored_rows, 11);
+    EXPECT_EQ(seen.matched_blocks, 2);
+    EXPECT_EQ(seen.source_tier, "ram");
+    auto *second = owner.bindingFor(1);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->position(), 11);
+    const auto shared_block = first->publication().snapshot.pageAt(0)->frameIdentity();
+    const auto first_tail = first->publication().snapshot.pageAt(1)->frameIdentity();
+    EXPECT_EQ(second->publication().snapshot.pageAt(0)->frameIdentity(), shared_block);
+    EXPECT_NE(second->publication().snapshot.pageAt(1)->frameIdentity(), first_tail);
+    EXPECT_EQ(second->publication().snapshot.pageAt(1)->rows(), 3);
+    // No disk write happened for the shared admission itself.
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+
+    // Private divergence: the co-holder extends only its own clipped block.
+    std::array<float, 40> keys{}, values{};
+    for (std::size_t i = 0; i < keys.size(); ++i) keys[i] = static_cast<float>(i);
+    ASSERT_TRUE(second->prepare(5));
+    second->writeLayer({0}, keys, values);
+    // The staged view spans the shared prefix plus the private suffix: the
+    // first appended row is exactly key 11 (the original tail produced by
+    // the source prefix, then the extension's first row).
+    ASSERT_TRUE(second->consumeLayer({0}, [](const auto &view) {
+        return view.rows() == 16 && view.key(11, 0)[0] == 0.0f;
+    }));
+    second->commit();
+    EXPECT_EQ(second->position(), 16);
+    EXPECT_EQ(second->publication().snapshot.pageAt(0)->frameIdentity(), shared_block);
+
+    // Final reader control: the original slot retires while the co-holder
+    // still references the shared block; the frames stay and are readable.
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_TRUE(owner.bindingFor(0) == nullptr);
+    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    ASSERT_TRUE(owner.bindingFor(1) != nullptr);
+    EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.pageAt(0)->frameIdentity(),
+        shared_block);
+    auto reader = fx.instance->table().resolveSnapshotRef(
+        owner.bindingFor(1)->publication().ref);
+    ASSERT_TRUE(reader);
+    EXPECT_EQ(reader->pageAt(0)->frameIdentity(), shared_block);
+
+    // Co-holder retirement: truncate its private suffix only, NO flow
+    // record touch (the peer's stored record stays idle and intact), then
+    // the shared frames return.
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    reader.reset();
+    // Final reader retirement: after the last holder clears, the full
+    // per-request frame budget is free again (16 >= the peak in use), even
+    // though the retention record and its disk extent still exist.
+    auto final_grant = fx.instance->pool().tryAdmit(16);
+    EXPECT_TRUE(final_grant);
+}
+
+/** @test D1: a co-holder release (cancellation) neither stores nor flips the
+ * peer's live record; the peer continues and later demotes normally. */
+TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
+{
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42, 4, 8);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 411, "24h", "k", prompt, restored, error)) << error;
+    auto *first = owner.bindingFor(0);
+    ASSERT_TRUE(first->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
+    ASSERT_TRUE(owner.admitSlot(1, 412, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_EQ(restored, 11);
+    // Cancellation of the co-holder first: slot 0's live record stays intact
+    // and a THIRD identical request still shares the live prefix (the record
+    // was never flipped idle by the co-holder).
+    owner.releaseSlot(1);
+    restored = -1;
+    error.clear();
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(1, 413, "24h", "k", prompt, restored, error, &seen))
+        << error;
+    EXPECT_EQ(restored, 11);
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "ram");
+    EXPECT_TRUE(owner.bindingFor(0) != nullptr);
+    EXPECT_TRUE(owner.bindingFor(1) != nullptr);
+    // Complete the terminal prompt row on the shared slot so its prompt
+    // boundary is representable, then retire both (the owning record stores).
+    auto *third = owner.bindingFor(1);
+    ASSERT_TRUE(third->prepare(1));
+    std::array<float, 8> terminal_k{}, terminal_v{};
+    third->writeLayer({0}, terminal_k, terminal_v);
+    ASSERT_TRUE(third->consumeLayer({0}, [](const auto &view) { return view.rows() == 12; }));
+    third->commit();
+    EXPECT_EQ(third->position(), 12);
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+}
 /** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is
  * a DIFFERENT namespace (no cross-key hit); the same key with a DIFFERENT
  * prompt is a different prefix (miss). */
