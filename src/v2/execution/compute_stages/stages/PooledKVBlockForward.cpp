@@ -117,6 +117,7 @@ bool PooledKVBlockForward::prepare(int rows)
         update_ = table_.tryBeginUpdate(suffix);
         if (!update_) return false;
         const auto fresh = suffix - static_cast<std::size_t>(extend);
+        staged_work_.fresh_frames = fresh;
         if (fresh)
         {
             fresh_grant_ = pool_.tryAdmit(fresh);
@@ -181,12 +182,17 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
         auto &cell = cells_[i];
         auto &write = *cell.plan;
         if (i == 0 && copied_tail_)
-            write.copyLayerNext(layer, copied_tail_->storage(layer));
+        {
+            const auto prefix = copied_tail_->storage(layer);
+            write.copyLayerNext(layer, prefix);
+            staged_work_.copied_prefix_bytes += prefix.size();
+        }
         for (int j = 0; j < cell.fresh_rows; ++j, ++row)
         {
             write.copyLayerNext(layer, std::as_bytes(keys.subspan(row * row_width_, row_width_)));
             write.copyLayerNext(layer, std::as_bytes(values.subspan(row * row_width_, row_width_)));
         }
+        staged_work_.projection_bytes += 2 * row_width_ * sizeof(float) * cell.fresh_rows;
         borrows_[i] = write.stagedLayer(layer);
     }
     native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
@@ -247,6 +253,7 @@ void PooledKVBlockForward::retireWrites() noexcept
     copied_tail_ = nullptr;
     extended_tail_ = false;
     step_rows_ = 0;
+    staged_work_ = {};
 }
 
 bool PooledKVBlockForward::ready() const noexcept
@@ -260,6 +267,7 @@ void PooledKVBlockForward::commit()
         throw std::logic_error("Pooled block commit requires every layer to be consumed");
     const bool partial = (position_ + step_rows_) % block_ != 0;
     const bool keep_old_grant = partial && extended_tail_ && writes_ == 1;
+    const auto prior_entries = table_.descriptorLookupWork().page_entries_installed;
     for (std::size_t i = 0; i < writes_; ++i)
     {
         auto committed = cells_[i].plan->commit();
@@ -269,6 +277,8 @@ void PooledKVBlockForward::commit()
             update_->appendShared(committed.share(), heads_, dimension_);
     }
     install(update_->commit(), position_ + step_rows_);
+    staged_work_.block_entries = table_.descriptorLookupWork().page_entries_installed - prior_entries;
+    published_work_ = staged_work_;
     // A touch represents actual use only after the whole consuming forward
     // commits. Failure of an individual layer or a peer leaves it pending.
     if (pending_prefix_use_)
@@ -303,6 +313,7 @@ void PooledKVBlockForward::clear() noexcept
         pending_prefix_use_.reset();
     }
     ancestor_ = {};
+    published_work_ = {};
     position_ = 0;
     if (std::exchange(request_, 0)) advanceCursorEpoch();
 }

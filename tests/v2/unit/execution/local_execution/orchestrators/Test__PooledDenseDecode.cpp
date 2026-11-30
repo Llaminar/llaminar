@@ -325,7 +325,11 @@ TEST(PooledDenseDecode, RunnerInPlacePrivateTailMatchesControl)
         ASSERT_TRUE(prior.live()) << "prior lost after step " << step;
         EXPECT_EQ(prior.snapshot.view({0}).rows(), 3 + step + 1);
         EXPECT_EQ(prior.snapshot.pageAt(0)->frameIdentity(), original_frame);
-
+        const auto &work = binding.lastPublicationWork();
+        EXPECT_EQ(work.projection_bytes, budget.frame_bytes / plan->table_geometry.page_tokens);
+        EXPECT_EQ(work.copied_prefix_bytes, 0u);
+        EXPECT_EQ(work.block_entries, 1u);
+        EXPECT_EQ(work.fresh_frames, (3 + step) % plan->table_geometry.page_tokens == 0 ? 1u : 0u);
     }
     // Rows pass the page boundary: 3 prefill + 9 decode = 12 rows, crossing the
     // 8-row page at step 4 — the in-place extension filled the first page and

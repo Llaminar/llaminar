@@ -113,6 +113,17 @@ public:
         for (auto &read : reads) read.finish();
         return true;
     }
+    /** @brief Committed KV publication work, excluding all attention reads. */
+    struct PublicationWork
+    {
+        std::size_t projection_bytes = 0; ///< Newly projected K and V bytes copied.
+        std::size_t copied_prefix_bytes = 0; ///< Previously committed tail bytes copied on divergence.
+        std::size_t fresh_frames = 0; ///< New physical destinations, excluding in-place tail extension.
+        std::size_t block_entries = 0; ///< Installed logical entries, excluding retained prefix chunks.
+    };
+    /** @return Exact work of the last successful forward in this request. */
+    const PublicationWork &lastPublicationWork() const noexcept { return published_work_; }
+
     /** @return True only while one complete unpublished transaction is ready to commit. */
     bool ready() const noexcept;
     /** @brief Publish one new root only after every expected layer has completed. */
@@ -214,5 +225,7 @@ private:
     bool borrowed_ = false; ///< A synchronous consumer holds the staged view.
     int position_ = 0, step_rows_ = 0;
     std::size_t writes_ = 0, next_layer_ = 0;
+    PublicationWork staged_work_;
+    PublicationWork published_work_;
 };
 } // namespace llaminar2

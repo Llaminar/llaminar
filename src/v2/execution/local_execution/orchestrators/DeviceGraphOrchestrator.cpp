@@ -18829,7 +18829,25 @@ namespace llaminar2
             return std::nullopt;
         }
 
-        if (success) packed_step.commit();
+        if (success)
+        {
+            packed_step.commit();
+            if (!packed_step.members.empty() && PerfStatsCollector::isDomainEnabled("pooled_kv_decode"))
+            {
+                // Publication metrics observe actual writes only; query-history
+                // reads are not charged as append copies.
+                const auto phase = input.execution_phase == ForwardExecutionPhase::Prefill ? "prefill" : "decode";
+                const auto device = state_.device_id.toString();
+                for (const auto *member : packed_step.members)
+                {
+                    const auto &work = member->lastPublicationWork();
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "projection_bytes", work.projection_bytes, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "copied_prefix_bytes", work.copied_prefix_bytes, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "fresh_frames", work.fresh_frames, phase, device);
+                    PerfStatsCollector::addCounter("pooled_kv_decode", "block_entries", work.block_entries, phase, device);
+                }
+            }
+        }
         if (!success)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] forward() execution failed");
