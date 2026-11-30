@@ -43,9 +43,10 @@ struct FlowFixture
     static constexpr std::size_t kSeats = 7;
     std::size_t membership = 0;
     std::size_t next_seat = 1; // seat zero produces deterministic archive inputs
+    /** @param disk false composes a disk-off instance (RAM-only custody). */
     FlowFixture(int frames = 2, int records = 4,
                 std::size_t disk_cap = 1u << 20,
-                std::size_t layers = 1)
+                std::size_t layers = 1, bool disk = true)
     {
         // Price the actual packed frame, not the rounded disk section extent.
         budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float) * layers;
@@ -66,10 +67,13 @@ struct FlowFixture
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
         PagedKVTierConfig tiers;
-        tiers.disk_enabled = true;
-        tiers.disk_cap_bytes = disk_cap;
-        tiers.disk_journal_membership = membership;
-        tiers.disk_dir = dir.path;
+        tiers.disk_enabled = disk;
+        if (disk)
+        {
+            tiers.disk_cap_bytes = disk_cap;
+            tiers.disk_journal_membership = membership;
+            tiers.disk_dir = dir.path;
+        }
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget,
             policy, device);
         if (!outcome.ok()) throw std::logic_error("flow fixture refuse: " + outcome.refusal);
@@ -184,6 +188,42 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
         EXPECT_EQ(r2->tail_extents.size(), 1u);
         EXPECT_EQ(r2->head_extents.size(), 1u);
     }
+}
+
+/** @test Disk-off flow: construction admits an instance without a disk
+ * route, and every archive operation (tail demotion, whole-prefix store,
+ * restore) refuses precisely BEFORE any mutation — the record, its live
+ * flag and the binding's publication stay exactly as they were. */
+TEST(PooledKVPrefixFlow, DiskOffRefusesArchiveOperationsWithoutMutation)
+{
+    FlowFixture fx(/*frames=*/2, /*records=*/4, /*disk_cap=*/1u << 20,
+                   /*layers=*/1, /*disk=*/false);
+    ASSERT_EQ(fx.instance->diskStore(), nullptr);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    auto source = publishArchive(fx, /*rows=*/12, /*seed=*/7);
+    ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
+    ASSERT_TRUE(flow.setLive(3, 96, false));
+    auto &binding = fx.open(830);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
+    const auto demoted = flow.demoteTail(3, 96, binding, 1);
+    EXPECT_FALSE(demoted.ok());
+    EXPECT_NE(demoted.refusal.find("disk route"), std::string::npos) << demoted.refusal;
+    std::string refusal;
+    EXPECT_FALSE(flow.storeFullPrefix(3, 96, binding, &refusal));
+    EXPECT_NE(refusal.find("disk route"), std::string::npos) << refusal;
+    auto &target = fx.open(831);
+    refusal.clear();
+    EXPECT_FALSE(flow.restore(3, 96, target, &refusal));
+    EXPECT_NE(refusal.find("disk route"), std::string::npos) << refusal;
+    EXPECT_EQ(binding.position(), 12) << "the source publication is untouched";
+    EXPECT_EQ(target.position(), 0) << "nothing was staged into the target";
+    const auto *rec = flow.record(3, 96);
+    ASSERT_NE(rec, nullptr);
+    EXPECT_TRUE(rec->head_extents.empty());
+    EXPECT_TRUE(rec->tail_extents.empty());
+    EXPECT_TRUE(rec->pending_retire.empty());
+    EXPECT_EQ(rec->stored_rows, 0);
+    EXPECT_FALSE(rec->live);
 }
 
 /** @test S7 restore-on-demand: a boundary inside the resident head rows

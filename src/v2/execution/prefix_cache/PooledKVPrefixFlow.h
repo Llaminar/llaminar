@@ -12,7 +12,11 @@
  * attach enforces for real).
  *
  * ONE composed instance owns everything: the RAM pool, the table, and the
- * disk store (route-validated, quota-admitted). All prefix records are
+ * optional disk store (route-validated, quota-admitted). Without a disk
+ * route (disk-off), retained prefixes live only as immutable RAM backing
+ * bounded by the typed frame cap: pressure RELEASES the lowest-ranked idle
+ * backing with its record (a later request misses) and every archive,
+ * demotion or restore operation refuses precisely. All prefix records are
  * bounded admitted metadata (refuse beyond; no unbounded key map). The flow
  * performs NO page/byte accounting itself: PMA, the pool and the store remain
  * the physical owners; the flow composes the existing authorities.
@@ -114,11 +118,14 @@ class PooledKVPrefixFlow final
 {
 public:
     /**
-     * @param instance The composed instance (RAM pool + table + disk route).
+     * @param instance The composed instance (RAM pool + table + optional
+     *        disk route; disk-off keeps RAM-only custody).
      * @param metadata_capacity Bounded prefix-record membership (typed, > 0).
      * @param retention_capacity Bounded retention-owner membership (typed).
      * @param ceiling Optional operator retention-class ceiling.
      * @param trust_domain The authenticated route trust domain (never 0).
+     * @param ram_capacity Retained-backing frame cap (0 = retention capacity).
+     * @throws std::invalid_argument on zero metadata capacity or trust domain.
      */
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,

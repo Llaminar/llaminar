@@ -35,21 +35,23 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
       resolver_(RetentionIntentResolver(ceiling)), trust_domain_(trust_domain),
       ram_capacity_(ram_capacity ? ram_capacity : retention_capacity),
       records_(metadata_capacity)
-{}
+{
+    // A disk route is OPTIONAL: disk-off serving keeps every retained prefix
+    // as RAM-resident immutable backing, and pressure releases the
+    // lowest-ranked idle backing instead of moving it to a store. Every
+    // archive/extent operation refuses precisely when no store exists.
+    if (metadata_capacity == 0)
+        throw std::invalid_argument("prefix flow requires a positive metadata membership");
+    if (trust_domain == 0)
+        throw std::invalid_argument("prefix flow requires a nonzero authenticated route trust domain");
+}
 
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     std::size_t metadata_capacity, std::size_t retention_capacity,
     std::optional<RetentionClass> ceiling, std::uint64_t trust_domain)
     : PooledKVPrefixFlow(instance, metadata_capacity, retention_capacity,
           ceiling, trust_domain, retention_capacity)
-{
-    if (metadata_capacity == 0)
-        throw std::invalid_argument("prefix flow requires a positive metadata membership");
-    if (trust_domain == 0)
-        throw std::invalid_argument("prefix flow requires a nonzero authenticated route trust domain");
-    if (instance.diskStore() == nullptr)
-        throw std::invalid_argument("prefix flow requires a composed instance with a disk route");
-}
+{}
 
 PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
     std::uint64_t prefix)
@@ -125,9 +127,6 @@ bool PooledKVPrefixFlow::evictIdleForAdmission()
     // discard needs no quota proof — it simply releases the backing (frames)
     // and frees the metadata slot. A disk-backed victim keeps the existing
     // proof-gated retire path.
-    auto *store = instance_.diskStore();
-    if (store == nullptr)
-        return false; // No route: nothing can be owned by a victim here.
     const auto victims = owner_.selectVictims(ordinal(), 4);
     for (const auto &key : victims)
     {
@@ -144,6 +143,11 @@ bool PooledKVPrefixFlow::evictIdleForAdmission()
             continue;
         }
     }
+    // Disk-backed victims exist only on a composed disk route; disk-off
+    // flows never hold extents, so an unproven discard refuses here.
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+        return false;
     return discardLowestVictim(*this, owner_, *store, ordinal(),
         /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
 }
@@ -226,6 +230,8 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     auto *rec = findRecord(ns, prefix);
     if (rec == nullptr || !rec->ram)
         return true; // Nothing to write; custody already released.
+    if (store == nullptr)
+        return false; // Disk-off: pressure releases backing, never writes it.
     const auto layers = rec->ram->layerCount();
     std::vector<PagedKVArchive> sections;
     for (int layer = 0; layer < layers; ++layer)
@@ -244,7 +250,6 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     {
         std::string refusal;
         auto key = store->put(section, prefix, ns, &refusal, layer, 0);
-        if (!key)
         if (!key && refusal.find("quota") != std::string::npos)
         {
             if (discardLowestVictim(*this, owner_, *store, ordinal(),
@@ -357,6 +362,19 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
                 continue;
             if (key.namespace_id == ns && key.entry_id == prefix)
                 continue;
+            if (instance_.diskStore() == nullptr)
+            {
+                // DISK-OFF pressure: the lowest-ranked idle backing (no
+                // holder, no extents by construction) is RELEASED with its
+                // record — its frames return to the pool and a later request
+                // for that prefix is a fresh miss. Nothing reaches a store.
+                if (!removeRecord(key.namespace_id, key.entry_id))
+                    continue;
+                PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_drops",
+                    1.0, "pooled_prefix", "cpu");
+                made += 1;
+                continue;
+            }
             if (!storeRamBacking(key.namespace_id, key.entry_id))
                 continue; // Keep it; try the next candidate.
             made += 1;
@@ -647,6 +665,11 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         return outcome;
     }
     auto *store = instance_.diskStore();
+    if (store == nullptr)
+    {
+        outcome.refusal = "demotion requires a composed disk route (disk-off retains RAM backing only)";
+        return outcome;
+    }
     retryPendingRetire(*rec, *store); // Before ANY operation gate.
     if (deficit_pages == 0)
         return outcome; // Zero deficit: nothing to do.
@@ -837,6 +860,11 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         return false;
     }
     auto *store = instance_.diskStore();
+    if (store == nullptr)
+    {
+        if (refusal) *refusal = "storeFullPrefix requires a composed disk route";
+        return false;
+    }
     retryPendingRetire(*rec, *store); // Before ANY gate (R51 contract).
     const auto layers = binding.layerCount();
     std::vector<PagedKVArchive> sections;
@@ -925,6 +953,11 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     if (!rec)
     {
         if (refusal) *refusal = "restore requires an admitted prefix record";
+        return false;
+    }
+    if (instance_.diskStore() == nullptr)
+    {
+        if (refusal) *refusal = "restore requires a composed disk route";
         return false;
     }
     retryPendingRetire(*rec, *instance_.diskStore()); // Before ANY gate.

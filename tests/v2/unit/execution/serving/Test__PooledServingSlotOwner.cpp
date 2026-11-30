@@ -7,10 +7,15 @@
  */
 #include <gtest/gtest.h>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
@@ -20,6 +25,7 @@
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include "planning/PagedKVInstanceFactory.h"
 #include "planning/PagedKVInstancePlan.h"
+#include "utils/PerfStatsCollector.h"
 
 using namespace llaminar2;
 
@@ -52,7 +58,8 @@ struct SlotFixture
     std::optional<PagedKVInstance> instance;
     std::size_t membership = 0;
     std::size_t pool_frames = 0;
-    explicit SlotFixture(std::size_t seats)
+    /** @param disk false composes a disk-off instance (RAM-only custody). */
+    explicit SlotFixture(std::size_t seats, bool disk = true)
     {
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
         budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float);
@@ -75,10 +82,13 @@ struct SlotFixture
         auto authority0 = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder0.build()), 0);
         PagedKVTierConfig tiers;
-        tiers.disk_enabled = true;
-        tiers.disk_cap_bytes = 1 << 20;
-        tiers.disk_journal_membership = membership;
-        tiers.disk_dir = dir.path;
+        tiers.disk_enabled = disk;
+        if (disk)
+        {
+            tiers.disk_cap_bytes = 1 << 20;
+            tiers.disk_journal_membership = membership;
+            tiers.disk_dir = dir.path;
+        }
         auto outcome = admitConfiguredPagedKVInstance(authority0, tiers, budget,
             policy, device);
         EXPECT_TRUE(outcome.ok()) << "slot fixture refuse: " << outcome.refusal;
@@ -591,6 +601,125 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "disk");
     EXPECT_EQ(restored, 11);
+}
+
+namespace
+{
+/** @brief Scoped prefix-KV PerfStats collection; restores policy and clears
+ * observations on every exit so counters prove exactly this test's path. */
+class ScopedPrefixKVCounters
+{
+public:
+    ScopedPrefixKVCounters()
+    {
+        for (const char *key : {"LLAMINAR_PERF_STATS_SUMMARY", "LLAMINAR_PERF_STATS_FILTER"})
+        {
+            const char *previous = std::getenv(key);
+            previous_.emplace_back(key,
+                previous ? std::optional<std::string>(previous) : std::nullopt);
+        }
+        setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+        setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv", 1);
+        PerfStatsCollector::reset();
+    }
+    ~ScopedPrefixKVCounters()
+    {
+        for (const auto &[key, previous] : previous_)
+            if (previous) setenv(key.c_str(), previous->c_str(), 1);
+            else unsetenv(key.c_str());
+        PerfStatsCollector::reset();
+    }
+    /** @return The summed value of one prefix_kv counter. */
+    static double value(const char *name)
+    {
+        double total = 0;
+        for (const auto &record : PerfStatsCollector::snapshot({"prefix_kv"}))
+            if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
+                total += record.value;
+        return total;
+    }
+
+private:
+    std::vector<std::pair<std::string, std::optional<std::string>>> previous_;
+};
+} // namespace
+
+/** @test Disk-off RAM-only custody: a composed instance WITHOUT a disk route
+ * retains every retired prefix as immutable RAM backing; a resident reuse is
+ * a RAM hit; frame pressure RELEASES the lowest-ranked idle backing with its
+ * record (the evicted prefix later misses fresh) and nothing reaches a store
+ * (no store exists; no write, restore or disk-hit counter moves). */
+TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
+{
+    ScopedPrefixKVCounters counters;
+    SlotFixture fx(2, /*disk=*/false);
+    ASSERT_EQ(fx.instance->diskStore(), nullptr);
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/2);
+    const std::vector<int32_t> prompt_a{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 531, "", "", prompt_a, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+        std::array{publishArchive(*fx.instance, 12, 31)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_ram_retains"), 1.0);
+    // Resident reuse: RAM hit on another seat.
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(1, 532, "", "", prompt_a, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "ram");
+    EXPECT_EQ(restored, 11);
+    owner.releaseSlot(1);
+    // PRESSURE: B needs two frames and A's two frames fill the cap, so A's
+    // idle backing is released (not written anywhere) and B is retained.
+    ASSERT_TRUE(owner.admitSlot(0, 533, "", "", prompt_b, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+        std::array{publishArchive(*fx.instance, 12, 32)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_ram_drops"), 1.0);
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_ram_evictions"), 0.0)
+        << "disk-off pressure never writes a backing";
+    // A was released: a fresh MISS (never a disk hit, never a zombie).
+    ASSERT_TRUE(owner.admitSlot(1, 534, "", "", prompt_a, restored, error, &seen)) << error;
+    EXPECT_FALSE(seen.hit);
+    EXPECT_EQ(restored, 0);
+    owner.releaseSlot(1);
+    // B is still resident: RAM hit.
+    ASSERT_TRUE(owner.admitSlot(1, 535, "", "", prompt_b, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "ram");
+    owner.releaseSlot(1);
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_hits_disk"), 0.0);
+    EXPECT_EQ(fx.instance->diskStore(), nullptr);
+}
+
+/** @test Disk-off fail-closed custody: a backing larger than the whole RAM
+ * frame cap cannot be retained and there is NO disk fallback — demotion
+ * refuses precisely, the seat and holder stay intact, the cancellation path
+ * then releases exactly once and the same prompt re-admits as a fresh miss. */
+TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
+{
+    SlotFixture fx(2, /*disk=*/false);
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 541, "", "", prompt, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+        std::array{publishArchive(*fx.instance, 12, 41)}, 0, 0));
+    EXPECT_FALSE(owner.demoteSlot(0, error));
+    EXPECT_NE(error.find("no disk fallback"), std::string::npos) << error;
+    ASSERT_NE(owner.bindingFor(0), nullptr) << "the seat stays live after refusal";
+    EXPECT_EQ(owner.bindingFor(0)->position(), 12);
+    owner.releaseSlot(0);
+    EXPECT_EQ(owner.bindingFor(0), nullptr);
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(1, 542, "", "", prompt, restored, error, &seen)) << error;
+    EXPECT_FALSE(seen.hit);
+    EXPECT_EQ(restored, 0);
 }
 
 /** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is

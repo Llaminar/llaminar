@@ -67,7 +67,8 @@ class PooledServingSlotOwner final
 {
 public:
     /**
-     * @param instance The composed instance (pool + table + disk route).
+     * @param instance The composed instance (pool + table + optional disk
+     *        route; disk-off serves RAM-only custody).
      * @param slots Resident serving slots (one binding per slot at a time).
      * @param ceiling Operator retention-class ceiling (the flow resolver
      *        enforces it at admission).
