@@ -26,13 +26,6 @@ struct CPUFP32PagedKVTableGeometry
     size_t bank_count = 0;      ///< Concurrent publication/reader root capacity.
     size_t readers_per_bank = 0;
     int page_tokens = 0;
-    /** @brief Retained for ABI/tests: finite nonce issuance budget. The D4
-     * implementation uses a monotonic u64 serial (never exhausted in
-     * practice); the field documents the OLD budget contract and is ignored
-     * by the new identity model (invalid combos still rejected). */
-    std::uint64_t issuance_budget = 0;
-    /** @brief Maximum outstanding reservation capacity; must be < budget. */
-    std::uint64_t issuance_headroom = 0;
     /** @brief S4/D4: frame descriptor capacity = the pool's admitted frame
      * count. One descriptor per LIVE frame (owned exactly once); publication
      * roots reference frame ordinals — the per-token full-page-map copy is
@@ -58,28 +51,10 @@ public:
      * issuance. Normal admission never counts against outstanding reserved
      * capacity, so accepted work always completes within its own reservation.
      */
-    class IssuanceReservation final
-    {
-    public:
-        IssuanceReservation() = default;
-        ~IssuanceReservation();
-        IssuanceReservation(IssuanceReservation &&other) noexcept;
-        IssuanceReservation &operator=(IssuanceReservation &&other) noexcept;
-        IssuanceReservation(const IssuanceReservation &) = delete;
-        IssuanceReservation &operator=(const IssuanceReservation &) = delete;
-        /** @return Whether this handle holds a live reservable grant. */
-        explicit operator bool() const noexcept { return table_ != nullptr; }
-        /** @return Remaining consumable issuances of this reservation. */
-        std::size_t remaining() const noexcept { return remaining_; }
-    private:
-        friend class CPUFP32PagedKVTable;
-        IssuanceReservation(std::shared_ptr<CPUFP32PagedKVTable> table, std::size_t capacity,
-            std::uint64_t serial);
-        void release() noexcept;
-        std::shared_ptr<CPUFP32PagedKVTable> table_;
-        std::size_t remaining_ = 0;
-        std::uint64_t serial_ = 0;
-    };
+    // S4 exit (review seq 17): the finite-issuance reservation machinery is
+    // DELETED — accepted-work completion is guarded by the physical pool frame
+    // grant and the live root capacity; identity issuance is a monotonic u64
+    // serial. No compatibility shim remains.
     class Snapshot final
     {
     public:
@@ -168,53 +143,6 @@ public:
     ~CPUFP32PagedKVTable();
     /** @brief Reserve an unused metadata bank, or defer without changing any published bank. */
     std::optional<Update> tryBeginUpdate();
-    /**
-     * @brief Mint one consumable accepted-work reservation under headroom.
-     * @param capacity Issuances this accepted obligation may consume (or 0 to
-     * probe headroom only).
-     * @return A move-only reservation handle, or empty without mutation when
-     * the finite budget cannot admit the requested capacity (headroom is
-     * shared among live reservations and never exceeds budget minus issued).
-     */
-    std::optional<IssuanceReservation> reserveAcceptedWork(std::size_t capacity);
-    /**
-     * @brief Consume one issuance from an accepted-work reservation.
-     * @param reservation Exact minted handle; a foreign/exhausted handle is
-     * refused before any bank or version state changes.
-     * @return A prepared update, or empty when no bank is free or the
-     * reservation is exhausted.
-     * @note Reserved begins never consume normal-admission capacity, and
-     * normal begins never consume reservation capacity: accepted work always
-     * completes within its own finite grant.
-     */
-    std::optional<Update> tryBeginReserved(IssuanceReservation &reservation);
-    /** @return Finite admitted issuance budget (never an independent maximum). */
-    std::uint64_t issuanceBudget() const noexcept { return geometry_.issuance_budget; }
-    /** @return Total issued versions, burned and live, monotonic across banks. */
-    std::uint64_t issuedVersions() const noexcept { return next_version_; }
-    /** @return Remaining reservation headroom (S4/D5: the live bound; the
-     * legacy budget is priced only when a nonzero budget was configured). */
-    std::uint64_t headroomAvailable() const noexcept
-    {
-        const auto spare = geometry_.issuance_headroom - reserved_outstanding_;
-        if (geometry_.issuance_budget == 0)
-            return spare;
-        const auto rem = geometry_.issuance_budget - next_version_;
-        return rem < spare ? rem : spare;
-    }
-    /** @return Outstanding accepted-work capacity currently reserved. */
-    std::uint64_t outstandingReserved() const noexcept { return reserved_outstanding_; }
-    /** @return Remaining normal-admission capacity (budget minus headroom minus issued). */
-    std::uint64_t normalAdmissionRemaining() const noexcept
-    {
-        const auto cap = geometry_.issuance_budget - geometry_.issuance_headroom;
-        return next_version_ >= cap ? 0 : cap - next_version_;
-    }
-    /** @return FINITE version exhaustion state: normal admission closed. */
-    bool issuanceBudgetExhausted() const noexcept
-    {
-        return next_version_ >= geometry_.issuance_budget;
-    }
     /**
      * @brief Mint the exact typed reference of one live publication (owner only).
      * @param snapshot A live Snapshot of THIS table (the owner holds it; the
@@ -372,8 +300,6 @@ private:
     std::uint64_t authority_identity_ = 0; ///< UNIQUE per-table incarnation id (process atomic, K1).
     CPUFP32PagedKVTableGeometry geometry_;
     std::uint64_t next_version_ = 0; ///< Monotonic across every bank, including aborted preparations.
-    std::uint64_t reserved_outstanding_ = 0; ///< Sum of live reservation capacities.
-    std::uint64_t reservation_serial_ = 0;   ///< Monotonic handle nonce, never recycled.
     std::uint64_t effective_use_sequence_ = 0; ///< Fresh touch ordinal (§8.2).
     // S4/D4 descriptor roots: every page is owned exactly once (per live frame);
     // publication roots are ordinal lists over the descriptor array. The

@@ -240,6 +240,23 @@ public:
     {
         if (!visible_rows || visible_rows > static_cast<std::size_t>(rows_))
             throw std::invalid_argument("Native paged view prefix requires an exact nonempty visible extent");
+        if (!ordinals_.empty())
+        {
+            // D4 ordinal form: keep the pages up to the one containing the
+            // visible extent (mid-page truncation keeps the page, the VIEW's
+            // visible rows bound the kernel — the contiguous semantics), so
+            // the truncated publication shares the same immutable frames.
+            std::size_t keep = 0, seen = 0;
+            while (keep < ordinals_.size() && seen < visible_rows)
+            {
+                seen += resolve(ordinals_[keep]).rows();
+                ++keep;
+            }
+            CPUFP32PagedKVView clipped(ordinals_.first(keep), frame_storage_,
+                frame_stride_, page_tokens_);
+            clipped.rows_ = static_cast<int>(visible_rows);
+            return clipped;
+        }
         CPUFP32PagedKVView clipped(pages_, page_tokens_);
         clipped.rows_ = static_cast<int>(visible_rows);
         return clipped;

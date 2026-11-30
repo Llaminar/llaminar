@@ -17,19 +17,11 @@ void CPUFP32PagedKVTableGeometry::validate() const
     if (bank_count > std::numeric_limits<size_t>::max() / page_capacity ||
         bank_count * page_capacity > std::numeric_limits<size_t>::max() / sizeof(CPUFP32KVPage))
         throw std::overflow_error("CPU page-table object storage overflows");
-    // S4/D5: the legacy finite issuance budget is retained only for
-    // compatibility (old callers/tests); the live admission bound is the
-    // bank_count root capacity + the reservation headroom (monotonic u64
-    // identities never exhaust, B4/D5). Zero budget is AUTHORIZED; a legacy
-    // nonzero budget keeps its check; the headroom is bounded by the live
-    // root capacity in the new model.
-    if (issuance_budget != 0 && issuance_headroom >= issuance_budget)
-        throw std::invalid_argument("CPU page-table issuance legacy budget must exceed its headroom");
-    if (issuance_headroom > bank_count)
-        throw std::invalid_argument("CPU page-table reservation headroom exceeds the live root capacity");
-    // frame_capacity is allowed to be zero at VALIDATE (the planner prices a
-    // provisional geometry before the pool is seated); the D4 requirement is
-    // enforced at create().
+    // S4 exit (review seq 17): no finite issuance budget/headroom exists —
+    // identity issuance is a monotonic u64 serial; the live admission bound
+    // is bank_count (roots) + the physical pool frame grant. frame_capacity
+    // is allowed to be zero at VALIDATE (the planner prices a provisional
+    // geometry before the pool is seated); create() enforces it.
 }
 size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, DeviceId device, CPUStoragePlacement placement)
 {
@@ -219,81 +211,9 @@ std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
     return std::nullopt;
 }
 
-std::optional<CPUFP32PagedKVTable::IssuanceReservation>
-CPUFP32PagedKVTable::reserveAcceptedWork(std::size_t capacity)
-{
-    // S4/D5: reservation capacity guards CONCURRENT accepted work against the
-    // live ROOT capacity (banks_ are the concurrent publications; physical
-    // FRAMES bound live memory). No lifetime token budget exists — identity
-    // issuance is a monotonic u64 serial (B4).
-    if (capacity > geometry_.issuance_headroom - reserved_outstanding_)
-        return std::nullopt;
-    if (reserved_outstanding_ + capacity > banks_.size())
-        return std::nullopt; // Live root/concurrency bound only.
-    auto self = shared_from_this();
-    if (reservation_serial_ == std::numeric_limits<std::uint64_t>::max())
-        return std::nullopt; // Nonce EXHAUSTION terminal: the counter stays at
-                             // max, so no wrap can re-issue serial1 and an
-                             // old handle can never replay. New reservations
-                             // are permanently refused (sealed).
-    ++reservation_serial_;
-    reserved_outstanding_ += capacity;
-    return IssuanceReservation(std::move(self), capacity, reservation_serial_);
-}
-
-std::optional<CPUFP32PagedKVTable::Update>
-CPUFP32PagedKVTable::tryBeginReserved(IssuanceReservation &reservation)
-{
-    if (!reservation.table_ || reservation.table_.get() != this || !reservation.remaining_)
-        return std::nullopt; // Foreign, moved-from or exhausted handle: refuse.
-    for (size_t bank = 0; bank < banks_.size(); ++bank)
-    {
-        auto &state = banks_[bank];
-        if (state.phase != Phase::Free) continue;
-        auto self = shared_from_this();
-        state.version = next_version_ == std::numeric_limits<std::uint64_t>::max()
-            ? 0 : ++next_version_;
-        if (state.version == 0)
-            return std::nullopt; // Exhausted: permanent refusal, no wrap.
-        state.phase = Phase::Preparing;
-        --reservation.remaining_;
-        // Consumed capacity is no longer outstanding (issued already counts
-        // it against the budget), so normal admission remains protected by
-        // the remaining headroom only.
-        --reserved_outstanding_;
-        return Update(std::move(self), bank, state.version);
-    }
-    return std::nullopt;
-}
-CPUFP32PagedKVTable::IssuanceReservation::IssuanceReservation(
-    std::shared_ptr<CPUFP32PagedKVTable> table, std::size_t capacity,
-    std::uint64_t serial)
-    : table_(std::move(table)), remaining_(capacity), serial_(serial) {}
-CPUFP32PagedKVTable::IssuanceReservation::~IssuanceReservation() { release(); }
-CPUFP32PagedKVTable::IssuanceReservation::IssuanceReservation(IssuanceReservation &&other) noexcept
-    : table_(std::move(other.table_)), remaining_(std::exchange(other.remaining_, 0)),
-      serial_(std::exchange(other.serial_, 0)) {}
-CPUFP32PagedKVTable::IssuanceReservation &
-CPUFP32PagedKVTable::IssuanceReservation::operator=(IssuanceReservation &&other) noexcept
-{
-    if (this != &other)
-    {
-        release();
-        table_ = std::move(other.table_);
-        remaining_ = std::exchange(other.remaining_, 0);
-        serial_ = std::exchange(other.serial_, 0);
-    }
-    return *this;
-}
-void CPUFP32PagedKVTable::IssuanceReservation::release() noexcept
-{
-    if (!table_) return;
-    auto &self = *table_;
-    // Return any unconsumed capacity to the outstanding pool (no allocation).
-    if (remaining_)
-        self.reserved_outstanding_ -= remaining_;
-    table_.reset();
-}
+// S4 exit: the finite-issuance reservation machinery is deleted. Accepted
+// work is guarded by the physical pool frame grant + the live root capacity;
+// identity issuance is a monotonic u64 serial. No compatibility shim remains.
 std::optional<EffectiveUseLease> CPUFP32PagedKVTable::touchEffectiveUse(
     const Snapshot &snapshot)
 {

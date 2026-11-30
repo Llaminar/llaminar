@@ -5007,7 +5007,7 @@ namespace llaminar2
                                   .prior = member->priorFor(layer_idx),
                                   .grant = member->stepGrant(),
                                   .binding = member,
-                                  .issuance = member->issuance(),
+                                  // S4 exit: the finite-issuance reservation is deleted.
                                   .request_id = member->requestId(),
                                   .slot = member->slot(),
                                   .layer_idx = layer_idx,
@@ -5070,7 +5070,7 @@ namespace llaminar2
                               .prior = pooled->priorFor(layer_idx),
                               .grant = pooled->stepGrant(),
                               .binding = pooled,
-                              .issuance = pooled->issuance(),
+                              // S4 exit: the finite-issuance reservation is deleted.
                               .request_id = pooled->requestId(),
                               .slot = pooled->slot(),
                               .layer_idx = layer_idx,

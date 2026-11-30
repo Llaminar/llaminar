@@ -33,13 +33,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     CPUFP32PagedKVTableGeometry table_geometry{
         remaining.max_pages_per_request, policy.bank_count,
         policy.readers_per_bank, policy.page_tokens,
-        0, 0};
-    if (policy.bank_count > std::numeric_limits<std::uint64_t>::max() - policy.request_records)
-        throw std::overflow_error("Paged KV instance issuance envelope overflows");
-    table_geometry.issuance_budget =
-        static_cast<std::uint64_t>(policy.bank_count) +
-        static_cast<std::uint64_t>(policy.request_records);
-    table_geometry.issuance_headroom = static_cast<std::uint64_t>(policy.bank_count);
+        0 /* frame_capacity: set from the exact-seated pool frames below */};
     // S4/D4: the frame descriptor capacity is the POOL's resolved frame count
     // (the table metadata is proportional to live frames, never lifetime
     // issuance). The pool and table couple: resolve the pool against the

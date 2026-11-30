@@ -60,7 +60,7 @@ public:
           request_id_(other.request_id_), slot_(other.slot_),
           kv_heads_(other.kv_heads_), head_dim_(other.head_dim_),
           page_tokens_(other.page_tokens_), admitted_issuances_(other.admitted_issuances_),
-          cells_(std::move(other.cells_)), reservation_(std::move(other.reservation_)),
+          cells_(std::move(other.cells_)),
           cancelled_(other.cancelled_), cursor_epoch_(other.cursor_epoch_),
           step_grant_(std::move(other.step_grant_)),
           private_publication_grant_(std::move(other.private_publication_grant_)),
@@ -77,7 +77,6 @@ public:
         // state: it keeps its scalars but loses every owning/move-only member.
         other.pool_ = nullptr;
         other.table_ = nullptr;
-        other.reservation_.reset();
         other.step_grant_.reset();
         other.private_publication_grant_.reset();
         other.tail_grant_.reset();
@@ -94,7 +93,6 @@ public:
             page_tokens_ = other.page_tokens_;
             admitted_issuances_ = other.admitted_issuances_;
             cells_ = std::move(other.cells_);
-            reservation_ = std::move(other.reservation_);
             cancelled_ = other.cancelled_;
             cursor_epoch_ = other.cursor_epoch_;
             step_grant_ = std::move(other.step_grant_);
@@ -109,7 +107,6 @@ public:
             attach_use_leases_ = std::move(other.attach_use_leases_);
             other.pool_ = nullptr;
             other.table_ = nullptr;
-            other.reservation_.reset();
             other.step_grant_.reset();
             other.private_publication_grant_.reset();
             other.tail_grant_.reset();
@@ -145,14 +142,13 @@ public:
         // admit the accepted work is refused here, before any forward.
         if (table_->bankCount() < kRequiredBanksPerLayer * static_cast<std::size_t>(layers))
             throw std::invalid_argument("Pooled table bank geometry cannot hold two banks per layer");
-        if (table_->tableGeometry().issuance_headroom <
-            seatedVersionDemand())
-            throw std::invalid_argument("Pooled table issuance headroom is smaller than the admitted request envelope");
-        // The request's WHOLE version budget is reserved now (P1 accepted
-        // work); a table that cannot admit it refuses at binding time.
-        reservation_ = table_->reserveAcceptedWork(seatedVersionDemand());
-        if (!reservation_)
-            throw std::invalid_argument("Pooled table cannot reserve the admitted request version envelope");
+        // S4 exit (review seq 17): the finite-issuance reservation machinery is
+        // DELETED. Accepted-work completion is guarded by the physical pool
+        // frame grant + the live root capacity; identity issuance is a
+        // monotonic u64 serial. The binding admits roots through the same
+        // live gate as every other publication.
+        if (table_->bankCount() < kRequiredBanksPerLayer * static_cast<std::size_t>(layers))
+            throw std::invalid_argument("Pooled table bank geometry cannot hold two banks per layer");
         // In-place private tail (P2 economy): ONE persistent frame per layer is
         // admitted from the pool ONCE at binding time. It is the request's
         // exclusive tail storage; every step extends it in place while it
@@ -223,11 +219,7 @@ public:
     {
         return static_cast<std::size_t>(cells_.size()) * admitted_issuances_;
     }
-    /** @return Remaining accepted-work issuances of the request envelope. */
-    std::size_t remainingIssuances() const noexcept
-    {
-        return reservation_ ? reservation_->remaining() : 0;
-    }
+    // S4 exit: remainingIssuances (finite-issuance envelope) is removed.
 
     /**
      * @brief Whether this request still holds a live exclusive tail grant.
@@ -399,7 +391,6 @@ public:
         fresh_tail_frames_.clear();
         tail_grant_.reset();
         private_publication_grant_.reset();
-        reservation_.reset();
         // Bounded: pending attach receipts are explicitly abandoned, never
         // silently leaked (a source replica must not stay pinned forever).
         abandonAttachReceipts();
@@ -607,16 +598,10 @@ public:
      */
     StepGuard prepareStep(int rows)
     {
-        if (cancelled_ || !pool_ || !reservation_) return StepGuard{};
+        if (cancelled_ || !pool_) return StepGuard{};
         const std::size_t layers = cells_.size();
-        // N2: the accepted-work version envelope must cover THIS step.
-        if (reservation_->remaining() < layers)
-        {
-            LOG_ERROR("[PooledKVDecodeBinding] Step admission refused: version envelope exhausted"
-                      << " (remaining=" << reservation_->remaining()
-                      << " layers=" << layers << ")");
-            return StepGuard{};
-        }
+        // S4 exit: the finite-issuance envelope is gone; the live root +
+        // physical frame grant bound the step (checked below).
         // N2: bank headroom — every layer holds its prior bank plus this
         // step's next bank; readers share existing banks, never new ones.
         const auto demand = table_->liveClassDemand();
@@ -661,11 +646,7 @@ public:
         return step_grant_ ? &*step_grant_ : nullptr;
     }
     bool stepPrepared() const noexcept { return step_prepared_; }
-    /** @return The accepted-work issuance reservation consumed per layer per step. */
-    CPUFP32PagedKVTable::IssuanceReservation *issuance() noexcept
-    {
-        return reservation_ ? &*reservation_ : nullptr;
-    }
+    // S4 exit: the accepted-work issuance reservation is removed.
 
     /**
      * @brief Whether every layer published next = prior rows + step rows.
@@ -817,12 +798,7 @@ public:
                 static_cast<std::size_t>(page_tokens_);
         auto grant = pool_->tryAdmit(pages_needed ? pages_needed : 1);
         if (!grant) { LOG_ERROR("[PooledKVDecodeBinding] truncate grant refused"); return false; }
-        // The truncation publishes ONE new bank inside this request's OWN
-        // accepted-work version envelope (a maintenance issuance), never the
-        // normal-admission budget (which other requests own).
-        auto truncated = reservation_
-            ? table_->tryBeginReserved(*reservation_)
-            : table_->tryBeginUpdate();
+        auto truncated = table_->tryBeginUpdate();
         if (!truncated)
         {
             LOG_ERROR("[PooledKVDecodeBinding] truncate bank refused");
@@ -925,9 +901,7 @@ public:
             auto clipped = prior->snapshot.view().prefix(static_cast<std::size_t>(rows));
             auto archive = PagedKVArchive::fromView(clipped, page_tokens_);
             if (archive.empty()) return false;
-            auto update = reservation_
-                ? table_->tryBeginReserved(*reservation_)
-                : table_->tryBeginUpdate();
+            auto update = table_->tryBeginUpdate();
             if (!update)
             {
                 LOG_ERROR("[PooledKVDecodeBinding] Atomic truncate bank refused at layer " << layer);
@@ -1108,7 +1082,7 @@ public:
         updates.reserve(cells_.size());
         for (std::size_t layer = 0; layer < cells_.size(); ++layer)
         {
-            auto update = table_->tryBeginReserved(*reservation_);
+            auto update = table_->tryBeginUpdate();
             if (!update)
             {
                 LOG_ERROR("[PooledKVDecodeBinding] Shared prefix bank refused at layer " << layer);
@@ -1347,7 +1321,7 @@ public:
         updates.reserve(cells_.size());
         for (std::size_t layer = 0; layer < cells_.size(); ++layer)
         {
-            auto update = table_->tryBeginReserved(*reservation_);
+            auto update = table_->tryBeginUpdate();
             if (!update)
             {
                 LOG_ERROR("[PooledKVDecodeBinding] Stored import bank refused at layer " << layer);
@@ -1483,7 +1457,8 @@ private:
     int page_tokens_ = 0;
     std::size_t admitted_issuances_ = 0;
     std::vector<PooledPublicationCellPair> cells_;
-    std::optional<CPUFP32PagedKVTable::IssuanceReservation> reservation_;
+    // S4 exit: the accepted-work issuance reservation is removed (the
+    // physical pool frame grant + live root capacity guard accepted work).
     bool cancelled_ = false;
     /** Monotonic cursor-generation counter: bumped on every authority
      * operation that changes the publication row counts (truncate/import).

@@ -30,24 +30,8 @@ std::optional<PageTableAdmission> admitPoolAndTable(
     return PageTableAdmission{std::move(*grant), std::move(*update)};
 }
 
-std::optional<PageTableAdmission> admitPoolTableReserved(
-    PhysicalPagePool &pool, CPUFP32PagedKVTable &table, std::size_t pages,
-    CPUFP32PagedKVTable::IssuanceReservation &reservation)
-{
-    if (!pages || pages > pool.geometry().max_pages_per_request)
-        throw std::invalid_argument("Reserved page/table admission requires positive pages within the pool bound");
-    if (table.issuerForAdmission() != pool.issuerForAdmission())
-        throw std::invalid_argument("Reserved page/table admission requires one original PMA authority");
-    // Refuse BEFORE acquiring anything when the handle cannot authorize an
-    // accepted update (foreign, moved-from or exhausted reservation).
-    if (!reservation || !reservation.remaining())
-        return std::nullopt;
-    auto grant = pool.tryAdmit(pages);
-    if (!grant) return std::nullopt; // No growth; the reservation is untouched.
-    auto update = table.tryBeginReserved(reservation);
-    if (!update) return std::nullopt; // Grant RAII rolls back; no capacity consumed.
-    return PageTableAdmission{std::move(*grant), std::move(*update)};
-}
+// S4 exit: admitPoolTableReserved (finite-issuance reservation admission)
+// is deleted — accepted work is guarded by the physical pool frame grant.
 
 namespace
 {
@@ -118,24 +102,22 @@ bool proveAllClassOrder(PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
 std::optional<PageTableAdmission> admitPoolTableWitnessed(
     PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
     PageTableAdmissionWorkspace &workspace,
-    std::size_t declared_peak, std::size_t initial_grant,
-    CPUFP32PagedKVTable::IssuanceReservation &reservation)
+    std::size_t declared_peak, std::size_t initial_grant)
 {
     if (table.issuerForAdmission() != pool.issuerForAdmission())
         throw std::invalid_argument("Witnessed pool/table admission requires one original PMA authority");
-    if (!reservation || !reservation.remaining())
-        return std::nullopt;
     // ALL-CLASS proof precedes ANY acquisition: frames, table banks and
     // effective-use lease cells are proven together before the pool converts
-    // the initial grant, the accepted-work handle authorizes the table bank,
-    // or ANY reservation capacity is consumed. On refusal every class is
-    // untouched (proof-first, not acquire-then-rollback).
+    // the initial grant or a table bank is taken. On refusal every class is
+    // untouched (proof-first, not acquire-then-rollback). S4 exit: the
+    // finite-issuance reservation is gone — the root admission is the same
+    // live gate as every publication.
     if (!proveAllClassOrder(pool, table, workspace, declared_peak, initial_grant))
         return std::nullopt;
     auto grant = pool.tryAdmitWithWitness(declared_peak, initial_grant);
     if (!grant) return std::nullopt; // No conversion: untouched.
-    auto update = table.tryBeginReserved(reservation);
-    if (!update) return std::nullopt; // Grant RAII rolls back; no issuance consumed.
+    auto update = table.tryBeginUpdate();
+    if (!update) return std::nullopt; // Grant RAII rolls back.
     return PageTableAdmission{std::move(*grant), std::move(*update)};
 }
 } // namespace llaminar2

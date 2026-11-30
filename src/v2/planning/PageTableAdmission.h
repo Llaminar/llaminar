@@ -52,9 +52,8 @@ std::optional<PageTableAdmission> admitPoolAndTable(
  * @param reservation Authority-issued accepted-work handle from the SAME
  * table; a foreign or exhausted handle refuses before bank acquisition.
  */
-std::optional<PageTableAdmission> admitPoolTableReserved(
-    PhysicalPagePool &pool, CPUFP32PagedKVTable &table, std::size_t pages,
-    CPUFP32PagedKVTable::IssuanceReservation &reservation);
+// S4 exit: admitPoolTableReserved (finite-issuance reservation admission)
+// is deleted — accepted work is guarded by the physical pool frame grant.
 
 /** @brief Caller-owned bounded witness workspace for witnessed admission. */
 struct PageTableAdmissionWorkspace
@@ -90,6 +89,5 @@ struct PageTableAdmissionWorkspace
 std::optional<PageTableAdmission> admitPoolTableWitnessed(
     PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
     PageTableAdmissionWorkspace &workspace,
-    std::size_t declared_peak, std::size_t initial_grant,
-    CPUFP32PagedKVTable::IssuanceReservation &reservation);
+    std::size_t declared_peak, std::size_t initial_grant);
 } // namespace llaminar2

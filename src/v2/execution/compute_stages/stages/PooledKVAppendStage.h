@@ -119,15 +119,8 @@ public:
          * @brief Per-stage direct-test override of the rolled fresh tail frame.
          */
         const PhysicalPagePool::FrameHandle *fresh_tail_frame = nullptr;
-        /**
-         * @brief Accepted-work issuance reservation of this request (N2).
-         *
-         * The stage consumes ONE table issuance per layer publication through
-         * `tryBeginReserved`, so the request lives inside its admitted version
-         * envelope (P1). Null falls back to normal admission (test-only);
-         * the production caller always supplies the reservation.
-         */
-        CPUFP32PagedKVTable::IssuanceReservation *issuance = nullptr;
+        // S4 exit: the finite-issuance reservation is deleted — the stage
+        // admits each publication through the same live root gate.
         /** Per-request release level: request record identity for binding. */
         std::uint64_t request_id = 0;
         /** Per-request slot (identity metadata, never a page). */

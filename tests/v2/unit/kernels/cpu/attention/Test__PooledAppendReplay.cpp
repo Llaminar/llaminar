@@ -150,7 +150,7 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
     const PhysicalPagePoolGeometry pool_geometry{8,
         static_cast<std::size_t>(trace.page_tokens) * 2 * trace.heads *
             trace.dimension * sizeof(float), 2, 8};
-    const CPUFP32PagedKVTableGeometry table_geometry{4, 8, 4, trace.page_tokens, 32, 8};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 8, 4, trace.page_tokens, 8};
     const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
         CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
     PhysicalMemoryPlanBuilder plan;
@@ -192,7 +192,6 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
         params.ref_out = cell;
         params.prior = prior;
         params.grant = binding.stepGrant();
-        params.issuance = binding.issuance();
         params.request_id = 5;
         params.slot = 0;
         params.layer_idx = 0;
@@ -224,5 +223,4 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
         }
     }
     EXPECT_EQ(binding.nextPosition(), trace.total_rows);
-    EXPECT_EQ(binding.remainingIssuances(), 0u);
 }
