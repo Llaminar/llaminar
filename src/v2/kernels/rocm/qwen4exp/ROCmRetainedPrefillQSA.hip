@@ -281,6 +281,19 @@ namespace
     };
     static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
 
+    /** @brief Dedicated <=16 KB LDS for ShortChunk QSAPost -> unlocks 4 CTAs/CU (240 CTAs) on gfx906! */
+    struct alignas(16) PrefillQSAPostShortShared
+    {
+        struct
+        {
+            alignas(16) int4 sA[2][2][8][9];   // 4,608 B
+            alignas(16) int4 sB[2][2][8][17];  // 8,704 B
+            alignas(16) float sAs[2][2][32];   //   512 B
+            alignas(16) float sBs[2][2][64];   // 1,024 B
+        } q8_32; // 14,848 B <= 16,384 B (4 CTAs/CU on gfx906!)
+    };
+    static_assert(sizeof(PrefillQSAPostShortShared) <= 16384u, "ShortChunk QSAPost LDS must fit 4 CTAs/CU on gfx906");
+
     // =========================================================================
     // Subgroup-32 and Float4-Group-8 Q8 Quantization Helpers
     // =========================================================================
@@ -1196,9 +1209,9 @@ namespace
      *
      * Supports fused Q/fa_gate output splitting when SplitQGate == true.
      */
-    template <bool SplitQGate>
+    template <bool SplitQGate, typename SmemT>
     __device__ __forceinline__ void phaseQ8Gemm32x64K2(
-        PrefillQSAShared &smem,
+        SmemT &smem,
         const int8_t *__restrict__ a_q8,
         const float *__restrict__ a_scales,
         const DeviceNativeQuantisedMatrixDesc &W,
@@ -1433,9 +1446,9 @@ namespace
         }
     }
 
-    template <bool SplitQGate, bool ShortChunk>
+    template <bool SplitQGate, bool ShortChunk, typename SmemT>
     __device__ __forceinline__ void phaseQ8GemmDispatch(
-        PrefillQSAShared &smem,
+        SmemT &smem,
         const int8_t *__restrict__ a_q8,
         const float *__restrict__ a_scales,
         const DeviceNativeQuantisedMatrixDesc &W,
@@ -2899,13 +2912,14 @@ namespace
     // =========================================================================
     template <bool GeneralCodebooks, bool ShortChunk>
 #if defined(__GFX9__)
-    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : (ShortChunk ? 4 : 3))
 #else
     __global__ __launch_bounds__(kThreads, 2)
 #endif
     void rocmRetainedPrefillQSAPostKernel(PrefillQSAPostInvocation inv)
     {
-        __shared__ PrefillQSAShared smem;
+        using PostSmem = std::conditional_t<(!GeneralCodebooks && ShortChunk), PrefillQSAPostShortShared, PrefillQSAShared>;
+        __shared__ PostSmem smem;
         const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
         const int live_rows = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
         if (live_rows <= 0) return;

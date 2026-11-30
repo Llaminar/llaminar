@@ -3722,9 +3722,15 @@ namespace
                 staticFor<kMoETM>([&](auto R) { acc[R.value] = 0.0f; });
 
                 FastWeightBlock<GateUpCB> wcur{};
+                FastWeightBlock<GateUpCB> wnxt{};
                 int lin = col;
                 if (owns && bpr > 0)
                     fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                if constexpr (kFusedHalfWave)
+                {
+                    if (owns && bpr > 1)
+                        fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin + N), wnxt);
+                }
 
                 if constexpr (kMoEGUKB == 8 && kMoEWave == 64)
                 {
@@ -3788,8 +3794,17 @@ namespace
                             float wf_sc = 0.0f, wf_mn = 0.0f;
                             unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
                             lin += N;
-                            if (owns && b + 1 < bpr)
-                                fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                            if constexpr (kFusedHalfWave)
+                            {
+                                wcur = wnxt;
+                                if (owns && b + 2 < bpr)
+                                    fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin + N), wnxt);
+                            }
+                            else
+                            {
+                                if (owns && b + 1 < bpr)
+                                    fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                            }
 
                             staticFor<kMoETM / 2>([&](auto P) {
                                 constexpr int r0 = P.value * 2;
@@ -4207,8 +4222,10 @@ namespace
                                 {
                                     const int4 a00 = smem.moe_dn.sA[kb].a[r0][0];
                                     const int4 a01 = smem.moe_dn.sA[kb].a[r0][1];
+                                    const float2 m0 = smem.moe_dn.sMeta[kb][r0];
                                     const int4 a10 = smem.moe_dn.sA[kb].a[r0 + 1][0];
                                     const int4 a11 = smem.moe_dn.sA[kb].a[r0 + 1][1];
+                                    const float2 m1 = smem.moe_dn.sMeta[kb][r0 + 1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
@@ -4225,8 +4242,6 @@ namespace
                                     d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
                                     d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
                                     d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                    const float2 m0 = smem.moe_dn.sMeta[kb][r0];
-                                    const float2 m1 = smem.moe_dn.sMeta[kb][r0 + 1];
                                     if constexpr (DownCB == 19)
                                     {
                                         acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
