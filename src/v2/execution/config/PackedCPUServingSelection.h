@@ -16,9 +16,11 @@
  *
  * Pooled and tier paths support only the needed codecs: FP32 is the oracle
  * and FP16 is the general production codec once its pooled view, append and
- * archive exist. Q16_1 is a CPU-only exception (the CPU Auto default) with
- * no archive contract, so it requires the disk tier off. Other ring codecs
- * (TQ, Q8_1) are not extended to the pooled route.
+ * archive exist. Q16_1 is a CPU-only exception (the CPU Auto default).
+ * Design §7.1 gives every pooled codec, including Q16_1, native archive
+ * sections; until the Q16_1 archive lands, a Q16_1 instance requires the
+ * disk tier off. Other ring codecs (TQ, Q8_1) are not extended to the
+ * pooled route.
  *
  * The codec is not chosen here. The planner seals the resolved KV precision
  * into the packed table geometry; this file only decides whether the packed
@@ -104,7 +106,7 @@ namespace llaminar2
                                 "ring-only codecs (fp16 until its pooled path lands, q8_1, tq) are not pooled")
                        : ring;
         if (facts.disk_enabled && facts.kv_storage != ActivationPrecision::FP32)
-            return refuse("Packed CPU q16_1 KV has no disk archive contract; disable the paged KV disk tier or select fp32 KV storage");
+            return refuse("Packed CPU q16_1 KV disk archive is not implemented yet; disable the paged KV disk tier or select fp32 KV storage");
         return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}};
     }
 } // namespace llaminar2

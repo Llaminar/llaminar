@@ -173,15 +173,15 @@ TEST(PagedKVTierConfig, CapRefusesEveryIneligibleFact)
     EXPECT_NE(refusal(facts).find("fp32 and q16_1"), std::string::npos);
 }
 
-/** @test Q16_1 has no disk archive contract: a configured disk tier refuses
- * under both modes instead of being left unconsumed. */
+/** @test Until the Q16_1 archive lands, a configured disk tier refuses under
+ * both modes instead of being left unconsumed. */
 TEST(PagedKVTierConfig, Q16PackedServingRefusesDiskTier)
 {
     auto facts = eligibleServing();
     facts.disk_enabled = true;
     const auto automatic = resolvePackedCPUServingRoute(facts);
     EXPECT_FALSE(automatic.ok());
-    EXPECT_NE(automatic.refusal.find("no disk archive"), std::string::npos);
+    EXPECT_NE(automatic.refusal.find("disk archive is not implemented"), std::string::npos);
     facts.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
     EXPECT_FALSE(resolvePackedCPUServingRoute(facts).ok());
 }
