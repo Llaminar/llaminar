@@ -75,6 +75,15 @@ public:
     }
     /** @return Whether this entry backs an immutable shared page rather than a private publication. */
     bool sharedBacked() const noexcept { return kind_ == Kind::Shared; }
+    /** @return The EXACT immutable content version of the publication — the
+     * D4 descriptor key pairs (frame index, content version): an in-place tail
+     * extension changes the content version while keeping the frame
+     * incarnation, so the descriptor must refresh (never drop the appended
+     * rows). */
+    std::uint64_t contentVersion() const noexcept
+    {
+        return kind_ == Kind::Shared ? shared_.version() : publication_.version();
+    }
     /** @return The EXACT frame incarnation owning this page (pool identity +
      * index + generation) — the D4 descriptor key; one descriptor per live
      * frame, publication roots reference the ordinal. */

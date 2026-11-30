@@ -85,7 +85,9 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     // grow with seals) and are recomputed on every step.
     for (;;)
     {
-        table_geometry.frame_capacity = pool->geometry.frames;
+        // The descriptor slot capacity is 2x frames + 4 (the in-place content
+        // incarnations); the exact seat prices THAT geometry consistently.
+        table_geometry.frame_capacity = 2 * pool->geometry.frames + 4;
         const auto seat_table_bytes = CPUFP32PagedKVTable::physicalBytes(
             table_geometry, device, placement);
         const auto candidate_bytes = PhysicalPagePool::physicalBytes(
@@ -116,10 +118,11 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
             return std::nullopt;
         pool->geometry.frames -= shrink;
     }
-    // Final D4 wiring: the table descriptor capacity = the exact-seated pool's
-    // frame count; the complete BOM prices the FINAL geometry (descriptors +
-    // ordinals) — never the provisional one.
-    table_geometry.frame_capacity = pool->geometry.frames;
+    // Final D4 wiring: the descriptor SLOT capacity seats every (frame,
+    // content) incarnation — up to two live content versions per frame (the
+    // in-place tail extension keeps the frame while advancing content) plus
+    // reader headroom — so the table metadata prices the LIVE incarnations.
+    table_geometry.frame_capacity = 2 * pool->geometry.frames + 4;
     const auto table_bytes = CPUFP32PagedKVTable::physicalBytes(
         table_geometry, device, placement);
     if (config.disk_enabled)

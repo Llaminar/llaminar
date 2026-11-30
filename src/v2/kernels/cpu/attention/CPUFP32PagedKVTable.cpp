@@ -134,27 +134,36 @@ std::uint32_t CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page,
 {
     (void)visitor;
     const auto identity = page.frameIdentity();
-    if (identity.index >= geometry_.frame_capacity)
+    const auto content = page.contentVersion();
+    if (identity.index > geometry_.frame_capacity)
         throw std::invalid_argument("CPU page-table frame ordinal exceeds the admitted frame descriptor capacity");
-    auto &desc = descriptor(identity.index);
-    if (!desc.live() || desc.generation != identity.generation)
+    // D4 slot model: every (frame index, content version) incarnation gets a
+    // descriptor SLOT; roots reference the slot ordinal, so an in-place tail
+    // extension (same frame, NEW content) occupies a new slot and the OLD
+    // roots keep resolving the OLD bytes (never dropped, never overridden).
+    std::uint32_t free_slot = std::numeric_limits<std::uint32_t>::max();
+    for (std::size_t i = 0; i < geometry_.frame_capacity; ++i)
     {
-        // Fresh descriptor: the page is owned exactly ONCE (moved in).
-        if (desc.live() && desc.references != 0)
-            throw std::logic_error("CPU page-table frame descriptor release is inconsistent");
-        desc.page = std::move(page);
-        desc.generation = identity.generation;
-        desc.references = 1;
+        auto &candidate = descriptor(i);
+        if (candidate.live() && candidate.generation == identity.index &&
+            candidate.content == content)
+        {
+            // Immutable sharing: the same content incarnation already exists.
+            page = CPUFP32KVPage{};
+            ++candidate.references;
+            return static_cast<std::uint32_t>(i);
+        }
+        if (!candidate.live() && free_slot == std::numeric_limits<std::uint32_t>::max())
+            free_slot = static_cast<std::uint32_t>(i);
     }
-    else
-    {
-        // Immutable sharing: the descriptor already owns this frame (the old
-        // roots referenced the exact same incarnation); release the moved-in
-        // page (the duplicate owner) and reference the existing descriptor.
-        page = CPUFP32KVPage{};
-        ++desc.references;
-    }
-    return static_cast<std::uint32_t>(identity.index);
+    if (free_slot == std::numeric_limits<std::uint32_t>::max())
+        throw std::logic_error("CPU page-table frame descriptor capacity exhausted");
+    auto &desc = descriptor(free_slot);
+    desc.page = std::move(page);
+    desc.generation = identity.index;
+    desc.content = content;
+    desc.references = 1;
+    return free_slot;
 }
 
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept

@@ -84,7 +84,7 @@ TEST(PooledDenseDecode, RunnerPooledDecodeMatchesUninterruptedControl)
     // Pooled instance (fresh PMA authority) admitted, then pooled runner.
     PagedKVTierConfig tier_config; // Auto pool.
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 2 * 1024 * 1024;
+    budget.remaining_budget_bytes = 8 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
@@ -158,7 +158,7 @@ TEST(PooledDenseDecode, BindingToggleIsObservedByNextForwardGraph)
     auto make_pooled_instance = [&](int layers, PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 2 * 1024 * 1024;
+        budget.remaining_budget_bytes = 8 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
@@ -290,7 +290,7 @@ TEST(PooledDenseDecode, RunnerInPlacePrivateTailMatchesControl)
     ASSERT_OK("control prefill", control.forward(prompt.data(), 3, 1) != nullptr);
 
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 2 * 1024 * 1024;
+    budget.remaining_budget_bytes = 8 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
@@ -398,7 +398,7 @@ TEST(PooledDenseDecode, TwoRequestsShareOnePoolWithoutCrossTalk)
 
     // ONE shared instance seats both requests (2 records, banks for 2x2).
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 3 * 1024 * 1024;
+     budget.remaining_budget_bytes = 12 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
@@ -507,7 +507,7 @@ TEST(PooledDenseDecode, RunnerTruncateExportImportRoundTrip)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 3 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
@@ -640,7 +640,7 @@ TEST(PooledDenseDecode, GroupedMemberTruncateReseatsOnlyThatMember)
     fx.config.max_seq_len = 16;
 
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 3 * 1024 * 1024;
+     budget.remaining_budget_bytes = 12 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     // Enough live grant records for two steps + the truncate's private bank.
     budget.request_records = 8;
@@ -768,7 +768,7 @@ TEST(PooledDenseDecode, GroupedGateRefusesShortCursorVector)
     fx.config.max_seq_len = 16;
 
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 3 * 1024 * 1024;
+     budget.remaining_budget_bytes = 12 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
@@ -862,7 +862,7 @@ TEST(PooledDenseDecode, RunnerCancellationRetiresBorrowersExactly)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 3 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 4;
         budget.max_pages_per_request = 64;
@@ -1005,7 +1005,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
 
     // Pooled grouped: ONE shared instance, TWO bindings, batch=2 one-graph.
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 3 * 1024 * 1024;
+     budget.remaining_budget_bytes = 12 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 4;
     budget.max_pages_per_request = 64;
@@ -1145,7 +1145,7 @@ TEST(PooledDenseDecode, TailCopyBytesMeasurement)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 4;
         budget.max_pages_per_request = 128;
@@ -1299,7 +1299,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
@@ -1543,7 +1543,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
@@ -1732,7 +1732,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachEffectiveUseOrdering)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
@@ -1884,7 +1884,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachTouchRefusalLeavesDestinationFresh)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
@@ -2040,7 +2040,7 @@ TEST(PooledDenseDecode, ContinuedPrefillAfterSharedAttachMatchesControl)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;
@@ -2184,7 +2184,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
 
     // POOLED: one instance, two bindings, single-binding prefills (M3).
     PagedKVPoolBudget budget;
-    budget.remaining_budget_bytes = 4 * 1024 * 1024;
+     budget.remaining_budget_bytes = 12 * 1024 * 1024;
     budget.frame_bytes = 4 * 1024;
     budget.request_records = 8;
     budget.max_pages_per_request = 64;
@@ -2285,7 +2285,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
     auto make_instance = [&](PagedKVInstance &out) -> bool
     {
         PagedKVPoolBudget budget;
-        budget.remaining_budget_bytes = 4 * 1024 * 1024;
+         budget.remaining_budget_bytes = 12 * 1024 * 1024;
         budget.frame_bytes = 4 * 1024;
         budget.request_records = 8;
         budget.max_pages_per_request = 64;

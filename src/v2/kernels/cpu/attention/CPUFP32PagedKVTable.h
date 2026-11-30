@@ -271,12 +271,15 @@ private:
      * with a new generation lands in the same slot after release). */
     struct FrameDescriptor
     {
-        // The page is FIRST (offset 0): the D4 ordinal view resolves a frame
+        // The page is FIRST (offset 0): the D4 ordinal view resolves a slot
         // ordinal as storage + ordinal * stride and reads the page directly —
         // any leading metadata offset would reinterpret a generator field as a
-        // page and produce garbage operands.
+        // page and produce garbage operands. A slot = ONE (frame index,
+        // content version) incarnation; roots reference the slot, so an
+        // in-place extension (same frame, new content) gets its own slot.
         CPUFP32KVPage page;
-        std::uint64_t generation = 0;
+        std::uint64_t generation = 0; ///< Pool frame index (identity).
+        std::uint64_t content = 0;    ///< Immutable content version.
         size_t references = 0;
         bool live() const noexcept { return references != 0; }
     };
