@@ -125,8 +125,13 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         CPUStorageInitialization::Uninitialized).allocate(authority);
     banks_ = CPUStorageRoot<Bank>(geometry.bank_count, PhysicalMemoryOwner::KVCache, device, placement,
         CPUStorageInitialization::Uninitialized).allocate(authority);
-    // Zeroed bytes would denote chunk 0, not an empty root.
-    std::fill_n(banks_.data(), banks_.size(), Bank{});
+    // Initialize typed empty roots and their intrusive admission order.
+    // Zero-filled storage would incorrectly refer to chunk zero.
+    for (auto i = banks_.size(); i-- != 0;)
+    {
+        banks_[i] = Bank{.next_free = free_bank_};
+        free_bank_ = static_cast<int>(i);
+    }
     // Lease cells (concurrency) and replica records (retained incarnations)
     // are both admitted by the same authority and priced in physicalBytes, so
     // no heap allocation exists outside PMA and the instance BOM is exact.
@@ -424,39 +429,28 @@ CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::pageOrdinal(const Bank 
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept
 {
     auto &state = banks_[bank];
-    releaseChunk(std::exchange(state.root, Chunk::kEmpty), chunk_height_);
-    state.pages = state.readers = 0;
-    state.rows = 0;
-    state.accepting_readers = false;
-    state.phase = Phase::Free;
-    // M5: the request binding belongs to the publication and dies with it.
-    // A bank returning to Free is entirely unbound; a reused bank can never
-    // inherit another request's binding.
-    state.request_id = 0;
-    state.slot = -1;
-    // The bank's publication retires; live touch LEASES remain owned by their
-    // receipts (the snapshot keeps the exact identity) until each is
-    // acknowledged. Clearing never drops an obligation (R10).
+    if (state.phase == Phase::Free || !occupied_banks_) std::terminate();
+    releaseChunk(state.root, chunk_height_);
+    // The publication binding dies with the bank; touch leases retain their
+    // independent receipt identity and are not retired by recycling a bank.
+    state = Bank{.next_free = free_bank_};
+    free_bank_ = static_cast<int>(bank);
+    --occupied_banks_;
 }
+
 std::optional<CPUFP32PagedKVTable::Update> CPUFP32PagedKVTable::tryBeginUpdate()
 {
-    for (size_t bank = 0; bank < banks_.size(); ++bank)
-    {
-        auto &state = banks_[bank];
-        if (state.phase != Phase::Free) continue;
-        // S4/D5: version identities are MONOTONIC u64 serials — never a
-        // lifetime budget (B4 gone: the server can never exhaust its identity
-        // space; banks recycle forever). The only admission gate is the live
-        // ROOT capacity (banks_) — the physical frames bound live work.
-        auto self = shared_from_this();
-        state.version = next_version_ == std::numeric_limits<std::uint64_t>::max()
-            ? 0 : ++next_version_; // Sealed on the 2^64 boundary (never wraps).
-        if (state.version == 0)
-            return std::nullopt; // Exhausted: permanent refusal, no wrap.
-        state.phase = Phase::Preparing;
-        return Update(std::move(self), bank, state.version);
-    }
-    return std::nullopt;
+    if (free_bank_ < 0 || next_version_ == std::numeric_limits<std::uint64_t>::max())
+        return std::nullopt;
+    const auto bank = static_cast<std::size_t>(free_bank_);
+    auto &state = banks_[bank];
+    if (state.phase != Phase::Free) std::terminate();
+    auto self = shared_from_this();
+    free_bank_ = std::exchange(state.next_free, -1);
+    ++occupied_banks_;
+    state.version = ++next_version_;
+    state.phase = Phase::Preparing;
+    return Update(std::move(self), bank, state.version);
 }
 
 // S4 exit: the finite-issuance reservation machinery is deleted. Accepted
@@ -726,58 +720,20 @@ bool CPUFP32PagedKVTable::bindPublication(Snapshot &snapshot,
 std::optional<CPUFP32PagedKVTable::Snapshot> CPUFP32PagedKVTable::resolveSnapshotRef(
     const PagedKVSnapshotRef &ref)
 {
-    if (!ref.valid() || ref.authority_id != authority_identity_)
-        return std::nullopt; // Foreign incarnation: refuse (never a different table).
-    if (ref.request_id == 0)
-        return std::nullopt; // K1: request binding is mandatory (never a bare ref).
-    // O(1) resolution: the bank hint is VERIFIED against the exact version
-    // before any borrow (it is a hint, never identity). A hint pointing at a
-    // reused bank with a different version refuses rather than scanning on
-    // (the caller may only fall back to a scan when the hint is invalid).
-    if (ref.bank_hint >= 0 &&
-        static_cast<std::size_t>(ref.bank_hint) < banks_.size())
-    {
-        auto &hinted = banks_[static_cast<std::size_t>(ref.bank_hint)];
-        if (hinted.phase == Phase::Published && hinted.pages &&
-            hinted.version == ref.publication_version)
-        {
-            // L2: exact request and slot binding match (an unbound, or a
-            // differently-bound, publication never resolves).
-            if (hinted.request_id != ref.request_id || hinted.slot != ref.slot)
-                return std::nullopt;
-            if (hinted.accepting_readers &&
-                hinted.readers < geometry_.readers_per_bank)
-            {
-                auto self = shared_from_this();
-                ++hinted.readers;
-                return Snapshot(std::move(self), static_cast<std::size_t>(ref.bank_hint),
-                    hinted.version);
-            }
-            return std::nullopt; // Exact hint, reader envelope exhausted: refuse.
-        }
-        // Hint mismatch: a reused/superseded bank can never serve this version.
-        return std::nullopt; // O(1): never scan a bank that wrongly hints.
-    }
-    // No hint: fall back to the authenticated scan (J3 path, used when the
-    // minted ref predates the hint field or came from a legacy owner).
-    for (std::size_t bank = 0; bank < banks_.size(); ++bank)
-    {
-        auto &state = banks_[bank];
-        // EXACT version authentication: a retired/reused bank has a different
-        // monotonic version, so a stale ref can never borrow another request's
-        // history or a superseded publication (J3).
-        if (state.phase != Phase::Published || !state.pages ||
-            state.version != ref.publication_version)
-            continue;
-        if (state.request_id != ref.request_id || state.slot != ref.slot)
-            continue; // L2: a differently-bound publication never resolves.
-        if (!state.accepting_readers || state.readers == geometry_.readers_per_bank)
-            return std::nullopt;
-        auto self = shared_from_this();
-        ++state.readers;
-        return Snapshot(std::move(self), bank, state.version);
-    }
-    return std::nullopt; // No live publication with this exact version.
+    if (!ref.valid() || ref.authority_id != authority_identity_ || !ref.request_id ||
+        ref.bank_hint < 0 || static_cast<std::size_t>(ref.bank_hint) >= banks_.size())
+        return std::nullopt;
+    // A minted CPU ref always has a locator. The locator never authenticates
+    // a borrow: check the full publication and request identity at that slot.
+    const auto bank = static_cast<std::size_t>(ref.bank_hint);
+    auto &state = banks_[bank];
+    if (state.phase != Phase::Published || state.version != ref.publication_version ||
+        state.request_id != ref.request_id || state.slot != ref.slot ||
+        !state.accepting_readers || state.readers >= geometry_.readers_per_bank)
+        return std::nullopt;
+    auto self = shared_from_this();
+    ++state.readers;
+    return Snapshot(std::move(self), bank, state.version);
 }
 
 std::optional<CPUFP32PagedKVTable::Snapshot> CPUFP32PagedKVTable::Snapshot::tryBorrow() const

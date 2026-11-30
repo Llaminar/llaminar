@@ -231,11 +231,7 @@ public:
      */
     LiveClassDemand liveClassDemand() const noexcept
     {
-        LiveClassDemand demand;
-        for (const auto &bank : banks_)
-            if (bank.phase != Phase::Free) ++demand.occupied_banks;
-        demand.live_leases = effective_use_.pendingCount();
-        return demand;
+        return {occupied_banks_, effective_use_.pendingCount()};
     }
     /** @brief Append-index work, separate from attention and root-list traversal. */
     struct DescriptorLookupWork
@@ -264,6 +260,7 @@ private:
         bool accepting_readers = false;
         std::uint64_t request_id = 0; ///< Published request binding (L2: resolve checks it).
         int slot = -1;                ///< Published request slot binding.
+        int next_free = -1;           ///< Intrusive free list; valid only in Phase::Free.
     };
     using DescriptorLink = std::uint32_t;
     static constexpr DescriptorLink kBranchTag = DescriptorLink{1} << 31;
@@ -347,6 +344,8 @@ private:
     ChunkLink free_chunk_ = Chunk::kEmpty;
     unsigned chunk_height_ = 0;
     AlignedVector<Bank> banks_;
+    std::size_t occupied_banks_ = 0;
+    int free_bank_ = -1;
     AlignedVector<EffectiveUseJournal::LeaseCell> use_cells_; ///< PMA-admitted lease cells.
     AlignedVector<EffectiveUseJournal::ReplicaRecord> use_records_; ///< PMA-admitted replica records.
     EffectiveUseJournal effective_use_;       ///< Lease + replica-record journal (non-owning).

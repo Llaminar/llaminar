@@ -635,13 +635,24 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     };
     auto update_a = table->tryBeginUpdate();
     ASSERT_TRUE(update_a);
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
+    auto spare = table->tryBeginUpdate();
+    ASSERT_TRUE(spare);
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 2u);
+    EXPECT_FALSE(table->tryBeginUpdate());
     update_a->append(page(1.0f));
     auto snap_a = update_a->commit();
     ASSERT_TRUE(table->bindPublication(snap_a, /*request_id=*/5, /*slot=*/1));
     auto ref_a = table->refFor(snap_a, 5, 1);
     ASSERT_TRUE(ref_a.valid());
-    // Release the only reader: the bank returns to Free, fully unbound.
+    // A borrowed root occupies its original bank until its last reader exits.
+    auto reader_a = table->resolveSnapshotRef(ref_a);
+    ASSERT_TRUE(reader_a);
     snap_a = {};
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 2u);
+    EXPECT_FALSE(table->tryBeginUpdate());
+    reader_a.reset();
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
     // Reuse the same physical bank: the new publication binds to a DIFFERENT
     // request with no stale binding. The old ref can never resolve (its
     // version was already retired), and the new binding is clean.
@@ -653,9 +664,21 @@ TEST(CPUFP32PagedKVTable, ReleasedBankReuseHasNoStaleBinding)
     EXPECT_FALSE(table->resolveSnapshotRef(ref_a)); // Superseded version: refuse.
     auto ref_b = table->refFor(snap_b, 6, 0);
     ASSERT_TRUE(ref_b.valid());
-    EXPECT_EQ(ref_b.publication_version, ref_a.publication_version + 1);
+    EXPECT_EQ(ref_b.bank_hint, ref_a.bank_hint);
+    EXPECT_GT(ref_b.publication_version, ref_a.publication_version);
+    for (const auto invalid_hint : {-1, static_cast<int>(table->bankCount())})
+    {
+        auto unlocated = ref_b;
+        unlocated.bank_hint = invalid_hint;
+        EXPECT_FALSE(table->resolveSnapshotRef(unlocated));
+    }
     auto resolved_b = table->resolveSnapshotRef(ref_b);
     ASSERT_TRUE(resolved_b);
+    spare.reset();
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 1u);
+    snap_b = {};
+    resolved_b.reset();
+    EXPECT_EQ(table->liveClassDemand().occupied_banks, 0u);
 }
 
 /** @test R24: a superseded-but-still-published version resolves while a reader holds it. */
