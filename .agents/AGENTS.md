@@ -184,6 +184,19 @@ prove economical GPU execution.
     graph capture, collectives, stochastic sampling, dynamic depth, prefix
     cache, TurboQuant, and optimized kernels. Test-only deterministic modes or
     disabled optimizations do not certify production.
+
+**The PyTorch/Hugging Face frozen-history KLD panel is the golden accuracy
+reference.** Model numerical parity across every backend and topology is
+certified against the independent exact-GGUF CPU/FP32 PyTorch/HF reference via
+the multi-prompt, frozen-history final-logit KLD panel (`scripts/ci/release_accuracy_panels.py`,
+`scripts/ci/release_accuracy_prompts.json`, `scripts/ci/full_vocabulary_metrics.py`,
+and `tests/v2/integration/parity/AccuracyPanelHistory.h`), scoring complete FP32
+vocabulary logits in FP64 with separate prefill and decode mean KL, top-1
+agreement, top-5 overlap, and byte-identical reset replay. Short token-ID smoke
+checks do not certify numerical parity, and the legacy single-prompt `kld-canary`
+is retired. See `.agents/llaminar-testing/SKILL.md` (and
+`.agents/llaminar-testing/references/accuracy-panels.md`) for how to run the
+panel and replay divergent histories through every layer and stage.
 19. **Coverage is total, not anecdotal.** Sweep every supported tensor
     format/codebook and backend, all grouped operations, dense and MoE models,
     MTP and non-MTP lanes, and representative geometries. Cover M from 1 through
@@ -465,6 +478,7 @@ documentation.
 | Durable movement defaults and runtime policy | `src/v2/execution/config/RuntimeConfig.h`, `src/v2/execution/moe/DeviceMoERebalancePolicyShared.h` |
 | Runtime environment variables | `src/v2/utils/DebugEnv.h` |
 | Test names, labels, and registration | `tests/v2/CMakeLists.txt` |
+| Golden accuracy reference (PyTorch/HF KLD panels) | `.agents/llaminar-testing/SKILL.md`, `.agents/llaminar-testing/references/accuracy-panels.md`, `scripts/ci/release_accuracy_panels.py`, `scripts/ci/full_vocabulary_metrics.py` |
 | Testing workflow | `.agents/llaminar-testing/SKILL.md`, `tests/v2/integration/parity/README.md`, `docs/production-ci.md`, and CMake registration |
 | Public docs and release reports | `docs/public/`, `mkdocs.public.yml`, `scripts/ci/build_public_docs.py`; published GitHub release attachments own the evidence |
 | Backend tuning procedure | `.agents/*-tuning/SKILL.md` |
@@ -1323,7 +1337,10 @@ gate are:
 - `src/v2/execution/debug/AsyncStageDumper.h`
 - `tests/v2/integration/execution/debug/Test__StageDumpIntegrity.cpp`
 
-Use `.agents/llaminar-testing/SKILL.md` for the testing workflow. For model parity, read
+Use `.agents/llaminar-testing/SKILL.md` for the testing workflow and for how to
+run the **golden accuracy reference**: the multi-prompt, frozen-history
+PyTorch/Hugging Face KLD panel (`.agents/llaminar-testing/references/accuracy-panels.md`,
+`scripts/ci/release_accuracy_panels.py`). For model parity diagnosis, read
 `tests/v2/integration/parity/README.md` and discover the exact registered
 diagnostic campaigns. On token drift or suspected accuracy errors, select the
 matching HF cell and use its CSVs to find the first divergent stage; do not

@@ -1853,13 +1853,6 @@ class BenchmarkPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload,allow_focused_diagnostic=True)
         bad=copy.deepcopy(panel);bad.update(mode='local_paired_canonical_accuracy',passed=True)
         with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload)
-        import model_kld_canary
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(panel,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
-        spoofed=copy.deepcopy(panel);spoofed.update(schema=1,passed=True,source_revision='fixture',image={},
-            corpus_manifest_digest='fixture',cpu_isa='AVX512',diagnostic_only=False,full_preflight=True)
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(spoofed,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
 
     def _assert_declared_focused_scope_reuses_complete_row_and_original_pilot_evaluator(self):
         """Actual tiny scored rows exercise original evaluator negatives, not a replacement scorer."""

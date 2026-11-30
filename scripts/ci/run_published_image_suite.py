@@ -715,7 +715,7 @@ def run_opencode(args, pair: dict, directory: Path) -> dict:
     return result
 
 
-def admit_e2e(bundle: Path, pair: dict, *, require_model_kld: bool = False,
+def admit_e2e(bundle: Path, pair: dict, *,
               require_qfn_source_admission: bool = False) -> tuple[dict, dict]:
     """Authenticate both image-bound suites before any benchmark is started."""
     previous = json.loads((bundle / "images.json").read_text())
@@ -743,20 +743,6 @@ def admit_e2e(bundle: Path, pair: dict, *, require_model_kld: bool = False,
         reports[isa] = report
     if require_qfn_source_admission or receipt.get('qfn_source_admission_required'):
         validate_source_admission(bundle,pair,receipt)
-    if require_model_kld and receipt.get('model_kld_required') is not True:
-        raise ValueError('Master release requires GPU KL canaries')
-    if receipt.get('model_kld_required'):
-        from model_kld_canary import validate_report as validate_kld
-        from model_kld_corpus import CATALOG
-        approval = json.loads(CATALOG.read_text())
-        if set(receipt.get('model_kld_reports', {})) != set(ISAS):
-            raise ValueError('Incomplete KL canary ISA pair')
-        for isa in ISAS:
-            numerical = json.loads((bundle / isa.lower() / 'kld/kld-canaries.json').read_text())
-            validate_kld(numerical, source_revision=pair['source']['revision'], cpu_isa=isa,
-                         image=pair['images'][isa]['id'], corpus_manifest_digest=approval['manifest_digest'])
-            if digest(numerical) != receipt['model_kld_reports'][isa]:
-                raise ValueError('KL canary report changed after E2E')
     return manifest, reports
 
 

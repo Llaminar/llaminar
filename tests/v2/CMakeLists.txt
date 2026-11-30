@@ -5706,16 +5706,7 @@ set_tests_properties(V2_Integration_DevelopHardwarePreflightCoverage PROPERTIES
     TIMEOUT 15
 )
 
-# Model-free admission, phase thresholds and lifecycle failures are fast gates.
-# Full vocabulary/model work belongs only to the published master GPU gate.
-add_test(NAME V2_Unit_ModelKLDCanary
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_model_kld_canary.py)
-set_tests_properties(V2_Unit_ModelKLDCanary PROPERTIES
-    LABELS "V2;Unit;DeviceFree;Numerics;Regression" TIMEOUT 30)
-add_test(NAME V2_Integration_ModelKLDCanary
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_model_kld_canary.py)
-set_tests_properties(V2_Integration_ModelKLDCanary PROPERTIES
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Regression" TIMEOUT 30)
+# Legacy single-prompt v1 KLD canary is retired; schema-2 observer CLI smoke stays in preflight.
 add_v2_test(V2_Integration_ModelKLDCanaryCLI
     COMMAND $<TARGET_FILE:llaminar_model_kld_canary> --help
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Regression"
@@ -42644,8 +42635,8 @@ endif()
 
 # Local numerical subprocesses retain explicit device identities from their owner.
 add_v2_test(V2_Integration_ModelKLDLocalDeviceEnvironment
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_model_kld_canary.py
-        ModelKLDLifecycleTests.test_local_native_subprocess_preserves_only_explicit_device_and_hwloc_selection
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_model_kld_corpus_execution.py
+        LocalSubprocessEnvironmentTests.test_local_native_subprocess_preserves_only_explicit_device_and_hwloc_selection
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Numerics;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDLocalDeviceEnvironment)

@@ -1069,4 +1069,41 @@ class DeclaredBenchmarkRepresentationTests(unittest.TestCase):
         legacy['diagnostic_benchmark']['configuration_policy']='lossless_declared_document_v1'
         with self.assertRaises(ValueError):adapter.declared_benchmark_profile(legacy)
 
+
+class LocalSubprocessEnvironmentTests(unittest.TestCase):
+    """Local schema-2 panel subprocesses retain only explicit device/hwloc identities."""
+    def test_local_native_subprocess_preserves_only_explicit_device_and_hwloc_selection(self):
+        selected={'ROCR_VISIBLE_DEVICES':'GPU-recorded-mi50-a,GPU-recorded-mi50-b',
+                  'HIP_VISIBLE_DEVICES':'0,1','CUDA_VISIBLE_DEVICES':'',
+                  'GPU_DEVICE_ORDINAL':'0','HWLOC_COMPONENTS':'-gl,-opencl','HOME':'/recorded/user-home'}
+        parent={'PATH':'/usr/bin',**selected,'LD_PRELOAD':'/foreign/preload.so',
+                'LD_LIBRARY_PATH':'/foreign/runtime','HSA_OVERRIDE_GFX_VERSION':'9.0.6',
+                'UNRELATED_PARENT_VALUE':'not-forwarded'}
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);model=root/'fixture.gguf';model.write_bytes(b'abcd')
+            args=SimpleNamespace(binary=root/'binary',keep_logits=False)
+            local_adapter=SimpleNamespace(environment={},paired=None,devices=['cuda:0','rocm:0'],
+                topology={'id':'recorded','expected_config':{'configuration':{'mpi_procs':1}}},
+                prepare=lambda *_:(root/'input.json',['--no-mtp']),backends=['cuda','rocm'])
+            with patch.dict(runner.os.environ,parent,clear=True),patch.object(runner,'physical_workers',return_value=1), \
+                 patch.object(runner.driver,'begin'),patch.object(runner.driver,'finish',return_value=True), \
+                 patch.object(runner,'retire'),patch.object(runner.subprocess,'Popen',side_effect=RuntimeError('recorded Popen boundary')) as launch:
+                with self.assertRaisesRegex(RuntimeError,'recorded Popen boundary'):
+                    runner.execute_cell(args,{},'qwen4exp','cuda',model,root/'cell',None,adapter=local_adapter)
+            actual=launch.call_args.kwargs['env']
+            for key,value in selected.items():self.assertEqual(actual[key],value)
+            for key in ('LD_PRELOAD','HSA_OVERRIDE_GFX_VERSION','UNRELATED_PARENT_VALUE'):
+                self.assertNotIn(key,actual)
+            self.assertEqual(actual['LD_LIBRARY_PATH'],str(args.binary.parent))
+            receipt=json.loads((root/'cell/controller.json').read_text())
+            for key,value in selected.items():self.assertEqual(receipt['environment'][key],value)
+
+    def test_legacy_v1_canary_invocation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            args=SimpleNamespace(binary=root/'binary',keep_logits=False)
+            with self.assertRaisesRegex(ValueError,'retired'):
+                runner.execute_cell(args,{},'dense','cuda',root/'m.gguf',root/'cell',None,adapter=None)
+
+
 if __name__=='__main__':unittest.main()
