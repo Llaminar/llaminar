@@ -1043,7 +1043,7 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
         EXPECT_EQ(hit.position(), 12);
         // Read-only hit custody: the extents stay the durable copy (no
         // unlink, no credit transfer); the effective-use refresh still runs.
-        EXPECT_EQ(flow->record(1, 100)->stored_rows, 8);
+        EXPECT_EQ(flow->record(1, 100)->stored_rows, 12); // Full store-resident count.
         // The hit REFRESHED the lifetime receipt (effective use): the record
         // remains and a re-demotion works after the restore.
         ASSERT_TRUE(flow->setLive(1, 100, false));

@@ -194,7 +194,8 @@ public:
      */
     bool restore(std::uint64_t namespace_id, std::uint64_t prefix_id,
         PooledKVBlockForward &binding, std::string *refusal = nullptr,
-        std::optional<std::size_t> max_visible_rows = std::nullopt);
+        std::optional<std::size_t> max_visible_rows = std::nullopt,
+        std::size_t *sections_read = nullptr);
 
     /** @brief Pure retention resolution — no mutation, no record. The
      * serving boundary validates on EVERY path (miss, disk hit, RAM stem hit)

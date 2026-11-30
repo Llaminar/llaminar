@@ -790,7 +790,7 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
         return outcome;
     }
     rec->resident_head_rows = head_rows;
-    rec->stored_rows = binding.position();
+    rec->stored_rows = *rows0; // FULL store-resident row count (pre-truncate).
     // Split the published extents: the first `layers` are HEAD slices, the
     // rest TAIL. Any PREVIOUS generation extents (replacement store) are
     // retired exactly now that the new store is durable (R51).
@@ -916,8 +916,10 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
 }
 
 bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
-    PooledKVBlockForward &binding, std::string *refusal, std::optional<std::size_t> max_visible_rows)
+    PooledKVBlockForward &binding, std::string *refusal,
+    std::optional<std::size_t> max_visible_rows, std::size_t *sections_read)
 {
+    if (sections_read) *sections_read = 0;
     if (refusal) refusal->clear();
     auto *rec = findRecord(ns, prefix);
     if (!rec)
@@ -1010,16 +1012,24 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
                     *refusal = "restore missing typed tail layer " + std::to_string(layer);
                 return false;
             }
-    // Read every typed extent back in ordinal (layer) order; the store
-    // verifies identity and digest, and the binding enforces the ROUTE's
-    // trust/ancestry expectations BEFORE a single byte is staged.
+    // RESTORE-ON-DEMAND (S7): read only the extents that can contain the
+    // requested visible boundary. A boundary inside the resident head rows
+    // needs NO tail I/O at all; otherwise the tail is read and the import
+    // trims to the visible count. The store verifies identity and digest,
+    // and the binding enforces the ROUTE's trust/ancestry expectations
+    // BEFORE a single byte is staged.
     std::vector<PagedKVArchive> archives;
     auto *store = instance_.diskStore();
+    const std::size_t needed = max_visible_rows.value_or(
+        static_cast<std::size_t>(rec->stored_rows));
+    const bool skip_tail = !rec->tail_extents.empty() &&
+        static_cast<std::size_t>(rec->resident_head_rows) >= needed;
+    std::size_t bytes_read = 0;
     for (int layer_index = 0; layer_index < expected; ++layer_index)
     {
         const auto *head_key = head_by_layer[static_cast<std::size_t>(layer_index)];
-        const auto *tail_key = rec->tail_extents.empty()
-            ? nullptr : tail_by_layer[static_cast<std::size_t>(layer_index)];
+        const auto *tail_key = rec->tail_extents.empty() ||
+            skip_tail ? nullptr : tail_by_layer[static_cast<std::size_t>(layer_index)];
         std::string head_refusal, tail_refusal;
         auto head = store->get(*head_key, &head_refusal);
         if (!head)
@@ -1029,12 +1039,24 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
                     std::to_string(layer_index) + ": " + head_refusal;
             return false;
         }
+        if (sections_read) ++(*sections_read);
+        bytes_read += head->payload().size();
         if (tail_key == nullptr)
         {
-            // Head-only store (single-page prefix): the head covers the whole
-            // prefix — validate the stored row count before serving it.
-            if (static_cast<int>(head->meta().rows) != rec->stored_rows)
+            // HEAD-ONLY READ for a hybrid (tail skipped on a stem): the head
+            // extents must cover the requested visible boundary.
+            if (!rec->tail_extents.empty())
             {
+                if (static_cast<int>(head->meta().rows) < static_cast<int>(needed))
+                {
+                    if (refusal)
+                        *refusal = "head-only restore boundary exceeds the resident head rows";
+                    return false;
+                }
+            }
+            else if (static_cast<int>(head->meta().rows) != rec->stored_rows)
+            {
+                // Whole-prefix head-only store: validate the stored count.
                 if (refusal)
                     *refusal = "head-only restore row count disagrees with the record ("
                         + std::to_string(head->meta().rows) + " vs " +
@@ -1052,6 +1074,8 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
                     std::to_string(layer_index) + ": " + tail_refusal;
             return false;
         }
+        if (sections_read) ++(*sections_read);
+        bytes_read += tail->payload().size();
         try
         {
             // Head + tail carry the SAME stamped provenance (concat refuses a
@@ -1077,6 +1101,11 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     (void)owner_.refresh(rec->owner_key, ordinal());
     PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
         "pooled_prefix", "cpu");
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_restore_bytes",
+        static_cast<double>(bytes_read), "pooled_prefix", "cpu");
+    PerfStatsCollector::addCounter("prefix_kv",
+        skip_tail ? "pooled_restore_head_only" : "pooled_restore_full",
+        1.0, "pooled_prefix", "cpu");
 
     // S7 read-only hit custody: the disk extents are the persistent tier.
     // A hit only READS them (zero puts, zero unlinks); the store keeps the

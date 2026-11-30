@@ -186,6 +186,46 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
     }
 }
 
+/** @test S7 restore-on-demand: a boundary inside the resident head rows
+ * reads ONLY the head extents (zero tail I/O, exact section count); the full
+ * boundary reads head+tail. Byte parity is unchanged in both modes. */
+TEST(PooledKVPrefixFlow, RestoreReadsOnlyRequiredSections)
+{
+    FlowFixture fx;
+    auto source = publishArchive(fx, /*rows=*/12, /*seed=*/6);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
+    ASSERT_TRUE(flow.setLive(3, 95, false));
+    auto &binding = fx.open(820);
+    ASSERT_TRUE(binding.importPrefix(std::array{source}, 0, 0));
+    ASSERT_TRUE(flow.demoteTail(3, 95, binding, 1).ok());
+    const auto *rec = flow.record(3, 95);
+    ASSERT_TRUE(rec != nullptr);
+    ASSERT_EQ(rec->resident_head_rows, 8);
+    // Stem inside the head: exactly one section read (head only).
+    auto &stem = fx.open(821);
+    std::size_t read_count = 0;
+    std::string refusal;
+    ASSERT_TRUE(flow.restore(3, 95, stem, &refusal, /*max_visible=*/6, &read_count))
+        << refusal;
+    EXPECT_EQ(read_count, 1u) << "no tail I/O for a head-contained boundary";
+    EXPECT_EQ(stem.position(), 6);
+    EXPECT_EQ(flow.record(3, 95)->head_extents.size(), 1u)
+        << "the read is non-destructive (extents stay)";
+    // Full boundary: head + tail sections are both read.
+    auto &full = fx.open(822);
+    read_count = 0;
+    ASSERT_TRUE(flow.restore(3, 95, full, &refusal, /*max_visible=*/12, &read_count))
+        << refusal;
+    EXPECT_EQ(read_count, 2u);
+    EXPECT_EQ(full.position(), 12);
+    auto reexport = full.exportLayer(0);
+    ASSERT_TRUE(reexport.has_value());
+    const auto a = source.serialize();
+    const auto b = reexport->serialize();
+    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
+}
+
 /** @test RESTORE FAILS CLOSED on a tampered tail: after demotion the tail
  * file's bytes are bit-flipped (store digest bind refuses) — no import, the
  * record keeps its extents. */
