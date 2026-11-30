@@ -50,6 +50,7 @@ namespace
 {
     constexpr int kThreads = 256;
     constexpr int kMoETM = 16;
+    constexpr int kMoEDnTM = 24;
     constexpr int kMoEKB = 5;
 #if defined(__GFX9__)
     constexpr int kMoEGUKB = 8;
@@ -218,7 +219,7 @@ namespace
         L.expert_counts_off = b; b += align64(E * sizeof(std::int32_t));
         L.expert_offsets_off = b; b += align64((E + 1u) * sizeof(std::int32_t));
         L.write_heads_off = b; b += align64(E * sizeof(std::int32_t));
-        L.compact_tiles_off = b; b += align64((max_slots + E) * sizeof(std::uint32_t));
+        L.compact_tiles_off = b; b += align64(2u * (max_slots + E) * sizeof(std::uint32_t));
         L.grouped_slot_ids_off = b; b += align64(max_slots * sizeof(std::int32_t));
         const std::size_t max_sh_sk_rows = (5u * M > 14u * (M < 128u ? M : 128u))
             ? (5u * M) : (14u * (M < 128u ? M : 128u));
@@ -408,15 +409,15 @@ namespace
         struct
         {
             struct MoEDnSABlock {
-                alignas(16) int4 a[kMoETM][2];
+                alignas(16) int4 a[kMoEDnTM][2];
                 alignas(16) int4 pad; // +16B bank-conflict-free stride for KB=5 staging & reads
             };
             MoEDnSABlock sA[kMoEKB];
-            float2 sMeta[kMoEKB][kMoETM];
-            int sSlot[kMoETM];
-            float sW[kMoETM];
+            float2 sMeta[kMoEKB][kMoEDnTM];
+            int sSlot[kMoEDnTM];
+            float sW[kMoEDnTM];
             int ti;
-        } moe_dn; // 3,412 B
+        } moe_dn; // 5,076 B (<< 21,504 B; supports TM=24 on C1 and TM=16 on C2!)
         struct
         {
             int eid[kDeviceMoEMaxTopK];
@@ -2046,7 +2047,7 @@ namespace
         {
             for (int e = tid; e < inv.num_experts; e += kThreads)
                 expert_counts[e] = 0;
-            if (tid < 5)
+            if (tid < 6)
                 ctrl[tid] = 0;
         }
 
@@ -2794,7 +2795,8 @@ namespace
     }
 
     // =========================================================================
-    // Phase 4c: Single-CTA Prefix Sum + Compact Active-Expert TM=12 Tile Directory
+    // Phase 4c: Single-CTA Prefix Sum + 4-Bucket Heavy-First Active-Expert
+    //           Tile Directories (TM=16 for Gate/Up -> ctrl[2], TM=24 for Down -> ctrl[4])
     // =========================================================================
     __device__ __forceinline__ void phase4cBuildCompactDirectory(
         const PrefillHCFFNInvocation &inv,
@@ -2812,44 +2814,43 @@ namespace
         const int e1 = e0 + 1;
         const int c0 = (e0 < E) ? expert_counts[e0] : 0;
         const int c1 = (e1 < E) ? expert_counts[e1] : 0;
-        const int t0 = (c0 > 0) ? ((c0 + kMoETM - 1) / kMoETM) : 0;
-        const int t1 = (c1 > 0) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
 
         const int sg = tid >> 5;
         const int ln = tid & 31;
-        int p_tok = c0 + c1;
-        int p_tile = t0 + t1;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1)
-        {
-            const int nt = __shfl_up(p_tok, off, 32);
-            const int nl = __shfl_up(p_tile, off, 32);
-            if (ln >= off) { p_tok += nt; p_tile += nl; }
-        }
-        if (ln == 31) { smem.scan.wave_tok[sg] = p_tok; smem.scan.wave_tile[sg] = p_tile; }
-        __syncthreads();
-        if (tid < 8)
-        {
-            int wt = smem.scan.wave_tok[tid];
-            int wl = smem.scan.wave_tile[tid];
+        auto scanPair = [&](int &a, int &b) __attribute__((always_inline)) {
             #pragma unroll
-            for (int off = 1; off < 8; off <<= 1)
+            for (int off = 1; off < 32; off <<= 1)
             {
-                const int nt = __shfl_up(wt, off, 8);
-                const int nl = __shfl_up(wl, off, 8);
-                if (tid >= off) { wt += nt; wl += nl; }
+                const int na = __shfl_up(a, off, 32);
+                const int nb = __shfl_up(b, off, 32);
+                if (ln >= off) { a += na; b += nb; }
             }
-            smem.scan.wave_tok[tid] = wt;
-            smem.scan.wave_tile[tid] = wl;
-        }
-        __syncthreads();
+            if (ln == 31) { smem.scan.wave_tok[sg] = a; smem.scan.wave_tile[sg] = b; }
+            __syncthreads();
+            if (tid < 8)
+            {
+                int wa = smem.scan.wave_tok[tid];
+                int wb = smem.scan.wave_tile[tid];
+                #pragma unroll
+                for (int off = 1; off < 8; off <<= 1)
+                {
+                    const int na = __shfl_up(wa, off, 8);
+                    const int nb = __shfl_up(wb, off, 8);
+                    if (tid >= off) { wa += na; wb += nb; }
+                }
+                smem.scan.wave_tok[tid] = wa;
+                smem.scan.wave_tile[tid] = wb;
+            }
+            __syncthreads();
+        };
+
+        // Pass 0: Exact ascending-eid token prefix sum for expert_offsets, write_heads, and demand telemetry.
+        int p_tok = c0 + c1;
+        int dummy_zero = 0;
+        scanPair(p_tok, dummy_zero);
         const int base_tok = (sg > 0) ? smem.scan.wave_tok[sg - 1] : 0;
-        const int base_tile = (sg > 0) ? smem.scan.wave_tile[sg - 1] : 0;
         const int off0 = base_tok + p_tok - (c0 + c1);
         const int off1 = off0 + c0;
-        const int toff0 = base_tile + p_tile - (t0 + t1);
-        const int toff1 = toff0 + t0;
-
         if (e0 < E)
         {
             expert_offsets[e0] = off0;
@@ -2859,8 +2860,6 @@ namespace
                 atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e0]), static_cast<unsigned long long>(c0));
                 atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e0]), static_cast<unsigned long long>(c0));
             }
-            for (int t = 0; t < t0; ++t)
-                compact_tiles[toff0 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
         }
         if (e1 < E)
         {
@@ -2871,16 +2870,66 @@ namespace
                 atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e1]), static_cast<unsigned long long>(c1));
                 atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e1]), static_cast<unsigned long long>(c1));
             }
-            for (int t = 0; t < t1; ++t)
-                compact_tiles[toff1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
         }
         if (tid == 255)
         {
             const int tot_tok = smem.scan.wave_tok[7];
-            const int tot_tile = smem.scan.wave_tile[7];
             expert_offsets[E] = tot_tok;
-            ctrl[2] = tot_tile;
             ctrl[3] = tot_tok;
+        }
+        __syncthreads();
+
+        // Passes 1..4: 4-bucket heavy-first expert-grouped tile emission (keeps multi-tile experts adjacent
+        // for L2 reuse while placing heavy experts first and 1..7-row tail experts last).
+        // Emits both TM=16 (for Gate/Up -> compact_tiles, ctrl[2]) and TM=24 (for Down -> compact_tiles_dn, ctrl[4]).
+        const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
+                                        static_cast<std::size_t>(E);
+        std::uint32_t *compact_tiles_dn = compact_tiles + tile_stride;
+        auto bucketOf = [](int c) __attribute__((always_inline)) -> int {
+            if (c >= 32) return 0;
+            if (c >= 16) return 1;
+            if (c >= 8)  return 2;
+            if (c >= 1)  return 3;
+            return -1;
+        };
+        const int b0_id = (e0 < E) ? bucketOf(c0) : -1;
+        const int b1_id = (e1 < E) ? bucketOf(c1) : -1;
+        int cur_base16 = 0;
+        int cur_base24 = 0;
+        #pragma unroll 1
+        for (int b = 0; b < 4; ++b)
+        {
+            const int t16_0 = (b0_id == b) ? ((c0 + kMoETM - 1) / kMoETM) : 0;
+            const int t16_1 = (b1_id == b) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
+            const int t24_0 = (b0_id == b) ? ((c0 + kMoEDnTM - 1) / kMoEDnTM) : 0;
+            const int t24_1 = (b1_id == b) ? ((c1 + kMoEDnTM - 1) / kMoEDnTM) : 0;
+            int p16 = t16_0 + t16_1;
+            int p24 = t24_0 + t24_1;
+            scanPair(p16, p24);
+            const int s16 = cur_base16 + ((sg > 0) ? smem.scan.wave_tok[sg - 1] : 0) + p16 - (t16_0 + t16_1);
+            const int s24 = cur_base24 + ((sg > 0) ? smem.scan.wave_tile[sg - 1] : 0) + p24 - (t24_0 + t24_1);
+            if (t16_0 > 0)
+            {
+                for (int t = 0; t < t16_0; ++t)
+                    compact_tiles[s16 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
+                for (int t = 0; t < t24_0; ++t)
+                    compact_tiles_dn[s24 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
+            }
+            if (t16_1 > 0)
+            {
+                for (int t = 0; t < t16_1; ++t)
+                    compact_tiles[s16 + t16_0 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
+                for (int t = 0; t < t24_1; ++t)
+                    compact_tiles_dn[s24 + t24_0 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoEDnTM) << 16u);
+            }
+            cur_base16 += smem.scan.wave_tok[7];
+            cur_base24 += smem.scan.wave_tile[7];
+            __syncthreads();
+        }
+        if (tid == 255)
+        {
+            ctrl[2] = cur_base16;
+            ctrl[4] = cur_base24;
         }
         __syncthreads();
     }
@@ -3186,11 +3235,13 @@ namespace
         if constexpr (kUseTwoLoopDualGU)
         {
 #if defined(__GFX9__)
-            // Two-loop zero-spill Hybrid DualGU + HalfWave tail (proved 678.7 -> 561.7 us/L, -17.2%, 0B spills):
-            //   Loop 1 (DualGU): cols 0..(N & ~63)-1 in 64-col uniform-SGPR wave chunks, sharing sA across Gate+Up
-            //                    with direct in-register SwiGLU+Q8 (zero LDS exchange, 40% fewer sA stagings!).
-            //   Loop 2 (HalfWave tail): remaining 32-col chunk when (N & 63) != 0, 100% full 64 lanes, 0 barriers!
+            // Unified single-queue zero-spill Hybrid DualGU + HalfWave tail:
+            //   All chunks (n_dual 64-col DualGU + optional 32-col HalfWave tail) share one
+            //   heavy-first work queue so sibling waves claim (ti, ch=0/1/2) concurrently on
+            //   hot L1/L2 mq8 rows, with 1-cycle ds_swizzle Q8 byte packing (0B spills).
             const int n_dual = __builtin_amdgcn_readfirstlane(N >> 6);
+            const int has_tail = __builtin_amdgcn_readfirstlane(((N & 63) != 0) ? 1 : 0);
+            const int n_chunks = __builtin_amdgcn_readfirstlane(n_dual + has_tail);
             const int bpr_n = __builtin_amdgcn_readfirstlane(N >> 5);
             const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * top_k;
             const std::size_t gu_bytes = align64(max_slots * N * sizeof(float));
@@ -3201,41 +3252,42 @@ namespace
             auto *act_sc = reinterpret_cast<float *>(b2 + 2u * gu_bytes + q8_bytes);
             auto *act_sm = reinterpret_cast<std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes);
 
-            if (n_dual > 0)
+            const int total_work = __builtin_amdgcn_readfirstlane(num_tiles * n_chunks);
+            #pragma unroll 1
+            while (true)
             {
-                const int total_dual = __builtin_amdgcn_readfirstlane(num_tiles * n_dual);
-                #pragma unroll 1
-                while (true)
+                const int tid = freshTid();
+                const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+                const int lane = tid & 63;
+                int wi = 0;
+                if (lane == 0)
                 {
-                    const int tid = freshTid();
-                    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-                    const int lane = tid & 63;
-                    int wi = 0;
-                    if (lane == 0)
-                    {
-                        auto *nt = reinterpret_cast<std::int32_t *>(static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[0]);
-                        wi = atomicAdd(nt, 1);
-                    }
-                    wi = __builtin_amdgcn_readfirstlane(wi);
-                    if (wi >= total_dual) break;
+                    auto *nt = reinterpret_cast<std::int32_t *>(static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[0]);
+                    wi = atomicAdd(nt, 1);
+                }
+                wi = __builtin_amdgcn_readfirstlane(wi);
+                if (wi >= total_work) break;
 
-                    const int ch = __builtin_amdgcn_readfirstlane(wi % n_dual);
-                    const int ti = __builtin_amdgcn_readfirstlane(wi / n_dual);
-                    const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
-                    const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
-                    const int frow = __builtin_amdgcn_readfirstlane(static_cast<int>(pt >> 16u));
-                    const int cnt = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[13])[eid]);
-                    const int off = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
-                    const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
-                    if (lane < rows)
-                        smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
-                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                const int ch = __builtin_amdgcn_readfirstlane(wi % n_chunks);
+                const int ti = __builtin_amdgcn_readfirstlane(wi / n_chunks);
+                const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
+                    reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
+                const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
+                const int frow = __builtin_amdgcn_readfirstlane(static_cast<int>(pt >> 16u));
+                const int cnt = __builtin_amdgcn_readfirstlane(
+                    reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[13])[eid]);
+                const int off = __builtin_amdgcn_readfirstlane(
+                    reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
+                const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
+                if (lane < rows)
+                    smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
+                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
-                    const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
-                    const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
+                const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
+                const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
+
+                if (ch < n_dual)
+                {
                     if (gdesc.codebook_id != GateUpCB || udesc.codebook_id != GateUpCB) __builtin_trap();
 
                     const int col = ch * 64 + lane;
@@ -3349,8 +3401,7 @@ namespace
                         }
                     }
 
-                    // Rolled 2x8 SwiGLU + Q8_0 + A_sum epilogue via sA[wave] (4224 B >= 2*8*64*4 = 4096 B).
-                    // Emits ONE copy of SwiGLU + IEEE division instead of 16 unrolled copies (~18 KB smaller I-cache footprint).
+                    // Rolled 2x8 SwiGLU + Q8_0 + A_sum epilogue via sA[wave] with 1-cycle ds_swizzle pack.
                     auto *sGU = reinterpret_cast<float (*)[8][64]>(smem.moe.sA[wave]);
                     const int el = freshTid() & 63;
                     const int half = el >> 5;
@@ -3407,11 +3458,11 @@ namespace
                             s += fastXorI32<2>(s);
                             s += fastXorI32<1>(s);
                             const std::size_t slot = static_cast<std::size_t>(off + frow + rbase + r);
-                            const int qi = static_cast<int>(static_cast<std::uint8_t>(q));
+                            const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
                             const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
-                            const std::uint32_t b1 = static_cast<std::uint32_t>(__shfl_down(qi, 1, 32));
-                            const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
-                            const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
+                            const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                            const std::uint32_t b2b = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                            const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
                             if ((l32 & 3) == 0)
                                 *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
                             if (l32 == 0)
@@ -3424,41 +3475,9 @@ namespace
                     }
                     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                 }
-            }
-
-            if ((N & 63) != 0)
-            {
-                const int tail_nc = __builtin_amdgcn_readfirstlane(n_dual * 2);
-                #pragma unroll 1
-                while (true)
+                else
                 {
-                    const int tid = freshTid();
-                    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-                    const int lane = tid & 63;
-                    int ti = 0;
-                    if (lane == 0)
-                    {
-                        auto *nt = reinterpret_cast<std::int32_t *>(static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[0]) + 4;
-                        ti = atomicAdd(nt, 1);
-                    }
-                    ti = __builtin_amdgcn_readfirstlane(ti);
-                    if (ti >= num_tiles) break;
-
-                    const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
-                    const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
-                    const int frow = __builtin_amdgcn_readfirstlane(static_cast<int>(pt >> 16u));
-                    const int cnt = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[13])[eid]);
-                    const int off = __builtin_amdgcn_readfirstlane(
-                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
-                    const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
-                    if (lane < rows)
-                        smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
-                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-
-                    const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
-                    const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
+                    const int tail_nc = __builtin_amdgcn_readfirstlane(n_dual * 2);
                     const bool is_up = (lane >= 32);
                     const int col = n_dual * 64 + (lane & 31);
                     const DeviceNativeQuantisedMatrixDesc &sel_desc = is_up ? udesc : gdesc;
@@ -3599,11 +3618,11 @@ namespace
                         s += fastXorI32<2>(s);
                         s += fastXorI32<1>(s);
                         const std::size_t slot = static_cast<std::size_t>(off + frow + r);
-                        const int qi = static_cast<int>(static_cast<std::uint8_t>(q));
+                        const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
                         const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
-                        const std::uint32_t b1 = static_cast<std::uint32_t>(__shfl_down(qi, 1, 32));
-                        const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
-                        const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
+                        const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                        const std::uint32_t b2b = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                        const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
                         if ((l32 & 3) == 0)
                             *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
                         if (l32 == 0)
@@ -3947,11 +3966,11 @@ namespace
                         s += fastXorI32<2>(s);
                         s += fastXorI32<1>(s);
                         const std::size_t slot = static_cast<std::size_t>(off + frow + r);
-                        const int qi = static_cast<int>(static_cast<std::uint8_t>(q));
+                        const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(q));
                         const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
-                        const std::uint32_t b1 = static_cast<std::uint32_t>(__shfl_down(qi, 1, 32));
-                        const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
-                        const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
+                        const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                        const std::uint32_t b2b = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                        const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
                         if ((l32 & 3) == 0)
                             *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
                         if (l32 == 0)
@@ -4050,23 +4069,28 @@ namespace
     }
 
     // =========================================================================
-    // Phase 8: 1-CTA-per-Tile 256-Col Streaming KB=5 TM=12 Routed MoE Down
-    //   40x fewer global atomics, 40x fewer act_q8 reads, 256-wide coalesced NT streaming!
+    // Phase 8: 1-CTA-per-Tile 1280-Col Streaming KB=5 TM=24(C1)/16(C2) Routed MoE Down
+    //   Cuts act_q8 re-staging from 5x/10x -> 2x and eliminates extra multi-tile weight reads!
     // =========================================================================
-    template <bool GeneralCodebooks, int DownCB>
+    template <bool GeneralCodebooks, bool ShortChunk, int DownCB>
     __device__ __forceinline__ void phase8RoutedDown(
         const PrefillHCFFNInvocation &inv,
         PrefillHCFFNShared &smem,
         rocm_q8_residual::NativeDecoder &decoder,
         const DeviceMoEExpertDescriptor *__restrict__ bank_experts,
-        int num_tiles)
+        int num_tiles_16,
+        int num_tiles_24)
     {
-        if (num_tiles <= 0) return;
         const int N = inv.hidden;
         const int K = inv.routed_intermediate;
         const int bpr = K >> 5;
-        // Dynamic col chunking: 512 cols/work-item on large C1 (better load-balance & L1 reuse), 256 on C2!
-        const int kDownChunkCols = (num_tiles >= 400) ? (kThreads * 2) : kThreads;
+        const bool use_tm24 = (!GeneralCodebooks && !ShortChunk && bpr == kMoEKB);
+        const int num_tiles = use_tm24 ? num_tiles_24 : num_tiles_16;
+        if (num_tiles <= 0) return;
+        const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
+                                        static_cast<std::size_t>(inv.num_experts);
+        // 1280 cols/work-item (5x256): cuts act_q8 staging from 5x(C1)/10x(C2) -> 2x while preserving full grid balance!
+        const int kDownChunkCols = kThreads * 5;
         const int n_col_chunks = (N + kDownChunkCols - 1) / kDownChunkCols;
         const int total_work = num_tiles * n_col_chunks;
 
@@ -4088,18 +4112,21 @@ namespace
             const int col_start = cc * kDownChunkCols;
             const int col_end = min(N, col_start + kDownChunkCols);
 
+            constexpr int kFastTM = (!GeneralCodebooks && !ShortChunk) ? kMoEDnTM : kMoETM;
+            const int cur_tm = use_tm24 ? kFastTM : kMoETM;
             int eid, frow, off, rows;
             {
                 auto *sb = static_cast<const std::uint8_t *>(inv.scratch);
-                const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
-                    reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[16])[ti]);
+                const auto *tiles_ptr = reinterpret_cast<const std::uint32_t *>(sb + inv.scratch_off[16]) +
+                                        (use_tm24 ? tile_stride : 0u);
+                const std::uint32_t pt = __builtin_amdgcn_readfirstlane(tiles_ptr[ti]);
                 eid = static_cast<int>(pt & 0xFFFFu);
                 frow = static_cast<int>(pt >> 16u);
                 const int cnt = __builtin_amdgcn_readfirstlane(
                     reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[13])[eid]);
                 off = __builtin_amdgcn_readfirstlane(
                     reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14])[eid]);
-                rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
+                rows = __builtin_amdgcn_readfirstlane(min(cur_tm, cnt - frow));
                 if (tid0 < rows)
                 {
                     const int orig_slot = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[17])[off + frow + tid0];
@@ -4154,8 +4181,8 @@ namespace
                     {
                         const int col = col0 + freshTid();
                         const bool owns = (col < col_end);
-                        float acc[kMoETM];
-                        staticFor<kMoETM>([&](auto R) { acc[R.value] = 0.0f; });
+                        float acc[kFastTM];
+                        staticFor<kFastTM>([&](auto R) { acc[R.value] = 0.0f; });
 
                         #pragma unroll 1
                         for (int kb = 0; kb < kMoEKB; ++kb)
@@ -4174,7 +4201,7 @@ namespace
                                 fetchFastWeightBlockPtrs<DownCB, true>(wp, ws, wm, static_cast<std::size_t>(col + kThreads), wcur);
                             }
 
-                            staticFor<kMoETM / 2>([&](auto P) {
+                            staticFor<kFastTM / 2>([&](auto P) {
                                 constexpr int r0 = P.value * 2;
                                 if (rows > r0)
                                 {
@@ -4215,7 +4242,9 @@ namespace
                         }
                         if (owns)
                         {
-                            staticFor<kMoETM>([&](auto R) {
+                            // Prevent LLVM from hoisting sSlot/sW LDS loads across the kb loop (guarantees 0B spills!).
+                            __asm__ volatile("" ::: "memory");
+                            staticFor<kFastTM>([&](auto R) {
                                 if (R.value < rows)
                                 {
                                     const int orig_slot = smem.moe_dn.sSlot[R.value];
@@ -4647,7 +4676,7 @@ namespace
             auto *ct = reinterpret_cast<std::int32_t *>(sp(kOffCtrl));
             for (int e = ztid; e < inv.num_experts; e += kThreads)
                 ec[e] = 0;
-            if (ztid < 5)
+            if (ztid < 6)
                 ct[ztid] = 0;
         }
 
@@ -4823,8 +4852,8 @@ namespace
             const DeviceMoEExpertDescriptor *bank_experts = bank ? bank->experts : nullptr;
             const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
             rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
-            phase8RoutedDown<GeneralCodebooks, DownCB>(
-                inv, smem, decoder, bank_experts, ctrl[2]);
+            phase8RoutedDown<GeneralCodebooks, ShortChunk, DownCB>(
+                inv, smem, decoder, bank_experts, ctrl[2], ctrl[4]);
         }
         prefillGridSync<11u>(inv.scratch);
 
