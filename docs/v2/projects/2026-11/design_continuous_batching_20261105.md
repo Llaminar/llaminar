@@ -271,12 +271,19 @@ YAML keys removed too: `--paged-kv-pool-mode`, `--paged-kv-pool-cap-mb`,
 `--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`, `--paged-kv-host-cap-mb`,
 `--paged-kv-disk` and `--paged-kv-disk-journal`. The existing prefix-cache
 budgets represent the pool bound, and the engine derives disk-journal
-membership. Still under owner discussion: whether `--paged-kv-disk-cap-mb` and
-`--paged-kv-disk-dir` give way to the existing prefix-cache disk budget and
-directory, `--paged-kv-retention-ceiling` and an optional `--serving-response-leases`.
+membership. `--paged-kv-disk-cap-mb` and `--paged-kv-disk-dir` are dropped too:
+the pool reads `--prefix-cache-disk-budget-mb` and `--prefix-cache-disk-dir`.
+The pool consumes the prefix-cache configuration, so `--no-prefix-cache` turns
+pooled prefix reuse off. Still under owner discussion:
+`--paged-kv-retention-ceiling`, an optional `--serving-response-leases`, and
+what the RAM/VRAM budgets bound under the pool.
 
 `--prefix-cache-storage` (owner decision) takes `device`, `ram`, `disk` or
-`tiered`, with `tiered` as the default. On/off belongs to `--prefix-cache` and
+`tiered`, with `device` as the default. GPU inference keeps KV and cached
+prefixes isolated on its device, and CPU inference keeps them in RAM only.
+The RAM tier under a GPU and the disk tier are opt-in. When the default flips is
+still open, because `device` must be implemented on the GPU ring path first or
+the flip waits for the GPU pool. On/off belongs to `--prefix-cache` and
 `--no-prefix-cache`, so `disabled` is not an accepted value; passing it is
 refused with a pointer to `--no-prefix-cache`.
 
