@@ -450,13 +450,7 @@ PhysicalPagePool::Frame &PhysicalPagePool::requireFrame(FrameHandle handle)
         throw std::logic_error("Page access has a foreign pool or frame");
     auto &frame = frames_[handle.index];
     if ((!frame.owned && !frame.shared) || frame.generation != handle.generation)
-    {
-        fprintf(stderr, "[FRAME-DIAG] idx=%zu want_gen=%llu have_gen=%llu owned=%d shared=%d retiring=%d\n",
-            handle.index, (unsigned long long)handle.generation,
-            (unsigned long long)frame.generation, (int)frame.owned,
-            (int)frame.shared, (int)frame.retiring);
         throw std::logic_error("Page access has a stale frame incarnation");
-    }
     return frame;
 }
 
@@ -466,12 +460,17 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     (void)require(grant);
     auto &frame = requireFrame(handle);
     // The prior must be THIS frame's CURRENT private committed publication and
-    // the ONLY pin (its own; no foreign reader/borrower is allowed).
+    // the ONLY pin (its own; no foreign reader/borrower is allowed). On ANY
+    // disagreement (including the frame being shared/retiring/reowned by the
+    // D4 slot lifecycle or another reader) the exclusive-tail plan REFUSES as
+    // a plan refusal — the caller takes the COW/fresh-tail path, never a
+    // forward-aborting throw (the ORIGINAL layout-oracle semantics of the
+    // invalid_argument are superseded by the plan-refusal contract).
     if (!prior.pool_ || prior.pool_.get() != this || prior.handle_ != handle ||
         frame.shared || frame.retiring || frame.writer || frame.pins != 1 ||
         frame.committed_version != prior.version_ || frame.valid_bytes != prior.bytes_ ||
         frame.record != grant.record_ || frame.request_generation != grant.generation_)
-        throw std::invalid_argument("Exclusive tail has no current private prior publication");
+        return std::nullopt;
     if (!bytes || bytes > geometry_.frame_bytes - frame.valid_bytes)
         return std::nullopt;
     if (frame.next_content_version == std::numeric_limits<std::uint64_t>::max())
