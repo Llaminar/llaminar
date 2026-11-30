@@ -99,10 +99,11 @@ resolve any proposed default change. The typed intents have installed
 tuning and A/B comparison (design §4.3). Do not add further option tables
 outside that canonical parser, and do not silently reinterpret a prefix-only
 VRAM cap as the entire live KV pool cap. Owner decision (2026-11-30, design
-§4.3): the overlapping `--prefix-cache-{ram,vram,disk}-budget-mb` and
-`--prefix-cache-disk-dir` controls are retired in favour of the `--paged-kv-*`
-set, and pool mode never selects the ring or packed route. The scope of the
-non-budget `--prefix-cache*` flags is still open.
+§4.3): the overlapping `--prefix-cache-{ram,vram}-budget-mb` controls are
+retired in favour of the `--paged-kv-*` set, and pool mode never selects the
+ring or packed route. The old disk budget/directory controls were confirmed
+fine. Their relationship to `--paged-kv-disk*`, and the scope of the
+non-budget `--prefix-cache*` flags, are still open.
 These implementation details do not reopen the selected architectural direction.
 
 The pressure guarantee is precise: admitted physical ownership is never
