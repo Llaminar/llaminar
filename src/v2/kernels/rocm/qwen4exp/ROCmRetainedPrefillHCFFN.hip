@@ -1756,7 +1756,7 @@ namespace
         {
             for (int e = tid; e < inv.num_experts; e += kThreads)
                 expert_counts[e] = 0;
-            if (tid < 4)
+            if (tid < 5)
                 ctrl[tid] = 0;
         }
 
@@ -2854,7 +2854,7 @@ namespace
     //     SwiGLU + Q8_0 + A_sum (deletes 13.1MB/layer HBM traffic + Phase 7a + 1 barrier!)
     //   - Burst sA staging (1 vmcnt instead of 3) + 2-row interleaved v_dot4!
     // =========================================================================
-    template <bool GeneralCodebooks, int GateUpCB>
+    template <bool GeneralCodebooks, bool ShortChunk, int GateUpCB>
     __device__ __forceinline__ bool phase6bRoutedGateUp(
         const PrefillHCFFNInvocation &inv,
         PrefillHCFFNShared &smem,
@@ -2864,22 +2864,465 @@ namespace
     {
 #if defined(__GFX9__)
         constexpr bool kFusedHalfWave = !GeneralCodebooks;
+        // Two-loop DualGU+HalfWave tail wins on large prefill chunks (ShortChunk == false, ~600 tiles, avg 10 rows/tile).
+        // On ShortChunk (row_capacity <= 128, sparse 1-3 rows/tile), HalfWave gives 2.5x finer dynamic wave work-stealing
+        // and keeps the ShortChunk binary compact (~84 KB, 68 VGPRs).
+        constexpr bool kUseTwoLoopDualGU = (!GeneralCodebooks && !ShortChunk && GateUpCB == 5);
 #else
         constexpr bool kFusedHalfWave = false;
+        constexpr bool kUseTwoLoopDualGU = false;
 #endif
         if (num_tiles <= 0) return kFusedHalfWave;
-        const int tid = freshTid();
-        const int wave = __builtin_amdgcn_readfirstlane(tid / kMoEWave);
-        const int lane = tid % kMoEWave;
         const int N = __builtin_amdgcn_readfirstlane(inv.routed_intermediate);
         const int K = __builtin_amdgcn_readfirstlane(inv.hidden);
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
         const int top_k = __builtin_amdgcn_readfirstlane(inv.top_k);
+        const auto *sb_const = static_cast<const std::uint8_t *>(inv.scratch);
+
+        if constexpr (kUseTwoLoopDualGU)
+        {
+#if defined(__GFX9__)
+            // Two-loop zero-spill Hybrid DualGU + HalfWave tail (proved 678.7 -> 561.7 us/L, -17.2%, 0B spills):
+            //   Loop 1 (DualGU): cols 0..(N & ~63)-1 in 64-col uniform-SGPR wave chunks, sharing sA across Gate+Up
+            //                    with direct in-register SwiGLU+Q8 (zero LDS exchange, 40% fewer sA stagings!).
+            //   Loop 2 (HalfWave tail): remaining 32-col chunk when (N & 63) != 0, 100% full 64 lanes, 0 barriers!
+            const int n_dual = __builtin_amdgcn_readfirstlane(N >> 6);
+            const int bpr_n = __builtin_amdgcn_readfirstlane(N >> 5);
+            const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * top_k;
+            const std::size_t gu_bytes = align64(max_slots * N * sizeof(float));
+            const std::size_t q8_bytes = align64(max_slots * N);
+            const std::size_t sc_bytes = align64(max_slots * bpr_n * sizeof(float));
+            auto *b2 = static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[23];
+            auto *act_q8 = reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes);
+            auto *act_sc = reinterpret_cast<float *>(b2 + 2u * gu_bytes + q8_bytes);
+            auto *act_sm = reinterpret_cast<std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes);
+
+            if (n_dual > 0)
+            {
+                const int total_dual = __builtin_amdgcn_readfirstlane(num_tiles * n_dual);
+                #pragma unroll 1
+                while (true)
+                {
+                    const int tid = freshTid();
+                    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+                    const int lane = tid & 63;
+                    int wi = 0;
+                    if (lane == 0)
+                    {
+                        auto *nt = reinterpret_cast<std::int32_t *>(static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[0]);
+                        wi = atomicAdd(nt, 1);
+                    }
+                    wi = __builtin_amdgcn_readfirstlane(wi);
+                    if (wi >= total_dual) break;
+
+                    const int ch = __builtin_amdgcn_readfirstlane(wi % n_dual);
+                    const int ti = __builtin_amdgcn_readfirstlane(wi / n_dual);
+                    const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
+                    const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
+                    const int frow = __builtin_amdgcn_readfirstlane(static_cast<int>(pt >> 16u));
+                    const int cnt = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[13])[eid]);
+                    const int off = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
+                    const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
+                    if (lane < rows)
+                        smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                    const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
+                    const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
+                    if (gdesc.codebook_id != GateUpCB || udesc.codebook_id != GateUpCB) __builtin_trap();
+
+                    const int col = ch * 64 + lane;
+                    const uint8_t *wgp = readfirstlanePtr(gdesc.payload);
+                    const uint16_t *wgs = readfirstlanePtr(static_cast<const uint16_t *>(gdesc.scales));
+                    const uint16_t *wgm = readfirstlanePtr(static_cast<const uint16_t *>(gdesc.mins));
+                    const uint8_t *wup = readfirstlanePtr(udesc.payload);
+                    const uint16_t *wus = readfirstlanePtr(static_cast<const uint16_t *>(udesc.scales));
+                    const uint16_t *wum = readfirstlanePtr(static_cast<const uint16_t *>(udesc.mins));
+
+                    float accG[kMoETM], accU[kMoETM];
+                    staticFor<kMoETM>([&](auto R) { accG[R.value] = 0.0f; accU[R.value] = 0.0f; });
+
+                    FastWeightBlock<GateUpCB> gcur{}, ucur{};
+                    int lin = col;
+                    if (bpr > 0)
+                    {
+                        fetchFastWeightBlockPtrs<GateUpCB, true>(wgp, wgs, wgm, static_cast<std::size_t>(lin), gcur);
+                        fetchFastWeightBlockPtrs<GateUpCB, true>(wup, wus, wum, static_cast<std::size_t>(lin), ucur);
+                    }
+
+                    #pragma unroll 1
+                    for (int b0 = 0; b0 < bpr; b0 += 8)
+                    {
+                        const int kb_len = __builtin_amdgcn_readfirstlane(min(8, bpr - b0));
+                        {
+                            const int slane = freshTid() & 63;
+                            const auto *mq8 = reinterpret_cast<const int8_t *>(sb_const + inv.scratch_off[1]);
+                            const auto *msc = reinterpret_cast<const float *>(sb_const + inv.scratch_off[2]);
+                            const auto *msm = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[3]);
+                            const int total_m = rows * kb_len;
+                            int4 p0_0{}, p1_0{}, p0_1{}, p1_1{};
+                            float sc0 = 0.0f, sc1 = 0.0f;
+                            std::int32_t sm0 = 0, sm1 = 0;
+                            int kb0 = 0, r0i = 0, kb1 = 0, r1i = 0;
+                            const bool v0 = (slane < total_m);
+                            const bool v1 = (slane + 64 < total_m);
+                            if (v0)
+                            {
+                                kb0 = (kb_len == 8) ? (slane & 7) : (slane % kb_len);
+                                r0i = (kb_len == 8) ? (slane >> 3) : (slane / kb_len);
+                                const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r0i]) * bpr + (b0 + kb0);
+                                const int4 *ap = reinterpret_cast<const int4 *>(mq8 + alin * 32u);
+                                p0_0 = ap[0]; p1_0 = ap[1]; sc0 = msc[alin]; sm0 = msm[alin];
+                            }
+                            if (v1)
+                            {
+                                const int i1 = slane + 64;
+                                kb1 = (kb_len == 8) ? (i1 & 7) : (i1 % kb_len);
+                                r1i = (kb_len == 8) ? (i1 >> 3) : (i1 / kb_len);
+                                const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r1i]) * bpr + (b0 + kb1);
+                                const int4 *ap = reinterpret_cast<const int4 *>(mq8 + alin * 32u);
+                                p0_1 = ap[0]; p1_1 = ap[1]; sc1 = msc[alin]; sm1 = msm[alin];
+                            }
+                            if (v0)
+                            {
+                                smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
+                                smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
+                                smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
+                            }
+                            if (v1)
+                            {
+                                smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
+                                smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
+                                smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
+                            }
+                        }
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                        #pragma unroll 1
+                        for (int kb = 0; kb < kb_len; ++kb)
+                        {
+                            const int b = b0 + kb;
+                            int32_t wg[8], wu[8];
+                            float g_sc = 0.0f, g_mn = 0.0f, u_sc = 0.0f, u_mn = 0.0f;
+                            unpackFastWeightBlock<GateUpCB>(gcur, wg, g_sc, g_mn);
+                            unpackFastWeightBlock<GateUpCB>(ucur, wu, u_sc, u_mn);
+                            lin += N;
+                            if (b + 1 < bpr)
+                            {
+                                fetchFastWeightBlockPtrs<GateUpCB, true>(wgp, wgs, wgm, static_cast<std::size_t>(lin), gcur);
+                                fetchFastWeightBlockPtrs<GateUpCB, true>(wup, wus, wum, static_cast<std::size_t>(lin), ucur);
+                            }
+                            staticFor<kMoETM>([&](auto R) {
+                                constexpr int r = R.value;
+                                if (r < rows)
+                                {
+                                    const int4 a0 = smem.moe.sA[wave][kb].a[r][0];
+                                    const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
+                                    const float2 mt = smem.moe.sMeta[wave][kb][r];
+                                    int32_t dg = rocm_integer_contract::signedDot4(a0.x, wg[0], 0);
+                                    int32_t du = rocm_integer_contract::signedDot4(a0.x, wu[0], 0);
+                                    dg = rocm_integer_contract::signedDot4(a0.y, wg[1], dg);
+                                    du = rocm_integer_contract::signedDot4(a0.y, wu[1], du);
+                                    dg = rocm_integer_contract::signedDot4(a0.z, wg[2], dg);
+                                    du = rocm_integer_contract::signedDot4(a0.z, wu[2], du);
+                                    dg = rocm_integer_contract::signedDot4(a0.w, wg[3], dg);
+                                    du = rocm_integer_contract::signedDot4(a0.w, wu[3], du);
+                                    dg = rocm_integer_contract::signedDot4(a1.x, wg[4], dg);
+                                    du = rocm_integer_contract::signedDot4(a1.x, wu[4], du);
+                                    dg = rocm_integer_contract::signedDot4(a1.y, wg[5], dg);
+                                    du = rocm_integer_contract::signedDot4(a1.y, wu[5], du);
+                                    dg = rocm_integer_contract::signedDot4(a1.z, wg[6], dg);
+                                    du = rocm_integer_contract::signedDot4(a1.z, wu[6], du);
+                                    dg = rocm_integer_contract::signedDot4(a1.w, wg[7], dg);
+                                    du = rocm_integer_contract::signedDot4(a1.w, wu[7], du);
+                                    accG[r] = fmaf(mt.x, fmaf(g_sc, static_cast<float>(dg), g_mn * mt.y), accG[r]);
+                                    accU[r] = fmaf(mt.x, fmaf(u_sc, static_cast<float>(du), u_mn * mt.y), accU[r]);
+                                }
+                            });
+                        }
+                    }
+
+                    // Rolled 2x8 SwiGLU + Q8_0 + A_sum epilogue via sA[wave] (4224 B >= 2*8*64*4 = 4096 B).
+                    // Emits ONE copy of SwiGLU + IEEE division instead of 16 unrolled copies (~18 KB smaller I-cache footprint).
+                    auto *sGU = reinterpret_cast<float (*)[8][64]>(smem.moe.sA[wave]);
+                    const int el = freshTid() & 63;
+                    const int half = el >> 5;
+                    const int l32 = el & 31;
+                    const int nc = ch * 2 + half;
+                    const int ecol = nc * 32 + l32;
+                    #pragma unroll 1
+                    for (int grp = 0; grp < 2; ++grp)
+                    {
+                        const int rbase = grp * 8;
+                        if (rbase >= rows) break;
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        if (grp == 0)
+                        {
+                            staticFor<8>([&](auto R) {
+                                if (R.value < rows)
+                                {
+                                    sGU[0][R.value][el] = accG[R.value];
+                                    sGU[1][R.value][el] = accU[R.value];
+                                }
+                            });
+                        }
+                        else
+                        {
+                            staticFor<8>([&](auto R) {
+                                if (8 + R.value < rows)
+                                {
+                                    sGU[0][R.value][el] = accG[8 + R.value];
+                                    sGU[1][R.value][el] = accU[8 + R.value];
+                                }
+                            });
+                        }
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        const int glim = min(8, rows - rbase);
+                        #pragma unroll 1
+                        for (int r = 0; r < glim; ++r)
+                        {
+                            const float g = sGU[0][r][el];
+                            const float u = sGU[1][r][el];
+                            const float val = (g / (1.0f + __expf(-g))) * u;
+                            float amax = fabsf(val);
+                            amax = fmaxf(amax, fastXorF32<16>(amax));
+                            amax = fmaxf(amax, fastXorF32<8>(amax));
+                            amax = fmaxf(amax, fastXorF32<4>(amax));
+                            amax = fmaxf(amax, fastXorF32<2>(amax));
+                            amax = fmaxf(amax, fastXorF32<1>(amax));
+                            const float sc = fastCanonicalQ8Scale(amax);
+                            const float inv_s = 1.0f / sc;
+                            const int8_t q = static_cast<int8_t>(rocm::decode_equivalent::quantizeQ8(val, inv_s));
+                            std::int32_t s = static_cast<std::int32_t>(q);
+                            s += fastXorI32<16>(s);
+                            s += fastXorI32<8>(s);
+                            s += fastXorI32<4>(s);
+                            s += fastXorI32<2>(s);
+                            s += fastXorI32<1>(s);
+                            const std::size_t slot = static_cast<std::size_t>(off + frow + rbase + r);
+                            const int qi = static_cast<int>(static_cast<std::uint8_t>(q));
+                            const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                            const std::uint32_t b1 = static_cast<std::uint32_t>(__shfl_down(qi, 1, 32));
+                            const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
+                            const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
+                            if ((l32 & 3) == 0)
+                                *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
+                            if (l32 == 0)
+                            {
+                                const std::size_t blk = slot * bpr_n + nc;
+                                act_sc[blk] = sc;
+                                act_sm[blk] = s;
+                            }
+                        }
+                    }
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                }
+            }
+
+            if ((N & 63) != 0)
+            {
+                const int tail_nc = __builtin_amdgcn_readfirstlane(n_dual * 2);
+                #pragma unroll 1
+                while (true)
+                {
+                    const int tid = freshTid();
+                    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+                    const int lane = tid & 63;
+                    int ti = 0;
+                    if (lane == 0)
+                    {
+                        auto *nt = reinterpret_cast<std::int32_t *>(static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[0]) + 4;
+                        ti = atomicAdd(nt, 1);
+                    }
+                    ti = __builtin_amdgcn_readfirstlane(ti);
+                    if (ti >= num_tiles) break;
+
+                    const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
+                    const int eid = __builtin_amdgcn_readfirstlane(static_cast<int>(pt & 0xFFFFu));
+                    const int frow = __builtin_amdgcn_readfirstlane(static_cast<int>(pt >> 16u));
+                    const int cnt = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[13])[eid]);
+                    const int off = __builtin_amdgcn_readfirstlane(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
+                    const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
+                    if (lane < rows)
+                        smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                    const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
+                    const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
+                    const bool is_up = (lane >= 32);
+                    const int col = n_dual * 64 + (lane & 31);
+                    const DeviceNativeQuantisedMatrixDesc &sel_desc = is_up ? udesc : gdesc;
+                    if (sel_desc.codebook_id != GateUpCB) __builtin_trap();
+                    const uint8_t *wp = sel_desc.payload;
+                    const uint16_t *ws = static_cast<const uint16_t *>(sel_desc.scales);
+                    const uint16_t *wm = static_cast<const uint16_t *>(sel_desc.mins);
+
+                    float acc[kMoETM];
+                    staticFor<kMoETM>([&](auto R) { acc[R.value] = 0.0f; });
+
+                    FastWeightBlock<GateUpCB> wcur{};
+                    int lin = col;
+                    if (bpr > 0)
+                        fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+
+                    #pragma unroll 1
+                    for (int b0 = 0; b0 < bpr; b0 += 8)
+                    {
+                        const int kb_len = __builtin_amdgcn_readfirstlane(min(8, bpr - b0));
+                        {
+                            const int slane = freshTid() & 63;
+                            const auto *mq8 = reinterpret_cast<const int8_t *>(sb_const + inv.scratch_off[1]);
+                            const auto *msc = reinterpret_cast<const float *>(sb_const + inv.scratch_off[2]);
+                            const auto *msm = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[3]);
+                            const int total_m = rows * kb_len;
+                            int4 p0_0{}, p1_0{}, p0_1{}, p1_1{};
+                            float sc0 = 0.0f, sc1 = 0.0f;
+                            std::int32_t sm0 = 0, sm1 = 0;
+                            int kb0 = 0, r0i = 0, kb1 = 0, r1i = 0;
+                            const bool v0 = (slane < total_m);
+                            const bool v1 = (slane + 64 < total_m);
+                            if (v0)
+                            {
+                                kb0 = (kb_len == 8) ? (slane & 7) : (slane % kb_len);
+                                r0i = (kb_len == 8) ? (slane >> 3) : (slane / kb_len);
+                                const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r0i]) * bpr + (b0 + kb0);
+                                const int4 *ap = reinterpret_cast<const int4 *>(mq8 + alin * 32u);
+                                p0_0 = ap[0]; p1_0 = ap[1]; sc0 = msc[alin]; sm0 = msm[alin];
+                            }
+                            if (v1)
+                            {
+                                const int i1 = slane + 64;
+                                kb1 = (kb_len == 8) ? (i1 & 7) : (i1 % kb_len);
+                                r1i = (kb_len == 8) ? (i1 >> 3) : (i1 / kb_len);
+                                const std::size_t alin = static_cast<std::size_t>(smem.moe.sIdx[wave][r1i]) * bpr + (b0 + kb1);
+                                const int4 *ap = reinterpret_cast<const int4 *>(mq8 + alin * 32u);
+                                p0_1 = ap[0]; p1_1 = ap[1]; sc1 = msc[alin]; sm1 = msm[alin];
+                            }
+                            if (v0)
+                            {
+                                smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
+                                smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
+                                smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
+                            }
+                            if (v1)
+                            {
+                                smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
+                                smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
+                                smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
+                            }
+                        }
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+                        #pragma unroll 1
+                        for (int kb = 0; kb < kb_len; ++kb)
+                        {
+                            const int b = b0 + kb;
+                            int32_t w[8];
+                            float wf_sc = 0.0f, wf_mn = 0.0f;
+                            unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
+                            lin += N;
+                            if (b + 1 < bpr)
+                                fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+
+                            staticFor<kMoETM / 2>([&](auto P) {
+                                constexpr int r0 = P.value * 2;
+                                if (rows > r0)
+                                {
+                                    const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
+                                    const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                    const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
+                                    int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
+                                    d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
+                                    d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
+                                    d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
+                                    acc[r0] = fmaf(m0.x, fmaf(wf_sc, static_cast<float>(d0), wf_mn * m0.y), acc[r0]);
+                                    acc[r0 + 1] = fmaf(m1.x, fmaf(wf_sc, static_cast<float>(d1), wf_mn * m1.y), acc[r0 + 1]);
+                                }
+                            });
+                        }
+                    }
+
+                    auto *sEx = reinterpret_cast<float (*)[16][32]>(smem.moe.sA[wave]);
+                    const int el = freshTid() & 63;
+                    const int half = el >> 5;
+                    const int l32 = el & 31;
+                    const int ecol = n_dual * 64 + l32;
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    staticFor<kMoETM>([&](auto R) {
+                        if (R.value < rows) sEx[half][R.value][l32] = acc[R.value];
+                    });
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    #pragma unroll 1
+                    for (int r = half; r < rows; r += 2)
+                    {
+                        const float g = sEx[0][r][l32];
+                        const float u = sEx[1][r][l32];
+                        const float val = (g / (1.0f + __expf(-g))) * u;
+                        float amax = fabsf(val);
+                        amax = fmaxf(amax, fastXorF32<16>(amax));
+                        amax = fmaxf(amax, fastXorF32<8>(amax));
+                        amax = fmaxf(amax, fastXorF32<4>(amax));
+                        amax = fmaxf(amax, fastXorF32<2>(amax));
+                        amax = fmaxf(amax, fastXorF32<1>(amax));
+                        const float sc = fastCanonicalQ8Scale(amax);
+                        const float inv_s = 1.0f / sc;
+                        const int8_t q = static_cast<int8_t>(rocm::decode_equivalent::quantizeQ8(val, inv_s));
+                        std::int32_t s = static_cast<std::int32_t>(q);
+                        s += fastXorI32<16>(s);
+                        s += fastXorI32<8>(s);
+                        s += fastXorI32<4>(s);
+                        s += fastXorI32<2>(s);
+                        s += fastXorI32<1>(s);
+                        const std::size_t slot = static_cast<std::size_t>(off + frow + r);
+                        const int qi = static_cast<int>(static_cast<std::uint8_t>(q));
+                        const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                        const std::uint32_t b1 = static_cast<std::uint32_t>(__shfl_down(qi, 1, 32));
+                        const std::uint32_t b2b = static_cast<std::uint32_t>(__shfl_down(qi, 2, 32));
+                        const std::uint32_t b3 = static_cast<std::uint32_t>(__shfl_down(qi, 3, 32));
+                        if ((l32 & 3) == 0)
+                            *reinterpret_cast<std::uint32_t *>(act_q8 + slot * N + ecol) = b0 | (b1 << 8) | (b2b << 16) | (b3 << 24);
+                        if (l32 == 0)
+                        {
+                            const std::size_t blk = slot * bpr_n + tail_nc;
+                            act_sc[blk] = sc;
+                            act_sm[blk] = s;
+                        }
+                    }
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                }
+            }
+            return true;
+#endif
+        }
+
+        const int tid = freshTid();
+        const int wave = __builtin_amdgcn_readfirstlane(tid / kMoEWave);
+        const int lane = tid % kMoEWave;
         const int n_chunks = kFusedHalfWave
             ? __builtin_amdgcn_readfirstlane(N >> 5)
             : __builtin_amdgcn_readfirstlane((2 * N + kMoEWave - 1) / kMoEWave);
         const int total_work = __builtin_amdgcn_readfirstlane(num_tiles * n_chunks);
-        const auto *sb_const = static_cast<const std::uint8_t *>(inv.scratch);
 
         #pragma unroll 1
         while (true)
@@ -2958,13 +3401,13 @@ namespace
                 FastWeightBlock<GateUpCB> wcur{};
                 int lin = col;
                 if (owns && bpr > 0)
-                    fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                    fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
 
                 if constexpr (kMoEGUKB == 8 && kMoEWave == 64)
                 {
 #if defined(__GFX9__)
                     // GFX9 Coalesced KB=8 burst staging (8 contiguous K-blocks per scattered token = 256B burst)
-                    // with +16B padded sA stride (zero LDS bank conflicts) and post-dot sMeta loads.
+                    // with +16B padded sA stride (zero LDS bank conflicts), NT weight loads, and pre-dot sMeta loads.
                     #pragma unroll 1
                     for (int b0 = 0; b0 < bpr; b0 += 8)
                     {
@@ -3023,7 +3466,7 @@ namespace
                             unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
                             lin += N;
                             if (owns && b + 1 < bpr)
-                                fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                                fetchFastWeightBlockPtrs<GateUpCB, true>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
 
                             staticFor<kMoETM / 2>([&](auto P) {
                                 constexpr int r0 = P.value * 2;
@@ -3031,8 +3474,10 @@ namespace
                                 {
                                     const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
                                     const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
                                     const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
                                     const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
@@ -3049,8 +3494,6 @@ namespace
                                     d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
                                     d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
                                     d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
-                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                     if constexpr (GateUpCB == 19)
                                     {
                                         acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
@@ -3938,7 +4381,7 @@ namespace
             auto *ct = reinterpret_cast<std::int32_t *>(sp(kOffCtrl));
             for (int e = ztid; e < inv.num_experts; e += kThreads)
                 ec[e] = 0;
-            if (ztid < 4)
+            if (ztid < 5)
                 ct[ztid] = 0;
         }
 
@@ -4053,7 +4496,7 @@ namespace
             const DeviceMoEExpertDescriptor *bank_experts = bank ? bank->experts : nullptr;
             const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
             rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
-            p6_fused_act = phase6bRoutedGateUp<GeneralCodebooks, GateUpCB>(
+            p6_fused_act = phase6bRoutedGateUp<GeneralCodebooks, ShortChunk, GateUpCB>(
                 inv, smem, decoder, bank_experts, ctrl[2]);
         }
         prefillGridSync<9u>(inv.scratch);
