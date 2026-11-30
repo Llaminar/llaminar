@@ -336,6 +336,8 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     rec->ram_rows = rows;
     rec->ram_tokens = tokens;
     rec->record_tokens = tokens;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_retains", 1.0,
+        "pooled_prefix", "cpu");
     return true;
 }
 

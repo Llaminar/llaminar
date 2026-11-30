@@ -304,6 +304,11 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     EXPECT_EQ(restored, 11);
     EXPECT_EQ(owner.bindingFor(2)->publication().snapshot.pageAt(0)->frameIdentity(),
         shared_block);
+    // The hit did NOT rewrite the backing: the third request's ancestor is
+    // the SAME record publication (an incarnation change would prove a
+    // rematerialization instead of custody reuse).
+    EXPECT_EQ(owner.bindingFor(2)->prefixAncestor(),
+        owner.bindingFor(1)->publication().ref);
     // Complete the third request's terminal prompt row so its boundary is
     // representable, then retire the co-holders: the LAST retirement is the
     // only write (exactly one store, durable 24h record).

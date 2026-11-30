@@ -4,6 +4,7 @@
  */
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/prefix_cache/BlockHash.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
 #include <limits>
@@ -197,6 +198,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             flow_record_[static_cast<std::size_t>(slot)] = {holder_ns, holder_prefix};
             intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
             flow_->registerLiveStem(ns, prefix, slot, prompt);
+            PerfStatsCollector::addCounter("prefix_kv",
+                tier == "ram" ? "pooled_hits_ram" : "pooled_hits_disk",
+                1.0, "pooled_prefix", "cpu");
             if (observation)
             {
                 observation->hit = true;
