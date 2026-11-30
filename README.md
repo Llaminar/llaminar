@@ -420,6 +420,36 @@ You can query `http://127.0.0.1:8080/v1/models` to find the loaded model's name.
 Stop the server with Ctrl+C, or run `docker stop llaminar` from another terminal
 before trying another example on the same devices.
 
+### Serve several requests at once
+
+By default the server runs one request at a time and queues the rest. To serve
+several requests concurrently with continuous batching, author all three
+serving capacities together:
+
+| Flag | Meaning |
+|---|---|
+| `--serving-resident-slots <S>` | Requests that execute concurrently |
+| `--serving-queue-capacity <Q>` | Requests that may wait for a slot (0 allowed); beyond S + Q the server answers 503 |
+| `--serving-response-leases <R>` | Response buffers, at least S + Q |
+
+These values are exact: if the selected runner cannot provide S slots, startup
+fails instead of serializing. Continuous batching is currently available for a
+single CPU participant; other topologies keep the serialized path.
+
+On a single CPU participant running a dense model without MTP, the server keeps
+the KV cache of all slots in one shared paged pool sized by memory admission.
+The `--paged-kv-*` flags adjust that pool:
+
+| Flag | Meaning |
+|---|---|
+| `--paged-kv-pool-mode auto\|cap` | `auto` sizes the pool from the remaining admitted memory; `cap` requires the packed pool and bounds it |
+| `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes` | The finite pool budget for `cap` |
+| `--paged-kv-disk true`, `--paged-kv-disk-cap-mb`, `--paged-kv-disk-dir`, `--paged-kv-disk-journal` | Optional disk tier for retained prefixes (fp32 KV only for now) |
+| `--paged-kv-host-tier`, `--paged-kv-host-cap-mb` | Host retained tier for GPU routes; CPU pools use `off` |
+| `--paged-kv-retention-ceiling` | Highest request retention class the server accepts |
+
+See `llaminar2 serve --help` for the exact syntax.
+
 ## Planning and topology
 
 ### Inspect a plan, then apply it

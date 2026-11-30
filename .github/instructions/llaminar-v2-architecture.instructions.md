@@ -1791,6 +1791,31 @@ resident control banks. Ordinary admission does not require speculative graph
 capacity; this storage contract alone does not certify a composed model
 generation loop or a pipeline follower protocol.
 
+### 8.1 Continuous batching and the packed KV pool
+
+HTTP serving resolves one typed serving capacity (resident slots S, queue Q,
+response leases R) whose response pool is admitted through
+`PhysicalMemoryAuthority`. Runners that provide serving rows
+(`IInferenceRunner::servingRowsUnsupportedReason` is empty) serve every S,
+including S = 1, through `ServingSession`, which steps resident rows together
+and admits queued requests into free slots. Other topologies use
+`SerializedInferenceExecutor`; an authored S > 1 they cannot honour fails
+startup.
+
+On one original CPU participant running a dense attention-only model without
+MTP, `resolvePackedCPUServingRoute` replaces the ring KV with one packed paged
+pool whose seats are the serving slots. The planner seals the pool's native KV
+codec into `PagedKVInstancePlan::table_geometry.format`; the runner never
+transcodes between codecs. `PagedKVInstance` owns the pool, table, seats and
+optional disk route; `PooledServingSlotOwner` binds slots to seats, and
+`PooledKVPrefixFlow` owns prefix retention: immutable resident backing shared
+by exact cache key and token ancestry, frame-deficit pressure, and, only with a
+configured disk route, demotion to and read-only restore from typed disk
+extents. Without a disk route, pressure releases the lowest-ranked idle backing
+and archive operations refuse. The design, codec set and remaining phases live
+in `docs/v2/projects/2026-11/design_continuous_batching_20261105.md` and the
+implementation plan beside it.
+
 ## 9. Kernels and backends
 
 `KernelFactory` is the model/stage-facing dispatch point. Kernel interfaces are

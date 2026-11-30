@@ -1,5 +1,11 @@
 # A-2c scope: PMA-backed serving capacity + knob disambiguation + HTTP pool unification (2026-11-20)
 
+> **Completed, historical.** This A-2c note records work that has landed on
+> `feat/continuous-batching`. The `serving-capacity-lease-lifetime` deny rule it
+> plans to lift no longer exists, and section numbers refer to design revision 3.
+> Local worktree paths below are the author's and are not reproducible.
+
+
 Worktree: `~/repo/llaminar-cb-a2c` (branch `feat/cb-a2c-pma`, base 19ecebbfb; the A-3 staged diff under
 review in `~/repo/llaminar-cb-develop-draft` is untouched).
 

@@ -115,7 +115,10 @@ The original migration baseline is
 on the canonical feature branch at
 `a0b69f633e2cdc666292f246adf79285c8b4e4d4`. Neither is whole-tree acceptance.
 The observed feature HEAD before this rewrite is
-`ef1c3a012b0035882584ab21a38329f30e07b71c`.
+`ef1c3a012b0035882584ab21a38329f30e07b71c`. These SHAs, and the others cited in
+this section, predate the branch's 2026-11 identity rewrite and are not
+ancestors of the current branch; the rewritten history continues from
+`b4741f97a65048849e37f43e11a6d32952d0e4ab`.
 
 The [migration inventory](paged_kv_migration_inventory_20261125.md) and
 [authority transition draft](paged_kv_authority_transitions_20261125.md) remain

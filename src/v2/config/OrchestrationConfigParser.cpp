@@ -1618,7 +1618,7 @@ namespace llaminar2
             .long_name = "--paged-kv-pool-mode",
             .category = "Paged KV Pool Configuration",
             .value_label = "<auto|cap>",
-            .description = "Resident shared-KV pool intent (design §4.3): auto maximizes after the complete non-pool BOM; cap bounds the same pool by an explicit finite byte budget and opts into pooled serving slots (a Cap is never derived implicitly).",
+            .description = "Resident shared-KV pool intent (design §4.3): auto maximizes after the complete non-pool BOM and serving selects the packed pool where it is eligible; cap bounds the same pool by an explicit finite byte budget and requires the packed pool (a Cap is never derived implicitly).",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &config, const std::string &value)
                 {

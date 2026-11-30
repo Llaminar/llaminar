@@ -1,5 +1,13 @@
 # Continuous batching: independent design review
 
+> **Historical record.** Section and gate numbers in this document (§9.4,
+> §10.1, §13–§15, G1–G9) refer to design revision 3. The current design and
+> [implementation plan](plan_continuous_batching_implementation_20261125.md)
+> renumbered them; G1 was adopted on 2026-11-19 (immutable ingress,
+> destination-backed windows and authenticated terminal/ticket/storage
+> receipts; plan §2). Review packets cited here are not in the repository.
+
+
 **Date:** 2026-11-05
 
 **Status:** Both independent read-only reviews are recorded. Revision-3 author responses are in §7. The user selected documentation of a narrow policy proposal; formal adoption is still pending. Revision 3 has not received a third independent review. **No runtime finding or implementation/economy gate is marked fixed by these document edits.**
