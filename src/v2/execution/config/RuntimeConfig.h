@@ -25,7 +25,7 @@
 #include "../../utils/Logger.h"
 #include "../../loaders/ImmutableRowTablePolicy.h"
 #include "../local_execution/graph/ReadAheadScheduling.h"
-#include "../prefix_cache/RetentionOwner.h"
+#include "../prefix_cache/RetentionTypes.h"
 #include "RoutedExpertPolicy.h"
 #include "OrdinaryTerminalProjectionCapacity.h"
 #include "MTPDepthDefaults.h"

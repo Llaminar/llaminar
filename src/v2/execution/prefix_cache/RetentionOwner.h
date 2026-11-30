@@ -26,6 +26,7 @@
  * the physical owners. Victim ordering is deterministic and device-free.
  */
 #pragma once
+#include "RetentionTypes.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,14 +37,6 @@
 
 namespace llaminar2
 {
-/** @brief Ordered retention classes (ascending retention rank). */
-enum class RetentionClass : std::uint32_t
-{
-    InMemory = 0, ///< Explicit short-lived scratch (P0 class rank 0).
-    Default = 1,  ///< Absent-value class, value-score governed (rank between).
-    TieredDay = 2 ///< 24h minimum lifetime contract (P0 class rank 2).
-};
-
 /** @brief §8.2 value score in one typed, totally-ordered struct.
  *
  * The documented total order used for victim ranking: higher score = more
