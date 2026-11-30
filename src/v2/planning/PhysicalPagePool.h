@@ -102,6 +102,35 @@ public:
         FrameHandle handle_;
     };
 
+    /** @brief A finished layer of an unpublished write, pinned for one CPU operation.
+     *
+     * Cancellation cannot recycle the borrowed bytes. This token does not
+     * create a committed version or grant a table the right to retain them.
+     */
+    class StagedLayer final
+    {
+    public:
+        StagedLayer() = default;
+        StagedLayer(StagedLayer &&other) noexcept;
+        StagedLayer &operator=(StagedLayer &&other) noexcept;
+        StagedLayer(const StagedLayer &) = delete;
+        StagedLayer &operator=(const StagedLayer &) = delete;
+        /** @return Exact native bytes of this completed layer while the borrow is live. */
+        std::span<const std::byte> bytes() const noexcept { return bytes_; }
+        /** @return Named layer authenticated by the original producer. */
+        FrameLayer layer() const noexcept { return layer_; }
+        /** @return Original PMA issuer, never a free-capacity observation. */
+        const PhysicalMemoryAuthority *issuer() const noexcept { return issuer_; }
+    private:
+        friend class PhysicalPagePool;
+        StagedLayer(FramePin pin, FrameLayer layer, std::span<const std::byte> bytes,
+            const PhysicalMemoryAuthority *issuer) noexcept;
+        FramePin pin_;
+        FrameLayer layer_{0};
+        std::span<const std::byte> bytes_;
+        const PhysicalMemoryAuthority *issuer_ = nullptr;
+    };
+
     /** @brief Registered synchronous CPU consumer; registration itself pins the old content. */
     class ReadAccess final
     {
@@ -242,8 +271,8 @@ public:
         void copyNext(std::span<const std::byte> source);
         /** @brief Copy the next fresh fragment of the current layer after its retained prefix. */
         void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
-        /** @return A finished layer of this writer, borrowed synchronously until commit or abort. */
-        std::span<const std::byte> stagedLayer(FrameLayer layer) const;
+        /** @return A finished layer pinned for a synchronous consumer, not a publication. */
+        StagedLayer stagedLayer(FrameLayer layer) const;
         /** @return Whether fresh rows alias any byte of the exclusive destination. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @brief Publish the completed copy-on-write page as this writer's private publication. */
@@ -281,8 +310,8 @@ public:
         void copyNext(std::span<const std::byte> source);
         /** @brief Copy the next exact fragment of the current named layer, rejecting holes and repeats. */
         void copyLayerNext(FrameLayer layer, std::span<const std::byte> source);
-        /** @return A finished layer of this writer, borrowed synchronously until commit or abort. */
-        std::span<const std::byte> stagedLayer(FrameLayer layer) const;
+        /** @return A finished layer pinned for a synchronous consumer, not a publication. */
+        StagedLayer stagedLayer(FrameLayer layer) const;
         /** @return Whether source aliases any byte of this original exclusive write extent. */
         bool overlaps(std::span<const std::byte> source) const;
         /** @return Whether the original CPU destination satisfies the producer's positive byte alignment. */
@@ -536,7 +565,10 @@ private:
     /** @return Original address of a named layer, after typed bounds validation. */
     std::byte *layerData(FrameHandle frame, FrameLayer layer);
     /** @brief Authenticate the current live write before touching its exact physical window. */
-    void requireWriter(FrameHandle frame, std::uint64_t version);
+    Frame &requireWriter(FrameHandle frame, std::uint64_t version);
+    /** @brief Pin a producer-validated completed layer for one synchronous operation. */
+    StagedLayer borrowStagedLayer(FrameHandle frame, std::uint64_t version,
+        FrameLayer layer, std::size_t bytes);
     ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
     std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);

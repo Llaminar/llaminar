@@ -66,6 +66,8 @@ KVStorageFormat formatFromCode(std::uint32_t code)
 PagedKVArchive PagedKVArchive::fromView(const CPUFP32PagedKVView &view,
     int canonical_page_tokens)
 {
+    if (view.hasStagedLayers())
+        throw std::invalid_argument("Uncommitted CPU block layers cannot be archived");
     PagedKVArchiveMeta meta{
         .family = KVCacheFamily::AttentionOnly,
         .format = KVStorageFormat::FP32,

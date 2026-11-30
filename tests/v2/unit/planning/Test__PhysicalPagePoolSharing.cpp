@@ -226,7 +226,7 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     write->copyLayerNext(Layer{0}, std::span(first[0]).first(1));
     EXPECT_THROW(write->stagedLayer(Layer{0}), std::logic_error);
     write->copyLayerNext(Layer{0}, std::span(first[0]).subspan(1));
-    ASSERT_EQ(write->stagedLayer(Layer{0}).size(), sizeof first[0]);
+    ASSERT_EQ(write->stagedLayer(Layer{0}).bytes().size(), sizeof first[0]);
     EXPECT_THROW(write->commit(), std::logic_error);
     EXPECT_THROW(write->copyLayerNext(Layer{0}, first[0]), std::logic_error);
     write->copyLayerNext(Layer{1}, first[1]);
@@ -288,6 +288,41 @@ TEST(PhysicalPagePoolSharing, AllLayerFramePublishesExactSlicesAsOneVersion)
     }
     EXPECT_NE(derived.frameIdentity(), source.frameIdentity());
     EXPECT_EQ(destination->assignedFrames().size(), 1u);
+}
+
+/** @test Aborted layered work does not recycle a staged slice before its borrower retires. */
+TEST(PhysicalPagePoolSharing, StagedLayerPinsItsFrameThroughWriterCancellation)
+{
+    const auto device = DeviceId::cpu();
+    const PhysicalPagePoolGeometry geometry{1, 2 * 16, 1, 1, 2};
+    const auto bytes = PhysicalPagePool::physicalBytes(geometry, device);
+    PhysicalMemoryPlanBuilder memory;
+    memory.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(memory.build()), 0);
+    auto pool = authority->createCPUPagePool(device, geometry, CPUStoragePlacement::local());
+    auto grant = pool->tryAdmit(1);
+    ASSERT_TRUE(grant);
+    auto frame = grant->assignFrame();
+    const std::byte data[4]{std::byte{7}, std::byte{8}, std::byte{9}, std::byte{10}};
+    auto writer = grant->prepareFreshWrite(frame, sizeof data);
+    ASSERT_TRUE(writer);
+    writer->copyLayerNext({0}, data);
+    auto borrow = writer->stagedLayer({0});
+    auto moved = std::move(borrow);
+    EXPECT_TRUE(borrow.bytes().empty());
+    writer.reset();
+    EXPECT_FALSE(grant->prepareFreshWrite(frame, sizeof data));
+    grant.reset();
+    EXPECT_FALSE(pool->tryAdmit(1));
+    EXPECT_EQ(std::memcmp(moved.bytes().data(), data, sizeof data), 0);
+    moved = {};
+    auto replacement = pool->tryAdmit(1);
+    ASSERT_TRUE(replacement);
+    const auto reused = replacement->assignFrame();
+    EXPECT_EQ(reused.index, frame.index);
+    EXPECT_GT(reused.generation, frame.generation);
 }
 
 /** @test A retained immutable pin can share without reopening a retired grant. */

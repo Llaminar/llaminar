@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace llaminar2
 {
@@ -93,6 +94,23 @@ public:
          * @throws std::invalid_argument On foreign source or an incomplete prefix.
          */
         void retainFullPrefix(const Snapshot &source, std::size_t full_pages);
+        /**
+         * @brief Execute a synchronous operation over the retained prefix and completed staged layers.
+         * @param layer The exact physical layer of every input.
+         * @param suffix Ordered live suffix borrows held by the calling transaction.
+         * @param heads Local KV heads in the native block.
+         * @param dimension Coordinates per local head.
+         * @param consume Synchronous callback; neither this view nor its addresses may be retained.
+         * @return The exact callback result. No publication is minted.
+         */
+        template <typename Consumer>
+        bool consumeStagedLayer(PhysicalPagePool::FrameLayer layer,
+            std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension,
+            Consumer &&consume) const
+        {
+            const auto view = stagedView(layer, suffix, heads, dimension);
+            return std::forward<Consumer>(consume)(view);
+        }
         /** @brief Transfer one immutable page publication into the next logical table position. */
         void append(CPUFP32KVPage &&page);
         /** @brief Adopt one shared immutable page reference into the next logical table position. */
@@ -117,6 +135,9 @@ public:
     private:
         friend class CPUFP32PagedKVTable;
         Update(std::shared_ptr<CPUFP32PagedKVTable> table, size_t bank, std::uint64_t version);
+        /** @return An operation-only view after authenticating every newly staged extent. */
+        CPUFP32PagedKVView stagedView(PhysicalPagePool::FrameLayer layer,
+            std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const;
         void release() noexcept;
         std::shared_ptr<CPUFP32PagedKVTable> table_;
         size_t bank_ = 0;

@@ -605,6 +605,43 @@ void CPUFP32PagedKVTable::Update::retainFullPrefix(const Snapshot &source, std::
     table_->retainFullPrefix(table_->require(bank_, version_, Phase::Preparing), source, full_pages);
 }
 
+CPUFP32PagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::FrameLayer layer,
+    std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const
+{
+    if (!table_) throw std::logic_error("CPU staged attention requires its original update");
+    const auto &state = table_->require(bank_, version_, Phase::Preparing);
+    const auto block = table_->geometry_.page_tokens;
+    if (suffix.empty() || suffix.size() > table_->geometry_.page_capacity - state.pages ||
+        state.rows % block != 0)
+        throw std::invalid_argument("CPU staged attention requires a complete prefix and a live suffix");
+    if (state.pages)
+    {
+        const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
+        if (first.heads() != heads || first.dimension() != dimension || layer.index >= first.layerCount())
+            throw std::invalid_argument("CPU staged attention mismatches the retained prefix geometry");
+    }
+    const auto layout = KVNativeStorageLayout::resolve(
+        KVCacheFamily::AttentionOnly, heads, dimension, "fp32", DeviceId::cpu());
+    const auto stride = layout.pagePayload(1).totalBytes();
+    int rows = state.rows;
+    for (std::size_t i = 0; i < suffix.size(); ++i)
+    {
+        const auto &borrow = suffix[i];
+        const auto bank = borrow.bytes();
+        const auto count = bank.size() / stride;
+        if (borrow.issuer() != table_->authority_.get() || borrow.layer().index != layer.index ||
+            count == 0 || count > static_cast<std::size_t>(block) || bank.size() % stride ||
+            reinterpret_cast<std::uintptr_t>(bank.data()) % alignof(float) ||
+            (i + 1 < suffix.size() && count != static_cast<std::size_t>(block)) ||
+            count > static_cast<std::size_t>(std::numeric_limits<int>::max() - rows))
+            throw std::invalid_argument("CPU staged attention suffix has foreign, incomplete or malformed layers");
+        rows += static_cast<int>(count);
+    }
+    return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
+        table_->frames_bytes_, sizeof(FrameDescriptor), block, rows, layer, heads, dimension,
+        state.pages, suffix);
+}
+
 void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension)
 {
     if (!table_) throw std::logic_error("CPU page-table shared append uses an empty update");
@@ -684,10 +721,12 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameLa
 {
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
-    if (layer.index >= table_->descriptor(table_->pageOrdinal(state, 0)).page.layerCount())
+    const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
+    if (layer.index >= first.layerCount())
         throw std::out_of_range("CPU snapshot layer is outside the admitted block");
     return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
-        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer);
+        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer,
+        first.heads(), first.dimension());
 }
 const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {

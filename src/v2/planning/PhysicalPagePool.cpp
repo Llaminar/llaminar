@@ -466,11 +466,44 @@ std::byte *PhysicalPagePool::layerData(FrameHandle frame, FrameLayer layer)
     return backing_.data() + frame.index * geometry_.frame_bytes + layer.index * geometry_.layerBytes();
 }
 
-void PhysicalPagePool::requireWriter(FrameHandle handle, std::uint64_t version)
+PhysicalPagePool::Frame &PhysicalPagePool::requireWriter(FrameHandle handle, std::uint64_t version)
 {
-    const auto &frame = requireFrame(handle);
+    auto &frame = requireFrame(handle);
     if (!frame.writer || frame.retiring || frame.next_content_version != version)
         throw std::logic_error("Physical frame write ownership was revoked or reused");
+    return frame;
+}
+
+PhysicalPagePool::StagedLayer PhysicalPagePool::borrowStagedLayer(FrameHandle handle,
+    std::uint64_t version, FrameLayer layer, std::size_t bytes)
+{
+    auto &frame = requireWriter(handle, version);
+    const auto *data = layerData(handle, layer);
+    if (frame.pins == std::numeric_limits<std::size_t>::max())
+        throw std::overflow_error("Physical frame staged layer pin count exhausted");
+    auto self = shared_from_this();
+    ++frame.pins;
+    return StagedLayer(FramePin(std::move(self), handle), layer, {data, bytes}, authority_.get());
+}
+
+PhysicalPagePool::StagedLayer::StagedLayer(FramePin pin, FrameLayer layer,
+    std::span<const std::byte> bytes, const PhysicalMemoryAuthority *issuer) noexcept
+    : pin_(std::move(pin)), layer_(layer), bytes_(bytes), issuer_(issuer) {}
+
+PhysicalPagePool::StagedLayer::StagedLayer(StagedLayer &&other) noexcept
+    : pin_(std::move(other.pin_)), layer_(other.layer_),
+      bytes_(std::exchange(other.bytes_, {})), issuer_(std::exchange(other.issuer_, nullptr)) {}
+
+PhysicalPagePool::StagedLayer &PhysicalPagePool::StagedLayer::operator=(StagedLayer &&other) noexcept
+{
+    if (this != &other)
+    {
+        pin_ = std::move(other.pin_);
+        layer_ = other.layer_;
+        bytes_ = std::exchange(other.bytes_, {});
+        issuer_ = std::exchange(other.issuer_, nullptr);
+    }
+    return *this;
 }
 
 std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTail(
@@ -587,12 +620,11 @@ void PhysicalPagePool::AppendPlan::copyLayerNext(FrameLayer layer, std::span<con
     std::memcpy(pool_->layerData(handle_, layer) + start_ + frontier_.copied, source.data(), source.size());
     frontier_.advance(source.size(), count_);
 }
-std::span<const std::byte> PhysicalPagePool::AppendPlan::stagedLayer(FrameLayer layer) const
+PhysicalPagePool::StagedLayer PhysicalPagePool::AppendPlan::stagedLayer(FrameLayer layer) const
 {
     if (!pool_ || layer.index >= frontier_.layer)
         throw std::logic_error("CPU attention cannot borrow an unfinished layer write");
-    pool_->requireWriter(handle_, version_);
-    return {pool_->layerData(handle_, layer), start_ + count_};
+    return pool_->borrowStagedLayer(handle_, version_, layer, start_ + count_);
 }
 PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
 {
@@ -1007,12 +1039,11 @@ void PhysicalPagePool::COWPlan::copyLayerNext(FrameLayer layer, std::span<const 
         source.data(), source.size());
     frontier_.advance(source.size(), fresh_bytes_);
 }
-std::span<const std::byte> PhysicalPagePool::COWPlan::stagedLayer(FrameLayer layer) const
+PhysicalPagePool::StagedLayer PhysicalPagePool::COWPlan::stagedLayer(FrameLayer layer) const
 {
     if (!pool_ || layer.index >= frontier_.layer)
         throw std::logic_error("CPU attention cannot borrow an unfinished copy-on-write layer");
-    pool_->requireWriter(destination_, destination_version_);
-    return {pool_->layerData(destination_, layer), source_bytes_ + fresh_bytes_};
+    return pool_->borrowStagedLayer(destination_, destination_version_, layer, source_bytes_ + fresh_bytes_);
 }
 PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commit()
 {

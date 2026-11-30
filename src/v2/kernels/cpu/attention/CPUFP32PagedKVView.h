@@ -270,6 +270,8 @@ public:
                 throw std::invalid_argument("Native paged FP32 view has holes, mixed geometry or overflowing live rows");
             rows_ += entry.rows();
         }
+        heads_ = pages.front().heads();
+        dimension_ = pages.front().dimension();
     }
     /**
      * @brief A shorter logical view over the same retained pages (truncate).
@@ -291,24 +293,28 @@ public:
     /** @return Total live tokens, excluding every physical frame's padding. */
     int rows() const noexcept { return rows_; }
     /** @return Participant-local KV heads. */
-    int heads() const noexcept { return page(0).heads(); }
+    int heads() const noexcept { return heads_; }
     /** @return Coordinates per head. */
-    int dimension() const noexcept { return page(0).dimension(); }
+    int dimension() const noexcept { return dimension_; }
+    /** @return True for a synchronous step view, never a persistable publication. */
+    bool hasStagedLayers() const noexcept { return !staged_.empty(); }
     /** @return Original immutable native key address for a logical token/head. */
     const float *key(int logical_row, int head) const
     {
-        return page(logical_row).key(layer_, logical_row % page_tokens_, head);
+        return tokenHead(logical_row, head, false);
     }
     /** @return Original immutable native value address for a logical token/head. */
     const float *value(int logical_row, int head) const
     {
-        return page(logical_row).value(layer_, logical_row % page_tokens_, head);
+        return tokenHead(logical_row, head, true);
     }
     /** @return One native page borrowed by logical ordinal. */
     const CPUFP32KVPage &pageAt(std::size_t index) const
     {
         if (index >= pageCount())
             throw std::out_of_range("Native paged FP32 page index exceeds the live extent");
+        if (!staged_.empty() && index >= committed_pages_)
+            throw std::logic_error("A staged layer has no committed block descriptor");
         if (chunks_.empty())
             return pages_[index];
         return resolve(chunkOrdinal(chunks_, root_, height_, index));
@@ -316,11 +322,14 @@ public:
     /** @return Exact layer-local bank and live rows for kernel alias and bounds checking. */
     Operand operandAt(std::size_t index) const
     {
-        const auto &block = pageAt(index);
+        if (index >= pageCount())
+            throw std::out_of_range("Native paged FP32 operand index exceeds its live extent");
         const auto remaining = static_cast<std::size_t>(rows_) - index * page_tokens_;
-        const auto live = static_cast<int>(std::min(static_cast<std::size_t>(block.rows()), remaining));
-        const auto stride = block.tokenStrideBytes();
-        return {block.storage(layer_).first(static_cast<std::size_t>(live) * stride), live, stride};
+        const auto stride = 2 * static_cast<std::size_t>(heads_) * dimension_ * sizeof(float);
+        const auto bank = !staged_.empty() && index >= committed_pages_
+            ? staged_[index - committed_pages_].bytes() : pageAt(index).storage(layer_);
+        const auto live = std::min(bank.size() / stride, remaining);
+        return {bank.first(live * stride), static_cast<int>(live), stride};
     }
     /** @return Number of pages intersecting the exact visible row extent. */
     std::size_t pageCount() const noexcept
@@ -334,9 +343,11 @@ private:
     /** @brief Borrow a validated nonempty chunk root from its table. */
     CPUFP32PagedKVView(std::span<const Chunk> chunks, std::uint32_t root, unsigned height,
         std::span<const std::byte> frame_storage, std::size_t frame_stride,
-        int page_tokens, int rows, FrameLayer layer) noexcept
+        int page_tokens, int rows, FrameLayer layer, int heads, int dimension,
+        std::size_t committed_pages = 0, std::span<const PhysicalPagePool::StagedLayer> staged = {}) noexcept
         : chunks_(chunks), root_(root), height_(height), frame_storage_(frame_storage),
-          frame_stride_(frame_stride), page_tokens_(page_tokens), rows_(rows), layer_(layer) {}
+          frame_stride_(frame_stride), committed_pages_(committed_pages), staged_(staged),
+          page_tokens_(page_tokens), rows_(rows), layer_(layer), heads_(heads), dimension_(dimension) {}
 
     /** @return Native descriptor ordinal at a table-authenticated logical page index. */
     static std::uint32_t chunkOrdinal(std::span<const Chunk> chunks, std::uint32_t root,
@@ -357,12 +368,22 @@ private:
             frame_storage_.data() + static_cast<std::size_t>(ordinal) * frame_stride_);
     }
 
-    /** @brief Locate a logical token without converting/reconstructing its retained history. */
-    const CPUFP32KVPage &page(int logical_row) const
+    /** @return A native token/head address inside the selected layer, committed or staged. */
+    const float *tokenHead(int logical_row, int head, bool value) const
     {
-        if (logical_row < 0 || logical_row >= rows_)
-            throw std::out_of_range("Native paged FP32 access exceeds live history");
-        return pageAt(static_cast<std::size_t>(logical_row / page_tokens_));
+        if (logical_row < 0 || logical_row >= rows_ || head < 0 || head >= heads_)
+            throw std::out_of_range("Native paged FP32 access exceeds live token/head geometry");
+        const auto index = static_cast<std::size_t>(logical_row / page_tokens_);
+        const auto row = logical_row % page_tokens_;
+        if (staged_.empty() || index < committed_pages_)
+        {
+            const auto &page = pageAt(index);
+            return value ? page.value(layer_, row, head) : page.key(layer_, row, head);
+        }
+        const auto bank = staged_[index - committed_pages_].bytes();
+        const auto row_width = static_cast<std::size_t>(heads_) * dimension_;
+        return reinterpret_cast<const float *>(bank.data()) + 2 * row * row_width +
+            (value ? row_width : 0) + static_cast<std::size_t>(head) * dimension_;
     }
     std::span<const CPUFP32KVPage> pages_;
     std::span<const Chunk> chunks_;
@@ -370,8 +391,11 @@ private:
     unsigned height_ = 0;
     std::span<const std::byte> frame_storage_;
     std::size_t frame_stride_ = 0;
+    std::size_t committed_pages_ = 0;
+    std::span<const PhysicalPagePool::StagedLayer> staged_;
     int page_tokens_ = 0;
     int rows_ = 0;
     FrameLayer layer_{0};
+    int heads_ = 0, dimension_ = 0;
 };
 }
