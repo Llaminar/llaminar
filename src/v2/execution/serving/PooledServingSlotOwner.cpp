@@ -129,27 +129,12 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     if (rec && !rec->head_extents.empty() &&
         (!rec->tail_extents.empty() || rec->stored_rows > 0))
     {
-        if (!flow_->restore(ns, prefix, *binding, &error))
-        {
+        // Restore only P-1 from a full hit in the same admitted transaction.
+        // No second root or tail frame is needed, and disk custody remains
+        // with the source until that exact destination prefix is preserved.
+        if (!flow_->restore(ns, prefix, *binding, &error, prompt.size() - 1))
             return false;
-        }
-        // Fable §I (aligned duplicate): a FULL hit restored P rows (the whole
-        // prompt boundary); the session must consume only P-1 — its terminal
-        // prefill writes the LAST prompt row at position P-1 — otherwise the
-        // last prompt token appears twice and the first decision is one
-        // position late (never equal to cold). Truncate the restored binding
-        // to P-1 rows (atomic, all-or-none) and report P-1 restored.
         restored_tokens = binding->position();
-        if (restored_tokens > 0 &&
-            restored_tokens == static_cast<int>(prompt.size()))
-        {
-            if (!binding->truncate(restored_tokens - 1))
-            {
-                error = "pooled full-hit restore cannot seat the terminal prompt row";
-                return false;
-            }
-            --restored_tokens;
-        }
         if (!flow_->setLive(ns, prefix, true))
         {
             error = "pooled restored prefix could not be marked live";

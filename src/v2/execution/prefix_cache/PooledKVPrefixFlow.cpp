@@ -579,7 +579,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
 }
 
 bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
-    PooledKVBlockForward &binding, std::string *refusal)
+    PooledKVBlockForward &binding, std::string *refusal, std::optional<std::size_t> max_visible_rows)
 {
     if (refusal) refusal->clear();
     auto *rec = findRecord(ns, prefix);
@@ -657,7 +657,7 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
             return false;
         }
     }
-    if (!binding.importPrefix(archives, rec->trust_domain, rec->ancestry_id))
+    if (!binding.importPrefix(archives, rec->trust_domain, rec->ancestry_id, max_visible_rows))
     {
         if (refusal)
             *refusal = "restored tail import refused (trust/ancestry or provenance gate)";

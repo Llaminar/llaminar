@@ -147,7 +147,8 @@ public:
      * @return False on provenance, geometry, membership or admission refusal.
      */
     bool importPrefix(std::span<const PagedKVArchive> layers,
-        std::uint64_t trust_domain, std::uint64_t ancestry);
+        std::uint64_t trust_domain, std::uint64_t ancestry,
+        std::optional<std::size_t> max_visible_rows = std::nullopt);
     /** @brief One authenticated root paired with its original retaining snapshot. */
     struct Publication
     {

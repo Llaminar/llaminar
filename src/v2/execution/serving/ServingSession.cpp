@@ -436,15 +436,12 @@ namespace llaminar2
                 restored > 0 && restored == static_cast<int>(row.request.prompt.size())
                     ? restored - 1
                     : restored);
-            // Fable C1: matched blocks use the RING block size for ring rows
-            // (the prefix cache's own block); ONLY pooled rows use the pooled
-            // page granularity (single source from the pooled observation).
-            row.prefix_matched_blocks = restored > 0
-                ? (row.prefix_admission.block_size > 0
-                    ? (restored + row.prefix_admission.block_size - 1) /
-                          row.prefix_admission.block_size
-                    : (restored + 7) / 8)
-                : 0;
+            // Physical block observations come from the owner of this
+            // request's cache geometry, never the original default page size.
+            row.prefix_matched_blocks = executor_.pooledConfigured()
+                ? pooled_obs.matched_blocks
+                : (restored > 0 && row.prefix_admission.block_size > 0
+                    ? 1 + (restored - 1) / row.prefix_admission.block_size : 0);
             row.pooled_hit = pooled_obs.hit;
             row.pooled_source_tier = pooled_obs.source_tier;
             if (recorder_)

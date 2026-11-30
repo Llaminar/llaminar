@@ -412,7 +412,7 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
 }
 
 bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
-    std::uint64_t trust_domain, std::uint64_t ancestry)
+    std::uint64_t trust_domain, std::uint64_t ancestry, std::optional<std::size_t> max_visible_rows)
 {
     if (!request_ || current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
         return false;
@@ -432,16 +432,20 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
             section.payload().size() != first.rows * stride)
             return false;
     }
-    const auto blocks = 1 + (first.rows - 1) / block_;
+    // The archive is authenticated in full, but a terminal-prompt lookup
+    // must not allocate/copy the last prompt row only to truncate it again.
+    const auto visible = max_visible_rows ? std::min(first.rows, *max_visible_rows) : first.rows;
+    if (!visible) return true;
+    const auto blocks = 1 + (visible - 1) / block_;
     if (blocks > table_.tableGeometry().page_capacity || blocks > pool_.geometry().max_pages_per_request)
         return false;
     auto replacement = table_.tryBeginUpdate(blocks);
     if (!replacement) return false;
     auto grant = pool_.tryAdmit(blocks);
     if (!grant) return false;
-    for (std::size_t at = 0; at < first.rows;)
+    for (std::size_t at = 0; at < visible;)
     {
-        const auto rows = std::min(static_cast<std::size_t>(block_), first.rows - at);
+        const auto rows = std::min(static_cast<std::size_t>(block_), visible - at);
         auto write = grant->prepareFreshWrite(grant->assignFrame(), rows * stride);
         if (!write) throw std::logic_error("Protected restored block cannot open its original write");
         for (std::size_t layer = 0; layer < layers.size(); ++layer)
@@ -454,8 +458,8 @@ bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
             replacement->append(CPUFP32KVPage(std::move(complete), heads_, dimension_));
         at += rows;
     }
-    install(replacement->commit(), static_cast<int>(first.rows));
-    if (first.rows % block_) private_tail_grant_ = std::move(grant);
+    install(replacement->commit(), static_cast<int>(visible));
+    if (visible % block_) private_tail_grant_ = std::move(grant);
     advanceCursorEpoch();
     return true;
 }

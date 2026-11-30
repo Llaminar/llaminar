@@ -140,6 +140,7 @@ public:
      * @brief Restore a hybrid prefix into a FRESH binding.
      * @param namespace_id/prefix_id Record identity.
      * @param binding Fresh destination binding (same pool/table authority).
+     * @param max_visible_rows Optional head interval limit, applied after full provenance verification.
      * @return True on success: every stamped head+tail extent reads back
      * through the store, concat-merges into one full per-layer section, and
      * imports into the packed block root with the route's real
@@ -152,7 +153,8 @@ public:
      * string — the return value stays true (the restore itself succeeded).
      */
     bool restore(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        PooledKVBlockForward &binding, std::string *refusal = nullptr);
+        PooledKVBlockForward &binding, std::string *refusal = nullptr,
+        std::optional<std::size_t> max_visible_rows = std::nullopt);
 
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,

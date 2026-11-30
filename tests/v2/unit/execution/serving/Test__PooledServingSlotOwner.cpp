@@ -559,6 +559,50 @@ TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
     EXPECT_EQ(rows.pooled_admit_calls, 1);
 }
 
+/** @test A one-token full hit authenticates the disk source without reserving a root. */
+TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
+{
+    SlotFixture fx(1);
+    PooledServingSlotOwner owner(*fx.instance, 1, std::nullopt, 42, 2, 2);
+    const std::vector<int32_t> prompt{37};
+    int restored = -1;
+    std::string error;
+    ASSERT_TRUE(owner.admitSlot(0, 61, "24h", "k", prompt, restored, error)) << error;
+    auto &original = *owner.bindingFor(0);
+    ASSERT_TRUE(original.prepare(1));
+    std::array<float, 8> source_kv{};
+    original.writeLayer({0}, source_kv, source_kv);
+    ASSERT_TRUE(original.consumeLayer({0}, [](const auto &view) { return view.rows() == 1; }));
+    original.commit();
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+
+    // Force metadata back-pressure without decoupling the fixture from the
+    // admitted table. An import-then-truncate path cannot pass this control.
+    std::vector<CPUFP32PagedKVTable::Update> occupied;
+    while (auto next = fx.instance->table().tryBeginUpdate()) occupied.push_back(std::move(*next));
+    ASSERT_EQ(occupied.size(), fx.instance->table().bankCount());
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(0, 62, "24h", "k", prompt, restored, error, &seen)) << error;
+    ASSERT_NE(owner.bindingFor(0), nullptr);
+    EXPECT_EQ(restored, 0);
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "disk");
+    EXPECT_EQ(seen.matched_blocks, 0);
+    EXPECT_FALSE(owner.bindingFor(0)->publication().live());
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+
+    occupied.clear();
+    auto &seat = *owner.bindingFor(0);
+    ASSERT_TRUE(seat.prepare(1));
+    std::array<float, 8> kv{};
+    seat.writeLayer({0}, kv, kv);
+    ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &view) { return view.rows() == 1; }));
+    seat.commit();
+    EXPECT_EQ(seat.position(), 1);
+    EXPECT_EQ(seat.publication().ref.request_id, 62u);
+}
+
 /** @test §8.4 worked trace (P3 replay): the design's ordered scenario through
  * the real flow — (1) miss+demote of a multi-page prefix (head+tail extents;
  * tail-first partial hit restores the FULL 12 rows later), (2) the same
