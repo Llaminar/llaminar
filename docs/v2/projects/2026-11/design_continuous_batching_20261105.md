@@ -283,8 +283,10 @@ ownership, local GPU eligibility and cross-rank transport; shared host or disk
 capacity must have one owner, not one full allowance per participant.
 
 Derive page classes from model layers, true TP shards, PP intervals, cache
-family and numerical layout. Include K/V, scales/anchors, codebooks,
-TurboQuant metadata, alignment and guards. A logical interval can require
+family and numerical layout. Include K/V and, where the instance's admitted
+codec (§7.1) needs them, scales, model-defined state records, alignment and
+guards. TurboQuant codebooks and metadata belong to current ring inventory only,
+because §7.1 does not admit TQ to pooled/tier paths. A logical interval can require
 several physical classes. Hybrid main and shifted predictor roles stay distinct;
 an all-recurrent participant receives no dummy attention pages.
 
@@ -645,7 +647,7 @@ state format, that format is fixed and carried unchanged.
 | Model-defined formats | DeepSeek-V4 FP8/BF16 KV records and MXFP4 indexer keys (QAT-defined); QFN FP16 sparse-attention program | Fixed by the model; carried unchanged; own page classes (§4.4) |
 | FP32 | Exact reference and parity oracle | All backends |
 | FP16 | General production codec; next pooled codec after FP32 | All backends; byte-copy movement, no basis or codebook |
-| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: resident pool, RAM and disk tiers (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. At 4e2a7aee8 only the resident packed pool exists. The implementer reports byte parity with the ring as focused AVX-512 Integration diagnostics at 781449d14 (external MPI, no canonical CTest), not full qualification. Q16_1 RAM/disk archive, import and attach are required but not implemented. |
+| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: resident pool, RAM and disk tiers (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. State at 4e2a7aee8: the packed resident pool and disk-off in-pool retain/reattach (format- and stride-preserving) are wired. Disk archive export, import and restore are required but absent (FP32-only guard). A distinct RAM retained tier is also required but not yet implemented. The implementer reports byte parity with the ring as focused AVX-512 Integration diagnostics at 781449d14 (external MPI, no canonical CTest). All of this is unqualified. |
 | TQ8/TQ4, AQ8, Q8_1, BF16 | Existing ring codecs | Not extended to pooled/tier paths. Pooled admission refuses them with a typed diagnostic; admitting one requires per-platform evidence. |
 
 **Auto default.** Unchanged: Q16_1 on CPU, FP16 on GPU. Once the supported

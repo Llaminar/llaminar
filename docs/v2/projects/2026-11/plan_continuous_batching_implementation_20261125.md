@@ -342,11 +342,13 @@ track. Unavailable native hardware is explicitly unqualified.
 **Format expansion:** the design §7.1 pooled/tier codec set, in this order:
 
 1. FP32, which exists today.
-2. The landed CPU-only packed Q16_1 exception (resident pool only at
-   4e2a7aee8). The implementer reports byte parity with the ring as focused
-   AVX-512 Integration diagnostics at 781449d14, not full qualification. Its
-   RAM/disk archive, import and attach are required (P3) but not yet
-   implemented.
+2. The landed CPU-only packed Q16_1 exception. At 4e2a7aee8 the resident
+   packed pool and disk-off in-pool retain/reattach (format- and
+   stride-preserving) are wired. Disk archive export, import and restore are
+   required (P3) but absent. A distinct RAM retained tier is required but not
+   yet implemented. The implementer reports byte parity with the ring as
+   focused AVX-512 Integration diagnostics at 781449d14. None of this is
+   qualified.
 3. FP16 next: page geometry, view, append, CPU native16 attention, archive
    section, disk put/import and prefix attach.
 4. The model-defined formats with their own page classes: QFN selected/compressed
@@ -377,8 +379,9 @@ sections; reject incompatible format/numerical provenance before payload access.
 Archives carry the instance codec's native bytes. FP32, FP16 and the CPU-only
 Q16_1 exception require archive sections, disk put/import and prefix attach. A
 CPU-only Q16_1 instance uses its RAM pool and disk tier like any other codec.
-At 4e2a7aee8 only FP32 has this route; FP16 and Q16_1 are required but not yet
-implemented.
+At 4e2a7aee8 only FP32 has disk archive export/import. Q16_1 has disk-off
+in-pool RAM retain/reattach only, and FP16 has no pooled route yet. The missing
+routes are required but not yet implemented, and all remain unqualified.
 A codec mismatch is refused at attach, import and restore; nothing transcodes.
 The configurable page/chunk serving geometry (§2) resolves ONCE through the
 canonical config + admission path; every resolved value is used consistently for
