@@ -4,6 +4,7 @@
  */
 #include "CPUFP32PagedKVTable.h"
 #include <atomic>
+#include <bit>
 #include <limits>
 #include <new>
 #include <utility>
@@ -17,19 +18,23 @@ void CPUFP32PagedKVTableGeometry::validate() const
     if (bank_count > std::numeric_limits<size_t>::max() / page_capacity ||
         bank_count * page_capacity > std::numeric_limits<size_t>::max() / sizeof(CPUFP32KVPage))
         throw std::overflow_error("CPU page-table object storage overflows");
-    // S4 exit (review seq 17): no finite issuance budget/headroom exists —
-    // identity issuance is a monotonic u64 serial; the live admission bound
-    // is bank_count (roots) + the physical pool frame grant. frame_capacity
-    // is allowed to be zero at VALIDATE (the planner prices a provisional
-    // geometry before the pool is seated); create() enforces it.
+    // Tagged 32-bit index links reserve the high bit for branches. Zero
+    // descriptors is valid only for provisional BOMs; create() rejects it.
+    if (frame_capacity > (std::uint64_t{1} << 31))
+        throw std::overflow_error("CPU page-table descriptors exceed tagged ordinal range");
 }
 size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, DeviceId device, CPUStoragePlacement placement)
 {
     geometry.validate();
-    // S4/D4: descriptors = ONE per live frame (152 B each) + root ordinal
-    // lists = one uint32 per (root, page) — never a per-version full page map.
+    // Every distinct live incarnation owns a descriptor. Its exact index
+    // needs at most one internal node less than the descriptor capacity.
+    if (geometry.frame_capacity > std::numeric_limits<std::size_t>::max() / sizeof(FrameDescriptor))
+        throw std::overflow_error("CPU page-table descriptor storage overflows");
     const auto frame_cells = CPUStorageRoot<std::byte>(
         geometry.frame_capacity * sizeof(FrameDescriptor),
+        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
+    const auto index_cells = CPUStorageRoot<DescriptorBranch>(
+        geometry.frame_capacity ? geometry.frame_capacity - 1 : 0,
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     const auto ordinal_cells = CPUStorageRoot<std::uint32_t>(
         geometry.bank_count * geometry.page_capacity,
@@ -46,7 +51,7 @@ size_t CPUFP32PagedKVTable::physicalBytes(CPUFP32PagedKVTableGeometry geometry, 
         PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
     auto total = frame_cells;
     // Checked accumulation (no overflow on any metadata term).
-    for (const auto term : {ordinal_cells, banks})
+    for (const auto term : {index_cells, ordinal_cells, banks})
     {
         if (total > std::numeric_limits<size_t>::max() - term)
             throw std::overflow_error("CPU page-table physical BOM overflows");
@@ -89,6 +94,9 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         geometry.frame_capacity * sizeof(FrameDescriptor),
         PhysicalMemoryOwner::KVCache, device, placement,
         CPUStorageInitialization::Uninitialized).allocate(authority);
+    descriptor_branches_ = CPUStorageRoot<DescriptorBranch>(
+        geometry.frame_capacity - 1, PhysicalMemoryOwner::KVCache, device, placement,
+        CPUStorageInitialization::Uninitialized).allocate(authority);
     ordinals_ = CPUStorageRoot<std::uint32_t>(
         geometry.bank_count * geometry.page_capacity,
         PhysicalMemoryOwner::KVCache, device, placement, CPUStorageInitialization::Uninitialized).allocate(authority);
@@ -106,8 +114,16 @@ CPUFP32PagedKVTable::CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority
         throw std::logic_error("CPU page-table effective-use journal bind failed");
     // Placement array construction starts real object lifetimes in the exact
     // admitted root; inactive cells own no pages and allocate no payload.
-    for (std::size_t i = 0; i < geometry.frame_capacity; ++i)
-        std::construct_at(&descriptor(i));
+    for (auto i = geometry.frame_capacity; i-- != 0;)
+    {
+        std::construct_at(&descriptor(i))->next_free = free_descriptor_;
+        free_descriptor_ = static_cast<DescriptorLink>(i);
+    }
+    for (auto i = descriptor_branches_.size(); i-- != 0;)
+    {
+        descriptor_branches_[i].children[0] = free_branch_;
+        free_branch_ = kBranchTag | static_cast<DescriptorLink>(i);
+    }
     std::fill_n(ordinals_.data(), geometry.bank_count * geometry.page_capacity, 0u);
 }
 CPUFP32PagedKVTable::~CPUFP32PagedKVTable()
@@ -129,64 +145,131 @@ CPUFP32PagedKVTable::FrameDescriptor &CPUFP32PagedKVTable::descriptor(
         frames_bytes_.data() + ordinal * sizeof(FrameDescriptor));
 }
 
-std::uint32_t CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page,
-    void *visitor)
+CPUFP32PagedKVTable::DescriptorKey CPUFP32PagedKVTable::descriptorKey(const CPUFP32KVPage &page) noexcept
 {
-    (void)visitor;
-    const auto identity = page.frameIdentity();
-    const auto content = page.contentVersion();
-    if (identity.index > geometry_.frame_capacity)
-        throw std::invalid_argument("CPU page-table frame ordinal exceeds the admitted frame descriptor capacity");
-    // D4 slot model: every (frame index, content version) incarnation gets a
-    // descriptor SLOT; roots reference the slot ordinal, so an in-place tail
-    // extension (same frame, NEW content) occupies a new slot and the OLD
-    // roots keep resolving the OLD bytes (never dropped, never overridden).
-    std::uint32_t free_slot = std::numeric_limits<std::uint32_t>::max();
-    for (std::size_t i = 0; i < geometry_.frame_capacity; ++i)
+    const auto frame = page.frameIdentity();
+    return {frame.pool_identity, frame.index, frame.generation, page.contentVersion()};
+}
+
+unsigned CPUFP32PagedKVTable::keyBit(const DescriptorKey &key, unsigned bit) noexcept
+{
+    return static_cast<unsigned>((key[bit / 64] >> (63 - bit % 64)) & 1);
+}
+
+CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVPage &&page)
+{
+    const auto key = descriptorKey(page);
+    auto *insertion = &descriptor_root_;
+    unsigned differing_bit = 0;
+    if (descriptor_root_ != kNoLink)
     {
-        auto &candidate = descriptor(i);
-        if (candidate.live() && candidate.generation == identity.index &&
-            candidate.content == content)
+        // Each discriminator increases strictly: the key width, not the
+        // admitted capacity, bounds the path to the only possible match.
+        auto candidate = descriptor_root_;
+        while (isBranch(candidate))
         {
-            // Immutable sharing: the same content incarnation already exists.
-            page = CPUFP32KVPage{};
-            ++candidate.references;
-            return static_cast<std::uint32_t>(i);
+            ++descriptor_lookup_work_.branch_steps;
+            const auto &node = branch(candidate);
+            candidate = node.children[keyBit(key, node.bit)];
         }
-        if (!candidate.live() && free_slot == std::numeric_limits<std::uint32_t>::max())
-            free_slot = static_cast<std::uint32_t>(i);
+        ++descriptor_lookup_work_.candidates;
+        auto &existing = descriptor(candidate);
+        const auto existing_key = descriptorKey(existing.page);
+        if (existing_key == key)
+        {
+            if (page.heads() != existing.page.heads() ||
+                page.dimension() != existing.page.dimension() || page.rows() != existing.page.rows())
+                throw std::invalid_argument("CPU page-table descriptor has incompatible native geometry");
+            if (existing.references == std::numeric_limits<std::size_t>::max())
+                throw std::overflow_error("CPU page-table descriptor reference count exhausted");
+            ++existing.references;
+            page = CPUFP32KVPage{};
+            return candidate;
+        }
+
+        for (std::size_t word = 0; word < key.size(); ++word)
+        {
+            if (const auto difference = key[word] ^ existing_key[word]; difference)
+            {
+                differing_bit = static_cast<unsigned>(word * 64 + std::countl_zero(difference));
+                break;
+            }
+        }
+        // Splice above the first subtree that tests a later bit. Its leaves
+        // already agree on the new discriminator, opposite to the new leaf.
+        while (isBranch(*insertion))
+        {
+            ++descriptor_lookup_work_.branch_steps;
+            auto &node = branch(*insertion);
+            if (node.bit >= differing_bit) break;
+            insertion = &node.children[keyBit(key, node.bit)];
+        }
     }
-    if (free_slot == std::numeric_limits<std::uint32_t>::max())
+    if (free_descriptor_ == kNoLink)
         throw std::logic_error("CPU page-table frame descriptor capacity exhausted");
-    auto &desc = descriptor(free_slot);
-    desc.page = std::move(page);
-    desc.generation = identity.index;
-    desc.content = content;
-    desc.references = 1;
-    return free_slot;
+
+    const auto ordinal = free_descriptor_;
+    auto &fresh = descriptor(ordinal);
+    free_descriptor_ = fresh.next_free;
+    if (*insertion == kNoLink)
+        *insertion = ordinal;
+    else
+    {
+        // In a full binary tree the spare leaf implies a spare branch.
+        if (free_branch_ == kNoLink) std::terminate();
+        const auto link = free_branch_;
+        auto &node = branch(link);
+        free_branch_ = node.children[0];
+        node.bit = differing_bit;
+        const auto direction = keyBit(key, differing_bit);
+        node.children[direction] = ordinal;
+        node.children[direction ^ 1] = *insertion;
+        *insertion = link;
+    }
+    fresh.page = std::move(page);
+    fresh.references = 1;
+    return ordinal;
+}
+
+void CPUFP32PagedKVTable::releaseOrdinal(DescriptorLink ordinal) noexcept
+{
+    auto &entry = descriptor(ordinal);
+    if (!entry.references) std::terminate();
+    if (--entry.references) return;
+
+    // Unlink the leaf and its parent before releasing the physical pin.
+    const auto key = descriptorKey(entry.page);
+    auto *edge = &descriptor_root_;
+    DescriptorLink *parent = nullptr;
+    unsigned direction = 0;
+    while (isBranch(*edge))
+    {
+        parent = edge;
+        auto &node = branch(*edge);
+        direction = keyBit(key, node.bit);
+        edge = &node.children[direction];
+    }
+    if (*edge != ordinal) std::terminate();
+    if (parent)
+    {
+        const auto link = *parent;
+        auto &node = branch(link);
+        *parent = node.children[direction ^ 1];
+        node.children[0] = free_branch_;
+        free_branch_ = link;
+    }
+    else
+        descriptor_root_ = kNoLink;
+    entry.page = CPUFP32KVPage{};
+    entry.next_free = free_descriptor_;
+    free_descriptor_ = ordinal;
 }
 
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept
 {
     auto &state = banks_[bank];
     for (size_t page = 0; page < state.pages; ++page)
-    {
-        const auto ordinal = ordinals_[bank * geometry_.page_capacity + page];
-        if (ordinal < geometry_.frame_capacity)
-        {
-            auto &desc = descriptor(ordinal);
-            if (desc.live())
-            {
-                --desc.references;
-                if (!desc.live())
-                {
-                    desc.page = CPUFP32KVPage{}; // Release the frame's page.
-                    desc.generation = 0;
-                }
-            }
-        }
-        ordinals_[bank * geometry_.page_capacity + page] = 0;
-    }
+        releaseOrdinal(ordinals_[bank * geometry_.page_capacity + page]);
     state.pages = state.readers = 0;
     state.accepting_readers = false;
     state.phase = Phase::Free;
@@ -333,10 +416,8 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     // moved into this update. No sampler/RNG/history/placement state is
     // restored by this attachment — only native K/V bytes enter the bank.
     auto pages = archive.materialize(grant, page_tokens);
-    // Infallible insertion: cells were prevalidated and the authority was
-    // checked before materialize, so a page cannot exceed the admitted
-    // capacity or carry a foreign owner here. A throw inside this loop is
-    // still caught to preserve the grant/table refund (defense in depth).
+    // Insertion can refuse on descriptor pressure; rollback uses the same
+    // index retirement path as abandoning the update.
     try
     {
         for (auto &page : pages)
@@ -363,18 +444,7 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
         {
             const auto ordinal =
                 table_->ordinals_[bank_ * table_->geometry_.page_capacity + clean.pages - 1];
-            if (ordinal < table_->geometry_.frame_capacity &&
-                table_->descriptor(ordinal).live())
-            {
-                auto &desc = table_->descriptor(ordinal);
-                --desc.references;
-                if (!desc.live())
-                {
-                    desc.page = CPUFP32KVPage{};
-                    desc.generation = 0;
-                }
-            }
-            table_->ordinals_[bank_ * table_->geometry_.page_capacity + clean.pages - 1] = 0;
+            table_->releaseOrdinal(ordinal);
             --clean.pages;
         }
         throw;
@@ -413,10 +483,6 @@ CPUFP32PagedKVTable::Snapshot CPUFP32PagedKVTable::Update::commit()
     auto &state = table_->require(bank_, version_, Phase::Preparing);
     const auto ordinals = std::span<const std::uint32_t>(
         table_->ordinals_.data() + bank_ * table_->geometry_.page_capacity, state.pages);
-    const auto frames = std::span<const CPUFP32KVPage>(
-        reinterpret_cast<const CPUFP32KVPage *>(table_->frames_bytes_.data()),
-        0); // Ordinal views use the descriptor accessor: the frames span is
-            // the descriptor array, accessed per ordinal below.
     const auto frames_bytes = std::span<const std::byte>(
         table_->frames_bytes_.data(), table_->frames_bytes_.size());
     (void)CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
@@ -460,7 +526,7 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
     return CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
         table_->geometry_.page_tokens);
 }
-CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
+const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {
     if (!table_) throw std::logic_error("CPU page-table page access uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);

@@ -14,6 +14,8 @@
 #include "EffectiveUseOrdering.h"
 #include "PagedKVArchive.h"
 #include "kernels/PagedKVSnapshotRef.h"
+#include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -26,11 +28,8 @@ struct CPUFP32PagedKVTableGeometry
     size_t bank_count = 0;      ///< Concurrent publication/reader root capacity.
     size_t readers_per_bank = 0;
     int page_tokens = 0;
-    /** @brief S4/D4: frame descriptor capacity = the pool's admitted frame
-     * count. One descriptor per LIVE frame (owned exactly once); publication
-     * roots reference frame ordinals — the per-token full-page-map copy is
-     * gone, so table metadata is proportional to live frames, never to
-     * lifetime issuance. */
+    /** @brief Maximum simultaneous descriptors, including retained versions
+     * of the same frame. Independent of lifetime publication count. */
     size_t frame_capacity = 0;
     /** @brief Reject empty, overflowing or unrepresentable metadata geometry before allocation. */
     void validate() const;
@@ -40,21 +39,7 @@ struct CPUFP32PagedKVTableGeometry
 class CPUFP32PagedKVTable final : public std::enable_shared_from_this<CPUFP32PagedKVTable>
 {
 public:
-    /** @brief One immutable operation snapshot retaining actual page referents, not just a header. */
-    /**
-     * @brief Authority-issued consumable reservation for accepted-model work.
-     *
-     * plan P1 accepted-work completion: only a reservation HOLDER is allowed
-     * to consume the headroom, and only up to its admitted capacity. The
-     * identity is minted by the table under the finite budget and cannot be
-     * copied; foreign, exhausted or revoked handles are refused before any
-     * issuance. Normal admission never counts against outstanding reserved
-     * capacity, so accepted work always completes within its own reservation.
-     */
-    // S4 exit (review seq 17): the finite-issuance reservation machinery is
-    // DELETED — accepted-work completion is guarded by the physical pool frame
-    // grant and the live root capacity; identity issuance is a monotonic u64
-    // serial. No compatibility shim remains.
+    /** @brief Immutable operation snapshot retaining actual page owners. */
     class Snapshot final
     {
     public:
@@ -66,14 +51,8 @@ public:
         Snapshot &operator=(const Snapshot &) = delete;
         /** @return Native view borrowing this exact retained bank and page publications. */
         CPUFP32PagedKVView view() const;
-        /**
-         * @return Pointer to one retained bank page metadata entry.
-         *
-         * Single CPU runner-thread metadata authority: the caller may replace
-         * the entry's publication when it owns the frame. Never exposes live
-         * KV payload ownership.
-         */
-        CPUFP32KVPage *pageAt(std::size_t index) const;
+        /** @return One immutable page of the exact retained publication. */
+        const CPUFP32KVPage *pageAt(std::size_t index) const;
         /** @return Number of retained pages of this bank. */
         std::size_t pageCount() const;
         /** @return A new bounded borrower, or empty when the declared reader envelope is exhausted. */
@@ -251,6 +230,15 @@ public:
         demand.live_leases = effective_use_.pendingCount();
         return demand;
     }
+    /** @brief Append-index work, separate from attention and root-list traversal. */
+    struct DescriptorLookupWork
+    {
+        std::uint64_t branch_steps = 0; ///< Critical-bit nodes visited during insertion.
+        std::uint64_t candidates = 0;   ///< Existing descriptors compared for an exact key.
+    };
+    /** @return Cumulative work done by descriptor insertion or matching on this table. */
+    DescriptorLookupWork descriptorLookupWork() const noexcept { return descriptor_lookup_work_; }
+
 private:
     enum class Phase : std::uint8_t { Free, Preparing, Published };
     /** @brief Exact CPU ownership state within the charged metadata root. */
@@ -264,34 +252,45 @@ private:
         std::uint64_t request_id = 0; ///< Published request binding (L2: resolve checks it).
         int slot = -1;                ///< Published request slot binding.
     };
-    /** @brief S4/D4: one descriptor per LIVE frame (indexed by the pool frame
-     * identity): the immutable page is owned EXACTLY ONCE; publication roots
-     * reference the frame ordinal. A descriptor releases its page when the
-     * LAST referencing root retires (generation-gated: a recycled pool frame
-     * with a new generation lands in the same slot after release). */
+    using DescriptorLink = std::uint32_t;
+    static constexpr DescriptorLink kBranchTag = DescriptorLink{1} << 31;
+    static constexpr DescriptorLink kNoLink = std::numeric_limits<DescriptorLink>::max();
+    using DescriptorKey = std::array<std::uint64_t, 4>;
+
+    /** @brief One exact page incarnation, retained until the last root releases it. */
     struct FrameDescriptor
     {
-        // The page is FIRST (offset 0): the D4 ordinal view resolves a slot
-        // ordinal as storage + ordinal * stride and reads the page directly —
-        // any leading metadata offset would reinterpret a generator field as a
-        // page and produce garbage operands. A slot = ONE (frame index,
-        // content version) incarnation; roots reference the slot, so an
-        // in-place extension (same frame, new content) gets its own slot.
+        // First member: the native ordinal view accesses each page at stride * slot.
         CPUFP32KVPage page;
-        std::uint64_t generation = 0; ///< Pool frame index (identity).
-        std::uint64_t content = 0;    ///< Immutable content version.
-        size_t references = 0;
-        bool live() const noexcept { return references != 0; }
+        std::size_t references = 0;
+        DescriptorLink next_free = kNoLink;
+    };
+    /** @brief Compressed binary index over complete descriptor keys.
+     *
+     * Branches test strictly increasing bit offsets. Internal nodes carry no
+     * page owners: N live descriptors need at most N-1 branches, and lookup
+     * cannot become a scan of admitted capacity or of hash collisions.
+     */
+    struct DescriptorBranch
+    {
+        DescriptorLink children[2];
+        unsigned bit;
     };
     CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority> authority, DeviceId device,
         CPUFP32PagedKVTableGeometry geometry, CPUStoragePlacement placement);
-    /** @brief S4/D4: sole descriptor insertion point — resolves the frame
-     * identity to the descriptor slot (pool frame index), owns the page once,
-     * and returns the ORDINAL for the root list. A repeated frame (later
-     * publications sharing immutable content) only increments references. */
-    std::uint32_t frameOrdinal(CPUFP32KVPage &&page, void *visitor = nullptr);
-    /** @brief S4/D4: the descriptor slot of one pool frame ordinal (byte-root
-     * placement-constructed; never trivially copied). */
+    /** @return The complete pool/index/generation/content identity of a live page. */
+    static DescriptorKey descriptorKey(const CPUFP32KVPage &page) noexcept;
+    /** @return The requested key bit, numbered most-significant first. */
+    static unsigned keyBit(const DescriptorKey &key, unsigned bit) noexcept;
+    /** @return True only for a tagged internal tree link, never the empty sentinel. */
+    static bool isBranch(DescriptorLink link) noexcept { return link != kNoLink && (link & kBranchTag); }
+    /** @return An internal branch at the index encoded in the link. */
+    DescriptorBranch &branch(DescriptorLink link) noexcept { return descriptor_branches_[link & ~kBranchTag]; }
+    /** @brief Intern or retain one exact descriptor and return its stable ordinal. */
+    DescriptorLink frameOrdinal(CPUFP32KVPage &&page);
+    /** @brief Release one root reference; unlink and recycle the last owner. */
+    void releaseOrdinal(DescriptorLink ordinal) noexcept;
+    /** @return One descriptor slot in the stable placement-constructed root. */
     FrameDescriptor &descriptor(std::size_t ordinal) noexcept;
     /** @brief Authenticate an original bank incarnation and lifecycle phase. */
     Bank &require(size_t bank, std::uint64_t version, Phase phase);
@@ -304,16 +303,17 @@ private:
     CPUFP32PagedKVTableGeometry geometry_;
     std::uint64_t next_version_ = 0; ///< Monotonic across every bank, including aborted preparations.
     std::uint64_t effective_use_sequence_ = 0; ///< Fresh touch ordinal (§8.2).
-    // S4/D4 descriptor roots: every page is owned exactly once (per live frame);
-    // publication roots are ordinal lists over the descriptor array. The
-    // descriptor array is a placement-constructed byte root (the page is
-    // move-only, never trivially copyable).
+    // Stable ordinal payloads and a separately priced, fixed-node exact index.
     AlignedVector<std::byte> frames_bytes_;
+    AlignedVector<DescriptorBranch> descriptor_branches_;
+    DescriptorLink descriptor_root_ = kNoLink;
+    DescriptorLink free_descriptor_ = kNoLink;
+    DescriptorLink free_branch_ = kNoLink;
+    DescriptorLookupWork descriptor_lookup_work_;
     AlignedVector<std::uint32_t> ordinals_;
     AlignedVector<Bank> banks_;
     AlignedVector<EffectiveUseJournal::LeaseCell> use_cells_; ///< PMA-admitted lease cells.
     AlignedVector<EffectiveUseJournal::ReplicaRecord> use_records_; ///< PMA-admitted replica records.
     EffectiveUseJournal effective_use_;       ///< Lease + replica-record journal (non-owning).
-    CPUFP32KVPage *pages_ = nullptr; ///< Constructed stable metadata array, never KV payload.
 };
 }

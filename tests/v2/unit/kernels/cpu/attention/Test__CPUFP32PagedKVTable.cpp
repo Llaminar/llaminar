@@ -8,6 +8,7 @@
  */
 #include "v2/kernels/cpu/attention/CPUFlashAttentionKernelT.h"
 #include <gtest/gtest.h>
+#include <array>
 #include <vector>
 
 using namespace llaminar2;
@@ -121,6 +122,88 @@ TEST(CPUFP32PagedKVTable, PublishedBanksRetainOriginalNativeOperands)
     newest = {};
     EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
         PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+}
+
+/** @test Physical incarnation identity, stable ordinals and final-borrower retirement do not depend on descriptor capacity. */
+TEST(CPUFP32PagedKVTable, DescriptorIndexSeparatesPoolsAndRecyclesAfterLastBorrower)
+{
+    constexpr int dimension = 4;
+    constexpr auto frame_bytes = 2 * dimension * sizeof(float);
+    const auto device = DeviceId::cpu();
+    for (const auto capacity : {3u, 4096u})
+    {
+        SCOPED_TRACE(capacity);
+        const PhysicalPagePoolGeometry pool_geometry{1, frame_bytes, 1, 1};
+        const CPUFP32PagedKVTableGeometry table_geometry{2, 3, 2, 1, capacity};
+        const auto bytes = 2 * PhysicalPagePool::physicalBytes(pool_geometry, device) +
+            CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
+        PhysicalMemoryPlanBuilder plan;
+        plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+            PhysicalMemoryOwner::KVCache, bytes);
+        auto authority = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+        auto left = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
+        auto right = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
+        auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
+        EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+            PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+        const auto page = [](PhysicalPagePool &pool, float value) {
+            auto grant = pool.tryAdmit(1);
+            if (!grant) throw std::logic_error("Fixture page grant refused");
+            const auto frame = grant->assignFrame();
+            auto write = grant->prepareAppend(frame, frame_bytes);
+            if (!write) throw std::logic_error("Fixture page write refused");
+            std::array<float, 2 * dimension> input;
+            input.fill(value);
+            write->copyFrom(std::as_bytes(std::span(input)));
+            return write->commit().share();
+        };
+        PhysicalPagePool::FrameHandle retired{};
+        for (unsigned cycle = 0; cycle < 5; ++cycle)
+        {
+            auto a = page(*left, 4.0f);
+            auto b = page(*right, 9.0f);
+            const auto next = a.frameIdentity();
+            ASSERT_EQ(next.index, b.frameIdentity().index);
+            ASSERT_EQ(next.generation, b.frameIdentity().generation);
+            ASSERT_EQ(a.version(), b.version());
+            EXPECT_GT(next.generation, retired.generation);
+            retired = next;
+
+            auto first = table->tryBeginUpdate();
+            auto second = table->tryBeginUpdate();
+            ASSERT_TRUE(first);
+            ASSERT_TRUE(second);
+            const auto before = table->descriptorLookupWork();
+            first->appendShared(a.cloneForBorrow(), 1, dimension);
+            first->appendShared(std::move(b), 1, dimension);
+            second->appendShared(std::move(a), 1, dimension);
+            const auto after = table->descriptorLookupWork();
+            EXPECT_EQ(after.candidates - before.candidates, 2u);
+            EXPECT_EQ(after.branch_steps - before.branch_steps, 1u);
+
+            auto combined = first->commit();
+            auto shared = second->commit();
+            auto borrower = combined.tryBorrow();
+            ASSERT_TRUE(borrower);
+            EXPECT_EQ(combined.pageAt(0), shared.pageAt(0));
+            EXPECT_NE(combined.pageAt(0), combined.pageAt(1));
+            EXPECT_EQ(combined.view().pageAt(0).value(0, 0)[0], 4.0f);
+            EXPECT_EQ(combined.view().pageAt(1).value(0, 0)[0], 9.0f);
+
+            shared = {};
+            combined = {};
+            EXPECT_FALSE(left->tryAdmit(1));
+            EXPECT_FALSE(right->tryAdmit(1));
+            EXPECT_EQ(borrower->view().pageAt(0).frameIdentity(), next);
+            EXPECT_EQ(borrower->view().pageAt(1).value(0, 0)[0], 9.0f);
+            borrower.reset();
+            // The next iteration reuses both sole physical frames and both
+            // descriptor nodes; the last iteration proves admission again.
+        }
+        EXPECT_TRUE(left->tryAdmit(1));
+        EXPECT_TRUE(right->tryAdmit(1));
+    }
 }
 
 /** @test Nonce/version issuance stops before exhaustion; aborted versions burn, never recycle. */
