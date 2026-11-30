@@ -247,12 +247,17 @@ resolveCapturedServingGraphMemoryInventory(
 /// Configuration for a single device in a memory plan.
 class NativeContextPreparation;
 
-struct PagedKVInstancePlan;
+/** @brief Unpriced packed CPU KV intent. Only the complete allocator BOM sets its budget. */
+struct PackedCPUServingRequest
+{
+    PagedKVTierConfig tiers;       ///< Authored bound and persistence route; not an allocation.
+    ServingGeometryConfig geometry; ///< Emitted physical block and prefill dimensions.
+};
 
 struct DevicePlanConfig
 {
-    /** Exact startup-owned packed replacement for the ordinary CPU KV-cache BOM. */
-    std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv;
+    /** Select packed instead of ring accounting; the result belongs to MemoryPlan. */
+    std::optional<PackedCPUServingRequest> packed_cpu_serving_request;
 
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;

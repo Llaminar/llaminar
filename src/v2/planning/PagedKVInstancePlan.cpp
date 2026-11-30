@@ -168,14 +168,15 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     return plan;
 }
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
-    int seats, int context, int layers, int heads, int dimension, DeviceId device,
-    CPUStoragePlacement placement)
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    int seats, int context, int layers, int heads, int dimension, CPUStoragePlacement placement)
 {
-    if (config.pool_budget_mode != PagedKVPoolBudgetMode::Cap || !device.is_cpu() ||
+    const auto device = mandatory.resource().device;
+    if (!device.is_cpu() || mandatory.bytes(PhysicalMemoryOwner::KVCache) != 0 ||
         seats <= 0 || context <= 0 || layers <= 0 || heads <= 0 || dimension <= 0)
-        throw std::invalid_argument("Packed CPU serving requires explicit cap and positive model/seat geometry");
+        throw std::invalid_argument("Packed CPU serving requires a non-KV CPU BOM and positive model/seat geometry");
     std::string refusal;
+    if (!config.valid(&refusal)) throw std::invalid_argument(refusal);
     if (!geometry.aligned(&refusal)) throw std::invalid_argument(refusal);
     const auto count = static_cast<std::size_t>(seats);
     if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
@@ -196,7 +197,13 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     const auto native = KVNativeStorageLayout::resolve(
         KVCacheFamily::AttentionOnly, heads, dimension, "fp32", device);
     const auto context_blocks = 1 + static_cast<std::size_t>(context - 1) / page_tokens;
-    const auto budget = pricePagedKVAttentionFrames(config.pool_cap_bytes, native, page_tokens,
+    // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
+    // not just its payload frames. The BOM already accounts for retained credits.
+    const auto remaining = mandatory.remainingBytes();
+    const auto limit = config.pool_budget_mode == PagedKVPoolBudgetMode::Cap
+        ? std::min(config.pool_cap_bytes, remaining) : remaining;
+    if (!limit) return std::nullopt;
+    const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
         static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);
     return planPagedKVInstance(config, budget, policy, device, placement);
 }

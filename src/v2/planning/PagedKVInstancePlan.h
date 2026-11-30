@@ -92,14 +92,20 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 /**
- * @brief Resolve a CPU serving-only packed instance against the authored complete cap.
- *
- * The returned bytes replace the ordinary cache line in the rank BOM. The
- * original PMA admits that line together with every other participant owner;
- * the cap is not a second balance or a claim outside rank admission.
+ * @brief Price the largest complete CPU packed instance in the allocator's uncommitted bytes.
+ * @param mandatory Fully merged non-KV demand for the original CPU allocator; no ring charge.
+ * @param config Tier intent. A cap only tightens the complete instance limit; Auto adds no limit.
+ * @param geometry Physical block and compute chunk sizes.
+ * @param seats Number of admitted serving seats.
+ * @param context Maximum context rows per seat.
+ * @param layers Main-model attention layers.
+ * @param heads Local KV heads.
+ * @param dimension Head dimension in FP32 elements.
+ * @param placement CPU storage placement used for exact component pricing.
+ * @return Immutable candidate inputs, or empty if the minimum complete layout cannot fit.
  */
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
-    int seats, int context, int layers, int heads, int dimension, DeviceId device,
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    int seats, int context, int layers, int heads, int dimension,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

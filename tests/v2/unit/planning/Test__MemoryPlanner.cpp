@@ -412,21 +412,51 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         ASSERT_TRUE(ordinary.fits());
         ASSERT_GT(ordinary.devices.at(0).kv_cache_bytes(), 0u);
 
-        auto packed = planPackedCPUServingKV(tiers, {8, 64}, seats, cfg.max_seq_len,
-            profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim, cpu);
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiers, {8, 64}};
+        const auto selected = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(selected.fits());
+        const auto packed = selected.packedCPUServingKV();
         ASSERT_TRUE(packed);
         EXPECT_EQ(packed->pool_geometry.layers, 24u);
         EXPECT_EQ(packed->table_geometry.page_tokens, 8);
         EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(3 * seats + 2));
         EXPECT_GE(packed->pool_geometry.frames, static_cast<std::size_t>(seats * (cfg.max_seq_len / 8)));
-        cfg.packed_cpu_serving_kv = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
-        const auto selected = MemoryPlanner::plan(profile, {cfg});
-        ASSERT_TRUE(selected.fits());
         const auto *bom = selected.physicalPlan().find({0, cpu});
         ASSERT_NE(bom, nullptr);
-        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), cfg.packed_cpu_serving_kv->total_bytes);
-        EXPECT_EQ(selected.devices.at(0).kv_cache_bytes(), cfg.packed_cpu_serving_kv->total_bytes);
-        EXPECT_LE(selected.devices.at(0).kv_cache_bytes(), tiers.pool_cap_bytes);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
+        EXPECT_EQ(selected.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+        EXPECT_LE(packed->total_bytes, tiers.pool_cap_bytes);
+        EXPECT_FALSE(ordinary.packedCPUServingKV());
+
+        // The resource has exactly a cap's worth of room AFTER paying all mandatory owners.
+        const auto non_kv = bom->incrementalBytes() - packed->total_bytes;
+        cfg.device_free_bytes = non_kv + tiers.pool_cap_bytes;
+        cfg.packed_cpu_serving_request->tiers = {}; // Auto, with no authored byte value.
+        const auto automatic = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(automatic.fits());
+        ASSERT_TRUE(automatic.packedCPUServingKV());
+        EXPECT_EQ(automatic.packedCPUServingKV()->total_bytes, packed->total_bytes);
+        EXPECT_EQ(automatic.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(automatic.packedCPUServingKV()->table_geometry.frame_capacity, packed->table_geometry.frame_capacity);
+        EXPECT_EQ(automatic.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
+
+        // A new mandatory response reservation competes on the SAME allocator. Even an
+        // authored cap must shrink rather than overcommit, and all non-KV demand stays intact.
+        cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes / 2;
+        cfg.packed_cpu_serving_request->tiers = tiers;
+        const auto constrained = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(constrained.fits());
+        ASSERT_TRUE(constrained.packedCPUServingKV());
+        EXPECT_LT(constrained.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(constrained.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::ServingResponsePool),
+                  *cfg.serving_pool_demand_bytes);
+        EXPECT_LE(constrained.packedCPUServingKV()->total_bytes, tiers.pool_cap_bytes / 2);
+        cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.serving_pool_demand_bytes.reset();
+        cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = 1;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.packed_cpu_serving_request->tiers = tiers;
         cfg.kv_precision = "Q16_1";
         EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
     }

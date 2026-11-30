@@ -22691,7 +22691,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size)),
         });
 
-        std::shared_ptr<const PagedKVInstancePlan> packed_cpu_kv;
         const auto &paged_tiers = plan_.runtime.paged_kv_tiers;
         if (paged_tiers.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
         {
@@ -22707,22 +22706,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             auto &participant = device_configs.front();
             if (participant.mtp_enabled || profile.expert_count > 0 || profile.gdn_state_size > 0 || profile.flash_next)
                 return setError("Packed CPU serving currently requires a dense attention-only model without MTP");
-            try
-            {
-                const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
-                auto candidate = planPackedCPUServingKV(paged_tiers, plan_.runtime.serving_geometry,
-                    participant.batch_size, context, profile.mainLayerCount(), profile.n_kv_heads,
-                    profile.head_dim, participant.device);
-                if (!candidate)
-                    return setError("Packed CPU serving cap cannot hold the complete native KV BOM");
-                packed_cpu_kv = std::make_shared<const PagedKVInstancePlan>(std::move(*candidate));
-                participant.packed_cpu_serving_kv = packed_cpu_kv;
-                participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
-            }
-            catch (const std::exception &error)
-            {
-                return setError(std::string("Packed CPU serving startup planning refused: ") + error.what());
-            }
+            // Geometry is an input, not a byte claim. The planner resolves this only
+            // after every mandatory owner is represented on the original allocator.
+            participant.packed_cpu_serving_request = PackedCPUServingRequest{
+                paged_tiers, plan_.runtime.serving_geometry};
+            participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
         }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
@@ -22989,7 +22977,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const PhysicalMemoryPlanAdmissionCertificate>(final_plan);
         if (!publishPhysicalMemoryAuthority())
             return false;
-        admitted_packed_serving_kv_ = std::move(packed_cpu_kv);
+        admitted_packed_serving_kv_ = plan.packedCPUServingKV();
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);
 

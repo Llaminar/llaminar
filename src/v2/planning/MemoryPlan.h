@@ -259,6 +259,8 @@ private:
     int activation_seq_len_ = 0;
 };
 
+struct PagedKVInstancePlan;
+
 class MemoryPlan final
 {
 public:
@@ -269,6 +271,12 @@ public:
     [[nodiscard]] bool fits() const
     {
         return physical_plan_ && physical_plan_->fits();
+    }
+
+    /** @return Exact packed geometry priced in this plan's KV owner line, or null for non-packed routes. */
+    [[nodiscard]] std::shared_ptr<const PagedKVInstancePlan> packedCPUServingKV() const noexcept
+    {
+        return packed_cpu_serving_kv_;
     }
 
     /** @return Complete topology footprint from the canonical aggregate. */
@@ -321,6 +329,7 @@ private:
     }
 
     std::shared_ptr<const PhysicalMemoryPlan> physical_plan_;
+    std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv_;
 };
 
 } // namespace llaminar2

@@ -2015,22 +2015,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             sequence_metadata_bytes =
                 persistent_state.sequence_metadata_bytes;
 
-            if (const auto &packed = cfg.packed_cpu_serving_kv)
+            if (cfg.packed_cpu_serving_request)
             {
                 if (!cfg.device.is_cpu() ||
                     parseKVStorageFormat(cfg.kv_precision) != KVStorageFormat::FP32 ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled ||
                     persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
-                    profile.flash_next || !packed->forward_workspaces || !packed->total_bytes ||
-                    packed->pool_geometry.layers != static_cast<std::size_t>(profile.mainLayerCount()) ||
-                    packed->forward_workspaces->seats != static_cast<std::size_t>(cfg.batch_size) ||
-                    packed->forward_workspaces->heads != local_kv_heads ||
-                    packed->forward_workspaces->dimension != profile.head_dim)
+                    profile.flash_next || local_kv_heads != profile.n_kv_heads)
                     throw std::invalid_argument("Packed CPU serving plan differs from its dense single-participant rank geometry");
-                // One KV owner line and no ring payload on this route. The
-                // same candidate is materialized after PMA admits the rank.
-                kv_cache_bytes = packed->total_bytes;
+                // No ring placeholder: the packed owner is sized once all mandatory
+                // host services and the response pool have reached the same physical BOM.
+                kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
             }
 
@@ -2841,6 +2837,24 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
     }
 
 
+    if (device_configs.size() == 1 && device_configs.front().packed_cpu_serving_request)
+    {
+        const auto &cfg = device_configs.front();
+        const auto &request = *cfg.packed_cpu_serving_request;
+        const auto allocator = std::find_if(result.devices.begin(), result.devices.end(),
+            [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
+        if (allocator == result.devices.end())
+            throw std::logic_error("Packed serving lost the mandatory physical allocator BOM");
+        auto packed = planPackedCPUServingKV(allocator->bom(), request.tiers, request.geometry,
+            cfg.batch_size, allocator->max_seq_len(), profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim);
+        if (!packed)
+            throw PhysicalMemoryCapacityExhausted("Packed CPU KV minimum geometry exceeds remaining physical capacity or the authored cap");
+        PhysicalMemoryBOMBuilder complete(allocator->bom());
+        complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
+        *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
+        result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+    }
+
     /* Seal one aggregate before any fit decision. Per-device rows below are
      * presentation only; allocation authority comes from MemoryPlan::admit(). */
     result.sealPhysicalPlan();
@@ -2887,6 +2901,13 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
 {
     if (device_groups.empty())
         throw std::invalid_argument("Memory planning requires an explicit ownership-group inventory");
+    // Packed CPU admission currently belongs to one original rank-local continuation.
+    // Never price an elastic owner against a partial group of a shared allocator.
+    for (const auto &group : device_groups)
+        for (const auto &cfg : group)
+            if (cfg.packed_cpu_serving_request && (device_groups.size() != 1 || group.size() != 1 ||
+                !cfg.device.is_cpu() || cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph))
+                throw std::invalid_argument("Packed serving requires one original CPU continuation");
     SharedOwnerIdentities shared;
     std::map<std::pair<int,std::string>,std::vector<DevicePlanConfig>> adaptive_consumers;
     std::map<std::pair<int,std::string>,std::shared_ptr<const ResolvedImmutableRowTablePlacement>> resolved_host_providers;
