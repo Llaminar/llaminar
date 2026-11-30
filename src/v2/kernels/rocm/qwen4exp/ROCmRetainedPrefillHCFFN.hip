@@ -305,9 +305,13 @@ namespace
     {
         struct
         {
-            float sums[kThreads];     // 1,024 B
-            float inj[4][8];          // 128 B
-        } norm; // 1,152 B
+            alignas(16) float4 sV[2][640]; // 20,480 B (2-row staging for 2x w_inj L2 reuse!)
+            union
+            {
+                float sums[kThreads];      // 1,024 B
+                float inj[4][8];           // 128 B (disjoint lifetime from sums)
+            };
+        } norm; // 21,504 B == 42 * 512 B (exact 3 CTAs/CU on gfx906!)
         struct
         {
             struct {
@@ -1135,7 +1139,209 @@ namespace
         const bool do_inj_fp32 = (inv.hc_injection.encoding == WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.hc_injection.floating_weights) : nullptr;
         const int total_tasks = live_rows * 4;
+        const bool fast_2row = (H <= 2560 && (H % 64) == 0 && live_rows >= 2);
         const bool fast_reg = (H <= 3072 && (H % 64) == 0);
+
+        if (fast_2row)
+        {
+            // 2-row-per-CTA LDS staging + NT prev_write_residual load:
+            // Halves w_inj L2 read bandwidth (82 MB -> 41 MB/layer) and preserves blk4 + w_inj in L2
+            // while remaining 0-ULP bit-exact with single-row squareSum & branch_norm_native!
+            const int row_pairs = (live_rows + 1) >> 1;
+            const int pair_tasks = row_pairs * 4;
+            const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
+            const bool use_nt_res = (live_rows > 128);
+            #pragma unroll 1
+            for (int ptask = static_cast<int>(blockIdx.x); ptask < pair_tasks; ptask += static_cast<int>(gridDim.x))
+            {
+                const unsigned branch = static_cast<unsigned>(ptask & 3);
+                const int r0 = (ptask >> 2) * 2;
+                const int r1 = r0 + 1;
+                const bool has_r1 = (r1 < live_rows);
+                const int t0 = r0 * 4 + static_cast<int>(branch);
+                const int t1 = r1 * 4 + static_cast<int>(branch);
+                const std::size_t b0 = static_cast<std::size_t>(t0) * uH;
+                const std::size_t b1 = static_cast<std::size_t>(t1) * uH;
+                const float g0 = inv.has_previous_write
+                    ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]) : 0.0f;
+                const float g1 = (has_r1 && inv.has_previous_write)
+                    ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t1]) : 0.0f;
+                const float *res_src = inv.has_previous_write ? inv.prev_write_residual : inv.trunk_out;
+                const auto *res0 = reinterpret_cast<const float4 *>(res_src + b0);
+                const auto *res1 = reinterpret_cast<const float4 *>(res_src + b1);
+                const auto *blk0 = inv.has_previous_write
+                    ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(r0) * uH) : nullptr;
+                const auto *blk1 = (has_r1 && inv.has_previous_write)
+                    ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(r1) * uH) : nullptr;
+                auto *out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
+                auto *out1 = reinterpret_cast<f32x4 *>(inv.trunk_out + b1);
+
+                float p0 = 0.0f, p1 = 0.0f;
+                #pragma unroll 1
+                for (unsigned i = lane; i < vh; i += kThreads)
+                {
+                    float4 v0;
+                    if (use_nt_res)
+                    {
+                        const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(&res0[i]));
+                        v0 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                    }
+                    else
+                    {
+                        v0 = res0[i];
+                    }
+                    if (inv.has_previous_write)
+                    {
+                        const float4 bv = blk0[i];
+                        v0 = make_float4(
+                            qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
+                            qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
+                            qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
+                            qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
+                        __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, &out0[i]);
+                    }
+                    smem.norm.sV[0][i] = v0;
+                    p0 = fmaf(v0.x, v0.x, p0);
+                    p0 = fmaf(v0.y, v0.y, p0);
+                    p0 = fmaf(v0.z, v0.z, p0);
+                    p0 = fmaf(v0.w, v0.w, p0);
+
+                    if (has_r1)
+                    {
+                        float4 v1;
+                        if (use_nt_res)
+                        {
+                            const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(&res1[i]));
+                            v1 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                        }
+                        else
+                        {
+                            v1 = res1[i];
+                        }
+                        if (inv.has_previous_write)
+                        {
+                            const float4 bv = blk1[i];
+                            v1 = make_float4(
+                                qwen4exp::branch_norm_native::residualValue(v1.x, g1, bv.x),
+                                qwen4exp::branch_norm_native::residualValue(v1.y, g1, bv.y),
+                                qwen4exp::branch_norm_native::residualValue(v1.z, g1, bv.z),
+                                qwen4exp::branch_norm_native::residualValue(v1.w, g1, bv.w));
+                            __builtin_nontemporal_store(f32x4{v1.x, v1.y, v1.z, v1.w}, &out1[i]);
+                        }
+                        smem.norm.sV[1][i] = v1;
+                        p1 = fmaf(v1.x, v1.x, p1);
+                        p1 = fmaf(v1.y, v1.y, p1);
+                        p1 = fmaf(v1.z, v1.z, p1);
+                        p1 = fmaf(v1.w, v1.w, p1);
+                    }
+                }
+                const float sq0 = qwen4exp::branch_norm_native::squareSum<
+                    qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                    p0, smem.norm.sums, lane, true);
+                const float ir0 = qwen4exp::branch_norm_native::normalizationInverse(sq0, H, inv.hc_eps);
+                __syncthreads();
+                float ir1 = 0.0f;
+                if (has_r1)
+                {
+                    const float sq1 = qwen4exp::branch_norm_native::squareSum<
+                        qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+                        p1, smem.norm.sums, lane, true);
+                    ir1 = qwen4exp::branch_norm_native::normalizationInverse(sq1, H, inv.hc_eps);
+                    __syncthreads();
+                }
+                if (lane == 0u)
+                {
+                    inv_rms_out[t0] = ir0;
+                    if (has_r1) inv_rms_out[t1] = ir1;
+                }
+
+                const auto *gain4 = reinterpret_cast<const float4 *>(inv.hc_norm_gain + static_cast<std::size_t>(branch) * uH);
+                auto *norm0 = reinterpret_cast<f32x4 *>(inv.hc_normalized_out + b0);
+                auto *norm1 = reinterpret_cast<f32x4 *>(inv.hc_normalized_out + b1);
+                auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
+                auto *code1 = reinterpret_cast<std::uint32_t *>(norm_q8 + b1);
+                float *sc0 = norm_scales + b0 / 32u;
+                float *sc1 = norm_scales + b1 / 32u;
+                const std::size_t wv_off = static_cast<std::size_t>(branch) * vh;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+
+                #pragma unroll 1
+                for (unsigned i = lane; i < vh; i += kThreads)
+                {
+                    const float4 g = gain4[i];
+                    const float4 q0 = smem.norm.sV[0][i];
+                    const float4 n0 = make_float4(
+                        qwen4exp::branch_norm_native::normalizedElement(q0.x, ir0, g.x),
+                        qwen4exp::branch_norm_native::normalizedElement(q0.y, ir0, g.y),
+                        qwen4exp::branch_norm_native::normalizedElement(q0.z, ir0, g.z),
+                        qwen4exp::branch_norm_native::normalizedElement(q0.w, ir0, g.w));
+                    if (!skip_norm_fp32_store)
+                        __builtin_nontemporal_store(f32x4{n0.x, n0.y, n0.z, n0.w}, &norm0[i]);
+                    quantizeFloat4Group8(n0, code0, sc0, i, i >> 3);
+
+                    float4 n1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (has_r1)
+                    {
+                        const float4 q1 = smem.norm.sV[1][i];
+                        n1 = make_float4(
+                            qwen4exp::branch_norm_native::normalizedElement(q1.x, ir1, g.x),
+                            qwen4exp::branch_norm_native::normalizedElement(q1.y, ir1, g.y),
+                            qwen4exp::branch_norm_native::normalizedElement(q1.z, ir1, g.z),
+                            qwen4exp::branch_norm_native::normalizedElement(q1.w, ir1, g.w));
+                        if (!skip_norm_fp32_store)
+                            __builtin_nontemporal_store(f32x4{n1.x, n1.y, n1.z, n1.w}, &norm1[i]);
+                        quantizeFloat4Group8(n1, code1, sc1, i, i >> 3);
+                    }
+                    if (do_inj_fp32)
+                    {
+                        const float4 w0 = w_inj4[0u * vh4 + wv_off + i];
+                        const float4 w1 = w_inj4[1u * vh4 + wv_off + i];
+                        const float4 w2 = w_inj4[2u * vh4 + wv_off + i];
+                        const float4 w3 = w_inj4[3u * vh4 + wv_off + i];
+                        a0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, a0))));
+                        a1 = fmaf(n0.x, w1.x, fmaf(n0.y, w1.y, fmaf(n0.z, w1.z, fmaf(n0.w, w1.w, a1))));
+                        a2 = fmaf(n0.x, w2.x, fmaf(n0.y, w2.y, fmaf(n0.z, w2.z, fmaf(n0.w, w2.w, a2))));
+                        a3 = fmaf(n0.x, w3.x, fmaf(n0.y, w3.y, fmaf(n0.z, w3.z, fmaf(n0.w, w3.w, a3))));
+                        if (has_r1)
+                        {
+                            c0 = fmaf(n1.x, w0.x, fmaf(n1.y, w0.y, fmaf(n1.z, w0.z, fmaf(n1.w, w0.w, c0))));
+                            c1 = fmaf(n1.x, w1.x, fmaf(n1.y, w1.y, fmaf(n1.z, w1.z, fmaf(n1.w, w1.w, c1))));
+                            c2 = fmaf(n1.x, w2.x, fmaf(n1.y, w2.y, fmaf(n1.z, w2.z, fmaf(n1.w, w2.w, c2))));
+                            c3 = fmaf(n1.x, w3.x, fmaf(n1.y, w3.y, fmaf(n1.z, w3.z, fmaf(n1.w, w3.w, c3))));
+                        }
+                    }
+                }
+                if (do_inj_fp32)
+                {
+                    const unsigned sg = lane >> 5;
+                    auto flushInj = [&](float v0, float v1, float v2, float v3, int ti) __attribute__((always_inline)) {
+                        auto red = [&](float v, int j) __attribute__((always_inline)) {
+                            v += shflXor32(v, 16); v += shflXor32(v, 8);
+                            v += shflXor32(v, 4);  v += shflXor32(v, 2); v += shflXor32(v, 1);
+                            if ((lane & 31u) == 0u) smem.norm.inj[j][sg] = v;
+                        };
+                        red(v0, 0); red(v1, 1); red(v2, 2); red(v3, 3);
+                        __syncthreads();
+                        if (lane < 4u)
+                        {
+                            float t = 0.0f;
+                            #pragma unroll
+                            for (int s = 0; s < 8; ++s) t += smem.norm.inj[lane][s];
+                            inj_partials[static_cast<std::size_t>(ti) * 4u + lane] = t;
+                        }
+                        __syncthreads();
+                    };
+                    flushInj(a0, a1, a2, a3, t0);
+                    if (has_r1) flushInj(c0, c1, c2, c3, t1);
+                }
+                else
+                {
+                    __syncthreads();
+                }
+            }
+            return;
+        }
 
         #pragma unroll 1
         for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
