@@ -266,10 +266,15 @@ rather than retaining a second independent prefix-payload allocator.
 stay unchanged: enable, storage, block size, VRAM/RAM/disk budgets, disk
 directory, terminal state and MoE policy. The ring path still consumes the
 budgets. `--paged-kv-pool-mode` bounds the pool and never selects the ring or
-packed implementation; topology and codec facts select the route. Still under
-owner discussion: which of the new `--serving-*`/`--paged-kv-*` controls stay
-(including which disk budget/directory pair survives), and whether
-`--prefix-cache-storage` becomes an ordered tier list.
+packed implementation; topology and codec facts select the route. The owner also dropped these new controls, with no aliases and their
+YAML keys removed too: `--paged-kv-pool-mode`, `--paged-kv-pool-cap-mb`,
+`--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`, `--paged-kv-host-cap-mb`,
+`--paged-kv-disk` and `--paged-kv-disk-journal`. The existing prefix-cache
+budgets represent the pool bound, and the engine derives disk-journal
+membership. Still under owner discussion: whether `--paged-kv-disk-cap-mb` and
+`--paged-kv-disk-dir` give way to the existing prefix-cache disk budget and
+directory, `--paged-kv-retention-ceiling`, an optional `--serving-response-leases`,
+and whether `--prefix-cache-storage` becomes an ordered tier list.
 
 Disk enablement validates the configured location, ownership, finite quota and
 admitted persistence route before readiness. Never silently substitute a system,
