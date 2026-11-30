@@ -210,11 +210,12 @@ TEST(PooledAppendReplay, RecordedSixRowDecodeReproducesFrozenBytes)
         const auto &expected = trace.steps[static_cast<std::size_t>(step)];
         auto *current = binding.priorFor(0);
         ASSERT_NE(current, nullptr);
-        const auto current_pages = current->snapshot.view().pages();
-        ASSERT_EQ(current_pages.size(), expected.pages.size()) << "current page count at step " << step;
-        for (std::size_t p = 0; p < current_pages.size(); ++p)
+        const auto &current_view = current->snapshot.view();
+        const auto current_pages = current_view.pageCount();
+        ASSERT_EQ(current_pages, expected.pages.size()) << "current page count at step " << step;
+        for (std::size_t p = 0; p < current_pages; ++p)
         {
-            const auto &got = current_pages[p].storage();
+            const auto &got = current_view.pageAt(p).storage();
             const auto &want = expected.pages[p].bytes;
             ASSERT_EQ(got.size(), want.size() * sizeof(float))
                 << "page " << p << " byte count at step " << step;

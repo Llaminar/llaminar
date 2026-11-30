@@ -50,8 +50,7 @@ TEST(PagedKVInstance, CreateAdmitsPoolAndTableUnderOneAuthority)
     ASSERT_TRUE(instance);
     EXPECT_EQ(instance->admittedBytes(), fx.plan.total_bytes);
     EXPECT_GT(instance->pool().geometry().frames, 0u);
-    EXPECT_EQ(instance->table().issuanceBudget(),
-        fx.plan.table_geometry.issuance_budget);
+    EXPECT_GT(instance->table().tableGeometry().frame_capacity, 0u);
     EXPECT_GE(fx.authority->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::KVCache,
         PhysicalMemoryMaterializationKind::NewAllocation), fx.plan.total_bytes);
     // The instance is the only way to reach the sub-authority; both owners live.

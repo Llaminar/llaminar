@@ -24,7 +24,7 @@ struct CombinedFixture
     {
         const auto device = DeviceId::cpu();
         const PhysicalPagePoolGeometry pool_geometry{frames, 64, 4, frames};
-        const CPUFP32PagedKVTableGeometry table_geometry{1, banks, 2, 1, 64, 0};
+        const CPUFP32PagedKVTableGeometry table_geometry{1, banks, 2, 1, 8};
         const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
         PhysicalMemoryPlanBuilder plan;
@@ -121,30 +121,23 @@ TEST(PageTableAdmission, WitnessedAdmissionProvesBeforeAcquisition)
     CombinedFixture fx(/*frames=*/2, /*banks=*/2);
     fx.table.reset();
     fx.table = CPUFP32PagedKVTable::create(fx.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
+        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 2});
     PageTableAdmissionWorkspace workspace(fx.pool->geometry().request_records + 1);
-    auto admission = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(admission);
+    
     // Peak 2 / initial 2 against 2 frames: the proof holds and both cells
     // are acquired, consuming exactly one reserved issuance.
-    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 2, 2, *admission);
+    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 2, 2);
     ASSERT_TRUE(admitted);
     EXPECT_EQ(admitted->grant.remainingCommitment(), 2u);
-    EXPECT_EQ(admission->remaining(), 0u);
     // Now the pool is full: a second witnessed request with a fresh
     // reservation must be REFUSED by the proof (no completion order for a
     // second 2-frame peak on 2 frames), leaving the second reservation
     // unconsumed and the table bank available.
-    auto second = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(second);
-    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 2, 2, *second));
-    EXPECT_EQ(second->remaining(), 1u);                 // No issuance consumed.
-    EXPECT_EQ(fx.table->outstandingReserved(), 1u);     // Still outstanding.
-    EXPECT_EQ(fx.table->issuedVersions(), 1u);          // Only the first issued.
+    auto second = true;
+    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 2, 2));
     // A witnessed request whose initial grant fits the remaining frame is
     // also refused by the witness (peak 2 on full pool) without mutation.
-    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1, *second));
-    EXPECT_EQ(second->remaining(), 1u);
+    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1));
 }
 
 /** @test B4: observed live class demand is part of the witness (no hard-coded per-request 1). */
@@ -153,12 +146,11 @@ TEST(PageTableAdmission, WitnessedAdmissionCountsObservedLiveClassDemand)
     CombinedFixture fx(/*frames=*/3, /*banks=*/2);
     fx.table.reset(); // Rebuild the table with a reservation-capable geometry.
     fx.table = CPUFP32PagedKVTable::create(fx.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
+        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 2});
     PageTableAdmissionWorkspace workspace(fx.pool->geometry().request_records + 1);
-    auto reservation = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
+    
     // Publish one bank (live demand: 1 published bank, 1 live lease after a touch).
-    auto update = fx.table->tryBeginReserved(*reservation);
+    auto update = fx.table->tryBeginUpdate();
     ASSERT_TRUE(update);
     auto grant = fx.pool->tryAdmit(1);
     ASSERT_TRUE(grant);
@@ -178,9 +170,8 @@ TEST(PageTableAdmission, WitnessedAdmissionCountsObservedLiveClassDemand)
     EXPECT_EQ(observed.live_leases, 1u);
     // The composed witness uses the observation: with 2 banks and 1 observed,
     // one more proposed request fits; a third would exceed the bank class.
-    auto second = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(second);
-    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1, *second);
+    auto second = true;
+    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1);
     EXPECT_TRUE(admitted) << "observed live bank demand should allow one more";
     EXPECT_TRUE(lease->acknowledge());
 }
@@ -191,13 +182,12 @@ TEST(PageTableAdmission, PreparingBankCountsAsOccupiedDemand)
     CombinedFixture fx(/*frames=*/3, /*banks=*/2);
     fx.table.reset();
     fx.table = CPUFP32PagedKVTable::create(fx.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
+        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 2});
     PageTableAdmissionWorkspace workspace(fx.pool->geometry().request_records + 1);
     // Reserve and BEGIN an update but do not publish it: the bank is Preparing
     // and therefore occupied — the observed demand must count it.
-    auto reservation = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
-    auto open = fx.table->tryBeginReserved(*reservation);
+    
+    auto open = fx.table->tryBeginUpdate();
     ASSERT_TRUE(open);
     const auto observed = fx.table->liveClassDemand();
     EXPECT_EQ(observed.occupied_banks, 1u); // Preparing counts, not only Published.
@@ -205,72 +195,15 @@ TEST(PageTableAdmission, PreparingBankCountsAsOccupiedDemand)
     // With one bank occupied, one more request's declared bank still fits
     // (2 banks total); the acceptance may proceed, proving the witness sees
     // the Preparing bank demand rather than undercounting to zero.
-    auto second = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(second);
-    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1, *second);
+    auto second = true;
+    auto admitted = admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1);
     EXPECT_TRUE(admitted) << "one occupied + one proposed still fits 2 banks";
     // The open Preparing bank must still refuse a third (banks exhausted).
-    auto third = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(third);
-    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1, *third))
+    auto third = true;
+    EXPECT_FALSE(admitPoolTableWitnessed(*fx.pool, *fx.table, workspace, 1, 1))
         << "two occupied + one proposed exceed 2 banks";
     open = {};     // Abandon the Preparing update: ITS bank returns free.
     admitted = {}; // Release the second (witnessed) bank as well.
     EXPECT_EQ(fx.table->liveClassDemand().occupied_banks, 0u);
 }
 
-/** @test Reserved all-resource admission consumes exactly one accepted-work issuance. */
-TEST(PageTableAdmission, ReservedAdmissionConsumesOneIssuanceAndRollsBackTogether)
-{
-    // Budget 8 with headroom 4: the reserved path is usable alongside normal.
-    CombinedFixture fx(/*frames=*/2, /*banks=*/2);
-    fx.table.reset(); // Rebuild the table with a reservation-capable geometry.
-    fx.table = CPUFP32PagedKVTable::create(fx.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
-    auto reservation = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
-    EXPECT_EQ(fx.table->outstandingReserved(), 1u);
-    auto admitted = admitPoolTableReserved(*fx.pool, *fx.table, 1, *reservation);
-    ASSERT_TRUE(admitted);
-    EXPECT_EQ(admitted->grant.remainingCommitment(), 1u);
-    EXPECT_EQ(reservation->remaining(), 0u);
-    EXPECT_EQ(fx.table->outstandingReserved(), 0u);
-    EXPECT_EQ(fx.table->issuedVersions(), 1u);
-    // The accepted update is independently usable: attach + commit.
-    std::vector<float> rows(2 * 4, 2.0f);
-    auto frame = admitted->grant.assignFrame();
-    auto plan = admitted->grant.prepareFreshWrite(frame, rows.size() * sizeof(float));
-    ASSERT_TRUE(plan);
-    plan->copyFrom(std::as_bytes(std::span(rows)));
-    admitted->table_update.append(CPUFP32KVPage(plan->commit(), 1, 4));
-    EXPECT_NO_THROW(admitted->table_update.commit());
-}
-
-/** @test Foreign/exhausted reservation refuses before any class is acquired. */
-TEST(PageTableAdmission, ReservedAdmissionRefusesForeignOrExhaustedHandles)
-{
-    CombinedFixture fx;
-    fx.table.reset();
-    fx.table = CPUFP32PagedKVTable::create(fx.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
-    CombinedFixture foreign;
-    foreign.table.reset();
-    foreign.table = CPUFP32PagedKVTable::create(foreign.authority, DeviceId::cpu(),
-        CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 4});
-    auto foreign_reservation = foreign.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(foreign_reservation);
-    // Foreign handle: same pool, but the handle was minted by another table.
-    EXPECT_FALSE(admitPoolTableReserved(*fx.pool, *fx.table, 1, *foreign_reservation));
-    EXPECT_EQ(fx.pool->tryAdmit(3)->remainingCommitment(), 3u); // No growth leaked.
-    EXPECT_EQ(foreign.table->outstandingReserved(), 1u);        // No capacity consumed.
-    // Exhausted handle: consume it first, then admission must refuse upfront.
-    auto own = fx.table->reserveAcceptedWork(1);
-    ASSERT_TRUE(own);
-    auto first = admitPoolTableReserved(*fx.pool, *fx.table, 1, *own);
-    ASSERT_TRUE(first);
-    EXPECT_EQ(first->grant.remainingCommitment(), 1u);
-    auto after_pool = fx.pool->tryAdmit(2);
-    ASSERT_TRUE(after_pool); // Two frames remain (3-frames fixture).
-    EXPECT_FALSE(admitPoolTableReserved(*fx.pool, *fx.table, 1, *own));
-    EXPECT_EQ(after_pool->remainingCommitment(), 2u); // Untouched by the refusal.
-}

@@ -129,7 +129,7 @@ TEST(PagedKVArchive, TruncatePublishesShorterVisibleRows)
     ASSERT_EQ(view.rows(), 4);
     auto truncated = view.prefix(3);
     EXPECT_EQ(truncated.rows(), 3);
-    EXPECT_EQ(truncated.pages().size(), view.pages().size());
+    EXPECT_EQ(truncated.pageCount(), view.pageCount());
     const size_t row_stride = 2 * static_cast<size_t>(heads) * static_cast<size_t>(dimension);
     for (int row = 0; row < truncated.rows(); ++row)
         EXPECT_EQ(std::memcmp(truncated.key(row, 0), rows.data() + static_cast<size_t>(row) * row_stride, row_stride * sizeof(float)), 0);

@@ -214,28 +214,6 @@ public:
             outcome = update ? "ready" : "busy";
             if (update) updates_.emplace(name, std::move(*update));
         }
-        else if (kind == "table-reserve")
-        {
-            size_t capacity;
-            if (!(input >> name >> capacity) || !table_ || reservations_.contains(name)) fail();
-            auto reservation = table_->reserveAcceptedWork(capacity);
-            outcome = reservation ? "ready" : "refused";
-            if (reservation) reservations_.emplace(name, std::move(*reservation));
-        }
-        else if (kind == "table-begin-reserved")
-        {
-            std::string reservation_name;
-            if (!(input >> name >> reservation_name) || !reservations_.contains(reservation_name) ||
-                updates_.contains(name)) fail();
-            auto update = table_->tryBeginReserved(reservations_.at(reservation_name));
-            outcome = update ? "ready" : "busy";
-            if (update) updates_.emplace(name, std::move(*update));
-        }
-        else if (kind == "table-drop-reserved")
-        {
-            if (!(input >> name) || reservations_.erase(name) != 1) fail();
-            outcome = "released";
-        }
         else if (kind == "table-append")
         {
             std::string page; int heads, dimension;
@@ -447,27 +425,13 @@ public:
             if (!(input >> name) || combinations_.erase(name) != 1) fail();
             outcome = "aborted";
         }
-        else if (kind == "combined-reserved")
-        {
-            std::string reservation_name;
-            size_t pages;
-            if (!(input >> name >> reservation_name >> pages) || combinations_.contains(name) ||
-                !reservations_.contains(reservation_name)) fail();
-            auto admitted = admitPoolTableReserved(*pool_, *table_, pages,
-                reservations_.at(reservation_name));
-            outcome = admitted ? "accepted" : "refused";
-            if (admitted)
-                combinations_.emplace(name, PageTableAdmission{
-                    std::move(admitted->grant), std::move(admitted->table_update)});
-        }
         else if (kind == "combined-witnessed")
         {
-            std::string reservation_name;
+            std::string request_name;
             size_t peak, initial;
-            if (!(input >> name >> reservation_name >> peak >> initial) ||
-                combinations_.contains(name) || !reservations_.contains(reservation_name)) fail();
-            auto admitted = admitPoolTableWitnessed(*pool_, *table_, *workspace_, peak, initial,
-                reservations_.at(reservation_name));
+            if (!(input >> name >> request_name >> peak >> initial) ||
+                combinations_.contains(name)) fail();
+            auto admitted = admitPoolTableWitnessed(*pool_, *table_, *workspace_, peak, initial);
             outcome = admitted ? "accepted" : "refused";
             if (admitted)
                 combinations_.emplace(name, PageTableAdmission{
@@ -494,7 +458,7 @@ public:
         {
             if (!requests_.empty() || !pins_.empty() || !plans_.empty() || !pages_.empty() || !reads_.empty() ||
                 !updates_.empty() || !snapshots_.empty() || !shareds_.empty() || !adopted_.empty() || !cowplans_.empty() ||
-                !combinations_.empty() || !reservations_.empty() || !touches_.empty()) fail();
+                !combinations_.empty() || !touches_.empty()) fail();
             outcome = "idle";
         }
         else fail();
@@ -533,7 +497,7 @@ private:
                 (void)lease.abandon();
         touches_.clear();
     }
-    std::map<std::string, CPUFP32PagedKVTable::IssuanceReservation> reservations_;
+    // S4 exit: the finite-issuance reservation map is deleted.
     std::map<std::string, PhysicalPagePool::SharedPage> shareds_;
     std::map<std::string, PhysicalPagePool::SharedPage> adopted_;
     std::map<std::string, PhysicalPagePool::COWPlan> cowplans_;
@@ -557,10 +521,10 @@ void replay(std::istream &input)
     {
         CPUFP32PagedKVTableGeometry parsed;
         std::string tag, state, codec;
-        // The v2 header records the admitted FINITE issuance budget and its
-        // reserved headroom; a legacy header without them is not compatible.
+        // The v3 header records the D4 frame descriptor capacity; a legacy
+        // header without it is not compatible.
         if (!(geometry_line >> tag >> parsed.page_capacity >> parsed.bank_count >> parsed.readers_per_bank >>
-            parsed.page_tokens >> parsed.issuance_budget >> parsed.issuance_headroom >>
+            parsed.page_tokens >> parsed.frame_capacity >>
             state >> codec) || tag != "table" || state != "empty-zero-versions" ||
             codec != "fp32-le" || std::endian::native != std::endian::little)
             throw std::invalid_argument("Incompatible native table initial state or byte order");
@@ -748,7 +712,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedCombinedAdmissionReplayExactly)
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v2 2 64 3 2 empty-zero-generations table 1 2 2 1 64 0 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 8, 0});
+        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 1, 2});
         for (const std::string command : {"combined one 1", "combined two 1", "combined three 1",
             "combined-abort one", "combined-abort two", "combined three 1",
             "combined-abort three", "end"})
@@ -788,7 +752,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedTableBanksReplayExactly)
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v2 3 128 4 3 empty-zero-generations table 1 2 2 2 64 0 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 8, 0});
+        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 2});
         for (const std::string command : {"admit A 2", "assign A", "plan W A 0 32",
             "copy W 0000803f00000040000030410000404100004040000080400000504100006041", "commit W P",
             "table-begin U", "table-append U P 1 2", "table-commit U S", "table-borrow B S",
@@ -812,36 +776,6 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedTableBanksReplayExactly)
     EXPECT_NO_THROW(replay(input));
 }
 
-/** @test Recorded accepted-work reservation: minting, consumption and release during exhaustion. */
-TEST(PhysicalMemoryAuthority, PagePoolRecordedReservationReplayExactly)
-{
-    if (const char *record = std::getenv("LLAMINAR_RECORD_PRIVATE_RESERVATION_TRACE"))
-    {
-        std::ofstream output(record);
-        ASSERT_TRUE(output.good());
-        // Reviewer conservation example: budget10/headroom8. Reserve8, consume
-        // 6 through reserved updates (issued6/outstanding2), then reserve4 MUST
-        // REFUSE (would total12 > 10); reserve2 succeeds and drains exactly.
-        output << "pma-private-pages-v2 2 64 3 2 empty-zero-generations table 1 10 4 2 10 8 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 10, 4, 2, 10, 8});
-        const std::vector<std::string> commands{"table-reserve A 8", "table-begin-reserved U A",
-            "table-abort U", "table-begin-reserved U2 A", "table-abort U2",
-            "table-begin-reserved U3 A", "table-abort U3", "table-begin-reserved U4 A",
-            "table-abort U4", "table-begin-reserved U5 A", "table-abort U5",
-            "table-begin-reserved U6 A", "table-abort U6", "table-reserve B 4",
-            "table-reserve C 2", "table-begin-reserved V C", "table-abort V",
-            "table-drop-reserved C", "table-drop-reserved A", "end"};
-        for (const std::string &command : commands)
-            output << command << " | " << runner.execute(command) << '\n';
-        output.close(); ASSERT_TRUE(output.good());
-        std::ifstream captured(record);
-        EXPECT_NO_THROW(replay(captured));
-        return;
-    }
-    std::istringstream input(llaminar2::test::privatePageReservationTrace);
-    EXPECT_NO_THROW(replay(input));
-}
-
 /** @test Full end-to-end recorded transaction: reserved admission, prefix
  *  attach, commit, native read, retirement and reservation release. */
 TEST(PhysicalMemoryAuthority, PagePoolRecordedEndToEndTransactionReplayExactly)
@@ -851,7 +785,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedEndToEndTransactionReplayExactly)
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v2 3 128 3 3 empty-zero-generations table 2 3 3 4 16 4 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 3, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 16, 4});
+        PrivatePageReplay runner({3, 128, 3, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 3});
         // Build the authenticated archive from a genuine single-token page in a
         // recording grant (frame_bytes 128 admits one 64-byte interleaved row).
         std::vector<float> rows(1 * 2 * 1 * 8, 0.25f);
@@ -913,7 +847,7 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedEffectiveUseLifecycleReplayExactly
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
         output << "pma-private-pages-v2 2 64 3 2 empty-zero-generations table 1 2 2 2 16 4 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 16, 4});
+        PrivatePageReplay runner({2, 64, 3, 2}, CPUFP32PagedKVTableGeometry{1, 2, 2, 2, 2});
         // Publish one bank through a reserved all-resource admission + attach.
         std::vector<float> rows(1 * 2 * 1 * 8, 0.5f);
         auto grant = runner.temporaryRecordingGrant(1);
@@ -977,24 +911,6 @@ TEST(PhysicalMemoryAuthority, PagePoolEffectiveUseReplayRejectsAlteredObservatio
     }
 }
 
-/** @test Reservation replay rejects oversized reservations and invented outcomes. */
-TEST(PhysicalMemoryAuthority, PagePoolReservationReplayRejectsAlteredObservations)
-{
-    for (const auto &[original, changed] : std::vector<std::pair<std::string, std::string>>{
-        {"table-reserve A 8 | ready", "table-reserve A 8 | refused"},
-        {"table-reserve B 4 | refused", "table-reserve B 4 | ready"}, // Overbook invented.
-        {"table-reserve C 2 | ready", "table-reserve C 2 | refused"},
-        {"end | idle\n", ""}})
-    {
-        std::string corrupt(llaminar2::test::privatePageReservationTrace);
-        const auto position = corrupt.find(original);
-        ASSERT_NE(position, std::string::npos);
-        corrupt.replace(position, original.size(), changed);
-        std::istringstream input(corrupt);
-        EXPECT_THROW(replay(input), std::exception);
-    }
-}
-
 /** @test Table replay rejects invented version/credit observations and absent initial/terminal state. */
 TEST(PhysicalMemoryAuthority, PagePoolTableReplayRejectsAlteredStateAndObservations)
 {
@@ -1034,8 +950,8 @@ TEST(PhysicalMemoryAuthority, PagePoolRecordedPrefixAttachReplayExactly)
     {
         std::ofstream output(record);
         ASSERT_TRUE(output.good());
-        output << "pma-private-pages-v2 3 128 4 3 empty-zero-generations table 2 3 3 4 64 0 empty-zero-versions fp32-le\n";
-        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 8, 0});
+        output << "pma-private-pages-v2 3 128 4 3 empty-zero-generations table 2 3 3 4 3 empty-zero-versions fp32-le\n";
+        PrivatePageReplay runner({3, 128, 4, 3}, CPUFP32PagedKVTableGeometry{2, 3, 3, 4, 3});
         // Build an authenticated archive from a real page and record its hex.
         std::vector<float> rows(8 * 2 * 1 * 8, 0.5f);
         auto grant = runner.temporaryRecordingGrant(1);

@@ -1764,8 +1764,8 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
     append_via_stage(3, pub3);
     ASSERT_TRUE(pub3.live());
     {
-        const auto pages = pub3.snapshot.view().pages();
-        ASSERT_EQ(static_cast<int>(pages.size()), 1);
+        const auto &view3 = pub3.snapshot.view();
+        ASSERT_EQ(static_cast<int>(view3.pageCount()), 1);
         const auto want = expected(3);
         const auto got = pages[0].storage();
         ASSERT_EQ(got.size(), want.size() * sizeof(float));
@@ -1777,8 +1777,8 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
     append_via_stage(8, pub8);
     ASSERT_TRUE(pub8.live());
     {
-        const auto pages = pub8.snapshot.view().pages();
-        ASSERT_EQ(static_cast<int>(pages.size()), 1);
+        const auto &view8 = pub8.snapshot.view();
+        ASSERT_EQ(static_cast<int>(view8.pageCount()), 1);
         const auto want = expected(8);
         const auto got = pages[0].storage();
         ASSERT_EQ(got.size(), want.size() * sizeof(float));
@@ -1790,8 +1790,8 @@ TEST(PooledStageConsumption, PrefillRowsAreByteExactInNativeInterleave)
     append_via_stage(9, pub9);
     ASSERT_TRUE(pub9.live());
     {
-        const auto pages = pub9.snapshot.view().pages();
-        ASSERT_EQ(static_cast<int>(pages.size()), 2);
+        const auto &view9 = pub9.snapshot.view();
+        ASSERT_EQ(static_cast<int>(view9.pageCount()), 2);
         const auto want = expected(9);
         const std::size_t row_bytes = 2 * width * sizeof(float);
         const auto got0 = pages[0].storage();
@@ -1860,7 +1860,7 @@ TEST(PooledStageConsumption, PartialTailExtensionKeepsPriorPagesAndBytes)
     ASSERT_TRUE(stage5.execute(nullptr));
     ASSERT_TRUE(pub5.live());
     EXPECT_EQ(pub5.snapshot.view().rows(), history);
-    EXPECT_EQ(static_cast<int>(pub5.snapshot.view().pages().size()), 2);
+    EXPECT_EQ(static_cast<int>(pub5.snapshot.view().pageCount()), 2);
 
     // Extend by 2 rows (history 5 + 2 = 7): M2 must share page 0 verbatim and
     // COW page 1 (1 row) + 2 fresh rows; M3 bytes exact. The graph caller's
@@ -1895,9 +1895,9 @@ TEST(PooledStageConsumption, PartialTailExtensionKeepsPriorPagesAndBytes)
     ASSERT_TRUE(stage7.execute(nullptr));
     ASSERT_TRUE(pub7.live());
     EXPECT_EQ(pub7.snapshot.view().rows(), history + extra);
-    const auto pages = pub7.snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(pages.size()), 2);
-    const auto got0 = pages[0].storage();
+    const auto &view7 = pub7.snapshot.view();
+    ASSERT_EQ(static_cast<int>(view7.pageCount()), 2);
+    const auto got0 = view7.pageAt(0).storage();
     const std::size_t row_bytes = 2 * width * sizeof(float);
     ASSERT_EQ(got0.size(), static_cast<std::size_t>(page_tokens) * row_bytes);
     const auto full_control = [&](int rows) {
@@ -1914,7 +1914,7 @@ TEST(PooledStageConsumption, PartialTailExtensionKeepsPriorPagesAndBytes)
         << "shared prior full page differs from the contiguous control";
     // Tail page: rows 4..6 = prior last row (row 4) + fresh rows 5,6; bytes are
     // the interleaved prefix of rows 4..6.
-    const auto got1 = pages[1].storage();
+    const auto got1 = view7.pageAt(1).storage();
     ASSERT_EQ(got1.size(), static_cast<std::size_t>(1 + extra) * row_bytes);
     const auto want1 = full_control(history + extra);
     EXPECT_EQ(std::memcmp(got1.data(), want1.data() + static_cast<std::size_t>(4) * 2 * width, got1.size()), 0)
@@ -2442,10 +2442,11 @@ TEST(PooledMatrix, OddCountsPageEdgesAndPermutedFramesPreserveBytes)
     {
         ASSERT_TRUE(pub.live());
         EXPECT_EQ(pub.snapshot.view().rows(), rows);
-        const auto pages = pub.snapshot.view().pages();
+        const auto &view = pub.snapshot.view();
         int expect_row = 0;
-        for (const auto &page : pages)
+        for (std::size_t pi = 0; pi < view.pageCount(); ++pi)
         {
+            const auto &page = view.pageAt(pi);
             const int page_rows = page.rows();
             const std::size_t row_bytes = 2 * width * sizeof(float);
             ASSERT_EQ(page.storage().size(), static_cast<std::size_t>(page_rows) * row_bytes);
@@ -2575,15 +2576,15 @@ TEST(PooledMatrix, PermutedPhysicalFramesKeepLogicalPageOrder)
     ASSERT_TRUE(stage.execute(nullptr));
     ASSERT_TRUE(pub.live());
     EXPECT_EQ(pub.snapshot.view().rows(), rows);
-    const auto pages = pub.snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(pages.size()), 3);
+    const auto &view = pub.snapshot.view();
+    ASSERT_EQ(static_cast<int>(view.pageCount()), 3);
     // Logical order = page table order: page 0 → rows 0..3, page 1 → rows 4..7,
     // page 2 → row 8. Physical frames NEVER appear in the view.
     for (int p = 0; p < 3; ++p)
     {
-        const int page_rows = pages[static_cast<std::size_t>(p)].rows();
+        const int page_rows = view.pageAt(static_cast<std::size_t>(p)).rows();
         const int first_row = p * page_tokens;
-        const float *got = reinterpret_cast<const float *>(pages[static_cast<std::size_t>(p)].storage().data());
+        const float *got = reinterpret_cast<const float *>(view.pageAt(static_cast<std::size_t>(p)).storage().data());
         for (int r = 0; r < page_rows; ++r)
         {
             const int lr = first_row + r;

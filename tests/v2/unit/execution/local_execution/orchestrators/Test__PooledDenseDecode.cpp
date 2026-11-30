@@ -409,8 +409,7 @@ TEST(PooledDenseDecode, TwoRequestsShareOnePoolWithoutCrossTalk)
     // Table needs 2 bindings x 2 banks/layer; widen it explicitly.
     auto table_geom = plan->table_geometry;
     table_geom.bank_count = 2 * table_geom.bank_count;
-    table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-    table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+    table_geom.frame_capacity = 8 * table_geom.frame_capacity;
     auto widened = std::make_shared<PagedKVInstancePlan>(*plan);
     widened->table_geometry = table_geom;
     widened->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
@@ -652,8 +651,7 @@ TEST(PooledDenseDecode, GroupedMemberTruncateReseatsOnlyThatMember)
     ASSERT_TRUE(plan);
     auto table_geom = plan->table_geometry;
     table_geom.bank_count = 2 * table_geom.bank_count;
-    table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-    table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+    table_geom.frame_capacity = 8 * table_geom.frame_capacity;
     // The R3 truncation admits ONE private frame for the materialized bank
     // plus per-step grants for two live requests; give the physical pool
     // generous frame headroom (only frames, never the geometry policy) so
@@ -780,8 +778,7 @@ TEST(PooledDenseDecode, GroupedGateRefusesShortCursorVector)
     ASSERT_TRUE(plan);
     auto table_geom = plan->table_geometry;
     table_geom.bank_count = 2 * table_geom.bank_count;
-    table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-    table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+    table_geom.frame_capacity = 8 * table_geom.frame_capacity;
     auto pool_geom = plan->pool_geometry;
     pool_geom.frames = 64 + 8 * pool_geom.frames;
     pool_geom.request_records = 8;
@@ -877,8 +874,7 @@ TEST(PooledDenseDecode, RunnerCancellationRetiresBorrowersExactly)
         // >= layers x issuances x 2. Widen the table explicitly.
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto widened = std::make_shared<PagedKVInstancePlan>(*plan);
         widened->table_geometry = table_geom;
         widened->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
@@ -930,7 +926,6 @@ TEST(PooledDenseDecode, RunnerCancellationRetiresBorrowersExactly)
     binding.cancelRequest();
     EXPECT_TRUE(binding.cancelled());
     EXPECT_FALSE(binding.hasLivePublication());
-    EXPECT_EQ(binding.remainingIssuances(), 0u);
     // The borrowing snapshot is still readable byte-exact.
     EXPECT_EQ(borrowed->view().rows(), borrowed_rows);
     for (int row = 0; row < borrowed_rows; ++row)
@@ -1020,8 +1015,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     ASSERT_TRUE(plan);
     auto table_geom = plan->table_geometry;
     table_geom.bank_count = 2 * table_geom.bank_count;
-    table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-    table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+    table_geom.frame_capacity = 8 * table_geom.frame_capacity;
     auto widened = std::make_shared<PagedKVInstancePlan>(*plan);
     widened->table_geometry = table_geom;
     widened->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
@@ -1161,8 +1155,7 @@ TEST(PooledDenseDecode, TailCopyBytesMeasurement)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto widened = std::make_shared<PagedKVInstancePlan>(*plan);
         widened->table_geometry = table_geom;
         widened->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
@@ -1316,8 +1309,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 64 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;
@@ -1356,8 +1348,8 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
     ASSERT_OK("source decode 0", src_owner->forward(&src_after[0], 1, 1) != nullptr);
     ASSERT_OK("source decode 1", src_owner->forward(&src_after[1], 1, 1) != nullptr);
     EXPECT_EQ(src.priorFor(0)->snapshot.view().rows(), 12);
-    const auto &src_pages = src.priorFor(0)->snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(src_pages.size()), 2) << "10-row prefill + 2 decode = page 8 + page 4";
+    const auto &src_view = src.priorFor(0)->snapshot.view();
+    ASSERT_EQ(static_cast<int>(src_view.pageCount()), 2) << "10-row prefill + 2 decode = page 8 + page 4";
 
     // DESTINATION: attached prefix of 9 rows (page 8 full + 1 row COW).
     // This is the SAME instance authority (dedup only within one authority).
@@ -1397,11 +1389,11 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
     dst_owner->setPooledDecodeBinding(&dst);
     // Dedup proof: page 0 is a SHARED reference to the source's frame; the
     // partial page is a PRIVATE COW clip (never the whole shared page).
-    const auto &dst_pages = dst.priorFor(0)->snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(dst_pages.size()), 2);
-    EXPECT_TRUE(dst_pages[0].sharedBacked()) << "full prefix pages are deduplicated shared frames";
-    EXPECT_FALSE(dst_pages[1].sharedBacked()) << "partial prefix remainder is a private COW clip";
-    EXPECT_EQ(dst_pages[1].rows(), 1);
+    const auto &dst_view = dst.priorFor(0)->snapshot.view();
+    ASSERT_EQ(static_cast<int>(dst_view.pageCount()), 2);
+    EXPECT_TRUE(dst_view.pageAt(0).sharedBacked()) << "full prefix pages are deduplicated shared frames";
+    EXPECT_FALSE(dst_view.pageAt(1).sharedBacked()) << "partial prefix remainder is a private COW clip";
+    EXPECT_EQ(dst_view.pageAt(1).rows(), 1);
     // F2: frame-identity proof. sharedBacked() only tells the kind; the
     // exact same FRAME means the native K/V data pointer is identical to the
     // source page's (both page entries resolve the same immutable bytes).
@@ -1561,8 +1553,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 64 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;
@@ -1599,7 +1590,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
     src_owner->setPooledDecodeBinding(&src);
     ASSERT_OK("source prefill", src_owner->forward(prompt_src.data(), 18, 1) != nullptr);
     EXPECT_EQ(src.priorFor(0)->snapshot.view().rows(), 18);
-    ASSERT_EQ(static_cast<int>(src.priorFor(0)->snapshot.view().pages().size()), 3);
+    ASSERT_EQ(static_cast<int>(src.priorFor(0)->snapshot.view().pageCount()), 3);
 
     // TWO boundary destinations: one 8-row (single page), one 16-row
     // (two pages). Both attach with rows on an exact page boundary.
@@ -1623,9 +1614,9 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
         /*persistent_tail=*/false);
     ASSERT_TRUE(dst8.attachSharedPrefix(src, 8));
     dst8_owner->setPooledDecodeBinding(&dst8);
-    const auto &dst8_pages = dst8.priorFor(0)->snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(dst8_pages.size()), 1);
-    EXPECT_TRUE(dst8_pages[0].sharedBacked())
+    const auto &dst8_view = dst8.priorFor(0)->snapshot.view();
+    ASSERT_EQ(static_cast<int>(dst8_view.pageCount()), 1);
+    EXPECT_TRUE(dst8_view.pageAt(0).sharedBacked())
         << "boundary (8-row) attach: the page is a shared frame";
     {
         const auto src_view = src.priorFor(0)->snapshot.view();
@@ -1650,11 +1641,11 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
         /*persistent_tail=*/false);
     ASSERT_TRUE(dst16.attachSharedPrefix(src, 16));
     dst16_owner->setPooledDecodeBinding(&dst16);
-    const auto &dst16_pages = dst16.priorFor(0)->snapshot.view().pages();
-    ASSERT_EQ(static_cast<int>(dst16_pages.size()), 2);
-    EXPECT_TRUE(dst16_pages[0].sharedBacked())
+    const auto &dst16_view = dst16.priorFor(0)->snapshot.view();
+    ASSERT_EQ(static_cast<int>(dst16_view.pageCount()), 2);
+    EXPECT_TRUE(dst16_view.pageAt(0).sharedBacked())
         << "16-row boundary attach page 0 is a shared frame";
-    EXPECT_TRUE(dst16_pages[1].sharedBacked())
+    EXPECT_TRUE(dst16_view.pageAt(1).sharedBacked())
         << "16-row boundary attach page 1 is a shared frame";
     {
         const auto src_view = src.priorFor(0)->snapshot.view();
@@ -1751,8 +1742,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachEffectiveUseOrdering)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 64 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;
@@ -1908,8 +1898,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachTouchRefusalLeavesDestinationFresh)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 64 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;
@@ -2061,8 +2050,7 @@ TEST(PooledDenseDecode, ContinuedPrefillAfterSharedAttachMatchesControl)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 96 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;
@@ -2205,8 +2193,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     ASSERT_TRUE(plan);
     auto table_geom = plan->table_geometry;
     table_geom.bank_count = 2 * table_geom.bank_count;
-    table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-    table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+    table_geom.frame_capacity = 8 * table_geom.frame_capacity;
     auto widened = std::make_shared<PagedKVInstancePlan>(*plan);
     widened->table_geometry = table_geom;
     widened->total_bytes = PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
@@ -2307,8 +2294,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
         if (!plan) return false;
         auto table_geom = plan->table_geometry;
         table_geom.bank_count = 2 * table_geom.bank_count;
-        table_geom.issuance_headroom = 4 * table_geom.issuance_headroom;
-        table_geom.issuance_budget = 2 * table_geom.issuance_headroom;
+        table_geom.frame_capacity = 8 * table_geom.frame_capacity;
         auto pool_geom = plan->pool_geometry;
         pool_geom.frames = 96 + 8 * pool_geom.frames;
         pool_geom.request_records = 8;

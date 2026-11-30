@@ -49,13 +49,11 @@ TEST(PagedKVInstanceFactory, ValidAutoIntentYieldsLiveInstance)
         fx.budget, fx.policy, DeviceId::cpu());
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     EXPECT_GT(outcome.instance->pool().geometry().frames, 0u);
-    EXPECT_EQ(outcome.instance->table().issuanceBudget(), 6u); // banks + records.
+    EXPECT_GT(outcome.instance->table().tableGeometry().frame_capacity, 0u);
     EXPECT_GT(outcome.instance->admittedBytes(), 0u);
     EXPECT_FALSE(outcome.instance->authority() == nullptr);
-    // The live instance is usable: a bank can be reserved and begun.
-    auto reservation = outcome.instance->table().reserveAcceptedWork(1);
-    ASSERT_TRUE(reservation);
-    auto update = outcome.instance->table().tryBeginReserved(*reservation);
+    // The live instance is usable: a bank can be begun.
+    auto update = outcome.instance->table().tryBeginUpdate();
     ASSERT_TRUE(update);
 }
 

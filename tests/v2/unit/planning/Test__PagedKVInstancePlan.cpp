@@ -37,8 +37,7 @@ TEST(PagedKVInstancePlan, AutoIntentProducesCompleteCandidate)
     EXPECT_EQ(plan->pool_geometry.frame_bytes, 64 * 1024u);
     EXPECT_EQ(plan->table_geometry.page_tokens, 8);
     EXPECT_EQ(plan->table_geometry.bank_count, 2u);
-    EXPECT_EQ(plan->table_geometry.issuance_budget, 6u); // banks + records.
-    EXPECT_EQ(plan->table_geometry.issuance_headroom, 2u);
+    EXPECT_GT(plan->table_geometry.frame_capacity, 0u);
     EXPECT_LE(plan->total_bytes, 4096 * 1024u);
     EXPECT_GT(plan->total_bytes, 0u);
     // Table metadata is priced inside the same remaining budget, so the pool
