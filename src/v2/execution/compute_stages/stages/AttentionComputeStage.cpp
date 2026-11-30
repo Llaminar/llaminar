@@ -947,7 +947,7 @@ namespace llaminar2
     {
         const auto &members = params_.pooled_forwards;
         const bool grouped = members.size() > 1;
-        if (!params_.device_id.is_cpu() || params_.kv_cache || params_.kv_rotation ||
+        if (!params_.device_id.is_cpu() || params_.kv_cache ||
             params_.active_query_rows_device || params_.execution_policy.key_cache.transformsOnRead() ||
             !params_.Q || !params_.output || params_.pooled_layer < 0 || params_.seq_len <= 0 ||
             params_.head_dim <= 0 || params_.batch_size <= 0 ||
@@ -962,7 +962,8 @@ namespace llaminar2
         for (const auto *member : members)
         {
             if (!member || member->kvHeads() != params_.n_kv_heads ||
-                member->headDim() != params_.head_dim)
+                member->headDim() != params_.head_dim ||
+                (params_.kv_rotation && member->format() != KVStorageFormat::Q16_1))
             {
                 LOG_ERROR("[AttentionComputeStage] Staged block attention has incompatible native heads");
                 return false;
@@ -971,6 +972,27 @@ namespace llaminar2
         auto *kernel = getOrCreateKernel();
         if (!kernel) return false;
         const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.pooled_layer)};
+        const auto *rotation = params_.kv_rotation;
+        const auto rows = std::int64_t(params_.seq_len) * params_.batch_size;
+        const auto width = std::int64_t(params_.n_heads) * params_.head_dim;
+        auto *query = dynamic_cast<FP32Tensor *>(params_.Q);
+        auto *output = dynamic_cast<FP32Tensor *>(params_.output);
+        if (rotation && (!query || !output || params_.head_dim % rotation->block_dim() != 0 ||
+            rows > std::numeric_limits<int>::max() || width > std::numeric_limits<int>::max() ||
+            query->cols() != static_cast<std::size_t>(width) || output->cols() != query->cols() ||
+            query->rows() < static_cast<std::size_t>(rows) || output->rows() < static_cast<std::size_t>(rows)))
+            return false;
+        const auto in_native_basis = [&](auto &&operation) {
+            // Exactly the original cache-backed Q/V transforms: K and V are
+            // already rotated by packed append, and only the live output is
+            // inverse-rotated. Like the ring, Q is a last-use projection.
+            if (rotation)
+                rotation->rotate_rows_inplace(query->mutable_data(), static_cast<int>(rows), static_cast<int>(width));
+            if (!operation()) return false;
+            if (rotation)
+                rotation->inverse_rotate_rows_inplace(output->mutable_data(), static_cast<int>(rows), static_cast<int>(width));
+            return true;
+        };
         try
         {
             if (grouped)
@@ -984,27 +1006,32 @@ namespace llaminar2
                             if (views[row].rows - start != 1) return false;
                             scratch.positions[row] = start;
                         }
-                        return kernel->compute_pooled_request_batch_decoder(
-                            params_.Q, scratch.pointers.data(), scratch.positions.data(),
-                            params_.output, params_.batch_size, params_.n_heads,
-                            params_.n_kv_heads, params_.head_dim, params_.causal, params_.window_size,
-                            params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                        return in_native_basis([&] {
+                            return kernel->compute_pooled_request_batch_decoder(
+                                params_.Q, scratch.pointers.data(), scratch.positions.data(),
+                                params_.output, params_.batch_size, params_.n_heads,
+                                params_.n_kv_heads, params_.head_dim, params_.causal, params_.window_size,
+                                params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                        });
                     });
             }
 
             auto &member = *members.front();
-            return member.consumeLayer(layer, [&](const CPUFP32PagedKVView &native) {
+            return member.consumeLayer(layer, [&](const CPUNativePagedKVView &native) {
                 const int start = member.position();
                 // A single request may supply a complete or continued prefill
                 // chunk. Its causal start is the pre-append logical frontier,
                 // not the graph bucket or an independently maintained cursor.
                 if (native.rows() - start != params_.seq_len) return false;
                 const PagedKVReadView view{.native_handle = &native, .rows = native.rows(),
-                    .heads = native.heads(), .dimension = native.dimension(), .page_tokens = member.pageTokens()};
-                return kernel->compute_pooled_snapshot_decoder(
-                    params_.Q, view, params_.output, params_.n_heads, params_.n_kv_heads,
-                    params_.head_dim, params_.causal, params_.window_size, start,
-                    params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                    .heads = native.heads(), .dimension = native.dimension(), .page_tokens = member.pageTokens(),
+                    .format = native.format()};
+                return in_native_basis([&] {
+                    return kernel->compute_pooled_snapshot_decoder(
+                        params_.Q, view, params_.output, params_.n_heads, params_.n_kv_heads,
+                        params_.head_dim, params_.causal, params_.window_size, start,
+                        params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                });
             });
         }
         catch (const std::logic_error &error)

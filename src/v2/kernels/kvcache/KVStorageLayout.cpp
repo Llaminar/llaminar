@@ -66,13 +66,29 @@ const char *KVStorageFormatName(KVStorageFormat format)
     throw std::invalid_argument("Unknown KV-cache format code");
 }
 
+Q16KVBlockLayout Q16KVBlockLayout::forHead(int dimension)
+{
+    if (dimension <= 0)
+        throw std::invalid_argument("Native Q16 KV head dimension must be positive");
+    const auto size = optimal_q16_block_size(dimension);
+    const auto width = q16_block_size_elements(size);
+    const auto coordinates = static_cast<std::size_t>(dimension);
+    const auto count = blocks(coordinates, width);
+    return Q16KVBlockLayout(size, count, multiply(count, q16_block_size_bytes(size)), coordinates % width == 0);
+}
+
 KVNativeStorageLayout KVNativeStorageLayout::resolve(KVCacheFamily family, int heads, int head_dim,
     const std::string &precision, DeviceId device)
+{
+    return resolve(family, heads, head_dim, parseKVStorageFormat(precision), device);
+}
+
+KVNativeStorageLayout KVNativeStorageLayout::resolve(KVCacheFamily family, int heads, int head_dim,
+    KVStorageFormat codec, DeviceId device)
 {
     if ((family != KVCacheFamily::AttentionOnly && family != KVCacheFamily::Hybrid) || heads <= 0 || head_dim <= 0 ||
         (!device.is_cpu() && !device.is_cuda() && !device.is_rocm()))
         throw std::invalid_argument("Native KV layout requires a known family, positive geometry and actual backend");
-    const auto codec = parseKVStorageFormat(precision);
     const auto h = static_cast<std::size_t>(heads), d = static_cast<std::size_t>(head_dim);
     const auto dimensions = multiply(h, d);
     const auto linear = [&](std::size_t bytes) { return KVNativeStorageLayout(codec, KVKeyBasisScope::None, bytes, bytes, 0); };
@@ -84,8 +100,7 @@ KVNativeStorageLayout KVNativeStorageLayout::resolve(KVCacheFamily family, int h
     case KVStorageFormat::Q16_1:
     {
         if (!device.is_cpu()) throw std::invalid_argument("Q16_1 has no CUDA/ROCm KV-cache implementation");
-        const auto selected = optimal_q16_block_size(head_dim);
-        return linear(multiply(h, multiply(blocks(d, q16_block_size_elements(selected)), q16_block_size_bytes(selected))));
+        return linear(multiply(h, Q16KVBlockLayout::forHead(head_dim).headBytes()));
     }
     case KVStorageFormat::Q8_1:
         if (family == KVCacheFamily::Hybrid && device.is_gpu())
@@ -96,6 +111,8 @@ KVNativeStorageLayout KVNativeStorageLayout::resolve(KVCacheFamily family, int h
         if (family == KVCacheFamily::Hybrid)
             throw std::invalid_argument("Hybrid KV caches do not implement TurboQuant storage");
         break;
+    default:
+        throw std::invalid_argument("Unknown KV-cache format code");
     }
     if (head_dim != 64 && head_dim != 128 && head_dim != 256)
         throw std::invalid_argument("Anchored KV-cache head_dim must be 64, 128, or 256");

@@ -42,7 +42,7 @@ bool PooledKVAppendStage::execute(IDeviceContext *)
         return false;
     }
     owner->writeLayer(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(params_.layer_idx)},
-        {keys + first * width, rows * width}, {values + first * width, rows * width});
+        {keys + first * width, rows * width}, {values + first * width, rows * width}, params_.kv_rotation);
     return true;
 }
 

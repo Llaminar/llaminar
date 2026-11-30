@@ -12,6 +12,7 @@
 
 namespace llaminar2
 {
+class ActivationRotation;
 class PooledKVBlockForward;
 
 class PooledKVAppendStage final : public IComputeStage
@@ -27,6 +28,7 @@ public:
         int layer_idx = -1; ///< Participant-local physical layer ordinal.
         int live_rows = 1;  ///< Live token rows belonging to this request.
         int row_offset = 0; ///< First token row of this request in the projection.
+        const ActivationRotation *kv_rotation = nullptr; ///< Original graph Q16_1 basis retained by its runner.
     };
 
     /** @brief Bind a packed block append node. */

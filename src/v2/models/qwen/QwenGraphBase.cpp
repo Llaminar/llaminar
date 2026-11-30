@@ -4975,7 +4975,7 @@ namespace llaminar2
                 graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
                     .layer_idx = kv_stage_layer, .live_rows = pooled ? total_tokens : 1,
-                    .row_offset = static_cast<int>(row),
+                    .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
                 graph.addDependency(node, dependency);

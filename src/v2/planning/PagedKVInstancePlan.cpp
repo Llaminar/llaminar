@@ -34,8 +34,12 @@ std::size_t PagedKVForwardWorkspacePlan::physicalBytes(int page_tokens, DeviceId
 void PagedKVForwardWorkspacePlan::validate(const PhysicalPagePoolGeometry &pool,
     const CPUFP32PagedKVTableGeometry &table, DeviceId device) const
 {
+    if (table.format == KVStorageFormat::Q16_1 &&
+        (dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
+            !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks()))
+        throw std::invalid_argument("Packed CPU Q16_1 KV head geometry exceeds its native block or scratch bound");
     const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-        heads, dimension, "fp32", device).pagePayload(static_cast<std::size_t>(table.page_tokens)).totalBytes();
+        heads, dimension, table.format, device).pagePayload(table.page_tokens).totalBytes();
     const auto suffix = maxSuffixBlocks(table.page_tokens);
     if (!device.is_cpu() || !seats || seats > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         seats > pool.request_records || seats > table.bank_count / 2 ||
@@ -50,6 +54,8 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 {
     std::string error;
     if (!config.valid(&error)) throw std::invalid_argument(error);
+    if (config.disk_enabled && policy.format != KVStorageFormat::FP32)
+        throw std::invalid_argument("Packed CPU Q16_1 KV does not support disk archives; disk must be disabled");
     if (device.is_cpu() && config.host_tier_mode != PagedKVHostTierMode::Off)
         throw std::invalid_argument(
             "paged KV host retained tier (auto/cap) is the discrete GPU/RAM "
@@ -81,7 +87,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const auto make_table = [&](std::size_t frames) {
         // A retained version can outlive the next in-place content commit.
         return CPUFP32PagedKVTableGeometry{remaining.max_pages_per_request,
-            policy.bank_count, policy.readers_per_bank, policy.page_tokens, 2 * frames + 4};
+            policy.bank_count, policy.readers_per_bank, policy.page_tokens, 2 * frames + 4, policy.format};
     };
     std::size_t forward_bytes = 0;
     if (policy.forward_workspaces)
@@ -169,7 +175,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 }
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
-    int seats, int context, int layers, int heads, int dimension, CPUStoragePlacement placement)
+    int seats, int context, int layers, int heads, int dimension, KVStorageFormat format, CPUStoragePlacement placement)
 {
     const auto device = mandatory.resource().device;
     if (!device.is_cpu() || mandatory.bytes(PhysicalMemoryOwner::KVCache) != 0 ||
@@ -178,6 +184,12 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     std::string refusal;
     if (!config.valid(&refusal)) throw std::invalid_argument(refusal);
     if (!geometry.aligned(&refusal)) throw std::invalid_argument(refusal);
+    if (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1)
+        throw std::invalid_argument("Packed CPU serving supports native FP32 and Q16_1 KV only");
+    if (format == KVStorageFormat::Q16_1 &&
+        (dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
+            !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks()))
+        throw std::invalid_argument("Packed CPU Q16_1 KV head geometry exceeds its native block or scratch bound");
     const auto count = static_cast<std::size_t>(seats);
     if (count > (std::numeric_limits<std::size_t>::max() - 2) / 3)
         throw std::overflow_error("Packed CPU serving seat envelope overflows");
@@ -193,9 +205,10 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
             .seats = count, .max_rows = std::min(context, geometry.chunk_tokens),
             .heads = heads, .dimension = dimension,
         },
+        .format = format,
     };
     const auto native = KVNativeStorageLayout::resolve(
-        KVCacheFamily::AttentionOnly, heads, dimension, "fp32", device);
+        KVCacheFamily::AttentionOnly, heads, dimension, format, device);
     const auto context_blocks = 1 + static_cast<std::size_t>(context - 1) / page_tokens;
     // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
     // not just its payload frames. The BOM already accounts for retained credits.

@@ -2017,8 +2017,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 
             if (cfg.packed_cpu_serving_request)
             {
+                const auto format = parseKVStorageFormat(cfg.kv_precision);
                 if (!cfg.device.is_cpu() ||
-                    parseKVStorageFormat(cfg.kv_precision) != KVStorageFormat::FP32 ||
+                    (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled ||
                     persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
@@ -2846,7 +2847,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (allocator == result.devices.end())
             throw std::logic_error("Packed serving lost the mandatory physical allocator BOM");
         auto packed = planPackedCPUServingKV(allocator->bom(), request.tiers, request.geometry,
-            cfg.batch_size, allocator->max_seq_len(), profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim);
+            cfg.batch_size, allocator->max_seq_len(), profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim,
+            parseKVStorageFormat(cfg.kv_precision));
         if (!packed)
             throw PhysicalMemoryCapacityExhausted("Packed CPU KV minimum geometry exceeds remaining physical capacity or the authored cap");
         PhysicalMemoryBOMBuilder complete(allocator->bom());

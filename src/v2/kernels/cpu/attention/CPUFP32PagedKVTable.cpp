@@ -1,6 +1,6 @@
 /**
  * @file CPUFP32PagedKVTable.cpp
- * @brief Stable PMA table metadata and atomic nonempty CPU snapshot publication.
+ * @brief One PMA-backed CPU page-table lifecycle shared by native FP32 and Q16_1.
  */
 #include "CPUFP32PagedKVTable.h"
 #include <atomic>
@@ -15,6 +15,8 @@ void CPUFP32PagedKVTableGeometry::validate() const
 {
     if (!page_capacity || !bank_count || !readers_per_bank || page_tokens <= 0)
         throw std::invalid_argument("CPU page table requires positive exact metadata/concurrency geometry");
+    if (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1)
+        throw std::invalid_argument("CPU page table requires an implemented native format");
     if (bank_count > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
         bank_count > std::numeric_limits<std::size_t>::max() / readers_per_bank)
         throw std::overflow_error("CPU page-table bank hint or reader capacity overflows");
@@ -182,7 +184,7 @@ CPUFP32PagedKVTable::FrameDescriptor &CPUFP32PagedKVTable::descriptor(
         frames_bytes_.data() + ordinal * sizeof(FrameDescriptor));
 }
 
-CPUFP32PagedKVTable::DescriptorKey CPUFP32PagedKVTable::descriptorKey(const CPUFP32KVPage &page) noexcept
+CPUFP32PagedKVTable::DescriptorKey CPUFP32PagedKVTable::descriptorKey(const CPUNativeKVPage &page) noexcept
 {
     const auto frame = page.frameIdentity();
     return {frame.pool_identity, frame.index, frame.generation, page.contentVersion()};
@@ -299,7 +301,7 @@ void CPUFP32PagedKVTable::releaseOrdinal(DescriptorLink ordinal) noexcept
     }
     else
         descriptor_root_ = kNoLink;
-    entry.page = CPUFP32KVPage{};
+    entry.page = CPUNativeKVPage{};
     entry.next_free = free_descriptor_;
     free_descriptor_ = ordinal;
     ++free_descriptor_count_;
@@ -432,7 +434,7 @@ void CPUFP32PagedKVTable::retainFullPrefix(Bank &destination, const Snapshot &so
 
 CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::pageOrdinal(const Bank &bank, std::size_t page) const noexcept
 {
-    return CPUFP32PagedKVView::chunkOrdinal(chunks_, bank.root, chunk_height_, page);
+    return CPUNativePagedKVView::chunkOrdinal(chunks_, bank.root, chunk_height_, page);
 }
 
 void CPUFP32PagedKVTable::clear(size_t bank) noexcept
@@ -544,8 +546,8 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     // Provenance gate before any mutation: FP32 attention only, exact
     // heads/dimension must match the declared table geometry, and the
     // authenticated trust domain / ancestry must agree with the caller.
-    if (archive.empty() || archive.meta().format != KVStorageFormat::FP32 ||
-        archive.meta().family != KVCacheFamily::AttentionOnly)
+    if (table_->geometry_.format != KVStorageFormat::FP32 || archive.empty() ||
+        archive.meta().format != KVStorageFormat::FP32 || archive.meta().family != KVCacheFamily::AttentionOnly)
         throw std::invalid_argument("Archived prefix attach requires a nonempty FP32 attention section");
     if (trust_domain != archive.meta().trust_domain)
         throw std::invalid_argument("Archived prefix trust domain disagrees with the authenticated isolation policy");
@@ -617,7 +619,7 @@ void CPUFP32PagedKVTable::Update::retainFullPrefix(const Snapshot &source, std::
     table_->retainFullPrefix(table_->require(bank_, version_, Phase::Preparing), source, full_pages);
 }
 
-CPUFP32PagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::FrameLayer layer,
+CPUNativePagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::FrameLayer layer,
     std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const
 {
     if (!table_) throw std::logic_error("CPU staged attention requires its original update");
@@ -632,8 +634,11 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::Fra
         if (first.heads() != heads || first.dimension() != dimension || layer.index >= first.layerCount())
             throw std::invalid_argument("CPU staged attention mismatches the retained prefix geometry");
     }
+    const auto format = table_->geometry_.format;
+    if (format == KVStorageFormat::Q16_1 && !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks())
+        throw std::invalid_argument("CPU staged Q16 attention requires whole native head blocks");
     const auto layout = KVNativeStorageLayout::resolve(
-        KVCacheFamily::AttentionOnly, heads, dimension, "fp32", DeviceId::cpu());
+        KVCacheFamily::AttentionOnly, heads, dimension, format, DeviceId::cpu());
     const auto stride = layout.pagePayload(1).totalBytes();
     int rows = state.rows;
     for (std::size_t i = 0; i < suffix.size(); ++i)
@@ -649,9 +654,9 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Update::stagedView(PhysicalPagePool::Fra
             throw std::invalid_argument("CPU staged attention suffix has foreign, incomplete or malformed layers");
         rows += static_cast<int>(count);
     }
-    return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
+    return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
         table_->frames_bytes_, sizeof(FrameDescriptor), block, rows, layer, heads, dimension,
-        state.pages, suffix);
+        format, stride, state.pages, suffix);
 }
 
 void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension)
@@ -660,15 +665,15 @@ void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&sh
     auto &state = table_->require(bank_, version_, Phase::Preparing);
     if (state.pages == table_->geometry_.page_capacity)
         throw std::logic_error("CPU page-table shared append exceeds its admitted metadata cells");
-    append(CPUFP32KVPage(std::move(shared), heads, dimension));
+    append(CPUNativeKVPage(std::move(shared), heads, dimension, table_->geometry_.format));
 }
 
-void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
+void CPUFP32PagedKVTable::Update::append(CPUNativeKVPage &&page)
 {
     if (!table_) throw std::logic_error("CPU page-table append uses an empty update");
     auto &state = table_->require(bank_, version_, Phase::Preparing);
-    if (page.issuer() != table_->authority_.get())
-        throw std::invalid_argument("CPU page-table attachment has a foreign physical authority");
+    if (page.issuer() != table_->authority_.get() || page.format() != table_->geometry_.format)
+        throw std::invalid_argument("CPU page-table attachment has a foreign physical authority or native format");
     if (state.pages == table_->geometry_.page_capacity)
         throw std::logic_error("CPU page-table append exceeds its admitted metadata cells");
     // Only the newest page may be partial. Compare with the first page,
@@ -729,24 +734,24 @@ CPUFP32PagedKVTable::Snapshot &CPUFP32PagedKVTable::Snapshot::operator=(Snapshot
     }
     return *this;
 }
-CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
+CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view() const
 {
     if (pageAt(0)->layerCount() != 1)
         throw std::logic_error("CPU layered publication requires a named native layer");
     return view(PhysicalPagePool::FrameLayer{0});
 }
-CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameLayer layer) const
+CPUNativePagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameLayer layer) const
 {
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
     const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
     if (layer.index >= first.layerCount())
         throw std::out_of_range("CPU snapshot layer is outside the admitted block");
-    return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
+    return CPUNativePagedKVView(table_->chunks_, state.root, table_->chunk_height_,
         table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer,
-        first.heads(), first.dimension());
+        first.heads(), first.dimension(), first.format(), first.tokenStrideBytes());
 }
-const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
+const CPUNativeKVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {
     if (!table_) throw std::logic_error("CPU page-table page access uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);

@@ -16,6 +16,7 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 #include "TensorClasses.h"
+#include "Q16AdaptiveBlockEncoder.h"
 #include "../utils/OpenMPUtils.h"
 #include "../utils/Logger.h"
 #include "../utils/Assertions.h"
@@ -1438,45 +1439,7 @@ namespace llaminar2
                 const size_t offset = block_idx * BLOCK_SIZE;
                 const size_t count = std::min(BLOCK_SIZE, total_elements - offset);
 
-                BlockType &block = blocks[block_idx];
-
-                float max_abs = 0.0f;
-                for (size_t i = 0; i < count; ++i)
-                {
-                    max_abs = std::max(max_abs, std::abs(src_data[offset + i]));
-                }
-
-                const float d = (max_abs > 1e-10f) ? (max_abs / 32767.0f) : 0.0f;
-                block.d = d;
-
-                int64_t sum_i64 = 0;
-                if (d > 1e-10f)
-                {
-                    const float inv_d = 1.0f / d;
-                    for (size_t i = 0; i < count; ++i)
-                    {
-                        const float scaled = src_data[offset + i] * inv_d;
-                        const float clamped = std::max(-32767.0f, std::min(32767.0f, scaled));
-                        const int16_t quantized = static_cast<int16_t>(std::round(clamped));
-                        block.qs[i] = quantized;
-                        sum_i64 += static_cast<int64_t>(quantized);
-                    }
-                }
-                else
-                {
-                    for (size_t i = 0; i < count; ++i)
-                    {
-                        block.qs[i] = 0;
-                    }
-                }
-
-                // Zero-fill any remaining elements in the block
-                for (size_t i = count; i < BLOCK_SIZE; ++i)
-                {
-                    block.qs[i] = 0;
-                }
-
-                block.sum_qs = static_cast<int32_t>(sum_i64);
+                encodeAdaptiveQ16Block(src_data + offset, count, blocks[block_idx]);
             }
         }
     } // anonymous namespace

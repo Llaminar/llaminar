@@ -34,11 +34,12 @@ struct CPUFP32PagedKVTableGeometry
     /** @brief Maximum simultaneous descriptors, including retained versions
      * of the same frame. Independent of lifetime publication count. */
     size_t frame_capacity = 0;
+    KVStorageFormat format = KVStorageFormat::FP32; ///< Exact payload codec for all publications in this table.
     /** @brief Reject empty, overflowing or unrepresentable metadata geometry before allocation. */
     void validate() const;
 };
 
-/** @brief Single CPU runner-thread metadata authority; immutable page bytes may be consumed synchronously. */
+/** @brief Single CPU runner-thread metadata authority shared by admitted CPU codecs. */
 class CPUFP32PagedKVTable final : public std::enable_shared_from_this<CPUFP32PagedKVTable>
 {
 public:
@@ -53,11 +54,11 @@ public:
         Snapshot(const Snapshot &) = delete;
         Snapshot &operator=(const Snapshot &) = delete;
         /** @return Native borrow for a single-layer publication; a block requires an explicit layer. */
-        CPUFP32PagedKVView view() const;
+        CPUNativePagedKVView view() const;
         /** @return Native borrow of one named layer over the original all-layer history. */
-        CPUFP32PagedKVView view(PhysicalPagePool::FrameLayer layer) const;
+        CPUNativePagedKVView view(PhysicalPagePool::FrameLayer layer) const;
         /** @return One immutable page of the exact retained publication. */
-        const CPUFP32KVPage *pageAt(std::size_t index) const;
+        const CPUNativeKVPage *pageAt(std::size_t index) const;
         /** @return Number of retained pages of this bank. */
         std::size_t pageCount() const;
         /** @return A new bounded borrower, or empty when the declared reader envelope is exhausted. */
@@ -115,7 +116,7 @@ public:
             return std::forward<Consumer>(consume)(view);
         }
         /** @brief Transfer one immutable page publication into the next logical table position. */
-        void append(CPUFP32KVPage &&page);
+        void append(CPUNativeKVPage &&page);
         /** @brief Adopt one shared immutable page reference into the next logical table position. */
         void appendShared(PhysicalPagePool::SharedPage &&shared, int heads, int dimension);
         /**
@@ -140,7 +141,7 @@ public:
         friend class PooledKVBlockForward;
         Update(std::shared_ptr<CPUFP32PagedKVTable> table, size_t bank, std::uint64_t version);
         /** @return An operation-only view after authenticating every newly staged extent. */
-        CPUFP32PagedKVView stagedView(PhysicalPagePool::FrameLayer layer,
+        CPUNativePagedKVView stagedView(PhysicalPagePool::FrameLayer layer,
             std::span<const PhysicalPagePool::StagedLayer> suffix, int heads, int dimension) const;
         void release() noexcept;
         std::shared_ptr<CPUFP32PagedKVTable> table_;
@@ -300,7 +301,7 @@ private:
     struct FrameDescriptor
     {
         // First member: the native ordinal view accesses each page at stride * slot.
-        CPUFP32KVPage page;
+        CPUNativeKVPage page;
         std::size_t references = 0;
         DescriptorLink next_free = kNoLink;
     };
@@ -318,7 +319,7 @@ private:
     CPUFP32PagedKVTable(std::shared_ptr<PhysicalMemoryAuthority> authority, DeviceId device,
         CPUFP32PagedKVTableGeometry geometry, CPUStoragePlacement placement);
     /** @return The complete pool/index/generation/content identity of a live page. */
-    static DescriptorKey descriptorKey(const CPUFP32KVPage &page) noexcept;
+    static DescriptorKey descriptorKey(const CPUNativeKVPage &page) noexcept;
     /** @return The requested key bit, numbered most-significant first. */
     static unsigned keyBit(const DescriptorKey &key, unsigned bit) noexcept;
     /** @return True only for a tagged internal tree link, never the empty sentinel. */
@@ -326,7 +327,7 @@ private:
     /** @return An internal branch at the index encoded in the link. */
     DescriptorBranch &branch(DescriptorLink link) noexcept { return descriptor_branches_[link & ~kBranchTag]; }
     /** @brief Intern or retain one exact descriptor and return its stable ordinal. */
-    DescriptorLink frameOrdinal(CPUFP32KVPage &&page, bool seated);
+    DescriptorLink frameOrdinal(CPUNativeKVPage &&page, bool seated);
     /** @brief Release an update's unconverted live descriptor commitments. */
     void releaseDescriptorSeat(Bank &bank) noexcept;
     /** @brief Release one root reference; unlink and recycle the last owner. */

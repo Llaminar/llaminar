@@ -14,6 +14,8 @@
 
 namespace llaminar2
 {
+class ActivationRotation;
+
 class PooledKVBlockForward final
 {
 public:
@@ -31,9 +33,15 @@ public:
     static std::size_t physicalBytes(std::size_t blocks, DeviceId device, CPUStoragePlacement placement);
     /** @brief Protect and prepare the complete suffix before any layer executes; false on pressure. */
     bool prepare(int rows);
-    /** @brief Append the exact projected token rows from the next named layer, in native layout. */
+    /**
+     * @brief Append the exact projected token rows from the next named layer.
+     * @param layer Next authenticated physical layer.
+     * @param keys Exact FP32 K projection bank.
+     * @param values Exact FP32 V projection bank.
+     * @param rotation Original Q16_1 graph basis; null for an unrotated cache.
+     */
     void writeLayer(PhysicalPagePool::FrameLayer layer, std::span<const float> keys,
-        std::span<const float> values);
+        std::span<const float> values, const ActivationRotation *rotation = nullptr);
     /**
      * @brief Non-copyable synchronous borrow cell, constructed empty in graph storage.
      *
@@ -106,7 +114,8 @@ public:
                 throw std::invalid_argument("Grouped pooled attention requires original one-row peer operands");
             reads[row] = PooledKVReadViewLease(*member, layer);
             views[row] = {.native_handle = &*member->native_view_, .rows = member->native_view_->rows(),
-                .heads = member->heads_, .dimension = member->dimension_, .page_tokens = member->block_};
+                .heads = member->heads_, .dimension = member->dimension_, .page_tokens = member->block_,
+                .format = member->format()};
         }
         if (!std::forward<Consumer>(consume)(std::span<const PagedKVReadView>(views))) return false;
         // Invalidate the public opaque handles before releasing the layer pins.
@@ -117,7 +126,7 @@ public:
     /** @brief Committed KV publication work, excluding all attention reads. */
     struct PublicationWork
     {
-        std::size_t projection_bytes = 0; ///< Newly projected K and V bytes copied.
+        std::size_t projection_bytes = 0; ///< Native bytes written for newly projected K and V.
         std::size_t copied_prefix_bytes = 0; ///< Previously committed tail bytes copied on divergence.
         std::size_t fresh_frames = 0; ///< New physical destinations, excluding in-place tail extension.
         std::size_t block_entries = 0; ///< Installed logical entries, excluding retained prefix chunks.
@@ -163,6 +172,8 @@ public:
         int layerCount() const noexcept { return rows() ? pool_->geometry().layers : 0; }
         /** @return Native tokens per packed block of the retained frames. */
         int pageTokens() const noexcept { return rows() ? block_ : 0; }
+        /** @return Original retained native codec, including for RAM-only attachments. */
+        KVStorageFormat format() const noexcept { return format_; }
         /** @return Number of block-granular frames this backing retains (rows rounded up). */
         std::size_t framePages() const noexcept
         {
@@ -183,6 +194,7 @@ public:
         const PhysicalPagePool *pool_;
         PagedKVSnapshotRef producer_;
         int rows_, heads_, dimension_, block_;
+        KVStorageFormat format_;
     };
     /**
      * @brief Retain exactly @p rows of completed whole blocks, excluding all suffix frames.
@@ -232,6 +244,8 @@ public:
     int headDim() const noexcept { return dimension_; }
     /** @return Native tokens per packed block. */
     int pageTokens() const noexcept { return block_; }
+    /** @return Codec fixed by the admitted table; no per-request precision substitution. */
+    KVStorageFormat format() const noexcept { return table_.tableGeometry().format; }
     /** @return Current request identity, or zero for an idle admitted seat. */
     std::uint64_t requestId() const noexcept { return request_; }
     /** @return Stable admitted serving seat identity (not a publication bank). */
@@ -268,7 +282,8 @@ private:
     const std::size_t max_suffix_blocks_;
     std::uint64_t request_ = 0; ///< Zero means no request has custody of this admitted seat.
     const int slot_, heads_, dimension_, block_;
-    const std::size_t row_width_;
+    const std::size_t row_width_; ///< FP32 projection coordinates per operand, not packed bytes.
+    const std::size_t token_stride_; ///< Admitted native K + V bytes for a single physical token.
     AlignedVector<std::byte> write_storage_, borrow_storage_;
     WriteCell *cells_ = nullptr;
     PhysicalPagePool::StagedLayer *borrows_ = nullptr;
@@ -279,9 +294,9 @@ private:
     std::optional<PhysicalPagePool::Grant> private_tail_grant_;
     std::optional<PhysicalPagePool::Grant> fresh_grant_;
     std::optional<CPUFP32PagedKVTable::Update> update_;
-    const CPUFP32KVPage *copied_tail_ = nullptr;
+    const CPUNativeKVPage *copied_tail_ = nullptr;
     bool extended_tail_ = false;
-    std::optional<CPUFP32PagedKVView> native_view_; ///< Exact staged operands, live while the pins remain.
+    std::optional<CPUNativePagedKVView> native_view_; ///< Exact staged operands, live while the pins remain.
     bool borrowed_ = false; ///< A synchronous consumer holds the staged view.
     int position_ = 0, step_rows_ = 0;
     std::size_t writes_ = 0, next_layer_ = 0;

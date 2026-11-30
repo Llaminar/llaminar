@@ -8927,10 +8927,16 @@ add_v2_test(V2_Unit_Q16VNNISafeNormalization
 )
 
 # Test: CPUFlashAttentionKernelT (exact FP32/Q16 attention, causal, GQA, window)
+set(PAGED_Q16_TRACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/paged_kv")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PAGED_Q16_TRACE_ROOT}/attention_q16_v1.txt")
+file(READ "${PAGED_Q16_TRACE_ROOT}/attention_q16_v1.txt" PMA_Q16_ATTENTION_TRACE)
+configure_file("${PAGED_Q16_TRACE_ROOT}/Q16PagedAttentionTraceData.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/Q16PagedAttentionTraceData.h" @ONLY)
 add_executable(v2_test_cpu_flash_attention_kernel_t
     unit/kernels/cpu/attention/Test__CPUFlashAttentionKernelT.cpp
     unit/kernels/cpu/attention/Test__CPUFlashAttentionPaged.cpp
     unit/kernels/cpu/attention/Test__CPUFlashAttentionPagedReplay.cpp
+    unit/kernels/cpu/attention/Test__CPUQ16PagedKVReplay.cpp
     unit/kernels/cpu/attention/Test__CPUFlashAttentionPagedRunner.cpp
     unit/kernels/cpu/attention/Test__CPUFP32PagedKVTable.cpp
     unit/kernels/cpu/attention/Test__PooledAppendReplay.cpp
@@ -8964,6 +8970,13 @@ add_v2_test(V2_Integration_CPUFlashAttentionPagedReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFlashAttentionPagedReplay)
+add_v2_test(V2_Integration_CPUQ16PagedKVReplay
+    COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
+        --gtest_filter=CPUQ16PagedKV.RecordedRingBoundariesReplayAtOneAndThreeSeats
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;KVCache;Q16_1;Attention;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUQ16PagedKVReplay)
 add_v2_test(V2_Integration_CPUFlashAttentionPagedRunner
     COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
         --gtest_filter=CPUFlashAttentionPagedRunner.*
@@ -30227,7 +30240,7 @@ add_v2_test(V2_Integration_GraphFamilyObservationScope
 
 add_v2_test(V2_Integration_PackedCPUServingKVAdmission
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
-        --gtest_filter=Test__MemoryPlanner.PackedCPUServingReplacesTheRingKVLine
+        --gtest_filter=Test__MemoryPlanner.PackedCPUServingReplacesTheRingKVLine:Test__MemoryPlanner.PackedCPUQ16AdmitsOneNativeKVCharge
     LABELS "V2;Integration;ProductionTestPreflight;Memory;Serving;PagedKV;PhysicalMemoryAuthority;DeviceFree;Regression"
     MPI_PROCS 1 NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PackedCPUServingKVAdmission)

@@ -3,6 +3,7 @@
  * @brief PMA-backed preparation, synchronous layer writes and one block-root commit.
  */
 #include "PooledKVBlockForward.h"
+#include "kernels/cpu/attention/CPUQ16PagedKVAppend.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
 #include "kernels/kvcache/KVStorageLayout.h"
 #include "memory/CPUStorageRoot.h"
@@ -49,11 +50,17 @@ PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedK
     DeviceId device, CPUStoragePlacement placement, std::size_t max_suffix_blocks,
     int slot, int heads, int dimension)
     : pool_(pool), table_(table), max_suffix_blocks_(max_suffix_blocks), slot_(slot), heads_(heads), dimension_(dimension), block_(table.tableGeometry().page_tokens),
-      row_width_(nativeRowWidth(heads, dimension))
+      row_width_(nativeRowWidth(heads, dimension)),
+      token_stride_(KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
+          heads, dimension, table.tableGeometry().format, device).pagePayload(1).totalBytes())
 {
     const auto &authority = pool_.admissionAuthority();
     const auto block_bytes = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
-        heads, dimension, "fp32", device).pagePayload(block_).totalBytes();
+        heads, dimension, format(), device).pagePayload(block_).totalBytes();
+    if (format() == KVStorageFormat::Q16_1 &&
+        (dimension > Q16KVBlockLayout::kMaxAttentionHeadDimension ||
+            !Q16KVBlockLayout::forHead(dimension).wholeHeadBlocks()))
+        throw std::invalid_argument("Packed Q16_1 forward requires whole native head blocks within its CPU scratch bound");
     if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || slot_ < 0 ||
         max_suffix_blocks_ > table_.tableGeometry().page_capacity ||
         max_suffix_blocks_ > pool_.geometry().max_pages_per_request ||
@@ -129,7 +136,7 @@ bool PooledKVBlockForward::prepare(int rows)
         }
         if (current_.live()) update_->retainFullPrefix(current_.snapshot, prior_full);
         int remaining = rows;
-        const auto stride = 2 * row_width_ * sizeof(float);
+        const auto stride = token_stride_;
         if (tail)
         {
             const int added = std::min(block_ - prefix_tail, remaining);
@@ -170,12 +177,14 @@ bool PooledKVBlockForward::prepare(int rows)
 }
 
 void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
-    std::span<const float> keys, std::span<const float> values)
+    std::span<const float> keys, std::span<const float> values, const ActivationRotation *rotation)
 {
     if (!update_ || native_view_ || layer.index != next_layer_ || layer.index >= pool_.geometry().layers)
         throw std::logic_error("Pooled block append requires the next named layer");
     if (keys.size() != static_cast<std::size_t>(step_rows_) * row_width_ || values.size() != keys.size())
         throw std::invalid_argument("Pooled block append requires exact live projection rows");
+    if (rotation && (format() != KVStorageFormat::Q16_1 || dimension_ % rotation->block_dim() != 0))
+        throw std::invalid_argument("Packed cache rotation requires supported Q16_1 block geometry");
     std::size_t row = 0;
     for (std::size_t i = 0; i < writes_; ++i)
     {
@@ -187,12 +196,22 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
             write.copyLayerNext(layer, prefix);
             staged_work_.copied_prefix_bytes += prefix.size();
         }
-        for (int j = 0; j < cell.fresh_rows; ++j, ++row)
+        if (format() == KVStorageFormat::Q16_1)
         {
-            write.copyLayerNext(layer, std::as_bytes(keys.subspan(row * row_width_, row_width_)));
-            write.copyLayerNext(layer, std::as_bytes(values.subspan(row * row_width_, row_width_)));
+            const auto width = static_cast<std::size_t>(cell.fresh_rows) * row_width_;
+            appendCPUQ16KVRows(write, layer, keys.subspan(row * row_width_, width),
+                values.subspan(row * row_width_, width), heads_, dimension_, rotation);
+            row += cell.fresh_rows;
         }
-        staged_work_.projection_bytes += 2 * row_width_ * sizeof(float) * cell.fresh_rows;
+        else
+        {
+            for (int j = 0; j < cell.fresh_rows; ++j, ++row)
+            {
+                write.copyLayerNext(layer, std::as_bytes(keys.subspan(row * row_width_, row_width_)));
+                write.copyLayerNext(layer, std::as_bytes(values.subspan(row * row_width_, row_width_)));
+            }
+        }
+        staged_work_.projection_bytes += token_stride_ * cell.fresh_rows;
         borrows_[i] = write.stagedLayer(layer);
     }
     native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
@@ -272,7 +291,7 @@ void PooledKVBlockForward::commit()
     {
         auto committed = cells_[i].plan->commit();
         if (partial && i + 1 == writes_)
-            update_->append(CPUFP32KVPage(std::move(committed), heads_, dimension_));
+            update_->append(CPUNativeKVPage(std::move(committed), heads_, dimension_, format()));
         else
             update_->appendShared(committed.share(), heads_, dimension_);
     }
@@ -326,7 +345,8 @@ void PooledKVBlockForward::advanceCursorEpoch() noexcept
 
 std::optional<PagedKVArchive> PooledKVBlockForward::exportLayer(int layer) const
 {
-    if (layer < 0 || layer >= layerCount() || !current_.live()) return std::nullopt;
+    if (format() != KVStorageFormat::FP32 || layer < 0 || layer >= layerCount() || !current_.live())
+        return std::nullopt;
     return PagedKVArchive::fromView(current_.snapshot.view(
         PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
@@ -346,7 +366,8 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
 {
     if (current_.live() || this == &source || source.update_ ||
         &pool_ != &source.pool_ || &table_ != &source.table_ ||
-        heads_ != source.heads_ || dimension_ != source.dimension_ || rows > source.position_)
+        format() != source.format() || heads_ != source.heads_ ||
+        dimension_ != source.dimension_ || rows > source.position_)
         return false;
     return replaceFrom(source.current_.snapshot, rows, source.current_.ref);
 }
@@ -355,7 +376,7 @@ PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward 
     CPUFP32PagedKVTable::Snapshot snapshot, int rows)
     : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
       producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_),
-      dimension_(owner.dimension_), block_(owner.block_)
+      dimension_(owner.dimension_), block_(owner.block_), format_(owner.format())
 {
 }
 
@@ -387,7 +408,7 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
             const auto slice = PhysicalPagePool::FrameLayer{layer};
             write->copyLayerNext(slice, src.storage(slice).first(stride));
         }
-        backing->append(CPUFP32KVPage(write->commit(), heads_, dimension_));
+        backing->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     auto snapshot = backing->commit();
     auto result = ResidentPrefix(*this, std::move(snapshot), rows);
@@ -398,16 +419,16 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
 
 std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
 {
-    if (!rows() || layer < 0 || layer >= layerCount())
+    if (format() != KVStorageFormat::FP32 || !rows() || layer < 0 || layer >= layerCount())
         return std::nullopt;
-    return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{layer}), block_);
+    return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
 
 bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
 {
     if (current_.live() || rows <= 0 || rows > source.rows() ||
         source.table_ != &table_ || source.pool_ != &pool_ ||
-        source.heads_ != heads_ || source.dimension_ != dimension_)
+        source.format() != format() || source.heads_ != heads_ || source.dimension_ != dimension_)
         return false;
     return replaceFrom(source.snapshot_, rows, source.producer_);
 }
@@ -453,7 +474,7 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
             const auto slice = PhysicalPagePool::FrameLayer{layer};
             write->copyLayerNext(slice, src.storage(slice).first(bytes));
         }
-        replacement->append(CPUFP32KVPage(write->commit(), heads_, dimension_));
+        replacement->append(CPUNativeKVPage(write->commit(), heads_, dimension_, format()));
     }
     // Once the root is complete, authenticate a single receipt for the
     // original all-layer source. A journal refusal retires the unpublished
@@ -475,12 +496,13 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
 bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     std::uint64_t trust_domain, std::uint64_t ancestry, std::optional<std::size_t> max_visible_rows)
 {
-    if (!request_ || current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
+    if (format() != KVStorageFormat::FP32 || !request_ || current_.live() || update_ ||
+        layers.empty() || layers.size() != pool_.geometry().layers)
         return false;
     const auto &first = layers.front().meta();
     if (!first.rows || first.rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         return false;
-    const auto stride = 2 * row_width_ * sizeof(float);
+    const auto stride = token_stride_;
     if (first.rows > std::numeric_limits<std::size_t>::max() / stride)
         return false;
     for (const auto &section : layers)

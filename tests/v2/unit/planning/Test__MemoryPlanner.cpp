@@ -457,8 +457,76 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = 1;
         EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
         cfg.packed_cpu_serving_request->tiers = tiers;
-        cfg.kv_precision = "Q16_1";
+        cfg.kv_precision = "q8_1";
         EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
+    }
+}
+
+/** @test Exact native Q16_1 plan replaces the ring without another KV owner or a disk route. */
+TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    for (const int seats : {1, 3})
+    {
+        SCOPED_TRACE(seats);
+        DevicePlanConfig cfg;
+        cfg.world_rank = 0;
+        cfg.device = cpu;
+        cfg.device_total_bytes = 8ull << 30;
+        cfg.device_free_bytes = cfg.device_total_bytes;
+        cfg.max_seq_len = 1024;
+        cfg.batch_size = seats;
+        cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        cfg.device_compute_units = 4;
+        cfg.kv_precision = "Q16_1";
+        cfg.serving_pool_demand_bytes = 1u << 20;
+        const auto ring = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(ring.fits());
+        EXPECT_FALSE(ring.packedCPUServingKV());
+        EXPECT_GT(ring.devices.at(0).kv_cache_bytes(), 0u);
+
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{{}, {8, 64}};
+        const auto automatic = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(automatic.fits());
+        const auto packed = automatic.packedCPUServingKV();
+        ASSERT_TRUE(packed);
+        const auto *bom = automatic.physicalPlan().find({0, cpu});
+        ASSERT_NE(bom, nullptr);
+        ASSERT_EQ(packed->table_geometry.format, KVStorageFormat::Q16_1);
+        ASSERT_EQ(packed->pool_geometry.layers, 24u);
+        const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
+            profile.n_kv_heads, profile.head_dim, KVStorageFormat::Q16_1, cpu);
+        EXPECT_EQ(packed->pool_geometry.layerBytes(), native.pagePayload(8).totalBytes());
+        EXPECT_EQ(packed->forward_workspaces->seats, static_cast<std::size_t>(seats));
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::ServingResponsePool), *cfg.serving_pool_demand_bytes);
+        EXPECT_FALSE(packed->disk_route);
+
+        auto &tiers = cfg.packed_cpu_serving_request->tiers;
+        tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+        tiers.pool_cap_bytes = packed->total_bytes;
+        const auto capped = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(capped.fits());
+        ASSERT_TRUE(capped.packedCPUServingKV());
+        EXPECT_EQ(capped.packedCPUServingKV()->total_bytes, packed->total_bytes);
+        EXPECT_EQ(capped.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(capped.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+
+        tiers.disk_enabled = true;
+        tiers.disk_cap_bytes = 1u << 20;
+        tiers.disk_journal_membership = 1024;
+        tiers.disk_dir = "/unused-packed-q16-archive-route";
+        EXPECT_THROW({
+            try { (void)MemoryPlanner::plan(profile, {cfg}); }
+            catch (const std::invalid_argument &error)
+            {
+                EXPECT_NE(std::string_view(error.what()).find("Q16_1 KV does not support disk archives"),
+                    std::string_view::npos);
+                throw;
+            }
+        }, std::invalid_argument);
     }
 }
 

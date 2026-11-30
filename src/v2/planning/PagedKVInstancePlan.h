@@ -49,6 +49,7 @@ struct PagedKVInstancePolicy
     std::size_t readers_per_bank = 0; ///< Bounded reader envelope per published bank.
     std::size_t request_records = 0;  ///< Concurrent request record slots.
     std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Present for serving, absent for storage-only users.
+    KVStorageFormat format = KVStorageFormat::FP32; ///< Native codec of every physical layer in the table.
 };
 
 /** @brief Bundled candidate; both geometries are consistent or none exists. */
@@ -100,12 +101,13 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
  * @param context Maximum context rows per seat.
  * @param layers Main-model attention layers.
  * @param heads Local KV heads.
- * @param dimension Head dimension in FP32 elements.
+ * @param dimension Coordinates per head.
+ * @param format Native packed KV encoding, independent of activation precision.
  * @param placement CPU storage placement used for exact component pricing.
  * @return Immutable candidate inputs, or empty if the minimum complete layout cannot fit.
  */
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
-    int seats, int context, int layers, int heads, int dimension,
+    int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

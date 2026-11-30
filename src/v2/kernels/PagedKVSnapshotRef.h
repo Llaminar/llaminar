@@ -15,6 +15,7 @@
  * operation-readable view (or refuses) per execute.
  */
 #pragma once
+#include "kernels/kvcache/KVStorageLayout.h"
 #include <cstdint>
 #include <cstddef>
 
@@ -66,6 +67,7 @@ struct PagedKVReadView
     int heads = 0;       ///< KV heads.
     int dimension = 0;   ///< Head dimension.
     int page_tokens = 0; ///< Native block size.
+    KVStorageFormat format = KVStorageFormat::FP32; ///< Exact native operand codec, not activation precision.
     bool valid() const noexcept { return native_handle != nullptr && rows > 0; }
 };
 } // namespace llaminar2
