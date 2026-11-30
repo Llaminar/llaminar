@@ -85,15 +85,16 @@ namespace
 
     __host__ __device__ __forceinline__ int selectHCDownSplitK(int live_rows, int k_blocks) noexcept
     {
-        int sk = (live_rows <= 128) ? 12 : 6;
+        (void)live_rows;
+        int sk = 6;
         if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
         return sk;
     }
 
-    __host__ __device__ __forceinline__ int selectRouterSplitK(int live_rows, int k_tiles) noexcept
+    __host__ __device__ __forceinline__ int selectRouterSplitK(int live_rows, int k_tiles, bool q8_short = false) noexcept
     {
         int sk = 3;
-        if (live_rows <= 128) sk = 7;
+        if (live_rows <= 128) sk = q8_short ? 4 : 7;
         else if (live_rows <= 256) sk = 5;
         if (sk > k_tiles) sk = (k_tiles > 0) ? k_tiles : 1;
         return sk;
@@ -113,6 +114,15 @@ namespace
             return (live_rows + 31) >> 5;
         else
             return (live_rows + 63) >> 6;
+    }
+
+    template <bool ShortChunk>
+    __host__ __device__ __forceinline__ int q8NTiles(int n_cols) noexcept
+    {
+        if constexpr (ShortChunk)
+            return (n_cols + 31) >> 5;
+        else
+            return (n_cols + 63) >> 6;
     }
 
     /** @brief Promote a wave-uniform 64-bit device pointer into SGPRs via split 32-bit readfirstlane. */
@@ -311,11 +321,11 @@ namespace
         } q8; // 19,584 B (native alignas(16) int4/float4 -> ds_read_b128, zero bank conflicts -> 3 CTAs/CU!)
         struct
         {
-            alignas(16) int4 sA[2][2][8][9];   // 4,608 B
-            alignas(16) int4 sB[2][2][8][17];  // 8,704 B
-            alignas(16) float sAs[2][2][32];   // 512 B
-            alignas(16) float sBs[2][2][64];   // 1,024 B
-        } q8_32; // 14,848 B (32x64 K-parallel BPT=2 tile for M<=128)
+            alignas(16) int4 sA[2][4][8][9];   // 9,216 B
+            alignas(16) int4 sB[2][4][8][9];   // 9,216 B
+            alignas(16) float sAs[2][4][32];   // 1,024 B
+            alignas(16) float sBs[2][4][32];   // 1,024 B
+        } q8_32; // 20,480 B (32x32 K-parallel BPT=4 tile for M<=128)
         struct
         {
             struct PRBank {
@@ -812,10 +822,13 @@ namespace
     /**
      * @brief Persistent 32x64 K-parallel (BPT=2) Q8_0 GEMM for short chunks (M <= 128).
      *
-     * Half-CTA 0 accumulates even K-blocks (s=0) and Half-CTA 1 accumulates odd K-blocks (s=1),
-     * preserving full 4x4 outer-product intensity and deterministic fixed arithmetic order.
+     * @brief Persistent 32x32 K-parallel (BPT=4) Q8_0 GEMM for short chunks (M <= 128).
+     *
+     * Four quarter-CTAs accumulate 4 consecutive K-blocks in parallel with full 4x4
+     * outer-product intensity and 100% 256-thread load utilization, preserving
+     * deterministic fixed arithmetic order `(acc + r1) + (r2 + r3)`.
      */
-    __device__ __forceinline__ void phaseQ8Gemm32x64K2(
+    __device__ __forceinline__ void phaseQ8Gemm32x32K4(
         PrefillHCFFNShared &smem,
         const int8_t *__restrict__ A,
         const float *__restrict__ As,
@@ -825,7 +838,7 @@ namespace
         int tile_begin, int tile_end,
         int total_m_stride)
     {
-        constexpr int BM = 32, BN = 64, BPT = 2;
+        constexpr int BM = 32, BN = 32, BPT = 4;
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
         const int mTiles = __builtin_amdgcn_readfirstlane((M + BM - 1) >> 5);
 
@@ -850,12 +863,12 @@ namespace
             uint32_t sc = 0u;
             auto issue = [&](int blkBase) __attribute__((always_inline)) {
                 const int t = freshTid();
-                const bool kFull = (blkBase + 1 < b1);
-                if (t < 64)
+                const bool kFull = (blkBase + 3 < b1);
+                if (t < 128)
                 {
-                    const int bp_st = t & 1;
-                    const int idx32 = t >> 1;
-                    const int gb = blkBase + bp_st;
+                    const int bp = t & 3;
+                    const int idx32 = t >> 2;
+                    const int gb = blkBase + bp;
                     const int gm = m0 + idx32;
                     if ((kFull || gb < b1) && (mFull || gm < M))
                     {
@@ -868,13 +881,13 @@ namespace
                         v0 = make_uint4(0u, 0u, 0u, 0u); v1 = make_uint4(0u, 0u, 0u, 0u); sc = 0u;
                     }
                 }
-                else if (t >= 128)
+                else
                 {
                     const int lw = t - 128;
-                    const int bp_st = lw >> 6;
-                    const int idx64 = lw & 63;
-                    const int gb = blkBase + bp_st;
-                    const int gn = n0 + idx64;
+                    const int bp = lw >> 5;
+                    const int idx32 = lw & 31;
+                    const int gb = blkBase + bp;
+                    const int gn = n0 + idx32;
                     if ((kFull || gb < b1) && (nFull || gn < N))
                     {
                         const unsigned lin = static_cast<unsigned>(gb) * static_cast<unsigned>(N) + static_cast<unsigned>(gn);
@@ -889,11 +902,11 @@ namespace
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
                 const int t = freshTid();
-                if (t < 64)
+                if (t < 128)
                 {
-                    const int bp_st = t & 1;
-                    const int idx32 = t >> 1;
-                    auto *sA32 = reinterpret_cast<int32_t (*)[36]>(smem.q8_32.sA[buf][bp_st]);
+                    const int bp = t & 3;
+                    const int idx32 = t >> 2;
+                    auto *sA32 = reinterpret_cast<int32_t (*)[36]>(smem.q8_32.sA[buf][bp]);
                     sA32[0][idx32] = static_cast<int32_t>(v0.x);
                     sA32[1][idx32] = static_cast<int32_t>(v0.y);
                     sA32[2][idx32] = static_cast<int32_t>(v0.z);
@@ -902,23 +915,23 @@ namespace
                     sA32[5][idx32] = static_cast<int32_t>(v1.y);
                     sA32[6][idx32] = static_cast<int32_t>(v1.z);
                     sA32[7][idx32] = static_cast<int32_t>(v1.w);
-                    smem.q8_32.sAs[buf][bp_st][idx32] = __uint_as_float(sc);
+                    smem.q8_32.sAs[buf][bp][idx32] = __uint_as_float(sc);
                 }
-                else if (t >= 128)
+                else
                 {
                     const int lw = t - 128;
-                    const int bp_st = lw >> 6;
-                    const int idx64 = lw & 63;
-                    auto *sB32 = reinterpret_cast<int32_t (*)[68]>(smem.q8_32.sB[buf][bp_st]);
-                    sB32[0][idx64] = static_cast<int32_t>(v0.x);
-                    sB32[1][idx64] = static_cast<int32_t>(v0.y);
-                    sB32[2][idx64] = static_cast<int32_t>(v0.z);
-                    sB32[3][idx64] = static_cast<int32_t>(v0.w);
-                    sB32[4][idx64] = static_cast<int32_t>(v1.x);
-                    sB32[5][idx64] = static_cast<int32_t>(v1.y);
-                    sB32[6][idx64] = static_cast<int32_t>(v1.z);
-                    sB32[7][idx64] = static_cast<int32_t>(v1.w);
-                    smem.q8_32.sBs[buf][bp_st][idx64] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc)));
+                    const int bp = lw >> 5;
+                    const int idx32 = lw & 31;
+                    auto *sB32 = reinterpret_cast<int32_t (*)[36]>(smem.q8_32.sB[buf][bp]);
+                    sB32[0][idx32] = static_cast<int32_t>(v0.x);
+                    sB32[1][idx32] = static_cast<int32_t>(v0.y);
+                    sB32[2][idx32] = static_cast<int32_t>(v0.z);
+                    sB32[3][idx32] = static_cast<int32_t>(v0.w);
+                    sB32[4][idx32] = static_cast<int32_t>(v1.x);
+                    sB32[5][idx32] = static_cast<int32_t>(v1.y);
+                    sB32[6][idx32] = static_cast<int32_t>(v1.z);
+                    sB32[7][idx32] = static_cast<int32_t>(v1.w);
+                    smem.q8_32.sBs[buf][bp][idx32] = __half2float(__ushort_as_half(static_cast<uint16_t>(sc)));
                 }
             };
 
@@ -934,9 +947,9 @@ namespace
                 const bool hasNext = (blk + BPT < b1);
                 if (hasNext) issue(blk + BPT);
                 const int tc = freshTid();
-                const int ks = tc >> 7;
+                const int ks = tc >> 6;
                 const int mr4 = tc & 7;
-                const int nc4 = (tc >> 3) & 15;
+                const int nc4 = (tc >> 3) & 7;
                 if (blk + ks < b1)
                 {
                     int32_t d[4][4];
@@ -969,16 +982,16 @@ namespace
             }
 
             __syncthreads();
-            auto *sRed = reinterpret_cast<float (*)[64]>(&smem.q8_32);
+            auto *sRed = reinterpret_cast<float (*)[32][32]>(&smem.q8_32);
             const int te = freshTid();
-            const int ks_out = te >> 7;
+            const int ks_out = te >> 6;
             const int mr_loc = (te & 7) * 4;
-            const int nc_loc = ((te >> 3) & 15) * 4;
-            if (ks_out == 1)
+            const int nc_loc = ((te >> 3) & 7) * 4;
+            if (ks_out > 0)
             {
                 #pragma unroll
                 for (int i = 0; i < 4; ++i)
-                    *reinterpret_cast<float4 *>(&sRed[mr_loc + i][nc_loc]) =
+                    *reinterpret_cast<float4 *>(&sRed[ks_out - 1][mr_loc + i][nc_loc]) =
                         make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
             }
             __syncthreads();
@@ -990,11 +1003,13 @@ namespace
                     const int gm = m0 + mr_loc + i;
                     if (mFull || gm < M)
                     {
-                        const float4 r1 = *reinterpret_cast<const float4 *>(&sRed[mr_loc + i][nc_loc]);
-                        const float o0 = acc[i][0] + r1.x;
-                        const float o1 = acc[i][1] + r1.y;
-                        const float o2 = acc[i][2] + r1.z;
-                        const float o3 = acc[i][3] + r1.w;
+                        const float4 r1 = *reinterpret_cast<const float4 *>(&sRed[0][mr_loc + i][nc_loc]);
+                        const float4 r2 = *reinterpret_cast<const float4 *>(&sRed[1][mr_loc + i][nc_loc]);
+                        const float4 r3 = *reinterpret_cast<const float4 *>(&sRed[2][mr_loc + i][nc_loc]);
+                        const float o0 = (acc[i][0] + r1.x) + (r2.x + r3.x);
+                        const float o1 = (acc[i][1] + r1.y) + (r2.y + r3.y);
+                        const float o2 = (acc[i][2] + r1.z) + (r2.z + r3.z);
+                        const float o3 = (acc[i][3] + r1.w) + (r2.w + r3.w);
                         const int gn = n0 + nc_loc;
                         float *row_dst = C + (static_cast<std::size_t>(sk_id) * total_m_stride + gm) * N;
                         if (nFull || gn + 3 < N)
@@ -1025,7 +1040,7 @@ namespace
         int total_m_stride)
     {
         if constexpr (ShortChunk)
-            phaseQ8Gemm32x64K2(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
+            phaseQ8Gemm32x32K4(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
         else
             phaseQ8Gemm64x64(smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
     }
@@ -1093,7 +1108,7 @@ namespace
                 return;
             }
         }
-        const int totalTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(M) * ((N + 63) >> 6) * SK);
+        const int totalTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(M) * q8NTiles<ShortChunk>(N) * SK);
         phaseQ8GemmDispatch<ShortChunk>(smem, A, As, W, C, M, N, K, SK, 0, totalTiles, total_m_stride);
     }
 
@@ -4385,16 +4400,16 @@ namespace
                 ct[ztid] = 0;
         }
 
-        // Phase 4a: Router Split-K GEMM (Q8_0 v_dot4 via phaseQ8Gemm64x64; FP16 v_dot2; FP32/BF16 BK=16)
+        // Phase 4a: Router Split-K GEMM (Q8_0 v_dot4 via phaseQ8Gemm64x64/32x32K4; FP16 v_dot2; FP32/BF16 BK=16)
         {
             const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
             const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
                 ? (inv.hidden / 32) : (inv.hidden / 16);
-            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles);
+            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
             if (rt_is_q8)
             {
                 const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
-                const int nTiles = __builtin_amdgcn_readfirstlane((inv.num_experts + 63) >> 6);
+                const int nTiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.num_experts));
                 const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
                 phaseQ8GemmDispatch<ShortChunk>(
                     smem,
@@ -4420,7 +4435,7 @@ namespace
             const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
             const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
                 ? (inv.hidden / 32) : (inv.hidden / 16);
-            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles);
+            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
             phase4bRouterTopKCount(
                 inv, smem, live_rows, router_sk,
                 reinterpret_cast<const float *>(sp(kOffRouterPartials)),
@@ -4450,7 +4465,7 @@ namespace
             const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
             if constexpr (!GeneralCodebooks)
             {
-                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows) * ((inv.shared_intermediate + 63) >> 6) * sh_sk);
+                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk);
                 #pragma unroll 1
                 for (int pass = 0; pass < 2; ++pass)
                 {
