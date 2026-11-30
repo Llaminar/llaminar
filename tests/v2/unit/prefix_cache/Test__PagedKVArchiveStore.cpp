@@ -45,7 +45,7 @@ struct ArchiveFixture
         const auto device = DeviceId::cpu();
         const PhysicalPagePoolGeometry pool_geometry{4,
             static_cast<std::size_t>(8) * 2 * 2 * 8 * sizeof(float), 2, 4};
-        const CPUFP32PagedKVTableGeometry table_geometry{2, 4, 4, 8, 32, 8};
+        const CPUFP32PagedKVTableGeometry table_geometry{2, 4, 4, 8, 32};
         const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
         PhysicalMemoryPlanBuilder plan;
@@ -441,6 +441,43 @@ TEST(PagedKVArchiveStore, ReplacementGenerationsCoexistUntilRetired)
     EXPECT_FALSE(store.quota().contains({k1->generation, k1->namespace_id,
         k1->digest, k1->bytes}));
     EXPECT_TRUE(store.get(*k2, &refusal).has_value()) << refusal;
+}
+
+/** @test Teardown retires each owned extent once and keeps only a failed unlink charged. */
+TEST(PagedKVArchiveStore, RetireAllVisitsEveryExtentAcrossLedgerCompaction)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    ASSERT_TRUE(route.valid);
+    PagedKVArchiveStore store(route);
+    ArchiveFixture fx;
+    const auto archive = makeArchive(fx);
+    const auto first = store.put(archive, 1, 7);
+    const auto middle = store.put(archive, 2, 7);
+    const auto last = store.put(archive, 3, 7);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(middle);
+    ASSERT_TRUE(last);
+    const auto path = [&](const PagedKVArchiveExtentKey &key) {
+        return dir.path + "/" + prefixHashHex(key.digest) + ".7." + std::to_string(key.generation);
+    };
+    // A directory at the middle identity is not an extent this store can
+    // remove. The unrelated successful entries must still retire exactly once.
+    ASSERT_TRUE(std::filesystem::remove(path(*middle)));
+    ASSERT_TRUE(std::filesystem::create_directory(path(*middle)));
+    EXPECT_EQ(store.retireAll(), 2u);
+    EXPECT_FALSE(std::filesystem::exists(path(*first)));
+    EXPECT_FALSE(std::filesystem::exists(path(*last)));
+    EXPECT_TRUE(std::filesystem::is_directory(path(*middle)));
+    EXPECT_EQ(store.quota().count(), 1u);
+    EXPECT_EQ(store.quota().bytesAdmitted(), middle->bytes);
+    EXPECT_FALSE(store.retire(*first));
+    EXPECT_FALSE(store.retire(*last));
+
+    ASSERT_TRUE(std::filesystem::remove(path(*middle)));
+    EXPECT_EQ(store.retireAll(), 1u);
+    EXPECT_EQ(store.quota().bytesAdmitted(), 0u);
+    EXPECT_EQ(store.retireAll(), 0u);
 }
 
 /** @test Disabled tier: an off route admits nothing and refuses clearly. */

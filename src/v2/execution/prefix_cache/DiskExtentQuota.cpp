@@ -44,13 +44,16 @@ bool DiskExtentQuota::retire(DiskExtentKey extent)
     for (std::size_t i = 0; i < count_; ++i)
     {
         if (entries_[i] != extent) continue;
-        // Swap-remove: identity-exact retirement returns bytes exactly once.
-        entries_[i] = entries_[count_ - 1];
-        --count_;
-        reserved_ -= extent.bytes;
+        retireAt(i);
         return true;
     }
     return false;
+}
+
+void DiskExtentQuota::retireAt(std::size_t index) noexcept
+{
+    reserved_ -= entries_[index].bytes;
+    entries_[index] = entries_[--count_];
 }
 
 bool DiskExtentQuota::contains(DiskExtentKey extent) const

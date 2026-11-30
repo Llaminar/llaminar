@@ -133,7 +133,10 @@ public:
     const std::string &directory() const noexcept { return directory_; }
 
 private:
+    /** @brief Encode the exact admitted extent identity as an engine-owned filename. */
     std::string pathFor(const PagedKVArchiveExtentKey &key) const;
+    /** @brief Unlink an admitted extent without removing a directory or granting unproven absence. */
+    bool removeExtentFile(const PagedKVArchiveExtentKey &key) const;
     DiskExtentQuota quota_;
     std::string directory_;
 };

@@ -311,43 +311,23 @@ bool PagedKVArchiveStore::retire(const PagedKVArchiveExtentKey &key)
 {
     if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes}))
         return false;
+    if (!removeExtentFile(key)) return false;
+    return quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes});
+}
+
+bool PagedKVArchiveStore::removeExtentFile(const PagedKVArchiveExtentKey &key) const
+{
     const auto path = pathFor(key);
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-    {
-        if (ec)
-        {
-            // R55 (finding 5): a filesystem STATUS ERROR is NOT proof of
-            // absence — the extent may still exist and its admission stays
-            // (retire reports failure, no mutation, the owner keeps it).
-            return false;
-        }
-        // H2: an admitted-but-missing extent has NO storage to hold the
-        // admission; the defined healing is to release the quota and report
-        // success (the extent is gone, its charge must not stick until
-        // restart). A second retire then no-ops on the withdrawn identity.
-        quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes});
-        return true;
-    }
-    const auto removed = std::filesystem::remove(path, ec);
-    if (ec || !removed) return false;
-    quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes});
-    return true;
+    // ENOENT is the defined missing-file healing. Unlike fs::remove, unlink
+    // cannot mistake a directory substituted at this path for an extent.
+    return ::unlink(path.c_str()) == 0 || errno == ENOENT;
 }
 
 std::size_t PagedKVArchiveStore::retireAll()
 {
-    // R55 (finding 5): the instance teardown retires EVERY admitted extent
-    // (file + quota together) so a clean exit leaves no ledger-less physical
-    // usage; retire failures stay admitted (the store outlives with the
-    // ledger bound — never silently dropped bytes).
-    std::size_t retired = 0;
-    quota_.forEachAdmitted([&](const DiskExtentKey &key) {
-        PagedKVArchiveExtentKey ek{key.generation, key.namespace_id,
-            key.digest, key.bytes};
-        if (retire(ek)) ++retired;
+    return quota_.retireProvenExtents([&](const DiskExtentKey &key) {
+        return removeExtentFile({key.generation, key.namespace_id, key.digest, key.bytes});
     });
-    return retired;
 }
 
 std::size_t PagedKVArchiveStore::cleanOrphanedTemps() const

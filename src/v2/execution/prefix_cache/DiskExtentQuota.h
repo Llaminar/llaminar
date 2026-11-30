@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace llaminar2
@@ -63,13 +64,27 @@ public:
     bool contains(DiskExtentKey extent) const;
     /** @return Admitted extent count. */
     std::size_t count() const noexcept { return count_; }
-    /** @brief R55 (finding 5): bounded iteration over the ADMITTED extents —
-     * the single ledger authority (reconcile at construction, teardown
-     * retire-all). @param fn Called once per admitted entry. */
-    template <class Fn> void forEachAdmitted(Fn &&fn) const
+    /**
+     * @brief Retire every original extent whose backing owner confirms removal.
+     * @param removeBacking Called once per original extent without mutating this ledger.
+     * @return Count whose bytes were proven absent and returned.
+     *
+     * Walk backwards so swap-removal moves only entries already examined.
+     * Failed extents retain exact custody and are eligible for a later retry.
+     */
+    template <class RemoveBacking> std::size_t retireProvenExtents(RemoveBacking &&removeBacking)
     {
-        for (std::size_t i = 0; i < count_; ++i)
-            fn(entries_[i]);
+        std::size_t retired = 0;
+        for (std::size_t i = count_; i != 0;)
+        {
+            --i;
+            if (removeBacking(std::as_const(entries_[i])))
+            {
+                retireAt(i);
+                ++retired;
+            }
+        }
+        return retired;
     }
     /** @return Total admitted bytes. */
     std::size_t bytesAdmitted() const noexcept { return reserved_; }
@@ -77,6 +92,8 @@ public:
      * private bound is never inferred from the journal size). */
     std::size_t byteCapacity() const noexcept { return quota_; }
 private:
+    /** @brief Swap-remove one already authenticated ledger position, returning its exact charge. */
+    void retireAt(std::size_t index) noexcept;
     std::size_t quota_;
     std::size_t reserved_ = 0;
     std::size_t count_ = 0;
