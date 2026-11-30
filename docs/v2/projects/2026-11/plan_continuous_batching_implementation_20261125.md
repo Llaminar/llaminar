@@ -102,8 +102,11 @@ VRAM cap as the entire live KV pool cap. Owner decision (2026-11-30, design
 §4.3): the existing `--prefix-cache*` controls all stay, and pool mode never
 selects the ring or packed route. The new pool-mode, pool-cap, host-tier,
 disk boolean and disk-journal controls are dropped. The remaining
-`--paged-kv-*` disk pair, the retention ceiling, optional response leases and a
-tiered `--prefix-cache-storage` are still under owner discussion.
+`--paged-kv-*` disk pair, the retention ceiling and optional response leases are
+still under owner discussion. `--prefix-cache-storage` takes
+`device|ram|disk|tiered` (default `tiered`) with the design §4.3 per-platform
+meaning. `disabled` is not accepted, and an unsupported combination refuses at
+startup.
 These implementation details do not reopen the selected architectural direction.
 
 The pressure guarantee is precise: admitted physical ownership is never

@@ -273,8 +273,23 @@ YAML keys removed too: `--paged-kv-pool-mode`, `--paged-kv-pool-cap-mb`,
 budgets represent the pool bound, and the engine derives disk-journal
 membership. Still under owner discussion: whether `--paged-kv-disk-cap-mb` and
 `--paged-kv-disk-dir` give way to the existing prefix-cache disk budget and
-directory, `--paged-kv-retention-ceiling`, an optional `--serving-response-leases`,
-and whether `--prefix-cache-storage` becomes an ordered tier list.
+directory, `--paged-kv-retention-ceiling` and an optional `--serving-response-leases`.
+
+`--prefix-cache-storage` (owner decision) takes `device`, `ram`, `disk` or
+`tiered`, with `tiered` as the default. On/off belongs to `--prefix-cache` and
+`--no-prefix-cache`, so `disabled` is not an accepted value; passing it is
+refused with a pointer to `--no-prefix-cache`.
+
+| Value | Discrete GPU | Unified memory | CPU |
+|---|---|---|---|
+| `device` | GPU only | GPU only | RAM only |
+| `ram` | GPU + RAM | same as `device` | RAM only |
+| `disk` | GPU + disk | GPU + disk | RAM + disk |
+| `tiered` | GPU + RAM + disk | same as `disk` | RAM + disk |
+
+A combination that a route cannot provide yet refuses at startup with a precise
+diagnostic. It never silently disables the cache or substitutes another tier
+set.
 
 Disk enablement validates the configured location, ownership, finite quota and
 admitted persistence route before readiness. Never silently substitute a system,
