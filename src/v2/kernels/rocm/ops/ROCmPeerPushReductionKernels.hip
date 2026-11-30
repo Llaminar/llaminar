@@ -787,24 +787,48 @@ namespace llaminar2
             Half8Bits u;
         };
 
-        /// 256 threads x 8 halfs x 2 = 4096 halfs (8 KB/shard) -> 16B PCIe bursts.
-        constexpr std::size_t kStreamingShardMult = 2u;
+        /// 256 threads x 8 halfs x 1 = 2048 halfs (4 KB/shard) -> 16B PCIe bursts with high CU parallelism.
+        constexpr std::size_t kStreamingShardMult = 1u;
         constexpr std::size_t kStreamingShardElems = PeerPushLayout::threads * 8u * kStreamingShardMult;
-        /// Fits 2 slots x 2 phases (RS+AG) x P x B x 4096 halfs <= 4 * P * bank_elements (B <= 64 for 256K).
-        constexpr std::size_t kStreamingMaxBlocks = 40u;
+        /// Fits 2 slots x 2 phases (RS+AG) x (P-1) remote peers x B x 2048 halfs <= 4 * P * bank_elements.
+        /// For P=4, bank_elements=256K -> max_blocks_by_inbox = 170; B=80 saturates PCIe Gen4 on 60+ CUs.
+        constexpr std::size_t kStreamingMaxBlocks = 80u;
         /// Below 32K elements (e.g. decode M=1..8), single-barrier AllToAll PeerPush has lower latency.
         constexpr std::size_t kStreamingMinElements = 32768u;
+
+        __device__ __forceinline__ Half8Pack convertFloat8ToHalf8(const float *p) noexcept
+        {
+            const Vector f0 = loadVector(p);
+            const Vector f1 = loadVector(p + 4u);
+            Half8Pack h;
+            h.h[0] = __float2half(f0[0]); h.h[1] = __float2half(f0[1]);
+            h.h[2] = __float2half(f0[2]); h.h[3] = __float2half(f0[3]);
+            h.h[4] = __float2half(f1[0]); h.h[5] = __float2half(f1[1]);
+            h.h[6] = __float2half(f1[2]); h.h[7] = __float2half(f1[3]);
+            return h;
+        }
+
+        __device__ __forceinline__ void storeHalf8AsFloat8(float *p, const Half8Pack &v) noexcept
+        {
+            storeVector(p, Vector{
+                __half2float(v.h[0]), __half2float(v.h[1]),
+                __half2float(v.h[2]), __half2float(v.h[3])});
+            storeVector(p + 4u, Vector{
+                __half2float(v.h[4]), __half2float(v.h[5]),
+                __half2float(v.h[6]), __half2float(v.h[7])});
+        }
 
         /**
          * @brief Streaming P2P direct-store ReduceScatter + AllGather FP32->FP16->FP32 allreduce.
          *
          * Works for any participant count P >= 2 and any element count > 0 while reusing
          * the existing PMA-owned PeerPushResources uncached inbox and per-peer cache-line
-         * flags (offsets +1 enter/exit, +2 RS, +3 AG; each peer exclusively owns its own
-         * source/block cache line so zero false sharing or aliasing with small PeerPush
-         * offset +0 can occur). Reduces every shard in exact ascending rank order 0..P-1
-         * using __hadd, matching peerPushFP32ViaFP16Kernel bit-for-bit while halving
-         * PCIe traffic from (P-1)*S to 2*(P-1)/P*S (1.5*S on 4 GPUs) with 16B bursts.
+         * flags (offsets +1 enter/exit, +2 RS, +3 AG, +4 last_small_ep). Packs only the
+         * (P - 1) remote peer shards contiguously across blocks (`bid`-major per peer)
+         * so all active CTAs stream contiguous 16B PCIe bursts via global stores, overlaps
+         * own-shard FP32->FP16 conversion with peer RS arrival, and defers own-shard FP32
+         * output write into the AG wait. Reduces every shard in exact ascending rank order
+         * 0..P-1 using __hadd, matching peerPushFP32ViaFP16Kernel bit-for-bit.
          */
         __global__ __launch_bounds__(PeerPushLayout::threads)
         void peerPushStreamingRSAGFP32ViaFP16Kernel(PeerPushBinding binding,
@@ -843,16 +867,12 @@ namespace llaminar2
                 __builtin_trap();
             }
 
-            __shared__ float *cached_inboxes[kCachedPeerLimit];
-            __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
-            __syncthreads();
+            bool aborted = false;
 
             // Entry handshake: skipped when this block already completed exit_ep on its previous
             // streaming call and block 0's small-PeerPush epoch has not advanced since then
             // (all peers retired Phase 4 before releasing exit_ep, so every inbox is quiescent).
-            bool aborted = false;
             const bool need_enter_handshake = (prev_exit_ep == 0u) || (small_ep != last_small_ep);
             if (need_enter_handshake)
             {
@@ -864,7 +884,7 @@ namespace llaminar2
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                 {
                     if (peer != r)
-                        __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + own_line + 1u,
+                        __hip_atomic_store(binding.endpoints[peer].flags + own_line + 1u,
                             enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
@@ -883,7 +903,12 @@ namespace llaminar2
             }
 
             __half *own_in = reinterpret_cast<__half *>(own.inbox);
-            const std::size_t slot_block_halfs = 2u * std::size_t(P) * kStreamingShardElems;
+            const std::size_t pm1 = static_cast<std::size_t>(P - 1);
+            const std::size_t blk_stride = static_cast<std::size_t>(gridDim.x);
+            auto inboxOff = [&](std::size_t slot, std::size_t phase, int peer_slot) noexcept -> std::size_t {
+                return ((slot * 2u + phase) * pm1 + static_cast<std::size_t>(peer_slot)) * blk_stride * kStreamingShardElems
+                       + bid * kStreamingShardElems;
+            };
             std::size_t n_iters = 0u;
 
             for (std::size_t tile = bid; tile < total_tiles; tile += gridDim.x, ++n_iters)
@@ -891,8 +916,8 @@ namespace llaminar2
                 const std::uint64_t rs_ep = base_rs + n_iters + 1u;
                 const std::uint64_t ag_ep = base_ag + n_iters + 1u;
                 const std::size_t slot = n_iters & 1u;
-                const std::size_t blk_base = (slot * gridDim.x + bid) * slot_block_halfs;
                 const std::size_t tile_off = tile * tile_elems;
+                const bool tile_full = (tile_off + tile_elems <= live_elements);
 
                 // Before reusing slot (n_iters - 2) & 1, wait until every peer has published
                 // RS of iteration (n_iters - 1), which strictly follows that peer's Phase 4
@@ -914,43 +939,42 @@ namespace llaminar2
                     if (blockJoinAbort(aborted, P, shared_aborted)) return;
                 }
 
-                // Phase 1 (ReduceScatter push): convert FP32->FP16 and push (P-1)/P shards via 16B bursts.
-                Half8Pack own_s[kStreamingShardMult];
-                for (int s = 0; s < P; ++s)
+                // Phase 1 (ReduceScatter push): push all (P-1) remote shards first via contiguous 16B
+                // global stores, release RS flags immediately, and overlap own-shard conversion with wait.
+                for (int s = 1; s < P; ++s)
                 {
                     const int dst = (r + s < P) ? (r + s) : (r + s - P);
-                    __half *dst_inbox = (dst == r)
-                        ? nullptr
-                        : reinterpret_cast<__half *>(peerInboxPtr(binding.endpoints, cached_inboxes, dst));
-                    #pragma unroll
-                    for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
+                    const int r_slot = (r < dst) ? r : (r - 1);
+                    __half *dst_ptr = reinterpret_cast<__half *>(binding.endpoints[dst].inbox) + inboxOff(slot, 0u, r_slot);
+                    if (tile_full)
                     {
-                        const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
-                        const std::size_t off = tile_off + std::size_t(dst) * kStreamingShardElems + e_in_shard;
-                        Half8Pack h{};
-                        if (off + 7u < live_elements)
+                        #pragma unroll
+                        for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
                         {
-                            const Vector f0 = loadVector(input + off);
-                            const Vector f1 = loadVector(input + off + 4u);
-                            h.h[0] = __float2half(f0[0]); h.h[1] = __float2half(f0[1]);
-                            h.h[2] = __float2half(f0[2]); h.h[3] = __float2half(f0[3]);
-                            h.h[4] = __float2half(f1[0]); h.h[5] = __float2half(f1[1]);
-                            h.h[6] = __float2half(f1[2]); h.h[7] = __float2half(f1[3]);
+                            const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                            const std::size_t off = tile_off + std::size_t(dst) * kStreamingShardElems + e_in_shard;
+                            *reinterpret_cast<Half8Bits *>(dst_ptr + e_in_shard) = convertFloat8ToHalf8(input + off).u;
                         }
-                        else if (off < live_elements)
+                    }
+                    else
+                    {
+                        #pragma unroll
+                        for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
                         {
-                            #pragma unroll
-                            for (std::size_t c = 0u; c < 8u; ++c)
-                                h.h[c] = (off + c < live_elements) ? __float2half(input[off + c]) : __float2half(0.0f);
-                        }
-                        if (dst == r)
-                        {
-                            own_s[m] = h;
-                        }
-                        else if (off < live_elements)
-                        {
-                            *reinterpret_cast<Half8Bits *>(
-                                dst_inbox + blk_base + std::size_t(r) * kStreamingShardElems + e_in_shard) = h.u;
+                            const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                            const std::size_t off = tile_off + std::size_t(dst) * kStreamingShardElems + e_in_shard;
+                            if (off + 7u < live_elements)
+                            {
+                                *reinterpret_cast<Half8Bits *>(dst_ptr + e_in_shard) = convertFloat8ToHalf8(input + off).u;
+                            }
+                            else if (off < live_elements)
+                            {
+                                Half8Pack h{};
+                                #pragma unroll
+                                for (std::size_t c = 0u; c < 8u; ++c)
+                                    h.h[c] = (off + c < live_elements) ? __float2half(input[off + c]) : __float2half(0.0f);
+                                *reinterpret_cast<Half8Bits *>(dst_ptr + e_in_shard) = h.u;
+                            }
                         }
                     }
                 }
@@ -958,9 +982,34 @@ namespace llaminar2
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                 {
                     if (peer != r)
-                        __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + own_line + 2u,
+                        __hip_atomic_store(binding.endpoints[peer].flags + own_line + 2u,
                             rs_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
+
+                // Overlap own-shard FP32->FP16 load with peer RS arrival!
+                Half8Pack own_s[kStreamingShardMult];
+                #pragma unroll
+                for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
+                {
+                    const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                    const std::size_t off = tile_off + std::size_t(r) * kStreamingShardElems + e_in_shard;
+                    if (tile_full || off + 7u < live_elements)
+                    {
+                        own_s[m] = convertFloat8ToHalf8(input + off);
+                    }
+                    else
+                    {
+                        Half8Pack h{};
+                        if (off < live_elements)
+                        {
+                            #pragma unroll
+                            for (std::size_t c = 0u; c < 8u; ++c)
+                                h.h[c] = (off + c < live_elements) ? __float2half(input[off + c]) : __float2half(0.0f);
+                        }
+                        own_s[m] = h;
+                    }
+                }
+
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                 {
                     if (peer != r)
@@ -975,19 +1024,21 @@ namespace llaminar2
                 }
                 if (blockJoinAbort(aborted, P, shared_aborted)) return;
 
-                // Phase 2 & 3 (Rank-ordered FP16 reduce + AllGather push + own FP32 write).
+                // Phase 2 & 3 (Rank-ordered FP16 reduce + AllGather push; defer own FP32 write into AG wait).
+                Half8Pack reduced_s[kStreamingShardMult];
                 #pragma unroll
                 for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
                 {
                     const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
                     const std::size_t off = tile_off + std::size_t(r) * kStreamingShardElems + e_in_shard;
-                    if (off < live_elements)
+                    if (tile_full || off < live_elements)
                     {
                         auto loadRS = [&](int p) -> Half8Pack {
                             if (p == r) return own_s[m];
+                            const int p_slot = (p < r) ? p : (p - 1);
                             Half8Pack v;
                             v.u = *reinterpret_cast<const volatile Half8Bits *>(
-                                own_in + blk_base + std::size_t(p) * kStreamingShardElems + e_in_shard);
+                                own_in + inboxOff(slot, 0u, p_slot) + e_in_shard);
                             return v;
                         };
                         Half8Pack sum = loadRS(0);
@@ -1004,35 +1055,39 @@ namespace llaminar2
                         for (int k = 1; k < P; ++k)
                         {
                             const int dst = (r + k < P) ? (r + k) : (r + k - P);
-                            __half *dst_inbox = reinterpret_cast<__half *>(
-                                peerInboxPtr(binding.endpoints, cached_inboxes, dst));
-                            *reinterpret_cast<Half8Bits *>(
-                                dst_inbox + blk_base + std::size_t(P + r) * kStreamingShardElems + e_in_shard) = sum.u;
+                            const int r_slot = (r < dst) ? r : (r - 1);
+                            __half *dst_ptr = reinterpret_cast<__half *>(binding.endpoints[dst].inbox) + inboxOff(slot, 1u, r_slot);
+                            *reinterpret_cast<Half8Bits *>(dst_ptr + e_in_shard) = sum.u;
                         }
-                        if (off + 7u < live_elements)
-                        {
-                            storeVector(output + off, Vector{
-                                __half2float(sum.h[0]), __half2float(sum.h[1]),
-                                __half2float(sum.h[2]), __half2float(sum.h[3])});
-                            storeVector(output + off + 4u, Vector{
-                                __half2float(sum.h[4]), __half2float(sum.h[5]),
-                                __half2float(sum.h[6]), __half2float(sum.h[7])});
-                        }
-                        else
-                        {
-                            #pragma unroll
-                            for (std::size_t c = 0u; c < 8u; ++c)
-                                if (off + c < live_elements) output[off + c] = __half2float(sum.h[c]);
-                        }
+                        reduced_s[m] = sum;
                     }
                 }
                 __syncthreads();
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                 {
                     if (peer != r)
-                        __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + own_line + 3u,
+                        __hip_atomic_store(binding.endpoints[peer].flags + own_line + 3u,
                             ag_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
+
+                // Overlap own-shard FP32 output write with peer AG arrival!
+                #pragma unroll
+                for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
+                {
+                    const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                    const std::size_t off = tile_off + std::size_t(r) * kStreamingShardElems + e_in_shard;
+                    if (tile_full || off + 7u < live_elements)
+                    {
+                        storeHalf8AsFloat8(output + off, reduced_s[m]);
+                    }
+                    else if (off < live_elements)
+                    {
+                        #pragma unroll
+                        for (std::size_t c = 0u; c < 8u; ++c)
+                            if (off + c < live_elements) output[off + c] = __half2float(reduced_s[m].h[c]);
+                    }
+                }
+
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                 {
                     if (peer != r)
@@ -1051,31 +1106,41 @@ namespace llaminar2
                 for (int k = 1; k < P; ++k)
                 {
                     const int p = (r + k < P) ? (r + k) : (r + k - P);
-                    #pragma unroll
-                    for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
+                    const int p_slot = (p < r) ? p : (p - 1);
+                    const __half *src_ag = own_in + inboxOff(slot, 1u, p_slot);
+                    if (tile_full)
                     {
-                        const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
-                        const std::size_t off = tile_off + std::size_t(p) * kStreamingShardElems + e_in_shard;
-                        if (off + 7u < live_elements)
+                        #pragma unroll
+                        for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
                         {
+                            const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                            const std::size_t off = tile_off + std::size_t(p) * kStreamingShardElems + e_in_shard;
                             Half8Pack v;
-                            v.u = *reinterpret_cast<const volatile Half8Bits *>(
-                                own_in + blk_base + std::size_t(P + p) * kStreamingShardElems + e_in_shard);
-                            storeVector(output + off, Vector{
-                                __half2float(v.h[0]), __half2float(v.h[1]),
-                                __half2float(v.h[2]), __half2float(v.h[3])});
-                            storeVector(output + off + 4u, Vector{
-                                __half2float(v.h[4]), __half2float(v.h[5]),
-                                __half2float(v.h[6]), __half2float(v.h[7])});
+                            v.u = *reinterpret_cast<const volatile Half8Bits *>(src_ag + e_in_shard);
+                            storeHalf8AsFloat8(output + off, v);
                         }
-                        else if (off < live_elements)
+                    }
+                    else
+                    {
+                        #pragma unroll
+                        for (std::size_t m = 0u; m < kStreamingShardMult; ++m)
                         {
-                            Half8Pack v;
-                            v.u = *reinterpret_cast<const volatile Half8Bits *>(
-                                own_in + blk_base + std::size_t(P + p) * kStreamingShardElems + e_in_shard);
-                            #pragma unroll
-                            for (std::size_t c = 0u; c < 8u; ++c)
-                                if (off + c < live_elements) output[off + c] = __half2float(v.h[c]);
+                            const std::size_t e_in_shard = (m * PeerPushLayout::threads + threadIdx.x) * 8u;
+                            const std::size_t off = tile_off + std::size_t(p) * kStreamingShardElems + e_in_shard;
+                            if (off + 7u < live_elements)
+                            {
+                                Half8Pack v;
+                                v.u = *reinterpret_cast<const volatile Half8Bits *>(src_ag + e_in_shard);
+                                storeHalf8AsFloat8(output + off, v);
+                            }
+                            else if (off < live_elements)
+                            {
+                                Half8Pack v;
+                                v.u = *reinterpret_cast<const volatile Half8Bits *>(src_ag + e_in_shard);
+                                #pragma unroll
+                                for (std::size_t c = 0u; c < 8u; ++c)
+                                    if (off + c < live_elements) output[off + c] = __half2float(v.h[c]);
+                            }
                         }
                     }
                 }
@@ -1094,7 +1159,7 @@ namespace llaminar2
             for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
             {
                 if (peer != r)
-                    __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + own_line + 1u,
+                    __hip_atomic_store(binding.endpoints[peer].flags + own_line + 1u,
                         exit_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
@@ -1244,8 +1309,11 @@ namespace llaminar2
         if (elements > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
             a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float))) return false;
-        const bool can_stream =
-            binding.layout.bank_elements >= kStreamingShardElems && binding.layout.blocks >= 1u;
+        const std::size_t pm1 = static_cast<std::size_t>(binding.layout.participants - 1);
+        const std::size_t max_blocks_by_inbox =
+            (static_cast<std::size_t>(binding.layout.participants) * binding.layout.bank_elements) /
+            (pm1 * kStreamingShardElems);
+        const bool can_stream = (max_blocks_by_inbox >= 1u) && (binding.layout.blocks >= 1u);
         if (elements <= binding.layout.bank_elements && (elements <= kStreamingMinElements || !can_stream))
         {
             hipLaunchKernelGGL(peerPushFP32ViaFP16Kernel, dim3(PeerPushLayout::blocksFor(elements)),
@@ -1254,7 +1322,6 @@ namespace llaminar2
             return hipGetLastError() == hipSuccess;
         }
         if (!can_stream) return false;
-        const std::size_t max_blocks_by_inbox = binding.layout.bank_elements / kStreamingShardElems;
         std::size_t max_blocks = kStreamingMaxBlocks < max_blocks_by_inbox ? kStreamingMaxBlocks : max_blocks_by_inbox;
         if (binding.layout.blocks < max_blocks) max_blocks = binding.layout.blocks;
         const std::size_t tile_elems = std::size_t(binding.layout.participants) * kStreamingShardElems;
