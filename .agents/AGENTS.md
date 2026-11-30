@@ -128,6 +128,58 @@ coverage for partial buckets, empty participants, skewed expert loads and
 large-to-small replays. Correct outputs or an early-exit guard alone do not
 prove economical GPU execution.
 
+### Persistent Megakernel Architecture (Prefill and Decode)
+
+**Persistent cooperative per-layer megakernels are Llaminar's general kernel
+architecture for both prefill and decode.** All new kernel development must use
+this architecture rather than introducing new fragmented per-op kernel chains.
+Legacy fragmented paths will be migrated to persistent megakernels as able and
+retired completely once their replacement clears correctness and economy gates.
+
+Each layer collapses participant-local compute between mandatory graph
+boundaries (cross-device collectives, standalone attention/KV-cache stages, or
+declared heterogeneous boundaries) into resident cooperative launches that share
+an arena-owned overlaid scratch bank and eliminate inter-op launch overhead and
+intermediate global-memory round-trips:
+
+- **Decode** splits each layer across two persistent megakernels around the
+  attention/collective boundary: a **pre-attention megakernel** (norms,
+  residual/HC projections, Q/K/V/gate projections, and self-contained linear or
+  recurrent attention/state updates) and a **post-attention / FFN / MoE
+  megakernel** (residual write/norm/HC read, router + top-k + active-expert
+  dispatch, shared and routed Gate/Up/SwiGLU/Down, and deterministic route fold
+  + gated combine), including grouped MTP verification with serial-row byte
+  equivalence.
+- **Prefill** follows the same persistent per-layer megakernel structure across
+  chunked live rows: self-contained recurrent/linear layers (e.g., GDN) fuse
+  the entire pre-attention-through-output-projection region into one resident
+  cooperative megakernel; attention layers fuse pre-attention and
+  post-attention/FFN/MoE regions cleanly around the attention stage while
+  preserving linear long-context prefill scaling (up to 64K+) and sparse
+  attention indexer/selection economies.
+
+Every prefill and decode megakernel must satisfy these invariants:
+
+- **Complete codebook coverage.** Support **all** supported NativeQuantised
+  codebooks (plus applicable floating-point weight encodings), never only the
+  weight mix of one benchmark model. Compile-time specializations may accelerate
+  hot codebook combinations, backed by a complete general entry point—never an
+  automatic fallback to legacy unfused stages.
+- **Zero spills and TU hygiene.** Pass `cmake/GpuSpillGuard.cmake` with zero
+  memory spills on every shipping GPU target and respect the 7,000-line
+  translation-unit ceiling (sharding cleanly along cohesive boundaries when
+  needed).
+- **Capture-safe, live-work, and deterministic.** Execute inside complete
+  captured graphs on an exact non-null stream, bound persistent workspace before
+  capture, read live row counts on device, size cooperative work to actual live
+  work, use fixed-order deterministic reductions, and certify numerical parity
+  via the PyTorch/HF frozen-history KLD panel plus explicit
+  `ProductionTestPreflight` replay regressions (covering all codebooks, reset,
+  partial live rows, and repeated replay).
+- **Backend symmetry.** Apply the same fused per-layer design across CUDA, ROCm,
+  and CPU (using tensor cores / matrix instructions for GPU prefill where
+  supported and physical-core/NUMA/SIMD locality on CPU).
+
 ### GPU Execution and Memory
 
 8. **GPU inference is device-resident end to end.** After request admission,
@@ -513,7 +565,8 @@ OrchestrationRunner
   -> DeviceGraphOrchestrator  one participant/device
   -> ForwardExecutionEngine
   -> ComputeGraph + DeviceGraphExecutor
-  -> compute stages -> typed kernel interfaces -> CPU/CUDA/ROCm kernels
+  -> compute stages -> persistent per-layer megakernels (prefill & decode)
+     and explicit attention/collective stages -> CPU/CUDA/ROCm kernels
 ```
 
 Graphs are participant-local and model-specific wiring is registered through
