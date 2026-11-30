@@ -418,7 +418,13 @@ namespace llaminar2::test
 
                     const auto &result = results.at(repeat.id);
                     ASSERT_TRUE(result.pooled_hit);
-                    EXPECT_EQ(result.pooled_source_tier, "disk");
+                    // D1 custody (reviewer finding 3): while backing headroom
+                    // exists the warm boundary is served from the retained
+                    // immutable backing ("ram"); 24h is a minimum lifetime,
+                    // NOT a mandatory write-through. The disk-tier path is
+                    // exercised by the device-free pressure/eviction
+                    // regressions and the per-request I/O counters.
+                    EXPECT_EQ(result.pooled_source_tier, "ram");
                     const auto last = anchor.prompt.size() - 1;
                     EXPECT_EQ(result.cached_prompt_tokens, static_cast<int>(last));
                     EXPECT_EQ(result.tokens, cold_results.at(anchor.id).tokens);
