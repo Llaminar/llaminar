@@ -446,27 +446,9 @@ void PhysicalPagePool::discard(const Grant &grant, FrameHandle handle)
 
 PhysicalPagePool::Frame &PhysicalPagePool::requireFrame(FrameHandle handle)
 {
-    // Identity gate: the exact frame incarnation bytes are valid while the
-    // handle's generation matches AND the frame owns/was shared OR is
-    // RETIRING with its final pin still held (the D4 slot lifecycle can leave
-    // a pinned frame in the retiring state; the per-operation WRITE
-    // gates — writer/retiring/readers_closed/version/bytes — remain the
-    // operative semantic guards in every caller).
-    if (handle.pool_identity != pool_identity_ || handle.index >= frames_.size())
-        throw std::logic_error("Page access has a foreign pool or frame");
-    auto &frame = frames_[handle.index];
-    const bool readable = frame.owned || frame.shared ||
-        (frame.retiring && frame.pins != 0);
-    if (!readable || frame.generation != handle.generation)
-        throw std::logic_error("Page access has a stale frame incarnation");
-    return frame;
-}
-
-/** @brief Read-side frame validation: the immutable bytes of an owned,
- * SHARED or RETIRING-but-still-pinned frame remain readable for the exact
- * content-incarnation handle (the strict WRITE gate stays requireFrame). */
-PhysicalPagePool::Frame &PhysicalPagePool::requireFrameReadable(FrameHandle handle)
-{
+    // A retained pin keeps this incarnation alive even after its grant or
+    // the last shared reference retires. Each operation separately checks
+    // the read, publication or write authority it requires.
     if (handle.pool_identity != pool_identity_ || handle.index >= frames_.size())
         throw std::logic_error("Page access has a foreign pool or frame");
     auto &frame = frames_[handle.index];
@@ -481,7 +463,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     const Grant &grant, FrameHandle handle, const CommittedPage &prior, std::size_t bytes)
 {
     (void)require(grant);
-    auto &frame = requireFrameReadable(handle);
+    auto &frame = requireFrame(handle);
     // The prior must be THIS frame's CURRENT private committed publication and
     // the ONLY pin (its own; no foreign reader/borrower is allowed). On ANY
     // disagreement (including the frame being shared/retiring/reowned by the
@@ -560,7 +542,7 @@ void PhysicalPagePool::AppendPlan::copyFrom(std::span<const std::byte> source)
 bool PhysicalPagePool::AppendPlan::overlaps(std::span<const std::byte> source) const
 {
     if (!pool_) throw std::logic_error("Page append alias query uses an empty write plan");
-    const auto &frame = pool_->requireFrameReadable(handle_);
+    const auto &frame = pool_->requireFrame(handle_);
     if (!frame.writer || frame.retiring || frame.next_content_version != version_)
         throw std::logic_error("Page append copy has revoked or obsolete write ownership");
     const auto target = reinterpret_cast<std::uintptr_t>(pool_->backing_.data() +
@@ -589,7 +571,7 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
 {
     if (!pool_ || copied_ != count_)
         throw std::logic_error("Page publication requires a completed original CPU write");
-    auto &frame = pool_->requireFrameReadable(handle_);
+    auto &frame = pool_->requireFrame(handle_);
     if (!frame.writer || frame.retiring || frame.next_content_version != version_ || frame.valid_bytes != start_)
         throw std::logic_error("Page publication has revoked or obsolete write ownership");
     frame.valid_bytes = start_ + count_;
@@ -614,12 +596,8 @@ void PhysicalPagePool::AppendPlan::release() noexcept
 
 PhysicalPagePool::ReadAccess PhysicalPagePool::registerRead(const CommittedPage &page)
 {
-    // D4 pin-order: the frame can be RETIRING (owner released) while its final
-    // pin still holds the immutable bytes — a reader of those exact pinned
-    // bytes is legal; the strict closures (readers_closed without a pending
-    // pin, writer, version/bytes mismatch) still refuse.
-    auto &frame = requireFrameReadable(page.handle_);
-    if ((frame.readers_closed && !(frame.retiring && frame.pins != 0)) || frame.writer ||
+    auto &frame = requireFrame(page.handle_);
+    if (frame.retiring || frame.readers_closed || frame.writer ||
         frame.committed_version != page.version_ || frame.valid_bytes != page.bytes_)
         throw std::logic_error("Page reader registration uses a closed, retiring or obsolete publication");
     if (frame.pins == std::numeric_limits<std::size_t>::max())
@@ -724,19 +702,27 @@ PhysicalPagePool::SharedPage PhysicalPagePool::share(const CommittedPage &page)
 {
     if (!page.pool_) throw std::logic_error("Page sharing uses an empty publication");
     auto &frame = requireFrame(page.handle_);
-    // D4 pin-order: a RETIRING-but-still-pinned frame's publication is the
-    // exact immutable bytes — a new reader shares it without a private-grant
-    // walk (the frame left its private request group when it entered the
-    // shared group); the strict writer/total-retired/version gates stay.
-    if (frame.writer || frame.retiring && frame.pins == 0 ||
+    if (frame.writer || frame.readers_closed || frame.return_commitment ||
         frame.committed_version != page.version_ || frame.valid_bytes != page.bytes_)
-        throw std::logic_error("Page sharing requires an original private committed publication");
-    if (frame.shared || frame.retiring)
+        throw std::logic_error("Page sharing requires an open, current committed publication");
+    if (frame.shared_references == std::numeric_limits<std::size_t>::max())
+        throw std::overflow_error("Page shared reference count exhausted");
+
+    if (frame.shared)
     {
-        if (frame.shared_references == std::numeric_limits<std::size_t>::max())
-            throw std::overflow_error("Page shared reference count exhausted");
-        frame.shared = true;
         ++frame.shared_references;
+        return SharedPage(page.pool_, page.handle_, page.version_, page.bytes_);
+    }
+    if (frame.retiring)
+    {
+        // The exact completed publication owns a pin, not a writable grant.
+        // A retired grant record might already belong to a different request;
+        // transfer the unchanged occupation without consulting that record.
+        // An explicit discard was rejected above: its promise must return.
+        frame.owned = false;
+        frame.retiring = false;
+        frame.shared = true;
+        frame.shared_references = 1;
         return SharedPage(page.pool_, page.handle_, page.version_, page.bytes_);
     }
     auto &request = requests_[frame.record];
@@ -860,20 +846,15 @@ std::optional<PhysicalPagePool::COWPlan> PhysicalPagePool::prepareCOW(
     (void)require(grant);
     if (!source.pool_ || source.pool_.get() != this)
         throw std::logic_error("Copy-on-write requires the original pool authority");
-    // The COW source is a READ-ONLY immutable page: it may be RETIRING (the
-    // frame's last shared reference dropped while its final borrower pin still
-    // holds — the D4 slot lifecycle can leave the shared flag cleared with the
-    // pinned bytes intact). The source remains valid while the SharedPage
-    // reference is alive; only the WRITE-side gate is strict.
-    auto &source_frame = requireFrameReadable(source.handle_);
-    if (!(source_frame.shared || source_frame.retiring) ||
-        (source_frame.shared &&
-         (source_frame.committed_version != source.version_ ||
-          source_frame.valid_bytes != source.bytes_)))
-        throw std::logic_error("Copy-on-write uses a retired or obsolete shared source");
-    if (source_frame.retiring && source_frame.pins == 0)
-        throw std::logic_error("Copy-on-write uses a fully retired source");
-    if (!fresh_bytes || source.bytes_ + fresh_bytes > geometry_.frame_bytes)
+    auto &source_frame = requireFrame(source.handle_);
+    if (!source_frame.shared || !source_frame.shared_references || source_frame.retiring ||
+        source_frame.writer || source_frame.committed_version != source.version_ ||
+        source_frame.valid_bytes != source.bytes_)
+        throw std::logic_error("Copy-on-write requires an open, current shared source");
+    if (source_frame.shared_references == std::numeric_limits<std::size_t>::max())
+        throw std::overflow_error("Copy-on-write source reference count exhausted");
+    if (!fresh_bytes || source.bytes_ > geometry_.frame_bytes ||
+        fresh_bytes > geometry_.frame_bytes - source.bytes_)
         throw std::invalid_argument("Copy-on-write fresh extent exceeds the destination frame");
     auto &request = requests_[grant.record_];
     if (!request.remaining)
@@ -999,13 +980,9 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commit()
 void PhysicalPagePool::COWPlan::release() noexcept
 {
     if (!pool_) return;
-    // Drop the plan's extra shared-source reference first, matching prepareCOW.
-    if (source_.index < pool_->frames_.size())
-    {
-        auto &source = pool_->frames_[source_.index];
-        if (source.shared && source.shared_references)
-            pool_->unshare(source_);
-    }
+    // A live plan always holds the extra source reference from prepareCOW.
+    // Losing it before retirement is an invariant failure, not a cleanup case.
+    pool_->unshare(source_);
     if (destination_.index < pool_->frames_.size())
     {
         auto &destination = pool_->frames_[destination_.index];

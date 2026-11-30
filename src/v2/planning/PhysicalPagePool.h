@@ -124,10 +124,10 @@ public:
         /** @brief Register one new consumer before view closure or request retirement. */
         ReadAccess registerRead() const;
         /**
-         * @brief Convert this private publication into one immutable shared reference.
-         * @return The original logical reference; peers may adopt further references.
-         * @throws std::logic_error If the frame is already shared, retiring, still
-         * written, or the publication is stale.
+         * @brief Publish an immutable shared reference from this exact retained pin.
+         * @return One reference in the shared group, with no additional frame charge.
+         * @throws std::logic_error If the content is closed, discarded, under
+         * mutation, or stale. A retired grant alone does not invalidate its pin.
          */
         SharedPage share() const;
         /** @return The immutable content version; aborted write versions are never reused. */
@@ -479,9 +479,8 @@ private:
     std::optional<AppendPlan> prepareAppend(const Grant &grant, FrameHandle handle, std::size_t bytes);
     std::optional<AppendPlan> prepareExclusiveTail(const Grant &grant, FrameHandle handle,
         const CommittedPage &prior, std::size_t bytes);
+    /** @return One exact live or retiring-but-pinned frame, never a reused incarnation. */
     Frame &requireFrame(FrameHandle handle);
-    /** @brief Read-side frame validation (owned/shared OR retiring-but-pinned). */
-    Frame &requireFrameReadable(FrameHandle handle);
     ReadAccess registerRead(const CommittedPage &page);
     SharedPage share(const CommittedPage &page);
     std::optional<SharedPage> adoptShared(const Grant &grant, const SharedPage &source);

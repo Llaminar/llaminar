@@ -196,6 +196,67 @@ TEST(PhysicalPagePoolSharing, SharedPrefixEntersOperationSnapshotAndPeersRemainI
     }
 }
 
+/** @test A retained immutable pin can share without reopening a retired grant. */
+TEST(PhysicalPagePoolSharing, RetiredGrantPublicationSharesOnePhysicalFrame)
+{
+    ShareFixture fx(1, /*frame_bytes=*/64, /*max_pages=*/1);
+    const std::byte bytes[8]{std::byte{12}};
+    auto grant = fx.pool->tryAdmit(1);
+    ASSERT_TRUE(grant);
+    auto page = writePage(*grant, bytes);
+    grant.reset();
+    EXPECT_THROW(page.registerRead(), std::logic_error);
+    EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 1u);
+
+    // Drop the new group while the publication still pins the bytes, then
+    // re-form it. Neither transition acquires a second physical frame.
+    for (int cycle = 0; cycle != 2; ++cycle)
+    {
+        auto shared = page.share();
+        auto peer = shared.cloneForBorrow();
+        EXPECT_EQ(shared.frameIdentity(), page.frameIdentity());
+        EXPECT_EQ(peer.frameIdentity(), page.frameIdentity());
+        EXPECT_EQ(fx.pool->physicalBaseOccupancy().shared_frames, 1u);
+        EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 0u);
+        EXPECT_FALSE(fx.pool->tryAdmit(1));
+        auto reader = peer.registerRead();
+        EXPECT_EQ(std::memcmp(reader.beginCPU().data(), bytes, sizeof(bytes)), 0);
+        reader.completeCPU();
+    }
+
+    auto last = page.share();
+    page = {};
+    EXPECT_FALSE(fx.pool->tryAdmit(1));
+    last = {};
+    EXPECT_EQ(fx.pool->physicalBaseOccupancy().shared_frames, 0u);
+    EXPECT_EQ(fx.pool->physicalBaseOccupancy().retiring_frames, 0u);
+    EXPECT_TRUE(fx.pool->tryAdmit(1));
+}
+
+/** @test Explicit discard closes new consumers, but its old reader and return commitment survive. */
+TEST(PhysicalPagePoolSharing, DiscardCannotBeReopenedByAPinnedPublication)
+{
+    ShareFixture fx(1, /*frame_bytes=*/64, /*max_pages=*/1);
+    const std::byte bytes[8]{std::byte{21}};
+    auto grant = fx.pool->tryAdmit(1);
+    ASSERT_TRUE(grant);
+    auto page = writePage(*grant, bytes);
+    auto registered = page.registerRead();
+    grant->discardFrame(page.frameIdentity());
+    EXPECT_THROW(page.registerRead(), std::logic_error);
+    EXPECT_THROW(page.share(), std::logic_error);
+    EXPECT_EQ(grant->remainingCommitment(), 0u);
+    EXPECT_EQ(std::memcmp(registered.beginCPU().data(), bytes, sizeof(bytes)), 0);
+
+    page = {};
+    EXPECT_EQ(grant->remainingCommitment(), 0u);
+    registered.completeCPU();
+    EXPECT_EQ(grant->remainingCommitment(), 1u);
+    EXPECT_FALSE(fx.pool->tryAdmit(1)); // The live grant owns the returned promise.
+    grant.reset();
+    EXPECT_TRUE(fx.pool->tryAdmit(1));
+}
+
 /** @test Retired-but-pinned shared frames are never reassigned while a retained reader lives. */
 TEST(PhysicalPagePoolSharing, RetainedReaderRetiringSharedFrameIsNeverReassigned)
 {
