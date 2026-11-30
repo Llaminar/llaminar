@@ -8959,7 +8959,7 @@ add_v2_test(V2_Integration_CPUFlashAttentionPagedFP32
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFlashAttentionPagedFP32)
 add_v2_test(V2_Integration_CPUFlashAttentionPagedReplay
     COMMAND $<TARGET_FILE:v2_test_cpu_flash_attention_kernel_t>
-        --gtest_filter=CPUFlashAttentionPaged.RecordedFP32InputsReplayExactly:CPUFlashAttentionPaged.RecordedNativeAppendInputsReplayExactly:CPUFlashAttentionPaged.IncompleteRecordedInputsAreRejected
+        --gtest_filter=CPUFlashAttentionPaged.RecordedFP32InputsReplayExactly:CPUFlashAttentionPaged.RecordedNativeAppendInputsReplayExactly:CPUFlashAttentionPaged.RecordedOperandsReplayOnNamedLayerOfPackedFrames:CPUFlashAttentionPaged.IncompleteRecordedInputsAreRejected
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;KVCache;Attention;Replay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")

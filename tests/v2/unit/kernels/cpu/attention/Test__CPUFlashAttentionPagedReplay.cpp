@@ -256,6 +256,91 @@ TEST(CPUFlashAttentionPaged, RecordedNativeAppendInputsReplayExactly)
     EXPECT_EQ(std::memcmp(observed.data(), trace.expected.data(), observed.size() * sizeof(float)), 0);
 }
 
+/** @test Replay the frozen operands into one named layer of permuted block frames. */
+TEST(CPUFlashAttentionPaged, RecordedOperandsReplayOnNamedLayerOfPackedFrames)
+{
+    // The numerical oracle, partial extent and frame order are the original
+    // recording. Only placement changes: adjacent layers hold distinguishable
+    // control values so accidentally reading layer zero cannot pass.
+    std::istringstream input(llaminar2::test::pagedFP32AttentionTrace);
+    const auto trace = parse(input);
+    constexpr std::size_t layers = 3, target = 2;
+    using Layer = PhysicalPagePool::FrameLayer;
+    const auto width = static_cast<std::size_t>(trace.kv_heads) * trace.dimension;
+    const auto count = trace.frames.size();
+    const auto layer_bytes = trace.page_tokens * 2 * width * sizeof(float);
+    const PhysicalPagePoolGeometry pool_geometry{count, layers * layer_bytes, 1, count, layers};
+    const CPUFP32PagedKVTableGeometry table_geometry{count, 1, 2, trace.page_tokens, count};
+    const auto device = DeviceId::cpu();
+    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
+        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
+    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
+    auto grant = pool->tryAdmit(count);
+    ASSERT_TRUE(grant);
+    std::vector<PhysicalPagePool::FrameHandle> frames;
+    for (std::size_t i = 0; i < count; ++i) frames.push_back(grant->assignFrame());
+    auto update = table->tryBeginUpdate();
+    ASSERT_TRUE(update);
+    for (std::size_t page = 0; page < count; ++page)
+    {
+        const auto first = page * trace.page_tokens;
+        const auto live = std::min<std::size_t>(trace.page_tokens, trace.tokens - first);
+        std::vector<float> packed(live * 2 * width, 0.f);
+        auto write = grant->prepareAppend(frames.at(trace.frames.at(page)), packed.size() * sizeof(float));
+        ASSERT_TRUE(write);
+        for (std::size_t layer = 0; layer < layers; ++layer)
+        {
+            for (std::size_t row = 0; row < live; ++row)
+            {
+                auto *key = packed.data() + row * 2 * width;
+                if (layer == target)
+                {
+                    std::copy_n(trace.key.data() + (first + row) * width, width, key);
+                    std::copy_n(trace.value.data() + (first + row) * width, width, key + width);
+                }
+                else
+                {
+                    std::fill_n(key, width, 0.f);
+                    std::fill_n(key + width, width, static_cast<float>(layer + 5));
+                }
+            }
+            write->copyLayerNext(Layer{layer}, std::as_bytes(std::span(packed)));
+        }
+        update->append(CPUFP32KVPage(write->commit(), trace.kv_heads, trace.dimension));
+    }
+    auto publication = update->commit();
+    EXPECT_THROW(publication.view(), std::logic_error);
+    EXPECT_THROW(publication.view(Layer{layers}), std::out_of_range);
+    auto reader = publication.tryBorrow();
+    ASSERT_TRUE(reader);
+    publication = {};
+    grant.reset();
+    table.reset();
+    pool.reset();
+
+    const auto selected = reader->view(Layer{target});
+    const auto neighbor = reader->view(Layer{0});
+    ASSERT_EQ(selected.operandAt(1).rows, 1);
+    ASSERT_EQ(selected.operandAt(1).storage.size(), 2 * width * sizeof(float));
+    ASSERT_EQ(selected.operandAt(0).storage.data() - neighbor.operandAt(0).storage.data(),
+        static_cast<std::ptrdiff_t>(target * layer_bytes));
+    EXPECT_EQ(selected.pageAt(0).frameIdentity(), neighbor.pageAt(0).frameIdentity());
+    EXPECT_EQ(selected.prefix(3).operandAt(0).storage.size(), 3 * 2 * width * sizeof(float));
+
+    CPUFlashAttentionKernelT<ActivationPrecision::FP32> kernel;
+    std::vector<float> output(trace.expected.size(), -777.f);
+    ASSERT_TRUE(kernel.compute_paged_fp32(trace.query, selected, output, trace.queries, trace.heads, false));
+    EXPECT_EQ(std::memcmp(output.data(), trace.expected.data(), output.size() * sizeof(float)), 0);
+    ASSERT_TRUE(kernel.compute_paged_fp32(trace.query, neighbor, output, trace.queries, trace.heads, false));
+    EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](float value) { return value == 5.f; }));
+}
+
 /** @test Missing state, changed policy/geometry and truncated payloads fail before kernel submission. */
 TEST(CPUFlashAttentionPaged, IncompleteRecordedInputsAreRejected)
 {

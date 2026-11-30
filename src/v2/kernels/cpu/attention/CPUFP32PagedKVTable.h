@@ -50,8 +50,10 @@ public:
         Snapshot &operator=(Snapshot &&other) noexcept;
         Snapshot(const Snapshot &) = delete;
         Snapshot &operator=(const Snapshot &) = delete;
-        /** @return Native view borrowing this exact retained bank and page publications. */
+        /** @return Native borrow for a single-layer publication; a block requires an explicit layer. */
         CPUFP32PagedKVView view() const;
+        /** @return Native borrow of one named layer over the original all-layer history. */
+        CPUFP32PagedKVView view(PhysicalPagePool::FrameLayer layer) const;
         /** @return One immutable page of the exact retained publication. */
         const CPUFP32KVPage *pageAt(std::size_t index) const;
         /** @return Number of retained pages of this bank. */

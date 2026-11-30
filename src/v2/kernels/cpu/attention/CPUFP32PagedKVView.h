@@ -12,9 +12,10 @@
 #pragma once
 #include "planning/PhysicalPagePool.h"
 #include "kernels/kvcache/KVStorageLayout.h"
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
-#include <array>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -25,6 +26,7 @@ namespace llaminar2
 class CPUFP32KVPage final
 {
 public:
+    using FrameLayer = PhysicalPagePool::FrameLayer;
     /**
      * @brief Adopt completed bytes as native FP32 token-major K/V operands.
      * @param publication Exact retained PMA content/version, not an arbitrary pointer.
@@ -35,7 +37,7 @@ public:
     CPUFP32KVPage(PhysicalPagePool::CommittedPage publication, int heads, int dimension)
         : kind_(Kind::Private), publication_(std::move(publication)), heads_(heads), dimension_(dimension)
     {
-        adoptRows(publication_.read());
+        adoptRows(publication_.readLayer(FrameLayer{0}), publication_.layerLayout());
         // The retained immutable publication prevents mutation/reuse. Cache
         // these checked addresses once; a dot-product never reopens ownership.
     }
@@ -44,7 +46,8 @@ public:
         : kind_(std::exchange(other.kind_, Kind::Empty)),
           publication_(std::move(other.publication_)), shared_(std::move(other.shared_)),
           data_(std::exchange(other.data_, nullptr)),
-          row_width_(std::exchange(other.row_width_, 0)), heads_(std::exchange(other.heads_, 0)),
+          row_width_(std::exchange(other.row_width_, 0)), layer_layout_(std::exchange(other.layer_layout_, {})),
+          heads_(std::exchange(other.heads_, 0)),
           dimension_(std::exchange(other.dimension_, 0)), rows_(std::exchange(other.rows_, 0)) {}
     /** @brief Retire the previous publication before adopting a new page owner. */
     CPUFP32KVPage &operator=(CPUFP32KVPage &&other) noexcept
@@ -56,6 +59,7 @@ public:
             kind_ = std::exchange(other.kind_, Kind::Empty);
             data_ = std::exchange(other.data_, nullptr);
             row_width_ = std::exchange(other.row_width_, 0);
+            layer_layout_ = std::exchange(other.layer_layout_, {});
             heads_ = std::exchange(other.heads_, 0);
             dimension_ = std::exchange(other.dimension_, 0);
             rows_ = std::exchange(other.rows_, 0);
@@ -72,7 +76,7 @@ public:
     CPUFP32KVPage(PhysicalPagePool::SharedPage shared, int heads, int dimension)
         : kind_(Kind::Shared), shared_(std::move(shared)), heads_(heads), dimension_(dimension)
     {
-        adoptRows(shared_.read());
+        adoptRows(shared_.readLayer(FrameLayer{0}), shared_.layerLayout());
     }
     /** @return Whether this entry backs an immutable shared page rather than a private publication. */
     bool sharedBacked() const noexcept { return kind_ == Kind::Shared; }
@@ -118,11 +122,18 @@ public:
     {
         return kind_ == Kind::Shared ? shared_.issuer() : publication_.issuer();
     }
-    /** @return Exact interleaved K/V byte bank for whole-invocation bounds/alias admission. */
-    std::span<const std::byte> storage() const noexcept
+    /** @return Exact single-layer K/V bank; an all-layer frame needs a named layer. */
+    std::span<const std::byte> storage() const
     {
-        return {reinterpret_cast<const std::byte *>(data_), static_cast<size_t>(rows_) * 2 * row_width_ * sizeof(float)};
+        return storage(onlyLayer());
     }
+    /** @return Exact live bytes of the named layer, never adjacent layers or padding. */
+    std::span<const std::byte> storage(FrameLayer layer) const
+    {
+        return {reinterpret_cast<const std::byte *>(layerData(layer)), static_cast<std::size_t>(rows_) * tokenStrideBytes()};
+    }
+    /** @return Layer membership owned by this block publication. */
+    std::size_t layerCount() const noexcept { return layer_layout_.count; }
     /** @return Actual byte stride between native interleaved token rows. */
     size_t tokenStrideBytes() const noexcept { return 2 * row_width_ * sizeof(float); }
     /** @return Exact native geometry, independent of pool frame position. */
@@ -134,31 +145,60 @@ public:
     /** @return A checked immutable key row inside this retained page. */
     const float *key(int row, int head) const
     {
-        require(row, head);
-        return data_ + static_cast<size_t>(row) * 2 * row_width_ + static_cast<size_t>(head) * dimension_;
+        return key(onlyLayer(), row, head);
     }
-    /** @return A checked immutable value row inside this retained page. */
+    /** @return A checked immutable key row inside the named layer. */
+    const float *key(FrameLayer layer, int row, int head) const
+    {
+        require(row, head);
+        return layerData(layer) + static_cast<size_t>(row) * 2 * row_width_ + static_cast<size_t>(head) * dimension_;
+    }
+    /** @return A checked immutable value row inside this retained single-layer page. */
     const float *value(int row, int head) const
     {
-        return key(row, head) + row_width_;
+        return value(onlyLayer(), row, head);
+    }
+    /** @return A checked immutable value row inside the named layer. */
+    const float *value(FrameLayer layer, int row, int head) const
+    {
+        return key(layer, row, head) + row_width_;
     }
 private:
     friend class CPUFP32PagedKVTable;
     enum class Kind : std::uint8_t { Empty, Private, Shared };
-    /** @brief Shared construction validates the exact native row geometry and alignment. */
-    void adoptRows(std::span<const std::byte> bytes)
+    /** @brief Validate the common native live extent and every layer start's alignment. */
+    void adoptRows(std::span<const std::byte> bytes, PhysicalPagePool::FrameLayerLayout layers)
     {
         const auto layout = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
             heads_, dimension_, "fp32", DeviceId::cpu());
         const auto pair = layout.pagePayload(1);
         const auto stride = pair.totalBytes();
-        if (!bytes.size() || bytes.size() % stride ||
+        if (bytes.empty() || bytes.size() % stride || !layers.count || layers.stride_bytes < bytes.size() ||
+            (layers.count > 1 && layers.stride_bytes % alignof(float)) ||
             reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(float) ||
             bytes.size() / stride > static_cast<size_t>(std::numeric_limits<int>::max()))
             throw std::invalid_argument("Native FP32 shared page must expose exact aligned live K/V token rows");
         rows_ = static_cast<int>(bytes.size() / stride);
         data_ = reinterpret_cast<const float *>(bytes.data());
         row_width_ = pair.k_bytes / sizeof(float);
+        layer_layout_ = layers;
+    }
+    /** @return Layer zero only when it is the sole physical layer. */
+    FrameLayer onlyLayer() const
+    {
+        if (!layerCount())
+            throw std::out_of_range("Native FP32 page has no live content");
+        if (layerCount() != 1)
+            throw std::logic_error("Native block access requires a named layer");
+        return FrameLayer{0};
+    }
+    /** @return The named layer of the original stable frame, without re-opening its lifetime. */
+    const float *layerData(FrameLayer layer) const
+    {
+        if (layer.index >= layerCount())
+            throw std::out_of_range("Native block layer exceeds its admitted membership");
+        return reinterpret_cast<const float *>(
+            reinterpret_cast<const std::byte *>(data_) + layer.index * layer_layout_.stride_bytes);
     }
     /** @brief Empty metadata cell, constructible only by the bounded page-table owner. */
     CPUFP32KVPage() noexcept = default;
@@ -173,6 +213,7 @@ private:
     PhysicalPagePool::SharedPage shared_;
     const float *data_ = nullptr;
     size_t row_width_ = 0;
+    PhysicalPagePool::FrameLayerLayout layer_layout_;
     int heads_ = 0, dimension_ = 0, rows_ = 0;
 };
 
@@ -202,6 +243,14 @@ struct CPUFP32KVPageMapChunk
 class CPUFP32PagedKVView final
 {
 public:
+    using FrameLayer = PhysicalPagePool::FrameLayer;
+    /** @brief Exactly one visible layer-local operand within a retained physical block. */
+    struct Operand
+    {
+        std::span<const std::byte> storage;
+        int rows;
+        std::size_t token_stride_bytes;
+    };
     /**
      * @brief Validate complete pages plus one optional partial tail before native execution.
      * @param pages Retained immutable page-table entries in logical order.
@@ -216,7 +265,7 @@ public:
         {
             const auto &entry = pages[page];
             if (entry.heads() != pages.front().heads() || entry.dimension() != pages.front().dimension() ||
-                entry.rows() <= 0 || entry.rows() > page_tokens || (page + 1 < pages.size() && entry.rows() != page_tokens) ||
+                entry.layerCount() != 1 || entry.rows() <= 0 || entry.rows() > page_tokens || (page + 1 < pages.size() && entry.rows() != page_tokens) ||
                 entry.rows() > std::numeric_limits<int>::max() - rows_)
                 throw std::invalid_argument("Native paged FP32 view has holes, mixed geometry or overflowing live rows");
             rows_ += entry.rows();
@@ -248,12 +297,12 @@ public:
     /** @return Original immutable native key address for a logical token/head. */
     const float *key(int logical_row, int head) const
     {
-        return page(logical_row).key(logical_row % page_tokens_, head);
+        return page(logical_row).key(layer_, logical_row % page_tokens_, head);
     }
     /** @return Original immutable native value address for a logical token/head. */
     const float *value(int logical_row, int head) const
     {
-        return page(logical_row).value(logical_row % page_tokens_, head);
+        return page(logical_row).value(layer_, logical_row % page_tokens_, head);
     }
     /** @return One native page borrowed by logical ordinal. */
     const CPUFP32KVPage &pageAt(std::size_t index) const
@@ -263,6 +312,15 @@ public:
         if (chunks_.empty())
             return pages_[index];
         return resolve(chunkOrdinal(chunks_, root_, height_, index));
+    }
+    /** @return Exact layer-local bank and live rows for kernel alias and bounds checking. */
+    Operand operandAt(std::size_t index) const
+    {
+        const auto &block = pageAt(index);
+        const auto remaining = static_cast<std::size_t>(rows_) - index * page_tokens_;
+        const auto live = static_cast<int>(std::min(static_cast<std::size_t>(block.rows()), remaining));
+        const auto stride = block.tokenStrideBytes();
+        return {block.storage(layer_).first(static_cast<std::size_t>(live) * stride), live, stride};
     }
     /** @return Number of pages intersecting the exact visible row extent. */
     std::size_t pageCount() const noexcept
@@ -276,9 +334,9 @@ private:
     /** @brief Borrow a validated nonempty chunk root from its table. */
     CPUFP32PagedKVView(std::span<const Chunk> chunks, std::uint32_t root, unsigned height,
         std::span<const std::byte> frame_storage, std::size_t frame_stride,
-        int page_tokens, int rows) noexcept
+        int page_tokens, int rows, FrameLayer layer) noexcept
         : chunks_(chunks), root_(root), height_(height), frame_storage_(frame_storage),
-          frame_stride_(frame_stride), page_tokens_(page_tokens), rows_(rows) {}
+          frame_stride_(frame_stride), page_tokens_(page_tokens), rows_(rows), layer_(layer) {}
 
     /** @return Native descriptor ordinal at a table-authenticated logical page index. */
     static std::uint32_t chunkOrdinal(std::span<const Chunk> chunks, std::uint32_t root,
@@ -314,5 +372,6 @@ private:
     std::size_t frame_stride_ = 0;
     int page_tokens_ = 0;
     int rows_ = 0;
+    FrameLayer layer_{0};
 };
 }

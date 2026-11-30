@@ -63,6 +63,12 @@ class PhysicalPagePool final : public std::enable_shared_from_this<PhysicalPageP
 public:
     /** @brief Exact native layer ordinal within one PMA-owned frame, never a raw byte offset. */
     struct FrameLayer { std::size_t index; };
+    /** @brief The retained frame's uniform native layer geometry. */
+    struct FrameLayerLayout
+    {
+        std::size_t count = 0; ///< Number of layers in the original frame.
+        std::size_t stride_bytes = 0; ///< Distance between adjacent layer starts.
+    };
     /** @return Original PMA instance this pool was issued from (same authority as the table). */
     [[nodiscard]] const std::shared_ptr<PhysicalMemoryAuthority> &admissionAuthority() const noexcept
     {
@@ -141,6 +147,12 @@ public:
         std::span<const std::byte> read() const;
         /** @return Completed immutable extent of one original layer. */
         std::span<const std::byte> readLayer(FrameLayer layer) const;
+        /** @return The physical layer geometry of this original pin, or empty geometry. */
+        FrameLayerLayout layerLayout() const noexcept
+        {
+            return pool_ ? FrameLayerLayout{pool_->geometry_.layers, pool_->geometry_.layerBytes()}
+                         : FrameLayerLayout{};
+        }
         /** @return Original allocation/suballocation issuer identity, never a free-capacity observation. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT frame incarnation (pool identity + frame index +
@@ -185,6 +197,12 @@ public:
         std::span<const std::byte> read() const;
         /** @return Shared immutable live extent of the named layer. */
         std::span<const std::byte> readLayer(FrameLayer layer) const;
+        /** @return The physical layer geometry of this retained shared reference. */
+        FrameLayerLayout layerLayout() const noexcept
+        {
+            return pool_ ? FrameLayerLayout{pool_->geometry_.layers, pool_->geometry_.layerBytes()}
+                         : FrameLayerLayout{};
+        }
         /** @return Original physical issuer, never a second capacity ledger. */
         const PhysicalMemoryAuthority *issuer() const noexcept;
         /** @return The EXACT shared frame incarnation (the D4 descriptor key). */
@@ -313,13 +331,11 @@ public:
         /**
          * @brief Extend ONE exclusively owned tail publication in place.
          *
-         * The writer's OWN previous tail `CommittedPage` may be the only pin.
-         * The prior publication is revoked (its `read()`/`share()` refuse after
-         * this succeeds) and its pin transfers to the new destination: no
-         * unpinned interval exists. The prior cell must be replaced by this
-         * plan's `commit()` in the same step; holding the old page after the
-         * extension reads only the ORIGINAL extent (its cached rows never
-         * grow).
+         * The writer's own prior `CommittedPage` must hold the only pin.
+         * The plan acquires a new pin and writes strictly beyond the old
+         * extent in each layer. Old retained views keep their original rows;
+         * only the newest complete version can open new leases or share.
+         * Cancel restores the original admission frontier.
          * @param handle Frame already owned by THIS request record.
          * @param prior The caller's own previous committed tail.
          * @param bytes Fresh bytes appended after the prior extent.

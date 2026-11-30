@@ -214,7 +214,8 @@ CPUFP32PagedKVTable::DescriptorLink CPUFP32PagedKVTable::frameOrdinal(CPUFP32KVP
         if (existing_key == key)
         {
             if (page.heads() != existing.page.heads() ||
-                page.dimension() != existing.page.dimension() || page.rows() != existing.page.rows())
+                page.dimension() != existing.page.dimension() || page.rows() != existing.page.rows() ||
+                page.layerCount() != existing.page.layerCount())
                 throw std::invalid_argument("CPU page-table descriptor has incompatible native geometry");
             if (existing.references == std::numeric_limits<std::size_t>::max())
                 throw std::overflow_error("CPU page-table descriptor reference count exhausted");
@@ -631,8 +632,9 @@ void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
     if (state.pages)
     {
         const auto &first = table_->descriptor(table_->pageOrdinal(state, 0)).page;
-        if (page.heads() != first.heads() || page.dimension() != first.dimension())
-            throw std::invalid_argument("CPU page-table append has incompatible native geometry");
+        if (page.heads() != first.heads() || page.dimension() != first.dimension() ||
+            page.layerCount() != first.layerCount())
+            throw std::invalid_argument("CPU page-table append has incompatible native or layer geometry");
     }
     const auto ordinal = table_->frameOrdinal(std::move(page));
     table_->appendOrdinal(state, ordinal);
@@ -674,10 +676,18 @@ CPUFP32PagedKVTable::Snapshot &CPUFP32PagedKVTable::Snapshot::operator=(Snapshot
 }
 CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
 {
+    if (pageAt(0)->layerCount() != 1)
+        throw std::logic_error("CPU layered publication requires a named native layer");
+    return view(PhysicalPagePool::FrameLayer{0});
+}
+CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view(PhysicalPagePool::FrameLayer layer) const
+{
     if (!table_) throw std::logic_error("CPU page-table view uses an empty snapshot");
     const auto &state = table_->require(bank_, version_, Phase::Published);
+    if (layer.index >= table_->descriptor(table_->pageOrdinal(state, 0)).page.layerCount())
+        throw std::out_of_range("CPU snapshot layer is outside the admitted block");
     return CPUFP32PagedKVView(table_->chunks_, state.root, table_->chunk_height_,
-        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows);
+        table_->frames_bytes_, sizeof(FrameDescriptor), table_->geometry_.page_tokens, state.rows, layer);
 }
 const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {

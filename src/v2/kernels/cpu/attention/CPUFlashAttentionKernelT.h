@@ -1797,10 +1797,13 @@ namespace llaminar2
             const attention::AttentionExecutionPolicy &policy = {})
         {
             if constexpr (Precision != ActivationPrecision::FP32) return false;
-            for (std::size_t pi = 0; pi < pages.pageCount(); ++pi)
+            const auto kv_heads = pages.heads();
+            const auto head_dim = pages.dimension();
+            const auto page_count = pages.pageCount();
+            for (std::size_t pi = 0; pi < page_count; ++pi)
             {
-                const auto &page = pages.pageAt(pi);
-                const auto bank = page.storage();
+                const auto operand = pages.operandAt(pi);
+                const auto bank = operand.storage;
                 // K and V share this exact interleaved native bank. Its row
                 // stride includes both, so coverage/alias checks never invent
                 // a full-history contiguous allocation or a padded value row.
@@ -1809,17 +1812,17 @@ namespace llaminar2
                 request.output = {output.data(), output.size_bytes()};
                 request.key = request.value = {bank.data(), bank.size()};
                 request.query_rows = query_rows;
-                request.kv_physical_rows = page.rows();
+                request.kv_physical_rows = operand.rows;
                 request.query_heads = query_heads;
-                request.kv_heads = pages.heads();
-                request.head_dim = pages.dimension();
+                request.kv_heads = kv_heads;
+                request.head_dim = head_dim;
                 request.head_start = head_start;
                 request.gqa_n_rep = gqa_n_rep;
-                request.key_row_bytes = request.value_row_bytes = page.tokenStrideBytes();
+                request.key_row_bytes = request.value_row_bytes = operand.token_stride_bytes;
                 if (!admitInvocation(request)) return false;
             }
             return compute_flash_fp32<true>(query.data(), nullptr, nullptr, output.data(), query_rows, pages.rows(),
-                query_heads, pages.heads(), pages.dimension(), causal, window_size, position_offset,
+                query_heads, kv_heads, head_dim, causal, window_size, position_offset,
                 nullptr, head_start, gqa_n_rep, policy, {}, &pages);
         }
 
