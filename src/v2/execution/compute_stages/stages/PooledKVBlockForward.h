@@ -31,19 +31,88 @@ public:
     /** @brief Append the exact projected token rows from the next named layer, in native layout. */
     void writeLayer(PhysicalPagePool::FrameLayer layer, std::span<const float> keys,
         std::span<const float> values);
+    /**
+     * @brief Non-copyable synchronous borrow cell, constructed empty in graph storage.
+     *
+     * Only this transaction can open or complete the borrow; clearing a cell
+     * abandons it without advancing the layer. It owns no independent bytes.
+     */
+    class PooledKVReadViewLease final
+    {
+    public:
+        PooledKVReadViewLease() = default;
+        ~PooledKVReadViewLease();
+        PooledKVReadViewLease(PooledKVReadViewLease &&other) noexcept;
+        PooledKVReadViewLease &operator=(PooledKVReadViewLease &&other) noexcept;
+        PooledKVReadViewLease(const PooledKVReadViewLease &) = delete;
+        PooledKVReadViewLease &operator=(const PooledKVReadViewLease &) = delete;
+    private:
+        friend class PooledKVBlockForward;
+        /** @brief Take the one active borrower slot of a completed staged layer. */
+        PooledKVReadViewLease(PooledKVBlockForward &owner, PhysicalPagePool::FrameLayer layer);
+        /** @brief Mark the layer consumed and allow the next layer write. */
+        void finish() noexcept;
+        /** @brief Return the borrower slot without advancing the layer. */
+        void release() noexcept;
+        PooledKVBlockForward *owner_ = nullptr;
+    };
+
     /** @brief Consume the original completed layer once, without publishing a per-layer ref. */
     template <typename Consumer>
     bool consumeLayer(PhysicalPagePool::FrameLayer layer, Consumer &&consumer)
     {
-        if (!update_ || !layer_ready_ || layer.index != next_layer_)
-            throw std::logic_error("Pooled block attention requires its next completed layer");
-        if (!update_->consumeStagedLayer(layer, {borrows_, writes_}, heads_, dimension_,
-                std::forward<Consumer>(consumer)))
-            return false;
-        dropBorrows();
-        ++next_layer_;
+        PooledKVReadViewLease read(*this, layer);
+        const bool consumed = std::forward<Consumer>(consumer)(*native_view_);
+        if (consumed) read.finish();
+        return consumed;
+    }
+    /**
+     * @brief Invoke one grouped kernel with simultaneous same-layer staged operands.
+     * @param layer Native participant-local layer ordinal.
+     * @param members Exactly the live forwards in projection order.
+     * @param reads Preconstructed graph-local lease cells, one per live row.
+     * @param views Preconstructed graph-local kernel view cells, one per live row.
+     * @param consume Synchronous consumer; the view cells are invalidated before return.
+     * @return The kernel result. False or an exception preserves all members' layer frontiers.
+     */
+    template <typename Consumer>
+    static bool consumeLayerGroup(PhysicalPagePool::FrameLayer layer,
+        std::span<PooledKVBlockForward *const> members, std::span<PooledKVReadViewLease> reads,
+        std::span<PagedKVReadView> views, Consumer &&consume)
+    {
+        if (members.empty() || members.size() != reads.size() || members.size() != views.size() ||
+            !members.front())
+            throw std::invalid_argument("Grouped pooled attention requires one prepared operand per live row");
+        struct ClearOperands
+        {
+            std::span<PooledKVReadViewLease> reads;
+            std::span<PagedKVReadView> views;
+            ~ClearOperands()
+            {
+                for (auto &view : views) view = {};
+                for (auto &read : reads) read = {};
+            }
+        } clear{reads, views};
+        const auto &first = *members.front();
+        for (std::size_t row = 0; row < members.size(); ++row)
+        {
+            auto *member = members[row];
+            if (!member || &member->table_ != &first.table_ || &member->pool_ != &first.pool_ ||
+                member->heads_ != first.heads_ || member->dimension_ != first.dimension_ ||
+                member->step_rows_ != 1)
+                throw std::invalid_argument("Grouped pooled attention requires original one-row peer operands");
+            reads[row] = PooledKVReadViewLease(*member, layer);
+            views[row] = {.native_handle = &*member->native_view_, .rows = member->native_view_->rows(),
+                .heads = member->heads_, .dimension = member->dimension_, .page_tokens = member->block_};
+        }
+        if (!std::forward<Consumer>(consume)(std::span<const PagedKVReadView>(views))) return false;
+        // Invalidate the public opaque handles before releasing the layer pins.
+        for (auto &view : views) view = {};
+        for (auto &read : reads) read.finish();
         return true;
     }
+    /** @return True only while one complete unpublished transaction is ready to commit. */
+    bool ready() const noexcept;
     /** @brief Publish one new root only after every expected layer has completed. */
     void commit();
     /** @brief Retire unpublished work without changing the committed root. */
@@ -70,6 +139,8 @@ public:
     const PooledPublicationCell &publication() const noexcept { return current_; }
     /** @return Absolute next append position from the committed root. */
     int position() const noexcept { return position_; }
+    /** @return Exact source publication of a resident attachment, not a hash or a layer-list. */
+    PagedKVSnapshotRef prefixAncestor() const noexcept { return ancestor_; }
 
 private:
     struct WriteCell
@@ -82,7 +153,8 @@ private:
     /** @brief Stage one ordered write with a known extent from an admitted grant. */
     void addWrite(PhysicalPagePool::AppendPlan write, int rows);
     /** @brief Attach complete existing chunks, copying at most one clipped private block. */
-    bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows);
+    bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
+        PagedKVSnapshotRef ancestor);
     /** @brief Publish the complete root and retire the old admission frontier. */
     void install(CPUFP32PagedKVTable::Snapshot next, int rows);
     /** @brief Retire every plan and transient grant in dependency order. */
@@ -98,12 +170,15 @@ private:
     WriteCell *cells_ = nullptr;
     PhysicalPagePool::StagedLayer *borrows_ = nullptr;
     PooledPublicationCell current_;
+    PagedKVSnapshotRef ancestor_;
+    std::optional<EffectiveUseLease> pending_prefix_use_; ///< Retires at the first committed consumer or abandonment.
     std::optional<PhysicalPagePool::Grant> private_tail_grant_;
     std::optional<PhysicalPagePool::Grant> fresh_grant_;
     std::optional<CPUFP32PagedKVTable::Update> update_;
     const CPUFP32KVPage *copied_tail_ = nullptr;
     bool extended_tail_ = false;
-    bool layer_ready_ = false;
+    std::optional<CPUFP32PagedKVView> native_view_; ///< Exact staged operands, live while the pins remain.
+    bool borrowed_ = false; ///< A synchronous consumer holds the staged view.
     int position_ = 0, step_rows_ = 0;
     std::size_t writes_ = 0, next_layer_ = 0;
 };

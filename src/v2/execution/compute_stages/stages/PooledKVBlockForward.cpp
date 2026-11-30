@@ -165,7 +165,7 @@ bool PooledKVBlockForward::prepare(int rows)
 void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
     std::span<const float> keys, std::span<const float> values)
 {
-    if (!update_ || layer_ready_ || layer.index != next_layer_ || layer.index >= pool_.geometry().layers)
+    if (!update_ || native_view_ || layer.index != next_layer_ || layer.index >= pool_.geometry().layers)
         throw std::logic_error("Pooled block append requires the next named layer");
     if (keys.size() != static_cast<std::size_t>(step_rows_) * row_width_ || values.size() != keys.size())
         throw std::invalid_argument("Pooled block append requires exact live projection rows");
@@ -183,13 +183,53 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
         }
         borrows_[i] = write.stagedLayer(layer);
     }
-    layer_ready_ = true;
+    native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
+}
+
+PooledKVBlockForward::PooledKVReadViewLease::PooledKVReadViewLease(
+    PooledKVBlockForward &owner, PhysicalPagePool::FrameLayer layer)
+{
+    if (!owner.update_ || !owner.native_view_ || owner.borrowed_ || layer.index != owner.next_layer_)
+        throw std::logic_error("Pooled block attention requires its next completed, unborrowed layer");
+    owner.borrowed_ = true;
+    owner_ = &owner;
+}
+
+PooledKVBlockForward::PooledKVReadViewLease::~PooledKVReadViewLease() { release(); }
+
+PooledKVBlockForward::PooledKVReadViewLease::PooledKVReadViewLease(PooledKVReadViewLease &&other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)) {}
+
+PooledKVBlockForward::PooledKVReadViewLease &PooledKVBlockForward::PooledKVReadViewLease::operator=(
+    PooledKVReadViewLease &&other) noexcept
+{
+    if (this != &other)
+    {
+        release();
+        owner_ = std::exchange(other.owner_, nullptr);
+    }
+    return *this;
+}
+
+void PooledKVBlockForward::PooledKVReadViewLease::release() noexcept
+{
+    if (auto *owner = std::exchange(owner_, nullptr))
+        owner->borrowed_ = false;
+}
+
+void PooledKVBlockForward::PooledKVReadViewLease::finish() noexcept
+{
+    auto &owner = *owner_;
+    release();
+    owner.dropBorrows();
+    ++owner.next_layer_;
 }
 
 void PooledKVBlockForward::dropBorrows() noexcept
 {
+    if (borrowed_) std::terminate();
+    native_view_.reset();
     for (std::size_t i = 0; i < writes_; ++i) borrows_[i] = {};
-    layer_ready_ = false;
 }
 
 void PooledKVBlockForward::retireWrites() noexcept
@@ -203,9 +243,14 @@ void PooledKVBlockForward::retireWrites() noexcept
     step_rows_ = 0;
 }
 
+bool PooledKVBlockForward::ready() const noexcept
+{
+    return update_ && !native_view_ && next_layer_ == pool_.geometry().layers;
+}
+
 void PooledKVBlockForward::commit()
 {
-    if (!update_ || layer_ready_ || next_layer_ != pool_.geometry().layers)
+    if (!ready())
         throw std::logic_error("Pooled block commit requires every layer to be consumed");
     const bool partial = (position_ + step_rows_) % block_ != 0;
     const bool keep_old_grant = partial && extended_tail_ && writes_ == 1;
@@ -218,6 +263,13 @@ void PooledKVBlockForward::commit()
             update_->appendShared(committed.share(), heads_, dimension_);
     }
     install(update_->commit(), position_ + step_rows_);
+    // A touch represents actual use only after the whole consuming forward
+    // commits. Failure of an individual layer or a peer leaves it pending.
+    if (pending_prefix_use_)
+    {
+        if (!pending_prefix_use_->acknowledge()) std::terminate();
+        pending_prefix_use_.reset();
+    }
     if (!keep_old_grant)
     {
         private_tail_grant_.reset();
@@ -239,6 +291,12 @@ void PooledKVBlockForward::clear() noexcept
     if (current_.live()) table_.closeBorrowers(current_.snapshot);
     current_ = PooledPublicationCell{};
     private_tail_grant_.reset();
+    if (pending_prefix_use_)
+    {
+        if (!pending_prefix_use_->abandon()) std::terminate();
+        pending_prefix_use_.reset();
+    }
+    ancestor_ = {};
     position_ = 0;
 }
 
@@ -259,7 +317,7 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
         &pool_ != &source.pool_ || &table_ != &source.table_ ||
         heads_ != source.heads_ || dimension_ != source.dimension_ || rows > source.position_)
         return false;
-    return replaceFrom(source.current_.snapshot, rows);
+    return replaceFrom(source.current_.snapshot, rows, source.current_.ref);
 }
 
 bool PooledKVBlockForward::truncate(int rows)
@@ -270,10 +328,11 @@ bool PooledKVBlockForward::truncate(int rows)
         clear(); // A one-token full hit restores P-1 == 0, then appends the terminal prompt row.
         return true;
     }
-    return rows == position_ || replaceFrom(current_.snapshot, rows);
+    return rows == position_ || replaceFrom(current_.snapshot, rows, {});
 }
 
-bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows)
+bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
+    PagedKVSnapshotRef ancestor)
 {
     if (update_ || rows <= 0) return false;
     const auto full = static_cast<std::size_t>(rows / block_);
@@ -300,7 +359,18 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
         }
         replacement->append(CPUFP32KVPage(write->commit(), heads_, dimension_));
     }
-    install(replacement->commit(), rows);
+    // Once the root is complete, authenticate a single receipt for the
+    // original all-layer source. A journal refusal retires the unpublished
+    // candidate and its new private tail, not any source or destination root.
+    auto next = replacement->commit();
+    if (ancestor.valid())
+    {
+        auto use = table_.touchEffectiveUse(source);
+        if (!use) return false;
+        pending_prefix_use_ = std::move(use);
+        ancestor_ = ancestor;
+    }
+    install(std::move(next), rows);
     private_tail_grant_ = std::move(grant);
     return true;
 }

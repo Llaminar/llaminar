@@ -22,6 +22,7 @@
 
 namespace llaminar2
 {
+class PooledKVBlockForward;
 /** @brief Explicit admitted table metadata and concurrent snapshot envelope. */
 struct CPUFP32PagedKVTableGeometry
 {
@@ -134,6 +135,7 @@ public:
         Snapshot commit();
     private:
         friend class CPUFP32PagedKVTable;
+        friend class PooledKVBlockForward;
         Update(std::shared_ptr<CPUFP32PagedKVTable> table, size_t bank, std::uint64_t version);
         /** @return An operation-only view after authenticating every newly staged extent. */
         CPUFP32PagedKVView stagedView(PhysicalPagePool::FrameLayer layer,

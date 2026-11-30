@@ -183,6 +183,9 @@ TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
     const auto &original = src->publication().snapshot;
     const auto shared = original.pageAt(0)->frameIdentity();
     ASSERT_TRUE(dst->attachPrefix(*src, 5));
+    EXPECT_EQ(dst->prefixAncestor(), src->publication().ref);
+    EXPECT_EQ(table->effectiveUseWatermark(), 1u); // One touch for all layers.
+    EXPECT_FALSE(table->effectiveUseMayEvict(original.version()));
     EXPECT_EQ(dst->publication().snapshot.pageAt(0)->frameIdentity(), shared);
     EXPECT_NE(dst->publication().snapshot.pageAt(1)->frameIdentity(), original.pageAt(1)->frameIdentity());
     EXPECT_FALSE(pool->tryAdmit(2)); // Three live frames, not four.
@@ -242,6 +245,103 @@ TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
     restored->commit();
     EXPECT_EQ(restored->position(), 1);
     EXPECT_EQ(retained->view(Layer{2}).rows(), 6);
+}
+
+/** @test One grouped operand borrow preserves every member's frontier on failure. */
+TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
+{
+    constexpr int dimension = 4, block = 4, layers = 2;
+    using Layer = PhysicalPagePool::FrameLayer;
+    const auto device = DeviceId::cpu();
+    const auto placement = CPUStoragePlacement::local();
+    const PhysicalPagePoolGeometry pg{5, layers * block * 2 * dimension * sizeof(float), 6, 4, layers};
+    const CPUFP32PagedKVTableGeometry tg{4, 6, 4, block, 8};
+    const auto bytes = PhysicalPagePool::physicalBytes(pg, device) +
+        CPUFP32PagedKVTable::physicalBytes(tg, device) +
+        3 * PooledKVBlockForward::physicalBytes(2, device, placement);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pg, placement);
+    auto table = CPUFP32PagedKVTable::create(authority, device, tg);
+    PooledKVBlockForward a(*pool, *table, device, placement, 2, 1, 0, 1, dimension);
+    PooledKVBlockForward b(*pool, *table, device, placement, 2, 2, 1, 1, dimension);
+    PooledKVBlockForward c(*pool, *table, device, placement, 2, 3, 2, 1, dimension);
+    ASSERT_TRUE(a.prepare(1));
+    ASSERT_TRUE(b.prepare(1));
+    ASSERT_TRUE(c.prepare(1));
+    std::array members{&a, &c, &b};
+    std::array<PooledKVBlockForward::PooledKVReadViewLease, 3> reads;
+    std::array<PagedKVReadView, 3> views;
+    int calls = 0;
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        const Layer named{layer};
+        for (std::size_t row = 0; row < members.size(); ++row)
+        {
+            std::array<float, dimension> kv{};
+            kv[0] = static_cast<float>(100 * layer + row);
+            members[row]->writeLayer(named, kv, kv);
+        }
+        if (layer == 0)
+        {
+            const std::array duplicate{&a, &b, &a};
+            EXPECT_THROW(PooledKVBlockForward::consumeLayerGroup(named,
+                duplicate, reads, views, [](auto) { return true; }), std::logic_error);
+            EXPECT_FALSE(PooledKVBlockForward::consumeLayerGroup(named,
+                members, reads, views, [](auto) { return false; }));
+            EXPECT_THROW(PooledKVBlockForward::consumeLayerGroup(named, members, reads, views,
+                [](auto) -> bool { throw std::runtime_error("synchronous kernel failure"); }),
+                std::runtime_error);
+            EXPECT_TRUE(std::ranges::all_of(views, [](auto view) { return !view.valid(); }));
+        }
+        ASSERT_TRUE(PooledKVBlockForward::consumeLayerGroup(named, members, reads, views,
+            [&](std::span<const PagedKVReadView> operands) {
+                ++calls;
+                EXPECT_EQ(operands.size(), members.size());
+                for (std::size_t row = 0; row < operands.size(); ++row)
+                {
+                    EXPECT_TRUE(operands[row].valid());
+                    const auto &native = *static_cast<const CPUFP32PagedKVView *>(operands[row].native_handle);
+                    EXPECT_EQ(native.rows(), 1);
+                    EXPECT_EQ(native.key(0, 0)[0], static_cast<float>(100 * layer + row));
+                    EXPECT_FALSE(members[row]->publication().live());
+                }
+                return true;
+            }));
+        EXPECT_TRUE(std::ranges::all_of(views, [](auto view) { return !view.valid(); }));
+    }
+    EXPECT_EQ(calls, layers);
+    for (auto *member : members) ASSERT_TRUE(member->ready());
+    for (auto *member : members)
+    {
+        member->commit();
+        EXPECT_EQ(member->position(), 1);
+        EXPECT_FALSE(member->ready());
+    }
+    c.clear();
+    ASSERT_TRUE(c.attachPrefix(a, 1));
+    const auto source = a.publication().ref;
+    EXPECT_EQ(c.prefixAncestor(), source);
+    EXPECT_EQ(table->effectiveUseWatermark(), 1u);
+    EXPECT_FALSE(table->effectiveUseMayEvict(source.publication_version));
+    ASSERT_TRUE(c.prepare(1));
+    std::array<float, dimension> kv{};
+    c.writeLayer(Layer{0}, kv, kv);
+    ASSERT_FALSE(c.consumeLayer(Layer{0}, [](const auto &) { return false; }));
+    c.cancel();
+    EXPECT_FALSE(table->effectiveUseMayEvict(source.publication_version));
+    ASSERT_TRUE(c.prepare(1));
+    for (std::size_t layer = 0; layer < layers; ++layer)
+    {
+        c.writeLayer(Layer{layer}, kv, kv);
+        ASSERT_TRUE(c.consumeLayer(Layer{layer}, [](const auto &) { return true; }));
+    }
+    c.commit();
+    EXPECT_TRUE(table->effectiveUseMayEvict(source.publication_version));
+    EXPECT_EQ(c.position(), 2);
 }
 
 /** @test Two published table versions remain immutable until their original borrowers retire. */
