@@ -177,13 +177,15 @@ namespace llaminar2::test
          * request's prefix is demoted to the disk retention tier, and a later
          * request with the SAME prompt content is restored from that tier —
          * the event carries pooled_hit + the restored-row count and the
-         * storage tier. Cap opts in explicitly here (this harness drives
-         * serving rows without HTTP serve mode, where Auto keeps the ring). */
+         * storage tier. The packed pool follows from serving facts alone:
+         * this harness drives serving rows directly, so it declares serve
+         * mode, and the authored cap only bounds the pool. */
         class PooledCPUBatching : public ContinuousBatchingCPU
         {
         protected:
             void adjust(OrchestrationConfig &config) const override
             {
+                config.serve_mode = true;
                 auto &tiers = config.paged_kv_tiers;
                 tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
                 config.kv_cache_precision = "fp32";

@@ -6,13 +6,12 @@
  * paged pool whose seats are the serving slots. It is a serving-only owner:
  * ordinary single-request execution keeps the ring cache.
  *
- * Selection is one pure decision over typed startup facts so the runner,
- * tests and diagnostics share one rule:
- * - Auto selects the packed route for HTTP serving on one original CPU
- *   participant running a dense attention-only model without MTP, when the
- *   resolved KV storage is a supported pooled codec. Other topologies and
- *   codecs keep their existing ring implementation.
- * - Cap is an explicit opt-in: any ineligible fact is a precise refusal.
+ * The route follows from typed topology and codec facts alone: HTTP serving
+ * on one original CPU participant running a dense attention-only model
+ * without MTP, with a supported pooled KV codec. No configuration value picks
+ * between the ring and the packed pool. The paged-KV pool controls only bound
+ * the packed pool, so authoring one where the facts select the ring is a
+ * precise refusal rather than an inert setting.
  *
  * Pooled and tier paths support only the needed codecs: FP32 is the oracle
  * and FP16 is the general production codec once its pooled view, append and
@@ -44,7 +43,6 @@ namespace llaminar2
     /** @brief Startup facts the selection reads; no defaults are implied. */
     struct PackedCPUServingFacts
     {
-        PagedKVPoolBudgetMode pool_budget_mode = PagedKVPoolBudgetMode::Auto;
         /** Whether the process serves HTTP requests (continuous batching). */
         bool serving = false;
         /** Exactly one original, non-retained CPU participant on one rank. */
@@ -53,6 +51,8 @@ namespace llaminar2
         bool dense_attention_without_mtp = false;
         /** Resolved KV storage precision (never AUTO here). */
         ActivationPrecision kv_storage = ActivationPrecision::FP32;
+        /** An explicit pool cap was authored (bounds the packed pool only). */
+        bool pool_cap_authored = false;
         bool disk_enabled = false;
     };
 
@@ -60,6 +60,8 @@ namespace llaminar2
     struct PackedCPUServingSelection
     {
         PackedCPUServingRoute route = PackedCPUServingRoute::Ring;
+        /** Why the facts select the ring (diagnostic; empty for packed). */
+        std::string ring_reason;
         std::string refusal;
 
         bool ok() const noexcept { return refusal.empty(); }
@@ -81,32 +83,33 @@ namespace llaminar2
     /**
      * @brief Resolve the CPU serving KV route from typed startup facts.
      * @param facts Resolved startup facts.
-     * @return The selected route, or a refusal for an explicit Cap that
-     *         cannot be honoured or a disk tier the codec cannot consume.
+     * @return The selected route, or a refusal for a pool cap authored where
+     *         the facts select the ring, or a disk tier the codec cannot
+     *         consume.
      */
     inline PackedCPUServingSelection resolvePackedCPUServingRoute(const PackedCPUServingFacts &facts)
     {
-        const bool cap = facts.pool_budget_mode == PagedKVPoolBudgetMode::Cap;
-        const auto refuse = [](std::string reason) {
-            return PackedCPUServingSelection{PackedCPUServingRoute::Ring, std::move(reason)};
-        };
-        const auto ring = PackedCPUServingSelection{PackedCPUServingRoute::Ring, {}};
-        // Auto only replaces the ring where the packed owner is consumed: the
-        // continuous-batching serving rows. Cap keeps its explicit meaning.
-        if (!cap && !facts.serving)
+        const char *ring_reason = nullptr;
+        if (!facts.serving)
+            ring_reason = "the packed pool serves HTTP continuous batching only";
+        else if (!facts.single_cpu_participant)
+            ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
+        else if (!facts.dense_attention_without_mtp)
+            ring_reason = "the packed pool currently requires a dense attention-only model without MTP";
+        else if (!isPooledServingKVCodec(facts.kv_storage))
+            ring_reason = "the packed pool supports the fp32 and q16_1 KV codecs only "
+                          "(fp16 until its pooled path lands, q8_1 and tq are ring-only)";
+        if (ring_reason != nullptr)
+        {
+            PackedCPUServingSelection ring{PackedCPUServingRoute::Ring, ring_reason, {}};
+            if (facts.pool_cap_authored)
+                ring.refusal = std::string("--paged-kv-pool-mode cap bounds the packed KV pool, "
+                                           "which this run does not use: ") + ring_reason;
             return ring;
-        if (!facts.single_cpu_participant)
-            return cap ? refuse("Packed CPU serving requires one original, non-retained CPU continuation participant")
-                       : ring;
-        if (!facts.dense_attention_without_mtp)
-            return cap ? refuse("Packed CPU serving currently requires a dense attention-only model without MTP")
-                       : ring;
-        if (!isPooledServingKVCodec(facts.kv_storage))
-            return cap ? refuse("Packed CPU serving supports the pooled fp32 and q16_1 KV codecs only; "
-                                "ring-only codecs (fp16 until its pooled path lands, q8_1, tq) are not pooled")
-                       : ring;
+        }
         if (facts.disk_enabled && facts.kv_storage != ActivationPrecision::FP32)
-            return refuse("Packed CPU q16_1 KV disk archive is not implemented yet; disable the paged KV disk tier or select fp32 KV storage");
-        return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}};
+            return PackedCPUServingSelection{PackedCPUServingRoute::Ring, {},
+                "Packed CPU q16_1 KV disk archive is not implemented yet; disable the paged KV disk tier or select fp32 KV storage"};
+        return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}, {}};
     }
 } // namespace llaminar2

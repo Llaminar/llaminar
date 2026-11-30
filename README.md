@@ -436,13 +436,15 @@ These values are exact: if the selected runner cannot provide S slots, startup
 fails instead of serializing. Continuous batching is currently available for a
 single CPU participant; other topologies keep the serialized path.
 
-On a single CPU participant running a dense model without MTP, the server keeps
-the KV cache of all slots in one shared paged pool sized by memory admission.
-The `--paged-kv-*` flags adjust that pool:
+On a single CPU participant running a dense model without MTP, with fp32 or
+q16_1 KV storage, the server keeps the KV cache of all slots in one shared
+paged pool (the packed pool) instead of a separate cache per request. This
+choice follows from the topology and model alone. The `--paged-kv-*` flags
+adjust that pool and are refused when a run does not use it:
 
 | Flag | Meaning |
 |---|---|
-| `--paged-kv-pool-mode auto\|cap` | `auto` sizes the pool from the remaining admitted memory; `cap` requires the packed pool and bounds it |
+| `--paged-kv-pool-mode auto\|cap` | `auto` sizes the pool from the remaining admitted memory; `cap` bounds it by the budget below |
 | `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes` | The finite pool budget for `cap` |
 | `--paged-kv-disk true`, `--paged-kv-disk-cap-mb`, `--paged-kv-disk-dir`, `--paged-kv-disk-journal` | Optional disk tier for retained prefixes (fp32 KV only for now) |
 | `--paged-kv-host-tier`, `--paged-kv-host-cap-mb` | Host retained tier for GPU routes; CPU pools use `off` |

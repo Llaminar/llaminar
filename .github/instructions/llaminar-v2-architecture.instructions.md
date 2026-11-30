@@ -1803,8 +1803,10 @@ and admits queued requests into free slots. Other topologies use
 startup.
 
 On one original CPU participant running a dense attention-only model without
-MTP, `resolvePackedCPUServingRoute` replaces the ring KV with one packed paged
-pool whose seats are the serving slots. The planner seals the pool's native KV
+MTP, with a supported pooled codec, `resolvePackedCPUServingRoute` replaces
+the ring KV with one packed paged pool whose seats are the serving slots. The
+route follows from those facts alone; the paged-KV controls only bound the pool
+and are refused where the facts select the ring. The planner seals the pool's native KV
 codec into `PagedKVInstancePlan::table_geometry.format`; the runner never
 transcodes between codecs. `PagedKVInstance` owns the pool, table, seats and
 optional disk route; `PooledServingSlotOwner` binds slots to seats, and

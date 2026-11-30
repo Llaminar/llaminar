@@ -22701,11 +22701,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
                 profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
             const auto selection = resolvePackedCPUServingRoute({
-                .pool_budget_mode = paged_tiers.pool_budget_mode,
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
                 .dense_attention_without_mtp = dense,
                 .kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true),
+                .pool_cap_authored = paged_tiers.pool_budget_mode == PagedKVPoolBudgetMode::Cap,
                 .disk_enabled = paged_tiers.disk_enabled,
             });
             if (!selection.ok())

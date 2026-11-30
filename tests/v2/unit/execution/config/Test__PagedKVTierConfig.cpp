@@ -99,24 +99,32 @@ TEST(PagedKVTierConfig, CompleteIntentSurvivesResolutionUnchanged)
 
 namespace
 {
-/** @brief An eligible HTTP-serving dense CPU participant under Auto. */
+/** @brief An eligible HTTP-serving dense CPU participant with defaults. */
 PackedCPUServingFacts eligibleServing()
 {
     return PackedCPUServingFacts{
-        .pool_budget_mode = PagedKVPoolBudgetMode::Auto,
         .serving = true,
         .single_cpu_participant = true,
         .dense_attention_without_mtp = true,
         .kv_storage = ActivationPrecision::Q16_1,
+        .pool_cap_authored = false,
         .disk_enabled = false,
     };
 }
+
+/** @return Whether the facts select the ring without a refusal. */
+bool selectsRing(const PackedCPUServingFacts &facts)
+{
+    const auto selection = resolvePackedCPUServingRoute(facts);
+    return selection.ok() && selection.route == PackedCPUServingRoute::Ring &&
+           !selection.ring_reason.empty();
+}
 } // namespace
 
-/** @test Auto selects the packed owner for dense single-participant CPU HTTP
- * serving with the production default Q16_1 codec and the disk tier off, and
- * for FP32 with or without disk. */
-TEST(PagedKVTierConfig, AutoSelectsPackedForEligibleCPUServing)
+/** @test The packed pool follows from facts alone: dense single-participant
+ * CPU HTTP serving with the production default Q16_1 codec and disk off, and
+ * FP32 with or without disk. An authored cap only bounds that same pool. */
+TEST(PagedKVTierConfig, PackedRouteFollowsEligibleServingFacts)
 {
     EXPECT_TRUE(resolvePackedCPUServingRoute(eligibleServing()).packed());
     auto fp32 = eligibleServing();
@@ -124,44 +132,44 @@ TEST(PagedKVTierConfig, AutoSelectsPackedForEligibleCPUServing)
     EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
     fp32.disk_enabled = true;
     EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
+    auto capped = eligibleServing();
+    capped.pool_cap_authored = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(capped).packed())
+        << "a cap bounds the pool; it neither selects nor changes the route";
 }
 
-/** @test Auto keeps the existing ring owner where the packed route is not
- * consumed or not yet implemented; these are ordinary selections, never
- * refusals. */
-TEST(PagedKVTierConfig, AutoKeepsRingOutsideThePackedServingScope)
+/** @test Every ineligible fact selects the ring with a diagnostic reason,
+ * regardless of the pool controls. */
+TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
 {
-    const auto ringOk = [](const PackedCPUServingFacts &facts) {
-        const auto selection = resolvePackedCPUServingRoute(facts);
-        return selection.ok() && selection.route == PackedCPUServingRoute::Ring;
-    };
     auto facts = eligibleServing();
     facts.serving = false;
-    EXPECT_TRUE(ringOk(facts)) << "single-request execution keeps the ring";
+    EXPECT_TRUE(selectsRing(facts)) << "single-request execution keeps the ring";
     facts = eligibleServing();
     facts.single_cpu_participant = false;
-    EXPECT_TRUE(ringOk(facts));
+    EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
     facts.dense_attention_without_mtp = false;
-    EXPECT_TRUE(ringOk(facts));
+    EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
-    EXPECT_TRUE(ringOk(facts));
+    EXPECT_TRUE(selectsRing(facts));
 }
 
-/** @test Cap is an explicit opt-in: every ineligible fact refuses precisely
- * (including outside HTTP serving, which keeps the existing Cap meaning). */
-TEST(PagedKVTierConfig, CapRefusesEveryIneligibleFact)
+/** @test No config value selects the implementation: an authored pool cap
+ * where the facts select the ring is refused precisely (never an inert cap,
+ * never a forced packed route). */
+TEST(PagedKVTierConfig, PoolCapOnTheRingRouteRefuses)
 {
-    auto facts = eligibleServing();
-    facts.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
-    facts.serving = false;
-    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed())
-        << "Cap opts in independently of HTTP serving";
-    auto refusal = [](PackedCPUServingFacts f) {
-        f.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
-        return resolvePackedCPUServingRoute(f).refusal;
+    const auto refusal = [](PackedCPUServingFacts f) {
+        f.pool_cap_authored = true;
+        const auto selection = resolvePackedCPUServingRoute(f);
+        EXPECT_FALSE(selection.packed());
+        return selection.refusal;
     };
+    auto facts = eligibleServing();
+    facts.serving = false;
+    EXPECT_NE(refusal(facts).find("HTTP continuous batching"), std::string::npos);
     facts = eligibleServing();
     facts.single_cpu_participant = false;
     EXPECT_NE(refusal(facts).find("one original"), std::string::npos);
@@ -173,15 +181,13 @@ TEST(PagedKVTierConfig, CapRefusesEveryIneligibleFact)
     EXPECT_NE(refusal(facts).find("fp32 and q16_1"), std::string::npos);
 }
 
-/** @test Until the Q16_1 archive lands, a configured disk tier refuses under
- * both modes instead of being left unconsumed. */
+/** @test Until the Q16_1 archive lands, a configured disk tier refuses
+ * instead of being left unconsumed. */
 TEST(PagedKVTierConfig, Q16PackedServingRefusesDiskTier)
 {
     auto facts = eligibleServing();
     facts.disk_enabled = true;
-    const auto automatic = resolvePackedCPUServingRoute(facts);
-    EXPECT_FALSE(automatic.ok());
-    EXPECT_NE(automatic.refusal.find("disk archive is not implemented"), std::string::npos);
-    facts.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
-    EXPECT_FALSE(resolvePackedCPUServingRoute(facts).ok());
+    const auto selection = resolvePackedCPUServingRoute(facts);
+    EXPECT_FALSE(selection.ok());
+    EXPECT_NE(selection.refusal.find("disk archive is not implemented"), std::string::npos);
 }
