@@ -1748,6 +1748,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/coherence/CrossDomainTransfer.cpp
     execution/config/HybridPrecisionConfig.cpp
     execution/config/InferenceMode.cpp
+    execution/config/ServingCapacity.cpp
+    execution/config/ServingPoolMemoryDemand.cpp
     execution/local_execution/device/DeviceWorkspaceManager.cpp
     execution/local_execution/device/WorkspaceDescriptor.cpp
     execution/local_execution/device/WorkspaceAllocator.cpp

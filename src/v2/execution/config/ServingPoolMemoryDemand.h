@@ -19,16 +19,14 @@
 #pragma once
 
 #include "execution/config/ServingCapacity.h"
-#include "planning/PhysicalMemoryBOM.h"
 
 #include <cstdint>
-#include <limits>
 #include <optional>
-#include <stdexcept>
-#include <string>
 
 namespace llaminar2
 {
+    class PhysicalMemoryBOMBuilder;
+
     /** @brief Per-accepted-response hosting budget for the serving pool. */
     struct ServingPoolPerResponseBudget
     {
@@ -42,10 +40,7 @@ namespace llaminar2
          *  the typed BOM estimation — the value is expected to become plan/
          *  configuration-derived; it is a starting default, not certified
          *  geometry. */
-        [[nodiscard]] static ServingPoolPerResponseBudget defaultPolicy()
-        {
-            return ServingPoolPerResponseBudget{64 * 1024};
-        }
+        [[nodiscard]] static ServingPoolPerResponseBudget defaultPolicy();
     };
 
     /**
@@ -66,32 +61,13 @@ namespace llaminar2
          *        prices capacity-one serving but rejects S > 1 (bytesFor()).
          * @throws std::invalid_argument For a negative vocabulary.
          */
-        [[nodiscard]] static ServingSlotDecisionGeometry forVocabulary(int vocab_size)
-        {
-            if (vocab_size < 0)
-                throw std::invalid_argument("Serving slot decision geometry requires a nonnegative vocabulary");
-            return ServingSlotDecisionGeometry{static_cast<std::uint64_t>(vocab_size)};
-        }
+        [[nodiscard]] static ServingSlotDecisionGeometry forVocabulary(int vocab_size);
 
         /**
          * @return Retained decision-logits bytes for @p resident_slots slots.
          * @throws std::invalid_argument For S > 1 without a vocabulary.
          */
-        [[nodiscard]] std::uint64_t bytesFor(int resident_slots) const
-        {
-            if (resident_slots <= 0)
-                return 0;
-            const auto slots = static_cast<std::uint64_t>(resident_slots);
-            if (vocab_size == 0)
-            {
-                if (resident_slots == 1)
-                    return 0; // serialized capacity-one executor: no retained rows
-                throw std::invalid_argument("Serving slot decision geometry is unset");
-            }
-            if (vocab_size > std::numeric_limits<std::uint64_t>::max() / sizeof(float) / slots)
-                throw std::overflow_error("Serving slot decision storage overflows uint64");
-            return slots * vocab_size * sizeof(float);
-        }
+        [[nodiscard]] std::uint64_t bytesFor(int resident_slots) const;
     };
 
     /**
@@ -105,29 +81,15 @@ namespace llaminar2
      *
      * @param capacity Resolved serving capacity (R/S/Q, already envelope-checked).
      * @param budget Typed per-response hosting budget.
+     * @param slots Model vocabulary geometry for retained decision rows.
      * @return Exact total demand in bytes.
      * @throws std::invalid_argument For a non-positive budget.
      * @throws std::overflow_error When the demand cannot be represented.
      */
-    [[nodiscard]] inline std::uint64_t servingPoolMemoryDemand(
+    [[nodiscard]] std::uint64_t servingPoolMemoryDemand(
         const ResolvedServingCapacity &capacity,
         const ServingPoolPerResponseBudget &budget,
-        const ServingSlotDecisionGeometry &slots)
-    {
-        if (budget.bytes_per_response == 0)
-            throw std::invalid_argument("Serving pool per-response budget must be positive");
-        const auto leases = static_cast<std::uint64_t>(capacity.responseLeases());
-        if (leases == 0)
-            throw std::invalid_argument("Serving pool response leases must be positive");
-        if (budget.bytes_per_response >
-            std::numeric_limits<std::uint64_t>::max() / leases)
-            throw std::overflow_error("Serving pool memory demand overflows uint64");
-        const std::uint64_t responses = budget.bytes_per_response * leases;
-        const std::uint64_t decisions = slots.bytesFor(capacity.residentSlots());
-        if (decisions > std::numeric_limits<std::uint64_t>::max() - responses)
-            throw std::overflow_error("Serving pool memory demand overflows uint64");
-        return responses + decisions;
-    }
+        const ServingSlotDecisionGeometry &slots);
 
     /**
      * @brief FAIL-CLOSED serving-pool demand decision for one rank (BOM gate).
@@ -143,23 +105,13 @@ namespace llaminar2
      * @throws std::logic_error When serving is selected without a sealed
      *         request authority.
      */
-    [[nodiscard]] inline std::optional<std::uint64_t> servingPoolDemandForRank(
+    [[nodiscard]] std::optional<std::uint64_t> servingPoolDemandForRank(
         bool serve_mode,
         const std::optional<int> &sealed_authority,
         int rank,
         const ServingCapacityRequest &request,
         const ServingSlotDecisionGeometry &slots,
-        const ServingPoolPerResponseBudget &budget = ServingPoolPerResponseBudget::defaultPolicy())
-    {
-        if (!serve_mode)
-            return std::nullopt;
-        if (!sealed_authority)
-            throw std::logic_error(
-                "Serve mode requires a sealed request authority before BOM admission");
-        if (rank != *sealed_authority)
-            return std::nullopt; // follower rank: no serving pool charge
-        return servingPoolMemoryDemand(resolveInstalledServingCapacity(request), budget, slots);
-    }
+        const ServingPoolPerResponseBudget &budget = ServingPoolPerResponseBudget::defaultPolicy());
 
     /**
      * @brief Charge one serving pool demand on a physical-memory BOM builder.
@@ -168,12 +120,8 @@ namespace llaminar2
      *  same typed bytes directly in MemoryPlanner; candidate-admission and MoE
      *  pipeline/overlay aggregate wiring is still INCOMPLETE (open).
      */
-    inline void addServingPoolDemand(PhysicalMemoryBOMBuilder &builder,
-                                     const ResolvedServingCapacity &capacity,
-                                     const ServingPoolPerResponseBudget &budget,
-                                     const ServingSlotDecisionGeometry &slots)
-    {
-        builder.add(PhysicalMemoryOwner::ServingResponsePool,
-                    servingPoolMemoryDemand(capacity, budget, slots));
-    }
+    void addServingPoolDemand(PhysicalMemoryBOMBuilder &builder,
+                              const ResolvedServingCapacity &capacity,
+                              const ServingPoolPerResponseBudget &budget,
+                              const ServingSlotDecisionGeometry &slots);
 } // namespace llaminar2
