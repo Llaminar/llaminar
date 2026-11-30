@@ -71,6 +71,10 @@ struct PooledPrefixRecord
      * (any class). Used by the canonical stem index and by disk-restore
      * identity verification; a hash is only an accelerator. */
     std::vector<int32_t> record_tokens;
+    /** @brief D1 exact cache-key bytes that created this namespace partition
+     * (the namespace hash is only an accelerator; sharing and restore require
+     * the exact key bytes, collision-resolving access control). */
+    std::string record_key;
     /** @return True while the record holds a cache-owned immutable backing. */
     bool ramResident() const noexcept { return ram != nullptr; }
     int ram_rows = 0;
@@ -102,6 +106,7 @@ struct PooledLiveStem
     std::uint64_t namespace_id = 0;
     std::uint64_t prefix_id = 0;
     int slot = -1;
+    std::string cache_key;
     std::vector<int32_t> tokens;
 };
 
@@ -223,23 +228,23 @@ public:
      * fresh; no partial-prefix alias ever shares beyond the common prefix.
      */
     PooledPrefixRecord *findSharedStem(std::uint64_t namespace_id,
-        const std::vector<int32_t> &prompt, std::size_t &shared_rows);
+        std::string_view cache_key, const std::vector<int32_t> &prompt,
+        std::size_t &shared_rows);
     /** @brief Register the exact token ancestry of a live seat (canonical
      * live-stem index). */
     void registerLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        int slot, const std::vector<int32_t> &tokens);
+        int slot, std::string_view cache_key, const std::vector<int32_t> &tokens);
     /** @brief Retire a live-stem index entry (seat closed). */
     void unregisterLiveStem(std::uint64_t namespace_id, std::uint64_t prefix_id,
         int slot);
     /** @brief Canonical live-stem lookup: longest exact-token prefix over
      * registered live seats in the namespace. @return slot + shared rows. */
-    std::optional<std::pair<int, std::size_t>> findLiveSharedStem(
-        std::uint64_t namespace_id, const std::vector<int32_t> &prompt);
+    const std::vector<PooledLiveStem> &liveStems() const noexcept { return live_stems_; }
     /** @brief Set the record's exact token ancestry (caller-authoritative
      * at admission/demotion time). Records without tokens refuse shared
      * attaches (fail closed). */
     bool setRecordTokens(std::uint64_t namespace_id, std::uint64_t prefix_id,
-        const std::vector<int32_t> &tokens);
+        const std::vector<int32_t> &tokens, std::string_view cache_key);
 
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,

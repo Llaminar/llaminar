@@ -550,9 +550,10 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
 {
     SlotFixture fx(2);
     // Distinct capacities: the retention OWNER keeps both records; the RAM
-    // CAP (1) is the tier pressure that forces the oldest backing to disk.
+    // CAP (2 frames = 12 rows) is the tier pressure that forces the oldest
+    // backing to disk, and an oversized candidate alone can never pass.
     PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
-        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/2);
     const std::vector<int32_t> prompt_a{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
     std::string error;
@@ -984,9 +985,13 @@ TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
     EXPECT_EQ(restored, 0);
     EXPECT_TRUE(seen.hit);
     EXPECT_EQ(seen.source_tier, "disk");
+    // Read-only hit custody: the hit did NOT unlink the disk extent.
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 8192u)
+        << "zero unlinks on a no-pressure hit (extents stay the durable copy)";
     EXPECT_EQ(seen.matched_blocks, 0);
     EXPECT_FALSE(owner.bindingFor(0)->publication().live());
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 8192u)
+        << "the hit did not unlink the durable extent";
 
     occupied.clear();
     auto &seat = *owner.bindingFor(0);
@@ -1036,7 +1041,9 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
         std::string restore_refusal;
         ASSERT_TRUE(flow->restore(1, 100, hit, &restore_refusal)) << restore_refusal;
         EXPECT_EQ(hit.position(), 12);
-        EXPECT_EQ(flow->record(1, 100)->stored_rows, 0); // consumed by the hit
+        // Read-only hit custody: the extents stay the durable copy (no
+        // unlink, no credit transfer); the effective-use refresh still runs.
+        EXPECT_EQ(flow->record(1, 100)->stored_rows, 8);
         // The hit REFRESHED the lifetime receipt (effective use): the record
         // remains and a re-demotion works after the restore.
         ASSERT_TRUE(flow->setLive(1, 100, false));
@@ -1128,111 +1135,133 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     EXPECT_EQ(flow.count(), 3u); // 200 (live), 300 + the re-admitted 100
 }
 
-/** @test R54e F1 (blocking): the serving boundary must NEVER treat a
- * pending-holding record as content-less — a restore that moved failed
- * retires into pending_retire (R51 two-call window) still owns admitted
- * quota. The next same-prefix admission RE-ATTEMPTS the retries first
- * (heal), then removes the record only when pending is empty (fresh miss);
- * the quota returns to its pre-store value. */
-TEST(PooledServingSlotOwner, PendingOwnedRecordIsRetriedNotSilentlyRetiredAndHeals)
+/** @test R51/R54e at the SERVING boundary under the read-only-hit contract:
+ * an owned extent whose RETIRE failed (here: the backing FILE replaced by a
+ * nonempty directory, so an unlink returns EISDIR) stays owned as
+ * pending_retire; the same-prefix admission is refused precisely until the
+ * quarantine heals, and after healing the prefix is served from the
+ * read-only extents. Never a silent removal, never a served over unhealed
+ * custody. */
+TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
 {
-    if (::geteuid() == 0)
-        GTEST_SKIP() << "directory permissions are bypassed by root; the "
-                        "failure-injection must run unprivileged";
     TraceFixture fx(1 << 20, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        std::nullopt, 42, 4, 8, /*ram_capacity=*/2);
-    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
-    const std::vector<int32_t> other{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
+    const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
     std::string error;
     int restored = -1;
-    // A: miss -> RAM custody; then the DISTINCT prefix exceeds the two-frame
-    // backing cap, so A's backing reaches disk exactly once (pressure).
-    ASSERT_TRUE(owner.admitSlot(0, 201, "24h", "k", prompt, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
+    ASSERT_TRUE(owner.admitSlot(0, 701, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+        std::array{publishArchive(*fx.instance, 8, 1)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    ASSERT_TRUE(owner.admitSlot(1, 2010, "24h", "k", other, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
+    // Pressure: p2's demotion evicts p1's backing to disk (one extent).
+    ASSERT_TRUE(owner.admitSlot(1, 702, "", "", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
+        std::array{publishArchive(*fx.instance, 8, 2)}, 0, 0));
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    // The R51 two-call window: remove directory WRITE so the restore's retires
-    // fail after the successful import (reads still work).
+    const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
+    const auto *disc = owner.flow().record(0, pfx1);
+    ASSERT_TRUE(disc != nullptr);
+    ASSERT_EQ(disc->head_extents.size(), 1u);
+    // Quarantine: move the owned extent into pending_retire and replace its
+    // backing file with a NONEMPTY directory (unlink fails EISDIR).
+    auto *mutable_rec = owner.flow().mutableRecord(0, pfx1);
+    std::string victim_path;
+    {
+        const auto &ext = mutable_rec->head_extents[0];
+        victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
+            std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
+        if (ext.layer >= 0)
+            victim_path += ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+        mutable_rec->pending_retire.push_back(ext);
+        mutable_rec->head_extents.clear();
+        mutable_rec->stored_rows = 0; // Production discard shape: no content.
+    }
     std::error_code ec;
-    std::filesystem::permissions(fx.dir.path,
-        std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::remove, ec);
-    ASSERT_FALSE(ec);
-    // B: same prefix -> HIT (restore succeeds; the retires EACCES -> the
-    // record becomes content-less WITH pending_retire owning the quota).
-    ASSERT_TRUE(owner.admitSlot(0, 202, "24h", "k", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 11); // Full hit: the terminal prompt row outstanding.
-    const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
-    EXPECT_GT(quota_holding, 0u);
+    ASSERT_TRUE(std::filesystem::remove(victim_path, ec));
+    ASSERT_TRUE(std::filesystem::create_directory(victim_path, ec));
+    ASSERT_TRUE(std::filesystem::create_directory(victim_path + "/blocker", ec));
+    EXPECT_EQ(owner.flow().diskOwnedBytes(),
+        fx.instance->diskStore()->quota().bytesAdmitted())
+        << "pending bytes stay owned (quota closure)";
+    // Unhealed: refused precisely, no silent removal, no serve.
     owner.releaseSlot(0);
-    // Heal: restore write permission; the next same-prefix admission retries
-    // pending FIRST, then removes the (now truly content-less) record and
-    // admits FRESH — the held quota is released, never silently stranded.
-    std::filesystem::permissions(fx.dir.path,
-        std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::add);
-    restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 203, "24h", "k", prompt, restored, error))
-        << error;
-    EXPECT_EQ(restored, 0); // fresh miss (the record was retired-owned).
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
-        << "the owned pending quota must be released by the retry";
-}
-
-/** @test R54e F1 fail branch: while the pending retries STILL fail (write
- * permission not restored), the same-prefix admission is REFUSED precisely —
- * the record keeps the pending quota (owned, healed later) instead of being
- * silently removed; after the heal, the SAME prefix admits fresh. */
-TEST(PooledServingSlotOwner, PendingOwnedRecordRefusesAdmissionUntilHealed)
-{
-    if (::geteuid() == 0)
-        GTEST_SKIP() << "directory permissions are bypassed by root; the "
-                        "failure-injection must run unprivileged";
-    TraceFixture fx(1 << 20, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        std::nullopt, 42, 4, 8, /*ram_capacity=*/2);
-    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
-    const std::vector<int32_t> other{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
-    std::string error;
-    int restored = -1;
-    ASSERT_TRUE(owner.admitSlot(0, 211, "24h", "k", prompt, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(std::array{publishArchive(*fx.instance, 12, 1)}, 0, 0));
-    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
-    ASSERT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    ASSERT_TRUE(owner.admitSlot(1, 2110, "24h", "k", other, restored, error)) << error;
-    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(std::array{publishArchive(*fx.instance, 12, 2)}, 0, 0));
-    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
-    std::error_code ec;
-    std::filesystem::permissions(fx.dir.path,
-        std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::remove, ec);
-    ASSERT_FALSE(ec);
-    ASSERT_TRUE(owner.admitSlot(0, 212, "24h", "k", prompt, restored, error)) << error;
-    EXPECT_EQ(restored, 11); // Full hit: the terminal prompt row outstanding.
-    const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
-    EXPECT_GT(quota_holding, 0u);
-    owner.releaseSlot(0);
-    // Still unhealed: the admission must REFUSE precisely (never remove).
-    restored = -1;
-    EXPECT_FALSE(owner.admitSlot(0, 213, "24h", "k", prompt, restored, error));
-    EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_holding)
-        << "the admitted quota stays owned by the record";
-    // Heal -> the same prefix admits fresh (the retry released the quota).
-    std::filesystem::permissions(fx.dir.path,
-        std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::add);
     restored = -1;
     error.clear();
-    ASSERT_TRUE(owner.admitSlot(0, 214, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_FALSE(owner.admitSlot(0, 703, "", "", p1, restored, error));
+    EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
+    EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
+    // Heal: remove the substituted directory (retry = ENOENT healing), then
+    // the same prefix is served with P-1 from the read-only extents.
+    ASSERT_TRUE(std::filesystem::remove_all(victim_path, ec) > 0);
+    restored = -1;
+    error.clear();
+    ASSERT_TRUE(owner.admitSlot(0, 704, "", "", p1, restored, error)) << error;
+    // The healed record was content-less with owned pending quota: the retry
+    // released it and the prefix re-admits FRESH (never a zombie).
     EXPECT_EQ(restored, 0);
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
+}
+
+/** @test R54e F1 fail branch under the same contract: while the pending
+ * retries still fail, the admission is REFUSED precisely and keeps the
+ * quota owned; after the heal the same prefix is served again. */
+TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
+{
+    TraceFixture fx(1 << 20, 2);
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
+    const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
+    const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 711, "", "", p1, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+        std::array{publishArchive(*fx.instance, 8, 11)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.admitSlot(1, 712, "", "", p2, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
+        std::array{publishArchive(*fx.instance, 8, 12)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    const auto pfx1 = hashPrefixBytes(p1.data(), p1.size() * sizeof(int32_t));
+    auto *mutable_rec = owner.flow().mutableRecord(0, pfx1);
+    ASSERT_TRUE(mutable_rec != nullptr);
+    ASSERT_EQ(mutable_rec->head_extents.size(), 1u);
+    std::string victim_path;
+    {
+        const auto &ext = mutable_rec->head_extents[0];
+        victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
+            std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
+        if (ext.layer >= 0)
+            victim_path += ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+        mutable_rec->pending_retire.push_back(ext);
+        mutable_rec->head_extents.clear();
+        mutable_rec->stored_rows = 0; // Production discard shape: no content.
+    }
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::remove(victim_path, ec));
+    ASSERT_TRUE(std::filesystem::create_directory(victim_path, ec));
+    ASSERT_TRUE(std::filesystem::create_directory(victim_path + "/blocker", ec));
+    owner.releaseSlot(0);
+    const auto quota_holding = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(quota_holding, 0u);
+    // Still unhealed: REFUSE precisely (never remove, never serve).
+    restored = -1;
+    error.clear();
+    EXPECT_FALSE(owner.admitSlot(0, 713, "", "", p1, restored, error));
+    EXPECT_NE(error.find("pending retirement"), std::string::npos) << error;
+    EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_holding)
+        << "the admitted quota stays owned by the record";
+    // Heal -> served again (pending cleared by the retry).
+    ASSERT_TRUE(std::filesystem::remove_all(victim_path, ec) > 0);
+    restored = -1;
+    error.clear();
+    ASSERT_TRUE(owner.admitSlot(0, 714, "", "", p1, restored, error)) << error;
+    EXPECT_EQ(restored, 0); // Content-less quarantine healed -> fresh miss.
+    EXPECT_TRUE(owner.flow().record(0, pfx1) != nullptr);
+    EXPECT_TRUE(owner.flow().record(0, pfx1)->pending_retire.empty());
 }
 
 /** @test R53b F-owner: a content-less record at the SERVING boundary (an

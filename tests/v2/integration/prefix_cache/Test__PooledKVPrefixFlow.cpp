@@ -167,10 +167,9 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
         auto &fresh = fx.open(802);
         std::string refusal;
         EXPECT_TRUE(flow.restore(3, 99, fresh, &refusal)) << refusal;
-        // F2: the successful restore RETIRED the demoted extents — the store
-        // quota returns to its PRE-demotion value (0); the disk tier credits
-        // the source after preservation (no anonymous unowned quota).
-        EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+        // S7 read-only hit custody: a hit only READS the extents — zero
+        // unlinks, the durable copy stays the persistent tier.
+        EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
         ASSERT_TRUE(fresh.publication().live());
         EXPECT_EQ(fresh.position(), 12);
         auto reexport = fresh.exportLayer(0);
@@ -179,11 +178,11 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
         const auto b = reexport->serialize();
         ASSERT_EQ(a.size(), b.size());
         EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
-        // The record's extents cleared after the successful restore.
+        // The record's extents REMAIN the persistent tier after the hit.
         const auto *r2 = flow.record(3, 99);
         ASSERT_TRUE(r2 != nullptr);
-        EXPECT_TRUE(r2->tail_extents.empty());
-        EXPECT_TRUE(r2->head_extents.empty());
+        EXPECT_EQ(r2->tail_extents.size(), 1u);
+        EXPECT_EQ(r2->head_extents.size(), 1u);
     }
 }
 
@@ -300,9 +299,12 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
  * quota conservation holds on every step. */
 TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
 {
-    // Two extents per prefix; the second prefix would exceed this quota.
+    // Two extents per prefix. Replacement extents (old+new) coexist until
+    // the new store is durable, so the cap admits the transient set; the
+    // CASCADE then discards the OLDEST-backed victim on genuine overflow
+    // (receipt order decided by the no-copy hit's refresh).
     FlowFixture fx(/*frames=*/16, /*records=*/10,
-                   /*disk_cap=*/3 * FlowFixture::kSectionBytes);
+                   /*disk_cap=*/4 * FlowFixture::kSectionBytes);
     PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
     auto a = publishArchive(fx, 12, 2);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
@@ -328,12 +330,21 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     auto &bb = fx.open(813);
     ASSERT_TRUE(bb.importPrefix(std::array{b}, 0, 0));
     ASSERT_TRUE(flow.demoteTail(4, 100, bb, 1).ok());
+    // A THIRD burst overflows the cap: the cascade discards the OLDEST
+    // receipt (the refreshed no-copy hit), keeping the newest prefix (B)
+    // while the re-stored generation retires exactly.
+    auto c = publishArchive(fx, 12, 4);
+    ASSERT_TRUE(flow.admit(5, 101, "24h", "c").has_value());
+    ASSERT_TRUE(flow.setLive(5, 101, false));
+    auto &bc = fx.open(815);
+    ASSERT_TRUE(bc.importPrefix(std::array{c}, 0, 0));
+    ASSERT_TRUE(flow.demoteTail(5, 101, bc, 1).ok());
     EXPECT_EQ(flow.record(3, 99), nullptr)
-        << "A's extents were discarded as the lowest-value victim";
+        << "the re-stored generation was discarded as the lowest-value victim";
     ASSERT_TRUE(flow.record(4, 100) != nullptr);
-    // Conservation: only B's two rounded extents remain admitted (A's two
-    // were retired by the exact cascade — no quota residue).
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 2 * FlowFixture::kSectionBytes);
+    ASSERT_TRUE(flow.record(5, 101) != nullptr);
+    // Conservation: newest two prefixes admitted exactly; no residue.
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 4 * FlowFixture::kSectionBytes);
     // A's next restore is a MISS (the store was consumed by the discard).
     auto &miss = fx.open(814);
     ASSERT_FALSE(flow.restore(3, 99, miss, nullptr));
@@ -535,32 +546,21 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
     ASSERT_TRUE(demote.ok()) << demote.refusal;
     const auto quota_before = fx.instance->diskStore()->quota().bytesAdmitted();
     ASSERT_GT(quota_before, 0u);
-    // Make the store directory non-writable: read-back + import succeed
-    // (the files stay readable), retire FAILS with EACCES.
+    // Read-only hit custody (S7): a restore must NEVER unlink — the store
+    // directory may be non-writable and the hit still succeeds with every
+    // extent intact (zero unlinks, zero re-puts).
     ASSERT_EQ(::chmod(fx.dir.path.c_str(), 0550), 0);
     auto &fresh = fx.open(809);
     std::string refusal;
     ASSERT_TRUE(flow.restore(3, 96, fresh, &refusal)) << refusal;
-    EXPECT_NE(refusal.find("could not be retired"), std::string::npos);
+    EXPECT_TRUE(refusal.empty());
     const auto *r = flow.record(3, 96);
     ASSERT_TRUE(r != nullptr);
-    EXPECT_EQ(r->head_extents.size(), 0u);
-    EXPECT_EQ(r->tail_extents.size(), 0u);
-    // BOTH extents failed to retire (the whole directory is non-writable):
-    // every one of them stays OWNED — the quota is unchanged (nothing is
-    // anonymously released, nothing leaks unowned).
-    EXPECT_EQ(r->pending_retire.size(), 2u);
+    EXPECT_EQ(r->head_extents.size(), 1u);
+    EXPECT_EQ(r->tail_extents.size(), 1u);
+    EXPECT_TRUE(r->pending_retire.empty());
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_before);
-    // Heal: restore write access -> a later flow operation re-attempts the
-    // pending retires BEFORE any new work (the extents were superseded by
-    // the successful restore — they are residue; retiring them is always
-    // safe). The inadmissible deficit below leaves no resident head, but
-    // the retry must already have released every pending admission.
     ASSERT_EQ(::chmod(fx.dir.path.c_str(), 0755), 0);
-    auto second = flow.demoteTail(3, 96, fresh, 2);
-    EXPECT_FALSE(second.ok());
-    EXPECT_EQ(flow.record(3, 96)->pending_retire.size(), 0u);
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 }
 
 /** @test GATE NEGATIVES: live record refuses demotion; no-demoted record

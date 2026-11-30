@@ -203,6 +203,12 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     const std::uint64_t digest = archiveDigest(archive);
     const PagedKVArchiveExtentKey key{generation, namespace_id, digest, bytes,
         layer, part};
+    // IDEMPOTENT identical put: the exact immutable extent is ALREADY owned by
+    // an earlier write in the same generation — a hit/re-demotion reusing it
+    // must NOT create a second file or double charge. Refuse only when the
+    // identity is genuinely absent from the ledger.
+    if (quota_.contains({generation, namespace_id, digest, bytes, layer, part}))
+        return key;
     // Admit BEFORE any byte reaches storage; refused = no file, no admission.
     if (!quota_.admit({generation, namespace_id, digest, bytes, layer, part}))
     {

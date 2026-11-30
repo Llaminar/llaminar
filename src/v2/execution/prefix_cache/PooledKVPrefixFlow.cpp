@@ -22,6 +22,9 @@ bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
 void rollbackPublishedExtents(PooledKVPrefixFlow &flow,
     PagedKVArchiveStore &store, std::uint64_t ns, std::uint64_t prefix,
     const std::vector<PagedKVArchiveExtentKey> &published);
+void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
+    PagedKVArchiveStore &store, const std::vector<PagedKVArchiveExtentKey> &heads,
+    const std::vector<PagedKVArchiveExtentKey> &tails);
 } // namespace
 
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
@@ -206,11 +209,12 @@ bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) co
 }
 
 bool PooledKVPrefixFlow::setRecordTokens(std::uint64_t ns, std::uint64_t prefix,
-    const std::vector<int32_t> &tokens)
+    const std::vector<int32_t> &tokens, std::string_view cache_key)
 {
     auto *rec = findRecord(ns, prefix);
     if (!rec) return false;
     rec->record_tokens = tokens;
+    rec->record_key = cache_key;
     return true;
 }
 
@@ -240,6 +244,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
     {
         std::string refusal;
         auto key = store->put(section, prefix, ns, &refusal, layer, 0);
+        if (!key)
         if (!key && refusal.find("quota") != std::string::npos)
         {
             if (discardLowestVictim(*this, owner_, *store, ordinal(),
@@ -269,8 +274,7 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         rollbackPublishedExtents(*this, *store, ns, prefix, published);
         return false;
     }
-    rec->head_extents = std::move(published);
-    rec->tail_extents.clear();
+    retireReplacedExtents(*this, *rec, *store, published, {});
     rec->stored_rows = rec->ram_rows;
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
@@ -281,6 +285,37 @@ bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
         "pooled_prefix", "cpu");
     return true;
 }
+
+namespace
+{
+void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
+    PagedKVArchiveStore &store, const std::vector<PagedKVArchiveExtentKey> &heads,
+    const std::vector<PagedKVArchiveExtentKey> &tails)
+{
+    // A successful replacement store leaves the OLD generation extents as
+    // admitted residue. They coexist ONLY until the new store is durable,
+    // then retire exactly (R51: a failure keeps them OWNED in pending).
+    auto replaced = std::move(rec.head_extents);
+    auto replaced_tail = std::move(rec.tail_extents);
+    rec.head_extents = heads;
+    rec.tail_extents = tails;
+    std::vector<PagedKVArchiveExtentKey> pending;
+    auto isNew = [&](const PagedKVArchiveExtentKey &e) {
+        for (const auto &n : heads) if (n == e) return true;
+        for (const auto &n : tails) if (n == e) return true;
+        return false;
+    };
+    auto retireOne = [&](const PagedKVArchiveExtentKey &e) {
+        if (isNew(e)) return;
+        if (!store.retire(e)) pending.push_back(e);
+    };
+    for (const auto &e : replaced) retireOne(e);
+    for (const auto &e : replaced_tail) retireOne(e);
+    if (!pending.empty())
+        rec.pending_retire.insert(rec.pending_retire.end(),
+            pending.begin(), pending.end());
+}
+} // namespace
 
 bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
     const std::vector<int32_t> &tokens, PooledKVBlockForward &binding, int rows)
@@ -306,26 +341,28 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
         ramFrames() >= ram_capacity_ || ramFrames() + candidate_frames > ram_capacity_;
     if (over_provision)
     {
-        // Full owner-order victim list (never a fixed small deficit: the
-        // eviction candidate is the lowest-ranked IDLE RAM holder, which may
-        // rank after every disk-backed idle record).
+        // Prove the ACTUAL frame deficit before any admission: evict
+        // lowest-ranked eligible IDLE RAM-backed records (owner order, one
+        // list pass, unique candidates) until the admitted backing frames
+        // plus the candidate fit the cap; only then publish the new backing.
+        // A legal victim set that still cannot make room refuses (no write).
         const auto victims = owner_.selectVictims(ordinal(), count_);
-        bool evicted = false;
+        std::size_t made = 0;
         for (const auto &key : victims)
         {
+            if (ramFrames() + candidate_frames <= ram_capacity_)
+                break;
             auto *victim = findRecord(key.namespace_id, key.entry_id);
             if (victim == nullptr || victim->ram == nullptr || victim->holders != 0)
                 continue;
             if (key.namespace_id == ns && key.entry_id == prefix)
                 continue;
-            if (storeRamBacking(key.namespace_id, key.entry_id))
-            {
-                evicted = true;
-                break;
-            }
+            if (!storeRamBacking(key.namespace_id, key.entry_id))
+                continue; // Keep it; try the next candidate.
+            made += 1;
         }
-        if (!evicted && ramFrames() >= ram_capacity_)
-            return false; // No legal, enough victim: fail closed, no fallback.
+        if (ramFrames() + candidate_frames > ram_capacity_)
+            return false; // Deficit not provable: fail closed, no fallback.
     }
     rec = findRecord(ns, prefix); // Re-locate after any compaction.
     if (rec == nullptr) return false;
@@ -342,7 +379,8 @@ bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
 }
 
 PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
-    const std::vector<int32_t> &prompt, std::size_t &shared_rows)
+    std::string_view cache_key, const std::vector<int32_t> &prompt,
+    std::size_t &shared_rows)
 {
     // LP: p0 = p0; p1 = p1; p2 = p2; p3 = p3
     const auto cheapest = [](const std::vector<int32_t> &a,
@@ -357,7 +395,7 @@ PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
     for (std::size_t i = 0; i < count_; ++i)
     {
         auto &rec = records_[i];
-        if (rec.namespace_id != ns) continue;
+        if (rec.namespace_id != ns || rec.record_key != cache_key) continue;
         const bool has_content = rec.ram != nullptr ||
             !rec.head_extents.empty() || rec.stored_rows > 0;
         if (!has_content || rec.record_tokens.empty()) continue;
@@ -376,16 +414,19 @@ PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
 }
 
 void PooledKVPrefixFlow::registerLiveStem(std::uint64_t ns,
-    std::uint64_t prefix, int slot, const std::vector<int32_t> &tokens)
+    std::uint64_t prefix, int slot, std::string_view cache_key,
+    const std::vector<int32_t> &tokens)
 {
     for (auto &entry : live_stems_)
         if (entry.namespace_id == ns && entry.prefix_id == prefix &&
             entry.slot == slot)
         {
             entry.tokens = tokens;
+            entry.cache_key = cache_key;
             return;
         }
-    live_stems_.push_back(PooledLiveStem{ns, prefix, slot, tokens});
+    live_stems_.push_back(PooledLiveStem{ns, prefix, slot,
+        std::string(cache_key), tokens});
 }
 
 void PooledKVPrefixFlow::unregisterLiveStem(std::uint64_t ns,
@@ -401,27 +442,6 @@ void PooledKVPrefixFlow::unregisterLiveStem(std::uint64_t ns,
         }
 }
 
-std::optional<std::pair<int, std::size_t>>
-PooledKVPrefixFlow::findLiveSharedStem(std::uint64_t ns,
-    const std::vector<int32_t> &prompt)
-{
-    int best_slot = -1;
-    std::size_t best = 0;
-    for (const auto &entry : live_stems_)
-    {
-        if (entry.namespace_id != ns || entry.tokens.empty()) continue;
-        const auto n = std::min(entry.tokens.size(), prompt.size());
-        std::size_t k = 0;
-        while (k < n && entry.tokens[k] == prompt[k]) ++k;
-        if (k > best && k > 0)
-        {
-            best = k;
-            best_slot = entry.slot;
-        }
-    }
-    if (best_slot < 0) return std::nullopt;
-    return std::make_pair(best_slot, best);
-}
 bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
 {
     for (std::size_t i = 0; i < count_; ++i)
@@ -771,12 +791,17 @@ PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
     }
     rec->resident_head_rows = head_rows;
     rec->stored_rows = binding.position();
-    // Split the published extents: the first `layers` are HEAD slices.
+    // Split the published extents: the first `layers` are HEAD slices, the
+    // rest TAIL. Any PREVIOUS generation extents (replacement store) are
+    // retired exactly now that the new store is durable (R51).
+    std::vector<PagedKVArchiveExtentKey> head_keys;
+    std::vector<PagedKVArchiveExtentKey> tail_keys;
     for (std::size_t layer = 0; layer < static_cast<std::size_t>(layers); ++layer)
-        rec->head_extents.push_back(published[layer]);
+        head_keys.push_back(published[layer]);
     for (std::size_t layer = static_cast<std::size_t>(layers);
          layer < published.size(); ++layer)
-        rec->tail_extents.push_back(published[layer]);
+        tail_keys.push_back(published[layer]);
+    retireReplacedExtents(*this, *rec, *store, head_keys, tail_keys);
     rec->trust_domain = trust_domain_;
     rec->ancestry_id = prefix;
     // Record the executed tail-first moves for the caller's accounting.
@@ -880,8 +905,7 @@ bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
         if (refusal) *refusal = "pooled record lost during store compaction (record removed)";
         return false;
     }
-    rec->head_extents = std::move(published);
-    rec->tail_extents.clear();
+    retireReplacedExtents(*this, *rec, *store, published, {});
     rec->resident_head_rows = 0;
     rec->stored_rows = total_rows;
     rec->trust_domain = trust_domain_;
@@ -902,6 +926,17 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
         return false;
     }
     retryPendingRetire(*rec, *instance_.diskStore()); // Before ANY gate.
+    // A record that still owns an unhealed retire quarantine must not be
+    // served: the pending bytes are owned and admitted, and a failed retry
+    // is a precise refusal (never a served prefix over unhealed custody).
+    if (!rec->pending_retire.empty())
+    {
+        if (refusal)
+            *refusal = "pooled prefix has admitted quota pending retirement "
+                       "(a prior retire failed); restore is refused until "
+                       "the pending retires succeed (owned, never silent)";
+        return false;
+    }
     if (binding.pool() != &instance_.pool())
     {
         if (refusal) *refusal = "restore requires the composed instance's binding";
@@ -1043,35 +1078,10 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
         "pooled_prefix", "cpu");
 
-    // F2: move-between-tiers CREDITS THE SOURCE AFTER PRESERVATION — the
-    // demoted extents are retired now (store quota returns to its
-    // pre-demotion value), AFTER the import succeeded (failed restores keep
-    // the extents and the record). R51 hardening: a REAL retire failure
-    // (filesystem remove error — not the missing-file healing, which
-    // succeeds) keeps that extent in the record's pending_retire (admitted
-    // and OWNED, never anonymous) and is reported in the refusal string; the
-    // return value stays true because the restore itself succeeded.
-    // D1: a record that STILL owns a valid RAM backing keeps its durable
-    // extents (the disk copy is not unlinked while a valid replica remains —
-    // a later RAM eviction still has the durable fallback).
-    if (rec->ram != nullptr)
-        return true;
-    auto *store_retire = instance_.diskStore();
-    std::vector<PagedKVArchiveExtentKey> failed;
-    for (const auto &head : rec->head_extents)
-        if (!store_retire->retire(head)) failed.push_back(head);
-    rec->head_extents.clear();
-    for (const auto &tail : rec->tail_extents)
-        if (!store_retire->retire(tail)) failed.push_back(tail);
-    rec->tail_extents.clear();
-    for (auto &f : failed) rec->pending_retire.push_back(std::move(f));
-    rec->resident_head_rows = 0; // Fully resident again: no demoted head.
-    rec->stored_rows = 0;        // The store no longer holds this prefix.
-    if (!failed.empty() && refusal)
-        *refusal = "restore succeeded; " + std::to_string(failed.size()) +
-            " demoted extent(s) could not be retired and remain owned in the "
-            "record (disk quota still charged); retirement is re-attempted on "
-            "the next demotion/restore";
+    // S7 read-only hit custody: the disk extents are the persistent tier.
+    // A hit only READS them (zero puts, zero unlinks); the store keeps the
+    // durable copy until the record is discarded/evicted by real pressure,
+    // so a valid backing can never be unlinked by a serving hit.
     return true;
 }
 } // namespace llaminar2
