@@ -206,6 +206,56 @@ TEST(CPUFP32PagedKVTable, DescriptorIndexSeparatesPoolsAndRecyclesAfterLastBorro
     }
 }
 
+/** @test Validate page geometry at append, then borrow an exact prefix of the validated root. */
+TEST(CPUFP32PagedKVTable, AppendRejectsMixedGeometryAndHolesWithoutConsumingThePage)
+{
+    constexpr int block = 2, dimension = 4;
+    const auto device = DeviceId::cpu();
+    const PhysicalPagePoolGeometry pool_geometry{4, block * 2 * dimension * sizeof(float), 1, 4};
+    const CPUFP32PagedKVTableGeometry table_geometry{4, 2, 2, block, 4};
+    const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
+        CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
+    PhysicalMemoryPlanBuilder plan;
+    plan.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+        PhysicalMemoryOwner::KVCache, bytes);
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    auto pool = authority->createCPUPagePool(device, pool_geometry, CPUStoragePlacement::local());
+    auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
+    auto grant = pool->tryAdmit(4);
+    ASSERT_TRUE(grant);
+    const auto page = [&](int width, int rows, float marker) {
+        const auto frame = grant->assignFrame();
+        const std::vector<float> data(2 * width * rows, marker);
+        auto write = grant->prepareAppend(frame, data.size() * sizeof(float));
+        if (!write) throw std::logic_error("Fixture write refused");
+        write->copyFrom(std::as_bytes(std::span(data)));
+        return CPUFP32KVPage(write->commit(), 1, width);
+    };
+
+    auto update = table->tryBeginUpdate();
+    ASSERT_TRUE(update);
+    update->append(page(dimension, block, 1.f));
+    auto mixed = page(dimension / 2, block, 2.f);
+    EXPECT_THROW(update->append(std::move(mixed)), std::invalid_argument);
+    EXPECT_EQ(mixed.value(0, 0)[0], 2.f);
+    update->append(page(dimension, 1, 3.f));
+    auto after_partial = page(dimension, block, 4.f);
+    EXPECT_THROW(update->append(std::move(after_partial)), std::invalid_argument);
+    EXPECT_EQ(after_partial.value(0, 0)[0], 4.f);
+
+    auto snapshot = update->commit();
+    auto view = snapshot.view();
+    EXPECT_EQ(view.rows(), 3);
+    ASSERT_EQ(view.pageCount(), 2u);
+    EXPECT_EQ(view.value(2, 0)[0], 3.f);
+    auto clipped = view.prefix(1);
+    EXPECT_EQ(clipped.rows(), 1);
+    ASSERT_EQ(clipped.pageCount(), 1u);
+    EXPECT_EQ(&clipped.pageAt(0), &view.pageAt(0));
+    EXPECT_THROW(clipped.value(1, 0), std::out_of_range);
+}
+
 /** @test Nonce/version issuance stops before exhaustion; aborted versions burn, never recycle. */
 TEST(CPUFP32PagedKVTable, VersionIssuanceStopsAndBurnedVersionsNeverRecycle)
 {

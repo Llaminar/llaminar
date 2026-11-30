@@ -246,6 +246,7 @@ private:
     {
         std::uint64_t version = 0;
         size_t pages = 0;
+        int rows = 0; ///< Exact live shape, validated as pages enter the root.
         size_t readers = 0;
         Phase phase = Phase::Free;
         bool accepting_readers = false;

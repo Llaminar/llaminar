@@ -199,46 +199,6 @@ public:
             rows_ += entry.rows();
         }
     }
-    /** @brief S4/D4 ordinal view: the logical page list is a permutation of
-     * the frame descriptor array (publications append-only share descriptors;
-     * the per-token full-page-map copy no longer exists). The frame storage is
-     * a raw byte root with the descriptor stride — pages are accessed at
-     * storage + ordinal * stride, never materialized. */
-    CPUFP32PagedKVView(std::span<const std::uint32_t> ordinals,
-        std::span<const std::byte> frame_storage, std::size_t frame_stride,
-        int page_tokens)
-        : ordinals_(ordinals), frame_storage_(frame_storage),
-          frame_stride_(frame_stride), page_tokens_(page_tokens)
-    {
-        if (ordinals.empty() || page_tokens <= 0 || frame_storage.empty() ||
-            frame_stride == 0 || frame_stride > frame_storage.size())
-            throw std::invalid_argument("Native paged ordinal FP32 view requires nonempty live pages and positive block geometry");
-        const CPUFP32KVPage &base = resolve(ordinals.front());
-        for (std::size_t i = 0; i < ordinals.size(); ++i)
-        {
-            const auto &entry = resolve(ordinals[i]);
-            if (entry.heads() != base.heads() || entry.dimension() != base.dimension() ||
-                entry.rows() <= 0 || entry.rows() > page_tokens ||
-                (i + 1 < ordinals.size() && entry.rows() != page_tokens) ||
-                entry.rows() > std::numeric_limits<int>::max() - rows_)
-                throw std::invalid_argument("Native paged ordinal FP32 view has holes, mixed geometry or overflowing live rows");
-            rows_ += entry.rows();
-        }
-    }
-    /** @brief Resolve one frame ordinal to its descriptor page (no copy). */
-    const CPUFP32KVPage &resolve(std::uint32_t ordinal) const
-    {
-        return *reinterpret_cast<const CPUFP32KVPage *>(
-            frame_storage_.data() + static_cast<std::size_t>(ordinal) * frame_stride_);
-    }
-    /** @return Actual retained page banks (CONTIGUOUS form only; the ordinal
-     * form uses pageAt/pageCount — no materialized history exists). */
-    std::span<const CPUFP32KVPage> pages() const noexcept
-    {
-        if (!ordinals_.empty())
-            throw std::logic_error("Ordinal publication views expose pages via pageAt only");
-        return pages_;
-    }
     /**
      * @brief A shorter logical view over the same retained pages (truncate).
      * @param visible_rows New visible live token count; never enlarges the source.
@@ -249,24 +209,12 @@ public:
     {
         if (!visible_rows || visible_rows > static_cast<std::size_t>(rows_))
             throw std::invalid_argument("Native paged view prefix requires an exact nonempty visible extent");
+        auto clipped = *this;
+        const auto keep = 1 + (visible_rows - 1) / static_cast<std::size_t>(page_tokens_);
         if (!ordinals_.empty())
-        {
-            // D4 ordinal form: keep the pages up to the one containing the
-            // visible extent (mid-page truncation keeps the page, the VIEW's
-            // visible rows bound the kernel — the contiguous semantics), so
-            // the truncated publication shares the same immutable frames.
-            std::size_t keep = 0, seen = 0;
-            while (keep < ordinals_.size() && seen < visible_rows)
-            {
-                seen += resolve(ordinals_[keep]).rows();
-                ++keep;
-            }
-            CPUFP32PagedKVView clipped(ordinals_.first(keep), frame_storage_,
-                frame_stride_, page_tokens_);
-            clipped.rows_ = static_cast<int>(visible_rows);
-            return clipped;
-        }
-        CPUFP32PagedKVView clipped(pages_, page_tokens_);
+            clipped.ordinals_ = ordinals_.first(keep);
+        else
+            clipped.pages_ = pages_.first(keep);
         clipped.rows_ = static_cast<int>(visible_rows);
         return clipped;
     }
@@ -302,6 +250,22 @@ public:
         return !ordinals_.empty() ? ordinals_.size() : pages_.size();
     }
 private:
+    friend class CPUFP32PagedKVTable;
+
+    /** @brief Borrow the table's incrementally validated, nonempty publication. */
+    CPUFP32PagedKVView(std::span<const std::uint32_t> ordinals,
+        std::span<const std::byte> frame_storage, std::size_t frame_stride,
+        int page_tokens, int rows) noexcept
+        : ordinals_(ordinals), frame_storage_(frame_storage),
+          frame_stride_(frame_stride), page_tokens_(page_tokens), rows_(rows) {}
+
+    /** @return The immutable descriptor at one table-authenticated ordinal. */
+    const CPUFP32KVPage &resolve(std::uint32_t ordinal) const noexcept
+    {
+        return *reinterpret_cast<const CPUFP32KVPage *>(
+            frame_storage_.data() + static_cast<std::size_t>(ordinal) * frame_stride_);
+    }
+
     /** @brief Locate a logical token without converting/reconstructing its retained history. */
     const CPUFP32KVPage &page(int logical_row) const
     {

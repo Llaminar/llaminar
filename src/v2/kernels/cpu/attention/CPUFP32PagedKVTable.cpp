@@ -271,6 +271,7 @@ void CPUFP32PagedKVTable::clear(size_t bank) noexcept
     for (size_t page = 0; page < state.pages; ++page)
         releaseOrdinal(ordinals_[bank * geometry_.page_capacity + page]);
     state.pages = state.readers = 0;
+    state.rows = 0;
     state.accepting_readers = false;
     state.phase = Phase::Free;
     // M5: the request binding belongs to the publication and dies with it.
@@ -389,8 +390,12 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     if (ancestry_id != archive.meta().ancestry_id)
         throw std::invalid_argument("Archived prefix ancestry disagrees with the required exact provenance");
     auto &state = table_->require(bank_, version_, Phase::Preparing);
-    // Provenance must agree with any page geometry already staged in this
-    // update; the view constructor on commit rejects mixed geometry anyway.
+    if (page_tokens != table_->geometry_.page_tokens ||
+        state.rows % page_tokens != 0 ||
+        archive.meta().rows > static_cast<std::size_t>(std::numeric_limits<int>::max() - state.rows))
+        throw std::invalid_argument("Archived prefix is incompatible with the table's admitted shape");
+    // Complete checks precede payload writes, including shape agreement
+    // with any page already staged in the destination.
     if (state.pages)
     {
         const auto first_ordinal =
@@ -416,37 +421,23 @@ void CPUFP32PagedKVTable::Update::attachArchivedPrefix(const PagedKVArchive &arc
     // moved into this update. No sampler/RNG/history/placement state is
     // restored by this attachment — only native K/V bytes enter the bank.
     auto pages = archive.materialize(grant, page_tokens);
-    // Insertion can refuse on descriptor pressure; rollback uses the same
-    // index retirement path as abandoning the update.
+    const auto original_pages = state.pages;
+    const auto original_rows = state.rows;
     try
     {
         for (auto &page : pages)
-        {
-            if (state.pages == table_->geometry_.page_capacity)
-                throw std::logic_error("CPU page-table prefix attach exceeds its admitted metadata cells");
-            if (page.issuer() != table_->authority_.get())
-                throw std::invalid_argument("CPU page-table prefix attach has a foreign physical authority");
-            const auto ordinal = table_->frameOrdinal(std::move(page));
-            table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
-            ++state.pages;
-        }
+            append(std::move(page));
     }
     catch (...)
     {
-        // Roll back both owners: retire any page already inserted back to the
-        // table cells, then drop the materialized pages (each ref leaves the
-        // grant through its retained publication) and report the refusal.
-        auto &clean = table_->require(bank_, version_, Phase::Preparing);
-        // Retire every page that entered this bank during the attachment. The
-        // state.pages counter is the precise inserted extent; each cell above
-        // it was already empty, and assigning an empty page vend the owner.
-        while (clean.pages)
+        // Roll back only the appended entries. The caller still owns the
+        // destination grant and the original staged prefix is untouched.
+        while (state.pages > original_pages)
         {
-            const auto ordinal =
-                table_->ordinals_[bank_ * table_->geometry_.page_capacity + clean.pages - 1];
-            table_->releaseOrdinal(ordinal);
-            --clean.pages;
+            --state.pages;
+            table_->releaseOrdinal(table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages]);
         }
+        state.rows = original_rows;
         throw;
     }
 }
@@ -457,12 +448,7 @@ void CPUFP32PagedKVTable::Update::appendShared(PhysicalPagePool::SharedPage &&sh
     auto &state = table_->require(bank_, version_, Phase::Preparing);
     if (state.pages == table_->geometry_.page_capacity)
         throw std::logic_error("CPU page-table shared append exceeds its admitted metadata cells");
-    CPUFP32KVPage entry(std::move(shared), heads, dimension);
-    if (entry.issuer() != table_->authority_.get())
-        throw std::invalid_argument("CPU page-table shared attachment has a foreign physical authority");
-    const auto ordinal = table_->frameOrdinal(std::move(entry));
-    table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
-    ++state.pages;
+    append(CPUFP32KVPage(std::move(shared), heads, dimension));
 }
 
 void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
@@ -473,20 +459,30 @@ void CPUFP32PagedKVTable::Update::append(CPUFP32KVPage &&page)
         throw std::invalid_argument("CPU page-table attachment has a foreign physical authority");
     if (state.pages == table_->geometry_.page_capacity)
         throw std::logic_error("CPU page-table append exceeds its admitted metadata cells");
+    // Only the newest page may be partial. Compare with the first page,
+    // not with every prior descriptor: the root invariant holds inductively.
+    const auto rows = page.rows();
+    const int block = table_->geometry_.page_tokens;
+    if (rows <= 0 || rows > block || state.rows % block != 0 ||
+        rows > std::numeric_limits<int>::max() - state.rows)
+        throw std::invalid_argument("CPU page-table append has a partial predecessor or invalid live rows");
+    const auto base = bank_ * table_->geometry_.page_capacity;
+    if (state.pages)
+    {
+        const auto &first = table_->descriptor(table_->ordinals_[base]).page;
+        if (page.heads() != first.heads() || page.dimension() != first.dimension())
+            throw std::invalid_argument("CPU page-table append has incompatible native geometry");
+    }
     const auto ordinal = table_->frameOrdinal(std::move(page));
-    table_->ordinals_[bank_ * table_->geometry_.page_capacity + state.pages] = ordinal;
-    ++state.pages;
+    table_->ordinals_[base + state.pages++] = ordinal;
+    state.rows += rows;
 }
 CPUFP32PagedKVTable::Snapshot CPUFP32PagedKVTable::Update::commit()
 {
     if (!table_) throw std::logic_error("CPU page-table commit uses an empty update");
     auto &state = table_->require(bank_, version_, Phase::Preparing);
-    const auto ordinals = std::span<const std::uint32_t>(
-        table_->ordinals_.data() + bank_ * table_->geometry_.page_capacity, state.pages);
-    const auto frames_bytes = std::span<const std::byte>(
-        table_->frames_bytes_.data(), table_->frames_bytes_.size());
-    (void)CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
-        table_->geometry_.page_tokens);
+    if (!state.pages)
+        throw std::invalid_argument("CPU page table cannot publish empty history");
     state.phase = Phase::Published;
     state.accepting_readers = true;
     state.readers = 1;
@@ -524,7 +520,7 @@ CPUFP32PagedKVView CPUFP32PagedKVTable::Snapshot::view() const
     const auto frames_bytes = std::span<const std::byte>(
         table_->frames_bytes_.data(), table_->frames_bytes_.size());
     return CPUFP32PagedKVView(ordinals, frames_bytes, sizeof(FrameDescriptor),
-        table_->geometry_.page_tokens);
+        table_->geometry_.page_tokens, state.rows);
 }
 const CPUFP32KVPage *CPUFP32PagedKVTable::Snapshot::pageAt(std::size_t index) const
 {

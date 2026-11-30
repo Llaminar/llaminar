@@ -21,11 +21,11 @@ struct ArchiveFixture
     std::shared_ptr<PhysicalMemoryAuthority> authority;
     std::shared_ptr<PhysicalPagePool> pool;
     std::shared_ptr<CPUFP32PagedKVTable> table;
-    ArchiveFixture()
+    explicit ArchiveFixture(int page_tokens = 8, std::size_t page_capacity = 1)
     {
         const auto device = DeviceId::cpu();
         const PhysicalPagePoolGeometry pool_geometry{3, 4 * 2 * 64 * sizeof(float), 3, 2};
-        const CPUFP32PagedKVTableGeometry table_geometry{1, 3, 3, 8, 3};
+        const CPUFP32PagedKVTableGeometry table_geometry{page_capacity, 3, 3, page_tokens, 3};
         const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device) +
             CPUFP32PagedKVTable::physicalBytes(table_geometry, device);
         PhysicalMemoryPlanBuilder plan;
@@ -216,7 +216,7 @@ TEST(PagedKVArchive, MaterializeFailureIsAtomicAndPreservesOriginalGrant)
 /** @test Attaching an archived prefix stages private pages; provenance gates before mutation. */
 TEST(PagedKVArchive, AttachArchivedPrefixStagesPrivatePagesAndGatesProvenance)
 {
-    ArchiveFixture fx;
+    ArchiveFixture fx(/*page_tokens=*/4);
     constexpr int heads = 1, dimension = 8, tokens = 4;
     std::vector<float> rows(static_cast<size_t>(tokens) * 2 * static_cast<size_t>(heads) * static_cast<size_t>(dimension), 0.75f);
     auto snapshot = publishPage(fx, rows, heads, dimension);
@@ -225,6 +225,8 @@ TEST(PagedKVArchive, AttachArchivedPrefixStagesPrivatePagesAndGatesProvenance)
     ASSERT_TRUE(grant);
     auto update = fx.table->tryBeginUpdate();
     ASSERT_TRUE(update);
+    EXPECT_THROW(update->attachArchivedPrefix(archive, *grant, 8), std::invalid_argument);
+    EXPECT_EQ(grant->remainingCommitment(), 1u);
     update->attachArchivedPrefix(archive, *grant, 4);
     auto attached = update->commit();
     auto view = attached.view();
@@ -233,7 +235,7 @@ TEST(PagedKVArchive, AttachArchivedPrefixStagesPrivatePagesAndGatesProvenance)
     EXPECT_EQ(std::memcmp(view.key(0, 0), rows.data(), 4 * row_stride * sizeof(float)), 0);
     // Staging mismatched geometry into the same update refuses before appending.
     // Use a fresh fixture with enough pages for snapshot + staged + grants.
-    ArchiveFixture fx2;
+    ArchiveFixture fx2(/*page_tokens=*/4, /*page_capacity=*/2);
     std::vector<float> other_rows(4 * 2 * 2 * static_cast<size_t>(dimension), 0.5f);
     auto other_snapshot = publishPage(fx2, other_rows, 2, dimension);
     auto other_archive = PagedKVArchive::fromView(other_snapshot.view());
@@ -255,7 +257,7 @@ TEST(PagedKVArchive, AttachArchivedPrefixStagesPrivatePagesAndGatesProvenance)
 /** @test Cell-capacity refusal precedes any materialization: G/O stay untouched. */
 TEST(PagedKVArchive, AttachRefusalKeepsGrantAndTableIntactWhenCellsFull)
 {
-    ArchiveFixture fx;
+    ArchiveFixture fx(/*page_tokens=*/4);
     constexpr int heads = 1, dimension = 8, tokens = 4;
     std::vector<float> rows(static_cast<size_t>(tokens) * 2 * static_cast<size_t>(heads) * static_cast<size_t>(dimension), 0.75f);
     auto snapshot = publishPage(fx, rows, heads, dimension);
