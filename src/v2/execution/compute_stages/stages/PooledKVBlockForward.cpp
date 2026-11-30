@@ -47,15 +47,14 @@ std::size_t PooledKVBlockForward::physicalBytes(std::size_t blocks, DeviceId dev
 
 PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
     DeviceId device, CPUStoragePlacement placement, std::size_t max_suffix_blocks,
-    std::uint64_t request, int slot, int heads, int dimension)
-    : pool_(pool), table_(table), max_suffix_blocks_(max_suffix_blocks), request_(request),
-      slot_(slot), heads_(heads), dimension_(dimension), block_(table.tableGeometry().page_tokens),
+    int slot, int heads, int dimension)
+    : pool_(pool), table_(table), max_suffix_blocks_(max_suffix_blocks), slot_(slot), heads_(heads), dimension_(dimension), block_(table.tableGeometry().page_tokens),
       row_width_(nativeRowWidth(heads, dimension))
 {
     const auto &authority = pool_.admissionAuthority();
     const auto block_bytes = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
         heads, dimension, "fp32", device).pagePayload(block_).totalBytes();
-    if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || !request_ || slot_ < 0 ||
+    if (table_.issuerForAdmission() != authority.get() || !device.is_cpu() || slot_ < 0 ||
         max_suffix_blocks_ > table_.tableGeometry().page_capacity ||
         max_suffix_blocks_ > pool_.geometry().max_pages_per_request ||
         pool_.geometry().layerBytes() != block_bytes)
@@ -69,6 +68,13 @@ PooledKVBlockForward::PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedK
     borrows_ = reinterpret_cast<PhysicalPagePool::StagedLayer *>(borrow_storage_.data());
     std::uninitialized_value_construct_n(cells_, max_suffix_blocks_);
     std::uninitialized_value_construct_n(borrows_, max_suffix_blocks_);
+}
+
+void PooledKVBlockForward::open(std::uint64_t request)
+{
+    if (!request || request_ || current_.live() || update_)
+        throw std::logic_error("Pooled block forward requires a nonzero request in an idle seat");
+    request_ = request;
 }
 
 PooledKVBlockForward::~PooledKVBlockForward()
@@ -88,8 +94,8 @@ void PooledKVBlockForward::addWrite(PhysicalPagePool::AppendPlan write, int rows
 
 bool PooledKVBlockForward::prepare(int rows)
 {
-    if (update_ || rows <= 0 || rows > std::numeric_limits<int>::max() - position_)
-        throw std::invalid_argument("Pooled block prepare requires idle state and representable positive live rows");
+    if (!request_ || update_ || rows <= 0 || rows > std::numeric_limits<int>::max() - position_)
+        throw std::invalid_argument("Pooled block prepare requires a live idle request and representable positive rows");
     const auto prior_full = static_cast<std::size_t>(position_ / block_);
     const int prefix_tail = position_ % block_;
     const auto suffix = 1 + (static_cast<std::size_t>(prefix_tail) + rows - 1) / block_;
@@ -298,6 +304,7 @@ void PooledKVBlockForward::clear() noexcept
     }
     ancestor_ = {};
     position_ = 0;
+    request_ = 0;
 }
 
 void PooledKVBlockForward::install(CPUFP32PagedKVTable::Snapshot next, int rows)
@@ -322,10 +329,14 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
 
 bool PooledKVBlockForward::truncate(int rows)
 {
-    if (update_ || rows < 0 || rows > position_) return false;
+    if (!request_ || update_ || rows < 0 || rows > position_) return false;
     if (!rows)
     {
-        clear(); // A one-token full hit restores P-1 == 0, then appends the terminal prompt row.
+        // A one-token full hit restores P-1 == 0. Retire the prefix and its
+        // receipt without opening a new request or allocating a new seat.
+        const auto request = request_;
+        clear();
+        open(request);
         return true;
     }
     return rows == position_ || replaceFrom(current_.snapshot, rows, {});
@@ -334,7 +345,7 @@ bool PooledKVBlockForward::truncate(int rows)
 bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
     PagedKVSnapshotRef ancestor)
 {
-    if (update_ || rows <= 0) return false;
+    if (!request_ || update_ || rows <= 0) return false;
     const auto full = static_cast<std::size_t>(rows / block_);
     const auto tail_rows = rows % block_;
     auto replacement = table_.tryBeginUpdate(tail_rows ? 1 : 0);
@@ -378,7 +389,7 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
 bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     std::uint64_t trust_domain, std::uint64_t ancestry)
 {
-    if (current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
+    if (!request_ || current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
         return false;
     const auto &first = layers.front().meta();
     if (!first.rows || first.rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))

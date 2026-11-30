@@ -3,12 +3,46 @@
  * @brief Single-candidate pooled-KV instance bundling implementation.
  */
 #include "PagedKVInstancePlan.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/PagedKVArchiveStore.h"
 #include <algorithm>
 #include <numeric>
 
 namespace llaminar2
 {
+std::size_t PagedKVForwardWorkspacePlan::maxSuffixBlocks(int page_tokens) const
+{
+    if (max_rows <= 0 || page_tokens <= 0)
+        throw std::invalid_argument("Paged KV forward workspace requires positive chunk and page geometry");
+    return 1 + (static_cast<std::size_t>(max_rows) + page_tokens - 2) / page_tokens;
+}
+
+std::size_t PagedKVForwardWorkspacePlan::physicalBytes(int page_tokens, DeviceId device,
+    CPUStoragePlacement placement) const
+{
+    static_assert(alignof(PooledKVBlockForward) <= AlignedVector<std::byte>::ALIGNMENT);
+    if (!seats || seats > std::numeric_limits<std::size_t>::max() / sizeof(PooledKVBlockForward))
+        throw std::invalid_argument("Paged KV forward workspace seat count is not representable");
+    const auto objects = CPUStorageRoot<std::byte>(seats * sizeof(PooledKVBlockForward),
+        PhysicalMemoryOwner::KVCache, device, placement).physicalBytes();
+    const auto work = PooledKVBlockForward::physicalBytes(maxSuffixBlocks(page_tokens), device, placement);
+    if (work > (std::numeric_limits<std::size_t>::max() - objects) / seats)
+        throw std::overflow_error("Paged KV forward workspace BOM overflows");
+    return objects + work * seats;
+}
+
+void PagedKVForwardWorkspacePlan::validate(const PhysicalPagePoolGeometry &pool,
+    const CPUFP32PagedKVTableGeometry &table, DeviceId device) const
+{
+    const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
+        heads, dimension, "fp32", device).pagePayload(static_cast<std::size_t>(table.page_tokens)).totalBytes();
+    const auto suffix = maxSuffixBlocks(table.page_tokens);
+    if (!device.is_cpu() || !seats || seats > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        seats > pool.request_records || seats > table.bank_count / 2 ||
+        suffix > pool.max_pages_per_request || suffix > table.page_capacity || native != pool.layerBytes())
+        throw std::invalid_argument("Paged KV workspace is outside the admitted native block and publication envelope");
+}
+
 std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const PagedKVTierConfig &config, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
@@ -49,6 +83,14 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
         return CPUFP32PagedKVTableGeometry{remaining.max_pages_per_request,
             policy.bank_count, policy.readers_per_bank, policy.page_tokens, 2 * frames + 4};
     };
+    std::size_t forward_bytes = 0;
+    if (policy.forward_workspaces)
+    {
+        policy.forward_workspaces->validate(pool_geometry, make_table(1), device);
+        forward_bytes = policy.forward_workspaces->physicalBytes(policy.page_tokens, device, placement);
+        if (forward_bytes > remaining.remaining_budget_bytes) return std::nullopt;
+    }
+    const auto pool_table_budget = remaining.remaining_budget_bytes - forward_bytes;
     const auto price = [&](std::size_t frames) -> std::optional<std::size_t> {
         auto candidate = pool_geometry;
         candidate.frames = frames;
@@ -56,9 +98,8 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
         {
             const auto pool = PhysicalPagePool::physicalBytes(candidate, device, placement);
             const auto table = CPUFP32PagedKVTable::physicalBytes(make_table(frames), device, placement);
-            if (pool <= remaining.remaining_budget_bytes &&
-                table <= remaining.remaining_budget_bytes - pool)
-                return pool + table;
+            if (pool <= pool_table_budget && table <= pool_table_budget - pool)
+                return pool + table + forward_bytes;
         }
         catch (const std::overflow_error &)
         {
@@ -116,6 +157,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     plan.pool_geometry = pool_geometry;
     plan.table_geometry = table_geometry;
     plan.total_bytes = *total;
+    plan.forward_workspaces = policy.forward_workspaces;
     if (config.disk_enabled)
     {
         auto route = validatePagedKVDiskRoute(config);

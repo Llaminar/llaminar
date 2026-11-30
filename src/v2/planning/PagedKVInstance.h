@@ -22,6 +22,7 @@
 
 namespace llaminar2
 {
+class PooledKVBlockForward;
 class PagedKVInstance final
 {
 public:
@@ -55,7 +56,9 @@ public:
     PhysicalPagePool &pool() const { return *pool_; }
     /** @return The table owner (same PMA instance). */
     CPUFP32PagedKVTable &table() const { return *table_; }
-    /** @return Exact admitted complete BOM (pool + table metadata). */
+    /** @return Stable block-transaction seat physically materialized under the original instance. */
+    PooledKVBlockForward &forwardSeat(std::size_t seat);
+    /** @return Exact admitted complete BOM (pool, table and forward workspaces). */
     std::size_t admittedBytes() const noexcept { return plan_.total_bytes; }
     /** @return The PMA instance this instance was admitted from. */
     const std::shared_ptr<PhysicalMemoryAuthority> &authority() const noexcept
@@ -75,11 +78,18 @@ private:
         std::shared_ptr<CPUFP32PagedKVTable> table,
         std::unique_ptr<PagedKVArchiveStore> disk_store,
         PagedKVInstancePlan plan);
+    /** @brief Materialize all originally priced forward seats before publishing the instance. */
+    void createForwardSeats(DeviceId device, CPUStoragePlacement placement);
+    /** @return Exact native storage for a seat object, including unconstructed slots at startup. */
+    std::byte *forwardSeatStorage(std::size_t seat) noexcept;
+    /** @brief Retire startup workspaces before their underlying physical and publication authorities. */
     void retire() noexcept;
     std::shared_ptr<PhysicalMemoryAuthority> authority_;
     std::shared_ptr<PhysicalPagePool> pool_;
     std::shared_ptr<CPUFP32PagedKVTable> table_;
     std::unique_ptr<PagedKVArchiveStore> disk_store_;
     PagedKVInstancePlan plan_;
+    AlignedVector<std::byte> forward_seat_storage_;
+    std::size_t constructed_forward_seats_ = 0;
 };
 } // namespace llaminar2

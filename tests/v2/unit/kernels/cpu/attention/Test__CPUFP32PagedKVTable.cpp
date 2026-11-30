@@ -55,7 +55,10 @@ TEST(PooledKVBlockForward, LayeredCommitAndAbortPreserveTheOriginalRoot)
     auto pool = authority->createCPUPagePool(device, pool_geometry, placement);
     auto table = CPUFP32PagedKVTable::create(authority, device, table_geometry);
     {
-        PooledKVBlockForward forward(*pool, *table, device, placement, 2, 17, 0, 1, dimension);
+        PooledKVBlockForward forward(*pool, *table, device, placement, 2, 0, 1, dimension);
+        EXPECT_THROW(forward.prepare(1), std::invalid_argument);
+        forward.open(17);
+        EXPECT_THROW(forward.open(18), std::logic_error);
         EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
             PhysicalMemoryMaterializationKind::NewAllocation), bytes);
         auto write_one_layer = [&](int layer, int start, int rows)
@@ -161,8 +164,10 @@ TEST(PooledKVBlockForward, PrefixAttachTruncateAndImportPreserveNamedLayers)
     auto pool = authority->createCPUPagePool(device, pg, placement);
     auto table = CPUFP32PagedKVTable::create(authority, device, tg);
     auto make_forward = [&](std::uint64_t id) {
-        return std::make_unique<PooledKVBlockForward>(*pool, *table, device, placement,
-            2, id, static_cast<int>(id), 1, dimension);
+        auto forward = std::make_unique<PooledKVBlockForward>(*pool, *table, device, placement,
+            2, static_cast<int>(id), 1, dimension);
+        forward->open(id);
+        return forward;
     };
     auto src = make_forward(1);
     auto dst = make_forward(2);
@@ -266,9 +271,12 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
     auto pool = authority->createCPUPagePool(device, pg, placement);
     auto table = CPUFP32PagedKVTable::create(authority, device, tg);
-    PooledKVBlockForward a(*pool, *table, device, placement, 2, 1, 0, 1, dimension);
-    PooledKVBlockForward b(*pool, *table, device, placement, 2, 2, 1, 1, dimension);
-    PooledKVBlockForward c(*pool, *table, device, placement, 2, 3, 2, 1, dimension);
+    PooledKVBlockForward a(*pool, *table, device, placement, 2, 0, 1, dimension);
+    PooledKVBlockForward b(*pool, *table, device, placement, 2, 1, 1, dimension);
+    PooledKVBlockForward c(*pool, *table, device, placement, 2, 2, 1, dimension);
+    a.open(1);
+    b.open(2);
+    c.open(3);
     ASSERT_TRUE(a.prepare(1));
     ASSERT_TRUE(b.prepare(1));
     ASSERT_TRUE(c.prepare(1));
@@ -322,6 +330,7 @@ TEST(PooledKVBlockForward, GroupedBorrowJoinsOnlyAfterTheSingleConsumerSucceeds)
         EXPECT_FALSE(member->ready());
     }
     c.clear();
+    c.open(4);
     ASSERT_TRUE(c.attachPrefix(a, 1));
     const auto source = a.publication().ref;
     EXPECT_EQ(c.prefixAncestor(), source);

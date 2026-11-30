@@ -8,6 +8,8 @@
  * intents/policies fail typed before any plan can be built. PMA remains the
  * sole admission authority — the candidate is only a priced input.
  */
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "planning/PagedKVInstance.h"
 #include "planning/PagedKVInstancePlan.h"
 #include <gtest/gtest.h>
 
@@ -95,8 +97,10 @@ TEST(PagedKVInstancePlan, AllLayerFramesPriceEqualUsefulCapacity)
     PagedKVTierConfig config;
     config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
     config.pool_cap_bytes = useful_frames * packed.frame_bytes;
+    const PagedKVForwardWorkspacePlan workspaces{seats, 64, 2, 64};
+    EXPECT_EQ(workspaces.maxSuffixBlocks(page_tokens), 9u);
     const auto plan = planPagedKVInstance(config, packed,
-        PagedKVInstancePolicy{page_tokens, useful_frames + seats, 4, seats + 2}, device);
+        PagedKVInstancePolicy{page_tokens, useful_frames + seats, 4, seats + 2, workspaces}, device);
     ASSERT_TRUE(plan);
     EXPECT_EQ(plan->pool_geometry.frames, useful_frames);
     EXPECT_EQ(plan->pool_geometry.layers, layers);
@@ -110,8 +114,70 @@ TEST(PagedKVInstancePlan, AllLayerFramesPriceEqualUsefulCapacity)
         plan->pool_geometry.frames * plan->pool_geometry.frame_bytes);
     EXPECT_EQ(plan->total_bytes,
         PhysicalPagePool::physicalBytes(plan->pool_geometry, device) +
-        CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, device));
+        CPUFP32PagedKVTable::physicalBytes(plan->table_geometry, device) +
+        workspaces.physicalBytes(page_tokens, device, CPUStoragePlacement::local()));
     EXPECT_LT(plan->total_bytes, limit);
+}
+
+/** @test The admitted BOM fully materializes persistent seats and rolls back a short physical plan. */
+TEST(PagedKVInstancePlan, ServingWorkspaceIsSeatedOnceAndReused)
+{
+    constexpr int page_tokens = 4, dimension = 4;
+    const auto device = DeviceId::cpu();
+    const auto placement = CPUStoragePlacement::local();
+    auto budget = pricePagedKVAttentionFrames(1024 * 1024,
+        KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 1, dimension, "fp32", device),
+        page_tokens, 3, 5, 4);
+    PagedKVTierConfig config;
+    config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    config.pool_cap_bytes = 6 * budget.frame_bytes;
+    const PagedKVForwardWorkspacePlan workspaces{3, 4, 1, dimension};
+    const PagedKVInstancePolicy policy{page_tokens, 8, 4, 5, workspaces};
+    const auto candidate = planPagedKVInstance(config, budget, policy, device, placement);
+    ASSERT_TRUE(candidate);
+    const auto bytes = candidate->total_bytes;
+    auto authorityFor = [&](std::size_t admitted) {
+        PhysicalMemoryPlanBuilder memory;
+        memory.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+            PhysicalMemoryOwner::KVCache, admitted);
+        return std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(memory.build()), 0);
+    };
+    auto shortfall = authorityFor(bytes - 1);
+    EXPECT_THROW(PagedKVInstance::create(shortfall, *candidate, device, placement), std::exception);
+    EXPECT_EQ(shortfall->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+        PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+
+    auto authority = authorityFor(bytes);
+    auto instance = PagedKVInstance::create(authority, *candidate, device, placement);
+    ASSERT_TRUE(instance);
+    EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+        PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+    EXPECT_THROW(instance->forwardSeat(3), std::out_of_range);
+    auto *seat = &instance->forwardSeat(2);
+    PagedKVInstance moved = std::move(*instance);
+    EXPECT_EQ(&moved.forwardSeat(2), seat);
+    for (std::uint64_t id = 10; id != 13; ++id)
+    {
+        seat->open(id);
+        ASSERT_TRUE(seat->prepare(1));
+        std::array<float, dimension> kv{static_cast<float>(id)};
+        for (std::size_t layer = 0; layer < 3; ++layer)
+        {
+            const PhysicalPagePool::FrameLayer named{layer};
+            seat->writeLayer(named, kv, kv);
+            ASSERT_TRUE(seat->consumeLayer(named, [](const auto &) { return true; }));
+        }
+        seat->commit();
+        EXPECT_EQ(seat->publication().ref.request_id, id);
+        EXPECT_EQ(seat->publication().ref.slot, 2);
+        seat->clear();
+        EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+            PhysicalMemoryMaterializationKind::NewAllocation), bytes);
+    }
+    moved = PagedKVInstance{};
+    EXPECT_EQ(authority->claimedBytes(device, PhysicalMemoryOwner::KVCache,
+        PhysicalMemoryMaterializationKind::NewAllocation), 0u);
 }
 
 /** @test At an exact budget boundary, the allocator-rounded complete BOM owns the maximum. */

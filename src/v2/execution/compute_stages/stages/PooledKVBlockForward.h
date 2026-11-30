@@ -16,10 +16,12 @@ namespace llaminar2
 class PooledKVBlockForward final
 {
 public:
-    /** @brief Bind the original authorities and reserve the largest live suffix workspace. */
+    /** @brief Bind an admitted serving seat and materialize its largest live suffix workspace. */
     PooledKVBlockForward(PhysicalPagePool &pool, CPUFP32PagedKVTable &table,
         DeviceId device, CPUStoragePlacement placement, std::size_t max_suffix_blocks,
-        std::uint64_t request, int slot, int heads, int dimension);
+        int slot, int heads, int dimension);
+    /** @brief Start a new request in the original idle seat without allocating. */
+    void open(std::uint64_t request);
     ~PooledKVBlockForward();
     PooledKVBlockForward(const PooledKVBlockForward &) = delete;
     PooledKVBlockForward &operator=(const PooledKVBlockForward &) = delete;
@@ -117,7 +119,7 @@ public:
     void commit();
     /** @brief Retire unpublished work without changing the committed root. */
     void cancel() noexcept;
-    /** @brief Close the published request root and return its holds after the final reader. */
+    /** @brief Retire the request and its root, retaining only the seat's allocated workspace. */
     void clear() noexcept;
     /**
      * @brief Attach an exact resident prefix of a live peer to an empty request.
@@ -163,7 +165,7 @@ private:
     PhysicalPagePool &pool_;
     CPUFP32PagedKVTable &table_;
     const std::size_t max_suffix_blocks_;
-    const std::uint64_t request_;
+    std::uint64_t request_ = 0; ///< Zero means no request has custody of this admitted seat.
     const int slot_, heads_, dimension_, block_;
     const std::size_t row_width_;
     AlignedVector<std::byte> write_storage_, borrow_storage_;

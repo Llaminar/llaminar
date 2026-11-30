@@ -24,6 +24,23 @@
 
 namespace llaminar2
 {
+/** @brief Startup-owned block-transaction seats for a CPU serving instance. */
+struct PagedKVForwardWorkspacePlan
+{
+    std::size_t seats; ///< Number of concurrently installed serving seats.
+    int max_rows;      ///< Largest per-request forward chunk (before compact grouping).
+    int heads;         ///< Participant-local native KV head count.
+    int dimension;     ///< Coordinates per native head.
+
+    /** @return Worst intersected blocks including a possible partial predecessor. */
+    std::size_t maxSuffixBlocks(int page_tokens) const;
+    /** @return Exact allocator-rounded BOM, including the persistent transaction objects. */
+    std::size_t physicalBytes(int page_tokens, DeviceId device, CPUStoragePlacement placement) const;
+    /** @brief Authenticate the physical slice and workspace against the admitted instance. */
+    void validate(const PhysicalPagePoolGeometry &pool, const CPUFP32PagedKVTableGeometry &table,
+        DeviceId device) const;
+};
+
 /** @brief Exact page/table policy inputs for one pooled-KV instance. */
 struct PagedKVInstancePolicy
 {
@@ -31,6 +48,7 @@ struct PagedKVInstancePolicy
     std::size_t bank_count = 0;       ///< Concurrent metadata banks (nameable by owner policy).
     std::size_t readers_per_bank = 0; ///< Bounded reader envelope per published bank.
     std::size_t request_records = 0;  ///< Concurrent request record slots.
+    std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Present for serving, absent for storage-only users.
 };
 
 /** @brief Bundled candidate; both geometries are consistent or none exists. */
@@ -38,7 +56,8 @@ struct PagedKVInstancePlan
 {
     PhysicalPagePoolGeometry pool_geometry;
     CPUFP32PagedKVTableGeometry table_geometry;
-    std::size_t total_bytes = 0; ///< Pool + table metadata physical BOM.
+    std::size_t total_bytes = 0; ///< Pool, table and enabled forward storage physical BOM.
+    std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Sealed serving workspace geometry.
     /**
      * @brief The validated composed disk route (quota + membership + exact
      * directory); present exactly when the tier's disk is enabled. The
