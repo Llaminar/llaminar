@@ -61836,6 +61836,7 @@ namespace llaminar2
         const std::vector<std::vector<int>> &rows)
     {
         serving_row_error_.clear();
+        serving_logits_rows_ = 0;
         auto fail = [&](const std::string &reason) {
             serving_row_error_ = reason;
             LOG_ERROR("[DeviceGraphOrchestrator] " << reason);
@@ -61849,43 +61850,33 @@ namespace llaminar2
             return fail("Serving rows " + std::to_string(rows.size()) + " outside capacity " +
                         std::to_string(state_.batch_size));
         }
-        serving_slot_positions_.resize(static_cast<size_t>(state_.batch_size), 0);
-        std::vector<bool> used(static_cast<size_t>(state_.batch_size), false);
-        for (size_t row = 0; row < rows.size(); ++row)
+        // An installed packed route binds exact startup seats. Neither
+        // context admission nor cursor updates consult the ring slot cursor.
+        const bool grouped = !pooled_kv_binding_group_.empty();
+        const bool single = pooled_kv_binding_ != nullptr;
+        const bool packed = grouped || single;
+        if ((single && grouped) || (single && rows.size() != 1) ||
+            (grouped && rows.size() != pooled_kv_binding_group_.size()) ||
+            (packed_cpu_serving_kv_ && !packed))
+            return fail("Packed serving forward has no matching owner set");
+
+        if (!packed) serving_slot_positions_.resize(static_cast<std::size_t>(state_.batch_size), 0);
+        std::vector<bool> used(static_cast<std::size_t>(state_.batch_size), false);
+        for (std::size_t row = 0; row < rows.size(); ++row)
         {
             const int slot = slots[row];
-            if (slot < 0 || slot >= state_.batch_size || used[static_cast<size_t>(slot)] ||
-                rows[row].empty() ||
-                serving_slot_positions_[static_cast<size_t>(slot)] +
-                        static_cast<int>(rows[row].size()) > state_.max_seq_len)
-            {
-                return fail("Serving row " + std::to_string(row) + " (slot " + std::to_string(slot) +
-                            ") is invalid or exceeds the context");
-            }
-            used[static_cast<size_t>(slot)] = true;
+            if (slot < 0 || slot >= state_.batch_size || used[static_cast<std::size_t>(slot)] ||
+                rows[row].empty() || (grouped && rows[row].size() != 1))
+                return fail("Serving row " + std::to_string(row) + " has an invalid slot or live shape");
+            const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
+            if (packed && (!seat || !seat->requestId() || seat->slot() != slot))
+                return fail("Packed serving row does not name its original live slot");
+            const int position = packed ? seat->position() : serving_slot_positions_[static_cast<std::size_t>(slot)];
+            if (position < 0 || position > state_.max_seq_len ||
+                rows[row].size() > static_cast<std::size_t>(state_.max_seq_len - position))
+                return fail("Serving row " + std::to_string(row) + " exceeds the admitted context");
+            used[static_cast<std::size_t>(slot)] = true;
         }
-
-        // POOLED serving (R52b): the pooled publication is the position
-        // authority — never the serving host mirror. The adapter sets ONE
-        // pooled shape per call: the GROUP (every row = one decode token,
-        // one binding per row — the phase-split decode batch) or the SINGLE
-        // binding (one prefill row-batch — a prefill phase, including a
-        // continued prefill over a live publication). Both shapes refuse the
-        // other's boundary rather than mis-addressing pooled pages.
-        const bool pooled_group_serving = !pooled_kv_binding_group_.empty();
-        const bool pooled_single_serving = pooled_kv_binding_ != nullptr;
-        if (pooled_group_serving && pooled_single_serving)
-            return fail("Pooled serving refuses a single binding and a group in one forward");
-        if (pooled_group_serving)
-        {
-            if (rows.size() != pooled_kv_binding_group_.size())
-                return fail("Pooled group serving requires one binding per serving row");
-            for (size_t row = 0; row < rows.size(); ++row)
-                if (rows[row].size() != 1)
-                    return fail("Pooled group serving is decode-only (prefill participants use one pooled single forward per row-batch)");
-        }
-        else if (pooled_single_serving && rows.size() != 1)
-            return fail("Pooled single serving prefill requires exactly one row-batch per forward");
 
         // The LM head ordinarily computes one row (the last physical row of
         // the whole batch). Serving needs each row's own last real token, so
@@ -61908,24 +61899,16 @@ namespace llaminar2
         }
         request_batched_prefill_logits_row_count_ = row_count;
 
-        // Rows address arbitrary slots: positions are presented in row order
-        // for this transaction and written back to each slot afterwards. In
-        // POOLED serving the publication row count is the single authority:
-        // state_.positions is seated from each member's position() (the
-        // graph-time pooled checks compare against exactly this), and the host
-        // mirror is refreshed FROM the publication after the forward.
+        // The compact RoPE input is a projection of each original owner's
+        // cursor in query-row order, not a second publication authority.
         state_.positions.assign(rows.size(), 0);
         state_.sequence_lengths.assign(rows.size(), 0);
-        for (size_t row = 0; row < rows.size(); ++row)
+        for (std::size_t row = 0; row < rows.size(); ++row)
         {
-            if (pooled_group_serving)
-                state_.positions[row] = pooled_kv_binding_group_[row]->position();
-            else if (pooled_single_serving)
-                state_.positions[row] = pooled_kv_binding_->position();
-            else
-                state_.positions[row] =
-                    serving_slot_positions_[static_cast<size_t>(slots[row])];
-            state_.sequence_lengths[row] = state_.positions[row];
+            const auto *seat = grouped ? pooled_kv_binding_group_[row] : pooled_kv_binding_;
+            const int position = packed ? seat->position() : serving_slot_positions_[static_cast<std::size_t>(slots[row])];
+            state_.positions[row] = position;
+            state_.sequence_lengths[row] = position;
         }
         serving_row_slots_ = slots;
         const bool ok = forwardHostTokenBatchImpl(rows, ForwardExecutionRole::MainInference);
@@ -61937,19 +61920,9 @@ namespace llaminar2
         serving_logits_rows_ = ok ? row_count : 0;
         if (!ok)
             serving_row_error_ = "Serving forward failed in the graph executor (see the preceding error)";
-        if (ok)
-            for (size_t row = 0; row < rows.size(); ++row)
-            {
-                if (pooled_group_serving)
-                    serving_slot_positions_[static_cast<size_t>(slots[row])] =
-                        pooled_kv_binding_group_[row]->position();
-                else if (pooled_single_serving)
-                    serving_slot_positions_[static_cast<size_t>(slots[row])] =
-                        pooled_kv_binding_->position();
-                else
-                    serving_slot_positions_[static_cast<size_t>(slots[row])] +=
-                        static_cast<int>(rows[row].size());
-            }
+        if (ok && !packed)
+            for (std::size_t row = 0; row < rows.size(); ++row)
+                serving_slot_positions_[static_cast<std::size_t>(slots[row])] += static_cast<int>(rows[row].size());
         return ok;
     }
 

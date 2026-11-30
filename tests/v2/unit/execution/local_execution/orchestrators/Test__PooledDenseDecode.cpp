@@ -1879,6 +1879,16 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     pooled_owner->setPooledDecodeBinding(nullptr);
     pooled_owner->setPooledDecodeGroup({&binding_a, &binding_b});
 
+    const auto prior_a = binding_a.publication().ref;
+    const auto prior_b = binding_b.publication().ref;
+    EXPECT_FALSE(pooled_owner->forwardServingRows({1, 0}, {{decode_b.front()}, {decode_a.front()}}));
+    EXPECT_EQ(pooled_owner->servingRowLogits(0), nullptr);
+    EXPECT_EQ(binding_a.publication().ref, prior_a);
+    EXPECT_EQ(binding_b.publication().ref, prior_b);
+    EXPECT_EQ(binding_a.position(), 3);
+    EXPECT_EQ(binding_b.position(), 4);
+    EXPECT_NE(pooled_owner->servingRowError().find("original live slot"), std::string::npos);
+
     const std::size_t vocab = static_cast<std::size_t>(fx.config.vocab_size);
     for (int step = 0; step < static_cast<int>(decode_a.size()); ++step)
     {
@@ -1923,11 +1933,11 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
                            std::shared_ptr<QwenStandardGraph> &builder_out)
     {
         auto builder = std::make_shared<QwenStandardGraph>(fx.config, fx.mpi);
-        auto deps = test::cpuInferenceFixtureDependencies(builder, fx.mpi, 1,
+        auto deps = test::cpuInferenceFixtureDependencies(builder, fx.mpi, 2,
             fx.config.max_seq_len, fx.config.max_seq_len,
             test::cpuFixtureTensorInventory(fx.modelWeights(), fx.config.n_layers));
         owner_out = DeviceGraphOrchestrator::createForTest(std::move(deps));
-        if (!owner_out->initializeInferenceStateFromArena(1, fx.config.max_seq_len, device))
+        if (!owner_out->initializeInferenceStateFromArena(2, fx.config.max_seq_len, device))
             throw std::runtime_error("initialize failed");
         owner_out->setWeights(fx.modelWeights());
         test::prepareDenseForwardWeights(*owner_out, *builder, store_out, device);
@@ -1986,8 +1996,16 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
     dst.open(703);
     ASSERT_TRUE(dst.attachPrefix(src, 9));
     dst_owner->setPooledDecodeBinding(&dst);
+    const auto attached = dst.publication().ref;
+    // This chunk fits an empty slot, not the existing nine-row root. Reject
+    // before append even though this executor has never run the slot.
+    const auto excess = static_cast<std::size_t>(fx.config.max_seq_len - dst.position() + 1);
+    EXPECT_FALSE(dst_owner->forwardServingRows({1}, {std::vector<int>(excess, 2)}));
+    EXPECT_NE(dst_owner->servingRowError().find("exceeds the admitted context"), std::string::npos);
+    EXPECT_EQ(dst.publication().ref, attached);
+    EXPECT_EQ(dst.position(), 9);
     ASSERT_OK("serving-rows continued prefill",
-        dst_owner->forwardServingRows({0}, {{std::vector<int32_t>(private_rest.begin(), private_rest.end())}}));
+        dst_owner->forwardServingRows({1}, {{std::vector<int32_t>(private_rest.begin(), private_rest.end())}}));
     EXPECT_EQ(dst.publication().snapshot.view({0}).rows(), 12);
 
     // CONTROL: uninterrupted pooled runner (full 12-row prefill, same decodes
@@ -2008,7 +2026,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
     for (int step = 0; step < static_cast<int>(decodes.size()); ++step)
     {
         ASSERT_OK("control decode", ctrl_owner->forwardServingRows({0}, {{std::vector<int32_t>{decodes[step]}}}));
-        ASSERT_OK("dst decode", dst_owner->forwardServingRows({0}, {{std::vector<int32_t>{decodes[step]}}}));
+        ASSERT_OK("dst decode", dst_owner->forwardServingRows({1}, {{std::vector<int32_t>{decodes[step]}}}));
         const float *ctrl_logits = ctrl_owner->servingRowLogits(0);
         const float *dst_logits = dst_owner->servingRowLogits(0);
         ASSERT_NE(ctrl_logits, nullptr);

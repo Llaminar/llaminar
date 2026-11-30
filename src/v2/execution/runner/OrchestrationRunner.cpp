@@ -26822,15 +26822,18 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             bool forwardServingRows(const std::vector<int> &slots,
                                     const std::vector<std::vector<int>> &rows) override
             {
-                if (pooled_ && !rows.empty())
+                if (pooled_)
                 {
+                    if (rows.empty() || rows.size() != slots.size()) return false;
                     // R52 phase wiring: the DGO gets the pooled shape the
                     // session's phase-split work implies — ONE GROUP for the
                     // decode phase (every row one token) or ONE SINGLE
                     // binding for the prefill phase (exactly one row-batch).
                     if (rows.size() == 1 && rows[0].size() > 1)
                     {
-                        runner_.setPooledServingBinding(pooled_->bindingFor(slots[0]));
+                        auto *seat = pooled_->bindingFor(slots[0]);
+                        if (!seat) return false;
+                        runner_.setPooledServingBinding(seat);
                     }
                     else
                     {
@@ -26846,10 +26849,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                         runner_.setPooledServingGroup(group);
                     }
                 }
-                const bool ok = runner_.forwardServingRows(slots, rows);
-                runner_.setPooledServingGroup({});
-                runner_.setPooledServingBinding(nullptr);
-                return ok;
+                struct DetachPackedOperands
+                {
+                    IInferenceRunner *runner;
+                    ~DetachPackedOperands()
+                    {
+                        if (!runner) return;
+                        runner->setPooledServingGroup({});
+                        runner->setPooledServingBinding(nullptr);
+                    }
+                } detach{pooled_ ? &runner_ : nullptr};
+                return runner_.forwardServingRows(slots, rows);
             }
             bool pooledConfigured() const override { return pooled_ != nullptr; }
             bool pooledAdmit(int slot, std::uint64_t request_id,
