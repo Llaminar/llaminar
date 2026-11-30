@@ -5,9 +5,11 @@
  * These are constructed configuration contract tests: they verify that an
  * impossible tier combination is rejected before any instance is built, that
  * explicit caps require finite quotas, and that the pool/tier modes pass into
- * a resolved runtime config unchanged. They do not claim a live serving
+ * a resolved runtime config unchanged, and that the packed CPU serving
+ * route selection is one typed decision. They do not claim a live serving
  * route, UMA observation or disk durability (those remain P3/P6).
  */
+#include "execution/config/PackedCPUServingSelection.h"
 #include "execution/config/RuntimeConfig.h"
 #include <gtest/gtest.h>
 
@@ -93,4 +95,93 @@ TEST(PagedKVTierConfig, CompleteIntentSurvivesResolutionUnchanged)
     EXPECT_EQ(runtime.paged_kv_tiers.disk_journal_membership, 256u);
     EXPECT_TRUE(runtime.paged_kv_tiers.disk_enabled);
     EXPECT_EQ(runtime.paged_kv_tiers.disk_dir, std::string("/tmp/llaminar-kv-tier"));
+}
+
+namespace
+{
+/** @brief An eligible HTTP-serving dense CPU participant under Auto. */
+PackedCPUServingFacts eligibleServing()
+{
+    return PackedCPUServingFacts{
+        .pool_budget_mode = PagedKVPoolBudgetMode::Auto,
+        .serving = true,
+        .single_cpu_participant = true,
+        .dense_attention_without_mtp = true,
+        .kv_storage = ActivationPrecision::Q16_1,
+        .disk_enabled = false,
+    };
+}
+} // namespace
+
+/** @test Auto selects the packed owner for dense single-participant CPU HTTP
+ * serving with the production default Q16_1 codec and the disk tier off, and
+ * for FP32 with or without disk. */
+TEST(PagedKVTierConfig, AutoSelectsPackedForEligibleCPUServing)
+{
+    EXPECT_TRUE(resolvePackedCPUServingRoute(eligibleServing()).packed());
+    auto fp32 = eligibleServing();
+    fp32.kv_storage = ActivationPrecision::FP32;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
+    fp32.disk_enabled = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(fp32).packed());
+}
+
+/** @test Auto keeps the existing ring owner where the packed route is not
+ * consumed or not yet implemented; these are ordinary selections, never
+ * refusals. */
+TEST(PagedKVTierConfig, AutoKeepsRingOutsideThePackedServingScope)
+{
+    const auto ringOk = [](const PackedCPUServingFacts &facts) {
+        const auto selection = resolvePackedCPUServingRoute(facts);
+        return selection.ok() && selection.route == PackedCPUServingRoute::Ring;
+    };
+    auto facts = eligibleServing();
+    facts.serving = false;
+    EXPECT_TRUE(ringOk(facts)) << "single-request execution keeps the ring";
+    facts = eligibleServing();
+    facts.single_cpu_participant = false;
+    EXPECT_TRUE(ringOk(facts));
+    facts = eligibleServing();
+    facts.dense_attention_without_mtp = false;
+    EXPECT_TRUE(ringOk(facts));
+    facts = eligibleServing();
+    facts.kv_storage = ActivationPrecision::FP16;
+    EXPECT_TRUE(ringOk(facts));
+}
+
+/** @test Cap is an explicit opt-in: every ineligible fact refuses precisely
+ * (including outside HTTP serving, which keeps the existing Cap meaning). */
+TEST(PagedKVTierConfig, CapRefusesEveryIneligibleFact)
+{
+    auto facts = eligibleServing();
+    facts.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    facts.serving = false;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed())
+        << "Cap opts in independently of HTTP serving";
+    auto refusal = [](PackedCPUServingFacts f) {
+        f.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+        return resolvePackedCPUServingRoute(f).refusal;
+    };
+    facts = eligibleServing();
+    facts.single_cpu_participant = false;
+    EXPECT_NE(refusal(facts).find("one original"), std::string::npos);
+    facts = eligibleServing();
+    facts.dense_attention_without_mtp = false;
+    EXPECT_NE(refusal(facts).find("dense attention-only"), std::string::npos);
+    facts = eligibleServing();
+    facts.kv_storage = ActivationPrecision::FP16;
+    EXPECT_NE(refusal(facts).find("fp32 and q16_1"), std::string::npos);
+}
+
+/** @test Q16_1 has no disk archive contract: a configured disk tier refuses
+ * under both modes instead of being left unconsumed. */
+TEST(PagedKVTierConfig, Q16PackedServingRefusesDiskTier)
+{
+    auto facts = eligibleServing();
+    facts.disk_enabled = true;
+    const auto automatic = resolvePackedCPUServingRoute(facts);
+    EXPECT_FALSE(automatic.ok());
+    EXPECT_NE(automatic.refusal.find("no disk archive"), std::string::npos);
+    facts.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    EXPECT_FALSE(resolvePackedCPUServingRoute(facts).ok());
 }

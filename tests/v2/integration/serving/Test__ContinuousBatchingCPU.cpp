@@ -177,8 +177,8 @@ namespace llaminar2::test
          * request's prefix is demoted to the disk retention tier, and a later
          * request with the SAME prompt content is restored from that tier —
          * the event carries pooled_hit + the restored-row count and the
-         * storage tier. The ring path is never involved (Auto keeps it; Cap
-         * opts in explicitly). */
+         * storage tier. Cap opts in explicitly here (this harness drives
+         * serving rows without HTTP serve mode, where Auto keeps the ring). */
         class PooledCPUBatching : public ContinuousBatchingCPU
         {
         protected:

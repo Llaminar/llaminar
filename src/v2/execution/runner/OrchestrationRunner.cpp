@@ -74,6 +74,7 @@
 #include "execution/moe/MoEOverlayCPUHostMaintenance.h"
 #include "execution/moe/ExpertHistogramServingRegime.h"
 #include "planning/ResolvedRankOrchestration.h"
+#include "execution/config/PackedCPUServingSelection.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/config/ServingPoolMemoryDemand.h"
 #include "execution/runner/PreparedWeightAuthorityIdentity.h"
@@ -22692,25 +22693,33 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         });
 
         const auto &paged_tiers = plan_.runtime.paged_kv_tiers;
-        if (paged_tiers.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
         {
-            if (device_configs.size() != 1 || !device_configs.front().device.is_cpu() ||
-                plan_.usesGlobalTP() || plan_.usesLocalTP() || plan_.usesLocalPP() ||
-                (mpi_ctx_ && mpi_ctx_->world_size() != 1) || config_.moe_routed_expert_plan ||
-                retained_prepared_weight_plan_validated_)
-                return setError("Packed CPU serving requires one original, non-retained CPU continuation participant");
-            if (plan_.runtime.kv_cache_precision != KVCachePrecision::FP32)
-                return setError("Packed CPU serving requires explicit fp32 KV storage");
-            if (!paged_tiers.disk_enabled)
-                return setError("Packed CPU serving without a retained disk route is not yet implemented");
-            auto &participant = device_configs.front();
-            if (participant.mtp_enabled || profile.expert_count > 0 || profile.gdn_state_size > 0 || profile.flash_next)
-                return setError("Packed CPU serving currently requires a dense attention-only model without MTP");
-            // Geometry is an input, not a byte claim. The planner resolves this only
-            // after every mandatory owner is represented on the original allocator.
-            participant.packed_cpu_serving_request = PackedCPUServingRequest{
-                paged_tiers, plan_.runtime.serving_geometry};
-            participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
+            const bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
+                !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
+                !(mpi_ctx_ && mpi_ctx_->world_size() != 1) && !config_.moe_routed_expert_plan &&
+                !retained_prepared_weight_plan_validated_;
+            const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
+                profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
+            const auto selection = resolvePackedCPUServingRoute({
+                .pool_budget_mode = paged_tiers.pool_budget_mode,
+                .serving = config_.serve_mode,
+                .single_cpu_participant = single_cpu,
+                .dense_attention_without_mtp = dense,
+                .kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true),
+                .disk_enabled = paged_tiers.disk_enabled,
+            });
+            if (!selection.ok())
+                return setError(selection.refusal);
+            if (selection.packed())
+            {
+                auto &participant = device_configs.front();
+                // Geometry is an input, not a byte claim. The planner resolves this only
+                // after every mandatory owner is represented on the original allocator,
+                // and seals the resolved KV codec into the packed table geometry.
+                participant.packed_cpu_serving_request = PackedCPUServingRequest{
+                    paged_tiers, plan_.runtime.serving_geometry};
+                participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
+            }
         }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
@@ -26934,10 +26943,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
     bool OrchestrationRunner::setupPooledServing(int capacity, std::string &error)
     {
         const auto &tiers = plan_.runtime.paged_kv_tiers;
-        if (tiers.pool_budget_mode != PagedKVPoolBudgetMode::Cap)
-            return true;
         const auto &packed = admitted_packed_serving_kv_;
-        if (!runner_ || !packed || !packed->forward_workspaces || !physical_memory_authority_)
+        // Startup selection decided the KV owner: only a sealed packed plan
+        // installs pooled slots; the ring route serves slots from its cache.
+        if (!packed)
+            return true;
+        if (!runner_ || !packed->forward_workspaces || !physical_memory_authority_)
         {
             error = "packed CPU serving is missing its startup-admitted KV owner";
             return false;
