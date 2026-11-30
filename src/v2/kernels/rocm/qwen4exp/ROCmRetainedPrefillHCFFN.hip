@@ -220,8 +220,8 @@ namespace
         L.write_heads_off = b; b += align64(E * sizeof(std::int32_t));
         L.compact_tiles_off = b; b += align64((max_slots + E) * sizeof(std::uint32_t));
         L.grouped_slot_ids_off = b; b += align64(max_slots * sizeof(std::int32_t));
-        const std::size_t max_sh_sk_rows = (3u * M > 14u * (M < 128u ? M : 128u))
-            ? (3u * M) : (14u * (M < 128u ? M : 128u));
+        const std::size_t max_sh_sk_rows = (5u * M > 14u * (M < 128u ? M : 128u))
+            ? (5u * M) : (14u * (M < 128u ? M : 128u));
         L.shared_gate_partials_off = b; b += align64(max_sh_sk_rows * Fs * sizeof(float));
         L.shared_up_partials_off = b; b += align64(max_sh_sk_rows * Fs * sizeof(float));
         L.shared_act_q8_off = b; b += align64(M * Fs);
@@ -1725,10 +1725,19 @@ namespace
                         const std::size_t out_base = static_cast<std::size_t>(gr) * uH;
                         if (inv.router_weights.encoding != WeightEncoding::NativeQuantised)
                         {
-                            using f32x4 = float __attribute__((ext_vector_type(4)));
-                            __builtin_nontemporal_store(
-                                f32x4{mv.x, mv.y, mv.z, mv.w},
-                                reinterpret_cast<f32x4 *>(inv.hc_mixed_out + out_base + gc_h));
+                            if (uLive <= 128u)
+                            {
+                                // ShortChunk (<=1.3 MB): L2-cached store so Phase 4a FP16/FP32 Router hits L2!
+                                *reinterpret_cast<float4 *>(inv.hc_mixed_out + out_base + gc_h) = mv;
+                            }
+                            else
+                            {
+                                // LongChunk (>5 MB > 4 MB L2): NT store preserves hc_up weights in L2 during P3!
+                                using f32x4 = float __attribute__((ext_vector_type(4)));
+                                __builtin_nontemporal_store(
+                                    f32x4{mv.x, mv.y, mv.z, mv.w},
+                                    reinterpret_cast<f32x4 *>(inv.hc_mixed_out + out_base + gc_h));
+                            }
                         }
                         auto *q8_u32 = reinterpret_cast<std::uint32_t *>(mixed_q8 + out_base);
                         float *sc_out = mixed_scales + (out_base >> 5);
@@ -2190,12 +2199,25 @@ namespace
                     }
                     continue;
                 }
-                if (reduce_gdot_partials && inv.shared_gate_inp && l == 0)
+                if (reduce_gdot_partials && inv.shared_gate_inp)
                 {
+                    // Parallel coalesced load across lanes 0..colTilesH-1 with bit-exact left-to-right sum order!
                     const float *gp = gdot_partials + static_cast<std::size_t>(row) * colTilesH;
-                    float tot = 0.0f;
-                    for (int ct = 0; ct < colTilesH; ++ct) tot += gp[ct];
-                    shared_gate_sc[row] = tot;
+                    if (colTilesH <= 64)
+                    {
+                        const float gv = (l < colTilesH) ? gp[l] : 0.0f;
+                        float tot = 0.0f;
+                        #pragma unroll 1
+                        for (int ct = 0; ct < colTilesH; ++ct)
+                            tot += __shfl(gv, ct, 64);
+                        if (l == 0) shared_gate_sc[row] = tot;
+                    }
+                    else if (l == 0)
+                    {
+                        float tot = 0.0f;
+                        for (int ct = 0; ct < colTilesH; ++ct) tot += gp[ct];
+                        shared_gate_sc[row] = tot;
+                    }
                 }
 
                 float s[8];
@@ -2287,12 +2309,8 @@ namespace
                     const bool is_local = (!local_mask || local_mask[my_e] != 0u);
                     if (is_local)
                         atomicAdd(&expert_counts[my_e], 1);
-                    if (inv.record_prefill_demand && inv.runtime_layer)
-                    {
+                    else if (inv.record_prefill_demand && inv.runtime_layer)
                         atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[my_e]), 1ull);
-                        if (is_local)
-                            atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[my_e]), 1ull);
-                    }
                 }
             }
             return;
@@ -2415,12 +2433,8 @@ namespace
                     const bool is_local = (!local_mask || local_mask[my_e] != 0u);
                     if (is_local)
                         atomicAdd(&expert_counts[my_e], 1);
-                    if (inv.record_prefill_demand && inv.runtime_layer)
-                    {
+                    else if (inv.record_prefill_demand && inv.runtime_layer)
                         atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[my_e]), 1ull);
-                        if (is_local)
-                            atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[my_e]), 1ull);
-                    }
                 }
             }
             __syncthreads();
@@ -2507,12 +2521,8 @@ namespace
                     const bool is_local = (!local_mask || local_mask[eid] != 0u);
                     if (is_local)
                         atomicAdd(&expert_counts[eid], 1);
-                    if (inv.record_prefill_demand && inv.runtime_layer)
-                    {
+                    else if (inv.record_prefill_demand && inv.runtime_layer)
                         atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[eid]), 1ull);
-                        if (is_local)
-                            atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[eid]), 1ull);
-                    }
                 }
             }
             __syncthreads();
@@ -2581,6 +2591,11 @@ namespace
         {
             expert_offsets[e0] = off0;
             write_heads[e0] = off0;
+            if (c0 > 0 && inv.record_prefill_demand && inv.runtime_layer)
+            {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e0]), static_cast<unsigned long long>(c0));
+                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e0]), static_cast<unsigned long long>(c0));
+            }
             for (int t = 0; t < t0; ++t)
                 compact_tiles[toff0 + t] = static_cast<std::uint32_t>(e0) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
         }
@@ -2588,6 +2603,11 @@ namespace
         {
             expert_offsets[e1] = off1;
             write_heads[e1] = off1;
+            if (c1 > 0 && inv.record_prefill_demand && inv.runtime_layer)
+            {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_histogram[e1]), static_cast<unsigned long long>(c1));
+                atomicAdd(reinterpret_cast<unsigned long long *>(&inv.runtime_layer->prefill_local_histogram[e1]), static_cast<unsigned long long>(c1));
+            }
             for (int t = 0; t < t1; ++t)
                 compact_tiles[toff1 + t] = static_cast<std::uint32_t>(e1) | (static_cast<std::uint32_t>(t * kMoETM) << 16u);
         }
@@ -4406,72 +4426,42 @@ namespace
                 ct[ztid] = 0;
         }
 
-        // Phase 4a: Router Split-K GEMM (Q8_0 v_dot4 via phaseQ8Gemm64x64/32x32K4; FP16 v_dot2; FP32/BF16 BK=16)
+        // Phase 4a: Barrier-Free Packed Router + Shared Gate + Shared Up GEMMs
+        //   On C1 (M=512): 192 Router + 160 Shared(G+U) = 352 tiles -> 98% packed 2 waves (eliminates 3rd wave!)
+        //   On C2 (M=83):  112 Router +  48 Shared(G+U) = 160 tiles -> 1 SINGLE WAVE!
         {
             const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
             const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
                 ? (inv.hidden / 32) : (inv.hidden / 16);
             const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
+            int router_tiles = 0;
             if (rt_is_q8)
             {
                 const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
                 const int nTiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.num_experts));
-                const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
+                router_tiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
                 phaseQ8GemmDispatch<ShortChunk>(
                     smem,
                     reinterpret_cast<const int8_t *>(sp(kOffMixedQ8)),
                     reinterpret_cast<const float *>(sp(kOffMixedScales)),
                     inv.router_weights.quantised,
                     reinterpret_cast<float *>(sp(kOffRouterPartials)),
-                    live_rows, inv.num_experts, inv.hidden, router_sk, 0, totalTiles, inv.row_capacity);
+                    live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, inv.row_capacity);
             }
             else
             {
+                router_tiles = __builtin_amdgcn_readfirstlane(
+                    ((live_rows + 63) >> 6) * ((inv.num_experts + 63) >> 6) * router_sk);
                 phase4aRouterGemm(
                     inv, smem, live_rows, router_sk,
                     reinterpret_cast<float *>(sp(kOffRouterPartials)));
             }
-        }
-        prefillGridSync<5u>(inv.scratch);
 
-        // Phase 4b: Fused Router Split-K Reduce + Exact Softmax + Top-K + Local Expert Counts + SharedGateDot Reduce
-        {
-            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
-            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
-            const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
-            const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
-                ? (inv.hidden / 32) : (inv.hidden / 16);
-            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
-            phase4bRouterTopKCount(
-                inv, smem, live_rows, router_sk,
-                reinterpret_cast<const float *>(sp(kOffRouterPartials)),
-                local_mask,
-                reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
-                shared_gate_sc, gdot_partials, p3_fused);
-        }
-        prefillGridSync<6u>(inv.scratch);
-
-        // Phase 4c: Single-CTA Prefix Sum + Compact Active-Expert TM=12 Directory
-        phase4cBuildCompactDirectory(
-            inv, smem,
-            reinterpret_cast<const std::int32_t *>(sp(kOffExpertCounts)),
-            reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),
-            reinterpret_cast<std::int32_t *>(sp(kOffWriteHeads)),
-            reinterpret_cast<std::uint32_t *>(sp(kOffCompactTiles)),
-            reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
-        prefillGridSync<7u>(inv.scratch);
-
-        // Phase 5: Lightweight Slot-Index Scatter + Shared Expert Gate & Up GEMMs
-        {
-            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
-            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
-            phase5aScatterSlotIds(inv, live_rows, local_mask);
-        }
-        {
             const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
             if constexpr (!GeneralCodebooks)
             {
-                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk);
+                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(
+                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk);
                 #pragma unroll 1
                 for (int pass = 0; pass < 2; ++pass)
                 {
@@ -4479,7 +4469,7 @@ namespace
                     auto *mixed_scales = reinterpret_cast<const float *>(sp(kOffMixedScales));
                     const auto &w = (pass == 0) ? inv.shared_gate.quantised : inv.shared_up.quantised;
                     float *out_p = reinterpret_cast<float *>(sp(pass == 0 ? kOffSharedGatePartials : kOffSharedUpPartials));
-                    const int tb = pass * per_proj_tiles;
+                    const int tb = router_tiles + pass * per_proj_tiles;
                     const int te = tb + per_proj_tiles;
                     phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
                         live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
@@ -4500,11 +4490,23 @@ namespace
                     live_rows, inv.shared_intermediate, inv.hidden, sh_sk, inv.row_capacity);
             }
         }
-        prefillGridSync<8u>(inv.scratch);
+        prefillGridSync<5u>(inv.scratch);
 
-        // Phase 6: Shared SwiGLU-Q8 + Dynamic-Claimed Wave-Contiguous Routed Gate+Up (fused SwiGLU+Q8 on GFX9!)
-        bool p6_fused_act = false;
+        // Phase 4b: Fused Router Top-K + SharedGateDot Reduce + Shared SwiGLU-Q8 (zero extra barrier!)
         {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
+            const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
+                ? (inv.hidden / 32) : (inv.hidden / 16);
+            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
+            phase4bRouterTopKCount(
+                inv, smem, live_rows, router_sk,
+                reinterpret_cast<const float *>(sp(kOffRouterPartials)),
+                local_mask,
+                reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
+                shared_gate_sc, gdot_partials, p3_fused);
+
             const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
             phase6aSharedSwiGLUQ8(
                 inv,
@@ -4513,6 +4515,55 @@ namespace
                 live_rows, sh_sk,
                 reinterpret_cast<int8_t *>(sp(kOffSharedActQ8)),
                 reinterpret_cast<float *>(sp(kOffSharedActScales)));
+        }
+        prefillGridSync<6u>(inv.scratch);
+
+        // Phase 4c + Shared Down in parallel: CTA 0 builds compact directory while CTAs 1..179 compute Shared Down!
+        //   Shifting Shared Down tile_begin=1 gives CTA 0 one fewer tile so phase4c is 100% hidden behind Shared Down!
+        phase4cBuildCompactDirectory(
+            inv, smem,
+            reinterpret_cast<const std::int32_t *>(sp(kOffExpertCounts)),
+            reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),
+            reinterpret_cast<std::int32_t *>(sp(kOffWriteHeads)),
+            reinterpret_cast<std::uint32_t *>(sp(kOffCompactTiles)),
+            reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
+        {
+            if constexpr (!GeneralCodebooks)
+            {
+                const int sh_dn_tiles = __builtin_amdgcn_readfirstlane(
+                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden));
+                phaseQ8GemmDispatch<ShortChunk>(
+                    smem,
+                    reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
+                    reinterpret_cast<const float *>(sp(kOffSharedActScales)),
+                    inv.shared_down.quantised,
+                    inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate,
+                    1, 1, 1 + sh_dn_tiles, inv.row_capacity);
+            }
+            else
+            {
+                rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
+                phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                    smem, decoder,
+                    reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
+                    reinterpret_cast<const float *>(sp(kOffSharedActScales)),
+                    inv.shared_down.quantised,
+                    inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate, 1, inv.row_capacity);
+            }
+        }
+        prefillGridSync<7u>(inv.scratch);
+
+        // Phase 5: Lightweight Slot-Index Scatter (only 20 KB!)
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            phase5aScatterSlotIds(inv, live_rows, local_mask);
+        }
+        prefillGridSync<8u>(inv.scratch);
+
+        // Phase 6: Dynamic-Claimed Wave-Contiguous Routed Gate+Up (fused SwiGLU+Q8 on GFX9!)
+        bool p6_fused_act = false;
+        {
             const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
             const DeviceMoEExpertDescriptor *bank_experts = bank ? bank->experts : nullptr;
             const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
@@ -4522,36 +4573,24 @@ namespace
         }
         prefillGridSync<9u>(inv.scratch);
 
-        // Phase 7 (+ merged Phase 8 when p6_fused_act skips Phase 7a & barrier <10>!)
-        {
-            if (!p6_fused_act)
-            {
-                const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
-                const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
-                const std::size_t gu_bytes = align64(max_slots * inv.routed_intermediate * sizeof(float));
-                const std::size_t q8_bytes = align64(max_slots * inv.routed_intermediate);
-                const std::size_t sc_bytes = align64(max_slots * (inv.routed_intermediate >> 5) * sizeof(float));
-                auto *b2 = sp(kOffRoutedGateOut);
-                phase7aRoutedSwiGLUQ8Sum(
-                    inv, ctrl[3],
-                    reinterpret_cast<const float *>(b2),
-                    reinterpret_cast<const float *>(b2 + gu_bytes),
-                    reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes),
-                    reinterpret_cast<float *>(b2 + 2u * gu_bytes + q8_bytes),
-                    reinterpret_cast<std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes));
-            }
-            rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
-            phaseDenseGemm<GeneralCodebooks, ShortChunk>(
-                smem, decoder,
-                reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
-                reinterpret_cast<const float *>(sp(kOffSharedActScales)),
-                inv.shared_down.quantised,
-                inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate, 1, inv.row_capacity);
-        }
+        // Phase 7a: Unfused Routed SwiGLU+Q8 (only when p6_fused_act == false; skipped on GFX9 fast path!)
         if (!p6_fused_act)
+        {
+            const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
+            const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
+            const std::size_t gu_bytes = align64(max_slots * inv.routed_intermediate * sizeof(float));
+            const std::size_t q8_bytes = align64(max_slots * inv.routed_intermediate);
+            const std::size_t sc_bytes = align64(max_slots * (inv.routed_intermediate >> 5) * sizeof(float));
+            auto *b2 = sp(kOffRoutedGateOut);
+            phase7aRoutedSwiGLUQ8Sum(
+                inv, ctrl[3],
+                reinterpret_cast<const float *>(b2),
+                reinterpret_cast<const float *>(b2 + gu_bytes),
+                reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes),
+                reinterpret_cast<float *>(b2 + 2u * gu_bytes + q8_bytes),
+                reinterpret_cast<std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes));
             prefillGridSync<10u>(inv.scratch);
-        else
-            __syncthreads();
+        }
 
         // Phase 8: Dynamic-Claimed Wave-Contiguous Routed Down -> route_partials
         {
