@@ -18,6 +18,12 @@ through the existing standard request fields only, and the tier ordering that
 intent selects. It amends §§4.3 and 14. It is a documented contract, not an
 implemented capability, a new public option table or a numeric default.
 
+**Amendment, 2026-11-30 (owner-decided).** §7.1 fixes the KV codec policy
+across tiers: one immutable native codec per instance that is never
+transcoded, a narrowed pooled/tier codec set, a CPU-only Q16_1 exception that
+includes the RAM and disk tiers, and an Auto default deferred to a
+post-implementation per-platform evaluation. It amends §§4.4 and 7.
+
 This is a detailed design, not a dashboard or capability certificate. The
 [implementation plan](plan_continuous_batching_implementation_20261125.md) owns
 sequencing, implementation status and evidence. Earlier
@@ -287,6 +293,14 @@ compressed/indexer history and raw partial tails, selected-read metadata and
 model-owned shifted-MTP origins explicitly. A second page is not a new AQ8
 sequence; shifted origin is not universally main minus one. Paging dense K/V
 while retaining an unaccounted full-context auxiliary bank is incomplete.
+
+Model-defined state formats (§7.1) follow the same rule. DeepSeek-V4 keeps its
+attention state in model-owned banks: a raw sliding-window ring, compressor
+carry state, compressed pools at ratios 4 and 128, and an MXFP4 indexer pool.
+Only the append-only pools grow with context and are pageable; their page
+boundaries must respect the compression ratio or carry the compressor
+checkpoint. The window ring and compressor carry are request-owned snapshots
+that travel with suspension, restore and prefix boundaries, like recurrent state.
 
 ### 4.5 Complete resource vector
 
@@ -564,9 +578,9 @@ buffer is not the implementation. Bounded tile staging intrinsic to a kernel
 is permitted when admitted, live-sized and measured; it cannot reconstruct
 fixed partitions or duplicate all retained KV.
 
-Page boundaries must preserve quantization/anchor/codebook semantics. FP32,
-FP16/BF16 where supported, quantized KV and TurboQuant each need native layout,
-partial-tail, COW, restore and rollback coverage. A convenient floating-format
+Page boundaries must preserve quantization/anchor/codebook semantics. Every
+codec admitted to pooled/tier paths by §7.1 needs native layout, partial-tail,
+COW, restore and rollback coverage. A convenient floating-format
 adapter cannot qualify another format. Preserve fixed arithmetic order across
 page-frame permutations, request row compaction, batching and supported live
 M/N/K geometry; page size changes need their own numerical qualification.
@@ -597,6 +611,51 @@ no padding communications, no host live-count readback and no per-request row
 replay disguised as batching. Device-selected retained branches must cover the
 supported shape space economically; catalog size and capture bytes are proof
 obligations, not assumptions.
+
+CPU attention must not re-read a K/V block once per grouped-query head. The
+shared CPU scheduler traverses each canonical summary span once per KV head
+(all query rows and verifier rows of that head) or once per whole token row,
+selected by geometry. It must preserve every codec's arithmetic byte for byte.
+
+### 7.1 KV codec policy across tiers
+
+**One immutable codec per instance.** The KV codec is resolved once at
+plan/admission into the sealed plan and is part of prefix, archive and
+continuation identity (§8.1). Every GPU↔RAM↔disk movement, suspension/restore
+and archive carries the native bytes unchanged. No tier stores a different
+representation, and no path transcodes. Lossy transcoding is not idempotent: in
+a synthetic harness, one FP16→Q16_1→FP16 round trip changed about 20% of
+elements and Q16_1→FP16→Q16_1 about 39%. A per-tier codec would therefore
+break §8.1 identity and §11.1 equivalence. A lossless physical encoding that
+reproduces the exact native bytes is permitted, like expert repacking. Examples
+are disk compression, or an exact layout permutation inside declared
+pack/scatter.
+
+The format comes from the model, not the tier. Ordinary attention models
+prescribe no KV storage format; storing their FP32 K/V reproduces the model
+exactly, and everything else is an engine trade-off. Where a model defines its
+state format, that format is fixed and carried unchanged.
+
+**Pooled/tier codec set (needed and practical):**
+
+| Codec | Role | Scope |
+|---|---|---|
+| Model-defined formats | DeepSeek-V4 FP8/BF16 KV records and MXFP4 indexer keys (QAT-defined); QFN FP16 sparse-attention program | Fixed by the model; carried unchanged; own page classes (§4.4) |
+| FP32 | Exact reference and parity oracle | All backends |
+| FP16 | General production codec; next pooled codec after FP32 | All backends; byte-copy movement, no basis or codebook |
+| Q16_1 | CPU-only exception preserving the current CPU Auto default | CPU-only instances: resident pool, RAM and disk tiers (same-backend byte copies). Refused with a typed diagnostic on GPU or mixed CPU/GPU routes. No new Q16_1 features. |
+| TQ8/TQ4, AQ8, Q8_1, BF16 | Existing ring codecs | Not extended to pooled/tier paths. Pooled admission refuses them with a typed diagnostic; admitting one requires per-platform evidence. |
+
+**Auto default.** Unchanged: Q16_1 on CPU, FP16 on GPU. Once the supported
+codecs are fully implemented, a production evaluation selects the Auto default
+per platform and architecture (implementation plan P9). Harness results are
+input to that evaluation, never its substitute.
+
+**Not adopted (owner approval required):** using the RAM tier as a CPU attention
+tier would have the CPU attend RAM-resident pages as canonical summaries and
+merge them with GPU summaries through online softmax. That contradicts the
+current "no nonresident streaming attention" contract. Lossless disk
+compression is deferred until it can be measured on real KV data.
 
 ## 8. Shared prefix caching and computation value
 

@@ -21,6 +21,12 @@ rewrite.
 intent and its tier ordering (design §8.4) to P0, P3, P5 and P8. No exit, gate or
 numeric default changes beyond those additions.
 
+**Amendment, 2026-11-30 (owner-decided).** Adds the KV codec policy (design §7.1)
+to §2, §3.3, P2, P3, P8 and P9. It covers one immutable codec per instance
+without transcoding, the narrowed pooled/tier codec set, the CPU-only Q16_1
+exception including the RAM and disk tiers, and the per-platform Auto evaluation.
+The Auto default itself is unchanged.
+
 ## 1. Direction and operating constraints
 
 1. Use the existing `feat/continuous-batching` branch and canonical worktree.
@@ -65,6 +71,9 @@ numeric default changes beyond those additions.
 | Existing runner and DecodeWindow seam | Keep runner/session ownership; refactor `ServingWindowDecode`/DecodeWindow identity as required, without reviving `GroupedServingEngine` or parallel proof machinery |
 | Preserve portability and request contracts | Keep cached/injectable NUMA-less handling and agreeing observations; preserve sampler/window/reasoning semantics or version and qualify explicit changes |
 | Standard client retention intent (2026-11-26) | Accept only served-API standard fields (`prompt_cache_key`, `prompt_cache_retention`; Responses/Anthropic fields only if those APIs are served); unexpired class outranks value within a tier; minimum lifetime, never a pin; tail-first, deficit-only demotion |
+| One immutable KV codec per instance (2026-11-30) | Resolved once into the sealed plan; part of prefix/archive/continuation identity; every tier move, suspension/restore and archive carries native bytes unchanged; no path transcodes; mismatch refused before payload access |
+| Pooled/tier codec set (2026-11-30) | Model-defined formats (DeepSeek-V4 records, QFN FP16), FP32 oracle and FP16 production codec. Q16_1 is a CPU-only exception covering pool, RAM and disk, refused on GPU/mixed routes, with no new Q16_1 features. TQ/AQ8/Q8_1/BF16 are not extended and are refused by pooled admission with a typed diagnostic |
+| Auto KV default (2026-11-30) | Unchanged (Q16_1 CPU, FP16 GPU) until the P9 per-platform production evaluation selects it |
 | Configurable, aligned serving geometry (review-sealed wording) | Physical KV page size and per-request prefill compute chunk size are SEPARATE configurable token counts (not kernel constants, not an aggregate scheduler token budget); resolved once through the canonical config + admission path; nominal full chunks aligned to whole pages (one page or a positive integer multiple); a partial prefix hit, final prompt tail or short request executes ONLY its actual live tokens (no padding of partial work); incompatible authored geometry REJECTED explicitly (never rounding up useful work); resolved values used consistently for memory pricing, page maps, chunk selection, kernels, capture identity and test receipts; page-map metadata and SSD extent sizes have their own units (need not equal either token count) |
 
 The owner did **not** choose numeric RAM/disk capacities, page sizes, staging
@@ -166,6 +175,7 @@ unrelated process groups or infer a final result from the wrapper alone.
 | E2/E3: complete gates and numerical matrix | P8: complete Unit/preflight and canonical receipts, AVX2/AVX512/applicable ARM, native captures and canonical frozen-history panels |
 | E4: economy | P9: matched dedicated-host Release useful-throughput/latency under real pressure and tier routes, plus isolated native profiling |
 | Runtime custody | Exact source/build/runtime/loaded-code identities and exits; hashes and registration alone do not establish execution origin or retirement |
+| Chunk invariance and fingerprint (PR #73) | P3/P8: restored pages equal cold prefill only with chunk-invariant producers. PR #73 makes GDN/explicit-operand GPU prefill projections fixed-K and bumps the prefix fingerprint to v19; merge to one version above both changes and verify the remaining K/V producers |
 
 The last independently reviewed complete AVX512 gate remained FAIL; complete
 AVX2 and accepted complete preflight evidence remained open. Reconcile later
@@ -329,10 +339,21 @@ No per-layer host tickets, empty capacity grids, live-count downloads, recapture
 default streams or host-step substitute. A CPU protocol model cannot pass this
 track. Unavailable native hardware is explicitly unqualified.
 
-**Format expansion:** native supported floating/quantized/TurboQuant formats,
-AQ8 second-page basis and asymmetric codec behavior, QFN selected/compressed
-history and raw tails, shifted origins, all supported live M and representative
-N/K, CPU ISA and positive thread counts. Preserve arithmetic order across frame
+**Format expansion:** the design §7.1 pooled/tier codec set, in this order:
+
+1. FP32, which exists today.
+2. The landed CPU-only packed Q16_1 exception, which has byte parity with the ring.
+3. FP16 next: page geometry, view, append, CPU native16 attention, archive
+   section, disk put/import and prefix attach.
+4. The model-defined formats with their own page classes: QFN selected/compressed
+   history and raw tails, and the DeepSeek-V4 pools plus window/compressor
+   snapshots.
+
+Shifted origins, all supported live M and representative N/K, CPU ISA and
+positive thread counts apply to every admitted codec. AQ8 basis and TQ codecs are
+not extended (design §7.1). The CPU traversal reads each KV block once per KV
+head or token row, never once per grouped-query head, and stays byte-identical
+for every codec using the shared scheduler. Preserve arithmetic order across frame
 permutation and compaction. Every changed kernel has production recorded replay
 and explicit preflight registration; record geometry and precision.
 
@@ -349,6 +370,10 @@ a small witness is not a whole-backend exit.
 COW, collision-resolving ancestry/trust checks, coherent terminal/recurrent
 boundaries and deduplicated nonresident import. Define typed portable archive
 sections; reject incompatible format/numerical provenance before payload access.
+Archives carry the instance codec's native bytes. FP32, FP16 and the CPU-only
+Q16_1 exception get archive sections, disk put/import and prefix attach. A
+CPU-only Q16_1 instance uses its RAM pool and disk tier like any other codec.
+A codec mismatch is refused at attach, import and restore; nothing transcodes.
 The configurable page/chunk serving geometry (§2) resolves ONCE through the
 canonical config + admission path; every resolved value is used consistently for
 memory pricing, page maps, chunk selection, kernels, capture identity and test
@@ -566,7 +591,8 @@ Required evidence:
 2. Strict recorded-input/initial-state replay through actual production controllers
    and kernels; versioned geometry, native content/table identities, grants,
    completions, tier/continuation transitions and expected decisions/results.
-3. Format/codebook/backend sweeps, representative N/K and supported live M,
+3. Sweeps over the design §7.1 codec set and backends (Q16_1 on CPU only),
+   representative N/K and supported live M,
    CPU ISA/positive-thread geometry, dense/MoE, hybrid, ordinary/MTP, prefix and
    enabled/disabled tier combinations, stochastic defaults and dynamic maintenance.
 4. Canonical multi-prompt frozen-history final-logit panels plus applicable
@@ -606,6 +632,19 @@ resource high water. Large cache size alone proves nothing about restore versus
 recompute; compare the actual model/backend/format/context. External engine
 comparisons must match policies and disclose differing optional modes; there is
 no assumed superiority.
+
+**Per-platform Auto KV default.** After the §7.1 codecs are fully implemented,
+measure each candidate codec with production Release builds and real models on
+every platform and architecture class:
+
+- CPU ISAs: AVX2, AVX512/VNNI, ARM/NEON, and AMX only where it is genuinely
+  exercised.
+- CUDA and ROCm architectures.
+- Topology classes: CPU-only, GPU-only, mixed CPU/GPU, tiers on and off, and UMA.
+
+Report throughput, queue-inclusive TTFT, decode tail latency, capacity,
+tier-move cost and first-logit/KLD. That evidence selects the Auto default per
+platform. Harness results are input only.
 
 Keep CPU physical-core/NUMA scaling, isolated GPU profiling, all-target spill
 builds and actual submitted launch/communication evidence separate from canonical
