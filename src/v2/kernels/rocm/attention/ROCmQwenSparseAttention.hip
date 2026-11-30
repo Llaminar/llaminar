@@ -171,8 +171,7 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
         p.row_capacity > 16 &&
         !p.kv.key_policy.transformsOnRead() &&
         !detail::isRotated(p.kv.values) &&
-        (p.query_head_start % 6) == 0 &&
-        (p.query_heads % 6) == 0)
+        p.query_heads > 0)
     {
         validateQwenSparseAttention(p);
         if (p.kv.keys.codec != TensorType::FP16 || p.kv.values.codec != TensorType::FP16)
@@ -181,15 +180,18 @@ void rocmQwenSparseFP16Attention(const QwenSparseAttention& p, hipStream_t strea
             if (reinterpret_cast<std::uintptr_t>(bank->data) % 16 ||
                 bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
                 throw std::invalid_argument("ROCm FP16 tiled attention requires 16-byte aligned native bank rows");
-        if (p.row_capacity > 128)
+        const int qBlocks = (p.row_capacity + 15) / 16;
+        if (p.row_capacity <= 128 && p.gpu_partials != nullptr)
         {
-            const dim3 grid((p.row_capacity + 3) / 4, p.query_heads / 3, 1);
-            rocm_sparse_detail::selectedAttentionFP16PrefillFlashDirect<3, 4, 4><<<grid, 192, 0, stream>>>(p);
+            const dim3 grid(p.query_heads, qBlocks, 4);
+            rocm_sparse_detail::selectedAttentionFP16PrefillFA2<4, 2><<<grid, 256, 0, stream>>>(p);
+            checkLaunch();
+            rocm_sparse_detail::reduceAttentionPartitionsFA2<4><<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
         }
         else
         {
-            const dim3 grid((p.row_capacity + 1) / 2, p.query_heads / 6, 1);
-            rocm_sparse_detail::selectedAttentionFP16PrefillFlashDirect<6, 2, 2><<<grid, 384, 0, stream>>>(p);
+            const dim3 grid(p.query_heads, qBlocks, 1);
+            rocm_sparse_detail::selectedAttentionFP16PrefillFA2<1, 4><<<grid, 256, 0, stream>>>(p);
         }
         checkLaunch();
         return;

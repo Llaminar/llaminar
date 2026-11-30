@@ -1942,33 +1942,37 @@ namespace
                         const int localRow2 = ctid >> 4;
                         const int localCol4 = ctid & 15;
                         int d0p[2][4]{}, d0r[2][4]{}, d1p[2][4]{}, d1r[2][4]{};
-                        #pragma unroll (ShortChunk ? 1 : 4)
-                        for (int word = 0; word < Words; ++word)
-                        {
-                            const int4 prv = smem.hc_up.sPR[cur][word][localRow2];
-                            const int4 wv0 = smem.hc_up.sW[cur][0][word][localCol4];
-                            const int4 wv1 = smem.hc_up.sW[cur][1][word][localCol4];
-                            const int pa[2] = {prv.x, prv.y};
-                            const int ra[2] = {prv.z, prv.w};
-                            const int w0a[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
-                            const int w1a[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
-                            #pragma unroll
-                            for (int r = 0; r < 2; ++r)
+                        auto runWords = [&]<int UnrollFactor>() __attribute__((always_inline)) {
+                            #pragma unroll UnrollFactor
+                            for (int word = 0; word < Words; ++word)
+                            {
+                                const int4 prv = smem.hc_up.sPR[cur][word][localRow2];
+                                const int4 wv0 = smem.hc_up.sW[cur][0][word][localCol4];
+                                const int4 wv1 = smem.hc_up.sW[cur][1][word][localCol4];
+                                const int pa[2] = {prv.x, prv.y};
+                                const int ra[2] = {prv.z, prv.w};
+                                const int w0a[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
+                                const int w1a[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
                                 #pragma unroll
-                                for (int c = 0; c < 4; ++c)
-                                {
-                                    d0p[r][c] = rocm_integer_contract::signedDot4(pa[r], w0a[c], d0p[r][c]);
-                                    d0r[r][c] = rocm_integer_contract::signedDot4(ra[r], w0a[c], d0r[r][c]);
-                                }
-                            #pragma unroll
-                            for (int r = 0; r < 2; ++r)
+                                for (int r = 0; r < 2; ++r)
+                                    #pragma unroll
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        d0p[r][c] = rocm_integer_contract::signedDot4(pa[r], w0a[c], d0p[r][c]);
+                                        d0r[r][c] = rocm_integer_contract::signedDot4(ra[r], w0a[c], d0r[r][c]);
+                                    }
                                 #pragma unroll
-                                for (int c = 0; c < 4; ++c)
-                                {
-                                    d1p[r][c] = rocm_integer_contract::signedDot4(pa[r], w1a[c], d1p[r][c]);
-                                    d1r[r][c] = rocm_integer_contract::signedDot4(ra[r], w1a[c], d1r[r][c]);
-                                }
-                        }
+                                for (int r = 0; r < 2; ++r)
+                                    #pragma unroll
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        d1p[r][c] = rocm_integer_contract::signedDot4(pa[r], w1a[c], d1p[r][c]);
+                                        d1r[r][c] = rocm_integer_contract::signedDot4(ra[r], w1a[c], d1r[r][c]);
+                                    }
+                            }
+                        };
+                        if constexpr (ShortChunk) runWords.template operator()<1>();
+                        else runWords.template operator()<4>();
                         const float4 prs4 = smem.hc_up.sPRS[cur][localRow2];
                         const uint2 ws0u = smem.hc_up.sWS[cur][0][localCol4];
                         const uint2 ws1u = smem.hc_up.sWS[cur][1][localCol4];
