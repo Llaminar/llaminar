@@ -450,7 +450,13 @@ PhysicalPagePool::Frame &PhysicalPagePool::requireFrame(FrameHandle handle)
         throw std::logic_error("Page access has a foreign pool or frame");
     auto &frame = frames_[handle.index];
     if ((!frame.owned && !frame.shared) || frame.generation != handle.generation)
+    {
+        fprintf(stderr, "[FRAME-DIAG] idx=%zu want_gen=%llu have_gen=%llu owned=%d shared=%d retiring=%d\n",
+            handle.index, (unsigned long long)handle.generation,
+            (unsigned long long)frame.generation, (int)frame.owned,
+            (int)frame.shared, (int)frame.retiring);
         throw std::logic_error("Page access has a stale frame incarnation");
+    }
     return frame;
 }
 
