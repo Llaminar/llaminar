@@ -354,21 +354,53 @@ bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int 
 PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward &owner,
     CPUFP32PagedKVTable::Snapshot snapshot, int rows)
     : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
-      producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_), dimension_(owner.dimension_)
+      producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_),
+      dimension_(owner.dimension_), block_(owner.block_)
 {
 }
 
 std::optional<PooledKVBlockForward::ResidentPrefix>
 PooledKVBlockForward::retainResidentPrefix(int rows) const
 {
-    if (!current_.live() || update_ || rows <= 0 || rows > position_ || rows % block_)
+    if (!current_.live() || update_ || rows <= 0 || rows > position_)
         return std::nullopt;
-    // Give the cache its own immutable frontier. Holding the producer's root
-    // would pin every suffix frame and couple reuse to that seat's lifetime.
-    auto backing = table_.tryBeginUpdate(0);
+    // Give the cache its own immutable frontier: the complete blocks stay
+    // shared by reference, and exactly ONE clipped block is copied privately
+    // if the boundary ends mid-block (the backing never aliases a producer
+    // suffix frame nor a user mutating seat).
+    const auto full = static_cast<std::size_t>(rows / block_);
+    const auto tail = rows % block_;
+    auto backing = table_.tryBeginUpdate(tail ? 1 : 0);
     if (!backing) return std::nullopt;
-    backing->retainFullPrefix(current_.snapshot, static_cast<std::size_t>(rows / block_));
-    return ResidentPrefix(*this, backing->commit(), rows);
+    if (full)
+        backing->retainFullPrefix(current_.snapshot, full);
+    if (tail)
+    {
+        auto grant = pool_.tryAdmit(1);
+        if (!grant) return std::nullopt;
+        const auto &src = *current_.snapshot.pageAt(full);
+        const auto stride = static_cast<std::size_t>(tail) * src.tokenStrideBytes();
+        auto write = grant->prepareFreshWrite(grant->assignFrame(), stride);
+        if (!write) throw std::logic_error("Retained clipped backing could not open its original write");
+        for (std::size_t layer = 0; layer < pool_.geometry().layers; ++layer)
+        {
+            const auto slice = PhysicalPagePool::FrameLayer{layer};
+            write->copyLayerNext(slice, src.storage(slice).first(stride));
+        }
+        backing->append(CPUFP32KVPage(write->commit(), heads_, dimension_));
+    }
+    auto snapshot = backing->commit();
+    auto result = ResidentPrefix(*this, std::move(snapshot), rows);
+    // The private clipped page is now owned by the snapshot; the transient
+    // grant has no unassigned frames left.
+    return result;
+}
+
+std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
+{
+    if (!rows() || layer < 0 || layer >= layerCount())
+        return std::nullopt;
+    return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{layer}), block_);
 }
 
 bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)

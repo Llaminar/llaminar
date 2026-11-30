@@ -60,6 +60,22 @@ struct PooledPrefixRecord
      * reaches the record lookup (before any refusal gate of the operation —
      * a live/not-resident/whole-prefix refusal still heals them). */
     std::vector<PagedKVArchiveExtentKey> pending_retire;
+    /** @brief D1 RAM tier: cache-owned immutable backing of the complete
+     * prompt boundary (whole blocks shared, one private clipped block).
+     * The backing owns its frame references independently of any seat, so a
+     * retired prefix remains attachable with zero store reads and zero
+     * writes. It is written to disk only when the RAM cap is reached
+     * (pressure), never eagerly. */
+    std::shared_ptr<const PooledKVBlockForward::ResidentPrefix> ram;
+    /** @return True while the record holds a cache-owned immutable backing. */
+    bool ramResident() const noexcept { return ram != nullptr; }
+    int ram_rows = 0;
+    /** @brief EXACT token ancestry the backing was retained from (a hash is
+     * only an accelerator; attachment compares these tokens byte-exactly). */
+    std::vector<int32_t> ram_tokens;
+    /** @brief D1 holder count: the record is protected (live) while ANY
+     * holder remains, regardless of which slot retired first. */
+    int holders = 0;
     /** @brief The authenticated route values stamped at write time; the
      * restore passes THE SAME values as the expectation parameters. */
     std::uint64_t trust_domain = 0;
@@ -86,6 +102,12 @@ public:
      * @param ceiling Optional operator retention-class ceiling.
      * @param trust_domain The authenticated route trust domain (never 0).
      */
+    PooledKVPrefixFlow(PagedKVInstance &instance,
+        std::size_t metadata_capacity, std::size_t retention_capacity,
+        std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
+        std::size_t ram_capacity);
+    /** @overload RAM cap defaults to the retention capacity. */
+    [[maybe_unused]]
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,
         std::optional<RetentionClass> ceiling, std::uint64_t trust_domain);
@@ -156,6 +178,38 @@ public:
         PooledKVBlockForward &binding, std::string *refusal = nullptr,
         std::optional<std::size_t> max_visible_rows = std::nullopt);
 
+    /** @brief Pure retention resolution — no mutation, no record. The
+     * serving boundary validates on EVERY path (miss, disk hit, RAM stem hit)
+     * before any seat/record/storage mutation. */
+    RetentionIntentResolution resolveIntent(std::string_view cache_retention,
+        std::string_view cache_key) const;
+    /** @brief Take one live holder of an admitted record (miss / restore /
+     * RAM stem attach). @return False when no record exists. */
+    bool takeHolder(std::uint64_t namespace_id, std::uint64_t prefix_id);
+    /** @brief Drop one holder; the record is idle exactly when the last holder retires. */
+    bool dropHolder(std::uint64_t namespace_id, std::uint64_t prefix_id);
+    /**
+     * @brief D1 RAM custody: retain the binding's prompt boundary as a
+     * cache-owned immutable backing. On RAM-cap pressure the OLDEST backing
+     * is written to disk exactly once (storeFromRam) before the new one is
+     * retained. @return False when the backing cannot be retained (no
+     * publishable front, cap write failed) — the caller then stores to disk
+     * (durable path); the record is untouched on false.
+     */
+    bool retainRam(std::uint64_t namespace_id, std::uint64_t prefix_id,
+        const std::vector<int32_t> &tokens, PooledKVBlockForward &binding,
+        int rows);
+    /**
+     * @brief D1 longest-compatible stem lookup over RAM custody records.
+     * @return The record with the longest exact-token stem this prompt shares
+     * (collision-resolved by byte compare; the prefix hash is only an
+     * accelerator and never the semantic key), plus the shared row count.
+     * Namespace partitions the scan; trust is instance-wide. Different-key
+     * and divergent-suffix requests never alias.
+     */
+    PooledPrefixRecord *ramStemMatch(std::uint64_t namespace_id,
+        const std::vector<int32_t> &prompt, std::size_t &shared_rows);
+
     /** @brief Bounded record access (no unbounded map on the hot path). */
     const PooledPrefixRecord *record(std::uint64_t namespace_id,
         std::uint64_t prefix_id) const;
@@ -185,6 +239,14 @@ public:
 
 private:
     PooledPrefixRecord *findRecord(std::uint64_t namespace_id, std::uint64_t prefix_id);
+    /** @brief Write every RAM backing layer to disk (per-layer typed extents,
+     * provenance stamped by the route), then release the backing. @return
+     * False with the backing intact when any store step fails. */
+    bool storeRamBacking(PooledPrefixRecord &rec);
+    /** @brief Number of RAM backings currently retained (bounded ledger). */
+    std::size_t ramCount() const noexcept;
+    /** @param replacement Equal-exact backing already present (strict identity). */
+    bool hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept;
     /** @brief §8.4 ordinal clock: monotonic, caller-owned by the flow (no
      * wall clock; deterministic replay). */
     std::uint64_t ordinal() noexcept { return ++ordinal_; }
@@ -193,6 +255,7 @@ private:
     std::uint64_t ordinal_ = 0;
     RetentionIntentResolver resolver_;
     std::uint64_t trust_domain_ = 0;
+    const std::size_t ram_capacity_; ///< D1 RAM backing cap (={retention_capacity}).
     std::vector<PooledPrefixRecord> records_;
     std::size_t count_ = 0;
 };

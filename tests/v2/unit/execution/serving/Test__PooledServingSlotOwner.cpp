@@ -274,12 +274,13 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     EXPECT_EQ(second->position(), 16);
     EXPECT_EQ(second->publication().snapshot.pageAt(0)->frameIdentity(), shared_block);
 
-    // Final reader control: the original slot retires while the co-holder
-    // still references the shared block; the frames stay and are readable.
+    // D1 holder discipline: the owner's retirement while the co-holder
+    // remains writes NOTHING and leaves the record protected — the durable
+    // custody transfer happens only at the FINAL holder's retirement.
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
-    const auto single_store = fx.instance->diskStore()->quota().bytesAdmitted();
-    EXPECT_GT(single_store, 0u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
+        << "owner-first retirement must not write while a co-holder remains";
     ASSERT_TRUE(owner.bindingFor(1) != nullptr);
     EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.pageAt(0)->frameIdentity(),
         shared_block);
@@ -287,13 +288,33 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
         owner.bindingFor(1)->publication().ref);
     ASSERT_TRUE(reader);
     EXPECT_EQ(reader->pageAt(0)->frameIdentity(), shared_block);
-
-    // Co-holder retirement: truncate its private suffix only, NO flow
-    // record touch (the peer's stored record stays idle and intact), then
-    // the shared frames return. The durable extent is exactly the owning
-    // record's single store: the shared retirement wrote nothing.
+    // The shared frames are still protected while the co-holder remains: a
+    // late identical third request still shares the LIVE prefix.
+    PooledServingObservation third_seen;
+    restored = -1;
+    error.clear();
+    ASSERT_TRUE(owner.admitSlot(2, 403, "24h", "k", prompt, restored, error, &third_seen))
+        << error;
+    EXPECT_TRUE(third_seen.hit);
+    EXPECT_EQ(third_seen.source_tier, "ram");
+    EXPECT_EQ(restored, 11);
+    EXPECT_EQ(owner.bindingFor(2)->publication().snapshot.pageAt(0)->frameIdentity(),
+        shared_block);
+    // Complete the third request's terminal prompt row so its boundary is
+    // representable, then retire the co-holders: the LAST retirement is the
+    // only write (exactly one store, durable 24h record).
+    auto *third = owner.bindingFor(2);
+    ASSERT_TRUE(third->prepare(1));
+    std::array<float, 8> terminal_k{}, terminal_v{};
+    third->writeLayer({0}, terminal_k, terminal_v);
+    ASSERT_TRUE(third->consumeLayer({0}, [](const auto &view) { return view.rows() == 12; }));
+    third->commit();
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), single_store);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
+        << "a remaining holder still protects the record from any store";
+    ASSERT_TRUE(owner.demoteSlot(2, error)) << error;
+    const auto single_store = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(single_store, 0u);
     reader.reset();
     // Final reader retirement: after the last holder clears, the full
     // per-request frame budget is free again (16 >= the peak in use), even
@@ -343,6 +364,157 @@ TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 }
+/** @test D1 retention-first: an identical warm request with an UNSUPPORTED
+ * or ABOVE-CEILING retention value is refused BEFORE any mutation — the
+ * seat stays empty, the cache record/backing and the disk quota are
+ * unchanged, no write ever happens on the refused path. */
+TEST(PooledServingSlotOwner, InvalidOrAboveCeilingWarmRequestsLeaveEverythingUnchanged)
+{
+    SlotFixture fx(2);
+    PooledServingSlotOwner owner(*fx.instance, 2,
+        RetentionClass::InMemory, 42, 4, 4);
+    const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 501, "in_memory", "k", prompt, restored, error))
+        << error;
+    auto *first = owner.bindingFor(0);
+    ASSERT_TRUE(first->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    ASSERT_TRUE(owner.flow().count() == 1u);
+    const auto quota_before = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_EQ(quota_before, 0u);
+    // Above-ceiling warm request: "24h" is rank 2, ceiling is InMemory.
+    restored = -1;
+    error.clear();
+    EXPECT_FALSE(owner.admitSlot(1, 502, "24h", "k", prompt, restored, error));
+    EXPECT_NE(error.find("ceiling"), std::string::npos) << error;
+    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
+    EXPECT_EQ(owner.flow().count(), 1u); // No duplicate record, no mutation.
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_before);
+    // Unsupported value: no mutation either.
+    restored = -1;
+    error.clear();
+    EXPECT_FALSE(owner.admitSlot(1, 503, "not-a-value", "k", prompt, restored, error));
+    EXPECT_NE(error.find("unsupported"), std::string::npos) << error;
+    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
+    EXPECT_EQ(owner.flow().count(), 1u);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_before);
+}
+
+/** @test D1 ancestor/CAM: a RAM-backed prefix is reattached by its LONGEST
+ * compatible EXACT-token stem (a shorter prompt shares the earlier rows),
+ * a DIVERGENT stem and a different KEY never share, and neither path ever
+ * writes to disk while the RAM cap has room. */
+TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCold)
+{
+    SlotFixture fx(3);
+    PooledServingSlotOwner owner(*fx.instance, 3, std::nullopt, 42, 8, 4);
+    const std::vector<int32_t> full{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    const std::vector<int32_t> stem{1, 3, 5, 7, 9, 11, 13, 15, 17}; // first 9 tokens
+    const std::vector<int32_t> divergent{1, 3, 5, 7, 99, 9, 11}; // diverges at token 4
+    std::string error;
+    int restored = -1;
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(0, 511, "", "", full, restored, error, &seen)) << error;
+    auto *base = owner.bindingFor(0);
+    ASSERT_TRUE(base->importPrefix(std::array{publishArchive(*fx.instance, 12)}, 0, 0));
+    const auto shared_frame = base->publication().snapshot.pageAt(0)->frameIdentity();
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
+        << "value-governed custody must not write while the RAM cap has room";
+
+    // Longest compatible stem: 8 rows (P'-1) shares the FIRST FULL BLOCK
+    // exactly (same frame identity) plus a private clipped tail; no write.
+    restored = -1;
+    error.clear();
+    seen = {};
+    ASSERT_TRUE(owner.admitSlot(1, 512, "", "", stem, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.restored_rows, 8);
+    EXPECT_EQ(seen.source_tier, "ram");
+    ASSERT_TRUE(owner.bindingFor(1) != nullptr);
+    EXPECT_EQ(owner.bindingFor(1)->position(), 8);
+    EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.pageAt(0)->frameIdentity(),
+        shared_frame);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    auto *stem_binding = owner.bindingFor(1);
+    ASSERT_TRUE(stem_binding->prepare(1));
+    std::array<float, 8> stem_terminal_k{}, stem_terminal_v{};
+    stem_binding->writeLayer({0}, stem_terminal_k, stem_terminal_v);
+    ASSERT_TRUE(stem_binding->consumeLayer({0}, [](const auto &view) { return view.rows() == 9; }));
+    stem_binding->commit();
+
+    // Divergent stem: never shares — the request is a cold MISS.
+    restored = -1;
+    error.clear();
+    seen = {};
+    ASSERT_TRUE(owner.admitSlot(2, 513, "", "", divergent, restored, error, &seen)) << error;
+    EXPECT_FALSE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "-");
+    EXPECT_EQ(restored, 0);
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    // Cold divergent still prefills its own fresh content before retirement.
+    auto *cold = owner.bindingFor(2);
+    ASSERT_TRUE(cold->importPrefix(std::array{publishArchive(*fx.instance, 12, 30)}, 0, 0));
+    // A different KEY partitions the namespace (verified exactly in the
+    // identity-policy test) — the shared stem above used the same namespace.
+    // The stem holder retires: it never transfers (no write, record intact).
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    ASSERT_TRUE(owner.demoteSlot(2, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+}
+
+/** @test D1 pressure-only writes: a RAM backing reaches disk EXACTLY when
+ * the RAM cap is reached (oldest backing evicted once); until then every
+ * retirement writes nothing. */
+TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
+{
+    SlotFixture fx(2);
+    // Distinct capacities: the retention OWNER keeps both records; the RAM
+    // CAP (1) is the tier pressure that forces the oldest backing to disk.
+    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+        /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
+    const std::vector<int32_t> prompt_a{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+    const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
+    std::string error;
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 521, "", "", prompt_a, restored, error)) << error;
+    auto *a = owner.bindingFor(0);
+    ASSERT_TRUE(a->importPrefix(std::array{publishArchive(*fx.instance, 12, 21)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u)
+        << "headroom: no write at the first retirement";
+    // An identical reuse while the backing is resident: RAM hit, no write.
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(1, 522, "", "", prompt_a, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "ram");
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    auto *reuse = owner.bindingFor(1);
+    ASSERT_TRUE(reuse->prepare(1));
+    std::array<float, 8> terminal_k{}, terminal_v{};
+    reuse->writeLayer({0}, terminal_k, terminal_v);
+    ASSERT_TRUE(reuse->consumeLayer({0}, [](const auto &view) { return view.rows() == 12; }));
+    reuse->commit();
+    ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    // PRESSURE: a NEW distinct prefix must retain a backing, but the cap is
+    // one — the OLDEST backing is written to disk exactly once (eviction).
+    ASSERT_TRUE(owner.admitSlot(0, 523, "", "", prompt_b, restored, error)) << error;
+    auto *b = owner.bindingFor(0);
+    ASSERT_TRUE(b->importPrefix(std::array{publishArchive(*fx.instance, 12, 22)}, 0, 0));
+    ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
+    const auto after_pressure = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(after_pressure, 0u) << "the evicted backing must reach disk exactly once";
+    // The evicted prefix is now a disk HIT (restored from extents, "disk").
+    ASSERT_TRUE(owner.admitSlot(1, 524, "", "", prompt_a, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "disk");
+    EXPECT_EQ(restored, 11);
+}
+
 /** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is
  * a DIFFERENT namespace (no cross-key hit); the same key with a DIFFERENT
  * prompt is a different prefix (miss). */

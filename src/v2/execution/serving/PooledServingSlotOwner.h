@@ -77,7 +77,8 @@ public:
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots,
         std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
-        std::size_t metadata_capacity, std::size_t retention_capacity);
+        std::size_t metadata_capacity, std::size_t retention_capacity,
+        std::size_t ram_capacity = 0);
 
     /** @brief Admit one request on @p slot (miss or restored hit); see the
      * file header for the identity policy. @p restored_tokens is the restored
@@ -120,23 +121,29 @@ private:
     const int slots_;
     const int page_tokens_;
     const std::uint64_t trust_domain_;
-    /** @brief R55 (architecture-review finding 3): the PROMPT row count per
-     * slot (admission identity). Retirement archives the prompt boundary
+    /** @brief R55 (architecture-review finding 3): the PROMPT token ancestry
+     * per slot (admission identity). Retirement archives the prompt boundary
      * ONLY — generated suffix rows are request-private and never stored
-     * under the prompt's identity. */
-    std::vector<int> prompt_rows_;
+     * under the prompt's identity. The tokens are the EXACT ancestry used by
+     * stem matching (a hash is only an accelerator). */
+    std::vector<std::vector<int32_t>> prompt_tokens_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> identities_;
-    /** @brief True for slots admitted through the flow (disk/record path). A
-     * co-holder of an identical live prefix never touches the mutable flow
-     * record — its retirement releases only its own immutable references, so
-     * it can never flip another live request's record to idle. */
-    std::vector<bool> flow_owned_;
-    /** @return A live co-holding seat of the identical prefix with enough rows, or nullptr. */
-    PooledKVBlockForward *livePeer(int slot, std::uint64_t ns, std::uint64_t prefix,
-        std::size_t needed) noexcept;
-    /** @brief Complete a shared-(RAM) admission on @p slot. */
-    bool finishSharedAdmission(int slot, std::uint64_t ns, std::uint64_t prefix,
-        const std::vector<int32_t> &prompt, int restored_rows,
+    std::vector<std::string> retention_, key_;
+    std::vector<RetentionClass> intent_cls_;
+    /** @brief D1 identity of the FLOW RECORD this slot holds a reference on
+     * (equals its own identity for miss/disk/ram-owner admissions; names an
+     * older record for a shared-stem attach). */
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> flow_record_;
+    /** @brief D1 exact-token stem compatibility (collision-resolving). */
+    static bool stemMatches(const std::vector<int32_t> &candidate,
+        const std::vector<int32_t> &boundary, std::size_t need) noexcept;
+    /** @brief Close a seat without record operations (holder already dropped). */
+    void clearSeat(int slot) noexcept;
+    /** @brief Complete a RAM-observation admission on @p slot. */
+    void finishRamAdmission(int slot, std::uint64_t ns, std::uint64_t prefix,
+        std::uint64_t record_ns, std::uint64_t record_prefix,
+        const std::vector<int32_t> &prompt, std::string_view retention,
+        std::string_view key, RetentionClass intent_cls, int restored_rows,
         PooledServingObservation *observation);
 
     std::unique_ptr<PooledKVPrefixFlow> flow_;

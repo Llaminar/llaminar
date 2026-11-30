@@ -46,13 +46,18 @@ namespace llaminar2
  */
 std::size_t pagedKVArchiveExtentBytes(std::size_t payload_bytes);
 
-/** @brief One typed disk extent identity (generation, namespace, digest, bytes). */
+/** @brief One typed disk extent identity (generation, namespace, digest,
+ * bytes, layer ordinal, head/tail part). The layer + part are PART OF the
+ * identity: a store key typed for layer 1 can never resolve a layer-0 file,
+ * so restore order comes from typed ordinals, not vector order. */
 struct PagedKVArchiveExtentKey
 {
     std::uint64_t generation = 0;
     std::uint64_t namespace_id = 0;
     std::uint64_t digest = 0;
     std::size_t bytes = 0;
+    int layer = -1;
+    int part = 0; ///< 0 = published head slice, 1 = demoted tail slice.
     bool operator==(const PagedKVArchiveExtentKey &) const = default;
 };
 
@@ -88,7 +93,8 @@ public:
      */
     std::optional<PagedKVArchiveExtentKey> put(
         const PagedKVArchive &archive, std::uint64_t generation,
-        std::uint64_t namespace_id, std::string *refusal = nullptr);
+        std::uint64_t namespace_id, std::string *refusal = nullptr,
+        int layer = -1, int part = 0);
 
     /**
      * @brief Read one extent back into a verified archive.

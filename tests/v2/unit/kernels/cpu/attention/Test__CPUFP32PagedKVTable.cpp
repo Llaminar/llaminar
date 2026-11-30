@@ -183,7 +183,22 @@ TEST(PooledKVBlockForward, ResidentBackingOutlivesProducerWithoutKeepingItsSuffi
     const auto original = producer.publication().ref;
     const auto shared_first = producer.publication().snapshot.pageAt(0)->frameIdentity();
     const auto shared_second = producer.publication().snapshot.pageAt(1)->frameIdentity();
-    EXPECT_FALSE(producer.retainResidentPrefix(7));
+    auto partial = producer.retainResidentPrefix(7);
+    ASSERT_TRUE(partial);
+    EXPECT_EQ(partial->rows(), 7);
+    EXPECT_EQ(partial->framePages(), 2u);
+    auto layer_export = partial->exportLayer(2);
+    ASSERT_TRUE(layer_export);
+    EXPECT_EQ(layer_export->meta().rows, 7u);
+    EXPECT_EQ(layer_export->meta().heads, 1);
+    EXPECT_EQ(layer_export->meta().dimension, dimension);
+    EXPECT_EQ(layer_export->meta().page_tokens, block);
+    // Faithful bytes: the backing's layer-2 first row equals the original.
+    auto original_export = PagedKVArchive::fromView(
+        producer.publication().snapshot.view(Layer{2}), block);
+    EXPECT_TRUE(std::ranges::equal(original_export.payload().first(7 * 2 * dimension * sizeof(float)),
+        layer_export->payload()));
+    partial.reset();
     EXPECT_FALSE(producer.retainResidentPrefix(12));
     auto backing = producer.retainResidentPrefix(8);
     ASSERT_TRUE(backing);

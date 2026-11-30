@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
+#include "kernels/cpu/attention/PagedKVArchive.h"
 
 namespace llaminar2
 {
@@ -156,6 +157,23 @@ public:
         PagedKVSnapshotRef producer() const noexcept { return rows() ? producer_ : PagedKVSnapshotRef{}; }
         /** @return The retained replica's incarnation for effective-use ordering. */
         std::uint64_t backingVersion() const noexcept { return rows() ? snapshot_.version() : 0; }
+        /** @return The original immutable snapshot authority (never empty when rows() > 0). */
+        const CPUFP32PagedKVTable::Snapshot &snapshot() const noexcept { return snapshot_; }
+        /** @return Participant-local layer count sharing every retained frame. */
+        int layerCount() const noexcept { return rows() ? pool_->geometry().layers : 0; }
+        /** @return Native tokens per packed block of the retained frames. */
+        int pageTokens() const noexcept { return rows() ? block_ : 0; }
+        /** @return Number of block-granular frames this backing retains (rows rounded up). */
+        std::size_t framePages() const noexcept
+        {
+            return rows() ? (static_cast<std::size_t>(rows_) + block_ - 1) / static_cast<std::size_t>(block_) : 0;
+        }
+        /**
+         * @brief Export one named layer of the backing exactly.
+         * @return A provenance-free section of the retained snapshot; the
+         * caller stamps the route's trust/ancestry before any store write.
+         */
+        std::optional<PagedKVArchive> exportLayer(int layer) const;
     private:
         friend class PooledKVBlockForward;
         ResidentPrefix(const PooledKVBlockForward &owner,
@@ -164,7 +182,7 @@ public:
         const CPUFP32PagedKVTable *table_;
         const PhysicalPagePool *pool_;
         PagedKVSnapshotRef producer_;
-        int rows_, heads_, dimension_;
+        int rows_, heads_, dimension_, block_;
     };
     /**
      * @brief Retain exactly @p rows of completed whole blocks, excluding all suffix frames.

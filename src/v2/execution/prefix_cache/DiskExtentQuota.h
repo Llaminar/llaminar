@@ -26,6 +26,11 @@ struct DiskExtentKey
     std::uint64_t namespace_id = 0;
     std::uint64_t digest = 0;
     std::size_t bytes = 0;
+    /** @brief S7 typed ordinal: participant-local layer this extent stores
+     * (-1 = untyped legacy whole-prefix extent, accepted only from old
+     * directories). Part: 0 = resident head slice, 1 = demoted tail slice. */
+    int layer = -1;
+    int part = 0;
     bool operator==(const DiskExtentKey &) const = default;
 };
 

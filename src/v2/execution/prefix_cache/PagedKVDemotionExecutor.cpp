@@ -71,7 +71,8 @@ PagedDemotionExecution executePagedDemotionPlan(
         }
         std::string refusal;
         auto key = store->put(*archive, move.extent.generation,
-            move.extent.namespace_id, &refusal);
+            move.extent.namespace_id, &refusal,
+            move.extent.layer, move.extent.part);
         if (!key.has_value())
         {
             std::string detail;

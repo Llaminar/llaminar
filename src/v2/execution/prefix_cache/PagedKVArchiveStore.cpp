@@ -137,11 +137,21 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         const auto last2 = name.rfind('.', last1 - 1);
         if (last2 == std::string::npos) continue;
         std::uint64_t gen = 0, ns = 0, digest = 0;
+        int layer = -1, part = 0;
         try
         {
             digest = std::stoull(name.substr(0, last2), nullptr, 16);
             ns = std::stoull(name.substr(last2 + 1, last1 - last2 - 1));
             gen = std::stoull(name.substr(last1 + 1));
+            // S7 typed suffix `.l<layer>.p<part>`; legacy untyped names stay
+            // layer=-1/part=0 and are adopted as-is.
+            const auto dotp = name.rfind(".p");
+            const auto dotl = name.rfind(".l");
+            if (dotp != std::string::npos && dotl != std::string::npos && dotl < dotp)
+            {
+                layer = std::stoi(name.substr(dotl + 2, dotp - dotl - 2));
+                part = std::stoi(name.substr(dotp + 2));
+            }
         }
         catch (const std::exception &) { continue; /* Not engine-shaped. */ }
         std::error_code fec;
@@ -149,7 +159,7 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         if (fec) continue; // Status error: cannot adopt what cannot be sized.
         const auto charged = pagedKVArchiveExtentBytes(
             static_cast<std::size_t>(fsize));
-        if (!quota_.admit({gen, ns, digest, charged}))
+        if (!quota_.admit({gen, ns, digest, charged, layer, part}))
             throw std::invalid_argument(
                 "paged KV store restart reconcile refused: the directory holds "
                 "engine extents beyond the configured quota or journal membership ("
@@ -165,13 +175,17 @@ std::string PagedKVArchiveStore::pathFor(const PagedKVArchiveExtentKey &key) con
 {
     // Exact engine-ownable file name from the typed identity (never a caller
     // path input, never a traversal — the identity is fully encoded).
-    return directory_ + "/" + prefixHashHex(key.digest) + "." +
+    auto path = directory_ + "/" + prefixHashHex(key.digest) + "." +
         std::to_string(key.namespace_id) + "." + std::to_string(key.generation);
+    if (key.layer >= 0)
+        path += ".l" + std::to_string(key.layer) + ".p" + std::to_string(key.part);
+    return path;
 }
 
 std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     const PagedKVArchive &archive, std::uint64_t generation,
-    std::uint64_t namespace_id, std::string *refusal)
+    std::uint64_t namespace_id, std::string *refusal,
+    int layer, int part)
 {
     const auto clear_refusal = [&]() {
         if (refusal) refusal->clear();
@@ -187,9 +201,10 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     const auto serialized = archive.serialize();
     const std::size_t bytes = pagedKVArchiveExtentBytes(serialized.size());
     const std::uint64_t digest = archiveDigest(archive);
-    const PagedKVArchiveExtentKey key{generation, namespace_id, digest, bytes};
+    const PagedKVArchiveExtentKey key{generation, namespace_id, digest, bytes,
+        layer, part};
     // Admit BEFORE any byte reaches storage; refused = no file, no admission.
-    if (!quota_.admit({generation, namespace_id, digest, bytes}))
+    if (!quota_.admit({generation, namespace_id, digest, bytes, layer, part}))
     {
         if (refusal) *refusal = "disk quota cannot admit the rounded extent (quota full)";
         return std::nullopt;
@@ -236,7 +251,7 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     {
         (void)::unlink(temp_path.c_str());
         (void)::unlink(final_path.c_str());
-        quota_.retire({generation, namespace_id, digest, bytes});
+        quota_.retire({generation, namespace_id, digest, bytes, layer, part});
         if (refusal)
             *refusal = "disk write failed (durable completion not achieved): " +
                 std::string(std::strerror(errno));
@@ -249,7 +264,8 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
 std::optional<PagedKVArchive> PagedKVArchiveStore::get(
     const PagedKVArchiveExtentKey &key, std::string *refusal) const
 {
-    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes}))
+    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes,
+        key.layer, key.part}))
     {
         if (refusal) *refusal = "extent identity was never admitted";
         return std::nullopt;
@@ -309,10 +325,12 @@ std::optional<PagedKVArchive> PagedKVArchiveStore::get(
 
 bool PagedKVArchiveStore::retire(const PagedKVArchiveExtentKey &key)
 {
-    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes}))
+    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes,
+        key.layer, key.part}))
         return false;
     if (!removeExtentFile(key)) return false;
-    return quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes});
+    return quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes,
+        key.layer, key.part});
 }
 
 bool PagedKVArchiveStore::removeExtentFile(const PagedKVArchiveExtentKey &key) const
