@@ -9,7 +9,9 @@ Use the canonical Llaminar testing workflow from fast model-free prerequisites
 through real-weight diagnostics and Release server/image certification. Select
 the gate appropriate to the task; a focused pass is not a full model or image
 certificate. Reuse the existing drivers and typed matrix instead of maintaining
-another model/topology list.
+another model/topology list. For branch/RC workflow rules, `ctest` quick
+commands, naming conventions, and `DebugEnv`/`StageDumper`/debugger usage, see
+[branch, release & diagnostics](references/branch-release-and-diagnostics.md).
 
 For mathematical model parity, use the production PyTorch parity framework in
 `tests/v2/integration/parity/` to prove the live inference path against an

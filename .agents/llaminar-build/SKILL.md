@@ -1,0 +1,90 @@
+---
+name: llaminar-build
+description: Configure, compile, and troubleshoot Llaminar V2 builds (Debug, Release, Integration, CPU-only, ARM64), enforce the zero-spill GPU build guard, pin Ninja/ROCm/OpenMP/CUDA toolchains, manage canonical RCCL/NCCL/HIP graph runtime dependencies, and handle the optional corpora submodule boundary. Use whenever building Llaminar, updating CMake/toolchain configs, diagnosing spill-guard failures, or working with GPU SDK/runtime closures.
+---
+
+# Llaminar Build & Toolchain Guide
+
+This skill owns build configuration, compiler/SDK binding, GPU spill enforcement, canonical GPU runtime/collective dependencies, and the optional corpus submodule boundary for Llaminar V2 (`src/v2/`).
+
+## Build Types and Configure Commands
+
+Supported build types are `Debug`, `Release`, and `Integration`:
+- `Debug`: assertions and snapshots, no optimization (not a performance gate; retains full intrusive device call-frame unwinding).
+- `Release`: production and performance measurements (`-O3`, release snapshots opt-in via CMake).
+- `Integration`: `-O3`, symbols, assertions, and snapshots (disables HIP's debug-unwind-only register saves so register allocation matches Release).
+
+CUDA and ROCm are both enabled by default; disable unavailable toolchains explicitly (`-DHAVE_CUDA=OFF`, `-DHAVE_ROCM=OFF`). Core targets are `llaminar2_core` (library) and `llaminar2` (application). Inspect `src/v2/CMakeLists.txt` as the canonical source of CMake options.
+
+Always use an out-of-tree Ninja build with unrestricted parallelism (`--parallel`). Resolve the active `ninja` binary once when configuring, record it in `CMAKE_MAKE_PROGRAM`, and invoke builds through `cmake --build`. Never alternate Ninja executables on one build tree (incompatible command-log hashes dirty every object); reconfigure once with the active devcontainer path if an existing tree names another executable.
+
+```bash
+LLAMINAR_NINJA_BIN="$(command -v ninja)"
+
+# Debug: assertions/snapshots, no optimization
+cmake -B build_v2 -S src/v2 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
+cmake --build build_v2 --parallel
+
+# Release: production and performance measurements
+cmake -B build_v2_release -S src/v2 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
+cmake --build build_v2_release --parallel
+
+# Integration: -O3, symbols, assertions, and snapshots
+cmake -B build_v2_integration -S src/v2 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Integration \
+  -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
+cmake --build build_v2_integration --parallel
+
+# CPU-only Integration build
+cmake -B build_v2_cpu -S src/v2 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Integration -DHAVE_CUDA=OFF -DHAVE_ROCM=OFF \
+  -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
+```
+
+## GPU Spill Guard & Deterministic Compilation
+
+Optimized `Release` and `Integration` builds reject memory spills in all project-owned CUDA/HIP kernels, including generated specializations and test targets. `cmake/GpuSpillGuard.cmake` owns this policy:
+
+- **CUDA**: fatal `ptxas` spill warnings.
+- **HIP**: audits final per-architecture code-object spill counts and LLVM's final per-function stack-slot classifications after compilation or a `ccache` hit. Proven ROCm scalar-to-vector register-lane moves are reported, not rejected. Incomplete allocation evidence fails closed.
+- **Never disable the guard or add kernel allowlists.** Fix register pressure while retaining numerical correctness and measured performance. Intentional private storage and diagnostic call frames are distinct from register spills.
+- **Compile the complete shipping architecture set.** Spill results are architecture-specific; before publishing GPU kernel or compiler-resource changes, compile the full target set declared by the canonical image build, not only the locally installed GPU's target, and record the target set with validation evidence.
+- **No nondeterministic `nvcc --split-compile`.** It partitions modules nondeterministically and can flip spill verdicts; it is forbidden on every project target. Use persistent translation-unit shards instead (and keep every compiled TU under `src/v2/` under 7,000 lines).
+- **Preflight proofs**:
+  - `GPUSpillCompilation` build dependencies prove spilling kernels/helpers fail while register-only moves and deliberate-local-memory kernels pass; preflight verifies the complete source/compiler/architecture-bound proof without requiring an SDK on installed test runners.
+  - `V2_Integration_DeterministicGPUCompilation` verifies every CMake declaration and the build's actual device compile commands.
+
+## SDK, OpenMP, CUDA Driver & ARM64 Rules
+
+- **OpenMP Runtime ABI**: The CPU compiler's `OpenMP::OpenMP_CXX` selection owns its runtime ABI. Keep GPU compiler-private library directories out of inference `RPATH` and `LD_LIBRARY_PATH` (an SDK's `libgomp.so.1` alias may actually contain LLVM `libomp`, silently replacing GNU `libgomp`). `V2_Integration_OpenMPRuntimeBinding` in `ProductionTestPreflight` authenticates the loader closure against the configured ELF SONAME; never use a benchmark-only preload to paper over a misbound binary.
+- **ROCm SDK Binding**: User-space package/source pins and the stable SDK alias live only in `scripts/docker/rocm-release.env`, installed via `scripts/docker/install-rocm.sh` (never modify the host kernel driver). `ROCM_PATH` owns headers, device bitcode, and dependency discovery: every HIP compile/link binds `--hip-path` and `--rocm-path` to that exact SDK, and optional component headers use `cmake/ROCmSDKHeaders.cmake` (never borrow cached CK/component headers from `/opt/rocm` or system includes). Guarded by `V2_Integration_ROCmSDKCompilerBinding` and `V2_Integration_ROCmSDKHeaderDiscovery`.
+- **ROCm Profiler-Base Closure (Test/Tuning Builds)**: Installed via `scripts/docker/install-rocm-test-deps.sh` in the compiler builder and installed test runner (full dev SDK already includes it). Require the CMake imported target; never hard-code an unchecked library filename or add the profiler toolchain to production serving images.
+- **ROCm `gfx906` rocBLAS/Tensile Closure**: `scripts/docker/install-rocblas-gfx906.sh` builds matching rocBLAS + Tensile with the full floating-format kernel inventory. Host DSO, device code objects, and dispatch metadata form one authenticated runtime closure copied into both CPU ISA images (`V2_Integration_ROCmBLASKernelPackaging`). Never graft another release's kernel pack into a newer DSO.
+- **CUDA Driver API**: Full-backend binaries also run on CPU-only cluster members. Keep CUDA Driver API dynamic binding inside `CUDADriverApi` (prepared before CUDA graph recording); do not restore a public `CUDA::cuda_driver` link dependency or inject toolkit stubs into test discovery.
+- **ARM64 Portability**: `cmake/CPUInstructionSet.cmake` owns the architecture/ISA compiler envelope; `src/v2/utils/ARMCPUFeatures.h` owns native optional-instruction observations. The core-free `tests/v2/portability` project runs CPU architecture regressions, and the native Linux ARM64 PR gate exercises production CPU paths and CUDA+CPU release image startup.
+
+## Canonical GPU Runtime & Collectives (RCCL, NCCL, HIP Graph Runtime)
+
+For detailed dependency build instructions, patch chains, parallel full-LTO RCCL linker setup, HIP graph runtime repairs, `ROCmRuntimeStartup` host-memory ABI contracts, and the complete `ProductionTestPreflight` proof inventory, read [GPU Runtime and Collectives Reference](references/gpu-runtime-and-collectives.md).
+
+Quick pointers:
+- **CUDA NCCL**: `scripts/docker/install-nccl.sh` (capture-reentry NCCL with distinct SONAME).
+- **ROCm RCCL**: `LLAMINAR_BUILD_RCCL_FROM_SOURCE=ON` (or `LLAMINAR_PUBLISHED_COLLECTIVE_IMAGE` with immutable GHCR digest), patched via `scripts/docker/apply-rccl-capture-patch.sh`, linked with the fixed parallel-LTO linker from `scripts/docker/install-rocm-lto-linker.sh`.
+- **ROCm HIP Graph Runtime**: `scripts/docker/install-hip-graph-runtime.sh` (authenticated SONAME + versioned artifact; remove unpatched stock candidates so `ldconfig` cannot restore them).
+
+## Optional Corpus Submodule Boundary
+
+All published corpus families live in `https://github.com/Llaminar/corpora`, pinned by the top-level `corpora/` gitlink. Ordinary checkouts, builds, container builds, and Unit/preflight gates must **not** initialize `corpora/` or download LFS objects.
+
+When corpus work is explicitly requested:
+
+```bash
+GIT_LFS_SKIP_SMUDGE=1 git submodule update --init -- corpora
+git -C corpora lfs pull --include '<family>/<selected-generation>/**' --exclude ''
+```
+
+Publish the corpus commit and LFS objects in `Llaminar/corpora` first, then commit the updated source gitlink. Never restore an in-source corpus root or commit local results.
