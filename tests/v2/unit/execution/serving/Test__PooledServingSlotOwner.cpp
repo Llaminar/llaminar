@@ -278,7 +278,8 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
     // still references the shared block; the frames stay and are readable.
     ASSERT_TRUE(owner.demoteSlot(0, error)) << error;
     EXPECT_TRUE(owner.bindingFor(0) == nullptr);
-    EXPECT_GT(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
+    const auto single_store = fx.instance->diskStore()->quota().bytesAdmitted();
+    EXPECT_GT(single_store, 0u);
     ASSERT_TRUE(owner.bindingFor(1) != nullptr);
     EXPECT_EQ(owner.bindingFor(1)->publication().snapshot.pageAt(0)->frameIdentity(),
         shared_block);
@@ -289,8 +290,10 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
 
     // Co-holder retirement: truncate its private suffix only, NO flow
     // record touch (the peer's stored record stays idle and intact), then
-    // the shared frames return.
+    // the shared frames return. The durable extent is exactly the owning
+    // record's single store: the shared retirement wrote nothing.
     ASSERT_TRUE(owner.demoteSlot(1, error)) << error;
+    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), single_store);
     reader.reset();
     // Final reader retirement: after the last holder clears, the full
     // per-request frame budget is free again (16 >= the peak in use), even
