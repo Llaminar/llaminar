@@ -2879,8 +2879,8 @@ namespace
         }
         __syncthreads();
 
-        // Passes 1..4: 4-bucket heavy-first expert-grouped tile emission (keeps multi-tile experts adjacent
-        // for L2 reuse while placing heavy experts first and 1..7-row tail experts last).
+        // Passes 1..8: 8-bucket heavy-first expert-grouped tile emission (keeps multi-tile experts adjacent
+        // for L2 reuse while separating 1/2/3-4/5-7/8-11/12-15/16-31/32+ row tiles to eliminate tail stragglers).
         // Emits both TM=16 (for Gate/Up -> compact_tiles, ctrl[2]) and TM=24 (for Down -> compact_tiles_dn, ctrl[4]).
         const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
                                         static_cast<std::size_t>(E);
@@ -2888,8 +2888,12 @@ namespace
         auto bucketOf = [](int c) __attribute__((always_inline)) -> int {
             if (c >= 32) return 0;
             if (c >= 16) return 1;
-            if (c >= 8)  return 2;
-            if (c >= 1)  return 3;
+            if (c >= 12) return 2;
+            if (c >= 8)  return 3;
+            if (c >= 5)  return 4;
+            if (c >= 3)  return 5;
+            if (c == 2)  return 6;
+            if (c == 1)  return 7;
             return -1;
         };
         const int b0_id = (e0 < E) ? bucketOf(c0) : -1;
@@ -2897,7 +2901,7 @@ namespace
         int cur_base16 = 0;
         int cur_base24 = 0;
         #pragma unroll 1
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < 8; ++b)
         {
             const int t16_0 = (b0_id == b) ? ((c0 + kMoETM - 1) / kMoETM) : 0;
             const int t16_1 = (b1_id == b) ? ((c1 + kMoETM - 1) / kMoETM) : 0;
@@ -3177,9 +3181,11 @@ namespace
     {
         if constexpr (CB == 5)
         {
+            // Keep 16B payload streaming NT so weights do not evict mq8 from L2, while keeping 2B scales/mins
+            // L1/L2 cached so adjacent DualGU chunks and multi-tile experts reuse hot metadata cache lines.
             raw.p0 = NT ? loadGlobalU4NT(payload + lin * 16u) : loadGlobalU4(payload + lin * 16u);
-            raw.sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
-            raw.mn = NT ? loadGlobalU16NT(mins + lin) : loadGlobalU16(mins + lin);
+            raw.sc = loadGlobalU16(scales + lin);
+            raw.mn = loadGlobalU16(mins + lin);
         }
         else if constexpr (CB == 7)
         {
