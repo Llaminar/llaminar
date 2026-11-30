@@ -1138,6 +1138,7 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4WidePlainNorm)
 endif()
 
 # OCP MXFP4 (GGUF type 39): exact decode, NativeQuantised packing and CPU projection.
@@ -10022,11 +10023,13 @@ add_v2_test(V2_Integration_DeepSeekV4ChatProtocol
     COMMAND $<TARGET_FILE:v2_test_deepseek4_chat_encoding>
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV4;ChatTemplate;ToolCalling;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ChatProtocol)
 add_v2_test(V2_Integration_DeepSeekV4ToolSectionInsideReasoning
     COMMAND $<TARGET_FILE:v2_test_chat_completion_handler>
         --gtest_filter=Test__ChatCompletionHandler.DeepSeekV4ToolSectionInsideReasoningIsExecutable
     LABELS "V2;Integration;ProductionTestPreflight;HTTP;DeepSeekV4;Reasoning;ToolCalling;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ToolSectionInsideReasoning)
 # Production defect: image rows were staged before the context check, so an
 # oversized image request returned 400 but left next_prompt_embedding_rows_
 # populated and the following text request failed with a 500. Rows must be
@@ -10037,6 +10040,7 @@ add_v2_test(V2_Integration_DeepSeekV4PromptRowsLifecycle
         --gtest_filter=Test__ChatCompletionHandler.OversizedImageExpansionIs400AndNeverStagesRows:Test__ChatCompletionHandler.FailedImageAdmissionDoesNotStageRowsForNextRequest
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;Lifecycle;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PromptRowsLifecycle)
 
 # DeepSeek-V4 image admission equals Pillow (golden JSON embedded for installed runners).
 set(DSV4_IMAGE_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4ImageGolden.generated.h")
@@ -10120,6 +10124,7 @@ add_v2_test(V2_Integration_DeepSeekV4MmprojLoad
             --gtest_filter=DeepSeekV4VisionEncoder.MmprojFileLoadsTheSameTower
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Loaders;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4MmprojLoad)
 # Host tower admission defect: the FP32 weights and per-request workspace were
 # unadmitted (only logged). The metadata-only counters admit before load and
 # must equal the loaded tower exactly.
@@ -10128,6 +10133,7 @@ add_v2_test(V2_Integration_DeepSeekV4VisionTowerAdmission
             --gtest_filter=DeepSeekV4VisionEncoder.MmprojAdmissionBytesMatchLoadedTower
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Memory;Admission;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VisionTowerAdmission)
 # A BF16 projector was widened to FP32 (2x its file) while admission priced the
 # file bytes, and the workspace counted floats as bytes for eight concurrent
 # images. Matrices now stay 16-bit and the counters match the loaded tower.
@@ -10138,11 +10144,13 @@ add_v2_test(V2_Integration_DeepSeekV4VisionSplitQKV
             --gtest_filter=DeepSeekV4VisionEncoder.SplitQKVProjectorEncodesIdenticallyToFused:DeepSeekV4VisionEncoder.BF16SplitQKVProjectorHoldsExactlyTheAdmittedBytes
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VisionSplitQKV)
 add_v2_test(V2_Integration_DeepSeekV4VisionBF16Residency
     COMMAND $<TARGET_FILE:v2_test_deepseek4_vision_encoder>
             --gtest_filter=DeepSeekV4VisionEncoder.BF16MmprojStaysHalfPrecisionAndEncodesExactly
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Memory;Admission;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VisionBF16Residency)
 
 # Note: ArgParser tests removed - replaced by OrchestrationConfigParser tests
 
@@ -21378,6 +21386,7 @@ add_v2_test(V2_Integration_CPUIntegerTableSource
     MPI_PROCS 1
     NO_MODELS
 )
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUIntegerTableSource)
 add_v2_test(V2_Integration_CPUNativeResidentRankContract
     COMMAND $<TARGET_FILE:v2_integration_cpu_native_quantised_weight_packing>
             --gtest_filter=NativeWindowWriterContract.ResidentParentsPreserveOriginalRankIncludingSingletonOuterAxes:NativeWindowWriterContract.NativeResidentParentsPreserveRankWithoutInventingQ8_1Parents
@@ -28988,6 +28997,7 @@ if(HAVE_CUDA OR HAVE_ROCM)
                     MPI_PROCS 1
                     NO_MODELS
                     TIMEOUT 120)
+                list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERouterOwnedRowsScored_CUDA)
             endif()
             add_v2_test(V2_Integration_FP32SubnormalContract_${_live_rows_backend}
                 COMMAND $<TARGET_FILE:v2_integration_moe_live_rows>
