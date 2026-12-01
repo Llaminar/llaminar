@@ -780,7 +780,7 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
     const auto args = [&](const RowExtent &extent, float *partial, int chunks) {
         return SparseAttentionArgs{extent, heads, format, window, ratio, topK, CompressedAccess::Selected,
                                    scale, rope, nullptr, q.data(), qRow.data(), ring.data(), pool.data(), selected.data(),
-                                   sinks.data(), nullptr, nullptr, partial, chunks};
+                                   sinks.data(), nullptr, partial, chunks, nullptr, ImageSentinelIds{}};
     };
     // CPU reference at position pos (monolithic, extents with one live row).
     std::vector<std::int32_t> posVal{pos};
@@ -949,7 +949,7 @@ TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionAndMergeMatchCPU)
             cpu_->sparseAttention({{rows, nullptr}, heads, format, window, ratio, 0, CompressedAccess::All,
                                    1.0f / std::sqrt(512.0f), rope, pos.data(), &q[start * heads * 512], &kv[start * 512],
                                    ring.data(), pool.data(), nullptr, sinks.data(), &out[start * heads * 512],
-                                   &tokens[start], ids}, nullptr);
+                                   nullptr, 1, &tokens[start], ids}, nullptr);
             cpu_->rawStore({{rows, nullptr}, format, window, pos.data(), &kv[start * 512], ring.data()}, nullptr);
         }
         return out;
@@ -972,7 +972,7 @@ TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionAndMergeMatchCPU)
             gpu_->sparseAttention({{rows, nullptr}, heads, format, window, ratio, 0, CompressedAccess::All,
                                    1.0f / std::sqrt(512.0f), rope, dPos.data, dQ.data + start * heads * 512,
                                    dKV.data + start * 512, dRing.data, dPool.data, nullptr, dSinks.data,
-                                   dOut.data + start * heads * 512, dTokens.data + start, ids}, stream_);
+                                   dOut.data + start * heads * 512, nullptr, 1, dTokens.data + start, ids}, stream_);
             gpu_->rawStore({{rows, nullptr}, format, window, dPos.data, dKV.data + start * 512, dRing.data}, stream_);
         }
         return download(dOut);
