@@ -267,10 +267,20 @@ IDs, `39bdf04a…`, answer starts "Based on the image, here…".
 
 The completion IDs changed relative to `6323bd09…` and diverge at token 8:
 `**Why the sky is blue:**` became `**Why the sky is blue**` plus a line
-break. The tensor-core sparse attention change is the only differential and
-its tests are within the CPU tolerance. A GPU-vs-CPU oracle at 4K context,
-16 tokens, is queued to decide whether the new tokens are the reference
-before anything is rebaselined.
+break. The 4K GPU-vs-CPU oracle resolved this: old GPU and CPU agree exactly
+through token 13, while the tensor-core sparse attention flips a near-tie at
+token 8 (11490 → 666) at both 4K and 32K; both streams converge again at
+token 11. The reference implementations (HF `DeepseekV4IndexerScorer`,
+DeepSeek's official `inference/model.py`, vLLM's tilelang/flashinfer path)
+all score the FP4 indexer keys with FP32 matmul (cuBLAS/tensor-core),
+whose reduction order is implementation-defined, and promise no bitwise
+identity. The engine's own kernel contract for sparse attention is the CPU
+tolerance (products exact, sums FP32 tensor-core accumulations), and the
+indexer's IMMA path remains bit-identical (exhaustive integer proof). The
+near-tie flip is therefore within contract, `b6ea3bda…` is the current GPU
+cell reference and `6323bd09…` is the pre-tensor-core arithmetic: not an
+oracle, like the pre-clamp IDs. Distributional parity remains the RC KLD
+panel gate.
 
 Prefix-cache equivalence now passes on `.80` with `a5d7c0259` for both the
 GPU-only A and the static C placement: `PREFIX_EQUIVALENCE PASS`. This was
@@ -322,9 +332,9 @@ repeats the failed tests plus the new prefix-admission regressions.
   prefill executable. Per the owner, the padding cost is measured first
   (256 versus 257 prompt rows under nsys node tracing) before choosing the
   remedy.
-- **GPU-vs-CPU token-8 reference.** The `b6ea3bda…` completions differ
-  from `6323bd09…` at token 8; the 4K oracle decides which side is the
-  reference. No rebaseline before that.
+- **GPU-cell reference.** `b6ea3bda…` (token-8 near-tie flip from the
+  tensor-core sparse attention) is the current reference; see the oracle
+  note above. `6323bd09…` is pre-tensor-core and no oracle.
 - **Nonfinite FFN-norm words in layers 39–42.** Earlier snapshot
   diagnostics observed them; byte identity between placements does not
   clear them. The checkpoint harness that produced them is no longer on
