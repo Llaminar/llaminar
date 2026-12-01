@@ -901,11 +901,14 @@ TEST(DeepSeekV4QAT, IntegerIndexerBlockDotIsBitIdentical)
     // Not FP4-QAT: more significant bits than an int8 multiple holds, or non-finite.
     int integer = 0;
     const int basis = qat::indexerQueryBasis(qat::indexerExponentClass(1.0f));
-    EXPECT_TRUE(qat::indexerQueryInteger(0.0078125f, basis, integer));
-    EXPECT_EQ(integer, 1);
+    // A block maximum of 1.0 maps to 64 granules of 2^-6.
+    EXPECT_TRUE(qat::indexerQueryInteger(1.0f, basis, integer));
+    EXPECT_EQ(integer, 64);
+    EXPECT_TRUE(qat::indexerQueryInteger(-0x1p-6f, basis, integer));
+    EXPECT_EQ(integer, -1);
+    EXPECT_FALSE(qat::indexerQueryInteger(0x1p-7f, basis, integer));
     EXPECT_FALSE(qat::indexerQueryInteger(1.0f + 0x1p-10f, basis, integer));
     EXPECT_FALSE(qat::indexerQueryInteger(1.0f / 3.0f, basis, integer));
-    EXPECT_FALSE(qat::indexerQueryInteger(0x1p-8f, basis, integer));
     // Blocks whose partial sums could overflow are rejected even when exact multiples.
     const float huge = fp4QATValue(0x7, 117);
     EXPECT_GT(qat::indexerExponentClass(huge), qat::kIndexerMaxQueryClass);
