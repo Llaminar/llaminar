@@ -216,7 +216,10 @@ from [Reproduction and scope](#reproduction-and-scope), greedy, 768 tokens:
 | B: dynamic, 64-row windows | `6323bd09…7805a2e5f` | 32.03 / 5.86 | 120 moves (60 up, 60 down), 12 waves, 1,057,357,824 B in the HTTP summary | 1 |
 
 A, B and C return identical IDs, and that ID array also equals the
-post-clamp-fix `.79` Integration result recorded below. The single-request
+post-clamp-fix `.79` Integration result recorded below. (*Record of
+`3b0c2e4f1` arithmetic; the integrated-head reference is `b6ea3bda…`, see
+[Validation on the integrated head](#validation-on-the-integrated-head).*)
+The single-request
 rates are diagnostics, not benchmarks. The B movement total is the HTTP
 summary before retirement. The shared `MovementLedgerObserver`
 (`scripts/ci/generation_movement_ledger.py`) validates B's
@@ -860,7 +863,7 @@ vLLM arguments and the corresponding Llaminar state (rows updated
 | `--max-model-len=1048576` | 1M | done: no generic KV; 3,514 B/token packed pools (3.43 GiB at 1M) | - |
 | `--kv-cache-dtype=fp8`, `--block-size=256` | `fp8_ds_mla` 584 B/entry, FP8 indexer 132 B | done: 584 B fp8_ds_mla + 68 B MXFP4 indexer (lossless under QAT), official QAT rounding | paged blocks with the prefix cache |
 | `--max-num-seqs=8`, `--max-num-batched-tokens=4096` | 8 concurrent, 4096-token chunks | exactly one request per graph | per-sequence pools, batched DSV4 graph |
-| prefix caching (default) + `SimpleCPUOffloadConnector` 192 GiB | GPU + host tier | rejected for deepseek4 | archive/restore DSV4 rings and pools in the prefix cache |
+| prefix caching (default) + `SimpleCPUOffloadConnector` 192 GiB | GPU + host tier | done: DSV4 ring/pool bank archive + restore (disk v6, `DeepSeekV4ArchiveGeometry`); RAM tier admitted | - |
 | `--speculative-config` DSpark k=5, per-batch [[1,2,5],[3,4,3],[5,8,2]] | drafter in checkpoint | MTP rejected; DSpark absent | DSpark drafter (GGUF `dspark` tensors) + dynamic depth |
 | `--moe-backend=humming` | FP8 MoE activations | int8 (Q8) activations on NativeVNNI | none required for function; numerics differ |
 | `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64` | indexer scratch cap | done: row passes bounded by 64 MiB (`kDeepSeekV4IndexerScoreBudgetBytes`) | - |
@@ -1056,6 +1059,9 @@ the CUDA-owned routes in those cells also used the defective prefill epilogue.
 The matched post-fix 32K Integration diagnostic on `.79` returned exactly
 identical IDs for **A, B and C**: 67 prompt IDs and 768 completion IDs, with
 completion-ID SHA-256 `6323bd09d22555bebfcabb5b1dad7f869799c0b39b0a08b11e12d4e7805a2e5f`.
+*Superseded (2026-12-01, integrated head):* these IDs are pre-tensor-core
+sparse-attention arithmetic and are not an oracle; the current reference is
+`b6ea3bda…` (see Current status → Validation on the integrated head).
 The uninstrumented A rerun from fix commit `e2cfb4558` independently
 matched both saved B/C ID arrays with the identical request and retired
 normally with a clean driver window. The earlier post-fix A/B/C windows
