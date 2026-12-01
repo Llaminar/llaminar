@@ -820,7 +820,7 @@ learner.
 | Request | Sampler and penalty history, stop and think matcher, recurrent state, MTP learner, last logits and hidden state, pending correction | The request and anything still reading it |
 | Shared, immutable | Committed pages, compatible checkpoints | Its last reference and last reader |
 | Step | Work rows, speculative chain, scratch, collective operands | The submitted step |
-| Instance | Prepared weights, expert placement, communicators, maintenance | The instance. Never restored from a request or a prefix. |
+| Instance | Prepared weights, expert placement, expert demand observations, communicators, maintenance | The instance. Never restored from a request or a prefix. |
 
 The logits and hidden state at the end of prefill belong to the request and
 survive the steps of other requests that run in between.
@@ -1219,4 +1219,25 @@ hardware and context. No advantage over another engine is assumed.
 Add new ones here as they come up, and move them to the decision log when
 they are settled.
 
-Nothing is open at present.
+Raised by the MoE implementer of plan step 4. None of them affects one CPU
+participant, which holds every expert; they have to be settled before step 6.
+
+- **Where a change of expert placement takes effect (§8.3).** Requests in one
+  step are at different positions, so the only boundary they share is the
+  step. Recommended: a new placement is published only between complete
+  steps. A request's result then depends on the instance's placement history
+  wherever two placements do not compute identical bytes (a CPU tier and a
+  GPU tier, for example), as it does on develop; §8.3 already makes the
+  alone-or-in-company rule conditional on that history. The alternative,
+  proving all placements byte-equivalent, would forbid movement between
+  unlike tiers.
+- **Least-loaded assignment with several requests (§8.3).** Choosing a replica
+  by the load of the current batch makes one request's arithmetic depend on
+  its companions. Recommended: with `--parallel` above 1 it is allowed only
+  where the replicas are proved byte-equivalent, and refused at startup
+  otherwise, naming `static-owner`.
+- **What the maintenance windows count.** The windows and payoff horizons of
+  dynamic residency are in tokens and were tuned with one request.
+  Recommended: they count the tokens of all requests together, because
+  movement pays off against the instance's work; the defaults are re-measured
+  in step 9.
