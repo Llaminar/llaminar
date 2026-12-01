@@ -31,6 +31,9 @@ struct DiskExtentKey
      * directories). Part: 0 = resident head slice, 1 = demoted tail slice. */
     int layer = -1;
     int part = 0;
+    /** @brief Section kind (PagedKVSectionKind; 1 = attention pages) and page role (0 = main). */
+    std::uint16_t kind = 1;
+    std::uint8_t role = 0;
     bool operator==(const DiskExtentKey &) const = default;
 };
 

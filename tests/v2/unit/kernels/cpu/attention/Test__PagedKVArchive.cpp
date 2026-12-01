@@ -7,6 +7,7 @@
  * shorter-row semantics and the same-prefix row range.
  */
 #include "kernels/cpu/attention/PagedKVArchive.h"
+#include "kernels/cpu/attention/PagedKVSection.h"
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
 #include <gtest/gtest.h>
 #include <cstring>
@@ -335,4 +336,88 @@ TEST(PagedKVArchive, RollbackStorageReservationPreventsLostFrames)
     EXPECT_EQ(grant->remainingCommitment(), 0u);
     // Preflight refusal for the same two-page archive with only one granted page
     // preserves the caller's G exactly (covered jointly by MaterializeFailureIsAtomic).
+}
+
+namespace
+{
+/** @brief One stamped four-row FP32 attention archive. */
+PagedKVArchive stampedArchive(ArchiveFixture &fx)
+{
+    std::vector<float> rows(4 * 2 * 8);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        rows[i] = static_cast<float>(i) * 0.5f;
+    auto snapshot = publishPage(fx, rows, 1, 8);
+    return PagedKVArchive::fromView(snapshot.view()).withProvenance(7, 11);
+}
+} // namespace
+
+/** @test An attention section round-trips its header and the exact archive. */
+TEST(PagedKVSection, AttentionSectionRoundTripsHeaderAndArchive)
+{
+    ArchiveFixture fx;
+    const auto archive = stampedArchive(fx);
+    const auto section = PagedKVSection::attention(archive, 5, PagedKVPageRole::Shifted, 4);
+    const auto bytes = section.serialize();
+    ASSERT_EQ(bytes.size(), PagedKVSectionHeader::kBytes + archive.serialize().size());
+    const auto parsed = PagedKVSection::parse(bytes);
+    EXPECT_EQ(parsed.header(), section.header());
+    EXPECT_EQ(parsed.header().kind, PagedKVSectionKind::AttentionPages);
+    EXPECT_EQ(parsed.header().role, PagedKVPageRole::Shifted);
+    EXPECT_EQ(parsed.header().layer, 5);
+    EXPECT_EQ(parsed.header().boundary, 4u);
+    EXPECT_EQ(parsed.header().encoding, static_cast<std::uint32_t>(KVStorageFormat::FP32));
+    EXPECT_EQ(parsed.header().trust_domain, 7u);
+    EXPECT_EQ(parsed.header().ancestry_id, 11u);
+    const auto restored = parsed.attentionArchive();
+    EXPECT_EQ(restored.meta(), archive.meta());
+    ASSERT_EQ(restored.payload().size(), archive.payload().size());
+    EXPECT_EQ(std::memcmp(restored.payload().data(), archive.payload().data(), archive.payload().size()), 0);
+}
+
+/** @test The header is checked before any body is used: magic, reserved
+ * bytes, role, body length, and agreement between header and archive. */
+TEST(PagedKVSection, MalformedHeadersRefuseBeforeTheBody)
+{
+    ArchiveFixture fx;
+    const auto good = PagedKVSection::attention(stampedArchive(fx), 0, PagedKVPageRole::Main, 4).serialize();
+    const auto refuses = [](std::vector<std::byte> bytes) {
+        EXPECT_THROW((void)PagedKVSection::parse(bytes), std::invalid_argument);
+    };
+    auto bad = good; bad[0] ^= std::byte{1};                 refuses(bad); // magic
+    bad = good; bad[8] = std::byte{2};                        refuses(bad); // version
+    bad = good; bad[12] = std::byte{2};                       refuses(bad); // role
+    bad = good; bad[13] = std::byte{1};                       refuses(bad); // reserved
+    bad = good; bad.pop_back();                               refuses(bad); // body length
+    refuses({good.begin(), good.begin() + 10});                             // short header
+    bad = good; bad[20] = std::byte{9};                                     // encoding byte 0
+    EXPECT_THROW((void)PagedKVSection::parse(bad).attentionArchive(), std::invalid_argument)
+        << "a header whose codec disagrees with its archive refuses";
+}
+
+/** @test Recurrent and terminal kinds are part of the format but have no
+ * codec yet: building or parsing one refuses instead of restoring nothing. */
+TEST(PagedKVSection, DeclaredKindsWithoutACodecRefuse)
+{
+    PagedKVSectionHeader header;
+    header.kind = PagedKVSectionKind::RecurrentState;
+    header.layer = 3;
+    header.arithmetic_id = pagedKVArithmeticId("fixed-epoch8-backward-fma-v1");
+    header.body_bytes = 4;
+    EXPECT_THROW((void)PagedKVSection::fromParts(header, std::vector<std::byte>(4)), std::invalid_argument);
+    header.kind = PagedKVSectionKind::TerminalRow;
+    EXPECT_THROW((void)PagedKVSection::fromParts(header, std::vector<std::byte>(4)), std::invalid_argument);
+}
+
+/** @test Identity hashes: the arithmetic identity covers the exact name bytes,
+ * and the layer map identity depends on order and on which list a layer is
+ * in. */
+TEST(PagedKVSection, IdentityHashesFollowTheirContract)
+{
+    EXPECT_EQ(pagedKVArithmeticId(""), 1469598103934665603ULL) << "FNV-1a offset basis, no terminator";
+    EXPECT_NE(pagedKVArithmeticId("fixed-epoch8-backward-fma-v1"),
+        pagedKVArithmeticId("fixed-epoch8-backward-fma-v2"));
+    const std::vector<int> ab{0, 1}, ba{1, 0}, a{0}, b{1}, none;
+    EXPECT_NE(pagedKVLayerMapIdentity(ab, none), pagedKVLayerMapIdentity(ba, none)) << "order matters";
+    EXPECT_NE(pagedKVLayerMapIdentity(ab, none), pagedKVLayerMapIdentity(a, b)) << "lists are separated";
+    EXPECT_EQ(pagedKVLayerMapIdentity(ab, none), pagedKVLayerMapIdentity(ab, none));
 }

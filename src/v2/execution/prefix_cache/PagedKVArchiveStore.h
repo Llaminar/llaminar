@@ -28,6 +28,7 @@
 #include "execution/prefix_cache/DiskExtentQuota.h"
 #include "execution/prefix_cache/PagedKVDiskRoute.h"
 #include "kernels/cpu/attention/PagedKVArchive.h"
+#include "kernels/cpu/attention/PagedKVSection.h"
 
 #include <cstdint>
 #include <optional>
@@ -57,7 +58,10 @@ struct PagedKVArchiveExtentKey
     std::uint64_t digest = 0;
     std::size_t bytes = 0;
     int layer = -1;
-    int part = 0; ///< 0 = published head slice, 1 = demoted tail slice.
+    int part = 0; ///< 0 = published head slice, 1 = demoted tail slice (attention only).
+    /** @brief Section kind and page role, part of the identity and the file name. */
+    PagedKVSectionKind kind = PagedKVSectionKind::AttentionPages;
+    PagedKVPageRole role = PagedKVPageRole::Main;
     bool operator==(const PagedKVArchiveExtentKey &) const = default;
 };
 

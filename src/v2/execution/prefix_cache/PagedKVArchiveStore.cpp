@@ -19,6 +19,8 @@
 #include <string_view>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace llaminar2
 {
@@ -46,6 +48,13 @@ std::uint64_t archiveDigest(const PagedKVArchive &archive)
 {
     const auto bytes = archive.serialize();
     return hashPrefixBytes(bytes.data(), bytes.size());
+}
+
+/** @brief The quota identity of an extent key, including its section kind and role. */
+DiskExtentKey diskKey(const PagedKVArchiveExtentKey &key)
+{
+    return {key.generation, key.namespace_id, key.digest, key.bytes, key.layer, key.part,
+        static_cast<std::uint16_t>(key.kind), static_cast<std::uint8_t>(key.role)};
 }
 
 bool writeAll(int fd, std::span<const std::byte> bytes)
@@ -126,6 +135,7 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
     if (ec || !std::filesystem::is_directory(status))
         throw std::invalid_argument(
             "Paged KV archive store directory is not a directory and cannot be created: " + directory_);
+    std::vector<std::pair<std::filesystem::path, PagedKVArchiveExtentKey>> renames;
     // R55 (finding 5) restart reconcile: the store's ledger is the single
     // quota authority — a NEW store over an EXISTING directory must adopt the
     // engine-shaped extent files (charged size = the same extent rule applied
@@ -140,13 +150,17 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         const auto &entry = *it;
         if (!entry.is_regular_file(ec) || ec) continue;
         const auto name = entry.path().filename().string();
-        // S7 typed suffix `.l<layer>.p<part>` is stripped first so the
-        // digest/namespace/generation fields parse from the untyped base;
-        // legacy untyped names stay layer=-1/part=0 and are adopted as-is.
+        // The typed suffix `.k<kind>.r<role>.l<layer>.p<part>` is stripped
+        // first so the digest/namespace/generation fields parse from the
+        // untyped base. An older `.l<layer>.p<part>` name is an attention
+        // section of the main role; an untyped name stays layer=-1/part=0.
         std::string base = name;
         int layer = -1, part = 0;
+        bool older_name = false; // `.l<layer>.p<part>` without kind and role.
+        std::uint16_t kind = static_cast<std::uint16_t>(PagedKVSectionKind::AttentionPages);
+        std::uint8_t role = static_cast<std::uint8_t>(PagedKVPageRole::Main);
         const auto digits = [](std::string_view text) {
-            return !text.empty() && std::all_of(text.begin(), text.end(),
+            return !text.empty() && text.size() <= 9 && std::all_of(text.begin(), text.end(),
                 [](unsigned char c) { return std::isdigit(c) != 0; });
         };
         if (const auto dotp = name.rfind(".p"); dotp != std::string::npos && dotp > 0)
@@ -159,6 +173,19 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
                 layer = std::stoi(name.substr(dotl + 2, dotp - dotl - 2));
                 part = std::stoi(name.substr(dotp + 2));
                 base = name.substr(0, dotl);
+                older_name = true;
+                const auto dotr = dotl > 0 ? base.rfind(".r") : std::string::npos;
+                const auto dotk = dotr != std::string::npos && dotr > 0 ? base.rfind(".k", dotr - 1)
+                                                                       : std::string::npos;
+                if (dotk != std::string::npos &&
+                    digits(std::string_view(base).substr(dotk + 2, dotr - dotk - 2)) &&
+                    digits(std::string_view(base).substr(dotr + 2)))
+                {
+                    kind = static_cast<std::uint16_t>(std::stoi(base.substr(dotk + 2, dotr - dotk - 2)));
+                    role = static_cast<std::uint8_t>(std::stoi(base.substr(dotr + 2)));
+                    base = base.substr(0, dotk);
+                    older_name = false;
+                }
             }
         }
         const auto last1 = base.rfind('.');
@@ -181,11 +208,24 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         if (fec) continue; // Status error: cannot adopt what cannot be sized.
         const auto charged = pagedKVArchiveExtentBytes(
             static_cast<std::size_t>(fsize));
-        if (!quota_.admit({gen, ns, digest, charged, layer, part}))
+        if (!quota_.admit({gen, ns, digest, charged, layer, part, kind, role}))
             throw std::invalid_argument(
                 "paged KV store restart reconcile refused: the directory holds "
                 "engine extents beyond the configured quota or journal membership ("
                 + name + ")");
+        if (older_name)
+            renames.push_back({entry.path(), {gen, ns, digest, charged, layer, part,
+                static_cast<PagedKVSectionKind>(kind), static_cast<PagedKVPageRole>(role)}});
+    }
+    // Older typed names move to the current name after the scan, so every
+    // later operation addresses the file by its full identity.
+    for (const auto &[from, key] : renames)
+    {
+        std::error_code rename_error;
+        std::filesystem::rename(from, pathFor(key), rename_error);
+        if (rename_error)
+            throw std::invalid_argument("paged KV store restart reconcile could not rename " +
+                from.string() + ": " + rename_error.message());
     }
 }
 
@@ -200,7 +240,9 @@ std::string PagedKVArchiveStore::pathFor(const PagedKVArchiveExtentKey &key) con
     auto path = directory_ + "/" + prefixHashHex(key.digest) + "." +
         std::to_string(key.namespace_id) + "." + std::to_string(key.generation);
     if (key.layer >= 0)
-        path += ".l" + std::to_string(key.layer) + ".p" + std::to_string(key.part);
+        path += ".k" + std::to_string(static_cast<unsigned>(key.kind)) + ".r" +
+            std::to_string(static_cast<unsigned>(key.role)) + ".l" + std::to_string(key.layer) +
+            ".p" + std::to_string(key.part);
     return path;
 }
 
@@ -220,19 +262,23 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
         if (refusal) *refusal = "only nonempty FP32 attention sections are storable";
         return std::nullopt;
     }
-    const auto serialized = archive.serialize();
+    // The file is one typed section: the header names its kind, role,
+    // global layer and boundary, and get() checks them against the key.
+    const auto section = PagedKVSection::attention(archive, layer, PagedKVPageRole::Main,
+        archive.meta().terminal_boundary);
+    const auto serialized = section.serialize();
     const std::size_t bytes = pagedKVArchiveExtentBytes(serialized.size());
     const std::uint64_t digest = archiveDigest(archive);
     const PagedKVArchiveExtentKey key{generation, namespace_id, digest, bytes,
-        layer, part};
+        layer, part, PagedKVSectionKind::AttentionPages, PagedKVPageRole::Main};
     // IDEMPOTENT identical put: the exact immutable extent is ALREADY owned by
     // an earlier write in the same generation — a hit/re-demotion reusing it
     // must NOT create a second file or double charge. Refuse only when the
     // identity is genuinely absent from the ledger.
-    if (quota_.contains({generation, namespace_id, digest, bytes, layer, part}))
+    if (quota_.contains(diskKey(key)))
         return key;
     // Admit BEFORE any byte reaches storage; refused = no file, no admission.
-    if (!quota_.admit({generation, namespace_id, digest, bytes, layer, part}))
+    if (!quota_.admit(diskKey(key)))
     {
         if (refusal) *refusal = "disk quota cannot admit the rounded extent (quota full)";
         return std::nullopt;
@@ -279,7 +325,7 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
     {
         (void)::unlink(temp_path.c_str());
         (void)::unlink(final_path.c_str());
-        quota_.retire({generation, namespace_id, digest, bytes, layer, part});
+        quota_.retire(diskKey(key));
         if (refusal)
             *refusal = "disk write failed (durable completion not achieved): " +
                 std::string(std::strerror(errno));
@@ -292,8 +338,7 @@ std::optional<PagedKVArchiveExtentKey> PagedKVArchiveStore::put(
 std::optional<PagedKVArchive> PagedKVArchiveStore::get(
     const PagedKVArchiveExtentKey &key, std::string *refusal) const
 {
-    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes,
-        key.layer, key.part}))
+    if (!quota_.contains(diskKey(key)))
     {
         if (refusal) *refusal = "extent identity was never admitted";
         return std::nullopt;
@@ -334,7 +379,17 @@ std::optional<PagedKVArchive> PagedKVArchiveStore::get(
     }
     try
     {
-        auto archive = PagedKVArchive::parse(bytes);
+        // The section header must name exactly the requested extent before
+        // its body is used; an attention body then parses with its own
+        // provenance checks.
+        const auto section = PagedKVSection::parse(bytes);
+        const auto &header = section.header();
+        if (header.kind != key.kind || header.role != key.role || header.layer != key.layer)
+        {
+            if (refusal) *refusal = "extent section header names another kind, role or layer";
+            return std::nullopt;
+        }
+        auto archive = section.attentionArchive();
         // Content is provenance-authenticated AND digest-bound: a tampered or
         // partially overwritten extent refuses (never a silent byte change).
         if (archiveDigest(archive) != key.digest)
@@ -353,12 +408,10 @@ std::optional<PagedKVArchive> PagedKVArchiveStore::get(
 
 bool PagedKVArchiveStore::retire(const PagedKVArchiveExtentKey &key)
 {
-    if (!quota_.contains({key.generation, key.namespace_id, key.digest, key.bytes,
-        key.layer, key.part}))
+    if (!quota_.contains(diskKey(key)))
         return false;
     if (!removeExtentFile(key)) return false;
-    return quota_.retire({key.generation, key.namespace_id, key.digest, key.bytes,
-        key.layer, key.part});
+    return quota_.retire(diskKey(key));
 }
 
 bool PagedKVArchiveStore::removeExtentFile(const PagedKVArchiveExtentKey &key) const
@@ -376,7 +429,8 @@ std::size_t PagedKVArchiveStore::retireAll()
         // identity so teardown unlinks the exact extent (never a near miss
         // that ENOENT would report as removed).
         return removeExtentFile({key.generation, key.namespace_id, key.digest, key.bytes,
-            key.layer, key.part});
+            key.layer, key.part, static_cast<PagedKVSectionKind>(key.kind),
+            static_cast<PagedKVPageRole>(key.role)});
     });
 }
 

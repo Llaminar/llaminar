@@ -1704,7 +1704,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
         victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
             std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
         if (ext.layer >= 0)
-            victim_path += ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+            victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
         mutable_rec->pending_retire.push_back(ext);
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.
@@ -1765,7 +1765,7 @@ TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
         victim_path = fx.dir.path + "/" + prefixHashHex(ext.digest) + "." +
             std::to_string(ext.namespace_id) + "." + std::to_string(ext.generation);
         if (ext.layer >= 0)
-            victim_path += ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
+            victim_path += ".k" + std::to_string(static_cast<unsigned>(ext.kind)) + ".r" + std::to_string(static_cast<unsigned>(ext.role)) + ".l" + std::to_string(ext.layer) + ".p" + std::to_string(ext.part);
         mutable_rec->pending_retire.push_back(ext);
         mutable_rec->head_extents.clear();
         mutable_rec->stored_rows = 0; // Production discard shape: no content.

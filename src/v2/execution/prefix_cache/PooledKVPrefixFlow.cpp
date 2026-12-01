@@ -3,6 +3,7 @@
  * @brief One typed prefix flow over a composed instance.
  */
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
+#include "kernels/cpu/attention/PagedKVSection.h"
 
 #include <stdexcept>
 #include "execution/prefix_cache/BlockHash.h"
@@ -40,6 +41,13 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     // archive/extent operation refuses precisely when no store exists.
     if (metadata_capacity == 0)
         throw std::invalid_argument("prefix flow requires a positive metadata membership");
+    // Every layer of an attention-only pool is an attention layer in pool
+    // order; a recurrent participant states its own map when its sections
+    // are stored.
+    std::vector<int> attention(instance_.pool().geometry().layers);
+    for (std::size_t layer = 0; layer < attention.size(); ++layer)
+        attention[layer] = static_cast<int>(layer);
+    layer_map_identity_ = pagedKVLayerMapIdentity(attention, {});
     if (trust_domain == 0)
         throw std::invalid_argument("prefix flow requires a nonzero authenticated route trust domain");
 }
@@ -110,6 +118,7 @@ std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
     rec.namespace_id = namespace_id;
     rec.prefix_id = prefix_id;
     rec.owner_key = owner_key;
+    rec.layer_map_identity = layer_map_identity_;
     rec.live = true;
     records_[count_++] = rec;
     return rec;
@@ -1045,6 +1054,13 @@ bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
     if (binding.pool() != &instance_.pool())
     {
         if (refusal) *refusal = "restore requires the composed instance's binding";
+        return false;
+    }
+    if (rec->layer_map_identity != layer_map_identity_ || rec->expected_recurrent_layers != 0)
+    {
+        if (refusal)
+            *refusal = "pooled prefix belongs to another layer map or needs recurrent sections "
+                       "this participant cannot restore";
         return false;
     }
     if (rec->head_extents.empty())

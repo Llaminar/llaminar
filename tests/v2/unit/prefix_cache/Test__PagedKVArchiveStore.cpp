@@ -548,4 +548,66 @@ TEST(PagedKVArchiveStore, DisabledRouteNeverAdmits)
     EXPECT_EQ(store.quota().bytesAdmitted(), 0u);
     EXPECT_EQ(store.quota().capacity(), 1u); // Reserved off-record (representable).
 }
+
+/** @test Every stored extent is one typed section: its file name carries the
+ * section kind and page role with the layer and part, and its header names
+ * the same extent. A file whose header names another layer than its
+ * identity refuses on read instead of restoring the wrong layer. */
+TEST(PagedKVArchiveStore, ExtentsAreTypedSectionsAndHeadersMustNameTheExtent)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
+    ASSERT_TRUE(route.valid);
+    ArchiveFixture fx;
+    const auto archive = makeArchive(fx);
+    std::string refusal;
+    PagedKVArchiveExtentKey key;
+    std::filesystem::path written;
+    {
+        PagedKVArchiveStore store(route);
+        const auto put = store.put(archive, 2, 9, &refusal, /*layer=*/3, /*part=*/0);
+        ASSERT_TRUE(put) << refusal;
+        key = *put;
+        EXPECT_EQ(key.kind, PagedKVSectionKind::AttentionPages);
+        EXPECT_EQ(key.role, PagedKVPageRole::Main);
+        for (const auto &entry : std::filesystem::directory_iterator(dir.path))
+            written = entry.path();
+        EXPECT_NE(written.filename().string().find(".k1.r0.l3.p0"), std::string::npos) << written;
+        // The file is the section envelope around the archive.
+        std::ifstream in(written, std::ios::binary);
+        std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto section = PagedKVSection::parse(std::as_bytes(std::span(raw.data(), raw.size())));
+        EXPECT_EQ(section.header().layer, 3);
+        EXPECT_EQ(section.header().kind, PagedKVSectionKind::AttentionPages);
+        EXPECT_EQ(section.attentionArchive().meta(), archive.meta());
+    }
+    // Rename the file so its identity says layer 4 while its header says 3.
+    auto renamed = written.string();
+    renamed.replace(renamed.find(".l3."), 4, ".l4.");
+    std::filesystem::rename(written, renamed);
+    PagedKVArchiveStore restarted(route);
+    auto moved = key;
+    moved.layer = 4;
+    EXPECT_FALSE(restarted.get(moved, &refusal).has_value());
+    EXPECT_NE(refusal.find("another kind, role or layer"), std::string::npos) << refusal;
+    EXPECT_EQ(restarted.retireAll(), 1u);
+}
+
+/** @test A directory written before sections carried a kind and role in their
+ * names (`.l<layer>.p<part>`) still reconciles, as attention sections of the
+ * main role, so restart accounting never leaves such files outside the
+ * quota. */
+TEST(PagedKVArchiveStore, OlderTypedNamesReconcileAsMainAttention)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
+    ASSERT_TRUE(route.valid);
+    {
+        std::ofstream(std::filesystem::path(dir.path) / "00000000000000ab.9.2.l3.p1") << "older extent";
+    }
+    PagedKVArchiveStore store(route);
+    EXPECT_EQ(store.quota().count(), 1u);
+    EXPECT_EQ(store.retireAll(), 1u);
+    EXPECT_TRUE(std::filesystem::is_empty(dir.path)) << "retired under the attention/main identity it was adopted as";
+}
 } // namespace llaminar2

@@ -92,6 +92,12 @@ struct PooledPrefixRecord
      * restore passes THE SAME values as the expectation parameters. */
     std::uint64_t trust_domain = 0;
     std::uint64_t ancestry_id = 0;
+    /** @brief Identity of the participant layer map the record's sections
+     * belong to (pagedKVLayerMapIdentity); a restore into a participant with
+     * another map refuses. */
+    std::uint64_t layer_map_identity = 0;
+    /** @brief Recurrent layers whose state sections a complete boundary needs (0 for attention-only models). */
+    int expected_recurrent_layers = 0;
     bool live = false;
 };
 
@@ -308,6 +314,9 @@ public:
     PooledPrefixRecord *mutableRecord(std::uint64_t namespace_id,
         std::uint64_t prefix_id);
 
+    /** @return Identity of this participant's layer map, stamped on every record. */
+    std::uint64_t layerMapIdentity() const noexcept { return layer_map_identity_; }
+
     /** @return Admitted record count. */
     std::size_t count() const noexcept { return count_; }
     /** @return Sum of every record's admitted disk bytes (head+tail+pending).
@@ -337,6 +346,9 @@ private:
     std::uint64_t ordinal_ = 0;
     RetentionIntentResolver resolver_;
     std::uint64_t trust_domain_ = 0;
+    /** @brief Layer map of this participant: every pool layer is an attention
+     * layer of the main role, in pool order. */
+    std::uint64_t layer_map_identity_ = 0;
     const std::size_t ram_capacity_; ///< D1 RAM backing FRAME cap (typed physical deficit).
     std::vector<PooledLiveStem> live_stems_;
     std::vector<PooledPrefixRecord> records_;
