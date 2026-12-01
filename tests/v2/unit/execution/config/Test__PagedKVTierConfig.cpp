@@ -80,6 +80,20 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16RefusesWithOneRemedy)
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
 }
 
+/** @test The serving page is the prefix-cache block and the prefill chunk is
+ * the largest prefill bucket; a chunk that is not a whole number of pages is
+ * refused naming both flags. */
+TEST(PagedKVTierConfig, ServingGeometryRequiresWholePageChunks)
+{
+    EXPECT_TRUE((ServingGeometry{64, 512}.aligned()));
+    EXPECT_TRUE((ServingGeometry{8, 64}.aligned()));
+    std::string error;
+    EXPECT_FALSE((ServingGeometry{48, 512}.aligned(&error)));
+    EXPECT_NE(error.find("--prefill-max-bucket-size"), std::string::npos) << error;
+    EXPECT_NE(error.find("--prefix-cache-block-size"), std::string::npos) << error;
+    EXPECT_FALSE((ServingGeometry{0, 512}.aligned()));
+}
+
 /** @test Resolved limits refuse an unconsumed or incomplete disk tier. */
 TEST(PagedKVTierConfig, DiskLimitsRequireQuotaAndDirectory)
 {

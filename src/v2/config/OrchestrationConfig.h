@@ -564,10 +564,6 @@ namespace llaminar2
         // =========================================================================
 
         PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents. ///< Enabled bounded tiered prefix-state cache settings
-        /** @brief Review-sealed configurable, aligned serving geometry (page +
-         * per-request prefill chunk as ONE typed pair; resolved once through
-         * the canonical config + admission path). */
-        ServingGeometryConfig serving_geometry;
         ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
         /**
          * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.

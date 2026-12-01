@@ -314,6 +314,13 @@ namespace llaminar2
         bool beginServingBatch(int capacity,
                                std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage) override;
         bool setupPooledServing(int capacity, std::string &error);
+
+        /**
+         * @brief Resolve the serving page and prefill chunk from existing settings.
+         * @return Page = the prefix-cache block size; chunk = the largest prefill
+         *         bucket (the code default when not authored).
+         */
+        ServingGeometry servingGeometry() const;
         bool submitServingRequest(ServingBatchRequest request) override;
         void cancelServingRequest(std::uint64_t id) override;
         void grantServingTokens(std::uint64_t id, int tokens) override;

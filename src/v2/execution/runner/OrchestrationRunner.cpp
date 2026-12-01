@@ -22717,6 +22717,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             });
             if (!selection.ok())
                 return setError(selection.refusal);
+            const auto serving_geometry = servingGeometry();
+            if (std::string geometry_error;
+                selection.packed() && !serving_geometry.aligned(&geometry_error))
+                return setError("Packed CPU serving page geometry refused: " + geometry_error);
             if (selection.packed() && limits.diskEnabled())
             {
                 // One engine-owned subdirectory per model artifact, codec and
@@ -22733,7 +22737,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 limits.disk_dir = (std::filesystem::path(limits.disk_dir) /
                     packedCPUServingDiskSubdirectory(*identity, kv_storage,
                         static_cast<int>(profile.mainLayerCount()), profile.n_kv_heads,
-                        profile.head_dim, plan_.runtime.serving_geometry.page_tokens)).string();
+                        profile.head_dim, serving_geometry.page_tokens)).string();
             }
             if (selection.packed())
             {
@@ -22744,7 +22748,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 // prefix-cache RAM budget bounds the pool and its disk settings bound
                 // the disk tier.
                 participant.packed_cpu_serving_request = PackedCPUServingRequest{
-                    limits, plan_.runtime.serving_geometry};
+                    limits, serving_geometry};
                 // The ring prefix cache does not exist on this route: the pool is
                 // the prefix store, so the ring's separate tiers are not priced.
                 participant.prefix_cache.enabled = false;
@@ -26973,6 +26977,13 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         constexpr std::uint64_t kLocalCPURouteTrustDomain = 1;
     } // namespace
 
+    ServingGeometry OrchestrationRunner::servingGeometry() const
+    {
+        return ServingGeometry{
+            .page_tokens = plan_.runtime.prefix_cache.block_size,
+            .chunk_tokens = config_.prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize)};
+    }
+
     bool OrchestrationRunner::setupPooledServing(int capacity, std::string &error)
     {
         const auto &packed = admitted_packed_serving_kv_;
@@ -26985,7 +26996,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             error = "packed CPU serving is missing its startup-admitted KV owner";
             return false;
         }
-        const auto &geometry = plan_.runtime.serving_geometry;
+        const auto geometry = servingGeometry();
         const int context = plan_.runtime.max_seq_len > 0 ? plan_.runtime.max_seq_len : config_.max_seq_len;
         const auto &workspace = *packed->forward_workspaces;
         int kv_heads = 0, head_dim = 0, layers = 0;
@@ -27045,7 +27056,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
             *runner_, pooled_slots_.get());
         serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
-            vocabSize(), plan_.runtime.serving_geometry.chunk_tokens);
+            vocabSize(), servingGeometry().chunk_tokens);
         serving_session_->setTraceRecorder(serving_trace_recorder_);
         // The admitted queue depth Q is the running capacity's authored
         // preparing-or-queued bound; until the capacity object is threaded

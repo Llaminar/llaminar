@@ -251,7 +251,7 @@ class NativeContextPreparation;
 struct PackedCPUServingRequest
 {
     PagedKVTierLimits tiers;       ///< Resolved pool cap and disk route; not an allocation.
-    ServingGeometryConfig geometry; ///< Emitted physical block and prefill dimensions.
+    ServingGeometry geometry; ///< Physical page and prefill chunk sizes.
 };
 
 struct DevicePlanConfig

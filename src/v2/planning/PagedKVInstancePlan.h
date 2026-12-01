@@ -110,7 +110,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
  * @return Immutable candidate inputs, or empty if the minimum complete layout cannot fit.
  */
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometryConfig &geometry,
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

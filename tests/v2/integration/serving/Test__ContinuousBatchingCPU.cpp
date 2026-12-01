@@ -189,6 +189,11 @@ namespace llaminar2::test
             {
                 config.serve_mode = true;
                 config.kv_cache_precision = "fp32";
+                // Explicit serving geometry: 8-token pages (the prefix-cache
+                // block) and 64-token prefill chunks keep these boundary cases
+                // at several pages per chunk.
+                config.prefix_cache.block_size = 8;
+                config.prefill_max_bucket_size = 64;
                 // The RAM budget bounds the whole packed pool. Do not increase
                 // it to make a particular topology fit; the planner must cover
                 // the packed whole-layer BOM.
@@ -328,7 +333,8 @@ namespace llaminar2::test
         /** @test S6 composed aligned, short and partial-block cold/warm terminal boundaries. */
         TEST_F(PooledCPUBatching, PackedWarmBoundaryMatchesIndependentColdBytesAtOneAndThreeSeats)
         {
-            const auto chunk = runner_->config().serving_geometry.chunk_tokens;
+            ASSERT_TRUE(runner_->config().prefill_max_bucket_size.has_value());
+            const auto chunk = *runner_->config().prefill_max_bucket_size;
             ASSERT_GT(chunk, 0);
             for (const int capacity : {1, 3})
             {

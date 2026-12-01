@@ -517,29 +517,35 @@ namespace llaminar2
     inline constexpr size_t kDefaultPrefixCacheDiskBudgetBytes =
         32ull * 1024ull * 1024ull * 1024ull;
 
-    /** @brief Review-sealed configurable, aligned serving geometry pair: the
- * physical KV page size and the per-request prefill compute chunk are SEPARATE
- * configurable token counts, resolved once through the canonical config +
- * admission path. Nominal full chunks are aligned to whole pages (chunk = a
- * positive integer multiple of the page); a partial prefix hit, final prompt
- * tail or short request executes ONLY its actual live tokens (no padding);
- * incompatible authored geometry is REJECTED explicitly (never rounding up
- * useful work). Page-map metadata and SSD extent sizes have their own units. */
-struct ServingGeometryConfig
+    /**
+     * @brief Resolved serving geometry: the KV page size and the per-request
+     * prefill chunk, in tokens.
+     *
+     * Both come from existing settings, never a separate serving default: the
+     * page is the prefix-cache block (`--prefix-cache-block-size`), so one
+     * block of the prefix index is one page, and the chunk is the largest
+     * prefill bucket (`--prefill-max-bucket-size`). A full chunk is a whole
+     * number of pages; a partial prefix hit, final prompt tail or short
+     * request executes only its live tokens.
+     */
+struct ServingGeometry
 {
-    int page_tokens = 8;   ///< Physical pooled KV page size (current default).
-    int chunk_tokens = 64; ///< Per-request prefill compute chunk (8 pages).
+    int page_tokens;  ///< Physical pooled KV page size.
+    int chunk_tokens; ///< Per-request prefill compute chunk.
     /** @return Whether the pair is valid (positive, chunk aligned to page). */
     bool aligned(std::string *error = nullptr) const noexcept
     {
         if (page_tokens <= 0 || chunk_tokens <= 0)
         {
-            if (error) *error = "serving geometry page and chunk must be positive";
+            if (error) *error = "serving page and prefill chunk sizes must be positive";
             return false;
         }
         if (chunk_tokens % page_tokens != 0)
         {
-            if (error) *error = "serving geometry chunk must be a whole-page multiple";
+            if (error)
+                *error = "--prefill-max-bucket-size (" + std::to_string(chunk_tokens) +
+                         ") must be a multiple of --prefix-cache-block-size (" +
+                         std::to_string(page_tokens) + "), the KV page size";
             return false;
         }
         return true;
@@ -2350,9 +2356,6 @@ struct ServingGeometryConfig
         /// Cross-request prefix-state cache configuration.
         PrefixCacheRuntimeConfig prefix_cache;
 
-        /** @brief Review-sealed serving geometry pair (page/chunk). */
-        ServingGeometryConfig serving_geometry;
-
         /// Explicit native PLE table storage; file capacity is not prepared-weight memory.
         ImmutableRowTablePolicy ngram_table_policy;
         /** Internal explicit phase policy, projected unchanged into planning and native graph construction. */
@@ -2405,8 +2408,7 @@ struct ServingGeometryConfig
             PrefixCacheRuntimeConfig prefix_cache = {},
             MTPRuntimeConfig mtp = {},
             std::string tp_allreduce_precision_override = {},
-            ImmutableRowTablePolicy ngram_table_policy = {},
-            ServingGeometryConfig serving_geometry = {})
+            ImmutableRowTablePolicy ngram_table_policy = {})
         {
             RuntimeConfig rc;
             // Freeze once, before planning. Later DebugEnv::reload cannot change
@@ -2416,10 +2418,6 @@ struct ServingGeometryConfig
             rc.ngram_lookup_schedule=debugEnv().execution.qfn_ngram_lookup_schedule.value_or(
                 ImmutableLookupSchedule::ConsumerScheduled);
             rc.max_seq_len = max_seq_len;
-            std::string geometry_error;
-            if (!serving_geometry.aligned(&geometry_error))
-                throw std::invalid_argument(geometry_error);
-            rc.serving_geometry = serving_geometry;
             rc.batch_size = resolveRuntimeBatchSizeForMTP(batch_size, mtp);
             rc.activation_precision = parseActivationPrecision(activation_precision_str);
             rc.kv_cache_precision = parseKVCachePrecision(kv_cache_precision_str);

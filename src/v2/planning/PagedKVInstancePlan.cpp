@@ -159,7 +159,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     return plan;
 }
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometryConfig &geometry,
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format, CPUStoragePlacement placement)
 {
     const auto device = mandatory.resource().device;

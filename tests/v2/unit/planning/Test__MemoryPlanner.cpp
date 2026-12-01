@@ -411,7 +411,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         ASSERT_TRUE(ordinary.fits());
         ASSERT_GT(ordinary.devices.at(0).kv_cache_bytes(), 0u);
 
-        cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiers, {8, 64}};
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiers, ServingGeometry{8, 64}};
         const auto selected = MemoryPlanner::plan(profile, {cfg});
         ASSERT_TRUE(selected.fits());
         const auto packed = selected.packedCPUServingKV();
@@ -489,7 +489,7 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         EXPECT_FALSE(ring.packedCPUServingKV());
         EXPECT_GT(ring.devices.at(0).kv_cache_bytes(), 0u);
 
-        cfg.packed_cpu_serving_request = PackedCPUServingRequest{{}, {8, 64}};
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{{}, ServingGeometry{8, 64}};
         const auto automatic = MemoryPlanner::plan(profile, {cfg});
         ASSERT_TRUE(automatic.fits());
         const auto packed = automatic.packedCPUServingKV();
