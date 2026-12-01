@@ -223,6 +223,18 @@ for each form, proves with a negative control that the original rule accepted
 the canonical configuration, and keeps the supported overlays (one
 continuation device plus GPU or multi-NUMA CPU expert tiers) admitted.
 
+The same fixtures exposed a generic over-rejection: installation copies every
+overlay tier into `domain_definitions`, and `validateNamedDomains` applied
+the uniform dense-TP head rules (`n_kv_heads` and `n_heads` divisible by the
+width) to expert-only tiers, which own no heads. DeepSeek-V4 (`n_kv_heads` =
+1) with a CPU tier over two NUMA ranks, or a two-KV-head Qwen MoE with a
+three-NUMA tier, was rejected although automatic planning proposed it. The
+rule now skips tiers the typed overlay plan declares expert-only (not a
+continuation, base or shared role and not a pipeline stage);
+`V2_Integration_ExpertOnlyTierHeadGeometryAdmission` covers both models, a
+dense multi-rank continuation that must still fail, and auto/validation
+agreement.
+
 ## Model summary
 
 43 main layers, d=4096, 64 query heads of 512 (MQA: one 512-wide latent with

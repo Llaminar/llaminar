@@ -18154,7 +18154,8 @@ add_executable(v2_test_execution_plan_builder
     unit/planning/Test__ExecutionRankMembership.cpp
     unit/planning/Test__AutomaticOrchestrationCandidates.cpp
     unit/planning/Test__ResolvedRankOrchestration.cpp
-    unit/planning/Test__DeepSeekV4TopologyAdmission.cpp)
+    unit/planning/Test__DeepSeekV4TopologyAdmission.cpp
+    unit/planning/Test__ExpertOnlyTierHeadGeometryAdmission.cpp)
 target_link_libraries(v2_test_execution_plan_builder llaminar2_core GTest::gtest GTest::gtest_main)
 target_include_directories(v2_test_execution_plan_builder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_v2_test(V2_Unit_ExecutionPlanBuilder
@@ -18186,6 +18187,15 @@ add_v2_test(V2_Integration_DeepSeekV4DenseTopologyAdmission
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MoE;TP;PP;Planning;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DenseTopologyAdmission)
+
+# Expert-only ExpertOverlay tiers own no attention heads: dense head/KV
+# divisibility rejected valid multi-NUMA CPU tiers that auto still proposed.
+add_v2_test(V2_Integration_ExpertOnlyTierHeadGeometryAdmission
+    COMMAND $<TARGET_FILE:v2_test_execution_plan_builder>
+        --gtest_filter=ExpertOnlyTierHeadGeometryAdmission.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MoE;DeepSeekV4;TP;Planning;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ExpertOnlyTierHeadGeometryAdmission)
 
 # Rank ownership uses gathered NUMA identity while discovery remains host-wide.
 add_v2_test(V2_Integration_RankLocalGPUOwnership

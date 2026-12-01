@@ -262,8 +262,7 @@ namespace llaminar2
             widen(config.tp_devices.size());
             if (const auto *plan = config.moe_routed_expert_plan.get(); plan && plan->usesExpertOverlayAuthority())
                 for (const auto &domain : plan->domains)
-                    if (domain.name == plan->continuation_domain || domain.name == plan->effectiveBaseModelDomain() ||
-                        domain.name == plan->shared_expert_domain)
+                    if (isOverlayDenseRole(*plan, domain.name))
                         widen(domain.participants.size());
             for (const auto &stage : config.pp_stage_definitions)
                 for (const auto &domain : config.domain_definitions)
@@ -717,6 +716,36 @@ namespace llaminar2
          * @param model Original complete model geometry.
          * @param result Receives precise assignment or divisibility failures.
          */
+        /**
+         * @brief Whether @p name holds a dense role of an ExpertOverlay plan.
+         * @return True for the continuation, base-model and shared-expert domains.
+         */
+        static bool isOverlayDenseRole(const MoERoutedExpertPlacementPlan &plan, const std::string &name)
+        {
+            return name == plan.continuation_domain || name == plan.effectiveBaseModelDomain() ||
+                   name == plan.shared_expert_domain;
+        }
+
+        /**
+         * @brief Whether a named domain owns only routed experts of the installed ExpertOverlay plan.
+         * @param config Canonical configuration; installation copies every overlay domain into
+         *        domain_definitions.
+         * @param name Domain identity.
+         * @return True when the plan declares @p name, no dense overlay role uses it and no
+         *         pipeline stage names it. Such a tier owns no attention heads or dense weights.
+         */
+        static bool isExpertOnlyOverlayDomain(const OrchestrationConfig &config, const std::string &name)
+        {
+            const auto *plan = config.moe_routed_expert_plan.get();
+            if (!plan || !plan->usesExpertOverlayAuthority() || isOverlayDenseRole(*plan, name))
+                return false;
+            if (std::any_of(config.pp_stage_definitions.begin(), config.pp_stage_definitions.end(),
+                            [&](const auto &stage) { return stage.domain_name == name; }))
+                return false;
+            return std::any_of(plan->domains.begin(), plan->domains.end(),
+                               [&](const auto &domain) { return domain.name == name; });
+        }
+
         static void validateNamedDomains(
             const OrchestrationConfig &config,
             const IModelContext &model,
@@ -733,6 +762,12 @@ namespace llaminar2
                     result.addError("Domain '" + domain.name + "' has no physical participants");
                     continue;
                 }
+                // Head/KV partition rules describe dense attention ownership.
+                // An expert-only overlay tier (for example a CPU tier over
+                // several NUMA ranks) owns no heads, so applying them rejected
+                // valid tiers whose width does not divide the KV heads.
+                if (isExpertOnlyOverlayDomain(config, domain.name))
+                    continue;
                 if (domain.scope == TPScope::RANK_LOCAL)
                 {
                     // Named rank-local TP uses the same uneven-query and
