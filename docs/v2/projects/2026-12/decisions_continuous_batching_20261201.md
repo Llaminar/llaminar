@@ -37,5 +37,10 @@ the last commit that has them.
 | 19 | 2026-12-01 | No KV codec is lost. `q8_1`, `tq4` and `tq` stay supported on the new system. | Operator to the reviewer | §6.2, §6.4. Replaces line 10. |
 | 20 | 2026-12-01 | The GPU pool is drafted on the PCAI host. The operator provides CUDA and ROCm hosts when it is time to test. | Operator to the reviewer | Plan step 5 |
 | 21 | 2026-12-01 | Interim default, decided by the reviewer at the operator's request: `tiered` stays the default until cutover, and the pool refuses `q16_1` with a disk tier, naming `--prefix-cache-storage ram`. | Reviewer | Plan §3 |
+| 22 | 2026-12-01 | Prefix entries on disk survive a restart, as on develop. | Operator to the reviewer | §7.6 |
+| 23 | 2026-12-01 | The PR merges only when every case that works on develop works on the new system. No case is switched to "refused" in order to merge sooner. | Operator to the reviewer | §1.2 |
+| 24 | 2026-12-01 | The VRAM and RAM budgets apply to each participant, as on develop. The disk budget applies once, to the whole server. | Operator to the reviewer | §4.2 |
+| 25 | 2026-12-01 | A frame holds the attention layers that one participant owns, for one role. | Operator to the reviewer | §5.1. Makes line 6 precise. |
+| 26 | 2026-12-01 | The disk store keeps one subdirectory per combination of model, codec, page geometry and participant share, creates it itself, and shares it under a lock between servers that run the same combination. | Operator to the reviewer | §7.6 |
 
 Points the operator has not decided are in the design, §17.

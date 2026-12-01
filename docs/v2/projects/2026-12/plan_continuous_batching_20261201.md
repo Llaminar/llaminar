@@ -155,8 +155,9 @@ explicitly, and one device-free test covers the interim refusal.
    `prompt_cache_retention` (`ServingBatchDriver.h:595`), so the client's
    intent never reaches the session, and no code reports `cached_tokens`.
    [source]
-4. **Disk store (design §7.6).** §6 items D1–D5, a per-instance subdirectory,
-   entries that survive a restart, and no disk I/O on the inference thread.
+4. **Disk store (design §7.6).** §6 items D1–D5, one subdirectory per
+   compatible combination that is shared under a lock, entries that survive a
+   restart, and no disk I/O on the inference thread.
 5. **Pressure (design §9).** The completion plan decides admission, and
    pressure ends in a wait or a refusal. At the pin the plan-based admission
    calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from
@@ -357,7 +358,7 @@ it exercised construction, `retire` and `retireAll`, not `put` or `get`.
 | D2 | Startup does not recognise file names with a layer suffix, so such files are neither counted against the quota nor removed. With D1, disk use grows across runs. | [run] |
 | D3 | The store's unit tests use only names without a layer. | [source] |
 | D4 | The directory must already exist. The old cache creates its directory. | [run] |
-| D5 | File names carry no model identity, and no subdirectory separates instances. Fixing D1 and D2 alone would let two servers on one directory delete each other's files. | [source] |
+| D5 | File names carry no model identity, and no subdirectory separates models or codecs. Fixing D1 and D2 alone would let two servers on one directory delete each other's files. | [source] |
 
 Found before the page layout was redesigned and not run since. The gate of
 step 2 is their recheck.

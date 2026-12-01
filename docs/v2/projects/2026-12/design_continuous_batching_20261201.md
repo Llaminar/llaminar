@@ -219,7 +219,8 @@ requests and idle cached prefixes together.
   metadata come out of it. Startup reports the requested and the effective
   size of every tier.
 - The VRAM and RAM budgets apply to each participant, as they do on develop.
-  The disk budget applies to the instance's disk store.
+  The disk budget applies to the disk store (§7.6), once for the whole
+  server.
 
 The flag names are historical. They now bound more than the prefix cache.
 
@@ -606,10 +607,14 @@ is pinned permanently.
 - One store owns the disk tier of an instance. Its quota is finite and counts
   metadata, rounding, writes in flight and old extents that still have
   readers.
-- The store works inside its own subdirectory of `--prefix-cache-disk-dir`,
-  named by what makes content compatible (model, codec, geometry), and creates
-  it when missing. It never deletes or counts a file it did not write, and it
-  stays correct when several participants or servers use the same directory.
+- The store works inside a subdirectory of `--prefix-cache-disk-dir` that it
+  creates when missing. There is one subdirectory per combination of what
+  makes content compatible: model, codec, page geometry and the participant's
+  share of the model. A restarted server finds its entries there again.
+- Servers that run the same combination share that subdirectory and
+  coordinate through a lock, as develop's disk cache does. Servers with
+  another model or codec never see each other's files.
+- The store never counts or deletes a file outside its subdirectory.
 - The directory and the quota are validated before the server reports ready.
   Another location is never substituted.
 - Content becomes visible only after it is durable: written, synced, renamed,
@@ -1097,13 +1102,5 @@ For the operator:
 
 Resolved by the writer while writing, to be confirmed:
 
-- Entries on disk survive a restart (§7.6). Develop does this, so §1.2 requires
-  it.
-- No case may be refused in order to merge sooner (§1.2).
-- The VRAM and RAM budgets are per participant, as on develop (§4.2).
-- A frame holds the layers of one participant and one role (§5.1). This is the
-  "one frame for all layers" choice made precise for tensor-parallel,
-  pipeline-parallel and hybrid models.
-- The disk store works in a per-instance subdirectory that it creates (§7.6).
 - Formats of models that are not in this tree are not specified here. They
   come with their model, under §6.2.
