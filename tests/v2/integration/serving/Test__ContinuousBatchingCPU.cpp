@@ -120,10 +120,10 @@ namespace llaminar2::test
             /** Run requests through the session; `entries[step]` submits at that step. */
             std::map<std::uint64_t, Outcome> run(
                 const std::map<int, std::vector<ServingBatchRequest>> &entries,
-                const std::map<int, std::uint64_t> &cancels = {})
+                const std::map<int, std::uint64_t> &cancels = {}, int capacity = kCapacity)
             {
                 std::map<std::uint64_t, Outcome> outcomes;
-                EXPECT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+                EXPECT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
                 for (int step = 0; step < 400; ++step)
                 {
                     if (auto it = entries.find(step); it != entries.end())
@@ -1042,7 +1042,27 @@ namespace llaminar2::test
                 }
             }
 
-            /** @brief Prefill over several chunks, decode beside a peer, and seat reuse. */
+            /** @brief Admission order of a session: seat and step of every admitted request. */
+            class SeatRecorder final : public IServingTraceRecorder
+            {
+            public:
+                struct Admission
+                {
+                    int slot = -1;
+                    int step = -1;
+                };
+                void admitted(const ServingBatchRequest &request, int slot, int) override
+                {
+                    admissions[request.id] = {slot, steps};
+                }
+                void forwarded(const std::vector<int> &, const std::vector<std::vector<int>> &,
+                               const std::vector<const float *> &, int) override {}
+                void stepped(const std::vector<ServingBatchEvent> &) override { ++steps; }
+                std::map<std::uint64_t, Admission> admissions;
+                int steps = 0;
+            };
+
+            /** @brief Prefill over several chunks, decode beside a peer, and seat reuse while a peer lives. */
             void runHybridPoolContract()
             {
                 auto a = makeRequest(1, 9, 16, 0.0f, 1);
@@ -1057,14 +1077,31 @@ namespace llaminar2::test
                 {
                     ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
                     ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    // Owner proof: only the pooled slot owner admits a request
+                    // with a source tier ("-" for a miss); the ring rows never do.
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
                 }
 
-                // Grouped decode, co-prefill and C entering B's retired seat:
-                // byte-identical to each request alone on the pool.
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding. Every request's bytes equal
+                // its solo run on the pool.
                 const std::map<int, std::vector<ServingBatchRequest>> together{{0, {a, b}}, {3, {c}}};
-                expectSameAs(run(together), solo_pool, "pool, composed");
+                auto seats = std::make_shared<SeatRecorder>();
+                runner_->setServingTraceRecorder(seats);
+                const auto composed = run(together, {}, 2);
+                runner_->setServingTraceRecorder(nullptr);
+                expectSameAs(composed, solo_pool, "pool, composed");
+                ASSERT_EQ(seats->admissions.size(), 3u);
+                const auto &seat_b = seats->admissions.at(b.id);
+                const auto &seat_c = seats->admissions.at(c.id);
+                EXPECT_EQ(seat_c.slot, seat_b.slot) << "C must reuse B's retired seat";
+                EXPECT_NE(seat_c.slot, seats->admissions.at(a.id).slot);
+                EXPECT_GT(seat_c.step, composed.at(b.id).finished_at_step) << "C entered before B retired";
+                EXPECT_LT(seat_c.step, composed.at(a.id).finished_at_step) << "A must still be live when C enters";
+                for (const auto &[id, outcome] : composed)
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
 
-                // Same request alone on the ring session rows: equal bytes.
+                // Same requests alone on the ring session rows: equal bytes.
                 std::map<int, std::vector<ServingBatchRequest>> each;
                 int at = 0;
                 for (const auto &request : {a, b, c})
@@ -1072,7 +1109,10 @@ namespace llaminar2::test
                     each[at].push_back(request);
                     at += 100; // each request finishes well before the next enters (run() stops at 400 steps)
                 }
-                expectSameAs(ringReference(each), solo_pool, "ring oracle");
+                const auto ring = ringReference(each);
+                expectSameAs(ring, solo_pool, "ring oracle");
+                for (const auto &[id, outcome] : ring)
+                    EXPECT_EQ(outcome.pooled_source_tier, "") << "request " << id << " of the oracle ran on the pool";
             }
         };
 

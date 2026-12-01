@@ -45608,6 +45608,21 @@ add_v2_test(V2_Integration_ServingPoolPmaReservationContract
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Memory;Planning;PMA;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
+# Pooled single-request attention works on the live rows of the request, not
+# the arena Q/output capacity (production defect found by the hybrid q16_1 run).
+add_executable(v2_test_pooled_snapshot_decoder_live_rows
+    unit/kernels/cpu/attention/Test__PooledSnapshotDecoderLiveRows.cpp)
+target_link_libraries(v2_test_pooled_snapshot_decoder_live_rows llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_pooled_snapshot_decoder_live_rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Unit_PooledSnapshotDecoderLiveRows
+    COMMAND $<TARGET_FILE:v2_test_pooled_snapshot_decoder_live_rows>
+    LABELS "V2;Unit;Serving;ContinuousBatching;Pooled;CPU;Attention;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_v2_test(V2_Integration_PooledSnapshotDecoderLiveRows
+    COMMAND $<TARGET_FILE:v2_test_pooled_snapshot_decoder_live_rows>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
 # Request-owned recurrent state of a hybrid model on the paged KV pool: exact
 # PMA claim of the priced recurrent line, ring-compatible addressing, seat reset.
 add_executable(v2_test_cpu_serving_recurrent_state_bank unit/execution/serving/Test__CPUServingRecurrentStateBank.cpp)
