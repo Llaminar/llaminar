@@ -85,6 +85,10 @@ so the pool refuses at startup and names `--prefix-cache-storage ram`. This
 interim rule was the reviewer's call at the operator's request. It ends with
 step 3.3 or step 8, whichever lands first.
 
+The rule is a state of the branch before the merge, not of the merged system.
+Develop serves `q16_1` with a disk tier, so the merge rule (decision 23)
+makes step 3.3 a prerequisite of the merge.
+
 The lines in `OrchestrationRunner.cpp` that set `prefix_cache.enabled = false`
 for case 1 are what keeps the old prefix cache from starting beside the pool.
 The pool must be given the authored values while the old cache stays off
