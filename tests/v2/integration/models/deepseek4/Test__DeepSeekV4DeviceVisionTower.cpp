@@ -15,7 +15,7 @@
  *    into a real device bank, then a text request clears the map and a third
  *    image request replaces the rows; the bank equals the host-tower bank.
  * Tolerances are relative RMS errors (sqrt(sum (a-b)^2 / sum b^2)) measured on
- * GB10; see kLayerTolerance and kReferenceTolerance.
+ * GB10; see the constants below.
  */
 #include "backends/BackendManager.h"
 #include "backends/ExplicitGPUStream.h"
@@ -49,10 +49,33 @@ using namespace llaminar2::test::dsv4;
 
 namespace
 {
-/** Device vs host tower, per layer (BF16 GEMM inputs vs FP32). */
-constexpr double kLayerTolerance = 2e-2;
-/** Device rows vs the FP32 reference with unrounded weights (adds BF16 weight rounding). */
-constexpr double kReferenceTolerance = 3e-2;
+/*
+ * Tolerances (relative RMS), set from GB10 measurements on this suite:
+ *  - FP32 residual after each block: measured <= 2.7e-4. BF16 rounding of
+ *    each GEMM input (unit roundoff 2^-9 = 1.95e-3) is damped by the residual
+ *    stream; 1e-3 keeps ~4x margin.
+ *  - BF16 final-norm output and aligner rows: measured <= 2.25e-3, i.e. about
+ *    one BF16 half-ulp, as expected for values rounded to BF16 once; 5e-3.
+ *  - Rows vs the PyTorch FP32 reference (unrounded weights, so BF16 weight
+ *    rounding adds): measured <= 4.9e-3; 1e-2.
+ * Real-model depth (32 blocks, width 1024) is not covered by these fixtures;
+ * see the lane report for the real-mmproj experiment.
+ */
+constexpr double kResidualTolerance = 1e-3;
+constexpr double kLayerTolerance = 5e-3;
+constexpr double kReferenceTolerance = 1e-2;
+
+/** @return max |a - b| / max |b| (normalized worst element). */
+double normalizedMaxAbs(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double err = 0.0, ref = 0.0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+    {
+        err = std::max(err, std::abs(static_cast<double>(a[i]) - b[i]));
+        ref = std::max(ref, std::abs(static_cast<double>(b[i])));
+    }
+    return ref > 0 ? err / ref : err;
+}
 
 double relativeRms(const std::vector<float> &a, const std::vector<float> &b)
 {
@@ -219,8 +242,13 @@ protected:
         {
             last = relativeRms(actual[i], expected[i]);
             std::cout << "[DeviceVisionTower] " << img.vit_h << "x" << img.vit_w << " layer " << i
-                      << " relative RMS " << last << std::endl;
-            EXPECT_LT(last, kLayerTolerance) << "layer " << i << " of " << expected.size();
+                      << " relative RMS " << last << " normalized max abs "
+                      << normalizedMaxAbs(actual[i], expected[i]) << std::endl;
+            // The trace holds the residual after each block, then the BF16
+            // final norm and the aligner rows.
+            const bool residual = i + 2 < expected.size();
+            EXPECT_LT(last, residual ? kResidualTolerance : kLayerTolerance) << "layer " << i << " of "
+                                                                             << expected.size();
         }
         return last;
     }
@@ -248,7 +276,8 @@ TEST_F(DeepSeekV4DeviceVisionTowerCUDA, GoldenTowerLayersMatchHostAndReference)
         const auto rows = trace(*tower, img).back();
         const double reference = relativeRms(rows, c["rows"].get<std::vector<float>>());
         std::cout << "[DeviceVisionTower] " << img.vit_h << "x" << img.vit_w << " vs PyTorch reference relative RMS "
-                  << reference << std::endl;
+                  << reference << " normalized max abs "
+                  << normalizedMaxAbs(rows, c["rows"].get<std::vector<float>>()) << std::endl;
         EXPECT_LT(reference, kReferenceTolerance);
     }
 }
