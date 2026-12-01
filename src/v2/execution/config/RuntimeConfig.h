@@ -384,11 +384,11 @@ namespace llaminar2
         return std::nullopt;
     }
 
+    /** @brief Whether cached prefixes keep the terminal state of their last row. */
     enum class PrefixCacheTerminalStateMode
     {
         Off,
-        Auto,
-        Always,
+        On,
     };
 
     inline const char *prefixCacheTerminalStateModeToString(PrefixCacheTerminalStateMode mode)
@@ -397,24 +397,29 @@ namespace llaminar2
         {
         case PrefixCacheTerminalStateMode::Off:
             return "off";
-        case PrefixCacheTerminalStateMode::Auto:
-            return "auto";
-        case PrefixCacheTerminalStateMode::Always:
-            return "always";
+        case PrefixCacheTerminalStateMode::On:
+            return "on";
         default:
             return "unknown";
         }
     }
 
+    /**
+     * @brief Parse one terminal-state value.
+     * @return The mode, or empty for an unknown token.
+     * @throws std::invalid_argument For the retired `auto`/`always`, which
+     *         both meant `on`.
+     */
     inline std::optional<PrefixCacheTerminalStateMode> parsePrefixCacheTerminalStateMode(const std::string &value)
     {
         const std::string normalized = normalizeRuntimeConfigToken(value);
-        if (normalized == "off" || normalized == "disabled")
+        if (normalized == "off")
             return PrefixCacheTerminalStateMode::Off;
-        if (normalized == "auto")
-            return PrefixCacheTerminalStateMode::Auto;
-        if (normalized == "always")
-            return PrefixCacheTerminalStateMode::Always;
+        if (normalized == "on")
+            return PrefixCacheTerminalStateMode::On;
+        if (normalized == "auto" || normalized == "always")
+            throw std::invalid_argument(
+                "prefix cache terminal state '" + value + "' was removed; use 'on' (the default) or 'off'");
         return std::nullopt;
     }
 
@@ -586,7 +591,7 @@ struct ServingGeometryConfig
         size_t device_budget_bytes = kDefaultPrefixCacheDeviceBudgetBytes;
         size_t disk_budget_bytes = kDefaultPrefixCacheDiskBudgetBytes;
         std::string disk_dir = defaultPrefixCacheDiskDirectory();
-        PrefixCacheTerminalStateMode terminal_state = PrefixCacheTerminalStateMode::Auto;
+        PrefixCacheTerminalStateMode terminal_state = PrefixCacheTerminalStateMode::On;
         PrefixCacheMoEPolicy moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
     };
 

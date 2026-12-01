@@ -1007,7 +1007,7 @@ namespace
         config.prefix_cache.enabled = true;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 2;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 64ull * 1024ull * 1024ull;
         return config;
     }
@@ -1346,7 +1346,7 @@ namespace
         config.prefix_cache.enabled = prefix_cache_enabled;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 2;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 64ull * 1024ull * 1024ull;
         return config;
     }
@@ -3821,7 +3821,7 @@ namespace
         config.prefix_cache.enabled = enable_prefix_cache;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
         config.mtp.enabled = enable_mtp;
         config.mtp_activation_policy = enable_mtp
@@ -5929,7 +5929,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36ROCmPrefixCacheMTPRealModelSmoke)
         config.prefix_cache.enabled = enable_prefix_cache;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 4;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
         config.mtp.enabled = enable_mtp;
         config.mtp_activation_policy = enable_mtp
@@ -6103,7 +6103,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36ROCmLocalTPPrefixCacheMTPRealModelSmoke)
         config.prefix_cache.enabled = enable_prefix_cache;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 2;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
         config.mtp.enabled = enable_mtp;
         config.mtp_activation_policy = enable_mtp
@@ -6265,7 +6265,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayROCm2TPLLEPLongContextSt
         config.prefix_cache.enabled = enable_prefix_cache;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
         config.moe_routed_expert_plan =
@@ -6645,7 +6645,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayCUDA2TPLLEPLongContextSt
         config.prefix_cache.enabled = enable_prefix_cache;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
         config.moe_routed_expert_plan =
@@ -6974,7 +6974,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayROCm2TPLLEPNeedleRecallM
         config.prefix_cache.enabled = enabled;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 64;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     };
@@ -7188,7 +7188,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayCUDA2TPLLEPNeedleRecallM
         config.prefix_cache.enabled = enabled;
         config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 64;
-        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+        config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     };
@@ -7630,7 +7630,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEDynamicPrefixMTPPenaltyCUDA2LongReque
     config.prefix_cache.enabled = diagnostic_prefix_enabled;
     config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
     config.prefix_cache.block_size = 64;
-    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
     config.prefix_cache.moe_policy =
         PrefixCacheMoEPolicy::PlacementFingerprint;
     config.prefix_cache.ram_budget_bytes =

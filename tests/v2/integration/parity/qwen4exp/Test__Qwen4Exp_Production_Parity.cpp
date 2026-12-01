@@ -822,7 +822,7 @@ TEST_P(Qwen4ExpNgramAdmissionTest, FullSourceAdmission)
     config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
     config.prefix_cache.block_size = productionParityPrefixRestoreProofBlockSize(
         modelParityCase().model.token_ids.size());
-    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
     // Each existing special case owns one MPI process and one output child.
     // Keep its exact Auto/24GiB or whole-VRAM request; only disposable cache
     // namespace metadata changes to the common explicitly owned child.

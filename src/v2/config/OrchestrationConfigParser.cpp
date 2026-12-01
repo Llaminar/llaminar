@@ -2990,17 +2990,18 @@ namespace llaminar2
             .long_name = "--prefix-cache-terminal-state",
             .category = "Prefix Cache",
             .value_label = "<mode>",
-            .description = "Terminal state storage: off, auto, always",
-            .valid_values = {"off", "auto", "always"},
+            .description = "Keep the terminal state of cached prefixes: on (default) or off",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
+                    // Validated here, not via valid_values, so the retired
+                    // auto/always get their precise pointer to 'on'.
                     auto parsed = parsePrefixCacheTerminalStateMode(v);
                     if (!parsed)
                     {
                         throw std::invalid_argument(
                             "Invalid value for --prefix-cache-terminal-state: '" + v +
-                            "' (valid: off, auto, always)");
+                            "' (valid: on, off)");
                     }
                     c.prefix_cache.terminal_state = *parsed;
                 }),
