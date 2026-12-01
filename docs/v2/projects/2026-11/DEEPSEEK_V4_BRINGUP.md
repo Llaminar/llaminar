@@ -183,8 +183,9 @@ diagnostic and model parity panels.
 - **CPU-only economy.** Real-weight CPU decode is 0.45 tok/s, and CPU
   activations at 32K are 34.4 GB. Neither has been profiled.
 - **Future scope.** Prefix-cache bank archive and restore
-  (`ICacheAuxiliaryState`), DSpark, dense TP2, GPU vision tower,
-  multi-rank images and batched sequences. The GPU indexer selection is
+  (`ICacheAuxiliaryState`), DSpark, dense TP2 (design, geometry layer and
+  remaining plan in [Dense TP admission and design](#dense-tp-admission-and-design-2026-12-02)),
+  GPU vision tower, multi-rank images and batched sequences. The GPU indexer selection is
   single-threaded and re-decodes keys per head; profile it before tuning.
 - **Historical B/C IDs.** IDs from runs before the clamp correction are not
   an oracle.
@@ -234,6 +235,120 @@ continuation, base or shared role and not a pipeline stage);
 `V2_Integration_ExpertOnlyTierHeadGeometryAdmission` covers both models, a
 dense multi-rank continuation that must still fail, and auto/validation
 agreement.
+
+### Design: head-sharded dense TP
+
+Target: the vLLM `--tensor-parallel-size=2` deployment, generalized to
+rank-local dense TP over N homogeneous CUDA participants and node-local CPU
+TP over NUMA endpoints, reusing the Qwen35MoE LocalTP machinery (per-device
+symmetric graphs, graph-visible collectives, one TensorParallelConfig
+authority, per-participant arenas). Only the geometry layer below is
+implemented; the admission contract still rejects every multi-participant
+continuation.
+
+**Partition** (`DeepSeekV4TensorParallelGeometry`, implemented, not wired).
+wo_a reads H/G = 8 consecutive heads per group, so each participant owns a
+contiguous run of complete groups and exactly their heads, and its local
+attention output is already wo_a's local input. Groups split equally with the
+remainder on the earliest participants: N = 2 gives 32/32 heads, N = 3
+gives 24/24/16 (`TensorParallelConfig::equalSplit` would give 22/21/21 and
+cut a group), N = 4 gives 16 each, up to N = G = 8.
+
+| Operand | TP form | Interval of the original tensor |
+|---|---|---|
+| `attn_q_b` | column-parallel (output rows) | `[head_start*512, head_count*512)` |
+| `attn_sinks` | per head | `[head_start, head_count)` |
+| `attn_output_a` (grouped) | output rows by group | `[group_start*1024, group_count*1024)` |
+| `attn_output_b` | input-parallel + one TP sum of `ATTN_PROJ` | columns `[group_start*1024, group_count*1024)` |
+| `attn_q_a`, `attn_kv`, norms, compressors, indexer, HC mixers | replicated | full |
+
+State banks are replicated: every head of every participant reads the one
+shared 512-wide latent (K == V), so each participant keeps the full raw
+window ring, compressor state and compressed/indexer pools (3,514 B/token at
+release geometry, plus the fixed rings). This is the simplest correct choice;
+splitting the latent would need a collective inside every attention read.
+The lightning indexer is replicated: its per-block score sums 64 heads in one
+fixed FMA order, so a head-sharded indexer with a cross-participant reduction
+would change float order and can flip near-tie selections. Replication keeps
+selection bit-identical to single-device (exact top-k, lower id on ties).
+The exact economical alternative is vLLM's row split
+(`indexer_tp_shard_min_rows`): each participant scores all heads for a slice
+of query rows and an allgather publishes the selected ids (rows x 512 x 4 B).
+
+The participant arena BOM (`deepSeekV4ParticipantArenaExtensionBytes`) is the
+single-device declaration inventory with only `DSV4_Q`, `DSV4_ATTN` (rows x
+local heads x 512) and `DSV4_OA` (rows x local groups x 1024) sized to the
+participant; banks, indexer scratch and the widened trunk are paid in full
+by every participant. `V2_Integration_DeepSeekV4TensorParallelGeometry`
+proves it exact for N = 1..4.
+
+N is bounded by G. Beyond it a participant would own part of a group. Because
+wo_a and wo_b are both linear, that is representable with column-sliced wo_a
+inputs and overlapping wo_b columns under the same single TP sum, but it is
+not implemented; `partition()` rejects it explicitly.
+
+**Numerical contract.** The same as the existing Qwen dense TP paths: TP
+output is not byte-identical to single-device. Per-head work (q_b rows, head
+norm/RoPE, sparse attention with sinks, wo_a groups) is the same arithmetic
+per head, except that the q_b GEMM runs with a smaller N and may select a
+different kernel tiling. wo_b's K-sum is split into participant partials and
+combined by the graph-owned TP sum (`addWoAllreduce` ->
+`createTPAllreduceStage`: NCCL on rank-local CUDA, MPI on CPU), which is
+deterministic for a fixed topology across replays. The indexer and its
+selection are exact. Acceptance: tiny-model greedy tokens equal single-device
+or differ only at documented near-ties, stage cosine per layer >= 0.9999
+against single-device, and byte-identical replays of the same TP topology.
+
+**Remaining plan**, in dependency order:
+
+1. One TP assignment authority with DeepSeek-V4 query granularity H/G and
+   one replicated KV head, used wherever the continuation's
+   `TensorParallelConfig` is built: `InferenceRunnerFactory::applyLocalTPAssignment`
+   (`fromLocalTPContext` ignores granularity), `RankOrchestrator` (QFN branch
+   near the TP declaration), `MoEOverlayLocalCapacityPlanner`,
+   `RankMemoryPlanInputs`, `preservesModelShardOwnership` and
+   `TPPPValidator`, mirroring the QFN `TensorParallelAssignmentDeclaration`
+   path. Its intervals must equal `DeepSeekV4TensorParallelGeometry`.
+2. Schema sharding in `DeepSeekV4SchemaFactory::getWeightShardingConfig`:
+   `attn_q_b` column-parallel by heads (exact `.attn_q_b.weight` pattern; the
+   substring also matches `indexer.attn_q_b`, which stays replicated),
+   `attn_sinks` by heads, `attn_output_a` rows and `attn_output_b` columns by
+   proportional heads. Verify 1-D F32 sink slicing, native row/column slicing
+   (1024-column slices are block-aligned for every codebook) and the prepared
+   weight identity contracts.
+3. Graph: `DeepSeekV4Graph::buildAttentionGraph` uses the shard's heads in
+   `q_norm_rope`, `SparseAttention` and the sink binding, its groups in
+   `GroupedProjection`, local K for `wo_b`, then `addWoAllreduce`. The
+   indexer, compressor, banks and the frontier stage are unchanged.
+4. Arena: `getResolverConfig`/`applyDeepSeekV4BufferGeometry` and
+   `ActivationMemoryEstimator::declareSchemaStorage` take the shard;
+   extend `AdmittedRootsEqualTheActualGraphInventory` to N = 2, 3, 4.
+5. PMA weight BOM per participant (sharded q_b/sinks/wo_a/wo_b, replicated
+   rest) through the existing weight-shard geometry.
+6. MoE on the TP continuation: sqrt-softplus and hash routing (token ids),
+   `exp_probs_b` bias, clamped SwiGLU and the ungated shared expert on the
+   continuation's expert paths (GateUpOwnedDownColumns is the homogeneous
+   CUDA default; TensorSharded shared expert; Apportioned on CPU).
+   `InferenceRunnerFactory` overrides expert sharding modes only for
+   qwen35moe/qwen4exp and must include deepseek4. Run the clamp sweep for
+   those policies.
+7. Embedding and vocabulary head as in Qwen TP, with the HC trunk expansion
+   after the embedding collective and the HC terminal read before the
+   column-parallel head. The image bank is replicated per participant.
+8. Prefix cache: every participant holds identical replicated banks; decide
+   whether `DeepSeekV4AuxiliaryState` archives once and restores to all
+   participants or each participant archives its own copy.
+9. Admission: relax the contract to a homogeneous continuation of at most G
+   participants, let auto propose it, keep PP rejected.
+10. Gates: CPU TP N = 2 and 3 on a multi-NUMA host, CUDA TP2 on a two-GPU
+    host, captured replay with full/partial/zero live rows and request
+    reset, PerfStats proving one attention TP sum per layer per forward.
+
+**Hardware.** Each DGX Spark (GB10) has one GPU and one NUMA node, so neither
+rank-local CUDA TP2 nor CPU TP can run there; two Sparks would form a
+cross-rank (global) GPU domain, which is not the vLLM rank-local form. The
+CUDA TP2 cell needs the two-GPU (2x RTX 3090) Xeon host; CPU TP needs its two
+sockets.
 
 ## Model summary
 
