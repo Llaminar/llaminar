@@ -374,9 +374,11 @@ step 2 is their recheck.
 
 ## 7. Working rules
 
-- **One writer for these three documents.** Implementers send status and
-  decisions; they do not edit the files in passing. A step's owner updates §1
-  to §6 of this file in the change that lands the step.
+- **Who edits what.** The design and the decision log have one writer, the
+  reviewer; everyone else sends what should change. In this plan, the owner of
+  a step updates the state of that step and the affected rows of §1, §2, §3,
+  §5 and §6 in the change that lands it, and moves the pin. Changes to the
+  steps themselves go through the writer.
 - **Evidence is named.** Registration is not execution. A component test is
   not an end-to-end result. A result on one backend says nothing about
   another. What could not be run is reported as unqualified. A result names
