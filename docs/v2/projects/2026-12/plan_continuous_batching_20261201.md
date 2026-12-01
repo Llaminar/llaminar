@@ -119,7 +119,7 @@ Rules for every step:
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Flags landed at `8306177b5`; open: the defaults named in §1 and the pool consumer of `--prefix-cache-terminal-state` (moved to step 2) [reported] |
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
-| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: batch-inference-eval (PCAI), assigned by the operator. MoE and Qwen4exp: unassigned | H1 landed (hybrid, prefix cache off, on the pool) [reported]; H2, H3, M1, M2 open |
+| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: kernel and codec implementer (PCAI); H1 was landed by batch-inference-eval before it became reviewer. MoE and Qwen4exp: unassigned | H1 landed (hybrid, prefix cache off, on the pool) [reported]; H2, H3, M1, M2 open |
 | 5 | The pool on CUDA and ROCm | Drafted by the PCAI implementer; validated on hosts the operator provides | Not started |
 | 6 | More than one participant, rank and host | Unassigned | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Serving implementer (Mac) for HTTP custody; rest unassigned | Open |
@@ -128,6 +128,14 @@ Rules for every step:
 
 Owners are as the sessions reported them. "Unassigned" means nobody has been
 named.
+
+Implementation is reviewed and coordinated by batch-inference-eval (PCAI),
+which no longer implements (decision 40). A review covers only what an
+implementer has landed. The docs writer does not review implementation.
+
+Order on the PCAI lane, set by the coordinator [reported]: 3.1 → 3.1b → 3.2
+and 3.3 → 3.4 → M1 → H2 and H3 (after step 2 items 3, 4 and 6) → M2. Slice 3.5
+waits for the `qfn-megakernels` rebase (§4, "Merge order and rebases").
 
 Order: 1 → 2 → 3 on CPU. Step 5.0 starts now, in parallel, because it can
 still change the layout. Step 4 follows 2. Step 5.1 follows 5.0 and 2. Steps 6
