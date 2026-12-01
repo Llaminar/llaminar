@@ -139,6 +139,7 @@ public:
         std::optional<Qwen4ExpIntBinding> selected;
         Qwen4ExpImmutableWeightBinding sinks;
         Qwen4ExpFloatBinding output;
+        Qwen4ExpFloatBinding partial;             ///< Split-decode online-softmax partials [M, heads*chunks*(2+headDim)].
         std::optional<Qwen4ExpIntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
     };

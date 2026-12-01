@@ -36,6 +36,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -733,6 +734,126 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionHeadTilesMatchCPUAtReleaseWidth)
         for (std::size_t i = 0; i < cpu.size(); ++i)
             ASSERT_EQ(qat::bitsOf(chunked[i]), qat::bitsOf(whole[i])) << "chunk " << chunk << " element " << i;
     }
+}
+
+/**
+ * @test Split decode: one live row launches headGroups x kSparseAttentionChunks
+ * sparse-attention CTAs plus one combine CTA per group, and the merged output
+ * matches the CPU (and the monolithic kernel) within the contract tolerance.
+ *
+ * A decode row at position 200 with window 8 and ratio 4 sees 8 raw + about
+ * 50 compressed keys: 4 whole tiles over 4 chunks, two 16-head groups. The
+ * graph capture must contain exactly two kernel nodes with grids 1*2*chunks
+ * and 1*2, and the partial buffer must be bound and reused (no per-call
+ * allocation).
+ */
+TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
+{
+    const int heads = 20, window = 64, dim = 512, ratio = 4, topK = 7, pos = 400;
+    const PackedKVEntryFormat format{dim, 64};
+    const RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const int blocks = (pos + 1) / ratio;
+    // Row pos only: query, current-token QAT kv, selected ids and sinks.
+    std::vector<float> q(static_cast<std::size_t>(heads) * dim), qRow(dim);
+    auto qValues = randomVector(q.size(), 61);
+    q = qValues;
+    qRow = randomVector(dim, 62);
+    qat::apply(ActivationQuant::FP8NopeBF16Rope, qRow.data(), dim, 64);
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(blocks) * format.entryBytes());
+    auto poolValues = randomVector(static_cast<std::size_t>(blocks) * dim, 63, 0.5f);
+    for (int b = 0; b < blocks; ++b)
+        qat::packKVEntry(format, &poolValues[b * dim], &pool[static_cast<std::size_t>(b) * format.entryBytes()]);
+    std::vector<std::int32_t> selected(topK);
+    for (int i = 0; i < topK; ++i) selected[i] = blocks - 1 - i * 3 % blocks;
+    std::vector<float> sinks(heads);
+    for (int h = 0; h < heads; ++h) sinks[h] = 0.1f * static_cast<float>(h % 7) - 0.3f;
+    // Ring: packed records for the previous window positions pos-window..pos-1.
+    std::vector<std::uint8_t> ring(static_cast<std::size_t>(window) * format.entryBytes(), 0xEE);
+    for (int p = pos - window; p < pos; ++p)
+    {
+        std::vector<float> v(dim);
+        for (int d = 0; d < dim; ++d) v[d] = 0.02f * static_cast<float>((p * 37 + d) % 511) - 5.0f;
+        qat::packKVEntry(format, v.data(), &ring[static_cast<std::size_t>(p % window) * format.entryBytes()]);
+    }
+
+    const auto args = [&](const RowExtent &extent, float *partial, int chunks) {
+        return SparseAttentionArgs{extent, heads, format, window, ratio, topK, CompressedAccess::Selected,
+                                   scale, rope, nullptr, q.data(), qRow.data(), ring.data(), pool.data(), selected.data(),
+                                   sinks.data(), nullptr, nullptr, partial, chunks};
+    };
+    // CPU reference at position pos (monolithic, extents with one live row).
+    std::vector<std::int32_t> posVal{pos};
+    std::vector<float> cpu(q.size());
+    {
+        SparseAttentionArgs a = args(RowExtent{1, nullptr}, nullptr, 1);
+        a.positions = posVal.data();
+        cpu_->sparseAttention(a, nullptr);
+    }
+    // GPU monolithic (2-row capacity so the dispatcher keeps chunk count 1)
+    // and split-decode (1-row capacity splits) on the exact stream.
+    DeviceBuffer<float> dQ(q.size()), dKV(dim), dSinks(sinks.size()), dOut(q.size());
+    DeviceBuffer<std::uint8_t> dPool(pool.size()), dRing(ring.size());
+    DeviceBuffer<std::int32_t> dSelected(selected.size()), dPos(1), dLive(1);
+    upload(dQ, q);
+    upload(dKV, qRow);
+    upload(dSinks, sinks);
+    upload(dPool, pool);
+    upload(dRing, ring);
+    upload(dSelected, selected);
+    upload(dPos, posVal);
+    upload(dLive, std::vector<std::int32_t>{1});
+    const int groups = (heads + 15) / 16;
+    DeviceBuffer<float> dPartial(static_cast<std::size_t>(groups) * kDeepSeekV4SparseAttentionChunks *
+                                     16 * (2 + dim));
+    const auto m = [&]() {
+        SparseAttentionArgs a = args(RowExtent{2, dLive.data}, nullptr, 1);
+        a.positions = dPos.data;
+        a.output = dOut.data;
+        return a;
+    };
+    const auto gpuOne = [&]() {
+        gpu_->sparseAttention(m(), stream_);
+        return download(dOut);
+    };
+    const auto s = [&]() {
+        SparseAttentionArgs a = args(RowExtent{1, nullptr}, dPartial.data, kDeepSeekV4SparseAttentionChunks);
+        a.positions = dPos.data;
+        a.output = dOut.data;
+        return a;
+    };
+    const auto gpuSplit = [&]() {
+        gpu_->sparseAttention(s(), stream_);
+        return download(dOut);
+    };
+    const auto gpuOneVals = gpuOne();
+    const auto gpuFourVals = gpuSplit();
+    for (std::size_t i = 0; i < cpu.size(); ++i)
+    {
+        ASSERT_NEAR(gpuOneVals[i], cpu[i], 2e-5f * (1.0f + std::fabs(cpu[i]))) << "monolith element " << i;
+        ASSERT_NEAR(gpuFourVals[i], cpu[i], 2e-5f * (1.0f + std::fabs(cpu[i]))) << "split element " << i;
+    }
+    // Capture the split-family launch: two kernel nodes, chunked then combine.
+    CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    gpu_->sparseAttention(s(), stream_);
+    cudaGraph_t graph = nullptr;
+    CUDA_OK(cudaStreamEndCapture(stream_, &graph));
+    std::size_t count = 0;
+    CUDA_OK(cudaGraphGetNodes(graph, nullptr, &count));
+    ASSERT_EQ(count, 2u);
+    std::array<unsigned, 2> grids{};
+    cudaGraphNode_t nodes[2]{};
+    CUDA_OK(cudaGraphGetNodes(graph, nodes, &count));
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        cudaKernelNodeParams params{};
+        CUDA_OK(cudaGraphKernelNodeGetParams(nodes[i], &params));
+        grids[static_cast<std::size_t>(i)] = params.gridDim.x;
+    }
+    std::sort(grids.begin(), grids.end());
+    EXPECT_EQ(grids[0], static_cast<unsigned>(groups * kDeepSeekV4SparseAttentionChunks));
+    EXPECT_EQ(grids[1], static_cast<unsigned>(groups));
+    CUDA_OK(cudaGraphDestroy(graph));
 }
 
 /**

@@ -418,6 +418,16 @@ struct SparseAttentionArgs
     const float *sinks = nullptr;            ///< [heads] attention sink logits.
     float *output = nullptr;                 ///< [rows, heads, headDim] de-rotated output.
     /**
+     * Split-decode online-softmax partials
+     * [rows, groups, keyChunks, 16, 2 + headDim]: per chunk and head the
+     * max m, running denom l, then the 16 x headDim output accumulator (the
+     * 16-thread head fragment of a CTA stores m[head], l[head] once and the
+     * o rows of its two heads at [32 + head * headDim]). Consecutive chunks
+     * are contiguous; the combine kernel merges them in ascending order.
+     */
+    float *partial = nullptr;                ///< Split scratch; required when keyChunks > 1.
+    int keyChunks = 1;                       ///< Online-softmax chunks; 1 keeps the monolithic arithmetic.
+    /**
      * Vision: chunk token ids and sentinel ids. Rows inside an image span see
      * raw keys [pos - max(window - 1, left), pos + right] (the whole span,
      * both directions); null tokens keep the causal window.
@@ -425,6 +435,16 @@ struct SparseAttentionArgs
     const std::int32_t *tokens = nullptr;
     ImageSentinelIds imageIds;
 };
+
+/**
+ * @brief Online-softmax key chunks of the split decode sparse attention.
+ * @details A decode row launches head-groups x chunks CTAs (4 groups x 4
+ * chunks = 16 on a 64-head model) instead of 4, so the latency-bound key
+ * loop runs on more SMs; chunk partials are merged by the combine kernel
+ * in ascending chunk order. Prefill (rows > 1) keeps chunk count 1 and the
+ * monolithic arithmetic. The value is admitted into the arena BOM.
+ */
+inline constexpr int kDeepSeekV4SparseAttentionChunks = 4;
 
 /** @brief Storage format of a grouped projection weight. */
 enum class WeightFormat : std::uint8_t

@@ -814,8 +814,12 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
 __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentionArgs a)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int r = static_cast<int>(blockIdx.x) / groups;
-    const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
+    const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
+    const int cg = static_cast<int>(blockIdx.x) / chunks;
+    const int chunkIndex = static_cast<int>(blockIdx.x) % chunks;
+    const int r = cg / groups;
+    const int group = cg % groups;
+    const int h0 = group * kAttentionHeadTile;
     const int live = liveRows(a.extent);
     if (r >= live) return;
     const int dim = a.format.headDim;
@@ -870,16 +874,28 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
     // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
     const int si = static_cast<int>(threadIdx.x) / kAttentionKeyTile;
     const int sj = static_cast<int>(threadIdx.x) % kAttentionKeyTile;
-    float m = h0 + si < a.heads ? a.sinks[h0 + si] : 0.0f;
-    float l = 1.0f;
+    // Only the first chunk seeds the sink max (m = sinks, l = 1); later
+    // chunks start from the empty state so the merged denominator counts the
+    // sink exactly once. The monolithic path is chunk 0 only and unchanged.
+    const bool seedSink = chunkIndex == 0;
+    float m = h0 + si < a.heads ? (seedSink ? a.sinks[h0 + si] : -FLT_MAX) : 0.0f;
+    float l = seedSink ? 1.0f : 0.0f;
     float o[kAttentionSliceDims / 8][4];
 #pragma unroll
     for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
 
-    for (int k0 = 0; k0 < total; k0 += kAttentionKeyTile)
+    // Split decode: each CTA owns a contiguous aligned tile range of this
+    // row's keys. Chunk order is fixed (ascending) so the combine is
+    // deterministic; a chunk that would be empty still launches and merges.
+    const int tileCount = (total + kAttentionKeyTile - 1) / kAttentionKeyTile;
+    const int perChunk = (tileCount + chunks - 1) / chunks;
+    const int firstTile = chunkIndex * perChunk;
+    const int lastTile = std::min(tileCount, firstTile + perChunk);
+    for (int tile = firstTile; tile < lastTile; ++tile)
     {
+        const int k0 = tile * kAttentionKeyTile;
         // Key source of tile key (lane % 16): 0 none, 1 chunk FP32, 2 packed record.
         int kind = 0;
         const void *source = nullptr;
@@ -1019,6 +1035,42 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
     __syncthreads();
+    if (a.keyChunks > 1)
+    {
+        // Split decode: publish this chunk's online-softmax partials. The 16
+        // threads of a head agree on (m, l); one writes them and every slice
+        // thread stores its two head rows of the o accumulator. Region =
+        // [m:16][l:16][o: 16 heads x headDim] of chunk c in ascending order.
+        if (a.partial)
+        {
+            const int regionSize = kAttentionHeadTile * (2 + dim);
+            float *chunkBase = a.partial +
+                (static_cast<std::size_t>((r * groups + group) * chunks + chunkIndex)) * regionSize;
+            if (sj == 0)
+            {
+                chunkBase[si] = m;
+                chunkBase[kAttentionHeadTile + si] = l;
+            }
+            if (sliceActive)
+            {
+                for (int half = 0; half < 2; ++half)
+                {
+                    const int local = g + 8 * half;
+                    if (h0 + local >= a.heads) continue;
+                    float *headPartial = chunkBase + 2 * kAttentionHeadTile + local * dim;
+#pragma unroll
+                    for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+                    {
+                        const int d = slice0 + nt * 8 + 2 * t;
+                        if (d >= dim) continue;
+                        headPartial[d] = o[nt][2 * half];
+                        headPartial[d + 1] = o[nt][2 * half + 1];
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (!sliceActive) return;
     // Normalize, de-rotate the rope pairs (each thread holds both channels of
     // a pair: columns 2t and 2t + 1 of a fragment) and store.
@@ -1044,6 +1096,79 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
             }
             *reinterpret_cast<float2 *>(out + d) = y;
         }
+    }
+}
+
+/**
+ * @brief Merge split-decode online-softmax partials and finish attention.
+ * @details One CTA per (row, 16-head group). Threads cover (head, dim) via
+ * head = tid / 16 and a contiguous 16-aligned dim tile. The chunk max is
+ * folded in ascending chunk order, each chunk's o accumulator is rescaled by
+ * exp(m_c - mMax) and summed in the same order, the denominator is the
+ * identical sum of the chunk l values, and the normalized, de-rotated output
+ * is written exactly as the monolithic epilogue. The arithmetic differs only
+ * by the two-phase max/merge, within the documented CPU tolerance; replays
+ * are deterministic because the chunk order is fixed.
+ */
+__global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseAttentionArgs a)
+{
+    const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    const int r = static_cast<int>(blockIdx.x) / groups;
+    const int group = static_cast<int>(blockIdx.x) % groups;
+    const int live = liveRows(a.extent);
+    if (r >= live || !a.partial || a.keyChunks < 1) return;
+    const int dim = a.format.headDim;
+    const int nope = dim - a.rope.ropeDim;
+    const int chunks = a.keyChunks;
+    const int regionSize = kAttentionHeadTile * (2 + dim);
+    const float *base = a.partial + static_cast<std::size_t>((r * groups + group) * chunks) * regionSize;
+    const int si = static_cast<int>(threadIdx.x) / kAttentionHeadTile;
+    const int dg = static_cast<int>(threadIdx.x) % kAttentionHeadTile;
+    if (si >= kAttentionHeadTile) return; // 16 * 16 threads exactly
+    const int cols = (dim + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    const int first = dg * cols;
+    const int last = std::min(dim, first + cols);
+    float mMax = -FLT_MAX;
+    for (int c = 0; c < chunks; ++c)
+        mMax = fmaxf(mMax, base[static_cast<std::size_t>(c) * regionSize + si]);
+    float e[kAttentionHeadTile];
+    for (int c = 0; c < chunks; ++c)
+        e[c] = expf(base[static_cast<std::size_t>(c) * regionSize + si] - mMax);
+    float denom = 0.0f;
+    for (int c = 0; c < chunks; ++c)
+        denom += base[static_cast<std::size_t>(c) * regionSize + kAttentionHeadTile + si] * e[c];
+    const int h = group * kAttentionHeadTile + si;
+    if (h >= a.heads) return;
+    const int pos = contiguousStart(a.positions, r) + r;
+    float *out = a.output + (static_cast<std::size_t>(r) * a.heads + h) * dim;
+    int d = first;
+    for (; d + 1 < last; d += 2)
+    {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int c = 0; c < chunks; ++c)
+        {
+            const float *oc = base + static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim;
+            acc0 += oc[d] * e[c];
+            acc1 += oc[d + 1] * e[c];
+        }
+        float x0 = acc0 / denom, x1 = acc1 / denom;
+        if (d >= nope)
+        {
+            const float angle = static_cast<float>(pos) * math::ropeFrequency(a.rope, (d - nope) / 2);
+            const float c = cosf(angle), s = -sinf(angle);
+            const float y0 = x0 * c - x1 * s;
+            const float y1 = x0 * s + x1 * c;
+            x0 = y0;
+            x1 = y1;
+        }
+        reinterpret_cast<float2 *>(out + d)[0] = make_float2(x0, x1);
+    }
+    if (d < last)
+    {
+        float acc = 0.0f;
+        for (int c = 0; c < chunks; ++c)
+            acc += base[static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim + d] * e[c];
+        out[d] = acc / denom;
     }
 }
 
@@ -1331,6 +1456,23 @@ public:
         require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0), "compressed access requires a pool");
         require(a.heads > 0 && a.format.headDim % 2 == 0, "sparseAttention head geometry");
         const std::size_t headGroups = static_cast<std::size_t>((a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile);
+        // A decode graph (one captured row) is latency-bound on the key loop
+        // with one CTA per head group; split its keys across kAttentionChunks
+        // CTAs and merge the online-softmax partials. Prefill keeps the
+        // monolithic arithmetic exactly as validated.
+        if (a.extent.rows == 1 && kDeepSeekV4SparseAttentionChunks > 1)
+        {
+            require(a.partial, "sparseAttention split decode requires the admitted partial buffer");
+            SparseAttentionArgs args = a;
+            args.keyChunks = kDeepSeekV4SparseAttentionChunks;
+            sparseAttentionKernel<<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
+                                    explicitStream(stream)>>>(args);
+            checkLaunch("sparseAttention");
+            sparseAttentionCombineKernel<<<grid(a.extent.rows * headGroups, 1), kThreads, 0,
+                                          explicitStream(stream)>>>(args);
+            checkLaunch("sparseAttentionCombine");
+            return;
+        }
         sparseAttentionKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * headGroups, 1), kThreads, 0,
                                 explicitStream(stream)>>>(a);
         checkLaunch("sparseAttention");

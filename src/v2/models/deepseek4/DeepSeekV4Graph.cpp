@@ -395,7 +395,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         .operation = Stage::SparseAttention{m.heads(), layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            imageTokens(rows, device), imageSentinelIds()}}),
+            f32(BufferId::DSV4_ATTN_PARTIAL), imageTokens(rows, device), imageSentinelIds()}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.
