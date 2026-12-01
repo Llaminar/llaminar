@@ -1,0 +1,1667 @@
+/**
+ * @file Test__ContinuousBatchingCPU.cpp
+ * @brief Real-model continuous batching on a CPU runner.
+ *
+ * Proves the serving session's core contract against actual model execution:
+ * requests share forward steps, a new request enters a slot while others keep
+ * decoding (A continues, B finishes, C enters), and every request's tokens are
+ * identical to running it alone — greedy and seeded stochastic alike, including
+ * a prompt that streams in over several chunks and a cancellation.
+ *
+ * Requires LLAMINAR_CB_TEST_MODEL (a dense GGUF without MTP heads). The
+ * hybrid and routed-expert fixtures use LLAMINAR_CB_HYBRID_TEST_MODEL and
+ * LLAMINAR_CB_MOE_TEST_MODEL.
+ */
+
+#include <gtest/gtest.h>
+
+#include "backends/BackendManager.h"
+#include "execution/config/ServingCapacity.h"
+#include "execution/runner/IOrchestrationRunner.h"
+#include "utils/PerfStatsCollector.h"
+#include "utils/PrefillGraphBucketDefaults.h"
+#include "utils/ServingStepTrace.h"
+#include "utils/TestOrchestrationHelper.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <unistd.h>
+#include <algorithm>
+#include <map>
+#include <set>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <vector>
+
+namespace llaminar2::test
+{
+    namespace
+    {
+        constexpr int kCapacity = 4;
+
+        std::vector<int32_t> promptTokens(int length, int salt)
+        {
+            std::vector<int32_t> tokens;
+            tokens.reserve(static_cast<std::size_t>(length));
+            std::uint32_t state = 2166136261u ^ static_cast<std::uint32_t>(salt);
+            for (int i = 0; i < length; ++i)
+            {
+                state = state * 16777619u + 977u;
+                tokens.push_back(static_cast<int32_t>(100 + state % 30000u));
+            }
+            return tokens;
+        }
+
+        ServingBatchRequest makeRequest(std::uint64_t id, int prompt_length, int max_new,
+                                        float temperature, unsigned int seed, int salt = -1)
+        {
+            ServingBatchRequest request;
+            request.id = id;
+            request.prompt = promptTokens(prompt_length,
+                                          salt < 0 ? static_cast<int>(id) : salt);
+            request.max_new_tokens = max_new;
+            request.sampling.temperature = temperature;
+            request.sampling.top_k = temperature == 0.0f ? 1 : 40;
+            request.sampling.top_p = temperature == 0.0f ? 1.0f : 0.95f;
+            request.sampling.seed = seed;
+            return request;
+        }
+
+        struct Outcome
+        {
+            std::vector<int32_t> tokens;
+            ServingFinishReason finish = ServingFinishReason::None;
+            int finished_at_step = -1;
+            int first_token_step = -1;
+            int cached_prompt_tokens = 0;
+            std::vector<std::uint64_t> logit_digests;
+            int prefix_matched_blocks = 0;
+            bool pooled_hit = false;
+            std::string pooled_source_tier;
+        };
+
+        class ContinuousBatchingCPU : public ::testing::Test
+        {
+        protected:
+            virtual bool prefixCache() const { return false; }
+            /** Canonical fixture model under the project root. */
+            virtual std::string defaultModel() const { return "models/qwen2.5-0.5b-instruct-q4_0.gguf"; }
+            virtual const char *modelOverrideVariable() const { return "LLAMINAR_CB_TEST_MODEL"; }
+            virtual void adjust(OrchestrationConfig &) const {}
+
+            void SetUp() override
+            {
+                // The V2_Models fixture provides the canonical model under the
+                // project root (the test's working directory); the variable
+                // only overrides it. A missing model fails: never a skip.
+                const char *override_model = std::getenv(modelOverrideVariable());
+                const std::string model = override_model && *override_model
+                                              ? std::string(override_model)
+                                              : defaultModel();
+                ASSERT_TRUE(std::filesystem::exists(model)) << "continuous-batching test model missing: " << model;
+                if (!hasCPUBackend())
+                    initCPUBackend(0);
+                OrchestrationConfig config =
+                    TestOrchestrationHelper::buildSimpleConfig(model, DeviceId::cpu(), 1024);
+                config.batch_size = kCapacity;
+                config.deterministic = false;
+                config.prefix_cache.enabled = prefixCache();
+                adjust(config);
+                if (prefixCache())
+                {
+                    // Hermetic tiers: the default disk tier persists across
+                    // processes, which would make a "cold" request warm.
+                    char dir[] = "/tmp/llaminar-cb-prefix-XXXXXX";
+                    ASSERT_NE(::mkdtemp(dir), nullptr);
+                    config.prefix_cache.disk_dir = dir;
+                }
+                runner_ = TestOrchestrationHelper::create(config);
+                ASSERT_NE(runner_, nullptr);
+                ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
+                ASSERT_GE(runner_->servingBatchCapacity(), kCapacity)
+                    << "runner does not serve continuous batches";
+            }
+
+            /** Run requests through the session; `entries[step]` submits at that step. */
+            std::map<std::uint64_t, Outcome> run(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries,
+                const std::map<int, std::uint64_t> &cancels = {}, int capacity = kCapacity)
+            {
+                std::map<std::uint64_t, Outcome> outcomes;
+                EXPECT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
+                for (int step = 0; step < 400; ++step)
+                {
+                    if (auto it = entries.find(step); it != entries.end())
+                        for (const auto &request : it->second)
+                            EXPECT_TRUE(runner_->submitServingRequest(request));
+                    if (auto it = cancels.find(step); it != cancels.end())
+                        runner_->cancelServingRequest(it->second);
+                    std::uint64_t committed = 0;
+                    for (const auto &event : runner_->stepServingBatch())
+                    {
+                        committed += event.tokens.size();
+                        Outcome &outcome = outcomes[event.id];
+                        if (!event.tokens.empty() && outcome.first_token_step < 0)
+                            outcome.first_token_step = step;
+                        outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                        outcome.cached_prompt_tokens = std::max(outcome.cached_prompt_tokens,
+                                                                event.cached_prompt_tokens);
+                        outcome.prefix_matched_blocks =
+                            std::max(outcome.prefix_matched_blocks, event.prefix_matched_blocks);
+                        outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                        if (outcome.pooled_source_tier.empty())
+                            outcome.pooled_source_tier = event.pooled_source_tier;
+                        outcome.logit_digests.insert(outcome.logit_digests.end(),
+                                                     event.logit_digests.begin(), event.logit_digests.end());
+                        if (event.finished())
+                        {
+                            EXPECT_EQ(outcome.finish, ServingFinishReason::None) << "finished twice";
+                            EXPECT_TRUE(event.error.empty()) << event.error;
+                            outcome.finish = event.finish;
+                            outcome.finished_at_step = step;
+                        }
+                    }
+                    // As ServingBatchDriver::loop: residency maintenance runs
+                    // once per complete step that committed tokens.
+                    if (drive_moe_maintenance_ && committed > 0)
+                        EXPECT_TRUE(runner_->maybeApplyMoERebalance(committed)) << runner_->lastError();
+                    bool more_entries = false;
+                    for (const auto &[at, _] : entries)
+                        more_entries = more_entries || at > step;
+                    if (runner_->servingBatchIdle() && !more_entries)
+                        break;
+                }
+                runner_->endServingBatch();
+                return outcomes;
+            }
+
+            /** Tokens of @p request generated alone. */
+            Outcome solo(const ServingBatchRequest &request)
+            {
+                return run({{0, {request}}}).at(request.id);
+            }
+
+            std::unique_ptr<IOrchestrationRunner> runner_;
+            /** Call maybeApplyMoERebalance after each committing step, as the HTTP driver does. */
+            bool drive_moe_maintenance_ = false;
+        };
+
+        /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
+         * admits a pool bounded by the prefix-cache RAM budget, a finished
+         * request's prefix is retained, and a later request with the SAME
+         * prompt content is restored — the event carries pooled_hit + the
+         * restored-row count and the storage tier. The packed pool follows
+         * from serving facts alone: this harness drives serving rows
+         * directly, so it declares serve mode. */
+        class PooledCPUBatching : public ContinuousBatchingCPU
+        {
+        protected:
+            // Prefix reuse on the pool follows --prefix-cache; the base then
+            // installs a hermetic disk directory.
+            bool prefixCache() const override { return true; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.serve_mode = true;
+                config.kv_cache_precision = "fp32";
+                // Explicit serving geometry: 8-token pages (the prefix-cache
+                // block) and 64-token prefill chunks keep these boundary cases
+                // at several pages per chunk.
+                config.prefix_cache.block_size = 8;
+                config.prefill_max_bucket_size = 64;
+                // The RAM budget bounds the whole packed pool. Do not increase
+                // it to make a particular topology fit; the planner must cover
+                // the packed whole-layer BOM.
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+                // Tiered storage adds the disk tier on CPU; its directory is
+                // the hermetic prefix directory set by the base fixture.
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+                config.prefix_cache.disk_budget_bytes = 64ull * 1024ull * 1024ull;
+            }
+        };
+
+        TEST_F(PooledCPUBatching, PooledServingMissThenSamePrefixHitFromRetainedBacking)
+        {
+            // Request A: prefill 64 rows, 6 decode steps, then retire. Its
+            // retirement keeps the prompt prefix as retained pool backing.
+            const auto first = makeRequest(1, 64, 6, 0.0f, 42, 7);
+            // Request B: the SAME prompt content (same retention/key identity
+            // policy), submitted AFTER A retired; the pooled restore must
+            // hit the stored prefix.
+            const auto second = makeRequest(2, 64, 6, 0.0f, 42, 7);
+            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+            ASSERT_TRUE(runner_->submitServingRequest(first));
+            std::map<std::uint64_t, Outcome> outcomes;
+            bool second_submitted = false;
+            // A retired prefix is store-resident only after A retires; B is
+            // submitted at step 60 (the fixture retires a 6-step request at
+            // most ~10 steps), so B sees the pooled store as a HIT.
+            for (int step = 0; step < 400; ++step)
+            {
+                if (step == 60 && !second_submitted)
+                {
+                    // The first request has retired by now (6 decode steps at
+                    // most with this fixture); its prefix is store-resident.
+                    ASSERT_TRUE(runner_->submitServingRequest(second));
+                    second_submitted = true;
+                }
+                for (const auto &event : runner_->stepServingBatch())
+                {
+                    Outcome &outcome = outcomes[event.id];
+                    if (!event.tokens.empty() && outcome.first_token_step < 0)
+                        outcome.first_token_step = step;
+                    outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                    outcome.cached_prompt_tokens = std::max(outcome.cached_prompt_tokens,
+                                                            event.cached_prompt_tokens);
+                    outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                    if (outcome.pooled_source_tier.empty())
+                        outcome.pooled_source_tier = event.pooled_source_tier;
+                    if (event.finished())
+                    {
+                        EXPECT_TRUE(event.error.empty()) << event.error;
+                        outcome.finish = event.finish;
+                        outcome.finished_at_step = step;
+                    }
+                }
+                if (outcomes.count(1) &&
+                    outcomes[1].finish != ServingFinishReason::None &&
+                    second_submitted && runner_->servingBatchIdle())
+                    break;
+            }
+            runner_->endServingBatch();
+            ASSERT_TRUE(outcomes.count(1));
+            ASSERT_TRUE(outcomes.count(2));
+            EXPECT_FALSE(outcomes[1].pooled_hit);
+            EXPECT_EQ(outcomes[1].cached_prompt_tokens, 0);
+            EXPECT_EQ(outcomes[1].pooled_source_tier, "-") << "a miss names no source tier";
+            EXPECT_TRUE(outcomes[2].pooled_hit);
+            EXPECT_EQ(outcomes[2].cached_prompt_tokens, 63)
+                << "the full 64-row prompt hit restores 63 rows (the terminal "
+                   "prompt row is recomputed — never a duplicated token)";
+            // With RAM headroom the retired prefix stays as retained pool
+            // backing; it reaches disk only under RAM pressure.
+            EXPECT_EQ(outcomes[2].pooled_source_tier, "ram");
+            EXPECT_FALSE(outcomes[2].tokens.empty());
+            EXPECT_EQ(outcomes[2].finish, outcomes[1].finish);
+            EXPECT_EQ(outcomes[2].tokens, outcomes[1].tokens);
+        }
+
+        /** @brief A pool holding about one full-context request, so a few idle prefixes fill it. */
+        class PooledCPUBatchingTightPool : public PooledCPUBatching
+        {
+        protected:
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatching::adjust(config);
+                // 28 MiB of FP32 pages is about 140 frames of 8 tokens at this
+                // geometry: just over one 1024-token request.
+                config.prefix_cache.ram_budget_bytes = 28ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+            }
+        };
+
+        /** @brief Sum of one PerfStats counter of @p category since the last reset. */
+        double perfCounter(const char *category, const char *name)
+        {
+            double total = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({category}))
+                if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
+                    total += record.value;
+            return total;
+        }
+
+        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
+        double prefixKVCounter(const char *name) { return perfCounter("prefix_kv", name); }
+
+        /**
+         * The pool's completion plan admits requests whose peaks together
+         * exceed the pool, because it overcommits only future growth: three
+         * requests of 200 prompt plus 200 output rows (51 pages each, 153 in
+         * all) start at once in a 148-page pool. The plan holds rows when
+         * lockstep growth would leave no completion order, so no step ever
+         * meets a shortfall, no request fails, and every request's tokens
+         * equal its solo run.
+         */
+        TEST_F(PooledCPUBatchingTightPool, AdmitsOvercommittedPeaksAndFinishesEveryRequest)
+        {
+            const std::vector<ServingBatchRequest> requests{
+                makeRequest(11, 200, 200, 0.0f, 42, 31),
+                makeRequest(12, 200, 200, 0.0f, 42, 32),
+                makeRequest(13, 200, 200, 0.0f, 42, 33),
+            };
+            std::map<std::uint64_t, Outcome> alone;
+            for (const auto &request : requests)
+                alone[request.id] = solo(request);
+            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv,serving", 1);
+            PerfStatsCollector::reset();
+            const auto together = run({{0, requests}});
+            for (const auto &request : requests)
+            {
+                ASSERT_TRUE(together.count(request.id));
+                const auto &outcome = together.at(request.id);
+                EXPECT_EQ(outcome.finish, ServingFinishReason::Length) << "request " << request.id;
+                EXPECT_EQ(outcome.tokens.size(), 200u) << "request " << request.id;
+                EXPECT_EQ(outcome.tokens, alone.at(request.id).tokens) << "request " << request.id;
+            }
+            EXPECT_EQ(perfCounter("serving", "pool_admission_waits"), 0.0)
+                << "all three are admitted at once: the plan overcommits growth";
+            EXPECT_EQ(perfCounter("serving", "pool_admission_refusals"), 0.0);
+            EXPECT_EQ(perfCounter("serving", "pool_step_refusals"), 0.0);
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            EXPECT_GT(prefixKVCounter("pooled_plan_held_rows"), 0.0)
+                << "153 pages of peaks in 148 cannot all grow in lockstep";
+            unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            unsetenv("LLAMINAR_PERF_STATS_FILTER");
+            PerfStatsCollector::reset();
+        }
+
+        /**
+         * Idle retained prefixes yield their frames to running work on the real
+         * model. Two retired 480-token prompts hold most of a pool sized for
+         * about one full-context request; the next request's prefill needs
+         * more frames than are free, so the oldest idle prefix goes to disk
+         * before the step runs. That prefix later returns as a disk hit,
+         * whose restore again needs frames that idle state gives back, and its
+         * tokens equal the cold run.
+         */
+        TEST_F(PooledCPUBatchingTightPool, IdlePrefixesYieldFramesToRunningRequests)
+        {
+            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv", 1);
+            PerfStatsCollector::reset();
+            // One serving session holds the pool and its retained prefixes
+            // across requests, as the server does. Each request is submitted
+            // after the previous one retired.
+            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+            struct EndSession
+            {
+                IOrchestrationRunner *runner;
+                ~EndSession() { runner->endServingBatch(); }
+            } end_session{runner_.get()};
+            const auto serve = [&](const ServingBatchRequest &request) {
+                Outcome outcome;
+                EXPECT_TRUE(runner_->submitServingRequest(request));
+                for (int step = 0; step < 400 && outcome.finish == ServingFinishReason::None; ++step)
+                    for (const auto &event : runner_->stepServingBatch())
+                    {
+                        if (event.id != request.id) continue;
+                        outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                        outcome.cached_prompt_tokens =
+                            std::max(outcome.cached_prompt_tokens, event.cached_prompt_tokens);
+                        outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                        if (outcome.pooled_source_tier.empty())
+                            outcome.pooled_source_tier = event.pooled_source_tier;
+                        if (event.finished())
+                        {
+                            EXPECT_TRUE(event.error.empty()) << "request " << request.id << ": " << event.error;
+                            outcome.finish = event.finish;
+                        }
+                    }
+                EXPECT_TRUE(runner_->servingBatchIdle());
+                return outcome;
+            };
+            const auto oldest = makeRequest(1, 480, 4, 0.0f, 42, 11);
+            const auto cold = serve(oldest);
+            ASSERT_EQ(cold.finish, ServingFinishReason::Length);
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_records"), 0.0);
+            // Two more distinct prompts: the second one's prefill cannot fit
+            // beside two idle prefixes.
+            for (std::uint64_t id : {2u, 3u})
+            {
+                const auto filler = serve(makeRequest(id, 480, 4, 0.0f, 42, 20 + static_cast<int>(id)));
+                EXPECT_EQ(filler.finish, ServingFinishReason::Length) << "request " << id;
+                EXPECT_FALSE(filler.pooled_hit);
+            }
+            EXPECT_GT(prefixKVCounter("pooled_reclaim_frames_demoted"), 0.0)
+                << "a running prefill took frames from idle state";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_frames_dropped"), 0.0)
+                << "with a disk tier idle backing is written, never dropped";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            const double demoted_before_hit = prefixKVCounter("pooled_reclaim_frames_demoted");
+
+            auto again = oldest;
+            again.id = 4;
+            const auto warm = serve(again);
+            EXPECT_TRUE(warm.pooled_hit);
+            EXPECT_EQ(warm.pooled_source_tier, "disk") << "the oldest prefix was the reclaim victim";
+            EXPECT_EQ(warm.cached_prompt_tokens, 479);
+            EXPECT_EQ(warm.finish, cold.finish);
+            EXPECT_EQ(warm.tokens, cold.tokens);
+            EXPECT_GT(prefixKVCounter("pooled_reclaim_frames_demoted"), demoted_before_hit)
+                << "the disk restore also took frames from idle state";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            unsetenv("LLAMINAR_PERF_STATS_FILTER");
+            PerfStatsCollector::reset();
+        }
+
+        /**
+         * @brief Capture authentic terminal-prefill output and the input intervals seen by the worker.
+         *
+         * This diagnostic owns byte copies in the test, not in the serving
+         * implementation. Slot reuse explicitly rebinds the active request.
+         */
+        class PackedBoundaryRecorder final : public IServingTraceRecorder
+        {
+        public:
+            struct Request
+            {
+                std::size_t prompt_tokens = 0;
+                std::size_t restored = 0;
+                std::size_t consumed = 0;
+                std::vector<std::pair<std::size_t, std::size_t>> prompt_forwards;
+                std::vector<float> first_logits;
+            };
+
+            /** @copydoc IServingTraceRecorder::admitted */
+            void admitted(const ServingBatchRequest &request, int slot, int restored) override
+            {
+                ASSERT_GE(restored, 0);
+                ASSERT_LT(static_cast<std::size_t>(restored), request.prompt.size());
+                slots_[slot] = request.id;
+                auto &data = requests[request.id];
+                data.prompt_tokens = request.prompt.size();
+                data.restored = static_cast<std::size_t>(restored);
+                data.consumed = data.restored;
+            }
+
+            /** @copydoc IServingTraceRecorder::forwarded */
+            void forwarded(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows,
+                const std::vector<const float *> &logits, int vocab) override
+            {
+                ASSERT_EQ(slots.size(), rows.size());
+                ASSERT_EQ(slots.size(), logits.size());
+                for (std::size_t row = 0; row < rows.size(); ++row)
+                {
+                    auto &data = requests.at(slots_.at(slots[row]));
+                    if (data.consumed >= data.prompt_tokens) continue;
+                    data.prompt_forwards.emplace_back(data.consumed, rows[row].size());
+                    data.consumed += rows[row].size();
+                    ASSERT_LE(data.consumed, data.prompt_tokens);
+                    if (data.consumed == data.prompt_tokens)
+                    {
+                        ASSERT_NE(logits[row], nullptr);
+                        ASSERT_GT(vocab, 0);
+                        data.first_logits.assign(logits[row], logits[row] + vocab);
+                    }
+                }
+            }
+
+            /** @copydoc IServingTraceRecorder::stepped */
+            void stepped(const std::vector<ServingBatchEvent> &) override {}
+
+            std::map<std::uint64_t, Request> requests;
+
+        private:
+            std::map<int, std::uint64_t> slots_;
+        };
+
+        /** @test S6 composed aligned, short and partial-block cold/warm terminal boundaries. */
+        TEST_F(PooledCPUBatching, PackedWarmBoundaryMatchesIndependentColdBytesAtOneAndThreeSeats)
+        {
+            ASSERT_TRUE(runner_->config().prefill_max_bucket_size.has_value());
+            const auto chunk = *runner_->config().prefill_max_bucket_size;
+            ASSERT_GT(chunk, 0);
+            for (const int capacity : {1, 3})
+            {
+                SCOPED_TRACE(capacity);
+                auto run = [&](const std::vector<ServingBatchRequest> &requests, bool together,
+                    std::map<std::uint64_t, Outcome> &out, PackedBoundaryRecorder &recorder) {
+                    std::size_t next = 0;
+                    for (int tick = 0; tick < 240 && (next < requests.size() || !runner_->servingBatchIdle()); ++tick)
+                    {
+                        if (next < requests.size() && runner_->servingBatchIdle())
+                        {
+                            const auto end = std::min(next + static_cast<std::size_t>(together ? capacity : 1), requests.size());
+                            while (next < end) ASSERT_TRUE(runner_->submitServingRequest(requests[next++])) << runner_->lastError();
+                        }
+                        for (const auto &event : runner_->stepServingBatch())
+                        {
+                            auto &result = out[event.id];
+                            result.tokens.insert(result.tokens.end(), event.tokens.begin(), event.tokens.end());
+                            result.cached_prompt_tokens = std::max(result.cached_prompt_tokens, event.cached_prompt_tokens);
+                            result.pooled_hit |= event.pooled_hit;
+                            if (event.pooled_hit) result.pooled_source_tier = event.pooled_source_tier;
+                            if (event.finished())
+                            {
+                                ASSERT_TRUE(event.error.empty()) << event.error;
+                                ASSERT_EQ(result.finish, ServingFinishReason::None);
+                                result.finish = event.finish;
+                            }
+                        }
+                    }
+                    ASSERT_TRUE(runner_->servingBatchIdle());
+                    ASSERT_EQ(out.size(), requests.size());
+                    for (const auto &request : requests)
+                    {
+                        EXPECT_NE(out.at(request.id).finish, ServingFinishReason::None);
+                        EXPECT_FALSE(recorder.requests.at(request.id).first_logits.empty());
+                    }
+                };
+
+                // Keep the anchors independent from each other and the churn.
+                // The first prompt spans two production chunks; the final
+                // prompt ends inside a block even though it crosses a chunk.
+                const std::vector<ServingBatchRequest> cold{
+                    makeRequest(101, 2 * chunk, 3, 0.7f, 912, 10),
+                    makeRequest(102, 6, 3, 0.7f, 913, 20),
+                    makeRequest(103, chunk + 5, 3, 0.7f, 914, 30),
+                };
+                auto serial_trace = std::make_shared<PackedBoundaryRecorder>();
+                runner_->setServingTraceRecorder(serial_trace);
+                ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
+                std::map<std::uint64_t, Outcome> cold_results;
+                ASSERT_NO_FATAL_FAILURE(run(cold, false, cold_results, *serial_trace));
+                runner_->endServingBatch();
+
+                for (const auto &anchor : cold)
+                {
+                    // Separate session (and cold record directory ownership):
+                    // more than S distinct requests churn through the slots
+                    // before publishing this anchor. Then admit a warm repeat
+                    // with unrelated live peers under the same sampler law.
+                    auto warm_trace = std::make_shared<PackedBoundaryRecorder>();
+                    runner_->setServingTraceRecorder(warm_trace);
+                    ASSERT_TRUE(runner_->beginServingBatch(capacity)) << runner_->lastError();
+                    std::vector<ServingBatchRequest> replacements;
+                    for (int peer = 0; peer <= capacity; ++peer)
+                        replacements.push_back(makeRequest(200 + peer, chunk + peer + 8, 2,
+                            0.7f, 723 + peer, 90 + peer));
+                    std::map<std::uint64_t, Outcome> churn;
+                    ASSERT_NO_FATAL_FAILURE(run(replacements, true, churn, *warm_trace));
+
+                    std::map<std::uint64_t, Outcome> seed;
+                    ASSERT_NO_FATAL_FAILURE(run({anchor}, false, seed, *warm_trace));
+                    ASSERT_FALSE(seed.at(anchor.id).pooled_hit);
+                    auto repeat = anchor;
+                    repeat.id += 1000;
+                    std::vector<ServingBatchRequest> warm{repeat};
+                    for (int peer = 1; peer < capacity; ++peer)
+                        warm.push_back(makeRequest(300 + peer, chunk + peer + 16, 3,
+                            0.7f, 881 + peer, 500 + peer));
+                    std::map<std::uint64_t, Outcome> results;
+                    ASSERT_NO_FATAL_FAILURE(run(warm, true, results, *warm_trace));
+                    runner_->endServingBatch();
+
+                    const auto &result = results.at(repeat.id);
+                    ASSERT_TRUE(result.pooled_hit);
+                    // D1 custody (reviewer finding 3): while backing headroom
+                    // exists the warm boundary is served from the retained
+                    // immutable backing ("ram"); 24h is a minimum lifetime,
+                    // NOT a mandatory write-through. The disk-tier path is
+                    // exercised by the device-free pressure/eviction
+                    // regressions and the per-request I/O counters.
+                    EXPECT_EQ(result.pooled_source_tier, "ram");
+                    const auto last = anchor.prompt.size() - 1;
+                    EXPECT_EQ(result.cached_prompt_tokens, static_cast<int>(last));
+                    EXPECT_EQ(result.tokens, cold_results.at(anchor.id).tokens);
+                    EXPECT_EQ(result.finish, cold_results.at(anchor.id).finish);
+                    const auto &prior = serial_trace->requests.at(anchor.id);
+                    const auto &hit = warm_trace->requests.at(repeat.id);
+                    EXPECT_EQ(prior.restored, 0u);
+                    EXPECT_EQ(prior.prompt_forwards.front().first, 0u);
+                    ASSERT_EQ(hit.prompt_forwards.size(), 1u);
+                    EXPECT_EQ(hit.prompt_forwards.front(), std::make_pair(last, std::size_t{1}));
+                    ASSERT_EQ(hit.first_logits.size(), prior.first_logits.size());
+                    EXPECT_EQ(std::memcmp(hit.first_logits.data(), prior.first_logits.data(),
+                        hit.first_logits.size() * sizeof(float)), 0) << "first logits at prompt size " << anchor.prompt.size();
+                }
+                runner_->setServingTraceRecorder(nullptr);
+            }
+        }
+
+        /** @test P4: production suspend/restore matches an uninterrupted control. */
+        TEST_F(ContinuousBatchingCPU, ProductionSuspendRestoreMatchesControl)
+        {
+            // CONTROL: one stochastic request completes uninterrupted (its own
+            // session, same law/seed as the suspended run).
+            const auto control_request = makeRequest(7, 20, 24, 0.8f, 4242);
+            const auto control = solo(control_request);
+            ASSERT_GT(control.tokens.size(), 0u);
+            ASSERT_EQ(control.finish, ServingFinishReason::Length);
+
+            // SUSPENDED: the same request, suspended at a settled boundary
+            // after its first decode decision, then restored into the SAME
+            // slot, continuing under the same law/seed.
+            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+            ASSERT_TRUE(runner_->submitServingRequest(control_request));
+            std::size_t suspended_at = 0;
+            std::optional<ServingContinuationManifest> manifest;
+            std::string error;
+            std::vector<int32_t> before_suspend;
+            for (int step = 0; step < 40 && !manifest; ++step)
+            {
+                for (const auto &event : runner_->stepServingBatch())
+                {
+                    if (event.finished())
+                        ASSERT_TRUE(false) << "request finished before the suspension boundary";
+                    // ACCUMULATE every token emitted before the suspension (the
+                    // control stream is the full uninterrupted one; the restored
+                    // stream is composed of before_suspend + after_restore and
+                    // must equal it exactly).
+                    before_suspend.insert(before_suspend.end(),
+                        event.tokens.begin(), event.tokens.end());
+                }
+                suspended_at = step;
+                manifest = runner_->suspendServingRequest(7, error);
+                if (!manifest && error.find("pending (undecided)") != std::string::npos)
+                    continue; // Settle to the decision boundary first.
+            }
+            ASSERT_TRUE(manifest.has_value()) << error;
+            // Restore into the SAME free slot (its physical slot was retired by
+            // the suspension; the session restores into any free slot).
+            ASSERT_TRUE(runner_->restoreServingRequest(std::move(*manifest), error)) << error;
+            std::vector<int32_t> suspended_tokens;
+            for (int step = 0; step < 400 && !runner_->servingBatchIdle(); ++step)
+                for (const auto &event : runner_->stepServingBatch())
+                {
+                    suspended_tokens.insert(suspended_tokens.end(),
+                        event.tokens.begin(), event.tokens.end());
+                    if (event.finished())
+                        EXPECT_EQ(event.finish, ServingFinishReason::Length);
+                }
+            runner_->endServingBatch();
+            // The restored run's COMPLETE stream (before + after) equals the
+            // uninterrupted control (J1: nothing discarded).
+            std::vector<int32_t> full_suspended = before_suspend;
+            full_suspended.insert(full_suspended.end(),
+                suspended_tokens.begin(), suspended_tokens.end());
+            EXPECT_EQ(full_suspended, control.tokens);
+            // Fable §I/C2: a suspension at step 0 (before any decode token,
+            // an unpaced short prompt decides in its FIRST step) is legal —
+            // the restored stream equality above is the real proof; only the
+            // boundary cap matters.
+            EXPECT_LT(suspended_at, 40u) << "the suspension must settle within the loop boundary";
+        }
+
+        /** Hybrid recurrent (GDN) model: per-slot recurrent and conv state. */
+        class ContinuousBatchingCPUHybrid : public ContinuousBatchingCPU
+        {
+        protected:
+            std::string defaultModel() const override { return "models/Qwen3.5-4B-Q8_0.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_HYBRID_TEST_MODEL"; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.mtp.enabled = false; // as --no-mtp: MTP serving rows are not implemented yet
+                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+            }
+        };
+
+        /** Same session with the (default-on) prefix cache enabled. */
+        class ContinuousBatchingCPUPrefix : public ContinuousBatchingCPU
+        {
+        protected:
+            bool prefixCache() const override { return true; }
+        };
+    } // namespace
+
+    TEST_F(ContinuousBatchingCPU, SoloServingMatchesScalarGeneration)
+    {
+        const auto request = makeRequest(1, 12, 16, 0.0f, 1);
+        SamplingParams greedy = request.sampling;
+        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
+        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+        const auto served = solo(request);
+        EXPECT_EQ(served.finish, ServingFinishReason::Length);
+        EXPECT_EQ(served.tokens, scalar.tokens);
+    }
+
+    TEST_F(ContinuousBatchingCPU, LogitsBytesAreIndependentOfBatchComposition)
+    {
+        // Serial-row byte equivalence: the exact logits behind every decision
+        // of request A are identical alone, with a co-prefilling request, with
+        // a request entering mid-decode and at full capacity.
+        auto a = makeRequest(1, 37, 24, 0.0f, 1);
+        a.record_logit_digests = true;
+        const auto alone = solo(a);
+        ASSERT_EQ(alone.logit_digests.size(), alone.tokens.size());
+
+        const auto b = makeRequest(2, 150, 30, 0.7f, 5);  // long prompt: 3 chunks
+        const auto c = makeRequest(3, 12, 30, 0.0f, 1);
+        const auto d = makeRequest(4, 70, 30, 0.9f, 9);
+        const std::vector<std::pair<const char *, std::map<int, std::vector<ServingBatchRequest>>>> compositions = {
+            {"co-prefill", {{0, {a, b}}}},
+            {"enters mid-decode", {{0, {a}}, {4, {c}}}},
+            {"full capacity, staggered", {{0, {b, a}}, {2, {c}}, {5, {d}}}},
+        };
+        for (const auto &[name, entries] : compositions)
+        {
+            const auto outcome = run(entries).at(1);
+            EXPECT_EQ(outcome.tokens, alone.tokens) << name;
+            EXPECT_EQ(outcome.logit_digests, alone.logit_digests) << name;
+        }
+    }
+
+    TEST_F(ContinuousBatchingCPU, StopTokenIsReturnedAndRetiresOnlyItsRequest)
+    {
+        // Choose a stop token the greedy request actually produces, so its
+        // stream must end with (and include) the first occurrence.
+        const auto base = makeRequest(1, 14, 24, 0.0f, 1);
+        const auto free_run = solo(base);
+        ASSERT_GE(free_run.tokens.size(), 6u);
+        const int32_t stop = free_run.tokens[5];
+        const auto first = std::find(free_run.tokens.begin(), free_run.tokens.end(), stop);
+        const std::vector<int32_t> expected(free_run.tokens.begin(), first + 1);
+
+        auto stopping = base;
+        stopping.stop_tokens = {stop};
+        auto other = makeRequest(2, 30, 24, 0.0f, 1);
+        const auto other_solo = solo(other);
+
+        const auto batched = run({{0, {stopping, other}}});
+        EXPECT_EQ(batched.at(1).finish, ServingFinishReason::Stop);
+        EXPECT_EQ(batched.at(1).tokens, expected);
+        // The co-resident request is unaffected by the other row's stop.
+        EXPECT_EQ(batched.at(2).finish, ServingFinishReason::Length);
+        EXPECT_EQ(batched.at(2).tokens, other_solo.tokens);
+    }
+
+    TEST_F(ContinuousBatchingCPU, AContinuesBFinishesCEntersAndAllMatchSolo)
+    {
+        const auto a = makeRequest(1, 9, 40, 0.0f, 1);   // long, greedy
+        const auto b = makeRequest(2, 21, 6, 0.0f, 1);   // short: finishes early
+        const auto c = makeRequest(3, 150, 12, 0.0f, 1); // enters later; 3 prompt chunks
+        const auto d = makeRequest(4, 33, 30, 0.8f, 7);  // seeded stochastic
+
+        std::map<std::uint64_t, Outcome> reference;
+        for (const auto &request : {a, b, c, d})
+            reference[request.id] = solo(request);
+
+        // A, B, D start together; C arrives at step 3 and waits for nothing:
+        // a slot is free (capacity 4), then B retires while A and D continue.
+        const auto batched = run({{0, {a, b, d}}, {3, {c}}});
+        for (const auto &request : {a, b, c, d})
+        {
+            const auto &got = batched.at(request.id);
+            EXPECT_EQ(got.tokens, reference.at(request.id).tokens) << "request " << request.id;
+            EXPECT_EQ(got.finish, reference.at(request.id).finish) << "request " << request.id;
+        }
+        // Shared execution: C entered while A was still decoding, and A was
+        // still running after B finished.
+        EXPECT_LT(batched.at(3).first_token_step, batched.at(1).finished_at_step);
+        EXPECT_LT(batched.at(2).finished_at_step, batched.at(1).finished_at_step);
+    }
+
+    TEST_F(ContinuousBatchingCPU, NewRequestTakesARetiredSlotAtFullCapacity)
+    {
+        // Five requests on four slots: E enters only after one retires, in the
+        // compacted slot, and still matches its solo stream.
+        std::vector<ServingBatchRequest> first;
+        for (std::uint64_t id = 1; id <= 4; ++id)
+            first.push_back(makeRequest(id, 7 + static_cast<int>(id), id == 2 ? 3 : 20, 0.0f, 1));
+        const auto e = makeRequest(5, 13, 10, 0.7f, 11);
+        const auto e_solo = solo(e);
+        const auto two_solo = solo(first[1]);
+        const auto four_solo = solo(first[3]);
+
+        const auto batched = run({{0, first}, {1, {e}}});
+        EXPECT_EQ(batched.at(5).tokens, e_solo.tokens);
+        EXPECT_EQ(batched.at(2).tokens, two_solo.tokens);
+        EXPECT_EQ(batched.at(4).tokens, four_solo.tokens);
+        EXPECT_GT(batched.at(5).first_token_step, batched.at(2).finished_at_step - 1);
+        EXPECT_LT(batched.at(5).first_token_step, batched.at(1).finished_at_step);
+    }
+
+    /**
+     * The session queues the same fixed waiting depth the HTTP layer admits:
+     * with every seat busy, 32 more requests wait and the next is refused.
+     * Every accepted request then finishes.
+     */
+    TEST_F(ContinuousBatchingCPU, SessionQueuesTheServerWaitingDepth)
+    {
+        ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+        const int accepted = kCapacity + kServingWaitingRequests;
+        for (int id = 1; id <= accepted; ++id)
+            EXPECT_TRUE(runner_->submitServingRequest(makeRequest(static_cast<std::uint64_t>(id), 4, 1, 0.0f, 1)))
+                << "request " << id << " of " << accepted;
+        EXPECT_FALSE(runner_->submitServingRequest(makeRequest(static_cast<std::uint64_t>(accepted + 1), 4, 1, 0.0f, 1)))
+            << "beyond N running and the waiting depth the session refuses";
+        int finished = 0;
+        for (int step = 0; step < 400 && !runner_->servingBatchIdle(); ++step)
+            for (const auto &event : runner_->stepServingBatch())
+                if (event.finished())
+                {
+                    EXPECT_EQ(event.finish, ServingFinishReason::Length) << event.error;
+                    ++finished;
+                }
+        runner_->endServingBatch();
+        EXPECT_EQ(finished, accepted);
+    }
+
+    TEST_F(ContinuousBatchingCPU, CancellationRetiresOnlyThatRequest)
+    {
+        const auto a = makeRequest(1, 10, 24, 0.0f, 1);
+        const auto b = makeRequest(2, 10, 24, 0.0f, 1);
+        const auto a_solo = solo(a);
+        const auto batched = run({{0, {a, b}}}, {{4, 2}});
+        EXPECT_EQ(batched.at(2).finish, ServingFinishReason::Cancelled);
+        EXPECT_LT(batched.at(2).tokens.size(), 24u);
+        EXPECT_EQ(batched.at(1).tokens, a_solo.tokens);
+    }
+    TEST_F(ContinuousBatchingCPU, PacedGrantsAndForcedTokensMatchScalarPath)
+    {
+        // Scalar reference: 3 sampled tokens, one forced token, 4 more.
+        auto paced = makeRequest(1, 11, 64, 0.0f, 1);
+        constexpr int32_t kForced = 151644;
+        runner_->setSamplingParams(paced.sampling);
+        ASSERT_TRUE(runner_->prefill(paced.prompt)) << runner_->lastError();
+        std::vector<int32_t> scalar;
+        for (int i = 0; i < 3; ++i)
+        {
+            const auto step = runner_->decodeStep();
+            ASSERT_TRUE(step.error.empty()) << step.error;
+            scalar.insert(scalar.end(), step.tokens.begin(), step.tokens.end());
+        }
+        const auto forced = runner_->forceDecodeToken(kForced);
+        ASSERT_TRUE(forced.error.empty()) << forced.error;
+        scalar.insert(scalar.end(), forced.tokens.begin(), forced.tokens.end());
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto step = runner_->decodeStep();
+            ASSERT_TRUE(step.error.empty()) << step.error;
+            scalar.insert(scalar.end(), step.tokens.begin(), step.tokens.end());
+        }
+        runner_->clearCache();
+
+        // Batched: the paced request blocks between grants while another
+        // request keeps decoding beside it.
+        paced.paced = true;
+        const auto other = makeRequest(2, 17, 30, 0.0f, 1);
+        const auto other_solo = solo(other);
+        ASSERT_TRUE(runner_->beginServingBatch(kCapacity));
+        ASSERT_TRUE(runner_->submitServingRequest(paced));
+        ASSERT_TRUE(runner_->submitServingRequest(other));
+        runner_->grantServingTokens(1, 3);
+        std::vector<int32_t> got, other_got;
+        auto pump = [&](int steps) {
+            for (int i = 0; i < steps; ++i)
+                for (const auto &event : runner_->stepServingBatch())
+                {
+                    auto &sink = event.id == 1 ? got : other_got;
+                    sink.insert(sink.end(), event.tokens.begin(), event.tokens.end());
+                }
+        };
+        pump(8);
+        EXPECT_EQ(got.size(), 3u) << "paced request must block after its grant";
+        runner_->forceServingToken(1, kForced);
+        pump(2);
+        EXPECT_EQ(got.size(), 4u);
+        runner_->grantServingTokens(1, 4);
+        pump(40);
+        runner_->cancelServingRequest(1);
+        pump(1);
+        runner_->endServingBatch();
+        EXPECT_EQ(got, scalar);
+        EXPECT_EQ(other_got, other_solo.tokens);
+    }
+} // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    TEST_F(ContinuousBatchingCPUPrefix, SlotRestoresCachedPrefixWithoutDisturbingOthers)
+    {
+        // Cold: computes and harvests the prompt from its slot.
+        const auto b = makeRequest(11, 150, 12, 0.0f, 1);
+        const auto cold = solo(b);
+        EXPECT_EQ(cold.cached_prompt_tokens, 0);
+
+        // Warm, co-batched with an unrelated request: B restores its cached
+        // prefix into its own slot (at least one token is recomputed) and
+        // still produces the cold token stream; A is unaffected.
+        const auto a = makeRequest(12, 40, 20, 0.0f, 1);
+        const auto a_solo = solo(a);
+        const auto batched = run({{0, {a}}, {2, {b}}});
+        EXPECT_GT(batched.at(11).cached_prompt_tokens, 0);
+        EXPECT_LT(batched.at(11).cached_prompt_tokens, 150);
+        // 150 tokens with 64-token blocks: the restore spans two blocks.
+        EXPECT_EQ(batched.at(11).prefix_matched_blocks, (batched.at(11).cached_prompt_tokens + 63) / 64);
+        EXPECT_GE(batched.at(11).prefix_matched_blocks, 2);
+        EXPECT_EQ(batched.at(11).tokens, cold.tokens);
+        EXPECT_EQ(batched.at(12).tokens, a_solo.tokens);
+
+        // A different suffix after the shared prefix reuses the common blocks.
+        auto c = b;
+        c.id = 13;
+        for (std::size_t i = 140; i < c.prompt.size(); ++i)
+            c.prompt[i] = static_cast<int32_t>(200 + i);
+        const auto c_out = solo(c);
+        EXPECT_GT(c_out.cached_prompt_tokens, 0);
+        EXPECT_LE(c_out.cached_prompt_tokens, 140);
+        EXPECT_EQ(c_out.finish, ServingFinishReason::Length);
+    }
+
+    TEST_F(ContinuousBatchingCPUPrefix, RestoredRowLogitsBytesMatchColdServing)
+    {
+        // Byte equality must include prefix-restored rows: decisions after a
+        // restored prefix see exactly the logits of cold serving.
+        auto b = makeRequest(21, 150, 10, 0.0f, 1);
+        b.record_logit_digests = true;
+        const auto cold = solo(b);
+        ASSERT_EQ(cold.cached_prompt_tokens, 0);
+        const auto other = makeRequest(22, 33, 16, 0.7f, 3);
+        const auto warm = run({{0, {other}}, {1, {b}}}).at(21);
+        ASSERT_GT(warm.cached_prompt_tokens, 0);
+        EXPECT_EQ(warm.tokens, cold.tokens);
+        EXPECT_EQ(warm.logit_digests, cold.logit_digests);
+    }
+
+    TEST_F(ContinuousBatchingCPUPrefix, ScalarConsumerRecomputesServingArchivedTerminalBlocks)
+    {
+        // Serving rows archive KV only (no terminal logits/hidden). A later
+        // capacity-one consumer of the same prompt must treat those blocks as
+        // non-terminal and recompute, producing the cold result.
+        const auto request = makeRequest(31, 128, 12, 0.0f, 1); // block-aligned: a full hit
+        const auto served = solo(request);
+        ASSERT_EQ(served.finish, ServingFinishReason::Length);
+        SamplingParams greedy = request.sampling;
+        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
+        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+        EXPECT_EQ(scalar.tokens, served.tokens);
+        const auto prefix = runner_->requestRuntimeSummary().prefix_request;
+        EXPECT_TRUE(prefix.enabled);
+        EXPECT_GT(prefix.matched_tokens, 0) << "the scalar request reused the serving-archived blocks";
+        EXPECT_FALSE(prefix.terminal_logits_restored) << "serving archives carry no terminal logits";
+    }
+} // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    /** Resident cancellation is replayed through production retirement and slot replacement. */
+    TEST_F(ContinuousBatchingCPU, RecordedResidentCancellationReplaysExactly)
+    {
+        ServingStepTrace trace;
+        trace.context = 1024;
+        trace.vocab = runner_->vocabSize();
+        trace.capacity = 2;
+        // The replay must chunk prefill exactly as the recording did.
+        trace.chunk = runner_->config().prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize);
+        auto submit = [&](int step, ServingBatchRequest request) {
+            ServingStepTrace::Command command;
+            command.kind = ServingStepTrace::Command::Kind::Submit;
+            command.step = step;
+            command.id = request.id;
+            command.request = std::move(request);
+            trace.commands.push_back(std::move(command));
+        };
+        submit(0, makeRequest(1, 9, 20, 0.0f, 1));
+        submit(0, makeRequest(2, 70, 20, 0.0f, 1));
+        ServingStepTrace::Command cancel;
+        cancel.kind = ServingStepTrace::Command::Kind::Cancel;
+        cancel.step = 1;
+        cancel.id = 2;
+        trace.commands.push_back(cancel);
+        submit(1, makeRequest(3, 12, 4, 0.0f, 1));
+        runner_->setServingTraceRecorder(std::make_shared<ServingStepTraceRecorder>(trace));
+        ASSERT_TRUE(runner_->beginServingBatch(trace.capacity)) << runner_->lastError();
+        bool saw_cancel = false;
+        bool a_finished = false;
+        bool replacement_before_a_finished = false;
+        for (int step = 0; step < 100; ++step)
+        {
+            for (const auto &command : trace.commands)
+            {
+                if (command.step != step) continue;
+                if (command.kind == ServingStepTrace::Command::Kind::Submit)
+                    ASSERT_TRUE(runner_->submitServingRequest(command.request)) << runner_->lastError();
+                else
+                    runner_->cancelServingRequest(command.id);
+            }
+            const auto events = runner_->stepServingBatch();
+            if (trace.admissions.size() == 3 && !a_finished)
+                replacement_before_a_finished = true;
+            for (const auto &event : events)
+            {
+                if (event.id == 2 && event.finish == ServingFinishReason::Cancelled) saw_cancel = true;
+                if (event.id == 1 && event.finished()) a_finished = true;
+            }
+            if (step >= 1 && runner_->servingBatchIdle()) break;
+        }
+        EXPECT_TRUE(runner_->servingBatchIdle());
+        runner_->endServingBatch();
+        runner_->setServingTraceRecorder(nullptr);
+        ASSERT_EQ(trace.admissions.size(), 3u);
+        EXPECT_EQ(trace.admissions[1].id, 2u);
+        EXPECT_EQ(trace.admissions[2].id, 3u);
+        EXPECT_EQ(trace.admissions[1].slot, trace.admissions[2].slot);
+        EXPECT_TRUE(saw_cancel);
+        EXPECT_TRUE(a_finished);
+        EXPECT_TRUE(replacement_before_a_finished);
+        EXPECT_EQ(ServingStepTraceReplayer::replay(trace), "");
+    }
+
+    /**
+     * Records the production serving session on the real model for the
+     * device-free recorded-input replay (V2_Unit_ServingStepReplay) and
+     * replays the recording at once through a fresh ServingSession. With
+     * LLAMINAR_CB_RECORD_TRACE=<path> the full-vocabulary trace is written
+     * there as diagnostic evidence; the legacy top-K fixture is not replaced.
+     */
+    TEST_F(ContinuousBatchingCPU, RecordedServingTraceReplaysExactly)
+    {
+        ServingStepTrace trace;
+        trace.coverage = ServingStepTrace::LogitCoverage::FullVocabulary;
+        trace.context = 1024;
+        trace.vocab = runner_->vocabSize();
+        trace.capacity = 3;
+        // The replay must chunk prefill exactly as the recording did.
+        trace.chunk = runner_->config().prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize);
+        runner_->setServingTraceRecorder(std::make_shared<ServingStepTraceRecorder>(trace));
+
+        auto submit = [&](int step, ServingBatchRequest request) {
+            ServingStepTrace::Command c;
+            c.kind = ServingStepTrace::Command::Kind::Submit;
+            c.step = step;
+            c.id = request.id;
+            c.request = std::move(request);
+            trace.commands.push_back(std::move(c));
+        };
+        auto command = [&](ServingStepTrace::Command::Kind kind, int step, std::uint64_t id, int value = 0) {
+            ServingStepTrace::Command c;
+            c.kind = kind;
+            c.step = step;
+            c.id = id;
+            c.value = value;
+            trace.commands.push_back(c);
+        };
+        auto a = makeRequest(1, 9, 14, 0.0f, 1);   // greedy, unpaced
+        auto b = makeRequest(2, 70, 10, 0.8f, 7);  // history-dependent nucleus sampling
+        b.sampling.top_k = 0;
+        b.sampling.top_p = 0.91f;
+        b.sampling.presence_penalty = 0.3f;
+        b.sampling.frequency_penalty = 0.2f;
+        b.sampling.repetition_penalty = 1.1f;
+        auto c = makeRequest(3, 21, 6, 0.0f, 1);   // greedy, paced with grants + forced token
+        c.paced = true;
+        auto d = makeRequest(4, 12, 8, 0.9f, 0);   // entropy seed resolved at admission
+        d.sampling.top_k = 20;
+        auto e = makeRequest(5, 30, 30, 0.0f, 1);  // queued, cancelled before entering
+        submit(0, a);
+        submit(0, b);
+        submit(0, c);
+        command(ServingStepTrace::Command::Kind::Grant, 1, 3, 2);
+        submit(2, e);
+        submit(3, d);
+        command(ServingStepTrace::Command::Kind::Force, 4, 3, 42);
+        command(ServingStepTrace::Command::Kind::Grant, 5, 3, 4);
+        command(ServingStepTrace::Command::Kind::Cancel, 7, 5);
+
+        ASSERT_TRUE(runner_->beginServingBatch(trace.capacity)) << runner_->lastError();
+        int last_command_step = 0;
+        for (const auto &cmd : trace.commands)
+            last_command_step = std::max(last_command_step, cmd.step);
+        for (int step = 0; step < 200; ++step)
+        {
+            for (const auto &cmd : trace.commands)
+            {
+                if (cmd.step != step)
+                    continue;
+                switch (cmd.kind)
+                {
+                case ServingStepTrace::Command::Kind::Submit:
+                    ASSERT_TRUE(runner_->submitServingRequest(cmd.request)) << runner_->lastError();
+                    break;
+                case ServingStepTrace::Command::Kind::Grant: runner_->grantServingTokens(cmd.id, cmd.value); break;
+                case ServingStepTrace::Command::Kind::Force: runner_->forceServingToken(cmd.id, cmd.value); break;
+                case ServingStepTrace::Command::Kind::Cancel: runner_->cancelServingRequest(cmd.id); break;
+                }
+            }
+            (void)runner_->stepServingBatch();
+            if (step >= last_command_step && runner_->servingBatchIdle())
+                break;
+        }
+        EXPECT_TRUE(runner_->servingBatchIdle()) << "recording must finish before teardown clears the session";
+        runner_->endServingBatch();
+        runner_->setServingTraceRecorder(nullptr);
+
+        ASSERT_TRUE(runner_->servingBatchIdle());
+        EXPECT_EQ(trace.admissions.size(), 4u) << "E is cancelled while queued";
+        EXPECT_NE(trace.admissions.back().seed, 0u) << "entropy seed is resolved and recorded";
+        EXPECT_EQ(ServingStepTraceReplayer::replay(trace), "");
+        if (const char *path = std::getenv("LLAMINAR_CB_RECORD_TRACE"); path && *path)
+        {
+            trace.write(path);
+            const auto stored = ServingStepTrace::read(path);
+            ASSERT_EQ(stored.commands.size(), trace.commands.size());
+            for (std::size_t i = 0; i < stored.commands.size(); ++i)
+                EXPECT_EQ(stored.commands[i].request.sampling, trace.commands[i].request.sampling);
+            EXPECT_EQ(ServingStepTraceReplayer::replay(stored), "");
+        }
+    }
+} // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    TEST_F(ContinuousBatchingCPUHybrid, SoloServingMatchesScalarGeneration)
+    {
+        const auto request = makeRequest(1, 20, 10, 0.0f, 1);
+        SamplingParams greedy = request.sampling;
+        const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
+        ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+        const auto served = solo(request);
+        EXPECT_EQ(served.tokens, scalar.tokens);
+    }
+
+    TEST_F(ContinuousBatchingCPUHybrid, RecurrentStatePerSlotIsIndependentOfComposition)
+    {
+        // A continues while B finishes and C enters B's retired slot; every
+        // request's tokens and decision logits equal its solo run, so no slot
+        // reads or advances another slot's recurrent/conv state.
+        auto a = makeRequest(1, 9, 16, 0.0f, 1);
+        auto b = makeRequest(2, 21, 4, 0.0f, 1);
+        auto c = makeRequest(3, 70, 6, 0.8f, 5);
+        for (auto *r : {&a, &b, &c})
+            r->record_logit_digests = true;
+        std::map<std::uint64_t, Outcome> reference;
+        for (const auto &request : {a, b, c})
+            reference[request.id] = solo(request);
+        const auto batched = run({{0, {a, b}}, {3, {c}}});
+        for (const auto &request : {a, b, c})
+        {
+            EXPECT_EQ(batched.at(request.id).tokens, reference.at(request.id).tokens) << "request " << request.id;
+            EXPECT_EQ(batched.at(request.id).logit_digests, reference.at(request.id).logit_digests)
+                << "request " << request.id;
+        }
+    }
+} // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    namespace
+    {
+        /**
+         * @brief Hybrid model (recurrent GDN + attention layers) served on the paged KV pool.
+         *
+         * With prefix reuse off, HTTP serving of a hybrid model selects the
+         * packed route: the pool holds the attention layers and the serving
+         * recurrent bank holds each seat's recurrent state. The oracle is the
+         * same model and codec served through the ring session rows (the
+         * transitional path the pool replaces), which ContinuousBatchingCPUHybrid
+         * already ties to scalar generation.
+         */
+        class PooledCPUBatchingHybrid : public ContinuousBatchingCPU
+        {
+        protected:
+            virtual const char *codec() const = 0;
+            std::string defaultModel() const override { return "models/Qwen3.5-4B-Q8_0.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_HYBRID_TEST_MODEL"; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.serve_mode = true;
+                config.mtp.enabled = false; // as --no-mtp: MTP on the pool is a later step-4 slice
+                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+                config.kv_cache_precision = codec();
+                // Explicit page/chunk geometry and pool budget, as in PooledCPUBatching.
+                config.prefix_cache.block_size = 16;
+                config.prefill_max_bucket_size = 64;
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+            }
+
+            /** @brief Outcomes of the same requests on the ring session rows (oracle). */
+            std::map<std::uint64_t, Outcome> ringReference(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries)
+            {
+                auto pooled = std::move(runner_);
+                OrchestrationConfig config = pooled->config();
+                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                runner_ = TestOrchestrationHelper::create(config);
+                EXPECT_NE(runner_, nullptr);
+                std::map<std::uint64_t, Outcome> outcomes;
+                if (runner_ && runner_->initialize())
+                    outcomes = run(entries);
+                else
+                    ADD_FAILURE() << "ring reference runner failed: " << (runner_ ? runner_->lastError() : "");
+                runner_ = std::move(pooled);
+                return outcomes;
+            }
+
+            /** @brief Every request's tokens and decision-logit digests equal the oracle. */
+            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
+                              const std::map<std::uint64_t, Outcome> &want, const char *what)
+            {
+                ASSERT_EQ(got.size(), want.size()) << what;
+                for (const auto &[id, expected] : want)
+                {
+                    const auto &actual = got.at(id);
+                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
+                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
+                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
+                }
+            }
+
+            /** @brief Admission order of a session: seat and step of every admitted request. */
+            class SeatRecorder final : public IServingTraceRecorder
+            {
+            public:
+                struct Admission
+                {
+                    int slot = -1;
+                    int step = -1;
+                };
+                void admitted(const ServingBatchRequest &request, int slot, int) override
+                {
+                    admissions[request.id] = {slot, steps};
+                }
+                void forwarded(const std::vector<int> &, const std::vector<std::vector<int>> &,
+                               const std::vector<const float *> &, int) override {}
+                void stepped(const std::vector<ServingBatchEvent> &) override { ++steps; }
+                std::map<std::uint64_t, Admission> admissions;
+                int steps = 0;
+            };
+
+            /** @brief Prefill over several chunks, decode beside a peer, and seat reuse while a peer lives. */
+            void runHybridPoolContract()
+            {
+                auto a = makeRequest(1, 9, 16, 0.0f, 1);
+                auto b = makeRequest(2, 21, 4, 0.0f, 1);
+                auto c = makeRequest(3, 150, 6, 0.8f, 5); // three prompt chunks, stochastic
+                for (auto *r : {&a, &b, &c})
+                    r->record_logit_digests = true;
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    // Owner proof: only the pooled slot owner admits a request
+                    // with a source tier ("-" for a miss); the ring rows never do.
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+                }
+
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding. Every request's bytes equal
+                // its solo run on the pool.
+                const std::map<int, std::vector<ServingBatchRequest>> together{{0, {a, b}}, {3, {c}}};
+                auto seats = std::make_shared<SeatRecorder>();
+                runner_->setServingTraceRecorder(seats);
+                const auto composed = run(together, {}, 2);
+                runner_->setServingTraceRecorder(nullptr);
+                expectSameAs(composed, solo_pool, "pool, composed");
+                ASSERT_EQ(seats->admissions.size(), 3u);
+                const auto &seat_b = seats->admissions.at(b.id);
+                const auto &seat_c = seats->admissions.at(c.id);
+                EXPECT_EQ(seat_c.slot, seat_b.slot) << "C must reuse B's retired seat";
+                EXPECT_NE(seat_c.slot, seats->admissions.at(a.id).slot);
+                EXPECT_GT(seat_c.step, composed.at(b.id).finished_at_step) << "C entered before B retired";
+                EXPECT_LT(seat_c.step, composed.at(a.id).finished_at_step) << "A must still be live when C enters";
+                for (const auto &[id, outcome] : composed)
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+
+                // Same requests alone on the ring session rows: equal bytes.
+                std::map<int, std::vector<ServingBatchRequest>> each;
+                int at = 0;
+                for (const auto &request : {a, b, c})
+                {
+                    each[at].push_back(request);
+                    at += 100; // each request finishes well before the next enters (run() stops at 400 steps)
+                }
+                const auto ring = ringReference(each);
+                expectSameAs(ring, solo_pool, "ring oracle");
+                for (const auto &[id, outcome] : ring)
+                    EXPECT_EQ(outcome.pooled_source_tier, "") << "request " << id << " of the oracle ran on the pool";
+            }
+        };
+
+        class PooledCPUBatchingHybridFP32 : public PooledCPUBatchingHybrid
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+        };
+
+        class PooledCPUBatchingHybridQ16 : public PooledCPUBatchingHybrid
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+        };
+
+        /**
+         * @brief Routed-expert (MoE) model served on the paged KV pool.
+         *
+         * The only registered MoE family besides Qwen4exp is qwen35moe, which
+         * is hybrid: GDN recurrent layers, full-attention layers and routed
+         * plus shared experts. With prefix reuse and MTP off it takes the
+         * packed route; the pool holds the attention layers, the serving
+         * recurrent bank the recurrent state, and every expert is resident on
+         * the one participant. Its ring session rows are refused (the pool is
+         * the only route that serves MoE rows), so the scalar ring path is the
+         * oracle.
+         */
+        class PooledCPUBatchingMoE : public PooledCPUBatchingHybrid
+        {
+        protected:
+            std::string defaultModel() const override { return "models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MOE_TEST_MODEL"; }
+
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingHybrid::adjust(config);
+                // The 35B weights dominate the host; the pool needs only one
+                // full-context request (10 attention layers, about 40 MB at
+                // fp32 for 1024 tokens) plus these short requests.
+                config.prefix_cache.ram_budget_bytes = 64ull * 1024ull * 1024ull;
+            }
+
+            void SetUp() override
+            {
+                // Grouped MoE rows publish a seq_len-tagged counter in the
+                // "prefill" domain (the CPU grouped decode-equivalent route).
+                setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+                setenv("LLAMINAR_PERF_STATS_FILTER", "prefill", 1);
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+                PooledCPUBatchingHybrid::SetUp();
+            }
+
+            void TearDown() override
+            {
+                unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+                unsetenv("LLAMINAR_PERF_STATS_FILTER");
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+                PerfStatsCollector::reset();
+            }
+
+            /** @brief seq_len tags of grouped CPU MoE rows recorded since the last reset. */
+            static std::set<std::string> groupedMoERowWidths()
+            {
+                std::set<std::string> widths;
+                for (const auto &record : PerfStatsCollector::snapshot({"prefill"}))
+                    if (record.kind == PerfStatRecord::Kind::Counter &&
+                        record.name == "moe_routed_grouped_decode_equivalent_prefill_rows")
+                        if (const auto it = record.tags.find("seq_len"); it != record.tags.end())
+                            widths.insert(it->second);
+                return widths;
+            }
+
+            /**
+             * @brief Solo, grouped (four seats), seat reuse (two seats) and
+             *        driver-paced residency maintenance give each request the
+             *        same bytes; the scalar ring path gives the same greedy tokens.
+             */
+            void runMoEPoolContract()
+            {
+                ASSERT_EQ(runner_->config().moe_rebalance.mode, MoERebalanceRuntimeMode::Dynamic)
+                    << "the production default residency maintenance is dynamic";
+                auto a = makeRequest(1, 9, 12, 0.0f, 1);
+                auto b = makeRequest(2, 21, 4, 0.0f, 1);
+                auto c = makeRequest(3, 150, 6, 0.8f, 5); // three prompt chunks, stochastic
+                auto d = makeRequest(4, 70, 8, 0.9f, 9);  // two prompt chunks, stochastic
+                for (auto *r : {&a, &b, &c, &d})
+                    r->record_logit_digests = true;
+
+                // Alone on the pool, without maintenance calls.
+                PerfStatsCollector::reset();
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c, d})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+                }
+                // Prompt chunks are 9, 21, 64, 22, 64 and 6 rows: no solo forward
+                // has two to four MoE rows.
+                for (const char *width : {"2", "3", "4"})
+                    EXPECT_EQ(groupedMoERowWidths().count(width), 0u) << "solo run grouped " << width << " rows";
+
+                // Grouped: A, B and D decode together at four seats, with the
+                // HTTP driver's per-step residency maintenance. Placement is
+                // instance state: no movement epoch is published.
+                const auto epoch_before = runner_->moeRuntimeMovementEpoch();
+                drive_moe_maintenance_ = true;
+                PerfStatsCollector::reset();
+                // Economy evidence (not a gate): the same three requests alone
+                // one after another, then together.
+                using Clock = std::chrono::steady_clock;
+                const auto solo_begin = Clock::now();
+                for (const auto &request : {a, b, d})
+                    (void)solo(request);
+                const double solo_seconds = std::chrono::duration<double>(Clock::now() - solo_begin).count();
+                PerfStatsCollector::reset();
+                const auto grouped_begin = Clock::now();
+                const auto grouped = run({{0, {a, b, d}}}, {}, kCapacity);
+                const double grouped_seconds =
+                    std::chrono::duration<double>(Clock::now() - grouped_begin).count();
+                RecordProperty("solo_abd_seconds", std::to_string(solo_seconds));
+                RecordProperty("grouped_abd_seconds", std::to_string(grouped_seconds));
+                std::cout << "[MoE economy] A,B,D (" << a.max_new_tokens + b.max_new_tokens + d.max_new_tokens
+                          << " tokens): alone in sequence " << solo_seconds << " s, grouped " << grouped_seconds
+                          << " s" << std::endl;
+                const auto grouped_widths = groupedMoERowWidths();
+                EXPECT_TRUE(grouped_widths.count("2") || grouped_widths.count("3"))
+                    << "no grouped CPU MoE decode rows ran";
+                std::map<std::uint64_t, Outcome> solo_abd;
+                for (const auto &request : {a, b, d})
+                    solo_abd[request.id] = solo_pool.at(request.id);
+                expectSameAs(grouped, solo_abd, "pool, grouped at four seats");
+                for (const auto &[id, outcome] : grouped)
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding.
+                auto seats = std::make_shared<SeatRecorder>();
+                runner_->setServingTraceRecorder(seats);
+                const auto composed = run({{0, {a, b}}, {3, {c}}}, {}, 2);
+                runner_->setServingTraceRecorder(nullptr);
+                drive_moe_maintenance_ = false;
+                EXPECT_EQ(runner_->moeRuntimeMovementEpoch(), epoch_before)
+                    << "serving steps moved an expert on a single participant";
+                std::map<std::uint64_t, Outcome> solo_abc;
+                for (const auto &request : {a, b, c})
+                    solo_abc[request.id] = solo_pool.at(request.id);
+                expectSameAs(composed, solo_abc, "pool, seat reuse");
+                ASSERT_EQ(seats->admissions.size(), 3u);
+                const auto &seat_b = seats->admissions.at(b.id);
+                const auto &seat_c = seats->admissions.at(c.id);
+                EXPECT_EQ(seat_c.slot, seat_b.slot) << "C must reuse B's retired seat";
+                EXPECT_NE(seat_c.slot, seats->admissions.at(a.id).slot);
+                EXPECT_GT(seat_c.step, composed.at(b.id).finished_at_step) << "C entered before B retired";
+                EXPECT_LT(seat_c.step, composed.at(a.id).finished_at_step) << "A must still be live when C enters";
+
+                // Oracle: one 35B instance at a time, so the pooled runner
+                // retires before the ring runner loads.
+                OrchestrationConfig config = runner_->config();
+                runner_.reset();
+                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                runner_ = TestOrchestrationHelper::create(config);
+                ASSERT_NE(runner_, nullptr);
+                ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
+                EXPECT_NE(runner_->servingBatchUnsupportedReason().find("only on the packed KV pool"),
+                          std::string::npos)
+                    << "the ring session must not serve MoE rows: " << runner_->servingBatchUnsupportedReason();
+                for (const auto &request : {a, b})
+                {
+                    SamplingParams greedy = request.sampling;
+                    const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
+                    ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+                    EXPECT_EQ(scalar.tokens, solo_pool.at(request.id).tokens)
+                        << "request " << request.id << " differs from the scalar ring path";
+                    runner_->clearCache();
+                }
+            }
+        };
+
+        class PooledCPUBatchingMoEFP32 : public PooledCPUBatchingMoE
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+        };
+
+        class PooledCPUBatchingMoEQ16 : public PooledCPUBatchingMoE
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+        };
+    } // namespace
+
+    /** @test Hybrid fp32 on the pool equals itself alone and the ring session, byte for byte. */
+    TEST_F(PooledCPUBatchingHybridFP32, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
+    {
+        runHybridPoolContract();
+    }
+
+    /** @test Hybrid q16_1 (the CPU default codec) on the pool, same contract. */
+    TEST_F(PooledCPUBatchingHybridQ16, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
+    {
+        runHybridPoolContract();
+    }
+
+    /** @test MoE fp32 on the pool: grouped, seat-reuse and maintained rows equal solo and the scalar path. */
+    TEST_F(PooledCPUBatchingMoEFP32, RoutedExpertRowsMatchSoloAndScalar)
+    {
+        runMoEPoolContract();
+    }
+
+    /** @test MoE q16_1 (the CPU default codec) on the pool, same contract. */
+    TEST_F(PooledCPUBatchingMoEQ16, RoutedExpertRowsMatchSoloAndScalar)
+    {
+        runMoEPoolContract();
+    }
+} // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    namespace
+    {
+        /**
+         * @brief MTP rounds on the paged KV pool (step 4 slice M1.a).
+         *
+         * The model is an attention-only qwen35 GGUF with a trained nextn head,
+         * derived from the real Qwen3.5-0.8B checkpoint (its full-attention
+         * blocks and its MTP block; a mechanism-test model, not a supported
+         * case). With prefix reuse off, HTTP serving of an MTP model selects the
+         * packed route: the main and the MTP-shifted histories are two page
+         * classes of the pool, and every request decodes in speculative rounds.
+         *
+         * Oracle: the same model and codec served on the pool with MTP off. For
+         * greedy and authored-seed requests MTP commits exactly the serial
+         * decoder's tokens, so tokens AND decision-logit digests must be equal,
+         * alone, grouped and in a reused seat.
+         */
+        class PooledCPUBatchingMTP : public ContinuousBatchingCPU
+        {
+        protected:
+            virtual const char *codec() const = 0;
+            /** @brief Pin a fixed draft depth (positive), or keep the default dynamic learner (zero). */
+            virtual int fixedDepth() const = 0;
+            std::string defaultModel() const override { return "models/Qwen3.5-0.8B-attn-only-mtp-Q8_0.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MTP_TEST_MODEL"; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.serve_mode = true;
+                config.mtp.enabled = true;
+                config.mtp_activation_policy = MTPActivationPolicy::Enabled;
+                if (fixedDepth() > 0)
+                {
+                    config.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+                    config.mtp.draft_tokens = fixedDepth();
+                }
+                config.kv_cache_precision = codec();
+                config.prefix_cache.block_size = 16;
+                config.prefill_max_bucket_size = 64;
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+            }
+
+            /** @brief Outcomes of the same requests on the pool with MTP off (oracle). */
+            std::map<std::uint64_t, Outcome> mtpOffReference(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries, int capacity)
+            {
+                auto speculative = std::move(runner_);
+                OrchestrationConfig config = speculative->config();
+                config.mtp.enabled = false;
+                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+                runner_ = TestOrchestrationHelper::create(config);
+                EXPECT_NE(runner_, nullptr);
+                std::map<std::uint64_t, Outcome> outcomes;
+                if (runner_ && runner_->initialize())
+                    outcomes = run(entries, {}, capacity);
+                else
+                    ADD_FAILURE() << "MTP-off reference runner failed: " << (runner_ ? runner_->lastError() : "");
+                runner_ = std::move(speculative);
+                return outcomes;
+            }
+
+            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
+                              const std::map<std::uint64_t, Outcome> &want, const char *what)
+            {
+                ASSERT_EQ(got.size(), want.size()) << what;
+                for (const auto &[id, expected] : want)
+                {
+                    const auto &actual = got.at(id);
+                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
+                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
+                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
+                }
+            }
+
+            /** @brief Alone, grouped with seat reuse, and against MTP off: equal bytes; MTP rounds ran. */
+            void runMTPPoolContract()
+            {
+                auto a = makeRequest(1, 9, 24, 0.0f, 1);
+                auto b = makeRequest(2, 21, 6, 0.0f, 1);
+                auto c = makeRequest(3, 150, 12, 0.8f, 5); // three prompt chunks, stochastic, authored seed
+                for (auto *r : {&a, &b, &c})
+                    r->record_logit_digests = true;
+                PerfStatsCollector::reset();
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+                }
+                // MTP proof: rounds ran, drafts were proposed and accepted.
+                EXPECT_GT(perfCounter("serving", "mtp_rounds"), 0.0);
+                EXPECT_GT(perfCounter("serving", "mtp_proposed_drafts"), 0.0);
+                EXPECT_GT(perfCounter("serving", "mtp_accepted_drafts"), 0.0);
+                EXPECT_GT(perfCounter("mtp", "pooled_serving_verifier_rows"), 0.0);
+
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding.
+                const std::map<int, std::vector<ServingBatchRequest>> together{{0, {a, b}}, {3, {c}}};
+                const auto composed = run(together, {}, 2);
+                expectSameAs(composed, solo_pool, "MTP pool, composed");
+
+                // The serial decoder's bytes: the same requests with MTP off.
+                const auto serial = mtpOffReference(together, 2);
+                expectSameAs(serial, solo_pool, "MTP off oracle");
+            }
+        };
+
+        /** fp32 with a pinned depth of three drafts per round. */
+        class PooledCPUBatchingMTPFP32 : public PooledCPUBatchingMTP
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+            int fixedDepth() const override { return 3; }
+        };
+
+        /** q16_1 (the CPU default codec) with the default dynamic depth learner. */
+        class PooledCPUBatchingMTPQ16 : public PooledCPUBatchingMTP
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+            int fixedDepth() const override { return 0; }
+        };
+    } // namespace
+
+    /** @test fp32: MTP rounds on the pool commit the serial decoder's bytes alone, grouped and in a reused seat. */
+    TEST_F(PooledCPUBatchingMTPFP32, RoundsMatchSoloGroupedAndMTPOff)
+    {
+        runMTPPoolContract();
+    }
+
+    /** @test q16_1: same contract on the CPU default codec. */
+    TEST_F(PooledCPUBatchingMTPQ16, RoundsMatchSoloGroupedAndMTPOff)
+    {
+        runMTPPoolContract();
+    }
+} // namespace llaminar2::test

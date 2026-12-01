@@ -731,6 +731,7 @@ namespace llaminar2
             else if (key == "ram_budget_mb")
             {
                 config.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(value, "prefix_cache.ram_budget_mb");
+                config.prefix_cache.ram_budget_authored = true;
             }
             else if (key == "vram_budget_mb" || key == "device_budget_mb")
             {
@@ -1309,6 +1310,7 @@ namespace llaminar2
         // Preserve the order in which categories appear in --help.
         spec.addCategory("Model Configuration")
             .addCategory("Inference Configuration")
+            .addCategory("Serving Configuration")
             .addCategory("Sampling Configuration")
             .addCategory("Chat Configuration")
             .addCategory("Benchmark Configuration")
@@ -1493,9 +1495,21 @@ namespace llaminar2
             .long_name = "--batch-size",
             .category = "Inference Configuration",
             .value_label = "<n>",
-            .description = "Batch size (default: 1)",
+            .description = "Request batch size for non-serving modes (default: 1). Serve sets concurrent requests with --parallel instead.",
             .setter = setters::parseInt(&OrchestrationConfig::batch_size, "--batch-size"),
         });
+        spec.add({
+            .long_name = "--parallel",
+            .category = "Serving Configuration",
+            .value_label = "<n>",
+            .description = "Requests that run at the same time (serve; default 1). Exact: startup fails if the system cannot provide it. Up to 32 more requests wait in arrival order; beyond that the server answers 503.",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &config, const std::string &value)
+                {
+                    config.parallel = parsePositiveIntValue(value, "--parallel");
+                }),
+        });
+
         spec.add({
             .long_name = "--threads",
             .category = "Inference Configuration",
@@ -2873,17 +2887,18 @@ namespace llaminar2
             .long_name = "--prefix-cache-storage",
             .category = "Prefix Cache",
             .value_label = "<mode>",
-            .description = "Prefix cache storage: ram, device, tiered",
-            .valid_values = {"disabled", "ram", "device", "tiered"},
+            .description = "Prefix cache storage: device, ram, disk or tiered (see the README storage table). Use --no-prefix-cache to disable caching.",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
+                    // The setter validates instead of valid_values so that
+                    // 'disabled' gets its precise --no-prefix-cache refusal.
                     auto parsed = parsePrefixCacheStorageMode(v);
                     if (!parsed)
                     {
                         throw std::invalid_argument(
                             "Invalid value for --prefix-cache-storage: '" + v +
-                            "' (valid: disabled, ram, device, tiered)");
+                            "' (valid: device, ram, disk, tiered)");
                     }
                     c.prefix_cache.storage_mode = *parsed;
                 }),
@@ -2923,6 +2938,7 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(v, "--prefix-cache-ram-budget-mb");
+                    c.prefix_cache.ram_budget_authored = true;
                 }),
         });
         spec.add({
@@ -2951,17 +2967,18 @@ namespace llaminar2
             .long_name = "--prefix-cache-terminal-state",
             .category = "Prefix Cache",
             .value_label = "<mode>",
-            .description = "Terminal state storage: off, auto, always",
-            .valid_values = {"off", "auto", "always"},
+            .description = "Keep the terminal state of cached prefixes: on (default) or off",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
+                    // Validated here, not via valid_values, so the retired
+                    // auto/always get their precise pointer to 'on'.
                     auto parsed = parsePrefixCacheTerminalStateMode(v);
                     if (!parsed)
                     {
                         throw std::invalid_argument(
                             "Invalid value for --prefix-cache-terminal-state: '" + v +
-                            "' (valid: off, auto, always)");
+                            "' (valid: on, off)");
                     }
                     c.prefix_cache.terminal_state = *parsed;
                 }),
@@ -3720,6 +3737,10 @@ namespace llaminar2
                 applyPrefixCacheYamlKey(config, normalized_key, value);
                 continue;
             }
+            if (normalized_section == "paged_kv_tiers")
+                throw std::invalid_argument(
+                    "YAML section paged_kv_tiers was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             if (normalized_section == "mtp")
             {
                 applyMTPYamlKey(config, normalized_key, value);
@@ -3747,6 +3768,15 @@ namespace llaminar2
             else if (key == "batch_size")
             {
                 config.batch_size = parsePositiveIntValue(value, key);
+            }
+            else if (key == "parallel")
+            {
+                config.parallel = parsePositiveIntValue(value, key);
+            }
+            else if (key == "serving_resident_slots" || key == "serving_response_leases" ||
+                     key == "serving_queue_capacity")
+            {
+                throw std::invalid_argument("YAML key " + key + " was removed: use parallel");
             }
             else if (key == "hostfile" || key == "mpi_hostfile")
             {
@@ -3919,6 +3949,12 @@ namespace llaminar2
             else if (normalized_key.rfind("prefix_cache_", 0) == 0)
             {
                 applyPrefixCacheYamlKey(config, normalized_key.substr(std::string("prefix_cache_").size()), value);
+            }
+            else if (normalized_key.rfind("paged_kv_tiers", 0) == 0)
+            {
+                throw std::invalid_argument(
+                    "YAML key " + normalized_key + " was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             }
             else if (normalized_key == "mtp")
             {

@@ -247,8 +247,24 @@ resolveCapturedServingGraphMemoryInventory(
 /// Configuration for a single device in a memory plan.
 class NativeContextPreparation;
 
+/** @brief Unpriced packed CPU KV intent. Only the complete allocator BOM sets its budget. */
+struct PackedCPUServingRequest
+{
+    PagedKVTierLimits tiers;       ///< Resolved pool cap and disk route; not an allocation.
+    ServingGeometry geometry; ///< Physical page and prefill chunk sizes.
+    /**
+     * Verifier rows per request (fed token plus the admitted maximum draft
+     * depth) when MTP runs on the pool; zero without MTP. Positive values add
+     * the shifted page class and the request-owned MTP state bank.
+     */
+    int mtp_verifier_rows = 0;
+};
+
 struct DevicePlanConfig
 {
+    /** Select packed instead of ring accounting; the result belongs to MemoryPlan. */
+    std::optional<PackedCPUServingRequest> packed_cpu_serving_request;
+
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
     /** Immutable event-program certificate source; production selects installed rows lazily.
@@ -308,6 +324,12 @@ struct DevicePlanConfig
      * their primary @ref device already names the same physical authority.
      */
     std::optional<PhysicalMemoryResource> associated_host_memory;
+        /** @brief Exact rank-local serving pool demand (BOM input).
+         *  Set by buildRankMemoryPlanInputs on EXACTLY ONE config per rank (the
+         *  designated host owner) when serving is selected; the consumer adds
+         *  the PhysicalMemoryOwner::ServingResponsePool owner line once for
+         *  this rank. Absent = no serving pool admission. */
+        std::optional<std::uint64_t> serving_pool_demand_bytes;
 
     /** Requested execution policy on compiled PLE consumers. Absence is valid only for
      * lower-level incremental estimates, never a production final table request. */
@@ -495,7 +517,6 @@ struct DevicePlanConfig
     {
         PrefixCacheRuntimeConfig disabled;
         disabled.enabled = false;
-        disabled.storage_mode = PrefixCacheStorageMode::Disabled;
         return disabled;
     }();
 

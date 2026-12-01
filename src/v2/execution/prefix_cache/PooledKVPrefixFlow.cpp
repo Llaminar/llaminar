@@ -1,0 +1,1235 @@
+/**
+ * @file PooledKVPrefixFlow.cpp
+ * @brief One typed prefix flow over a composed instance.
+ */
+#include "execution/prefix_cache/PooledKVPrefixFlow.h"
+#include "kernels/cpu/attention/PagedKVSection.h"
+
+#include <stdexcept>
+#include "execution/prefix_cache/BlockHash.h"
+#include "utils/PerfStatsCollector.h"
+
+namespace llaminar2
+{
+// The anonymous-namespace helpers are declared first (the same translation
+// unit's anonymous namespace is reopened here, so the later definitions are
+// the SAME functions): the public members may be defined before them.
+namespace
+{
+void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store);
+bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
+    PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
+    std::uint64_t skip_ns, std::uint64_t skip_prefix);
+void rollbackPublishedExtents(PooledKVPrefixFlow &flow,
+    PagedKVArchiveStore &store, std::uint64_t ns, std::uint64_t prefix,
+    const std::vector<PagedKVArchiveExtentKey> &published);
+void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
+    PagedKVArchiveStore &store, const std::vector<PagedKVArchiveExtentKey> &heads,
+    const std::vector<PagedKVArchiveExtentKey> &tails);
+} // namespace
+
+PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
+    std::size_t metadata_capacity, std::size_t retention_capacity,
+    std::uint64_t trust_domain, std::size_t ram_capacity)
+    : instance_(instance), owner_(retention_capacity), trust_domain_(trust_domain),
+      ram_capacity_(ram_capacity ? ram_capacity : retention_capacity),
+      records_(metadata_capacity)
+{
+    // A disk route is OPTIONAL: disk-off serving keeps every retained prefix
+    // as RAM-resident immutable backing, and pressure releases the
+    // lowest-ranked idle backing instead of moving it to a store. Every
+    // archive/extent operation refuses precisely when no store exists.
+    if (metadata_capacity == 0)
+        throw std::invalid_argument("prefix flow requires a positive metadata membership");
+    // Every layer of an attention-only pool is an attention layer in pool
+    // order; a recurrent participant states its own map when its sections
+    // are stored.
+    std::vector<int> attention(instance_.pool().geometry().layers);
+    for (std::size_t layer = 0; layer < attention.size(); ++layer)
+        attention[layer] = static_cast<int>(layer);
+    layer_map_identity_ = pagedKVLayerMapIdentity(attention, {});
+    if (trust_domain == 0)
+        throw std::invalid_argument("prefix flow requires a nonzero authenticated route trust domain");
+}
+
+PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
+    std::size_t metadata_capacity, std::size_t retention_capacity,
+    std::uint64_t trust_domain)
+    : PooledKVPrefixFlow(instance, metadata_capacity, retention_capacity,
+          trust_domain, retention_capacity)
+{}
+
+PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,
+    std::uint64_t prefix)
+{
+    for (std::size_t i = 0; i < count_; ++i)
+        if (records_[i].namespace_id == ns && records_[i].prefix_id == prefix)
+            return &records_[i];
+    return nullptr;
+}
+
+std::optional<PooledPrefixRecord> PooledKVPrefixFlow::admit(
+    std::uint64_t namespace_id, std::uint64_t prefix_id,
+    std::string_view cache_retention, std::string_view cache_key)
+{
+    const auto resolution = resolver_.resolve(cache_retention, cache_key);
+    if (!resolution.ok())
+        return std::nullopt;
+    if (const auto *existing = findRecord(namespace_id, prefix_id); existing != nullptr)
+    {
+        if (existing->live)
+            return std::nullopt; // Same identity in active use: no aliasing.
+        // An IDLE duplicate: the previous request retired; its record holds
+        // only disk ownership (extents/pending stay owned and are retired by
+        // the existing discard path). A fresh admission of an idle record is
+        // legal (the store keeps the prefix); remove the empty metadata so
+        // the fresh admission re-admits with its OWN live flag.
+        // (A stored idle record is NOT removed here — it is a HIT.)
+        return std::nullopt; // Caller falls back to restore-or-fresh
+    }
+    if (count_ == capacity())
+    {
+        // Bounded metadata full: a retention cache must never become a fixed
+        // lifetime admission quota. Evict the lowest-value IDLE record —
+        // with its exact disk obligations retired — and retry ONCE. Live or
+        // protected records are never evicted; a failed eviction (or a second
+        // refusal) leaves every record intact and refuses precisely.
+        if (!evictIdleForAdmission())
+            return std::nullopt;
+    }
+    const auto owner_key = RetentionEntryKey{namespace_id, prefix_id};
+    RetentionValueScore value;
+    value.recency = 0; // Score is owned by the §8.2 observers; fresh = 0.
+    if (!owner_.admit(owner_key, *resolution.intent, /*write_ordinal=*/ordinal(),
+            value, /*live=*/true))
+    {
+        // The RETENTION-OWNER membership can be smaller than the flow
+        // metadata membership: free one lowest-value idle record (RAM/cold
+        // victims release their backing with the record; a disk victim
+        // retires its exact extents) and retry ONCE. A failed eviction
+        // leaves every record intact and refuses precisely.
+        if (!evictIdleForAdmission())
+            return std::nullopt;
+        if (!owner_.admit(owner_key, *resolution.intent, /*write_ordinal=*/ordinal(),
+                value, /*live=*/true))
+            return std::nullopt;
+    }
+    PooledPrefixRecord rec;
+    rec.namespace_id = namespace_id;
+    rec.prefix_id = prefix_id;
+    rec.owner_key = owner_key;
+    rec.layer_map_identity = layer_map_identity_;
+    rec.live = true;
+    records_[count_++] = rec;
+    return rec;
+}
+
+bool PooledKVPrefixFlow::evictIdleForAdmission()
+{
+    // One lowest-value IDLE candidate; its whole OFFLINE ownership retires
+    // exactly; the record + owner entry are released together (ONE removal
+    // contract). LIVE records are never candidates (the owner's
+    // selectVictims excludes them; the R53a discards encode live/protected
+    // > idle). A RAM-backed or cold record holds no disk bytes, so its
+    // discard needs no quota proof — it simply releases the backing (frames)
+    // and frees the metadata slot. A disk-backed victim keeps the existing
+    // proof-gated retire path.
+    const auto victims = owner_.selectVictims(ordinal(), 4);
+    for (const auto &key : victims)
+    {
+        auto *rec = mutableRecord(key.namespace_id, key.entry_id);
+        if (rec == nullptr) continue;
+        const bool has_disk = !rec->head_extents.empty() ||
+            !rec->tail_extents.empty() || !rec->pending_retire.empty();
+        if (!has_disk)
+        {
+            // RAM backing or cold record: no disk proof required. The frames
+            // are released with the record (ONE removal contract).
+            if (removeRecord(key.namespace_id, key.entry_id))
+                return true;
+            continue;
+        }
+    }
+    // Disk-backed victims exist only on a composed disk route; disk-off
+    // flows never hold extents, so an unproven discard refuses here.
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+        return false;
+    return discardLowestVictim(*this, owner_, *store, ordinal(),
+        /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
+}
+
+PooledFrameReclaim PooledKVPrefixFlow::reclaimIdleFrames(std::size_t needed_frames)
+{
+    PooledFrameReclaim out;
+    const auto &pool = instance_.pool();
+    if (pool.unprotectedFrames() >= needed_frames)
+    {
+        out.satisfied = true;
+        return out;
+    }
+    // One ranked pass over every idle entry (the owner excludes live ones).
+    // Records may relocate during a removal, so each step re-locates by
+    // identity.
+    const auto victims = owner_.selectVictims(ordinal(), count_);
+    for (const auto &key : victims)
+    {
+        if (pool.unprotectedFrames() >= needed_frames)
+            break;
+        auto *rec = findRecord(key.namespace_id, key.entry_id);
+        if (rec == nullptr || rec->ram == nullptr || rec->live || rec->holders != 0)
+            continue;
+        const auto before = pool.unprotectedFrames();
+        bool demoted = false;
+        if (instance_.diskStore() != nullptr)
+            demoted = storeRamBacking(key.namespace_id, key.entry_id);
+        if (!demoted)
+        {
+            // Without a disk copy the backing goes with its record. A record
+            // that still owns disk extents is kept: dropping it would strand
+            // admitted quota.
+            rec = findRecord(key.namespace_id, key.entry_id);
+            if (rec == nullptr || !rec->head_extents.empty() || !rec->tail_extents.empty() ||
+                !rec->pending_retire.empty())
+                continue;
+            if (!removeRecord(key.namespace_id, key.entry_id))
+                continue;
+        }
+        const auto freed = pool.unprotectedFrames() - before;
+        (demoted ? out.frames_demoted : out.frames_dropped) += freed;
+        ++out.records;
+    }
+    out.satisfied = pool.unprotectedFrames() >= needed_frames;
+    if (out.frames_demoted)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_frames_demoted",
+            static_cast<double>(out.frames_demoted), "pooled_prefix", "cpu");
+    if (out.frames_dropped)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_frames_dropped",
+            static_cast<double>(out.frames_dropped), "pooled_prefix", "cpu");
+    if (out.records)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_records",
+            static_cast<double>(out.records), "pooled_prefix", "cpu");
+    if (!out.satisfied)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_shortfalls", 1.0,
+            "pooled_prefix", "cpu");
+    return out;
+}
+
+void PooledKVPrefixFlow::appendIdleBackingFrames(
+    std::vector<PhysicalPagePool::FrameHandle> &out) const
+{
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        const auto &rec = records_[i];
+        if (rec.ram == nullptr || rec.live || rec.holders != 0)
+            continue;
+        const auto &snapshot = rec.ram->snapshot();
+        if (!snapshot.valid())
+            continue;
+        for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
+            out.push_back(snapshot.pageAt(page)->frameIdentity());
+    }
+}
+
+bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool live)
+{
+    auto *rec = findRecord(ns, prefix);
+    if (!rec) return false;
+    rec->live = live;
+    return owner_.setLive(rec->owner_key, live);
+}
+
+RetentionIntentResolution PooledKVPrefixFlow::resolveIntent(
+    std::string_view cache_retention, std::string_view cache_key) const
+{
+    return resolver_.resolve(cache_retention, cache_key);
+}
+
+bool PooledKVPrefixFlow::takeHolder(std::uint64_t ns, std::uint64_t prefix)
+{
+    auto *rec = findRecord(ns, prefix);
+    if (!rec) return false;
+    ++rec->holders;
+    rec->live = true;
+    return owner_.setLive(rec->owner_key, true);
+}
+
+bool PooledKVPrefixFlow::dropHolder(std::uint64_t ns, std::uint64_t prefix)
+{
+    auto *rec = findRecord(ns, prefix);
+    if (!rec || rec->holders == 0) return false;
+    --rec->holders;
+    const bool blank = rec->holders == 0;
+    rec->live = !blank;
+    return owner_.setLive(rec->owner_key, !blank);
+}
+
+std::size_t PooledKVPrefixFlow::diskOwnedBytes() const
+{
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        for (const auto &e : records_[i].head_extents) bytes += e.bytes;
+        for (const auto &e : records_[i].tail_extents) bytes += e.bytes;
+        for (const auto &e : records_[i].pending_retire) bytes += e.bytes;
+    }
+    return bytes;
+}
+
+std::size_t PooledKVPrefixFlow::ramFrames() const noexcept
+{
+    std::size_t frames = 0;
+    for (std::size_t i = 0; i < count_; ++i)
+        if (records_[i].ram != nullptr)
+            frames += records_[i].ram->framePages();
+    return frames;
+}
+
+bool PooledKVPrefixFlow::hasRamFor(PooledPrefixRecord &rec, std::size_t rows) const noexcept
+{
+    return rec.ram != nullptr && rec.ram_rows == static_cast<int>(rows) &&
+        rec.ram->rows() == static_cast<int>(rows);
+}
+
+bool PooledKVPrefixFlow::setRecordTokens(std::uint64_t ns, std::uint64_t prefix,
+    const std::vector<int32_t> &tokens, std::string_view cache_key)
+{
+    auto *rec = findRecord(ns, prefix);
+    if (!rec) return false;
+    rec->record_tokens = tokens;
+    rec->record_key = cache_key;
+    return true;
+}
+
+bool PooledKVPrefixFlow::storeRamBacking(std::uint64_t ns, std::uint64_t prefix)
+{
+    // Identity-based custody: the record may be RELOCATED by a cascade
+    // compaction (swap-remove), so every mutation re-locates by identity.
+    auto *store = instance_.diskStore();
+    auto *rec = findRecord(ns, prefix);
+    if (rec == nullptr || !rec->ram)
+        return true; // Nothing to write; custody already released.
+    if (store == nullptr)
+        return false; // Disk-off: pressure releases backing, never writes it.
+    const auto layers = rec->ram->layerCount();
+    std::vector<PagedKVArchive> sections;
+    for (int layer = 0; layer < layers; ++layer)
+    {
+        auto section = rec->ram->exportLayer(layer);
+        if (!section)
+            return false; // Export failure: the backing STAYS (no half-store).
+        sections.push_back(section->withProvenance(trust_domain_, prefix));
+    }
+    std::size_t total_needed = 0;
+    for (const auto &section : sections)
+        total_needed += pagedKVArchiveExtentBytes(section.serialize().size());
+    std::vector<PagedKVArchiveExtentKey> published;
+    auto putSection = [&](const PagedKVArchive &section, int layer)
+        -> std::optional<PagedKVArchiveExtentKey>
+    {
+        std::string refusal;
+        auto key = store->put(section, prefix, ns, &refusal, layer, 0);
+        if (!key && refusal.find("quota") != std::string::npos)
+        {
+            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+                    total_needed, ns, prefix))
+            {
+                refusal.clear();
+                key = store->put(section, prefix, ns, &refusal, layer, 0);
+            }
+        }
+        return key;
+    };
+    for (std::size_t layer = 0; layer < sections.size(); ++layer)
+    {
+        auto key = putSection(sections[layer], static_cast<int>(layer));
+        if (!key)
+        {
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
+            return false; // Backing still owned; nothing changed on the record.
+        }
+        published.push_back(*key);
+    }
+    // A cascade may have compacted the record array: re-locate by identity
+    // BEFORE transferring ownership (never write into a vacated cell).
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        return false;
+    }
+    retireReplacedExtents(*this, *rec, *store, published, {});
+    rec->stored_rows = rec->ram_rows;
+    rec->trust_domain = trust_domain_;
+    rec->ancestry_id = prefix;
+    rec->ram.reset();
+    rec->ram_rows = 0;
+    rec->ram_tokens.clear();
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_evictions", 1.0,
+        "pooled_prefix", "cpu");
+    return true;
+}
+
+namespace
+{
+void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
+    PagedKVArchiveStore &store, const std::vector<PagedKVArchiveExtentKey> &heads,
+    const std::vector<PagedKVArchiveExtentKey> &tails)
+{
+    // A successful replacement store leaves the OLD generation extents as
+    // admitted residue. They coexist ONLY until the new store is durable,
+    // then retire exactly (R51: a failure keeps them OWNED in pending).
+    auto replaced = std::move(rec.head_extents);
+    auto replaced_tail = std::move(rec.tail_extents);
+    rec.head_extents = heads;
+    rec.tail_extents = tails;
+    std::vector<PagedKVArchiveExtentKey> pending;
+    auto isNew = [&](const PagedKVArchiveExtentKey &e) {
+        for (const auto &n : heads) if (n == e) return true;
+        for (const auto &n : tails) if (n == e) return true;
+        return false;
+    };
+    auto retireOne = [&](const PagedKVArchiveExtentKey &e) {
+        if (isNew(e)) return;
+        if (!store.retire(e)) pending.push_back(e);
+    };
+    for (const auto &e : replaced) retireOne(e);
+    for (const auto &e : replaced_tail) retireOne(e);
+    if (!pending.empty())
+        rec.pending_retire.insert(rec.pending_retire.end(),
+            pending.begin(), pending.end());
+}
+} // namespace
+
+bool PooledKVPrefixFlow::retainRam(std::uint64_t ns, std::uint64_t prefix,
+    const std::vector<int32_t> &tokens, PooledKVBlockForward &binding, int rows)
+{
+    auto *rec = findRecord(ns, prefix);
+    // The OWNER's demotion retains the backing even while exact co-holders
+    // remain: the backing is the protected content evidence and takes no
+    // holder, so it must be retained exactly when the owner's binding still
+    // holds the complete boundary (a stem holder never calls this).
+    if (!rec) return false;
+    if (hasRamFor(*rec, static_cast<std::size_t>(rows)))
+    {
+        rec->record_tokens = tokens; // Refresh the canonical ancestry.
+        return true;
+    }
+    // TYPED physical deficit: retained backing FRAMES bound the RAM tier.
+    // A protected (live) backing is never a victim: pick the victim by the
+    // retention owner's order among IDLE ram-backed records.
+    const auto page_tokens = instance_.table().tableGeometry().page_tokens;
+    const auto candidate_frames =
+        (static_cast<std::size_t>(rows) + page_tokens - 1) / page_tokens;
+    const bool over_provision =
+        ramFrames() >= ram_capacity_ || ramFrames() + candidate_frames > ram_capacity_;
+    if (over_provision)
+    {
+        // Prove the ACTUAL frame deficit before any admission: evict
+        // lowest-ranked eligible IDLE RAM-backed records (owner order, one
+        // list pass, unique candidates) until the admitted backing frames
+        // plus the candidate fit the cap; only then publish the new backing.
+        // A legal victim set that still cannot make room refuses (no write).
+        const auto victims = owner_.selectVictims(ordinal(), count_);
+        std::size_t made = 0;
+        for (const auto &key : victims)
+        {
+            if (ramFrames() + candidate_frames <= ram_capacity_)
+                break;
+            auto *victim = findRecord(key.namespace_id, key.entry_id);
+            if (victim == nullptr || victim->ram == nullptr || victim->holders != 0)
+                continue;
+            if (key.namespace_id == ns && key.entry_id == prefix)
+                continue;
+            if (instance_.diskStore() == nullptr)
+            {
+                // DISK-OFF pressure: the lowest-ranked idle backing (no
+                // holder, no extents by construction) is RELEASED with its
+                // record — its frames return to the pool and a later request
+                // for that prefix is a fresh miss. Nothing reaches a store.
+                if (!removeRecord(key.namespace_id, key.entry_id))
+                    continue;
+                PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_drops",
+                    1.0, "pooled_prefix", "cpu");
+                made += 1;
+                continue;
+            }
+            if (!storeRamBacking(key.namespace_id, key.entry_id))
+                continue; // Keep it; try the next candidate.
+            made += 1;
+        }
+        if (ramFrames() + candidate_frames > ram_capacity_)
+            return false; // Deficit not provable: fail closed, no fallback.
+    }
+    rec = findRecord(ns, prefix); // Re-locate after any compaction.
+    if (rec == nullptr) return false;
+    auto backing = binding.retainResidentPrefix(rows);
+    if (!backing) return false;
+    rec->ram = std::make_shared<const PooledKVBlockForward::ResidentPrefix>(
+        std::move(*backing));
+    rec->ram_rows = rows;
+    rec->ram_tokens = tokens;
+    rec->record_tokens = tokens;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_ram_retains", 1.0,
+        "pooled_prefix", "cpu");
+    return true;
+}
+
+PooledPrefixRecord *PooledKVPrefixFlow::findSharedStem(std::uint64_t ns,
+    std::string_view cache_key, const std::vector<int32_t> &prompt,
+    std::size_t &shared_rows)
+{
+    // LP: p0 = p0; p1 = p1; p2 = p2; p3 = p3
+    const auto cheapest = [](const std::vector<int32_t> &a,
+                              const std::vector<int32_t> &b) {
+        const auto n = std::min(a.size(), b.size());
+        std::size_t k = 0;
+        while (k < n && a[k] == b[k]) ++k;
+        return k;
+    };
+    shared_rows = 0;
+    PooledPrefixRecord *best = nullptr;
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        auto &rec = records_[i];
+        if (rec.namespace_id != ns || rec.record_key != cache_key) continue;
+        const bool has_content = rec.ram != nullptr ||
+            !rec.head_extents.empty() || rec.stored_rows > 0;
+        if (!has_content || rec.record_tokens.empty()) continue;
+        const auto cap = rec.ram != nullptr ? rec.ram->rows()
+            : rec.stored_rows;
+        if (cap <= 0) continue;
+        const auto common = std::min(cheapest(rec.record_tokens, prompt),
+            static_cast<std::size_t>(cap));
+        if (common > shared_rows || (common > 0 && best == nullptr))
+        {
+            shared_rows = common;
+            best = &rec;
+        }
+    }
+    return best;
+}
+
+void PooledKVPrefixFlow::registerLiveStem(std::uint64_t ns,
+    std::uint64_t prefix, int slot, std::string_view cache_key,
+    const std::vector<int32_t> &tokens)
+{
+    for (auto &entry : live_stems_)
+        if (entry.namespace_id == ns && entry.prefix_id == prefix &&
+            entry.slot == slot)
+        {
+            entry.tokens = tokens;
+            entry.cache_key = cache_key;
+            return;
+        }
+    live_stems_.push_back(PooledLiveStem{ns, prefix, slot,
+        std::string(cache_key), tokens});
+}
+
+void PooledKVPrefixFlow::unregisterLiveStem(std::uint64_t ns,
+    std::uint64_t prefix, int slot)
+{
+    for (std::size_t i = 0; i < live_stems_.size(); ++i)
+        if (live_stems_[i].namespace_id == ns && live_stems_[i].prefix_id == prefix &&
+            live_stems_[i].slot == slot)
+        {
+            live_stems_[i] = std::move(live_stems_.back());
+            live_stems_.pop_back();
+            return;
+        }
+}
+
+bool PooledKVPrefixFlow::removeRecord(std::uint64_t ns, std::uint64_t prefix)
+{
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        if (records_[i].namespace_id == ns && records_[i].prefix_id == prefix)
+        {
+            // R53b F-owner: ONE removal contract — the bounded flow slot AND
+            // the RetentionOwner entry are released together (a duplicate
+            // admission could otherwise persist through the owner channel
+            // and keep the prefix permanently unservable).
+            (void)owner_.remove(records_[i].owner_key);
+            records_[i] = std::move(records_[--count_]); // Bounded slot freed.
+            return true;
+        }
+    }
+    return false;
+}
+
+PooledPrefixRecord *PooledKVPrefixFlow::mutableRecord(
+    std::uint64_t ns, std::uint64_t prefix)
+{
+    return findRecord(ns, prefix);
+}
+
+const PooledPrefixRecord *PooledKVPrefixFlow::record(std::uint64_t ns,
+    std::uint64_t prefix) const
+{
+    for (std::size_t i = 0; i < count_; ++i)
+        if (records_[i].namespace_id == ns && records_[i].prefix_id == prefix)
+            return &records_[i];
+    return nullptr;
+}
+
+namespace
+{
+
+/** @brief R54e: the demotion rollback retires every published section; a
+ * REAL retire failure leaves the extent ADMITTED but never unowned — the key
+ * moves into the record's pending_retire (owned, retried by every later
+ * demotion/restore operation). Successes release quota; failures keep the
+ * record as the single owner. */
+void rollbackPublishedExtents(PooledKVPrefixFlow &flow, PagedKVArchiveStore &store,
+    const std::uint64_t ns, const std::uint64_t prefix,
+    const std::vector<PagedKVArchiveExtentKey> &published)
+{
+    auto *rec = flow.mutableRecord(ns, prefix);
+    for (const auto &key : published)
+    {
+        if (!store.retire(key))
+        {
+            // Defensive: the rollback runs only after a successful put under
+            // this very record's admission, so mutableRecord cannot be null
+            // here (unreachable guard; kept fail-closed rather than assumed).
+            if (rec != nullptr)
+                rec->pending_retire.push_back(key);
+        }
+    }
+}
+
+/** @brief R51 retry: pending retire failures (real remove errors) are
+ * re-attempted BEFORE any gate of the operation can refuse — a
+ * live/zero-deficit/not-resident/whole-prefix refusal still heals them.
+ * Failures stay owned in the record (never anonymous). */
+void retryPendingRetire(PooledPrefixRecord &rec, PagedKVArchiveStore &store)
+{
+    if (rec.pending_retire.empty())
+        return;
+    std::vector<PagedKVArchiveExtentKey> still;
+    for (const auto &key : rec.pending_retire)
+        if (!store.retire(key)) still.push_back(key);
+    rec.pending_retire = std::move(still);
+}
+} // namespace
+bool PooledKVPrefixFlow::retryPendingRetires(std::uint64_t ns,
+                                           std::uint64_t prefix)
+{
+    auto *rec = mutableRecord(ns, prefix);
+    if (rec == nullptr || rec->pending_retire.empty())
+        return true;
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+        return false; // No route: the owned quota cannot be released.
+    retryPendingRetire(*rec, *store); // R51 contract, same healing semantics.
+    return rec->pending_retire.empty();
+}
+
+
+
+namespace
+{
+/** @brief Non-mutating proof: after retiring @p victim_bytes across
+ * @p victim_count extent records, the store admits @p needed bytes and one
+ * more journal slot — exact arithmetic on the quota ledger (R53a: discard
+ * is never published without proof; a failed proof leaves every victim
+ * intact). */
+bool wouldAdmitAfterRetire(const DiskExtentQuota &quota, std::size_t needed,
+    std::size_t victim_bytes, std::size_t victim_count)
+{
+    if (victim_count == 0)
+        return false;
+    if (victim_bytes < needed &&
+        quota.bytesAdmitted() > victim_bytes &&
+        quota.bytesAdmitted() - victim_bytes + needed > quota.byteCapacity())
+        return false;
+    if (quota.bytesAdmitted() <= victim_bytes)
+    {
+        // Everything admitted is the victim: the freed quota is the total.
+        if (needed > quota.byteCapacity())
+            return false;
+    }
+    const std::size_t remaining = quota.count() - victim_count;
+    return remaining + 1 <= quota.capacity();
+}
+
+/** @brief §8.4 cascade-down (proof-gated): on a REAL store overflow select
+ * the lowest-ranked idle victim (never live/protected, never the record
+ * itself — a just-demoted record's own put may not discard its replacement
+ * in flight), PROVE the store admits after the victim's retirement, and only
+ * then retire its extents + remove the record. @return true when one victim
+ * was discarded (the store admission is then guaranteed). */
+bool discardLowestVictim(PooledKVPrefixFlow &flow, RetentionOwner &owner,
+    PagedKVArchiveStore &store, std::uint64_t now, std::size_t needed_bytes,
+    std::uint64_t skip_ns, std::uint64_t skip_prefix)
+{
+    auto victims = owner.selectVictims(now, 4);
+    for (const auto &key : victims)
+    {
+        if (key.namespace_id == skip_ns && key.entry_id == skip_prefix)
+            continue; // (a) the demotion's own record is never its victim.
+        auto *rec = flow.mutableRecord(key.namespace_id, key.entry_id);
+        if (!rec)
+            continue;
+        std::size_t victim_bytes = 0;
+        std::size_t victim_count = 0;
+        for (const auto &e : rec->head_extents) { victim_bytes += e.bytes; ++victim_count; }
+        for (const auto &e : rec->tail_extents) { victim_bytes += e.bytes; ++victim_count; }
+        for (const auto &e : rec->pending_retire) { victim_bytes += e.bytes; ++victim_count; }
+        if (!wouldAdmitAfterRetire(store.quota(), needed_bytes,
+                victim_bytes, victim_count))
+            continue; // A small victim cannot free enough: next candidate.
+        // R55 (finding 5): retire EVERY owned extent; a REAL retire failure
+        // keeps the extent OWNED — the failed keys move into the record's
+        // pending_retire (R51), successful frees release their quota, and the
+        // RECORD IS NOT REMOVED (never unowned quota; a silent clear would
+        // strand admitted bytes). Only a complete retire removes the victim.
+        bool any_success = false;
+        bool any_failure = false;
+        std::vector<PagedKVArchiveExtentKey> failed;
+        auto attempt = [&](const std::vector<PagedKVArchiveExtentKey> &extents) {
+            for (const auto &extent : extents)
+            {
+                if (store.retire(extent))
+                    any_success = true;
+                else
+                {
+                    any_failure = true;
+                    failed.push_back(extent);
+                }
+            }
+        };
+        attempt(rec->head_extents);
+        attempt(rec->tail_extents);
+        attempt(rec->pending_retire);
+        if (any_failure)
+        {
+            rec->pending_retire = std::move(failed);
+            rec->head_extents.clear();
+            rec->tail_extents.clear();
+            rec->stored_rows = 0;
+            rec->resident_head_rows = 0;
+            continue; // The victim survives (owned pending); next candidate.
+        }
+        rec->head_extents.clear();
+        rec->tail_extents.clear();
+        rec->pending_retire.clear();
+        rec->stored_rows = 0;
+        rec->resident_head_rows = 0;
+        const bool any = any_success;
+        const bool expired_victim = owner.expired(key, now);
+        PerfStatsCollector::addCounter("prefix_kv",
+            expired_victim ? "pooled_expired_discards" : "pooled_class_discards",
+            1.0, "pooled_prefix", "cpu");
+        // R53b F-owner / R53a F1-carried: ONE removal contract — removeRecord
+        // releases BOTH the flow slot and the owner entry; a later
+        // same-prefix request re-admits fresh (never a zombie duplicate).
+        if (!flow.removeRecord(key.namespace_id, key.entry_id))
+            return any;
+        return any;
+    }
+    return false;
+}
+} // namespace
+
+PooledPrefixDemotionOutcome PooledKVPrefixFlow::demoteTail(
+    std::uint64_t ns, std::uint64_t prefix, PooledKVBlockForward &binding,
+    std::size_t deficit_pages)
+{
+    PooledPrefixDemotionOutcome outcome;
+    auto *rec = findRecord(ns, prefix);
+    if (!rec || rec->live)
+    {
+        outcome.refusal = "demotion requires an idle admitted prefix record";
+        return outcome;
+    }
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+    {
+        outcome.refusal = "demotion requires a composed disk route (disk-off retains RAM backing only)";
+        return outcome;
+    }
+    retryPendingRetire(*rec, *store); // Before ANY operation gate.
+    if (deficit_pages == 0)
+        return outcome; // Zero deficit: nothing to do.
+    if (binding.pool() != &instance_.pool())
+    {
+        outcome.refusal = "demotion requires the composed instance's binding";
+        return outcome;
+    }
+    // Export the CURRENT live publication ONCE per layer (N1: no double
+    // export), stamp the ROUTE's trust/ancestry (the same values the restore
+    // expects), and slice the HEAD + TAIL pages out as their own per-layer
+    // extents. Rows are UNIFORM across layers (the binding's publication
+    // invariant); a skew refuses before any byte moves.
+    const auto page_tokens = binding.pageTokens();
+    const auto layers = binding.layerCount();
+    std::vector<PagedKVArchive> heads;
+    std::vector<PagedKVArchive> tails;
+    int head_rows = 0;
+    std::optional<int> rows0;
+    for (int layer = 0; layer < layers; ++layer)
+    {
+        auto section = binding.exportLayer(layer);
+        if (!section)
+        {
+            outcome.refusal = "the binding has no live publication to demote";
+            return outcome;
+        }
+        const auto rows = section->meta().rows;
+        if (!rows0.has_value())
+            rows0 = static_cast<int>(rows);
+        else if (*rows0 != static_cast<int>(rows))
+        {
+            outcome.refusal = "demotion requires uniform per-layer extents";
+            return outcome;
+        }
+        const auto pages = (rows + static_cast<std::size_t>(page_tokens) - 1) /
+            static_cast<std::size_t>(page_tokens);
+        if (deficit_pages > pages)
+            deficit_pages = pages; // Deficit-only: bounded by the chain
+                                   // (hoist: same value for every layer).
+        // TAIL-FIRST page arithmetic: the LAST `deficit_pages` pages of the
+        // chain are demoted; the final page may be PARTIAL (a mid-page
+        // terminal boundary), so the tail row count is the exact sum of the
+        // last pages' rows — never deficit*page_tokens blindly.
+        std::size_t tail_rows = 0;
+        for (std::size_t k = 0; k < deficit_pages; ++k)
+        {
+            const auto p = pages - 1 - k; // Page ordinal from the start.
+            const auto page_first = p * static_cast<std::size_t>(page_tokens);
+            const auto rows_of = rows - page_first >=
+                    static_cast<std::size_t>(page_tokens)
+                ? static_cast<std::size_t>(page_tokens)
+                : rows - page_first;
+            tail_rows += rows_of;
+        }
+        if (tail_rows >= rows)
+        {
+            outcome.refusal = "the tail deficit covers the whole prefix (no resident head remains)";
+            return outcome;
+        }
+        const auto head = rows - tail_rows;
+        if (layer == 0)
+            head_rows = static_cast<int>(head);
+        heads.push_back(section->slice(0, head).withProvenance(trust_domain_, prefix));
+        tails.push_back(section->slice(head, rows).withProvenance(trust_domain_, prefix));
+    }
+    // ALL-or-none against the store: publish the RESIDENT HEAD and the TAIL
+    // as separate per-layer extents (the restore path owns the complete
+    // prefix in the store — head + tail are both needed because a hijacked
+    // restore must be reconstructable without any live binding). A failure
+    // retires the already-published ones and truncates NOTHING.
+
+    std::vector<PagedKVArchiveExtentKey> published;
+    auto putExtent = [&](const PagedKVArchive &section, std::uint64_t gen,
+        int layer, int part) -> std::optional<PagedKVArchiveExtentKey>
+    {
+        std::string refusal;
+        auto key = store->put(section, gen, ns, &refusal, layer, part);
+        if (key) return key;
+        // §8.4 deficit-only cascade (proof-gated): a REAL store overflow
+        // selects the lowest-ranked idle victim (never live/protected, never
+        // this record), PROVES the store admits after the victim's exact
+        // retirement, and only then discards + retries ONCE. A failed proof
+        // or a second refusal leaves every victim intact and fails precisely.
+        if (refusal.find("quota") != std::string::npos)
+        {
+            const auto needed = pagedKVArchiveExtentBytes(
+                section.serialize().size());
+            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+                    needed, ns, prefix))
+            {
+                refusal.clear();
+                key = store->put(section, gen, ns, &refusal, layer, part);
+                if (key) return key;
+            }
+        }
+        return std::nullopt;
+    };
+    for (std::size_t layer = 0; layer < heads.size(); ++layer)
+    {
+        auto key = putExtent(heads[layer], prefix, static_cast<int>(layer), 0);
+        if (!key)
+        {
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
+            outcome.refusal = "head demotion store.put failed at layer " + std::to_string(layer);
+            return outcome;
+        }
+        published.push_back(*key);
+    }
+    for (std::size_t layer = 0; layer < tails.size(); ++layer)
+    {
+        auto key = putExtent(tails[layer], prefix, static_cast<int>(layer), 1);
+        if (!key)
+        {
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
+            outcome.refusal = "tail demotion store.put failed at layer " + std::to_string(layer);
+            return outcome;
+        }
+        published.push_back(*key);
+    }
+    // RAM-side retirement at the call boundary: the binding-level ATOMIC
+    // truncate (F1) — every layer prechecked and published all-or-none; a
+    // refusal means NOTHING changed (the store is rolled back and no layer
+    // lost its rows).
+    if (!binding.truncate(head_rows))
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        outcome.refusal = "binding atomic truncate refused (no layer changed; store rolled back or kept owned pending)";
+        return outcome;
+    }
+    // R55 (finding 4c): a cascade discard COMPACTS the bounded record array
+    // (swap/erase). The retained record pointer may now name a vacated cell
+    // (the demoting record can be the swapped-from last slot). Re-locate by
+    // identity before ANY record mutation — the record is the authority, and
+    // a stale pointer would silently update the wrong cell.
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        outcome.refusal = "pooled record lost during demotion compaction (record removed)";
+        return outcome;
+    }
+    rec->resident_head_rows = head_rows;
+    rec->stored_rows = *rows0; // FULL store-resident row count (pre-truncate).
+    // Split the published extents: the first `layers` are HEAD slices, the
+    // rest TAIL. Any PREVIOUS generation extents (replacement store) are
+    // retired exactly now that the new store is durable (R51).
+    std::vector<PagedKVArchiveExtentKey> head_keys;
+    std::vector<PagedKVArchiveExtentKey> tail_keys;
+    for (std::size_t layer = 0; layer < static_cast<std::size_t>(layers); ++layer)
+        head_keys.push_back(published[layer]);
+    for (std::size_t layer = static_cast<std::size_t>(layers);
+         layer < published.size(); ++layer)
+        tail_keys.push_back(published[layer]);
+    retireReplacedExtents(*this, *rec, *store, head_keys, tail_keys);
+    rec->trust_domain = trust_domain_;
+    rec->ancestry_id = prefix;
+    // Record the executed tail-first moves for the caller's accounting.
+    for (std::size_t layer = 0; layer < rec->tail_extents.size(); ++layer)
+    {
+        PagedDemotionMove move;
+        move.namespace_id = ns;
+        move.prefix_id = prefix;
+        move.page_index = layer;
+        move.extent = rec->tail_extents[layer];
+        outcome.moved.push_back(move);
+    }
+    outcome.head_rows = head_rows;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_demotions", 1.0,
+        "pooled_prefix", "cpu");
+    return outcome;
+}
+
+bool PooledKVPrefixFlow::storeFullPrefix(std::uint64_t ns,
+    std::uint64_t prefix, PooledKVBlockForward &binding,
+    std::string *refusal)
+{
+    if (refusal) refusal->clear();
+    auto *rec = findRecord(ns, prefix);
+    if (!rec)
+    {
+        if (refusal) *refusal = "storeFullPrefix requires an admitted prefix record";
+        return false;
+    }
+    if (binding.pool() != &instance_.pool())
+    {
+        if (refusal) *refusal = "storeFullPrefix requires the composed instance's binding";
+        return false;
+    }
+    auto *store = instance_.diskStore();
+    if (store == nullptr)
+    {
+        if (refusal) *refusal = "storeFullPrefix requires a composed disk route";
+        return false;
+    }
+    retryPendingRetire(*rec, *store); // Before ANY gate (R51 contract).
+    const auto layers = binding.layerCount();
+    std::vector<PagedKVArchive> sections;
+    int total_rows = 0;
+    std::optional<int> rows0;
+    for (int layer = 0; layer < layers; ++layer)
+    {
+        auto section = binding.exportLayer(layer);
+        if (!section)
+        {
+            if (refusal) *refusal = "storeFullPrefix has no live publication to store";
+            return false;
+        }
+        const auto rows = section->meta().rows;
+        if (!rows0.has_value()) rows0 = static_cast<int>(rows);
+        else if (*rows0 != static_cast<int>(rows))
+        {
+            if (refusal) *refusal = "storeFullPrefix requires uniform per-layer extents";
+            return false;
+        }
+        total_rows = static_cast<int>(rows);
+        sections.push_back(section->withProvenance(trust_domain_, prefix));
+    }
+    if (total_rows <= 0)
+    {
+        if (refusal) *refusal = "storeFullPrefix requires a positive live publication";
+        return false;
+    }
+    // ALL-or-none: every layer's complete section becomes ONE head extent
+    // (the tail list stays empty). The cascade gate (b) accounts for the
+    // WHOLE prefix's sections up-front — a per-section retry could partially
+    // discard without the multi-layer total admitting.
+    std::size_t total_needed = 0;
+    for (const auto &section : sections)
+        total_needed += pagedKVArchiveExtentBytes(section.serialize().size());
+    std::vector<PagedKVArchiveExtentKey> published;
+    for (std::size_t layer = 0; layer < sections.size(); ++layer)
+    {
+        std::string put_refusal;
+        auto key = store->put(sections[layer], prefix, ns, &put_refusal,
+            static_cast<int>(layer), 0);
+        if (!key && put_refusal.find("quota") != std::string::npos)
+        {
+            if (discardLowestVictim(*this, owner_, *store, ordinal(),
+                    total_needed, ns, prefix))
+            {
+                put_refusal.clear();
+                key = store->put(sections[layer], prefix, ns, &put_refusal,
+                    static_cast<int>(layer), 0);
+            }
+        }
+        if (!key)
+        {
+            rollbackPublishedExtents(*this, *store, ns, prefix, published);
+            if (refusal)
+                *refusal = "storeFullPrefix store.put failed: " + put_refusal;
+            return false;
+        }
+        published.push_back(*key);
+    }
+    // R55 (finding 4c): re-locate by identity after any discard compaction.
+    rec = findRecord(ns, prefix);
+    if (rec == nullptr)
+    {
+        rollbackPublishedExtents(*this, *store, ns, prefix, published);
+        if (refusal) *refusal = "pooled record lost during store compaction (record removed)";
+        return false;
+    }
+    retireReplacedExtents(*this, *rec, *store, published, {});
+    rec->resident_head_rows = 0;
+    rec->stored_rows = total_rows;
+    rec->trust_domain = trust_domain_;
+    rec->ancestry_id = prefix;
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_full_stores", 1.0,
+        "pooled_prefix", "cpu");
+    return true;
+}
+
+bool PooledKVPrefixFlow::restore(std::uint64_t ns, std::uint64_t prefix,
+    PooledKVBlockForward &binding, std::string *refusal,
+    std::optional<std::size_t> max_visible_rows, std::size_t *sections_read)
+{
+    if (sections_read) *sections_read = 0;
+    if (refusal) refusal->clear();
+    auto *rec = findRecord(ns, prefix);
+    if (!rec)
+    {
+        if (refusal) *refusal = "restore requires an admitted prefix record";
+        return false;
+    }
+    if (instance_.diskStore() == nullptr)
+    {
+        if (refusal) *refusal = "restore requires a composed disk route";
+        return false;
+    }
+    retryPendingRetire(*rec, *instance_.diskStore()); // Before ANY gate.
+    // A record that still owns an unhealed retire quarantine must not be
+    // served: the pending bytes are owned and admitted, and a failed retry
+    // is a precise refusal (never a served prefix over unhealed custody).
+    if (!rec->pending_retire.empty())
+    {
+        if (refusal)
+            *refusal = "pooled prefix has admitted quota pending retirement "
+                       "(a prior retire failed); restore is refused until "
+                       "the pending retires succeed (owned, never silent)";
+        return false;
+    }
+    if (binding.pool() != &instance_.pool())
+    {
+        if (refusal) *refusal = "restore requires the composed instance's binding";
+        return false;
+    }
+    if (rec->layer_map_identity != layer_map_identity_ || rec->expected_recurrent_layers != 0)
+    {
+        if (refusal)
+            *refusal = "pooled prefix belongs to another layer map or needs recurrent sections "
+                       "this participant cannot restore";
+        return false;
+    }
+    if (rec->head_extents.empty())
+    {
+        if (refusal) *refusal = "the prefix is not store-resident (no head extent)";
+        return false;
+    }
+    if (rec->tail_extents.empty() && rec->stored_rows <= 0)
+    {
+        if (refusal) *refusal = "the prefix is not fully resident in the store (head-only requires the stored row count)";
+        return false;
+    }
+    // S7: typed layer coverage — the record's extents must name exactly
+    // every participant-local layer once (head part 0, tail part 1 when the
+    // tail exists). Restore order comes from the typed ordinals, so a
+    // swapped, duplicated or truncated record refuses precisely instead of
+    // silently concatenating the wrong layer content. Legacy untyped
+    // sections (-1) are refused for the same reason (fail closed).
+    const auto expected = binding.layerCount();
+    std::vector<const PagedKVArchiveExtentKey *> head_by_layer(expected, nullptr);
+    std::vector<const PagedKVArchiveExtentKey *> tail_by_layer(expected, nullptr);
+    auto place = [&](const std::vector<PagedKVArchiveExtentKey> &extents,
+        std::vector<const PagedKVArchiveExtentKey *> &slots, int part,
+        std::string &why) {
+        if (extents.empty()) return true;
+        for (const auto &extent : extents)
+        {
+            if (extent.layer < 0)
+            {
+                why = "restore requires typed layer extents (legacy untyped section)";
+                return false;
+            }
+            if (extent.layer >= expected || extent.part != part)
+            {
+                why = "restore refused a segment with an unexpected layer/part identity ("
+                    + std::to_string(extent.layer) + "/" + std::to_string(extent.part) + ")";
+                return false;
+            }
+            if (slots[static_cast<std::size_t>(extent.layer)] != nullptr)
+            {
+                why = "restore refused a duplicate typed layer segment (" +
+                    std::to_string(extent.layer) + ")";
+                return false;
+            }
+            slots[static_cast<std::size_t>(extent.layer)] = &extent;
+        }
+        return true;
+    };
+    std::string typing_refusal;
+    if (!place(rec->head_extents, head_by_layer, 0, typing_refusal) ||
+        !place(rec->tail_extents, tail_by_layer, 1, typing_refusal))
+    {
+        if (refusal) *refusal = typing_refusal;
+        return false;
+    }
+    for (int layer = 0; layer < expected; ++layer)
+        if (head_by_layer[static_cast<std::size_t>(layer)] == nullptr)
+        {
+            if (refusal)
+                *refusal = "restore missing typed head layer " + std::to_string(layer);
+            return false;
+        }
+    if (!rec->tail_extents.empty())
+        for (int layer = 0; layer < expected; ++layer)
+            if (tail_by_layer[static_cast<std::size_t>(layer)] == nullptr)
+            {
+                if (refusal)
+                    *refusal = "restore missing typed tail layer " + std::to_string(layer);
+                return false;
+            }
+    // RESTORE-ON-DEMAND (S7): read only the extents that can contain the
+    // requested visible boundary. A boundary inside the resident head rows
+    // needs NO tail I/O at all; otherwise the tail is read and the import
+    // trims to the visible count. The store verifies identity and digest,
+    // and the binding enforces the ROUTE's trust/ancestry expectations
+    // BEFORE a single byte is staged.
+    std::vector<PagedKVArchive> archives;
+    auto *store = instance_.diskStore();
+    const std::size_t needed = max_visible_rows.value_or(
+        static_cast<std::size_t>(rec->stored_rows));
+    const bool skip_tail = !rec->tail_extents.empty() &&
+        static_cast<std::size_t>(rec->resident_head_rows) >= needed;
+    std::size_t bytes_read = 0;
+    for (int layer_index = 0; layer_index < expected; ++layer_index)
+    {
+        const auto *head_key = head_by_layer[static_cast<std::size_t>(layer_index)];
+        const auto *tail_key = rec->tail_extents.empty() ||
+            skip_tail ? nullptr : tail_by_layer[static_cast<std::size_t>(layer_index)];
+        std::string head_refusal, tail_refusal;
+        auto head = store->get(*head_key, &head_refusal);
+        if (!head)
+        {
+            if (refusal)
+                *refusal = "head read-back refused at layer " +
+                    std::to_string(layer_index) + ": " + head_refusal;
+            return false;
+        }
+        if (sections_read) ++(*sections_read);
+        bytes_read += head->payload().size();
+        if (tail_key == nullptr)
+        {
+            // HEAD-ONLY READ for a hybrid (tail skipped on a stem): the head
+            // extents must cover the requested visible boundary.
+            if (!rec->tail_extents.empty())
+            {
+                if (static_cast<int>(head->meta().rows) < static_cast<int>(needed))
+                {
+                    if (refusal)
+                        *refusal = "head-only restore boundary exceeds the resident head rows";
+                    return false;
+                }
+            }
+            else if (static_cast<int>(head->meta().rows) != rec->stored_rows)
+            {
+                // Whole-prefix head-only store: validate the stored count.
+                if (refusal)
+                    *refusal = "head-only restore row count disagrees with the record ("
+                        + std::to_string(head->meta().rows) + " vs " +
+                        std::to_string(rec->stored_rows) + ")";
+                return false;
+            }
+            archives.push_back(std::move(*head));
+            continue;
+        }
+        auto tail = store->get(*tail_key, &tail_refusal);
+        if (!tail)
+        {
+            if (refusal)
+                *refusal = "tail read-back refused at layer " +
+                    std::to_string(layer_index) + ": " + tail_refusal;
+            return false;
+        }
+        if (sections_read) ++(*sections_read);
+        bytes_read += tail->payload().size();
+        try
+        {
+            // Head + tail carry the SAME stamped provenance (concat refuses a
+            // mismatch before merging).
+            archives.push_back(head->concat(*tail));
+        }
+        catch (const std::exception &e)
+        {
+            if (refusal) *refusal = std::string("head+tail concat refused at layer ") +
+                std::to_string(layer_index) + ": " + e.what();
+            return false;
+        }
+    }
+    if (!binding.importPrefix(archives, rec->trust_domain, rec->ancestry_id, max_visible_rows))
+    {
+        if (refusal)
+            *refusal = "restored tail import refused (trust/ancestry or provenance gate)";
+        return false;
+    }
+    // §8.2/§8.4: the successful restore IS effective use — refresh the
+    // lifetime receipt under the same ordered path (an expired entry gains
+    // its class back; the value score/sequence advance with it).
+    (void)owner_.refresh(rec->owner_key, ordinal());
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_refreshes", 1.0,
+        "pooled_prefix", "cpu");
+    PerfStatsCollector::addCounter("prefix_kv", "pooled_restore_bytes",
+        static_cast<double>(bytes_read), "pooled_prefix", "cpu");
+    PerfStatsCollector::addCounter("prefix_kv",
+        skip_tail ? "pooled_restore_head_only" : "pooled_restore_full",
+        1.0, "pooled_prefix", "cpu");
+
+    // S7 read-only hit custody: the disk extents are the persistent tier.
+    // A hit only READS them (zero puts, zero unlinks); the store keeps the
+    // durable copy until the record is discarded/evicted by real pressure,
+    // so a valid backing can never be unlinked by a serving hit.
+    return true;
+}
+} // namespace llaminar2

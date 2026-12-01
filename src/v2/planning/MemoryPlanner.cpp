@@ -42,6 +42,8 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
+#include "planning/PagedKVInstancePlan.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
@@ -2014,6 +2016,44 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             sequence_metadata_bytes =
                 persistent_state.sequence_metadata_bytes;
 
+            if (cfg.packed_cpu_serving_request)
+            {
+                const auto format = parseKVStorageFormat(cfg.kv_precision);
+                const int mtp_verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows;
+                // Pooled MTP: an attention-only main model with one learned
+                // predictor attention layer (its shifted page class).
+                const bool pooled_mtp = mtp_verifier_rows > 0;
+                if (!cfg.device.is_cpu() ||
+                    (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
+                    cfg.total_shards != 1 || cfg.first_layer != 0 ||
+                    last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled != pooled_mtp ||
+                    (pooled_mtp && (persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
+                                    persistent_state.mtp_full_attention_layers != 1 ||
+                                    mtp_local_kv_heads != profile.n_kv_heads)) ||
+                    persistent_state.main_full_attention_layers <= 0 ||
+                    profile.flash_next || local_kv_heads != profile.n_kv_heads)
+                    throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
+                // No ring placeholder: the packed owner is sized once all mandatory
+                // host services and the response pool have reached the same physical BOM.
+                // A hybrid model keeps its recurrent line (live_recurrent_state_bytes):
+                // the serving recurrent bank claims exactly those bytes, one local
+                // GDN payload per seat, outside the adaptively sized page pool.
+                // Routed-expert weights and MoE workspaces keep their own lines
+                // for these seats; only KV moves into the pool.
+                kv_cache_bytes = 0;
+                sequence_metadata_bytes = 0;
+                // Pooled MTP keeps no ring rollback sets: rejected verifier rows
+                // are never published, and its only rollback state is the
+                // request-owned bank of pending main hidden rows, claimed on
+                // this same line.
+                if (pooled_mtp)
+                    checkpoint_state_bytes = CPUServingMTPGeometry{
+                        .seats = cfg.batch_size,
+                        .verifier_rows = mtp_verifier_rows,
+                        .residual_width = profile.d_model,
+                    }.physicalBytes();
+            }
+
             /*
              * Prefix restore owns a second, concurrent GPU memory surface:
              * one native K/V archive slot per cache family, the serialized
@@ -2030,8 +2070,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
                 cfg.prefix_cache.enabled &&
-                cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
                 cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device &&
                 has_prefix_main_state;
@@ -2200,8 +2238,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
-                cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
                 has_prefix_main_state)
             {
                 /*
@@ -2737,6 +2773,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.device.is_gpu()
                     ? cfg.weight_load_staging.device_bytes
                     : native_weight_source_staging_bytes);
+        // SERVING POOL: the CPU device BOM is the rank-local host BOM; admit the
+        // owner line exactly once (the designated config carries the demand).
+        if (cfg.device.is_cpu() && cfg.serving_pool_demand_bytes)
+            bom_builder.add(PhysicalMemoryOwner::ServingResponsePool,
+                            *cfg.serving_pool_demand_bytes);
         DeviceMemoryPlan dev_plan(
             bom_builder.build(), max_seq, activation_seq);
 
@@ -2767,7 +2808,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
              cfg.weight_load_staging.host_bytes != 0u || pipeline_host_bytes != 0u ||
              (native_table_bytes != 0u && !native_ngram_lookup) || immutable_lookup_host_bytes != 0u ||
              mixed_source_table || mixed_source_staging ||
-             (cfg.rank_ordered_resources && cfg.rank_ordered_resources->hostBytes())))
+             (cfg.rank_ordered_resources && cfg.rank_ordered_resources->hostBytes()) ||
+             cfg.serving_pool_demand_bytes.has_value()))
         {
             if (!cfg.associated_host_memory.has_value() ||
                 !cfg.associated_host_memory->valid() ||
@@ -2802,6 +2844,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());
+            // SERVING POOL (exactly one config per rank carries the demand; the
+            // aggregated host BOM receives the owner line once).
+            if (cfg.serving_pool_demand_bytes)
+                host_builder.add(PhysicalMemoryOwner::ServingResponsePool,
+                                 *cfg.serving_pool_demand_bytes);
             appendPhysicalPlan(
                 result,
                 DeviceMemoryPlan(
@@ -2809,6 +2856,54 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
     }
 
+
+    if (device_configs.size() == 1 && device_configs.front().packed_cpu_serving_request)
+    {
+        const auto &cfg = device_configs.front();
+        const auto &request = *cfg.packed_cpu_serving_request;
+        const auto allocator = std::find_if(result.devices.begin(), result.devices.end(),
+            [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
+        if (allocator == result.devices.end())
+            throw std::logic_error("Packed serving lost the mandatory physical allocator BOM");
+        // A frame holds the attention layers the participant owns; recurrent
+        // layers of a hybrid model own no pages (they are priced on their
+        // own RecurrentLiveState line, already in the mandatory BOM).
+        int attention_layers = 0;
+        for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+            attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
+        PhysicalMemoryBOMBuilder complete(allocator->bom());
+        if (request.mtp_verifier_rows > 0)
+        {
+            // Main and MTP-shifted histories are separate page classes: each
+            // has its own instance, priced as its own contribution, and the
+            // budget is split between them by per-token frame bytes.
+            auto roles = planPackedCPUServingRoleKV(allocator->bom(), request.tiers, request.geometry,
+                cfg.batch_size, allocator->max_seq_len(), attention_layers, /*shifted_layers=*/1,
+                profile.n_kv_heads, profile.head_dim, parseKVStorageFormat(cfg.kv_precision));
+            if (!roles)
+                throw PhysicalMemoryCapacityExhausted(
+                    "Packed CPU KV cannot hold one full-context request in both the main and the MTP-shifted "
+                    "history within --prefix-cache-ram-budget-mb and the remaining physical capacity");
+            complete.add(PhysicalMemoryOwner::KVCache, roles->main.total_bytes);
+            complete.add(PhysicalMemoryOwner::KVCache, roles->shifted.total_bytes);
+            result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(roles->main));
+            result.packed_cpu_serving_shifted_kv_ =
+                std::make_shared<const PagedKVInstancePlan>(std::move(roles->shifted));
+        }
+        else
+        {
+            auto packed = planPackedCPUServingKV(allocator->bom(), request.tiers, request.geometry,
+                cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
+                parseKVStorageFormat(cfg.kv_precision));
+            if (!packed)
+                throw PhysicalMemoryCapacityExhausted(
+                    "Packed CPU KV cannot hold one full-context request within "
+                    "--prefix-cache-ram-budget-mb and the remaining physical capacity");
+            complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
+            result.packed_cpu_serving_kv_ = std::make_shared<const PagedKVInstancePlan>(std::move(*packed));
+        }
+        *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());
+    }
 
     /* Seal one aggregate before any fit decision. Per-device rows below are
      * presentation only; allocation authority comes from MemoryPlan::admit(). */
@@ -2856,6 +2951,13 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
 {
     if (device_groups.empty())
         throw std::invalid_argument("Memory planning requires an explicit ownership-group inventory");
+    // Packed CPU admission currently belongs to one original rank-local continuation.
+    // Never price an elastic owner against a partial group of a shared allocator.
+    for (const auto &group : device_groups)
+        for (const auto &cfg : group)
+            if (cfg.packed_cpu_serving_request && (device_groups.size() != 1 || group.size() != 1 ||
+                !cfg.device.is_cpu() || cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph))
+                throw std::invalid_argument("Packed serving requires one original CPU continuation");
     SharedOwnerIdentities shared;
     std::map<std::pair<int,std::string>,std::vector<DevicePlanConfig>> adaptive_consumers;
     std::map<std::pair<int,std::string>,std::shared_ptr<const ResolvedImmutableRowTablePlacement>> resolved_host_providers;

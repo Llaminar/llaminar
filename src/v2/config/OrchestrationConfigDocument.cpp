@@ -54,6 +54,7 @@ namespace
     ENUM(PPSplitMode, VALUE(EQUAL), VALUE(WEIGHTED), VALUE(MANUAL))
     ENUM(MPIProfile, VALUE(AUTO), VALUE(TUNED))
     ENUM(CollectiveBackendType, VALUE(AUTO), VALUE(NCCL), VALUE(RCCL), VALUE(HETEROGENEOUS), VALUE(UPI), VALUE(MPI), VALUE(HOST))
+    ENUM(RetentionClass, VALUE(InMemory), VALUE(Default), VALUE(TieredDay))
     ENUM(ExecutionDomainScope, VALUE(AUTO), VALUE(SINGLE), VALUE(RANK_LOCAL), VALUE(NODE_LOCAL), VALUE(GLOBAL))
     ENUM(FusedAttentionBackend, VALUE(JIT), VALUE(REFERENCE), VALUE(TILED), VALUE(Q16_INTEGER))
     ENUM(RoutedExpertComputePolicy, VALUE(Unspecified), VALUE(Replicated), VALUE(Apportioned), VALUE(TensorSharded), VALUE(GateUpOwnedDownColumns), VALUE(Automatic))
@@ -62,12 +63,12 @@ namespace
     ENUM(RoutedExpertOwnerOrder, VALUE(Ordinal), VALUE(Random))
     ENUM(MoEHotExpertCacheConfig::Kind, VALUE(Percent), VALUE(Count), VALUE(Off))
     ENUM(MoERebalanceRuntimeMode, VALUE(Off), VALUE(Observe), VALUE(Dynamic))
-    ENUM(PrefixCacheStorageMode, VALUE(Disabled), VALUE(Ram), VALUE(Device), VALUE(Tiered))
+    ENUM(PrefixCacheStorageMode, VALUE(Device), VALUE(Ram), VALUE(Disk), VALUE(Tiered))
     ENUM(AdaptiveGPUCachePlacementMode, VALUE(ConsumerLocal), VALUE(DeclaredRankLocal))
     ENUM(ImmutableRowTableDistribution, VALUE(Replicated), VALUE(FixedHeadSharded))
     ENUM(AdaptiveImmutableRowBacking, VALUE(SSD), VALUE(RAM))
     ENUM(ImmutableRowStoragePreference, VALUE(Automatic), VALUE(VRAM), VALUE(RAM), VALUE(MemoryMapped), VALUE(HostAdaptiveRAMSSD), VALUE(AdaptiveVRAMRAMSSD))
-    ENUM(PrefixCacheTerminalStateMode, VALUE(Off), VALUE(Auto), VALUE(Always))
+    ENUM(PrefixCacheTerminalStateMode, VALUE(Off), VALUE(On))
     ENUM(PrefixCacheMoEPolicy, VALUE(Disabled), VALUE(PlacementFingerprint), VALUE(InvalidateOnRebalance))
     ENUM(MTPVerifyMode, VALUE(Greedy), VALUE(SpeculativeSampling))
     ENUM(MTPActivationPolicy, VALUE(Automatic), VALUE(Enabled), VALUE(Disabled))
@@ -140,7 +141,7 @@ namespace
     X(device_initial_maintenance_period_tokens) X(release_raw_expert_weights)
     RECORD(MoERebalanceRuntimeConfig, mode, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(device_budget_bytes) \
+#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
@@ -232,7 +233,8 @@ namespace
     X(tp_global_degree) X(pp_degree) X(pp_split) X(cpu_layers) X(cpu_layers_first) X(default_backend) \
     X(config_file_path) X(topology_string) X(topology_file_path) X(topology_tree) X(model_path) X(shared_predictor) \
     X(max_seq_len) X(prefill_max_bucket_size) X(use_mmap) X(prompt) X(prompt_was_explicitly_provided) X(n_predict) X(batch_size) \
-    X(n_threads) X(seed) X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
+    X(n_threads) X(seed) X(parallel) \
+    X(temperature) X(top_k) X(top_p) X(deterministic) X(chat_mode) \
     X(single_shot_chat) X(system_prompt) X(chat_template_override) X(benchmark_mode) \
     X(benchmark_campaign_path) X(benchmark_campaign_was_provided) X(benchmark_json_output_path) X(benchmark_prompt_file_path) X(benchmark_prompt_file_was_provided) \
     X(serve_mode) X(serve_port) X(serve_host) X(use_fused_attention) X(fused_attention_backend) \

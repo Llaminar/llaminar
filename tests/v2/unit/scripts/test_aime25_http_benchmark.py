@@ -315,7 +315,7 @@ class Aime25HttpBenchmarkTest(unittest.TestCase):
                 "--prefix-cache",
                 "--prefix-cache-storage", "ram",
                 "--prefix-cache-ram-budget-mb", "1024",
-                "--prefix-cache-terminal-state", "auto",
+                "--prefix-cache-terminal-state", "on",
                 "--prefix-cache-moe-policy", "placement-fingerprint",
             ),
         )

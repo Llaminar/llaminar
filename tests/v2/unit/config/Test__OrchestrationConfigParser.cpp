@@ -315,6 +315,35 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
     EXPECT_EQ(config.moe_rebalance.device_max_post_wave_load_spread_per_mille, 100u);
 }
 
+/** @test Pool and tier capacities are authored only through the prefix-cache
+ * budgets, storage and directory, and the server does not cap client
+ * retention: every retired paged-KV control is an unknown flag and YAML key,
+ * with no aliases. */
+TEST(Test__OrchestrationConfigParser, RetiredPagedKVControlsAreRejected)
+{
+    OrchestrationConfigParser parser;
+    for (const char *flag : {"--paged-kv-pool-mode", "--paged-kv-pool-cap-mb",
+                             "--paged-kv-pool-cap-bytes", "--paged-kv-host-tier",
+                             "--paged-kv-host-cap-mb", "--paged-kv-disk",
+                             "--paged-kv-disk-journal", "--paged-kv-disk-cap-mb",
+                             "--paged-kv-disk-dir", "--paged-kv-retention-ceiling"})
+    {
+        SCOPED_TRACE(flag);
+        ArgvHelper args{"llaminar2", flag, "1"};
+        EXPECT_THROW(parser.parseArgs(args.argc(), args.argv()), std::invalid_argument);
+    }
+    for (const char *key : {"pool_budget_mode", "pool_cap_mb", "pool_cap_bytes",
+                            "host_tier_mode", "host_cap_mb", "host_cap_bytes",
+                            "disk_enabled", "disk", "disk_journal_membership",
+                            "disk_cap_mb", "disk_cap_bytes", "disk_dir",
+                            "retention_classes_ceiling"})
+    {
+        SCOPED_TRACE(key);
+        EXPECT_THROW(parser.parseYamlString(std::string("paged_kv_tiers:\n  ") + key + ": 1\n"),
+                     std::invalid_argument);
+    }
+}
+
 TEST(Test__OrchestrationConfigParser, ParseArgs_RoutedExpertOwnerOrder)
 {
     OrchestrationConfigParser parser;
@@ -3413,4 +3442,67 @@ TEST(Test__OrchestrationConfigParser, NgramLocalHotCacheHasIndependentExplicitAr
     EXPECT_THROW((void)parser.parseArgs(independent.argc(), independent.argv()), std::invalid_argument);
     ArgvHelper absent{"llaminar2", "--ngram-storage", "gpu-adaptive-vram-ram-ssd"};
     EXPECT_FALSE(parser.parseArgs(absent.argc(), absent.argv()).ngram_table_policy.gpu_adaptive.local_hot_cache);
+}
+
+// ============================================================================
+// Serving capacity (--parallel) configuration tests
+// ============================================================================
+
+TEST(Test__OrchestrationConfigParser, ParallelParsesAndDefaultsToOne)
+{
+    ArgvHelper defaults{"llaminar2"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(defaults.argc(), defaults.argv()).parallel, 1);
+    ArgvHelper args{"llaminar2", "--parallel", "4"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv()).parallel, 4);
+    ArgvHelper equals{"llaminar2", "--parallel=3"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(equals.argc(), equals.argv()).parallel, 3);
+    for (const char *bad : {"0", "-1"})
+    {
+        ArgvHelper rejected{"llaminar2", "--parallel", bad};
+        EXPECT_THROW((void)OrchestrationConfigParser{}.parseArgs(rejected.argc(), rejected.argv()),
+                     std::invalid_argument) << bad;
+    }
+    EXPECT_EQ(OrchestrationConfigParser{}.parseYamlString("parallel: 2\n").parallel, 2);
+}
+
+TEST(Test__OrchestrationConfigParser, RetiredServingCapacityFlagsAreRejected)
+{
+    OrchestrationConfigParser parser;
+    for (const char *flag : {"--serving-resident-slots", "--serving-response-leases",
+                             "--serving-queue-capacity"})
+    {
+        ArgvHelper args{"llaminar2", flag, "1"};
+        EXPECT_THROW((void)parser.parseArgs(args.argc(), args.argv()), std::invalid_argument) << flag;
+    }
+    for (const char *key : {"serving_resident_slots", "serving_response_leases", "serving_queue_capacity"})
+        EXPECT_THROW((void)parser.parseYamlString(std::string(key) + ": 1\n"), std::invalid_argument) << key;
+    const auto help = OrchestrationConfigParser::getHelpText();
+    EXPECT_NE(help.find("--parallel"), std::string::npos);
+    EXPECT_EQ(help.find("--serving-resident-slots"), std::string::npos);
+}
+
+/** @test The RAM budget records whether it was authored: an authored value
+ * is exact on the CPU pool, the default adapts. The flag survives the
+ * lossless document. */
+TEST(Test__OrchestrationConfigParser, RamBudgetRecordsAuthoredIntent)
+{
+    ArgvHelper defaults{"llaminar2"};
+    EXPECT_FALSE(OrchestrationConfigParser{}.parseArgs(defaults.argc(), defaults.argv())
+                     .prefix_cache.ram_budget_authored);
+    ArgvHelper authored{"llaminar2", "--prefix-cache-ram-budget-mb", "4096"};
+    const auto config = OrchestrationConfigParser{}.parseArgs(authored.argc(), authored.argv());
+    EXPECT_TRUE(config.prefix_cache.ram_budget_authored)
+        << "an authored value equal to the default is still authored";
+    EXPECT_TRUE(deserializeOrchestrationConfig(serializeOrchestrationConfig(config))
+                    .prefix_cache.ram_budget_authored);
+    EXPECT_TRUE(OrchestrationConfigParser{}.parseYamlString("prefix_cache:\n  ram_budget_mb: 512\n")
+                    .prefix_cache.ram_budget_authored);
+}
+
+TEST(Test__OrchestrationConfigParser, ParallelDocumentRoundTrip)
+{
+    ArgvHelper args{"llaminar2", "--parallel", "5"};
+    const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
+    const auto restored = deserializeOrchestrationConfig(serializeOrchestrationConfig(config));
+    EXPECT_EQ(restored.parallel, 5);
 }

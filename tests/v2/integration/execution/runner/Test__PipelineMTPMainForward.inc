@@ -73,7 +73,6 @@ TEST_P(PipelineMTPStateOwnership, RankMTPConditionAdvancesEveryCapturedParticipa
         config.kv_cache_precision = KVCachePrecision::FP16;
         config.mtp = mtp;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         auto graph = std::make_shared<OrdinaryDGOGraph>(config, participant == 0, participant + 1 == participants, memory);
         auto owner = DeviceGraphOrchestrator::createForTest({
             .model_ctx = MockModelContext::createMinimal(), .graph_builder = graph, .physical_memory_authority = memory});
@@ -275,7 +274,6 @@ void PipelineMTPStateOwnership::runPublicMTPStreamingProof(MTPDepthPolicyMode mo
         config.max_seq_len = 512;
         config.mtp = mtp;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         auto graph = std::make_shared<OrdinaryDGOGraph>(config, participant == 0, participant == 1, memory);
         auto owner = DeviceGraphOrchestrator::createForTest({
             .model_ctx = MockModelContext::createMinimal(), .graph_builder = graph, .physical_memory_authority = memory});
@@ -314,7 +312,6 @@ void PipelineMTPStateOwnership::runPublicMTPStreamingProof(MTPDepthPolicyMode mo
     config.prefill_max_bucket_size = 256;
     config.mtp = mtp;
     config.prefix_cache.enabled = false;
-    config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
     RankExecutionPlan plan;
     plan.primary_device = GlobalDeviceAddress::fromLocalDeviceId(stages.back()->primaryDeviceId());
     plan.runtime.max_seq_len = 512;

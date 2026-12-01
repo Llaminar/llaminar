@@ -8,6 +8,7 @@
  */
 
 #include "AttentionComputeStage.h"
+#include "PooledKVBlockForward.h"
 #include "../ComputeStageUtils.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
@@ -340,9 +341,21 @@ namespace llaminar2
         }
     } // namespace
 
-    // =============================================================================
-    // AttentionComputeStage Implementation
-    // =============================================================================
+    /** @brief One native read operand and its synchronous borrow per compact decoder row. */
+    struct AttentionComputeStage::PooledOperands
+    {
+        explicit PooledOperands(std::size_t rows)
+            : reads(rows), views(rows), pointers(rows), positions(rows)
+        {
+            for (std::size_t row = 0; row < rows; ++row) pointers[row] = &views[row];
+        }
+        std::vector<PooledKVBlockForward::PooledKVReadViewLease> reads;
+        std::vector<PagedKVReadView> views;
+        std::vector<const PagedKVReadView *> pointers;
+        std::vector<int> positions;
+    };
+
+    AttentionComputeStage::~AttentionComputeStage() = default;
 
     /**
      * @brief Bind immutable attention geometry and its sole optional KV authority.
@@ -358,6 +371,14 @@ namespace llaminar2
           cpu_grouped_kv_logical_views_(
               static_cast<size_t>(std::max(0, params_.batch_size)))
     {
+        if (params_.pooled_forwards.size() > 1)
+            pooled_operands_ = std::make_unique<PooledOperands>(params_.pooled_forwards.size());
+        if (params_.device_id.is_cpu() && params_.kv_cache)
+            for (int row = 0; row < params_.batch_size; ++row)
+            {
+                cpu_cache_k_dump_names_.push_back(params_.batch_size == 1 ? "K" : "K_request_" + std::to_string(row));
+                cpu_cache_v_dump_names_.push_back(params_.batch_size == 1 ? "V" : "V_request_" + std::to_string(row));
+            }
         const auto &key_cache_policy = params_.execution_policy.key_cache;
         if (key_cache_policy.transformsOnRead())
         {
@@ -922,6 +943,117 @@ namespace llaminar2
         return reqs;
     }
 
+    bool AttentionComputeStage::executePooled()
+    {
+        const auto &members = params_.pooled_forwards;
+        const bool grouped = members.size() > 1;
+        if (!params_.device_id.is_cpu() || params_.kv_cache ||
+            params_.active_query_rows_device || params_.execution_policy.key_cache.transformsOnRead() ||
+            !params_.Q || !params_.output || params_.pooled_layer < 0 || params_.seq_len <= 0 ||
+            params_.head_dim <= 0 || params_.batch_size <= 0 ||
+            members.size() != static_cast<std::size_t>(params_.batch_size) ||
+            (grouped && params_.seq_len != 1) ||
+            !attention::isValidHeadMapping({params_.n_heads, params_.n_kv_heads,
+                params_.head_start, params_.gqa_n_rep}))
+        {
+            LOG_ERROR("[AttentionComputeStage] Invalid CPU staged block attention binding");
+            return false;
+        }
+        for (const auto *member : members)
+        {
+            if (!member || member->kvHeads() != params_.n_kv_heads ||
+                member->headDim() != params_.head_dim ||
+                (params_.kv_rotation && member->format() != KVStorageFormat::Q16_1))
+            {
+                LOG_ERROR("[AttentionComputeStage] Staged block attention has incompatible native heads");
+                return false;
+            }
+        }
+        auto *kernel = getOrCreateKernel();
+        if (!kernel) return false;
+        const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.pooled_layer)};
+        const auto *rotation = params_.kv_rotation;
+        const auto rows = std::int64_t(params_.seq_len) * params_.batch_size;
+        const auto width = std::int64_t(params_.n_heads) * params_.head_dim;
+        auto *query = dynamic_cast<FP32Tensor *>(params_.Q);
+        auto *output = dynamic_cast<FP32Tensor *>(params_.output);
+        if (rotation && (!query || !output || params_.head_dim % rotation->block_dim() != 0 ||
+            rows > std::numeric_limits<int>::max() || width > std::numeric_limits<int>::max() ||
+            query->cols() != static_cast<std::size_t>(width) || output->cols() != query->cols() ||
+            query->rows() < static_cast<std::size_t>(rows) || output->rows() < static_cast<std::size_t>(rows)))
+        {
+            LOG_ERROR("[AttentionComputeStage] Rotated staged block attention has incompatible Q/output geometry: "
+                      << "q=" << (query ? query->rows() : 0) << "x" << (query ? query->cols() : 0)
+                      << " out=" << (output ? output->rows() : 0) << "x" << (output ? output->cols() : 0)
+                      << " rows=" << rows << " width=" << width << " head_dim=" << params_.head_dim
+                      << " block=" << rotation->block_dim());
+            return false;
+        }
+        const auto in_native_basis = [&](auto &&operation) {
+            // Exactly the original cache-backed Q/V transforms: K and V are
+            // already rotated by packed append, and only the live output is
+            // inverse-rotated. Like the ring, Q is a last-use projection.
+            if (rotation)
+                rotation->rotate_rows_inplace(query->mutable_data(), static_cast<int>(rows), static_cast<int>(width));
+            if (!operation()) return false;
+            if (rotation)
+                rotation->inverse_rotate_rows_inplace(output->mutable_data(), static_cast<int>(rows), static_cast<int>(width));
+            return true;
+        };
+        try
+        {
+            if (grouped)
+            {
+                auto &scratch = *pooled_operands_;
+                return PooledKVBlockForward::consumeLayerGroup(layer, members, scratch.reads, scratch.views,
+                    [&](std::span<const PagedKVReadView> views) {
+                        for (std::size_t row = 0; row < views.size(); ++row)
+                        {
+                            const int start = members[row]->position();
+                            if (views[row].rows - start != 1) return false;
+                            scratch.positions[row] = start;
+                        }
+                        return in_native_basis([&] {
+                            return kernel->compute_pooled_request_batch_decoder(
+                                params_.Q, scratch.pointers.data(), scratch.positions.data(),
+                                params_.output, params_.batch_size, params_.n_heads,
+                                params_.n_kv_heads, params_.head_dim, params_.causal, params_.window_size,
+                                params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                        });
+                    });
+            }
+
+            auto &member = *members.front();
+            return member.consumeLayer(layer, [&](const CPUNativePagedKVView &native) {
+                const int start = member.position();
+                // A single request may supply a complete or continued prefill
+                // chunk. Its causal start is the pre-append logical frontier,
+                // not the graph bucket or an independently maintained cursor.
+                if (native.rows() - start != params_.seq_len) return false;
+                const PagedKVReadView view{.native_handle = &native, .rows = native.rows(),
+                    .heads = native.heads(), .dimension = native.dimension(), .page_tokens = member.pageTokens(),
+                    .format = native.format()};
+                const bool computed = in_native_basis([&] {
+                    return kernel->compute_pooled_snapshot_decoder(
+                        params_.Q, view, params_.output, params_.n_heads, params_.n_kv_heads,
+                        params_.head_dim, params_.causal, params_.window_size, start,
+                        params_.head_start, params_.gqa_n_rep, params_.execution_policy);
+                });
+                if (!computed)
+                    LOG_ERROR("[AttentionComputeStage] Staged block attention kernel refused: rows " << start << ".."
+                              << native.rows() << ", heads " << params_.n_heads << "/" << params_.n_kv_heads
+                              << ", head_dim " << params_.head_dim << ", format "
+                              << static_cast<int>(native.format()));
+                return computed;
+            });
+        }
+        catch (const std::logic_error &error)
+        {
+            LOG_ERROR("[AttentionComputeStage] Staged block attention refused: " << error.what());
+            return false;
+        }
+    }
+
     /**
      * @brief Attend to the bound post-append cache, or explicit cacheless operands.
      * @param ctx Participant execution context; CPU standalone tests may pass null.
@@ -933,6 +1065,7 @@ namespace llaminar2
      */
     bool AttentionComputeStage::execute(IDeviceContext *ctx)
     {
+        if (!params_.pooled_forwards.empty()) return executePooled();
         if (params_.kv_cache && params_.layer_idx < 0)
         {
             LOG_ERROR("[AttentionComputeStage] Cache-backed attention requires a valid layer binding");
@@ -1058,14 +1191,21 @@ namespace llaminar2
                             ITensor *request_k = nullptr;
                             ITensor *request_v = nullptr;
                             int request_kv_len = 0;
+                            const int request_sequence =
+                                params_.request_kv_slots_host.empty()
+                                    ? request
+                                    : params_.request_kv_slots_host[static_cast<size_t>(request)];
                             if (!params_.kv_cache->get_kv(
                                     params_.layer_idx,
-                                    request,
+                                    request_sequence,
                                     &request_k,
                                     &request_v,
                                     &request_kv_len) ||
                                 !request_k || !request_v ||
-                                request_kv_len < params_.seq_len)
+                                request_kv_len <
+                                    (params_.request_real_lengths_host.empty()
+                                         ? params_.seq_len
+                                         : params_.request_real_lengths_host[static_cast<size_t>(request)]))
                             {
                                 LOG_ERROR("[AttentionComputeStage] Native CPU grouped cache retrieval failed"
                                           << " layer=" << params_.layer_idx
@@ -1088,7 +1228,7 @@ namespace llaminar2
                             const IKVCache::KVCacheSequenceState state =
                                 params_.kv_cache->sequenceState(
                                     params_.layer_idx,
-                                    request);
+                                    request_sequence);
                             if (state.cached_tokens != request_kv_len ||
                                 request_kv_len > physical_capacity ||
                                 state.implementation_head < 0 ||
@@ -1126,9 +1266,13 @@ namespace llaminar2
                     else
                     {
                         int kv_len_out = 0;
+                        const int single_sequence =
+                            params_.request_kv_slots_host.size() == 1
+                                ? params_.request_kv_slots_host.front()
+                                : 0;
                         if (!params_.kv_cache->get_kv(
                                 params_.layer_idx,
-                                /*seq_idx=*/0,
+                                single_sequence,
                                 &cache_k,
                                 &cache_v,
                                 &kv_len_out) ||
@@ -1152,7 +1296,7 @@ namespace llaminar2
                         const IKVCache::KVCacheSequenceState sequence_state =
                             params_.kv_cache->sequenceState(
                                 params_.layer_idx,
-                                /*seq_idx=*/0);
+                                single_sequence);
                         const int physical_capacity =
                             params_.kv_cache->max_seq_len();
                         /*
@@ -1296,6 +1440,7 @@ namespace llaminar2
         }
 
         const bool is_decode_mode = (mode == AttentionMode::DECODE ||
+                                     mode == AttentionMode::BATCHED_DECODE ||
                                      (params_.seq_len < effective_kv_len && params_.batch_size == 1));
 
         LOG_TRACE("[AttentionComputeStage] Execute: batch=" << params_.batch_size
@@ -1311,16 +1456,9 @@ namespace llaminar2
                                                             << " V_type=" << (effective_V ? effective_V->dtype_name() : "null")
                                                             << " output=" << (void *)params_.output);
 
-        // Validate inputs
         if (!ensureRequiredPointers("AttentionComputeStage", {
-                                                                 {"Q", params_.Q},
-                                                                 {"K", effective_K},
-                                                                 {"V", effective_V},
-                                                                 {"output", params_.output},
-                                                             }))
-        {
+                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
             return false;
-        }
 
         if (params_.seq_len <= 0 || effective_kv_len <= 0 ||
             params_.n_heads <= 0 || params_.n_kv_heads <= 0 || params_.head_dim <= 0)
@@ -1503,14 +1641,8 @@ namespace llaminar2
         // This allows GPU tensor wrappers (like GpuTensorView from CUDA KV cache) to work.
 
         if (!ensureRequiredPointers("AttentionComputeStage", {
-                                                                 {"Q", params_.Q},
-                                                                 {"K", effective_K},
-                                                                 {"V", effective_V},
-                                                                 {"output", params_.output},
-                                                             }))
-        {
+                {"Q", params_.Q}, {"K", effective_K}, {"V", effective_V}, {"output", params_.output}}))
             return false;
-        }
 
         // Device coherence is now handled automatically by DeviceGraphExecutor at stage boundaries
         // based on the stage's coherencePolicy() (FULL by default)
@@ -1802,7 +1934,11 @@ namespace llaminar2
                 params_.head_start,
                 params_.gqa_n_rep,
                 params_.execution_policy,
-                cpu_grouped_kv_logical_views_.data());
+                cpu_grouped_kv_logical_views_.data(),
+                params_.request_real_lengths_host.size() ==
+                        static_cast<size_t>(params_.batch_size)
+                    ? params_.request_real_lengths_host.data()
+                    : nullptr);
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped request-cache decode attention"
@@ -2088,37 +2224,34 @@ namespace llaminar2
             debugEnv().attention.debug_effective_kv_snapshot &&
             debugEnv().attention.debugEffectiveKVSnapshotLayerSelected(params_.layer_idx))
             prepareEffectiveKVDumpStorage();
-        if (debug_effective_k_tensor_ && debug_effective_v_tensor_)
+        if (params_.kv_cache && params_.layer_idx >= 0 && params_.device_id.is_cpu())
+        {
+            // A cache view owns one sequence, not batch_size sequences.
+            // Describe every actual owner separately, including noncontiguous
+            // serving slots and unequal live cache lengths.
+            dump_K = nullptr;
+            dump_V = nullptr;
+            total_kv_tokens = 0;
+            for (int row = 0; row < params_.batch_size; ++row)
+            {
+                const int slot = params_.request_kv_slots_host.empty() ? row : params_.request_kv_slots_host.at(row);
+                if (params_.kv_cache->get_cached_tokens(params_.layer_idx, slot) == 0)
+                    continue;
+                ITensor *cache_k = nullptr;
+                ITensor *cache_v = nullptr;
+                int length = 0;
+                if (!params_.kv_cache->get_kv(params_.layer_idx, slot, &cache_k, &cache_v, &length) ||
+                    !cache_k || !cache_v || length <= 0)
+                    throw std::logic_error("CPU attention diagnostic cache owner has no live view");
+                info.addInput(cpu_cache_k_dump_names_.at(row).c_str(), cache_k, length, params_.n_kv_heads * params_.head_dim);
+                info.addInput(cpu_cache_v_dump_names_.at(row).c_str(), cache_v, length, params_.n_kv_heads * params_.head_dim);
+            }
+        }
+        else if (debug_effective_k_tensor_ && debug_effective_v_tensor_)
         {
             dump_K = debug_effective_k_tensor_;
             dump_V = debug_effective_v_tensor_;
             total_kv_tokens = debug_effective_k_rows_;
-        }
-        else if (params_.kv_cache && params_.layer_idx >= 0 &&
-                 !params_.device_id.is_gpu())
-        {
-            const int cached_tokens = params_.kv_cache->get_cached_tokens(params_.layer_idx, 0);
-            const bool should_read_cache = cached_tokens > 0;
-
-            if (should_read_cache)
-            {
-                ITensor *cache_k = nullptr;
-                ITensor *cache_v = nullptr;
-                int cache_kv_len = 0;
-                if (params_.kv_cache->get_kv(params_.layer_idx, 0, &cache_k, &cache_v, &cache_kv_len) &&
-                    cache_k && cache_v && cache_kv_len > 0)
-                {
-                    dump_K = cache_k;
-                    dump_V = cache_v;
-                    total_kv_tokens = static_cast<size_t>(params_.batch_size * cache_kv_len);
-                }
-                else if (cache_kv_len == 0)
-                {
-                    dump_K = nullptr;
-                    dump_V = nullptr;
-                    total_kv_tokens = 0;
-                }
-            }
         }
 
         if (params_.Q)

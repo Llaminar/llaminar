@@ -420,6 +420,44 @@ You can query `http://127.0.0.1:8080/v1/models` to find the loaded model's name.
 Stop the server with Ctrl+C, or run `docker stop llaminar` from another terminal
 before trying another example on the same devices.
 
+### Serve several requests at once
+
+By default the server runs one request at a time. `--parallel N` runs N
+requests at the same time with continuous batching. Up to 32 more requests
+wait in arrival order (or are still being delivered); beyond that the server
+answers HTTP 503. N is exact: if the system cannot run N requests at once,
+startup fails instead of serializing. Continuous batching is currently
+available for a single CPU participant; other topologies keep the serialized
+path.
+
+On a single CPU participant running a dense model without MTP, with fp32 or
+q16_1 KV storage, the server keeps the KV cache of all requests in one shared
+paged pool instead of a separate cache per request. This choice follows from
+the topology and model alone. The prefix-cache flags size that pool:
+
+| Flag | Meaning |
+|---|---|
+| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike. On CPU this is the pool. Without the flag the pool starts at 4096 MB, grows to hold one full-context request, shrinks to what the machine admits, and startup reports the size it chose. A value you set is exact: one the machine cannot admit, or one too small for a full-context request, is refused. |
+| `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
+| `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
+| `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
+
+| `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |
+|---|---|---|---|
+| `device` | GPU | GPU | RAM |
+| `ram` | GPU + RAM | GPU | RAM |
+| `disk` | GPU + disk | GPU + disk | RAM + disk |
+| `tiered` (default) | GPU + RAM + disk | GPU + disk | RAM + disk |
+
+The table describes the shared pool. Runs that do not use it yet keep the
+previous prefix cache: `ram` and `tiered` behave as before, `device` leaves
+the cache off, and `disk` is refused. To disable prefix caching, use
+`--no-prefix-cache`; `disabled` is not a storage mode. The shared pool does not have a q16_1 disk tier yet, so with the
+default `tiered` storage and the default q16_1 KV codec the server refuses to
+start and asks for `--prefix-cache-storage ram`.
+
+See `llaminar2 serve --help` for the exact syntax.
+
 ## Planning and topology
 
 ### Inspect a plan, then apply it
@@ -1338,9 +1376,20 @@ explicit, rather than reporting zero usage. PUT does not reset OS gauges.
 It resets counters and the last-request record without clearing the prefix
 cache, changing the model, or interrupting inference. A request already
 executing remains visible under `requests.active`, but its eventual outcome
-is excluded from the new epoch. `active_in_current_epoch` makes that boundary
-explicit. Queued requests are counted when the inference worker starts them.
+is excluded from the new epoch. `active_in_current_epoch` counts the active
+requests that started in the current epoch, making that boundary explicit.
+Queued requests are counted when the inference worker starts them.
 Uptime and request sequence numbers continue across resets.
+
+With continuous batching (`--parallel` N > 1) several requests
+are active at once: `requests.active` is their count, `active_requests` lists
+each with its own `sequence`, `phase`, `seconds` and `in_current_epoch`, and
+the scalar `active_phase`, `active_sequence` and `active_seconds` describe the
+oldest active request. `inference_queue.mode` is `serialized` (the
+executor's `capacity`, `admitted`, `queued`, `active`) or
+`continuous_batching` (`response_buffers` and admitted `responses`,
+`accepted_capacity` (running plus waiting) and `executing` requests, `parallel`, the
+session's running `active` and `queued` requests, and the PMA `committed_bytes`).
 
 | Field | Meaning |
 |---|---|

@@ -40,6 +40,9 @@
  */
 
 #pragma once
+#include "CPUFP32PagedKVView.h"
+#include "CPUFP32PagedKVTable.h"
+#include "CPUQ16PagedKVView.h"
 
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "../../../execution/config/RuntimeConfig.h"
@@ -177,7 +180,7 @@ namespace llaminar2
 
         /// Maximum I16 row stride for quantized Q buffers.
         /// Covers head_dim up to 256 with 32-element alignment: ((256+31)/32)*32 = 256.
-        static constexpr int kMaxI16RowStride = 256;
+        static constexpr int kMaxI16RowStride = Q16KVBlockLayout::kMaxAttentionHeadDimension;
 
         /**
          * @brief Authenticated logical-row addressing for one Q16 K/V tensor.
@@ -1112,7 +1115,8 @@ namespace llaminar2
             int head_start = 0,
             int gqa_n_rep = 0,
             const attention::AttentionExecutionPolicy &execution_policy = {},
-            const attention::AttentionKVLogicalView *kv_logical_views = nullptr) override
+            const attention::AttentionKVLogicalView *kv_logical_views = nullptr,
+            const int *query_rows_by_request = nullptr) override
         {
             (void)mpi_ctx;
             (void)device_idx;
@@ -1149,7 +1153,10 @@ namespace llaminar2
                 if (!K_by_request[request] || !V_by_request[request] ||
                     K_by_request[request]->native_type() != key_type ||
                     V_by_request[request]->native_type() != value_type ||
-                    kv_lens[request] < query_rows ||
+                    (query_rows_by_request &&
+                     (query_rows_by_request[request] <= 0 ||
+                      query_rows_by_request[request] > query_rows)) ||
+                    kv_lens[request] < (query_rows_by_request ? query_rows_by_request[request] : query_rows) ||
                     !kv_logical_views[request].validFor(kv_lens[request]))
                 {
                     LOG_ERROR("[CPUFlashAttentionKernelT] Invalid or heterogeneous native request-batch descriptor"
@@ -1223,18 +1230,32 @@ namespace llaminar2
                 LOG_ERROR("[CPUFlashAttentionKernelT] Native request batch failed whole-batch admission");
                 return false;
             }
+            // Ragged host batches: request r owns only its first real query
+            // rows; its padding rows are zeroed and never attend.
+            int request_query_rows = query_rows;
             const auto run_requests = [&](auto &&launch_request)
             {
                 for (int request = 0; request < request_count; ++request)
                 {
+                    request_query_rows = query_rows_by_request
+                                             ? query_rows_by_request[request]
+                                             : query_rows;
+                    float *request_out = out + static_cast<size_t>(request) * query_stride;
                     if (!launch_request(
                             request,
                             q + static_cast<size_t>(request) * query_stride,
-                            out + static_cast<size_t>(request) * query_stride,
+                            request_out,
                             kv_lens[request],
                             kv_logical_views[request]))
                     {
                         return false;
+                    }
+                    if (request_query_rows < query_rows)
+                    {
+                        const size_t row_elements =
+                            static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
+                        std::fill(request_out + static_cast<size_t>(request_query_rows) * row_elements,
+                                  request_out + query_stride, 0.0f);
                     }
                 }
                 return true;
@@ -1261,14 +1282,14 @@ namespace llaminar2
                             key->data(),
                             value->data(),
                             request_output,
-                            query_rows,
+                            request_query_rows,
                             kv_len,
                             n_heads,
                             n_kv_heads,
                             head_dim,
                             causal,
                             window_size,
-                            std::max(0, kv_len - query_rows),
+                            std::max(0, kv_len - request_query_rows),
                             /*mask=*/nullptr,
                             head_start,
                             gqa_n_rep,
@@ -1297,14 +1318,14 @@ namespace llaminar2
                             key->typed_data(),
                             value->typed_data(),
                             request_output,
-                            query_rows,
+                            request_query_rows,
                             kv_len,
                             n_heads,
                             n_kv_heads,
                             head_dim,
                             causal,
                             window_size,
-                            std::max(0, kv_len - query_rows),
+                            std::max(0, kv_len - request_query_rows),
                             head_start,
                             gqa_n_rep,
                             execution_policy,
@@ -1332,14 +1353,14 @@ namespace llaminar2
                             key->typed_data(),
                             value->typed_data(),
                             request_output,
-                            query_rows,
+                            request_query_rows,
                             kv_len,
                             n_heads,
                             n_kv_heads,
                             head_dim,
                             causal,
                             window_size,
-                            std::max(0, kv_len - query_rows),
+                            std::max(0, kv_len - request_query_rows),
                             head_start,
                             gqa_n_rep,
                             execution_policy,
@@ -1353,8 +1374,8 @@ namespace llaminar2
                     int kv_len, const attention::AttentionKVLogicalView &view)
                 {
                     return compute_aq8kv(query, dynamic_cast<const AttentionKeyQ8Tensor *>(K_by_request[request]),
-                        V_by_request[request], result, query_rows, kv_len, n_heads, n_kv_heads, head_dim,
-                        causal, window_size, std::max(0, kv_len - query_rows), head_start, gqa_n_rep,
+                        V_by_request[request], result, request_query_rows, kv_len, n_heads, n_kv_heads, head_dim,
+                        causal, window_size, std::max(0, kv_len - request_query_rows), head_start, gqa_n_rep,
                         execution_policy, view);
                 });
             }
@@ -1379,14 +1400,14 @@ namespace llaminar2
                             key,
                             value,
                             request_output,
-                            query_rows,
+                            request_query_rows,
                             kv_len,
                             n_heads,
                             n_kv_heads,
                             head_dim,
                             causal,
                             window_size,
-                            std::max(0, kv_len - query_rows),
+                            std::max(0, kv_len - request_query_rows),
                             head_start,
                             gqa_n_rep,
                             execution_policy,
@@ -1421,14 +1442,14 @@ namespace llaminar2
                                        key,
                                        value,
                                        request_output,
-                                       query_rows,
+                                       request_query_rows,
                                        kv_len,
                                        n_heads,
                                        n_kv_heads,
                                        head_dim,
                                        causal,
                                        window_size,
-                                       std::max(0, kv_len - query_rows),
+                                       std::max(0, kv_len - request_query_rows),
                                        head_start,
                                        gqa_n_rep,
                                        execution_policy,
@@ -1472,7 +1493,7 @@ namespace llaminar2
                         if (!key || !value)
                             return false;
                         const int position_offset =
-                            std::max(0, kv_len - query_rows);
+                            std::max(0, kv_len - request_query_rows);
                         const std::size_t offset =
                             static_cast<std::size_t>(request) * query_stride * sizeof(float);
                         return compute_prefill_q16kv(
@@ -1480,7 +1501,7 @@ namespace llaminar2
                             key,
                             value,
                             request_output,
-                            query_rows,
+                            request_query_rows,
                             kv_len,
                             n_heads,
                             n_kv_heads,
@@ -1513,7 +1534,7 @@ namespace llaminar2
                 "decode",
                 "cpu",
                 {{"requests", std::to_string(request_count)},
-                 {"query_rows", std::to_string(query_rows)},
+                 {"request_query_rows", std::to_string(request_query_rows)},
                  {"cache_view", "per_request_native_ring"},
                  {"key_type", std::to_string(static_cast<int>(key_type))},
                  {"value_type", std::to_string(static_cast<int>(value_type))},
@@ -1756,10 +1777,225 @@ namespace llaminar2
                 .withScalar("causal", "apply causal masking", KernelBufferDtype::INT32);
         }
 
+        /**
+         * @brief Execute optimized FP32 attention directly over retained native pages.
+         * @param query Exact FP32 query bank, including its actual extent.
+         * @param pages Immutable logical page order, retained through this synchronous CPU operation.
+         * @param output Exact disjoint output bank.
+         * @param query_rows Live query rows.
+         * @param query_heads Local query heads.
+         * @param causal Apply the existing causal arithmetic/mask policy.
+         * @param window_size Existing sliding window, or zero.
+         * @param position_offset Absolute first query position.
+         * @param head_start Original TP global query-head offset.
+         * @param gqa_n_rep Original global query/KV ratio, or zero to derive it.
+         * @param policy Original arithmetic/parallel policy; paging changes only addresses.
+         * @return False before any output write on malformed or overlapping banks.
+         */
+        bool compute_paged_fp32(std::span<const float> query, const CPUFP32PagedKVView &pages,
+            std::span<float> output, int query_rows, int query_heads, bool causal,
+            int window_size = 0, int position_offset = 0, int head_start = 0, int gqa_n_rep = 0,
+            const attention::AttentionExecutionPolicy &policy = {})
+        {
+            if constexpr (Precision != ActivationPrecision::FP32) return false;
+            if (pages.format() != KVStorageFormat::FP32) return false;
+            const auto kv_heads = pages.heads();
+            const auto head_dim = pages.dimension();
+            const auto page_count = pages.pageCount();
+            for (std::size_t pi = 0; pi < page_count; ++pi)
+            {
+                const auto operand = pages.operandAt(pi);
+                const auto bank = operand.storage;
+                // K and V share this exact interleaved native bank. Its row
+                // stride includes both, so coverage/alias checks never invent
+                // a full-history contiguous allocation or a padded value row.
+                cpu::CPUAttentionInvocationRequest request;
+                request.query = {query.data(), query.size_bytes()};
+                request.output = {output.data(), output.size_bytes()};
+                request.key = request.value = {bank.data(), bank.size()};
+                request.query_rows = query_rows;
+                request.kv_physical_rows = operand.rows;
+                request.query_heads = query_heads;
+                request.kv_heads = kv_heads;
+                request.head_dim = head_dim;
+                request.head_start = head_start;
+                request.gqa_n_rep = gqa_n_rep;
+                request.key_row_bytes = request.value_row_bytes = operand.token_stride_bytes;
+                if (!admitInvocation(request)) return false;
+            }
+            return compute_flash_fp32<true>(query.data(), nullptr, nullptr, output.data(), query_rows, pages.rows(),
+                query_heads, kv_heads, head_dim, causal, window_size, position_offset,
+                nullptr, head_start, gqa_n_rep, policy, {}, &pages);
+        }
+
+        /**
+         * @brief Execute native paged attention while an immutable table-bank snapshot retains every referent.
+         * @param query Exact original FP32 query bank.
+         * @param snapshot Original version/borrower retaining stable table and page storage through this call.
+         * @param output Exact disjoint output bank.
+         * @param query_rows Live query positions.
+         * @param query_heads Local query heads.
+         * @param causal Preserve the original causal policy.
+         * @param window_size Sliding window, or zero/unlimited.
+         * @param position_offset Absolute first query position.
+         * @param head_start Original TP query-head offset.
+         * @param gqa_n_rep Original TP GQA ratio, or zero to derive it.
+         * @param policy Original arithmetic/parallel policy, unchanged by table version.
+         * @return Whether the exact admitted CPU operation completed.
+         */
+        bool compute_paged_snapshot_fp32(std::span<const float> query,
+            const CPUFP32PagedKVTable::Snapshot &snapshot, std::span<float> output,
+            int query_rows, int query_heads, bool causal, int window_size = 0,
+            int position_offset = 0, int head_start = 0, int gqa_n_rep = 0,
+            const attention::AttentionExecutionPolicy &policy = {})
+        {
+            const auto view = snapshot.view();
+            return compute_paged_fp32(query, view, output, query_rows, query_heads, causal,
+                window_size, position_offset, head_start, gqa_n_rep, policy);
+        }
+
+        /**
+         * @brief Execute the original Q16 program with page addresses instead of ring addresses.
+         * @param query Exact FP32 query bank.
+         * @param pages Original native snapshot, retained through the operation.
+         * @param output Exact disjoint FP32 output bank.
+         * @param query_rows Number of live queries.
+         * @param query_heads Participant-local query heads.
+         * @param causal Use the serial causal visibility policy.
+         * @param window_size Sliding window, or zero/unlimited.
+         * @param position_offset First absolute query position.
+         * @param head_start Original global query head offset.
+         * @param gqa_n_rep Explicit global grouping ratio, or zero when local geometry supplies it.
+         * @param policy Original native CPU arithmetic partition policy.
+         * @return True only after native execution finishes.
+         */
+        bool compute_paged_q16(std::span<const float> query, const CPUNativePagedKVView &pages,
+            std::span<float> output, int query_rows, int query_heads, bool causal,
+            int window_size, int position_offset, int head_start, int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &policy)
+        {
+#if (defined(__AVX512F__) && defined(__AVX512VNNI__)) || defined(__AVX2__) || LLAMINAR_COMPILED_WITH_NEON
+            if constexpr (Precision != ActivationPrecision::FP32) return false;
+            if (pages.format() != KVStorageFormat::Q16_1 || position_offset < 0 || query_rows <= 0 ||
+                query_rows > pages.rows() - position_offset)
+                return false;
+            const CPUQ16PagedKVView native(pages);
+            return compute_prefill_q16kv<true>(query.data(), nullptr, nullptr, output.data(), query_rows,
+                pages.rows(), query_heads, pages.heads(), pages.dimension(), causal, window_size,
+                position_offset, head_start, gqa_n_rep, policy, {}, Q16QueryLayout::RowMajor,
+                ActualQueryBanks{query.size_bytes(), output.size_bytes()}, &native);
+#else
+            return false;
+#endif
+        }
+
+        bool compute_pooled_snapshot_decoder(
+            const ITensor *Q, const PagedKVReadView &paged_view,
+            ITensor *output, int n_heads, int n_kv_heads, int head_dim,
+            bool causal, int window_size, int position_offset, int head_start,
+            int gqa_n_rep, const attention::AttentionExecutionPolicy &policy) override
+        {
+            // Q and output remain FP32; the admitted snapshot chooses the
+            // native K/V operand program without a ring or materialized shadow.
+            const auto *q = dynamic_cast<const FP32Tensor *>(Q);
+            auto *out = dynamic_cast<FP32Tensor *>(output);
+            if (!q || !out || !n_heads || !n_kv_heads || !head_dim ||
+                !paged_view.valid() || position_offset < 0 || paged_view.rows <= position_offset)
+                return false;
+            // Live query rows are the rows this request appended: the snapshot
+            // ends at the last of them. The Q/output banks may be larger arena
+            // tensors; their capacity is never the attention work extent.
+            const std::size_t rows = static_cast<std::size_t>(paged_view.rows - position_offset);
+            if (q->rows() < rows || out->rows() < rows)
+                return false;
+            std::span<const float> query(q->fp32_data(), rows * q->cols());
+            std::span<float> result(out->mutable_data(), rows * out->cols());
+            // The native handle is the CPU paged KV view the stage resolved by
+            // borrowing the snapshot named by the ref (the stage retains the
+            // Snapshot for the call, so the view's referents stay alive).
+            const auto *native = static_cast<const CPUNativePagedKVView *>(paged_view.native_handle);
+            if (native->rows() != paged_view.rows || native->heads() != paged_view.heads ||
+                native->dimension() != paged_view.dimension || native->format() != paged_view.format ||
+                native->heads() != n_kv_heads || native->dimension() != head_dim ||
+                rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                return false;
+            return compute_paged_native(query, *native, result,
+                static_cast<int>(rows), n_heads, causal, window_size,
+                position_offset, head_start, gqa_n_rep, policy);
+        }
+
+        bool compute_pooled_request_batch_decoder(
+            const ITensor *Q, const PagedKVReadView *const *paged_views,
+            const int *positions, ITensor *output, int request_count,
+            int n_heads, int n_kv_heads, int head_dim, bool causal,
+            int window_size, int head_start, int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &policy) override
+        {
+            // P2 grouped pooled decode: ONE grouped entry consumes every
+            // request's exact paged view (never a stage-level row-replay loop).
+            const auto *q = dynamic_cast<const FP32Tensor *>(Q);
+            auto *out = dynamic_cast<FP32Tensor *>(output);
+            if (!q || !out || request_count <= 0 || !paged_views ||
+                !positions || !n_heads || !n_kv_heads || !head_dim)
+                return false;
+            if (q->rows() < static_cast<std::size_t>(request_count) ||
+                out->rows() < static_cast<std::size_t>(request_count))
+                return false;
+            const std::size_t cols = q->cols();
+            std::span<const float> query(q->fp32_data(),
+                static_cast<std::size_t>(request_count) * cols);
+            std::span<float> result(out->mutable_data(),
+                static_cast<std::size_t>(request_count) * out->cols());
+            for (int request = 0; request < request_count; ++request)
+            {
+                const auto *borrow = paged_views[request];
+                if (!borrow || !borrow->valid()) return false;
+                const auto *view = static_cast<const CPUNativePagedKVView *>(borrow->native_handle);
+                if (view->dimension() != borrow->dimension || view->heads() != borrow->heads ||
+                    view->rows() != borrow->rows || view->format() != borrow->format ||
+                    view->format() != paged_views[0]->format || view->dimension() != head_dim ||
+                    view->heads() != n_kv_heads || positions[request] != view->rows() - 1)
+                    return false;
+            }
+            for (int request = 0; request < request_count; ++request)
+            {
+                const auto *view = static_cast<const CPUNativePagedKVView *>(
+                    paged_views[request]->native_handle);
+                std::span<const float> request_q(
+                    query.data() + static_cast<std::size_t>(request) * cols, cols);
+                std::span<float> request_out(
+                    result.data() + static_cast<std::size_t>(request) * out->cols(),
+                    out->cols());
+                if (!compute_paged_native(request_q, *view, request_out, 1,
+                        n_heads, causal, window_size, positions[request],
+                        head_start, gqa_n_rep, policy))
+                    return false;
+            }
+            return true;
+        }
+
         // Allow parity tests to call private static helpers directly
         friend class ::AVX2Q16DotParityTest;
 
     private:
+        /** @brief Select the exact admitted page operand program; no format substitution. */
+        bool compute_paged_native(std::span<const float> query, const CPUNativePagedKVView &view,
+            std::span<float> output, int rows, int heads, bool causal, int window,
+            int position, int head_start, int gqa, const attention::AttentionExecutionPolicy &policy)
+        {
+            switch (view.format())
+            {
+            case KVStorageFormat::FP32:
+                return compute_paged_fp32(query, view, output, rows, heads, causal, window, position,
+                    head_start, gqa, policy);
+            case KVStorageFormat::Q16_1:
+                return compute_paged_q16(query, view, output, rows, heads, causal, window, position,
+                    head_start, gqa, policy);
+            default:
+                return false;
+            }
+        }
+
         /**
          * @brief Admit one invocation's banks and geometry before any worker team.
          * @param request Declared banks and geometry (actual tensor extents where known).
@@ -2193,14 +2429,43 @@ namespace llaminar2
             s2 = _mm512_reduce_add_ps(acc2);
             s3 = _mm512_reduce_add_ps(acc3);
 
-            for (; d < head_dim; ++d)
-            {
-                float qd = q[d];
-                s0 += qd * k0[d];
-                s1 += qd * k1[d];
-                s2 += qd * k2[d];
-                s3 += qd * k3[d];
-            }
+            // The serial AVX-512 contract rounds the products of complete
+            // 8- and 4-coordinate tails before summing them in lane order.
+            // Make those rounding points explicit: the compiler can otherwise
+            // fuse a different subset of the four reductions after inlining
+            // a paged address projection, despite identical K bytes.
+            const auto fold8 = [](__m256 products, float sum) {
+                alignas(32) float lanes[8];
+                _mm256_store_ps(lanes, products);
+                for (const float product : lanes) sum += product;
+                return sum;
+            };
+            const auto fold4 = [](__m128 products, float sum) {
+                alignas(16) float lanes[4];
+                _mm_store_ps(lanes, products);
+                for (const float product : lanes) sum += product;
+                return sum;
+            };
+            const auto tail = [&](const float *key, float sum) {
+                int next = d;
+                if (head_dim - next >= 8)
+                {
+                    sum = fold8(_mm256_mul_ps(_mm256_loadu_ps(q + next), _mm256_loadu_ps(key + next)), sum);
+                    next += 8;
+                }
+                if (head_dim - next >= 4)
+                {
+                    sum = fold4(_mm_mul_ps(_mm_loadu_ps(q + next), _mm_loadu_ps(key + next)), sum);
+                    next += 4;
+                }
+                for (; next < head_dim; ++next)
+                    sum = std::fma(q[next], key[next], sum);
+                return sum;
+            };
+            s0 = tail(k0, s0);
+            s1 = tail(k1, s1);
+            s2 = tail(k2, s2);
+            s3 = tail(k3, s3);
         }
 
 #endif
@@ -4986,9 +5251,10 @@ namespace llaminar2
          * `OMP_WORKSHARE_REGION`.  Each head is fully independent, so this
          * achieves near-linear scaling across CPU cores.
          *
+         * @tparam Paged Compile-time native row-address source; contiguous calls retain no runtime page-dispatch branch.
          * @param Q               Query data, row-major [seq_len, n_heads * head_dim].
-         * @param K               Key data,   row-major [kv_len, n_kv_heads * head_dim].
-         * @param V               Value data, row-major [kv_len, n_kv_heads * head_dim].
+         * @param K               Contiguous key rows; null only in the separately admitted paged specialization.
+         * @param V               Contiguous value rows; null only in the separately admitted paged specialization.
          * @param output          Output buffer,       [seq_len, n_heads * head_dim].
          * @param seq_len         Number of query positions.
          * @param kv_len          Number of key/value positions.
@@ -5001,8 +5267,14 @@ namespace llaminar2
          *                        (non-zero during decode where q_pos 0 is not
          *                        the beginning of the sequence).
          * @param mask            Optional additive mask [seq_len, kv_len] or nullptr.
+         * @param head_start      Original TP global query-head origin.
+         * @param gqa_n_rep       Original global query/KV ratio, or zero to derive it.
+         * @param execution_policy Original arithmetic and parallel ownership policy.
+         * @param kv_logical_view Original contiguous/ring address contract; absent for pages.
+         * @param paged           Exact operation-retained native pages, admitted bank-by-bank by compute_paged_fp32.
          * @return true on success, false if pointers are null or dimensions invalid.
          */
+        template <bool Paged = false>
         bool compute_flash_fp32(
             const float *Q, const float *K, const float *V, float *output,
             int seq_len, int kv_len,
@@ -5012,12 +5284,13 @@ namespace llaminar2
             int head_start = 0,
             int gqa_n_rep = 0,
             const attention::AttentionExecutionPolicy &execution_policy = {},
-            const attention::AttentionKVLogicalView &kv_logical_view = {})
+            const attention::AttentionKVLogicalView &kv_logical_view = {},
+            const CPUFP32PagedKVView *paged = nullptr)
         {
             KERNEL_PROFILE_SCOPE(KernelType::ATTENTION);
 
             // --- Input validation ---
-            if (!Q || !K || !V || !output)
+            if (!Q || (!Paged && (!K || !V)) || (Paged && !paged) || !output)
             {
                 return false;
             }
@@ -5034,7 +5307,7 @@ namespace llaminar2
             }
             if (!kv_logical_view.validFor(kv_len))
                 return false;
-            if (!admitInvocation(declaredRequest(Q, K, V, output, seq_len,
+            if (!Paged && !admitInvocation(declaredRequest(Q, K, V, output, seq_len,
                     physicalKVRows(kv_logical_view, kv_len), n_heads, n_kv_heads, head_dim,
                     head_start, gqa_n_rep, sizeof(float))))
                 return false;
@@ -5070,6 +5343,14 @@ namespace llaminar2
             // Row strides in the flat [seq_len, heads*head_dim] layout.
             const int q_stride = n_heads * head_dim;     // Q row = all Q heads concatenated
             const int kv_stride = n_kv_heads * head_dim; // K/V row = all KV heads concatenated
+            const auto key_row = [&](int logical, int head) {
+                if constexpr (Paged) return paged->key(logical, head);
+                else return K + physical_kv_row(logical) * kv_stride + static_cast<size_t>(head) * head_dim;
+            };
+            const auto value_row = [&](int logical, int head) {
+                if constexpr (Paged) return paged->value(logical, head);
+                else return V + physical_kv_row(logical) * kv_stride + static_cast<size_t>(head) * head_dim;
+            };
 
             // Profiling: track QK dot-product and V accumulation times separately.
             const bool profiling_enabled = KernelProfiler::isEnabled();
@@ -5104,8 +5385,7 @@ namespace llaminar2
                 struct FP32RowScratch
                 {
                     const float *query = nullptr;
-                    const float *key = nullptr;
-                    const float *value = nullptr;
+                    int kv_head = 0;
                     const float *mask = nullptr;
                     int query_position = 0;
                     int visible_kv_rows = 0;
@@ -5122,10 +5402,7 @@ namespace llaminar2
                     scratch.query =
                         Q + static_cast<std::size_t>(query_position) * q_stride +
                         static_cast<std::size_t>(head) * head_dim;
-                    scratch.key =
-                        K + static_cast<std::size_t>(kv_head) * head_dim;
-                    scratch.value =
-                        V + static_cast<std::size_t>(kv_head) * head_dim;
+                    scratch.kv_head = kv_head;
                     scratch.mask = mask
                                        ? mask +
                                              static_cast<std::size_t>(query_position) *
@@ -5180,14 +5457,10 @@ namespace llaminar2
                             float score3 = 0.0f;
                             dot_fp32_4row(
                                 scratch.query,
-                                scratch.key +
-                                    physical_kv_row(kv_row + 0) * kv_stride,
-                                scratch.key +
-                                    physical_kv_row(kv_row + 1) * kv_stride,
-                                scratch.key +
-                                    physical_kv_row(kv_row + 2) * kv_stride,
-                                scratch.key +
-                                    physical_kv_row(kv_row + 3) * kv_stride,
+                                key_row(kv_row + 0, scratch.kv_head),
+                                key_row(kv_row + 1, scratch.kv_head),
+                                key_row(kv_row + 2, scratch.kv_head),
+                                key_row(kv_row + 3, scratch.kv_head),
                                 head_dim,
                                 score0,
                                 score1,
@@ -5213,8 +5486,7 @@ namespace llaminar2
 
                         float score = dot_fp32(
                                           scratch.query,
-                                          scratch.key +
-                                              physical_kv_row(kv_row) * kv_stride,
+                                          key_row(kv_row, scratch.kv_head),
                                           head_dim) *
                                       scale;
                         if (scratch.mask)
@@ -5253,17 +5525,13 @@ namespace llaminar2
                                  probabilities[2] + probabilities[3];
                         accum_weighted_v_4row(
                             partial,
-                            scratch.value +
-                                physical_kv_row(kv_row + 0) * kv_stride,
+                            value_row(kv_row + 0, scratch.kv_head),
                             probabilities[0],
-                            scratch.value +
-                                physical_kv_row(kv_row + 1) * kv_stride,
+                            value_row(kv_row + 1, scratch.kv_head),
                             probabilities[1],
-                            scratch.value +
-                                physical_kv_row(kv_row + 2) * kv_stride,
+                            value_row(kv_row + 2, scratch.kv_head),
                             probabilities[2],
-                            scratch.value +
-                                physical_kv_row(kv_row + 3) * kv_stride,
+                            value_row(kv_row + 3, scratch.kv_head),
                             probabilities[3],
                             head_dim);
                     }
@@ -5275,8 +5543,7 @@ namespace llaminar2
                         new_l += probability;
                         accum_weighted_v(
                             partial,
-                            scratch.value +
-                                physical_kv_row(kv_row) * kv_stride,
+                            value_row(kv_row, scratch.kv_head),
                             probability,
                             head_dim,
                             use_avx512);
@@ -5453,14 +5720,13 @@ namespace llaminar2
                                 // Batched 4-row dot products for ILP.
                                 if (k + 3 < valid_end)
                                 {
-                                    const float *kbase = K + static_cast<size_t>(kv_h) * head_dim;
                                     float s0, s1, s2, s3;
                                     dot_fp32_4row(
                                         q_ptr,
-                                        kbase + physical_kv_row(k + 0) * kv_stride,
-                                        kbase + physical_kv_row(k + 1) * kv_stride,
-                                        kbase + physical_kv_row(k + 2) * kv_stride,
-                                        kbase + physical_kv_row(k + 3) * kv_stride,
+                                        key_row(k + 0, kv_h),
+                                        key_row(k + 1, kv_h),
+                                        key_row(k + 2, kv_h),
+                                        key_row(k + 3, kv_h),
                                         head_dim, s0, s1, s2, s3);
                                     s0 *= scale;
                                     s1 *= scale;
@@ -5484,8 +5750,7 @@ namespace llaminar2
                                 // Scalar / tail path
                                 float s = dot_fp32(
                                     q_ptr,
-                                    K + physical_kv_row(k) * kv_stride +
-                                        static_cast<size_t>(kv_h) * head_dim,
+                                    key_row(k, kv_h),
                                     head_dim);
                                 s *= scale;
 
@@ -5528,7 +5793,6 @@ namespace llaminar2
                             const auto v_start = profiling_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 
                             {
-                                const float *v_base = V + static_cast<size_t>(kv_h) * head_dim;
                                 int k = valid_start;
                                 // 4-wide batched: vectorized exp + batched V accumulation
                                 for (; k + 3 < valid_end; k += 4)
@@ -5544,10 +5808,10 @@ namespace llaminar2
 
                                     accum_weighted_v_4row(
                                         out,
-                                        v_base + physical_kv_row(k + 0) * kv_stride, pp[0],
-                                        v_base + physical_kv_row(k + 1) * kv_stride, pp[1],
-                                        v_base + physical_kv_row(k + 2) * kv_stride, pp[2],
-                                        v_base + physical_kv_row(k + 3) * kv_stride, pp[3],
+                                        value_row(k + 0, kv_h), pp[0],
+                                        value_row(k + 1, kv_h), pp[1],
+                                        value_row(k + 2, kv_h), pp[2],
+                                        value_row(k + 3, kv_h), pp[3],
                                         head_dim);
                                 }
                                 // Scalar tail: remaining valid positions
@@ -5557,7 +5821,7 @@ namespace llaminar2
                                     new_l += p;
                                     accum_weighted_v(
                                         out,
-                                        v_base + physical_kv_row(k) * kv_stride,
+                                        value_row(k, kv_h),
                                         p,
                                         head_dim,
                                         use_avx512);
@@ -5646,7 +5910,10 @@ namespace llaminar2
          *
          * V Phase: 4-wide vectorized exp via fast_exp_avx512 + batched
          * accum_weighted_v_q16_4row for maximum throughput.
+         * @tparam Paged Select the address projection only; both histories
+         * use the same integer dots, FP32 reductions and logical tiling.
          */
+        template <bool Paged = false>
         bool compute_prefill_q16kv(
             const float *Q,
             const Q16_1Tensor *K_q16, const Q16_1Tensor *V_q16,
@@ -5659,11 +5926,12 @@ namespace llaminar2
             const attention::AttentionExecutionPolicy &execution_policy = {},
             const attention::AttentionKVLogicalView &kv_logical_view = {},
             Q16QueryLayout query_layout = Q16QueryLayout::RowMajor,
-            std::optional<ActualQueryBanks> actual_query_banks = std::nullopt)
+            std::optional<ActualQueryBanks> actual_query_banks = std::nullopt,
+            const CPUQ16PagedKVView *paged = nullptr)
         {
             KERNEL_PROFILE_SCOPE(KernelType::ATTENTION);
 
-            if (!Q || !K_q16 || !V_q16 || !output)
+            if (!Q || !output)
                 return false;
             if (seq_len <= 0 || kv_len <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0)
                 return false;
@@ -5675,30 +5943,62 @@ namespace llaminar2
             const int heads_per_kv = (gqa_n_rep > 0) ? gqa_n_rep : (n_heads / n_kv_heads);
             const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-            // Q16_1 block layout: one admission shared with the request-batch preflight.
-            const auto admitted_layout = q16KVLayout(K_q16, V_q16, n_kv_heads, head_dim, kv_len, kv_logical_view);
-            if (!admitted_layout)
+            detail::Q16KVLogicalLayout ring{};
+            Q16BlockSize blk_size;
+            std::size_t native_blocks_per_head = 0;
+            const uint8_t *k_raw = nullptr, *v_raw = nullptr;
+            if constexpr (Paged)
             {
-                LOG_ERROR("[CPUFlashAttentionKernelT] Invalid Q16 prefill K/V layout or logical ring view");
-                return false;
+                if (!paged || !actual_query_banks) return false;
+                const auto &pages = paged->pages();
+                blk_size = paged->headLayout().blockSize();
+                native_blocks_per_head = paged->headLayout().blocksPerHead();
+                for (std::size_t page = 0; page < pages.pageCount(); ++page)
+                {
+                    const auto operand = pages.operandAt(page);
+                    const auto bank = operand.storage;
+                    if (!admitInvocation({
+                            .query = {Q, actual_query_banks->query_bytes},
+                            .output = {output, actual_query_banks->output_bytes},
+                            .key = {bank.data(), bank.size()}, .value = {bank.data(), bank.size()},
+                            .query_rows = seq_len, .kv_physical_rows = operand.rows,
+                            .query_heads = n_heads, .kv_heads = n_kv_heads, .head_dim = head_dim,
+                            .head_start = head_start, .gqa_n_rep = gqa_n_rep,
+                            .key_row_bytes = operand.token_stride_bytes,
+                            .value_row_bytes = operand.token_stride_bytes,
+                            .scratch_head_dim = detail::kMaxI16RowStride}))
+                        return false;
+                }
             }
-            const detail::Q16KVLogicalLayout q16_layout = *admitted_layout;
-            const Q16BlockSize blk_size = K_q16->q16_block_size();
-            const size_t block_bytes = q16_block_size_bytes(blk_size);
-            const size_t block_elems = q16_block_size_elements(blk_size);
-            const size_t blocks_per_kv_row = K_q16->blocks_per_row();
-            constexpr size_t QS_OFFSET = sizeof(float) + sizeof(int32_t); // = 8 bytes
-            const bool is_head_major = q16_layout.head_major;
-            const uint8_t *k_raw = static_cast<const uint8_t *>(K_q16->raw_data());
-            const uint8_t *v_raw = static_cast<const uint8_t *>(V_q16->raw_data());
-            if (!k_raw || !v_raw)
-                return false;
+            else
             {
+                // The exact same admission used by the native ring batch preflight.
+                const auto admitted = q16KVLayout(K_q16, V_q16, n_kv_heads, head_dim, kv_len, kv_logical_view);
+                if (!admitted)
+                {
+                    LOG_ERROR("[CPUFlashAttentionKernelT] Invalid Q16 prefill K/V layout or logical ring view");
+                    return false;
+                }
+                ring = *admitted;
+                blk_size = K_q16->q16_block_size();
+                native_blocks_per_head = ring.blocks_per_head;
+                k_raw = static_cast<const uint8_t *>(K_q16->raw_data());
+                v_raw = static_cast<const uint8_t *>(V_q16->raw_data());
                 const auto request = q16Request(Q, K_q16, V_q16, output, seq_len, n_heads, n_kv_heads,
                     head_dim, head_start, gqa_n_rep, actual_query_banks);
-                if (!request || !admitInvocation(*request))
-                    return false;
+                if (!request || !admitInvocation(*request)) return false;
             }
+            const size_t block_bytes = q16_block_size_bytes(blk_size);
+            const size_t block_elems = q16_block_size_elements(blk_size);
+            constexpr size_t QS_OFFSET = sizeof(float) + sizeof(int32_t); // = 8 bytes
+            const auto key_block = [&](int row, int head, std::size_t index) {
+                if constexpr (Paged) return paged->block(row, head, index, false);
+                else return k_raw + ring.blockIndex(row, head, index) * block_bytes;
+            };
+            const auto value_block = [&](int row, int head, std::size_t index) {
+                if constexpr (Paged) return paged->block(row, head, index, true);
+                else return v_raw + ring.blockIndex(row, head, index) * block_bytes;
+            };
 
             const int q_stride = n_heads * head_dim;
             const auto query_head = [&](int query_position,
@@ -5717,8 +6017,7 @@ namespace llaminar2
             };
 
             // Physical cache tiling is independent of canonical arithmetic.
-            const std::size_t q16_head_row_bytes =
-                q16_layout.blocks_per_head * block_bytes;
+            const std::size_t q16_head_row_bytes = native_blocks_per_head * block_bytes;
             const int kv_tile = detail::selectCPUFlashKVTile(
                 cpu::fa2_policy::CPUFA2KVStoragePair::Q16_1,
                 head_dim,
@@ -5823,25 +6122,12 @@ namespace llaminar2
                     int kv_row = visible.begin;
                     while (kv_row < visible.end)
                     {
-                        if (q16_layout.blocks_per_head == 1 &&
-                            kv_row + 3 < visible.end)
+                        if (native_blocks_per_head == 1 && kv_row + 3 < visible.end)
                         {
-                            const std::uint8_t *block0 =
-                                k_raw + q16_layout.blockIndex(
-                                            kv_row + 0, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block1 =
-                                k_raw + q16_layout.blockIndex(
-                                            kv_row + 1, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block2 =
-                                k_raw + q16_layout.blockIndex(
-                                            kv_row + 2, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block3 =
-                                k_raw + q16_layout.blockIndex(
-                                            kv_row + 3, scratch.kv_head, 0) *
-                                            block_bytes;
+                            const auto *block0 = key_block(kv_row + 0, scratch.kv_head, 0);
+                            const auto *block1 = key_block(kv_row + 1, scratch.kv_head, 0);
+                            const auto *block2 = key_block(kv_row + 2, scratch.kv_head, 0);
+                            const auto *block3 = key_block(kv_row + 3, scratch.kv_head, 0);
                             float scale0 = 0.0f;
                             float scale1 = 0.0f;
                             float scale2 = 0.0f;
@@ -5892,14 +6178,10 @@ namespace llaminar2
 
                         float score = 0.0f;
                         for (std::size_t block = 0;
-                             block < q16_layout.blocks_per_head;
+                             block < native_blocks_per_head;
                              ++block)
                         {
-                            const std::size_t block_index =
-                                q16_layout.blockIndex(
-                                    kv_row, scratch.kv_head, block);
-                            const std::uint8_t *stored =
-                                k_raw + block_index * block_bytes;
+                            const auto *stored = key_block(kv_row, scratch.kv_head, block);
                             float stored_scale = 0.0f;
                             std::memcpy(
                                 &stored_scale,
@@ -5935,7 +6217,7 @@ namespace llaminar2
                                                  float &new_l)
                 {
                     int kv_row = visible.begin;
-                    if (q16_layout.blocks_per_head == 1)
+                    if (native_blocks_per_head == 1)
                     {
                         for (; kv_row + 3 < visible.end; kv_row += 4)
                         {
@@ -5952,22 +6234,10 @@ namespace llaminar2
                                 probabilities[3]);
                             new_l += probabilities[0] + probabilities[1] +
                                      probabilities[2] + probabilities[3];
-                            const std::uint8_t *block0 =
-                                v_raw + q16_layout.blockIndex(
-                                            kv_row + 0, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block1 =
-                                v_raw + q16_layout.blockIndex(
-                                            kv_row + 1, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block2 =
-                                v_raw + q16_layout.blockIndex(
-                                            kv_row + 2, scratch.kv_head, 0) *
-                                            block_bytes;
-                            const std::uint8_t *block3 =
-                                v_raw + q16_layout.blockIndex(
-                                            kv_row + 3, scratch.kv_head, 0) *
-                                            block_bytes;
+                            const auto *block0 = value_block(kv_row + 0, scratch.kv_head, 0);
+                            const auto *block1 = value_block(kv_row + 1, scratch.kv_head, 0);
+                            const auto *block2 = value_block(kv_row + 2, scratch.kv_head, 0);
+                            const auto *block3 = value_block(kv_row + 3, scratch.kv_head, 0);
                             float scale0 = 0.0f;
                             float scale1 = 0.0f;
                             float scale2 = 0.0f;
@@ -6001,14 +6271,10 @@ namespace llaminar2
                             new_m);
                         new_l += probability;
                         for (std::size_t block = 0;
-                             block < q16_layout.blocks_per_head;
+                             block < native_blocks_per_head;
                              ++block)
                         {
-                            const std::size_t block_index =
-                                q16_layout.blockIndex(
-                                    kv_row, scratch.kv_head, block);
-                            const std::uint8_t *stored =
-                                v_raw + block_index * block_bytes;
+                            const auto *stored = value_block(kv_row, scratch.kv_head, block);
                             float stored_scale = 0.0f;
                             std::memcpy(
                                 &stored_scale,
@@ -6104,7 +6370,7 @@ namespace llaminar2
                     // The grouped verifier must read the same logical cache
                     // rows as serial decode, so both layouts share the same
                     // address formula as every native Q16 attention regime.
-                    const size_t blocks_per_head = q16_layout.blocks_per_head;
+                    const size_t blocks_per_head = native_blocks_per_head;
 
                     float block_scores[detail::kMaxKVTile];
 
@@ -6160,21 +6426,17 @@ namespace llaminar2
                                     // Fast path: 1 block per head
                                     if (k + 3 < valid_end)
                                     {
-                                        const uint8_t *b0 = k_raw + q16_layout.blockIndex(k + 0, kv_h, 0) * block_bytes;
-                                        const uint8_t *b1 = k_raw + q16_layout.blockIndex(k + 1, kv_h, 0) * block_bytes;
-                                        const uint8_t *b2 = k_raw + q16_layout.blockIndex(k + 2, kv_h, 0) * block_bytes;
-                                        const uint8_t *b3 = k_raw + q16_layout.blockIndex(k + 3, kv_h, 0) * block_bytes;
+                                        const auto *b0 = key_block(k + 0, kv_h, 0);
+                                        const auto *b1 = key_block(k + 1, kv_h, 0);
+                                        const auto *b2 = key_block(k + 2, kv_h, 0);
+                                        const auto *b3 = key_block(k + 3, kv_h, 0);
 
                                         if (k + 7 < valid_end)
                                         {
-                                            detail::prefetchCPUAttentionL1(
-                                                k_raw + q16_layout.blockIndex(k + 4, kv_h, 0) * block_bytes);
-                                            detail::prefetchCPUAttentionL1(
-                                                k_raw + q16_layout.blockIndex(k + 5, kv_h, 0) * block_bytes);
-                                            detail::prefetchCPUAttentionL1(
-                                                k_raw + q16_layout.blockIndex(k + 6, kv_h, 0) * block_bytes);
-                                            detail::prefetchCPUAttentionL1(
-                                                k_raw + q16_layout.blockIndex(k + 7, kv_h, 0) * block_bytes);
+                                            detail::prefetchCPUAttentionL1(key_block(k + 4, kv_h, 0));
+                                            detail::prefetchCPUAttentionL1(key_block(k + 5, kv_h, 0));
+                                            detail::prefetchCPUAttentionL1(key_block(k + 6, kv_h, 0));
+                                            detail::prefetchCPUAttentionL1(key_block(k + 7, kv_h, 0));
                                         }
 
                                         float kd0, kd1, kd2, kd3;
@@ -6208,7 +6470,7 @@ namespace llaminar2
                                     }
 
                                     // Scalar tail
-                                    const uint8_t *blk_s = k_raw + q16_layout.blockIndex(k, kv_h, 0) * block_bytes;
+                                    const auto *blk_s = key_block(k, kv_h, 0);
                                     float kd;
                                     std::memcpy(&kd, blk_s, sizeof(float));
                                     const int16_t *k_qs = reinterpret_cast<const int16_t *>(blk_s + QS_OFFSET);
@@ -6224,8 +6486,7 @@ namespace llaminar2
                                     float s = 0.0f;
                                     for (size_t bi = 0; bi < blocks_per_head; ++bi)
                                     {
-                                        const size_t blk_idx = q16_layout.blockIndex(k, kv_h, bi);
-                                        const uint8_t *blk_ptr = k_raw + blk_idx * block_bytes;
+                                        const auto *blk_ptr = key_block(k, kv_h, bi);
                                         float kd;
                                         std::memcpy(&kd, blk_ptr, sizeof(float));
                                         const int16_t *k_qs = reinterpret_cast<const int16_t *>(blk_ptr + QS_OFFSET);
@@ -6268,14 +6529,10 @@ namespace llaminar2
                                 {
                                     if (k + 7 < valid_end)
                                     {
-                                        detail::prefetchCPUAttentionL1(
-                                            v_raw + q16_layout.blockIndex(k + 4, kv_h, 0) * block_bytes);
-                                        detail::prefetchCPUAttentionL1(
-                                            v_raw + q16_layout.blockIndex(k + 5, kv_h, 0) * block_bytes);
-                                        detail::prefetchCPUAttentionL1(
-                                            v_raw + q16_layout.blockIndex(k + 6, kv_h, 0) * block_bytes);
-                                        detail::prefetchCPUAttentionL1(
-                                            v_raw + q16_layout.blockIndex(k + 7, kv_h, 0) * block_bytes);
+                                        detail::prefetchCPUAttentionL1(value_block(k + 4, kv_h, 0));
+                                        detail::prefetchCPUAttentionL1(value_block(k + 5, kv_h, 0));
+                                        detail::prefetchCPUAttentionL1(value_block(k + 6, kv_h, 0));
+                                        detail::prefetchCPUAttentionL1(value_block(k + 7, kv_h, 0));
                                     }
 
                                     alignas(16) float pp[4];
@@ -6288,10 +6545,10 @@ namespace llaminar2
                                         pp[0], pp[1], pp[2], pp[3]);
                                     new_l += pp[0] + pp[1] + pp[2] + pp[3];
 
-                                    const uint8_t *vb0 = v_raw + q16_layout.blockIndex(k + 0, kv_h, 0) * block_bytes;
-                                    const uint8_t *vb1 = v_raw + q16_layout.blockIndex(k + 1, kv_h, 0) * block_bytes;
-                                    const uint8_t *vb2 = v_raw + q16_layout.blockIndex(k + 2, kv_h, 0) * block_bytes;
-                                    const uint8_t *vb3 = v_raw + q16_layout.blockIndex(k + 3, kv_h, 0) * block_bytes;
+                                    const auto *vb0 = value_block(k + 0, kv_h, 0);
+                                    const auto *vb1 = value_block(k + 1, kv_h, 0);
+                                    const auto *vb2 = value_block(k + 2, kv_h, 0);
+                                    const auto *vb3 = value_block(k + 3, kv_h, 0);
 
                                     float vd0, vd1, vd2, vd3;
                                     std::memcpy(&vd0, vb0, sizeof(float));
@@ -6313,7 +6570,7 @@ namespace llaminar2
                                 {
                                     const float p = std::exp(block_scores[static_cast<size_t>(k - k0)] - new_m);
                                     new_l += p;
-                                    const uint8_t *blk_ptr = v_raw + q16_layout.blockIndex(k, kv_h, 0) * block_bytes;
+                                    const auto *blk_ptr = value_block(k, kv_h, 0);
                                     float vd;
                                     std::memcpy(&vd, blk_ptr, sizeof(float));
                                     accum_weighted_v_q16(out,
@@ -6330,8 +6587,7 @@ namespace llaminar2
                                     new_l += p;
                                     for (size_t bi = 0; bi < blocks_per_head; ++bi)
                                     {
-                                        const size_t blk_idx = q16_layout.blockIndex(k, kv_h, bi);
-                                        const uint8_t *blk_ptr = v_raw + blk_idx * block_bytes;
+                                        const auto *blk_ptr = value_block(k, kv_h, bi);
                                         float vd;
                                         std::memcpy(&vd, blk_ptr, sizeof(float));
                                         const int16_t *v_qs = reinterpret_cast<const int16_t *>(blk_ptr + QS_OFFSET);

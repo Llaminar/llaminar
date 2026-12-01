@@ -16,6 +16,7 @@
 
 #include "config/ConfigValidator.h"
 #include "config/OrchestrationConfig.h"
+#include "execution/config/ServingCapacity.h"
 
 #include <algorithm>
 #include <set>
@@ -276,6 +277,22 @@ namespace llaminar2
             .applies = [](const OrchestrationConfig &c) { return c.max_seq_len <= 0; },
             .check = [](const OrchestrationConfig &) -> std::optional<std::string>
             { return "Context length must be positive."; },
+        });
+
+        // --parallel is the serving capacity; --batch-size may not name a
+        // different number of concurrent requests.
+        v.addRule({
+            .id = "serving-parallel-batch-size",
+            .description = "--parallel sets concurrent serving requests; --batch-size may not differ",
+            .fix_hint = "Omit --batch-size when serving with --parallel",
+            .applies = [](const OrchestrationConfig &c) {
+                return c.parallel != 1 && c.batch_size != 1 && c.batch_size != c.parallel;
+            },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                return "--batch-size " + std::to_string(c.batch_size) + " conflicts with --parallel " +
+                       std::to_string(c.parallel) + "; concurrent serving requests are set only by --parallel.";
+            },
         });
 
         v.addRule({

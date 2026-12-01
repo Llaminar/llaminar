@@ -858,7 +858,24 @@ or join maintenance. `prefixStateProbe()` is a separate explicit diagnostic
 that may synchronize live caches; ordinary HTTP/SSE logging must never invoke
 it, even when the corresponding log level is enabled.
 
+Native MPI bootstrap preserves the original rank and worker placement admitted
+by `NativeCPUPlacement` and `MPINUMAMapping`. MPI's application delimiter keeps
+launcher options separate from the application argument list. The original-entry
+claim and programmatic bootstrap reject the presence of a legacy placement-helper
+marker or receipt before native placement or launch. Diagnostic helper execution
+is test-only and does not select a product placement policy.
+
 ## 6. Memory, coherence, and weights
+
+`NUMAAllocator` owns exact page ranges, revocation, residency certification and
+allocation rollback/publication. `firstTouchPopulateRange` is the single caller-thread
+placement transaction for both allocator-owned storage and external receive ranges.
+It prepares the complete possible-node mask and captures both thread settings
+before binding, then restores and independently reads back both settings before
+page certification. A rejected or contradictory restoration is fatal even when
+the other setting was restored. Revoking an owned range with `MADV_DONTNEED`
+is not reversible; external callers must promise a complete overwrite. A
+successful placement syscall alone never certifies physical residency.
 
 ### 6.1 Activation and workspace ownership
 
@@ -1773,6 +1790,33 @@ joins the existing reset publication on its exact stream before overwriting
 resident control banks. Ordinary admission does not require speculative graph
 capacity; this storage contract alone does not certify a composed model
 generation loop or a pipeline follower protocol.
+
+### 8.1 Continuous batching and the packed KV pool
+
+HTTP serving resolves one typed serving capacity (resident slots S, queue Q,
+response leases R) whose response pool is admitted through
+`PhysicalMemoryAuthority`. Runners that provide serving rows
+(`IInferenceRunner::servingRowsUnsupportedReason` is empty) serve every S,
+including S = 1, through `ServingSession`, which steps resident rows together
+and admits queued requests into free slots. Other topologies use
+`SerializedInferenceExecutor`; an authored S > 1 they cannot honour fails
+startup.
+
+On one original CPU participant running a dense attention-only model without
+MTP, with a supported pooled codec, `resolvePackedCPUServingRoute` replaces
+the ring KV with one packed paged pool whose seats are the serving slots. The
+route follows from those facts alone; the paged-KV controls only bound the pool
+and are refused where the facts select the ring. The planner seals the pool's native KV
+codec into `PagedKVInstancePlan::table_geometry.format`; the runner never
+transcodes between codecs. `PagedKVInstance` owns the pool, table, seats and
+optional disk route; `PooledServingSlotOwner` binds slots to seats, and
+`PooledKVPrefixFlow` owns prefix retention: immutable resident backing shared
+by exact cache key and token ancestry, frame-deficit pressure, and, only with a
+configured disk route, demotion to and read-only restore from typed disk
+extents. Without a disk route, pressure releases the lowest-ranked idle backing
+and archive operations refuse. The design, codec set and remaining steps live
+in `docs/v2/projects/2026-12/design_continuous_batching_20261201.md` and the
+plan beside it.
 
 ## 9. Kernels and backends
 

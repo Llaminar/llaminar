@@ -3526,6 +3526,7 @@ namespace llaminar2
             deps.physical_memory_authority =
                 physicalMemoryAuthorityForModel(model_ctx);
             deps.weight_manager = weight_mgr;
+            deps.packed_cpu_serving_kv = config.packed_cpu_serving_kv;
             orchestrator = std::make_unique<DeviceGraphOrchestrator>(
                 std::move(deps));
         }

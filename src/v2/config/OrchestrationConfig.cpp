@@ -13,8 +13,10 @@
 #include "OrchestrationConfig.h"
 #include "config/ActivationPrecisionPolicy.h"
 #include "config/ConfigValidator.h"
+#include "execution/config/ServingCapacity.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include "utils/Logger.h"
+#include <stdexcept>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
@@ -1688,6 +1690,25 @@ namespace llaminar2
     OrchestrationConfig OrchestrationConfig::defaults()
     {
         return OrchestrationConfig{};
+    }
+
+    void OrchestrationConfig::bindServingCapacityToRunnerSlots(bool serving_consumer)
+    {
+        if (!serving_consumer)
+        {
+            if (parallel != 1)
+                throw std::invalid_argument("--parallel applies only to serve");
+            return;
+        }
+        if (batch_size != 1 && batch_size != parallel)
+            throw std::invalid_argument(
+                "serve: --batch-size is not a serving option; concurrent requests are set by --parallel");
+        batch_size = parallel;
+    }
+
+    ServingCapacityRequest OrchestrationConfig::servingCapacityRequest() const
+    {
+        return ServingCapacityRequest::forParallel(parallel);
     }
 
 } // namespace llaminar2

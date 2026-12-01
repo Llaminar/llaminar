@@ -92,7 +92,6 @@ namespace llaminar2::test
         // Select the supported disabled policy rather than admitting unused
         // production-default RAM/cache budgets into its tiny observation.
         plan.runtime.prefix_cache.enabled = false;
-        plan.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         RankInventory inventory;
         inventory.rank = 0;
         inventory.cpu_execution = CPUExecutionGeometry::local();

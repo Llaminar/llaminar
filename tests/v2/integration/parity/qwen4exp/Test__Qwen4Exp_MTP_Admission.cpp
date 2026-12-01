@@ -453,7 +453,7 @@ TEST(Qwen4ExpTensorShardedROCmTP4, Fixed3Retained3RestoredPrefixPlusOneMatchesSe
     config.prefix_cache.enabled = true;
     config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
     config.prefix_cache.block_size = 64;
-    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
+    config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::On;
     publishOrchestrationStartupPolicy(config);
     auto runner = TestOrchestrationHelper::create(config);
     ASSERT_NE(runner, nullptr);

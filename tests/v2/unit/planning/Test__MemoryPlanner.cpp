@@ -19,6 +19,7 @@
 #include "models/qwen/LayerGraphIdentity.h"
 #include <gtest/gtest.h>
 #include "planning/MemoryPlanner.h"
+#include "planning/PagedKVInstancePlan.h"
 #include "fixtures/backends/NativeOrderingEventGroupReplayAccess.h"
 #include "fixtures/backends/NativeContextPreparationReplayAccess.h"
 #include "backends/NativeContextRuntimePolicy.h"
@@ -382,6 +383,329 @@ TEST(Test__MemoryPlanner, DistributedTPDoesNotInventLocalCollective)
         EXPECT_EQ(plan.devices.front().collective_bytes(), 0u);
         EXPECT_GT(plan.devices.front().weight_bytes(), 0u);
         EXPECT_GT(plan.devices.front().activation_bytes(), 0u);
+    }
+}
+
+
+
+/** @test One CPU cache owner line replaces exactly the ring quote at the same useful context. */
+TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    PagedKVTierLimits tiers;
+    tiers.pool_cap_bytes = std::size_t{1} << 30;
+    for (const int seats : {1, 3})
+    {
+        DevicePlanConfig cfg;
+        cfg.world_rank = 0;
+        cfg.device = cpu;
+        cfg.device_total_bytes = 8ull << 30;
+        cfg.device_free_bytes = cfg.device_total_bytes;
+        cfg.max_seq_len = 1024;
+        cfg.batch_size = seats;
+        cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        cfg.device_compute_units = 4;
+        cfg.kv_precision = "FP32";
+        const auto ordinary = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(ordinary.fits());
+        ASSERT_GT(ordinary.devices.at(0).kv_cache_bytes(), 0u);
+
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiers, ServingGeometry{8, 64}};
+        const auto selected = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(selected.fits());
+        const auto packed = selected.packedCPUServingKV();
+        ASSERT_TRUE(packed);
+        EXPECT_EQ(packed->pool_geometry.layers, 24u);
+        EXPECT_EQ(packed->table_geometry.page_tokens, 8);
+        EXPECT_EQ(packed->table_geometry.bank_count, static_cast<std::size_t>(3 * seats + 2));
+        EXPECT_GE(packed->pool_geometry.frames, static_cast<std::size_t>(seats * (cfg.max_seq_len / 8)));
+        const auto *bom = selected.physicalPlan().find({0, cpu});
+        ASSERT_NE(bom, nullptr);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
+        EXPECT_EQ(selected.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+        EXPECT_LE(packed->total_bytes, tiers.pool_cap_bytes);
+        EXPECT_FALSE(ordinary.packedCPUServingKV());
+
+        // The resource has exactly a cap's worth of room AFTER paying all mandatory owners.
+        const auto non_kv = bom->incrementalBytes() - packed->total_bytes;
+        cfg.device_free_bytes = non_kv + tiers.pool_cap_bytes;
+        cfg.packed_cpu_serving_request->tiers = {}; // Auto, with no authored byte value.
+        const auto automatic = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(automatic.fits());
+        ASSERT_TRUE(automatic.packedCPUServingKV());
+        EXPECT_EQ(automatic.packedCPUServingKV()->total_bytes, packed->total_bytes);
+        EXPECT_EQ(automatic.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(automatic.packedCPUServingKV()->table_geometry.frame_capacity, packed->table_geometry.frame_capacity);
+        EXPECT_EQ(automatic.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
+
+        // A new mandatory response reservation competes on the SAME allocator.
+        // The budget bounds all KV in the pool and must be admittable: a budget
+        // above what remains is refused, never clamped to what fits, and all
+        // non-KV demand stays intact.
+        cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes / 2;
+        cfg.packed_cpu_serving_request->tiers = tiers;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = tiers.pool_cap_bytes / 4;
+        const auto constrained = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(constrained.fits());
+        ASSERT_TRUE(constrained.packedCPUServingKV());
+        EXPECT_LT(constrained.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(constrained.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::ServingResponsePool),
+                  *cfg.serving_pool_demand_bytes);
+        EXPECT_LE(constrained.packedCPUServingKV()->total_bytes, tiers.pool_cap_bytes / 4);
+        cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.serving_pool_demand_bytes.reset();
+        cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = 1;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.packed_cpu_serving_request->tiers = tiers;
+        cfg.kv_precision = "q8_1";
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), std::invalid_argument);
+    }
+}
+
+/** @test Without --prefix-cache-ram-budget-mb the CPU pool budget adapts: a
+ * default too small for one full-context request grows to fit it, a default
+ * larger than what remains shrinks to it, and a machine that cannot hold one
+ * full-context request refuses naming the flag. An authored budget is exact:
+ * too small or too large refuses. */
+TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = cpu;
+    cfg.device_total_bytes = 8ull << 30;
+    cfg.device_free_bytes = cfg.device_total_bytes;
+    cfg.max_seq_len = 1024;
+    cfg.batch_size = 1;
+    cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    cfg.device_compute_units = 4;
+    cfg.kv_precision = "FP32";
+    const auto one_context_pages = static_cast<std::size_t>(cfg.max_seq_len / 8);
+
+    PagedKVTierLimits tiny;
+    tiny.pool_cap_bytes = 1; // Far below one full-context request.
+    tiny.pool_cap_exact = false;
+    cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiny, ServingGeometry{8, 64}};
+    const auto grown = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(grown.fits());
+    ASSERT_TRUE(grown.packedCPUServingKV());
+    EXPECT_GE(grown.packedCPUServingKV()->pool_geometry.frames, one_context_pages)
+        << "the default grows to hold one full-context request";
+    const auto *bom = grown.physicalPlan().find({0, cpu});
+    ASSERT_NE(bom, nullptr);
+    const auto non_kv = bom->incrementalBytes() - grown.packedCPUServingKV()->total_bytes;
+    EXPECT_LT(grown.packedCPUServingKV()->total_bytes, cfg.device_free_bytes - non_kv)
+        << "growth stops at the smallest sufficient pool, not at all remaining memory";
+
+    auto exact_tiny = tiny;
+    exact_tiny.pool_cap_exact = true;
+    cfg.packed_cpu_serving_request->tiers = exact_tiny;
+    EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted)
+        << "an authored budget is exact";
+
+    PagedKVTierLimits huge;
+    huge.pool_cap_bytes = cfg.device_total_bytes * 4; // Above what remains.
+    huge.pool_cap_exact = false;
+    cfg.packed_cpu_serving_request->tiers = huge;
+    const auto shrunk = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(shrunk.fits());
+    ASSERT_TRUE(shrunk.packedCPUServingKV());
+    EXPECT_LE(shrunk.packedCPUServingKV()->total_bytes, cfg.device_free_bytes - non_kv);
+    auto exact_huge = huge;
+    exact_huge.pool_cap_exact = true;
+    cfg.packed_cpu_serving_request->tiers = exact_huge;
+    EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+
+    // A machine that cannot hold one full-context request refuses, naming the flag.
+    cfg.packed_cpu_serving_request->tiers = tiny;
+    cfg.device_free_bytes = non_kv + (1u << 16);
+    try
+    {
+        (void)MemoryPlanner::plan(profile, {cfg});
+        ADD_FAILURE() << "one full-context request cannot fit";
+    }
+    catch (const PhysicalMemoryCapacityExhausted &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("--prefix-cache-ram-budget-mb"), std::string::npos) << e.what();
+    }
+}
+
+/** @test Exact native Q16_1 plan replaces the ring without another KV owner or a disk route. */
+TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    for (const int seats : {1, 3})
+    {
+        SCOPED_TRACE(seats);
+        DevicePlanConfig cfg;
+        cfg.world_rank = 0;
+        cfg.device = cpu;
+        cfg.device_total_bytes = 8ull << 30;
+        cfg.device_free_bytes = cfg.device_total_bytes;
+        cfg.max_seq_len = 1024;
+        cfg.batch_size = seats;
+        cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        cfg.device_compute_units = 4;
+        cfg.kv_precision = "Q16_1";
+        cfg.serving_pool_demand_bytes = 1u << 20;
+        const auto ring = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(ring.fits());
+        EXPECT_FALSE(ring.packedCPUServingKV());
+        EXPECT_GT(ring.devices.at(0).kv_cache_bytes(), 0u);
+
+        cfg.packed_cpu_serving_request = PackedCPUServingRequest{{}, ServingGeometry{8, 64}};
+        const auto automatic = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(automatic.fits());
+        const auto packed = automatic.packedCPUServingKV();
+        ASSERT_TRUE(packed);
+        const auto *bom = automatic.physicalPlan().find({0, cpu});
+        ASSERT_NE(bom, nullptr);
+        ASSERT_EQ(packed->table_geometry.format, KVStorageFormat::Q16_1);
+        ASSERT_EQ(packed->pool_geometry.layers, 24u);
+        const auto native = KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly,
+            profile.n_kv_heads, profile.head_dim, KVStorageFormat::Q16_1, cpu);
+        EXPECT_EQ(packed->pool_geometry.layerBytes(), native.pagePayload(8).totalBytes());
+        EXPECT_EQ(packed->forward_workspaces->seats, static_cast<std::size_t>(seats));
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::KVCache), packed->total_bytes);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
+        EXPECT_EQ(bom->bytes(PhysicalMemoryOwner::ServingResponsePool), *cfg.serving_pool_demand_bytes);
+        EXPECT_FALSE(packed->disk_route);
+
+        auto &tiers = cfg.packed_cpu_serving_request->tiers;
+        tiers.pool_cap_bytes = packed->total_bytes;
+        const auto capped = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(capped.fits());
+        ASSERT_TRUE(capped.packedCPUServingKV());
+        EXPECT_EQ(capped.packedCPUServingKV()->total_bytes, packed->total_bytes);
+        EXPECT_EQ(capped.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
+        EXPECT_EQ(capped.devices.at(0).kv_cache_bytes(), packed->total_bytes);
+
+        tiers.disk_cap_bytes = 1u << 20;
+        tiers.disk_dir = "/unused-packed-q16-archive-route";
+        EXPECT_THROW({
+            try { (void)MemoryPlanner::plan(profile, {cfg}); }
+            catch (const std::invalid_argument &error)
+            {
+                EXPECT_NE(std::string_view(error.what()).find("Q16_1 KV does not support disk archives"),
+                    std::string_view::npos);
+                throw;
+            }
+        }, std::invalid_argument);
+    }
+}
+
+/** @brief SERVING POOL admission: the designated config admits the
+ *  ServingResponsePool owner line EXACTLY once per rank (CPU device BOM and
+ *  GPU rank-local host BOM), and an absent demand adds no line. */
+TEST(Test__MemoryPlanner, ServingPoolDemandAdmitsHostOwnerLineExactlyOnce)
+{
+    const auto profile = createMoEOverlayProfile();
+    // CPU-only rank: the device BOM IS the rank-local host BOM.
+    {
+        auto config = overlayDeviceConfig(DeviceId::cpu());
+        config.serving_pool_demand_bytes = 2048;
+        const auto plan = MemoryPlanner::plan(profile, {config});
+        ASSERT_EQ(plan.devices.size(), 1u);
+        EXPECT_EQ(plan.devices[0].device(), DeviceId::cpu());
+        EXPECT_EQ(plan.devices[0].bom().bytes(PhysicalMemoryOwner::ServingResponsePool), 2048u);
+    }
+    // GPU rank with rank-local host memory: the host BOM receives the line once.
+    {
+        auto config = overlayDeviceConfig(DeviceId::cuda(0));
+        config.world_rank = 0;
+        config.associated_host_memory = PhysicalMemoryResource{
+            .world_rank = 0, .device = DeviceId::cpu(),
+            .total_bytes = 1ull << 40, .admission_available_bytes = 1ull << 40};
+        config.serving_pool_demand_bytes = 4096;
+        const auto plan = MemoryPlanner::plan(profile, {config});
+        // The admitted physical plan is the authority for the owner line.
+        const auto *host_bom = plan.physicalPlan().find({0, DeviceId::cpu()});
+        ASSERT_NE(host_bom, nullptr);
+        EXPECT_EQ(host_bom->bytes(PhysicalMemoryOwner::ServingResponsePool), 4096u);
+    }
+    // Absent demand => no serving line admitted.
+    {
+        auto config = overlayDeviceConfig(DeviceId::cpu());
+        const auto plan = MemoryPlanner::plan(profile, {config});
+        ASSERT_EQ(plan.devices.size(), 1u);
+        EXPECT_EQ(plan.devices[0].bom().bytes(PhysicalMemoryOwner::ServingResponsePool), 0u);
+    }
+}
+
+
+
+
+
+/** @brief SERVING POOL generality: CPU singleton + odd TP3 via the BUILDER
+ *  (join included) both admit the owner line exactly once. */
+
+
+/** @brief SERVING POOL mixed CPU-GPU composition: one admission across a
+ *  composed CPU + GPU plan (the demand carried by the designated config is
+ *  admitted exactly once on the host side). */
+TEST(Test__MemoryPlanner, ServingPoolDemandMixedCpuGpuComposition)
+{
+    const auto profile = createMoEOverlayProfile();
+    std::vector<DevicePlanConfig> configs;
+    auto cpu = overlayDeviceConfig(DeviceId::cpu());
+    cpu.world_rank = 0;
+    cpu.serving_pool_demand_bytes = 2048;
+    configs.push_back(cpu);
+    auto gpu = overlayDeviceConfig(DeviceId::cuda(0));
+    gpu.world_rank = 0;
+    gpu.associated_host_memory = PhysicalMemoryResource{
+        .world_rank = 0, .device = DeviceId::cpu(),
+        .total_bytes = 1ull << 40, .admission_available_bytes = 1ull << 40};
+    configs.push_back(gpu);
+    const auto plan = MemoryPlanner::plan(profile, configs);
+    std::size_t total = 0;
+    for (const auto &row : plan.devices)
+        if (row.device().is_cpu())
+            total += row.bom().bytes(PhysicalMemoryOwner::ServingResponsePool);
+    EXPECT_EQ(total, 2048u);
+}
+
+TEST(Test__MemoryPlanner, ServingPoolDemandSingletonOddComposition)
+{
+    const auto profile = createMoEOverlayProfile();
+    // CPU singleton (direct config: the CPU device BOM is the host BOM).
+    {
+        auto config = overlayDeviceConfig(DeviceId::cpu());
+        config.serving_pool_demand_bytes = 1024;
+        const auto plan = MemoryPlanner::plan(profile, {config});
+        ASSERT_EQ(plan.devices.size(), 1u);
+        EXPECT_EQ(plan.devices[0].bom().bytes(PhysicalMemoryOwner::ServingResponsePool), 1024u);
+    }
+    // Odd TP3 handled through the exact producer of the rank's real configs is
+    // covered by RankMemoryPlanInputs.ServingPoolDemandGpuJoinThroughPlanner;
+    // here the direct-planner TP3 with host metadata (the GPU host path) must
+    // admit the line exactly once.
+    {
+        std::vector<DevicePlanConfig> configs;
+        for (int i = 0; i < 3; ++i)
+        {
+            auto config = overlayDeviceConfig(DeviceId::cuda(i));
+            config.world_rank = 0;
+            config.shard_index = i;
+            config.total_shards = 3;
+            config.associated_host_memory = PhysicalMemoryResource{
+                .world_rank = 0, .device = DeviceId::cpu(),
+                .total_bytes = 1ull << 40, .admission_available_bytes = 1ull << 40};
+            if (i == 0)
+                config.serving_pool_demand_bytes = 4096;
+            configs.push_back(config);
+        }
+        const auto plan = MemoryPlanner::plan(profile, configs);
+        std::size_t total = 0;
+        for (const auto &row : plan.devices)
+            if (row.device().is_cpu())
+                total += row.bom().bytes(PhysicalMemoryOwner::ServingResponsePool);
+        EXPECT_EQ(total, 4096u);
     }
 }
 
@@ -2723,11 +3047,12 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     for (const std::string precision : {"fp32", "fp16", "bf16", "q8_1"})
     for (const bool mtp_enabled : {false, true})
-    for (const auto mode : {PrefixCacheStorageMode::Disabled,
-                           PrefixCacheStorageMode::Ram, PrefixCacheStorageMode::Tiered})
+    for (const bool enabled : {false, true})
+    for (const auto mode : {PrefixCacheStorageMode::Ram, PrefixCacheStorageMode::Tiered})
     {
         SCOPED_TRACE(device.toString() + ":" + precision + ":mtp=" +
-            std::to_string(mtp_enabled) + ":mode=" + std::to_string(static_cast<int>(mode)));
+            std::to_string(mtp_enabled) + ":enabled=" + std::to_string(enabled) +
+            ":mode=" + std::to_string(static_cast<int>(mode)));
         DevicePlanConfig cfg;
         cfg.device = device;
         cfg.cpu_execution = device.is_cpu()
@@ -2740,7 +3065,7 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
         cfg.last_layer = 1;
         cfg.owns_embedding = true;
         cfg.mtp_enabled = mtp_enabled;
-        cfg.prefix_cache.enabled = true;
+        cfg.prefix_cache.enabled = enabled;
         cfg.prefix_cache.storage_mode = mode;
         cfg.prefix_cache.ram_budget_bytes = 64u << 20;
         cfg.prefix_cache.device_budget_bytes = 32u << 20;
@@ -2752,11 +3077,10 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
         const auto entry = std::find_if(plan.devices.begin(), plan.devices.end(),
             [&](const auto &candidate) { return candidate.device() == device; });
         ASSERT_NE(entry, plan.devices.end());
-        const bool enabled = mode != PrefixCacheStorageMode::Disabled;
         EXPECT_EQ(entry->prefix_cache_staging_bytes(),
             enabled && device.is_gpu() ? recurrent_bytes : 0u);
         EXPECT_EQ(entry->prefix_cache_device_hot_bytes(),
-            mode == PrefixCacheStorageMode::Tiered && device.is_gpu()
+            enabled && mode == PrefixCacheStorageMode::Tiered && device.is_gpu()
                 ? prefixCacheWholeBlockReservationBytes(
                     cfg.prefix_cache.device_budget_bytes, recurrent_bytes) : 0u);
         const auto host = std::find_if(plan.devices.begin(), plan.devices.end(),
@@ -2767,6 +3091,47 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
             EXPECT_EQ(host->bom().bytes(PhysicalMemoryOwner::PrefixHostTier),
                 enabled ? cfg.prefix_cache.ram_budget_bytes : 0u);
         }
+    }
+}
+
+/** @brief RAM-off disk staging (plan P3): zero RAM budget with tiered disk admits staging but no host tier. */
+TEST(Test__MemoryPlanner, TieredDiskWithoutRamAdmitsOnlyStaging)
+{
+    auto profile = createQwen36HybridMTPStateProfile();
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        SCOPED_TRACE(device.toString());
+        DevicePlanConfig cfg;
+        cfg.world_rank = 0;
+        cfg.device = device;
+        cfg.device_compute_units = 60;
+        cfg.device_total_bytes = cfg.device_free_bytes = 64ULL << 30;
+        if (device.is_cpu()) cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        cfg.max_seq_len = 64;
+        cfg.kv_precision = "fp16";
+        cfg.first_layer = 0;
+        cfg.last_layer = 1;
+        cfg.owns_embedding = true;
+        cfg.prefix_cache = PrefixCacheRuntimeConfig{};
+        cfg.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+        cfg.prefix_cache.ram_budget_bytes = 0;     // RAM tier OFF.
+        cfg.prefix_cache.device_budget_bytes = 0;
+        cfg.prefix_cache.disk_budget_bytes = 8ULL << 30; // Disk tier ON.
+        cfg.prefix_cache.disk_dir = "/cache/ram-off";
+        if (device.is_gpu()) cfg.associated_host_memory = PhysicalMemoryResource{
+            .world_rank = 0, .device = DeviceId::cpu(),
+            .total_bytes = 64ULL << 30, .admission_available_bytes = 64ULL << 30};
+        const auto plan = MemoryPlanner::plan(profile, {cfg});
+        ASSERT_TRUE(plan.fits());
+        // No RAM tier anywhere: the host tier is zero for every owner.
+        for (const auto &bom : plan.physicalPlan().resources())
+            EXPECT_EQ(bom.bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
+        // The disk route still stages its durable I/O exactly once.
+        const auto host = std::find_if(plan.devices.begin(), plan.devices.end(),
+            [](const auto &candidate) { return candidate.device().is_cpu(); });
+        ASSERT_NE(host, plan.devices.end());
+        EXPECT_EQ(host->bom().bytes(PhysicalMemoryOwner::PrefixArchiveStaging),
+            PrefixArchiveIOGeometry::scratchBytes());
     }
 }
 

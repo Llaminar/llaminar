@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <cstdlib>
 #include <vector>
 #include <cmath>
@@ -20,8 +22,16 @@
 
 #include "backends/DeviceId.h"
 #include "execution/compute_stages/ComputeStages.h"
+#include "execution/compute_stages/stages/PooledKVAppendStage.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "v2/tensors/Tensors.h"
+#include "kernels/cpu/attention/CPUFlashAttentionKernelT.h"
+#include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
+#include "planning/PagedKVInstance.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
+#include "planning/PhysicalMemoryAuthority.h"
+#include "planning/PhysicalPagePool.h"
 #include "v2/tensors/TensorFactory.h"
 #include "v2/utils/DebugEnv.h"
 #include "v2/utils/MPIContext.h"
@@ -1266,3 +1276,324 @@ namespace
 #endif
 
 } // namespace
+
+namespace
+{
+/** @brief A PMA-backed packed fixture with exact per-layer storage and startup seats. */
+struct PackedAttentionFixture
+{
+    using Layer = PhysicalPagePool::FrameLayer;
+    const DeviceId device = DeviceId::cpu();
+    const CPUStoragePlacement placement = CPUStoragePlacement::local();
+    const int heads, dimension, block;
+    const std::size_t width;
+    MPIContext mpi{0, 1, MPI_COMM_WORLD};
+    TensorFactory factory{mpi};
+    CPUDeviceContext context{device};
+    std::shared_ptr<PhysicalMemoryAuthority> authority;
+    std::shared_ptr<PhysicalPagePool> pool;
+    std::shared_ptr<CPUFP32PagedKVTable> table;
+    std::vector<std::unique_ptr<PooledKVBlockForward>> forwards;
+
+    PackedAttentionFixture(int block_size, int kv_heads = 2, int head_dim = 8,
+                           std::size_t layers = 3, std::size_t seats = 1,
+                           std::size_t frames = 32, std::size_t blocks = 16)
+        : heads(kv_heads), dimension(head_dim), block(block_size),
+          width(static_cast<std::size_t>(heads) * dimension)
+    {
+        const PhysicalPagePoolGeometry pool_geometry{frames,
+            layers * block * 2 * width * sizeof(float), seats * 2 + 2, blocks, layers};
+        const CPUFP32PagedKVTableGeometry table_geometry{blocks, 2 * seats + 2, 4, block, 2 * frames + 4};
+        const auto bytes = PhysicalPagePool::physicalBytes(pool_geometry, device, placement) +
+            CPUFP32PagedKVTable::physicalBytes(table_geometry, device, placement) +
+            seats * PooledKVBlockForward::physicalBytes(blocks, device, placement);
+        PhysicalMemoryPlanBuilder builder;
+        builder.add({.world_rank=0, .device=device, .total_bytes=bytes, .admission_available_bytes=bytes},
+            PhysicalMemoryOwner::KVCache, bytes);
+        authority = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+        pool = authority->createCPUPagePool(device, pool_geometry, placement);
+        table = CPUFP32PagedKVTable::create(authority, device, table_geometry, placement);
+        for (std::size_t slot = 0; slot < seats; ++slot)
+        {
+            auto forward = std::make_unique<PooledKVBlockForward>(*pool, *table, device, placement,
+                blocks, static_cast<int>(slot), heads, dimension);
+            forward->open(100 + slot);
+            forwards.push_back(std::move(forward));
+        }
+    }
+
+    /** @brief Pass an exact projection slice through the original graph append stage. */
+    bool append(PooledKVBlockForward &forward, int layer, int rows,
+                std::span<const float> keys, std::span<const float> values)
+    {
+        auto K = factory.createFP32({static_cast<std::size_t>(rows), width}, device);
+        auto V = factory.createFP32({static_cast<std::size_t>(rows), width}, device);
+        std::memcpy(K->mutable_data(), keys.data(), keys.size_bytes());
+        std::memcpy(V->mutable_data(), values.data(), values.size_bytes());
+        PooledKVAppendStage::Params params;
+        params.device_id = device;
+        params.K = K.get();
+        params.V = V.get();
+        params.forward = &forward;
+        params.layer_idx = layer;
+        params.live_rows = rows;
+        return PooledKVAppendStage(params).execute(&context);
+    }
+
+    /** @brief Bind ordered live forwards to a real CPU attention stage. */
+    AttentionComputeStage::Params attention(ITensor &q, ITensor &out,
+        int live, int kv, int layer, std::vector<PooledKVBlockForward *> members) const
+    {
+        AttentionComputeStage::Params params;
+        params.device_id = device;
+        params.Q = &q;
+        params.output = &out;
+        params.batch_size = static_cast<int>(members.size());
+        params.seq_len = live;
+        params.kv_len = kv;
+        params.n_heads = heads;
+        params.n_kv_heads = heads;
+        params.head_dim = dimension;
+        params.causal = true;
+        params.window_size = -1;
+        params.mpi_ctx = &mpi;
+        params.pooled_forwards = std::move(members);
+        params.pooled_layer = layer;
+        return params;
+    }
+};
+
+/** @brief Run one packed request through append, attention and atomic layer consumption. */
+void checkPackedSequence(PackedAttentionFixture &fx, std::span<const int> extents)
+{
+    auto &forward = *fx.forwards.front();
+    const int tokens = std::accumulate(extents.begin(), extents.end(), 0);
+    const auto count = tokens * fx.width;
+    const auto slices = fx.pool->geometry().layers;
+    std::vector<std::vector<float>> keys(slices, std::vector<float>(count)), values = keys, queries = keys;
+    std::mt19937 random(101);
+    std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+    for (auto *data : {&keys, &values, &queries})
+        for (auto &slice : *data)
+            for (auto &coordinate : slice)
+                coordinate = sample(random);
+    CPUFlashAttentionKernelT<ActivationPrecision::FP32> control;
+    int at = 0;
+    for (const int rows : extents)
+    {
+        SCOPED_TRACE(at);
+        const auto old_ref = forward.publication().ref;
+        ASSERT_TRUE(forward.prepare(rows));
+        const auto start = at * fx.width;
+        const auto width = rows * fx.width;
+        auto Q = fx.factory.createFP32({static_cast<std::size_t>(rows), fx.width}, fx.device);
+        auto out = fx.factory.createFP32({static_cast<std::size_t>(rows), fx.width}, fx.device);
+        for (std::size_t layer = 0; layer < slices; ++layer)
+        {
+            ASSERT_TRUE(fx.append(forward, static_cast<int>(layer), rows,
+                std::span(keys[layer]).subspan(start, width), std::span(values[layer]).subspan(start, width)));
+            std::memcpy(Q->mutable_data(), queries[layer].data() + start, width * sizeof(float));
+            auto params = fx.attention(*Q, *out, rows, at + rows, static_cast<int>(layer), {&forward});
+            ASSERT_TRUE(AttentionComputeStage(params).execute(&fx.context));
+            EXPECT_EQ(forward.publication().ref, old_ref);
+            EXPECT_EQ(forward.position(), at);
+            std::vector<float> expected(fx.width);
+            for (int row = 0; row < rows; ++row)
+            {
+                const int pos = at + row;
+                ASSERT_TRUE(control.compute_decode(queries[layer].data() + pos * fx.width,
+                    keys[layer].data(), values[layer].data(), expected.data(), 1, pos + 1,
+                    fx.heads, fx.heads, fx.dimension, true, pos));
+                const auto *actual = out->fp32_data() + row * fx.width;
+                if (rows == 1)
+                    EXPECT_EQ(std::memcmp(actual, expected.data(), fx.width * sizeof(float)), 0);
+                else
+                    for (std::size_t element = 0; element < fx.width; ++element)
+                        EXPECT_NEAR(actual[element], expected[element], 1e-6f);
+            }
+        }
+        ASSERT_TRUE(forward.ready());
+        forward.commit();
+        at += rows;
+        const auto &publication = forward.publication();
+        ASSERT_TRUE(publication.live());
+        EXPECT_EQ(forward.position(), at);
+        for (std::size_t layer = 0; layer < slices; ++layer)
+        {
+            const auto view = publication.snapshot.view({layer});
+            ASSERT_EQ(view.rows(), at);
+            for (int row = 0; row < at; ++row)
+            {
+                EXPECT_EQ(std::memcmp(view.key(row, 0), keys[layer].data() + row * fx.width,
+                    fx.width * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(view.value(row, 0), values[layer].data() + row * fx.width,
+                    fx.width * sizeof(float)), 0);
+            }
+        }
+    }
+}
+} // namespace
+
+/** @test Multi-row prefill then page-edge decode through the original append and attention stages. */
+TEST(PooledStageConsumption, PooledAppendAndAttentionMatchContiguousControl)
+{
+    PackedAttentionFixture fx(4);
+    const std::array extents{3, 1, 1, 3, 1};
+    checkPackedSequence(fx, extents);
+}
+
+/** @test A geometrically large page admits an exact prefill append without copying unused rows. */
+TEST(PooledStageConsumption, PlanShapedPrefillAppendCommits)
+{
+    PackedAttentionFixture fx(64);
+    const std::array extents{9, 7, 1};
+    checkPackedSequence(fx, extents);
+}
+
+/** @test Conflicting pooled mode inputs cannot consume or replace a staged layer. */
+TEST(PooledStageConsumption, PooledModeRejectsRotationAndDeviceRows)
+{
+    PackedAttentionFixture fx(4);
+    auto &forward = *fx.forwards.front();
+    auto Q = fx.factory.createFP32({1, fx.width}, fx.device);
+    auto out = fx.factory.createFP32({1, fx.width}, fx.device);
+    std::vector<float> data(fx.width, 0.5f);
+    std::memcpy(Q->mutable_data(), data.data(), fx.width * sizeof(float));
+    ASSERT_TRUE(forward.prepare(1));
+    ASSERT_TRUE(fx.append(forward, 0, 1, data, data));
+    const auto valid = fx.attention(*Q, *out, 1, 1, 0, {&forward});
+    auto rotation_params = valid;
+    ActivationRotation rotation(static_cast<int>(fx.width), 8);
+    rotation_params.kv_rotation = &rotation;
+    EXPECT_FALSE(AttentionComputeStage(rotation_params).execute(&fx.context));
+    auto transform_params = valid;
+    int32_t row = 0;
+    transform_params.active_query_rows_device = &row;
+    EXPECT_FALSE(AttentionComputeStage(transform_params).execute(&fx.context));
+    EXPECT_EQ(std::memcmp(Q->fp32_data(), data.data(), fx.width * sizeof(float)), 0);
+    EXPECT_FALSE(forward.publication().live());
+    ASSERT_TRUE(AttentionComputeStage(valid).execute(&fx.context));
+    forward.cancel();
+}
+
+/** @test Reject duplicate group operands without consuming either seat; correct order still works. */
+TEST(PooledStageConsumption, GroupedOperandsMustBeDistinct)
+{
+    PackedAttentionFixture fx(4, 2, 8, 1, 3);
+    auto Q = fx.factory.createFP32({3, fx.width}, fx.device);
+    auto out = fx.factory.createFP32({3, fx.width}, fx.device);
+    std::vector<float> keys(fx.width, 0.25f), values(fx.width);
+    std::vector<float> queries(3 * fx.width, 0.125f);
+    std::memcpy(Q->mutable_data(), queries.data(), queries.size() * sizeof(float));
+    for (std::size_t i = 0; i < fx.forwards.size(); ++i)
+    {
+        auto &forward = *fx.forwards[i];
+        ASSERT_TRUE(forward.prepare(1));
+        std::fill(values.begin(), values.end(), static_cast<float>(i + 1));
+        ASSERT_TRUE(fx.append(forward, 0, 1, keys, values));
+    }
+    auto *a = fx.forwards[0].get(), *b = fx.forwards[1].get(), *c = fx.forwards[2].get();
+    auto bad = fx.attention(*Q, *out, 1, 1, 0, {a, b, a});
+    const auto refused = [&]() {
+        try { return !AttentionComputeStage(bad).execute(&fx.context); }
+        catch (const std::logic_error &) { return true; }
+    };
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(a->ready());
+    EXPECT_FALSE(b->ready());
+    auto good = fx.attention(*Q, *out, 1, 1, 0, {c, a, b});
+    ASSERT_TRUE(AttentionComputeStage(good).execute(&fx.context));
+    const std::array expected{3.0f, 1.0f, 2.0f};
+    for (std::size_t row = 0; row < expected.size(); ++row)
+        for (std::size_t element = 0; element < fx.width; ++element)
+            EXPECT_FLOAT_EQ(out->fp32_data()[row * fx.width + element], expected[row]);
+    for (const auto &forward : fx.forwards)
+    {
+        ASSERT_TRUE(forward->ready());
+        forward->commit();
+        EXPECT_EQ(forward->position(), 1);
+    }
+}
+
+/** @test Neither physical pressure nor an incomplete layer set can advance the root. */
+TEST(PooledStepGuard, BlockPressureAndIncompleteLayerSetDoNotPublish)
+{
+    PackedAttentionFixture fx(4, 2, 8, 3, 1, 2, 2);
+    auto &forward = *fx.forwards.front();
+    auto pin = fx.pool->tryAdmit(2);
+    ASSERT_TRUE(pin);
+    EXPECT_FALSE(forward.prepare(5));
+    EXPECT_FALSE(forward.publication().live());
+    EXPECT_EQ(forward.position(), 0);
+    pin.reset();
+    ASSERT_TRUE(forward.prepare(5));
+    std::vector<float> keys(5 * fx.width, 0.03125f), values(keys.size(), 0.125f);
+    ASSERT_TRUE(fx.append(forward, 0, 5, keys, values));
+    ASSERT_TRUE(forward.consumeLayer({0}, [](const auto &) { return true; }));
+    EXPECT_FALSE(forward.ready());
+    EXPECT_THROW(forward.commit(), std::logic_error);
+    EXPECT_FALSE(forward.publication().live());
+    forward.cancel();
+    ASSERT_TRUE(forward.prepare(5));
+    for (int layer = 0; layer < 3; ++layer)
+    {
+        ASSERT_TRUE(fx.append(forward, layer, 5, keys, values));
+        ASSERT_TRUE(forward.consumeLayer({static_cast<std::size_t>(layer)}, [](const auto &) { return true; }));
+    }
+    forward.commit();
+    EXPECT_EQ(forward.position(), 5);
+}
+
+/** @test Never substitute an oversized projection or a page-local physical layout for live extents. */
+TEST(PooledMatrix, OddCountsPageEdgesAndLongDecodePreserveBytes)
+{
+    for (const int block : {1, 3, 8})
+    {
+        SCOPED_TRACE(block);
+        PackedAttentionFixture fx(block, 3, 16, 3, 1, /*frames=*/32, /*blocks=*/24);
+        const std::array extents{3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        checkPackedSequence(fx, extents);
+    }
+}
+
+/** @test A pinned old root retains its bytes when a newer block uses a lower physical index. */
+TEST(PooledMatrix, PermutedPhysicalFramesKeepLogicalPageOrder)
+{
+    PackedAttentionFixture fx(4);
+    auto &forward = *fx.forwards.front();
+    auto blocker = fx.pool->tryAdmit(1);
+    ASSERT_TRUE(blocker);
+    const auto low_frame = blocker->assignFrame();
+    const auto append_block = [&](float marker) {
+        ASSERT_TRUE(forward.prepare(4));
+        for (std::size_t layer = 0; layer < fx.pool->geometry().layers; ++layer)
+        {
+            std::vector<float> keys(4 * fx.width, marker + layer), values(keys.size(), -marker);
+            ASSERT_TRUE(fx.append(forward, static_cast<int>(layer), 4, keys, values));
+            ASSERT_TRUE(forward.consumeLayer({layer}, [](const auto &) { return true; }));
+        }
+        forward.commit();
+    };
+    ASSERT_NO_FATAL_FAILURE(append_block(10.0f));
+    const auto old_frame = forward.publication().snapshot.pageAt(0)->frameIdentity();
+    auto pinned = forward.publication().snapshot.tryBorrow();
+    ASSERT_TRUE(pinned);
+    blocker.reset();
+    ASSERT_NO_FATAL_FAILURE(append_block(20.0f));
+    const auto &current = forward.publication().snapshot;
+    ASSERT_EQ(current.pageCount(), 2u);
+    EXPECT_GT(old_frame.index, low_frame.index);
+    EXPECT_EQ(current.pageAt(0)->frameIdentity(), old_frame);
+    EXPECT_EQ(current.pageAt(1)->frameIdentity().index, low_frame.index);
+    for (std::size_t layer = 0; layer < fx.pool->geometry().layers; ++layer)
+    {
+        const auto previous = pinned->view({layer});
+        const auto now = current.view({layer});
+        EXPECT_EQ(previous.rows(), 4);
+        EXPECT_EQ(now.rows(), 8);
+        EXPECT_EQ(previous.key(3, 0)[0], 10.0f + layer);
+        EXPECT_EQ(now.key(3, 0)[0], 10.0f + layer);
+        EXPECT_EQ(now.key(4, 0)[0], 20.0f + layer);
+    }
+}

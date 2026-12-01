@@ -384,7 +384,6 @@ protected:
                 config.tp_device_idx = config.local_rank = member;
                 config.lm_head_column_parallel = test.width > 1 && domain == terminal_domain;
                 config.prefix_cache.enabled = false;
-                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
                 auto graph = std::make_shared<OrdinaryDGOGraph>(config, domain == 0, domain == terminal_domain);
                 auto owner = DeviceGraphOrchestrator::createForTest({.model_ctx = MockModelContext::createMinimal(),
                     .graph_builder = graph, .physical_memory_authority = memory});
@@ -570,7 +569,6 @@ protected:
         config.prefill_max_bucket_size = test.admitted_rows;
         config.mtp = mtp;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         RankExecutionPlan plan;
         plan.rank = mpi->rank();
         plan.hostname = inventory->getRank(mpi->rank()).hostname;

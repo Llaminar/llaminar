@@ -38,10 +38,16 @@
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include <string>
 #include <vector>
-#include <cstdint>
 #include <optional>
+#include <cstdint>
 #include <utility>
 #include <memory>
+
+namespace llaminar2
+{
+    /** @brief Typed §9.4 intent; definition owned by execution/config/ServingCapacity.h. */
+    class ServingCapacityRequest;
+}
 
 namespace llaminar2
 {
@@ -393,6 +399,34 @@ namespace llaminar2
         int seed = -1;      ///< RNG seed (-1 = random)
 
         // =========================================================================
+        // Serving capacity
+        // =========================================================================
+
+        /** @brief Requests that run at the same time (--parallel, serve). */
+        int parallel = 1;
+
+        /**
+         * @brief Serving capacity derived from --parallel.
+         * @return N running requests, up to 32 waiting or still being
+         *         delivered, and one response buffer per accepted request.
+         */
+        [[nodiscard]] ServingCapacityRequest servingCapacityRequest() const;
+
+        /**
+         * @brief Bind serve-mode capacity to the runner before it is built.
+         *
+         * --parallel N becomes the runner's request batch (batch_size), so PMA
+         * admits KV for every running request. Outside serve mode --parallel
+         * has no consumer yet and is rejected; in serve mode a --batch-size
+         * that differs from N is rejected because concurrent requests have
+         * exactly one authority.
+         * @param serving_consumer True for serve and for plan (whose document
+         *        serve applies); false for modes without a serving pool.
+         * @throws std::invalid_argument For the rejected combinations.
+         */
+        void bindServingCapacityToRunnerSlots(bool serving_consumer);
+
+        // =========================================================================
         // Sampling Configuration
         // =========================================================================
 
@@ -510,7 +544,7 @@ namespace llaminar2
         // Prefix Cache and MTP
         // =========================================================================
 
-        PrefixCacheRuntimeConfig prefix_cache; ///< Enabled bounded tiered prefix-state cache settings
+        PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents. ///< Enabled bounded tiered prefix-state cache settings
         ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
         /**
          * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.

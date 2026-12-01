@@ -37,6 +37,7 @@
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
+#include "../../execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "../../execution/moe/MoERebalanceController.h"
 #include "../../execution/mtp/MTPSpecDecodeMetadata.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
@@ -271,7 +272,8 @@ namespace llaminar2
             const ActivationBuffers &buffers,
             TensorBase *lm_head_input,
             int total_tokens,
-            std::optional<DeviceRowRange> verifier_rows)
+            std::optional<DeviceRowRange> verifier_rows,
+            bool pooled_group_decode_active)
         {
             const TensorBase *normalized = buffers.normalized;
             const TensorBase *compact_rows = buffers.get(BufferId::LM_HEAD_INPUT_ROWS);
@@ -300,7 +302,12 @@ namespace llaminar2
                 layout.verifier_rows = verifier_rows;
                 layout.compute_all_positions =
                     config.compute_all_position_logits ||
-                    config.live_mtp_request_batch_condition;
+                    config.live_mtp_request_batch_condition ||
+                    // P2 grouped pooled decode: N decode rows in one graph
+                    // must ALL project logits (each request reads its own
+                    // row) — the "prefill computes only the last row"
+                    // heuristic would silently drop every request but one.
+                    (pooled_group_decode_active && total_tokens > 1);
                 /*
                  * A full-identity verifier bypasses the compact row-copy stage,
                  * but its normalized activation still begins at physical row
@@ -1765,6 +1772,21 @@ namespace llaminar2
         ForwardExecutionPhaseScope execution_phase_scope(
             *this,
             input.execution_phase);
+        // P2 grouped pooled decode: N requests, one graph — declare BEFORE any
+        // LM head layout is described, so every row projects logits.
+        struct PooledGroupedDecodeScope
+        {
+            QwenGraphBase &owner;
+            bool previous;
+            PooledGroupedDecodeScope(QwenGraphBase &o, bool active)
+                : owner(o), previous(o.pooled_group_decode_active_)
+            {
+                owner.pooled_group_decode_active_ = active;
+            }
+            ~PooledGroupedDecodeScope() { owner.pooled_group_decode_active_ = previous; }
+        } pooled_group_scope(
+            *this,
+            input.pooled_kv_group && input.pooled_kv_group->size() > 1);
         DecodeReplicatedDenseScope decode_dense_scope(*this, total_tokens);
 
         /*
@@ -2269,6 +2291,8 @@ namespace llaminar2
             *this,
             input.execution_phase);
         DecodeReplicatedDenseScope decode_dense_scope(*this, total_tokens);
+        // The construction scope owns the CPU row map and live lengths for
+        // main and sidecar graphs, restoring any enclosing builder on return.
 
         LOG_DEBUG("[QwenGraphBase] Building full forward graph: "
                   << "batch_size=" << input.batch_size
@@ -2492,7 +2516,8 @@ namespace llaminar2
 
         const LMHeadInputLayout lm_layout =
             describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                pooled_group_decode_active_);
 
         LMHeadStage::Params lm_params;
         // Feed LM head from final RMSNorm, bucket one-row scratch, or compact
@@ -2845,7 +2870,8 @@ namespace llaminar2
 
             const LMHeadInputLayout lm_layout =
                 describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                    projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                    projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                    pooled_group_decode_active_);
 
             LMHeadStage::Params lm_params;
             lm_params.hidden_states = lm_head_input;
@@ -3256,7 +3282,8 @@ namespace llaminar2
 
                 const LMHeadInputLayout lm_layout =
                     describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
-                        projectionVerifierRows(stage_device, input.seq_len, input.batch_size, input.sequence_lengths_device));
+                        projectionVerifierRows(stage_device, input.seq_len, input.batch_size, input.sequence_lengths_device),
+                        pooled_group_decode_active_);
 
                 LMHeadStage::Params lm_params;
                 lm_params.hidden_states = lm_head_input;
@@ -4922,6 +4949,43 @@ namespace llaminar2
         const int kv_stage_layer = kvCacheLayerForGraphStage(
             kv_cache, layer_idx, config_.pp_layer_offset, layer_idx_is_cache_local);
 
+        auto *pooled = forward_input_construction_
+            ? forward_input_construction_->pooled_kv : nullptr;
+        const auto *pooled_group = forward_input_construction_
+            ? forward_input_construction_->pooled_kv_group : nullptr;
+        if (pooled || pooled_group)
+        {
+            if (!device.is_cpu() || kv_cache || predictor_layout || (pooled && pooled_group) ||
+                (pooled && batch_size != 1) ||
+                (pooled_group && (pooled_group->empty() || seq_len != 1 ||
+                    pooled_group->size() != static_cast<std::size_t>(batch_size))))
+                throw std::invalid_argument("Packed KV requires one CPU seat per live request, without a ring or predictor cache");
+
+            const std::span<PooledKVBlockForward *const> members = pooled
+                ? std::span<PooledKVBlockForward *const>(&pooled, 1)
+                : std::span<PooledKVBlockForward *const>(*pooled_group);
+            if (!members.front()) throw std::invalid_argument("Packed KV forward has no owner");
+            std::string dependency = rope_dependency;
+            for (std::size_t row = 0; row < members.size(); ++row)
+            {
+                auto *member = members[row];
+                if (!member || member->pool() != members.front()->pool() || member->table() != members.front()->table())
+                    throw std::invalid_argument("Packed KV forward members must share one native authority");
+                const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
+                graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
+                    .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
+                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
+                    .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
+                    // A KV-only predictor graph has no attention reader of the layer.
+                    .completes_layer = mtp_kv_cache_only_graph_active_,
+                }), device);
+                // The consumer executes once after every member wrote the named layer.
+                graph.addDependency(node, dependency);
+                dependency = node;
+            }
+            return dependency;
+        }
+
         if (kv_cache)
         {
             /*
@@ -5050,7 +5114,10 @@ namespace llaminar2
                               .V = append_V,
                               .kv_cache = kv_cache,
                               .layer_idx = kv_stage_layer,
-                              .seq_idx = first_seq_idx,
+                              .seq_idx = device.is_cpu() && batch_size == 1 &&
+                                                 host_request_kv_slots_.size() == 1
+                                             ? host_request_kv_slots_.front()
+                                             : first_seq_idx,
                               .num_tokens = total_tokens,
                               .batch_size = batch_size,
                               .seq_len = seq_len,
@@ -5060,6 +5127,15 @@ namespace llaminar2
                                       : KVCacheAppendSemantics::Standard,
                               .request_sequence_lengths_device =
                                   kv_append_lengths_device,
+                              .request_real_lengths_host =
+                                  device.is_cpu() && batch_size > 1
+                                      ? host_request_real_lengths_
+                                      : std::vector<int>{},
+                              .request_kv_slots_host =
+                                  device.is_cpu() &&
+                                          static_cast<int>(host_request_kv_slots_.size()) == batch_size
+                                      ? host_request_kv_slots_
+                                      : std::vector<int>{},
                               .kv_cache_scale_k = config_.kv_cache_scale_k,
                               .kv_cache_scale_v = config_.kv_cache_scale_v,
                               .head_dim = config_.head_dim,
@@ -5113,6 +5189,34 @@ namespace llaminar2
         if(!forward_input_construction_)
             throw std::logic_error("Model extension requires a complete scoped ForwardInput during graph construction");
         return *forward_input_construction_;
+    }
+
+    int QwenGraphBase::pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const
+    {
+        const int layer = member.role() == PagedKVPageRole::Shifted ? stage_layer : pooledKVLayer(stage_layer);
+        if (layer < 0 || layer >= member.layerCount())
+            throw std::invalid_argument("Pooled " + std::string(toString(member.role())) + " history has no layer " +
+                                        std::to_string(layer));
+        return layer;
+    }
+
+    bool QwenGraphBase::constructsPooledKV() const noexcept
+    {
+        return forward_input_construction_ &&
+               (forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group);
+    }
+
+    int QwenGraphBase::pooledKVLayer(int stage_layer) const
+    {
+        if (config_.layer_types.empty())
+            return stage_layer;
+        if (stage_layer < 0 || stage_layer >= static_cast<int>(config_.layer_types.size()) ||
+            config_.layer_types[static_cast<std::size_t>(stage_layer)] != "full_attention")
+            throw std::invalid_argument("Pooled KV names layer " + std::to_string(stage_layer) +
+                                        ", which is not a full-attention layer of this graph");
+        // Same ordering as HybridLayerMap::toKVIndex: attention layers in model order.
+        return static_cast<int>(std::count(config_.layer_types.begin(),
+                                           config_.layer_types.begin() + stage_layer, "full_attention"));
     }
 
     FullAttentionLayerIdentity QwenGraphBase::mainAttentionIdentity(int source, const IKVCache *cache) const
@@ -5273,6 +5377,12 @@ namespace llaminar2
             attn_params.batch_size = batch_size;
             attn_params.seq_len = seq_len;
             attn_params.kv_len = kv_len;
+            if (device.is_cpu() && batch_size > 1 &&
+                static_cast<int>(host_request_real_lengths_.size()) == batch_size)
+                attn_params.request_real_lengths_host = host_request_real_lengths_;
+            if (device.is_cpu() &&
+                static_cast<int>(host_request_kv_slots_.size()) == batch_size)
+                attn_params.request_kv_slots_host = host_request_kv_slots_;
             attn_params.n_heads = local_n_heads;
             /*
              * Phase-split prefill seeds an unsharded cache so replicated decode
@@ -5331,7 +5441,19 @@ namespace llaminar2
              * null here. Explicit-mask kernel and stage callers retain their
              * separate API contract.
              */
-            attn_params.kv_cache = kv_cache;
+            auto *pooled = forward_input_construction_ ? forward_input_construction_->pooled_kv : nullptr;
+            const auto *pooled_group = forward_input_construction_ ? forward_input_construction_->pooled_kv_group : nullptr;
+            if (pooled || pooled_group)
+            {
+                attn_params.pooled_forwards = pooled ? std::vector<PooledKVBlockForward *>{pooled} : *pooled_group;
+                attn_params.pooled_layer = pooledKVLayerFor(*attn_params.pooled_forwards.front(), kv_stage_layer);
+                // Staged layer data is the only attention source, including
+                // the first prompt chunk; never read transient K/V projections.
+                attn_params.K = nullptr;
+                attn_params.V = nullptr;
+            }
+            else
+                attn_params.kv_cache = kv_cache;
             attn_params.layer_idx = kv_stage_layer;
             attn_params.active_query_rows_device =
                 device.is_gpu() && batch_size == 1
@@ -5368,6 +5490,8 @@ namespace llaminar2
                 if (phase_split_handoff)
                     graph.addDependency(prefix + "attention", rope_dependency);
             }
+            else if (pooled || pooled_group)
+                graph.addDependency(prefix + "attention", kv_append_dependency);
             else
                 graph.addDependency(prefix + "attention", rope_dependency);
         }

@@ -25,6 +25,7 @@
 #include "../../utils/Logger.h"
 #include "../../loaders/ImmutableRowTablePolicy.h"
 #include "../local_execution/graph/ReadAheadScheduling.h"
+#include "../prefix_cache/RetentionTypes.h"
 #include "RoutedExpertPolicy.h"
 #include "OrdinaryTerminalProjectionCapacity.h"
 #include "MTPDepthDefaults.h"
@@ -324,11 +325,21 @@ namespace llaminar2
         return value;
     }
 
+    /**
+     * @brief Where reusable prefix state is kept (on/off is `--prefix-cache`).
+     *
+     * | Mode   | Discrete GPU     | UMA          | CPU        |
+     * |--------|------------------|--------------|------------|
+     * | device | GPU              | GPU          | RAM        |
+     * | ram    | GPU + RAM        | GPU          | RAM        |
+     * | disk   | GPU + disk       | GPU + disk   | RAM + disk |
+     * | tiered | GPU + RAM + disk | GPU + disk   | RAM + disk |
+     */
     enum class PrefixCacheStorageMode
     {
-        Disabled,
-        Ram,
         Device,
+        Ram,
+        Disk,
         Tiered,
     };
 
@@ -336,12 +347,12 @@ namespace llaminar2
     {
         switch (mode)
         {
-        case PrefixCacheStorageMode::Disabled:
-            return "disabled";
-        case PrefixCacheStorageMode::Ram:
-            return "ram";
         case PrefixCacheStorageMode::Device:
             return "device";
+        case PrefixCacheStorageMode::Ram:
+            return "ram";
+        case PrefixCacheStorageMode::Disk:
+            return "disk";
         case PrefixCacheStorageMode::Tiered:
             return "tiered";
         default:
@@ -349,25 +360,35 @@ namespace llaminar2
         }
     }
 
+    /**
+     * @brief Parse one storage mode.
+     * @return The mode, or empty for an unknown token.
+     * @throws std::invalid_argument For `disabled`/`off`: disabling prefix
+     *         caching is `--no-prefix-cache`, never a storage mode.
+     */
     inline std::optional<PrefixCacheStorageMode> parsePrefixCacheStorageMode(const std::string &value)
     {
         const std::string normalized = normalizeRuntimeConfigToken(value);
         if (normalized == "disabled" || normalized == "off")
-            return PrefixCacheStorageMode::Disabled;
+            throw std::invalid_argument(
+                "prefix cache storage '" + value + "' is not a storage mode; "
+                "use --no-prefix-cache (prefix_cache.enabled: false) to disable prefix caching");
+        if (normalized == "device")
+            return PrefixCacheStorageMode::Device;
         if (normalized == "ram")
             return PrefixCacheStorageMode::Ram;
-        if (normalized == "device" || normalized == "vram")
-            return PrefixCacheStorageMode::Device;
+        if (normalized == "disk")
+            return PrefixCacheStorageMode::Disk;
         if (normalized == "tiered")
             return PrefixCacheStorageMode::Tiered;
         return std::nullopt;
     }
 
+    /** @brief Whether cached prefixes keep the terminal state of their last row. */
     enum class PrefixCacheTerminalStateMode
     {
         Off,
-        Auto,
-        Always,
+        On,
     };
 
     inline const char *prefixCacheTerminalStateModeToString(PrefixCacheTerminalStateMode mode)
@@ -376,24 +397,29 @@ namespace llaminar2
         {
         case PrefixCacheTerminalStateMode::Off:
             return "off";
-        case PrefixCacheTerminalStateMode::Auto:
-            return "auto";
-        case PrefixCacheTerminalStateMode::Always:
-            return "always";
+        case PrefixCacheTerminalStateMode::On:
+            return "on";
         default:
             return "unknown";
         }
     }
 
+    /**
+     * @brief Parse one terminal-state value.
+     * @return The mode, or empty for an unknown token.
+     * @throws std::invalid_argument For the retired `auto`/`always`, which
+     *         both meant `on`.
+     */
     inline std::optional<PrefixCacheTerminalStateMode> parsePrefixCacheTerminalStateMode(const std::string &value)
     {
         const std::string normalized = normalizeRuntimeConfigToken(value);
-        if (normalized == "off" || normalized == "disabled")
+        if (normalized == "off")
             return PrefixCacheTerminalStateMode::Off;
-        if (normalized == "auto")
-            return PrefixCacheTerminalStateMode::Auto;
-        if (normalized == "always")
-            return PrefixCacheTerminalStateMode::Always;
+        if (normalized == "on")
+            return PrefixCacheTerminalStateMode::On;
+        if (normalized == "auto" || normalized == "always")
+            throw std::invalid_argument(
+                "prefix cache terminal state '" + value + "' was removed; use 'on' (the default) or 'off'");
         return std::nullopt;
     }
 
@@ -491,18 +517,115 @@ namespace llaminar2
     inline constexpr size_t kDefaultPrefixCacheDiskBudgetBytes =
         32ull * 1024ull * 1024ull * 1024ull;
 
+    /**
+     * @brief Resolved serving geometry: the KV page size and the per-request
+     * prefill chunk, in tokens.
+     *
+     * Both come from existing settings, never a separate serving default: the
+     * page is the prefix-cache block (`--prefix-cache-block-size`), so one
+     * block of the prefix index is one page, and the chunk is the largest
+     * prefill bucket (`--prefill-max-bucket-size`). A full chunk is a whole
+     * number of pages; a partial prefix hit, final prompt tail or short
+     * request executes only its live tokens.
+     */
+struct ServingGeometry
+{
+    int page_tokens;  ///< Physical pooled KV page size.
+    int chunk_tokens; ///< Per-request prefill compute chunk.
+    /** @return Whether the pair is valid (positive, chunk aligned to page). */
+    bool aligned(std::string *error = nullptr) const noexcept
+    {
+        if (page_tokens <= 0 || chunk_tokens <= 0)
+        {
+            if (error) *error = "serving page and prefill chunk sizes must be positive";
+            return false;
+        }
+        if (chunk_tokens % page_tokens != 0)
+        {
+            if (error)
+                *error = "--prefill-max-bucket-size (" + std::to_string(chunk_tokens) +
+                         ") must be a multiple of --prefix-cache-block-size (" +
+                         std::to_string(page_tokens) + "), the KV page size";
+            return false;
+        }
+        return true;
+    }
+};
+
+    /**
+     * @brief Resolved capacities for one packed KV instance.
+     *
+     * Derived once from the prefix-cache configuration (never authored
+     * separately): the resident pool cap bounds all KV in the tier, running
+     * requests and idle prefixes alike; a positive disk quota enables the disk
+     * retention tier, whose extent journal membership the planner derives from
+     * the admitted pool geometry.
+     */
+    struct PagedKVTierLimits
+    {
+        /** Complete instance cap; 0 means the remaining admitted bytes. */
+        size_t pool_cap_bytes = 0;
+        /**
+         * Whether the cap is exact. An exact cap is admitted as given or
+         * refused. A default cap adapts: it grows to hold one full-context
+         * request and shrinks to what the allocator admits.
+         */
+        bool pool_cap_exact = true;
+        size_t disk_cap_bytes = 0;        ///< Finite disk quota; > 0 enables the disk tier.
+        std::string disk_dir;             ///< Configured directory, required with a quota.
+
+        /** @return Whether a disk retention tier is configured. */
+        bool diskEnabled() const noexcept { return disk_cap_bytes > 0; }
+
+        /** @return Whether the resolved limits are complete and representable. */
+        bool valid(std::string *error = nullptr) const noexcept
+        {
+            if (disk_cap_bytes > 0 && disk_dir.empty())
+            {
+                if (error) *error = "paged KV disk tier requires a configured directory with its quota";
+                return false;
+            }
+            if (disk_cap_bytes == 0 && !disk_dir.empty())
+            {
+                if (error) *error = "paged KV disk directory requires a positive disk quota (a directory alone would be unconsumed)";
+                return false;
+            }
+            return true;
+        }
+    };
+
     struct PrefixCacheRuntimeConfig
     {
         bool enabled = true;
         PrefixCacheStorageMode storage_mode = PrefixCacheStorageMode::Tiered;
         int block_size = 64;
         size_t ram_budget_bytes = kDefaultPrefixCacheRamBudgetBytes;
+        /** Whether --prefix-cache-ram-budget-mb was given. An authored budget
+         *  is exact; the default adapts on the CPU pool (see PagedKVTierLimits). */
+        bool ram_budget_authored = false;
         size_t device_budget_bytes = kDefaultPrefixCacheDeviceBudgetBytes;
         size_t disk_budget_bytes = kDefaultPrefixCacheDiskBudgetBytes;
         std::string disk_dir = defaultPrefixCacheDiskDirectory();
-        PrefixCacheTerminalStateMode terminal_state = PrefixCacheTerminalStateMode::Auto;
+        PrefixCacheTerminalStateMode terminal_state = PrefixCacheTerminalStateMode::On;
         PrefixCacheMoEPolicy moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
     };
+
+    /**
+     * @brief Refusal for a storage mode the ring prefix cache cannot serve.
+     *
+     * The ring cache keeps RAM as its base tier, so `disk` (a disk tier
+     * without RAM) is not representable there; a run that keeps the ring
+     * refuses it at startup rather than substituting another combination.
+     * `device` keeps its existing ring behaviour.
+     * @return Empty when the ring serves the configuration.
+     */
+    inline const char *ringPrefixCacheStorageRefusal(const PrefixCacheRuntimeConfig &prefix) noexcept
+    {
+        if (prefix.enabled && prefix.storage_mode == PrefixCacheStorageMode::Disk)
+            return "--prefix-cache-storage disk is not available on this execution path yet "
+                   "(use ram or tiered, or --no-prefix-cache)";
+        return "";
+    }
 
     inline const char *mtpVerifyModeToString(MTPVerifyMode mode)
     {

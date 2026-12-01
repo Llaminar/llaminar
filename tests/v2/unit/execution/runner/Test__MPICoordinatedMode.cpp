@@ -384,16 +384,12 @@ namespace
             OrchestrationConfig config;
             config.device_for_this_rank = GlobalDeviceAddress::cpu();
             config.prefix_cache.enabled = false;
-            config.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
             config.mtp.graph_capacity_draft_tokens =
                 retained_mtp_draft_capacity;
             config.moe_routed_expert_plan = std::move(overlay);
 
             auto plan = createPlan(mpi_rank);
             plan.runtime.prefix_cache.enabled = false;
-            plan.runtime.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
             plan.runtime.mtp = config.mtp;
 
             auto runner = std::make_unique<OrchestrationRunner>(
@@ -1457,8 +1453,6 @@ namespace
         OrchestrationConfig config;
         config.device_for_this_rank = GlobalDeviceAddress::cpu();
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
         config.mtp.graph_capacity_draft_tokens =
             retained_mtp_draft_capacity;
 
@@ -1473,8 +1467,6 @@ namespace
         plan.has_lm_head = true;
         plan.primary_device = GlobalDeviceAddress::cpu();
         plan.runtime.prefix_cache.enabled = false;
-        plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
         plan.runtime.mtp = config.mtp;
 
         auto runner = std::make_unique<OrchestrationRunner>(

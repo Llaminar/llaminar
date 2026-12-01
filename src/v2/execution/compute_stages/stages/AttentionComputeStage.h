@@ -26,6 +26,7 @@ namespace llaminar2
 {
     // Forward declarations
     class ITensorAttention;
+    class PooledKVBlockForward;
     class TurboQuantContext;
 
     /**
@@ -58,6 +59,10 @@ namespace llaminar2
             // Dimensions
             int batch_size = 1;
             int seq_len = 0;
+            /** @brief Host real query rows per request of a CPU ragged batch (empty: all real). */
+            std::vector<int> request_real_lengths_host;
+            /** @brief Host KV sequence per request row (empty: row index). */
+            std::vector<int> request_kv_slots_host;
             int kv_len = 0;
             int n_heads = 0;
             int n_kv_heads = 0;
@@ -101,6 +106,10 @@ namespace llaminar2
             IKVCache *kv_cache = nullptr;
             int layer_idx = -1;
 
+            /** @brief Original staged CPU block transactions, in compact query-row order. */
+            std::vector<PooledKVBlockForward *> pooled_forwards;
+            int pooled_layer = -1; ///< Named layer written by the preceding packed append node(s).
+
             /**
              * @brief Device-owned logical query width for a scalar GPU graph.
              *
@@ -131,6 +140,8 @@ namespace llaminar2
         };
 
         explicit AttentionComputeStage(Params params);
+        /** @brief Release setup-owned transient native attention operands. */
+        ~AttentionComputeStage() override;
 
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
 
@@ -254,6 +265,10 @@ namespace llaminar2
         TensorType nativePrefillKVFormat() const;
 
         Params params_;
+        struct PooledOperands;
+        std::unique_ptr<PooledOperands> pooled_operands_; ///< Fixed graph-local grouped operand cells.
+        /** @brief Consume the exact pre-admitted CPU layer without entering ring dispatch. */
+        bool executePooled();
 
         /** @return The one physical read policy used by execution and diagnostics. */
         IKVCache::DeviceReadStorageKind deviceCacheReadKind() const;
@@ -290,6 +305,9 @@ namespace llaminar2
         /// host materialization; attention execute() never performs D2H reads.
         mutable const ITensor *debug_effective_k_tensor_ = nullptr;
         mutable const ITensor *debug_effective_v_tensor_ = nullptr;
+        /// Stable diagnostic names for individual CPU cache owners; never flatten separate slots.
+        std::vector<std::string> cpu_cache_k_dump_names_;
+        std::vector<std::string> cpu_cache_v_dump_names_;
         mutable size_t debug_effective_k_rows_ = 0;
         mutable size_t debug_effective_k_cols_ = 0;
         mutable size_t debug_effective_v_rows_ = 0;
