@@ -66,6 +66,22 @@
 
 namespace llaminar2
 {
+    /**
+     * @brief Prefix-cache key tokens of a multimodal prompt.
+     * @details Prefix keys hash token ids, but every image uses the same
+     * sentinel ids. Each position whose embedding is replaced by a prompt row
+     * is keyed instead by an FNV-1a hash of its sentinel id and the exact
+     * FP32 row bytes, mapped to a negative id that no vocabulary token uses.
+     * Forwards always consume the real tokens; only lookup and harvest keys
+     * use this vector, so equal images share prefix state and different
+     * images never do.
+     * @param tokens Real prompt token ids.
+     * @param rows The request's replacement rows and position map.
+     * @return Same length as @p tokens.
+     */
+    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
+        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows);
+
     class GlobalTPContext;
     class CapturedTransferRankSession;
     enum class MTPRankParticipation;

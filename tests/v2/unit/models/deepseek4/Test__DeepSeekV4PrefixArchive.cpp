@@ -355,3 +355,35 @@ TEST(DeepSeekV4PrefixArchive, InvalidArchiveUseFailsClosed)
     EXPECT_EQ(state->blockArchiveBytes({7, 0, 0, 64}), 0u) << "a layer the owner does not hold archives nothing";
 }
 } // namespace llaminar2
+
+#include "execution/runner/OrchestrationRunner.h"
+
+namespace llaminar2
+{
+/** @test Image positions key on their row content; equal images share keys, different images never do. */
+TEST(DeepSeekV4PrefixArchive, MultimodalPrefixKeysBindImageRowContent)
+{
+    const std::vector<int32_t> tokens{1, 500, 500, 500, 2, 3};
+    const auto rows = [](float value) {
+        PromptEmbeddingRows r;
+        r.width = 4;
+        r.rows = {0.5f, 0.5f, 0.5f, 0.5f, value, 1.0f, 2.0f, 3.0f};
+        r.position_rows = {0, 1, 2, 2, 0, 0};
+        return r;
+    };
+    const auto a = promptEmbeddingPrefixKeyTokens(tokens, rows(7.0f));
+    const auto again = promptEmbeddingPrefixKeyTokens(tokens, rows(7.0f));
+    const auto other = promptEmbeddingPrefixKeyTokens(tokens, rows(7.5f));
+    ASSERT_EQ(a.size(), tokens.size());
+    EXPECT_EQ(a, again);
+    // Text positions keep their ids; replaced positions become negative content keys.
+    for (std::size_t p : {0u, 4u, 5u}) EXPECT_EQ(a[p], tokens[p]);
+    for (std::size_t p : {1u, 2u, 3u}) EXPECT_LT(a[p], 0);
+    EXPECT_EQ(a[2], a[3]) << "the same row at two positions keys identically";
+    EXPECT_NE(a[1], a[2]) << "different rows key differently";
+    // Only the positions that use the changed row differ.
+    EXPECT_EQ(a[1], other[1]);
+    EXPECT_NE(a[2], other[2]);
+    EXPECT_NE(a[3], other[3]);
+}
+} // namespace llaminar2

@@ -3721,6 +3721,30 @@ namespace llaminar2
         }
     }
 
+    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
+        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows)
+    {
+        std::vector<int32_t> keyed = tokens;
+        const std::size_t width = static_cast<std::size_t>(rows.width);
+        for (std::size_t position = 0; position < rows.position_rows.size() && position < keyed.size(); ++position)
+        {
+            const int32_t row = rows.position_rows[position];
+            if (row <= 0)
+                continue;
+            // FNV-1a over the sentinel id and the exact FP32 row bytes.
+            std::uint64_t hash = 1469598103934665603ull;
+            const auto mix = [&hash](const void *data, std::size_t bytes) {
+                const auto *byte = static_cast<const unsigned char *>(data);
+                for (std::size_t i = 0; i < bytes; ++i) hash = (hash ^ byte[i]) * 1099511628211ull;
+            };
+            mix(&keyed[position], sizeof(int32_t));
+            mix(rows.rows.data() + static_cast<std::size_t>(row - 1) * width, width * sizeof(float));
+            // Negative ids never collide with a vocabulary token.
+            keyed[position] = -1 - static_cast<int32_t>(hash % 2147483646ull);
+        }
+        return keyed;
+    }
+
     bool OrchestrationRunner::setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
     {
         if (rows && !rows->valid())
@@ -3734,10 +3758,10 @@ namespace llaminar2
         // Multimodal rows belong to exactly this request, even when it fails.
         auto prompt_rows = std::move(next_prompt_embedding_rows_);
         next_prompt_embedding_rows_.reset();
-        // Prefix keys authenticate token ids only. Image sentinel ids are the
-        // same for every image, so a multimodal prompt can neither reuse nor
-        // publish prefix state until keys bind the image rows themselves.
-        const bool multimodal_prompt = prompt_rows != nullptr;
+        // Prefix keys hash token ids. Image sentinel ids are equal for every
+        // image, so positions that take a replacement row key on its content.
+        const std::vector<int32_t> prefix_key_tokens =
+            prompt_rows ? promptEmbeddingPrefixKeyTokens(prompt_tokens, *prompt_rows) : prompt_tokens;
         if (!initialization_lifecycle_.readyForInference())
         {
             setError("Runner not initialized");
@@ -3996,14 +4020,10 @@ namespace llaminar2
             active_mtp.enabled &&
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
-        const bool prefix_cache_configured =
+        const bool prefix_cache_enabled =
             (plan_prefix.enabled || config_prefix.enabled) &&
             plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
             config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
-        const bool prefix_cache_enabled = prefix_cache_configured && !multimodal_prompt;
-        if (prefix_cache_configured && multimodal_prompt)
-            PerfStatsCollector::addCounter("prefix_cache", "multimodal_prompt_bypasses", 1.0, "lookup",
-                runner_->primaryDeviceId().toString(), {{"reason", "token_keys_do_not_bind_image_rows"}});
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
             active_mtp.require_terminal_hidden_for_full_hit;
@@ -4059,7 +4079,7 @@ namespace llaminar2
                     return setError(
                         "Expert-only rank attempted to enter continuation prefix-cache admission");
                 }
-                PrefixLookupResult local_hit = runner_->lookupPrefix(prompt_tokens);
+                PrefixLookupResult local_hit = runner_->lookupPrefix(prefix_key_tokens);
                 PrefixParticipantLookup participant = makePrefixParticipantLookup(
                     mpi_ctx_ ? mpi_ctx_->rank() : 0,
                     runner_->primaryDeviceId(),
@@ -4132,6 +4152,12 @@ namespace llaminar2
                     return setError(error.str());
                 }
                 int matched_tokens = coordinated_hit.cached_tokens;
+                // An image span attends bidirectionally inside one chunk, and
+                // the raw window cannot reach its start from a later chunk.
+                // Archives end at a whole earlier prompt, never inside a span.
+                for (const auto &[begin, end] : prompt_atomic_spans_)
+                    if (matched_tokens > begin && matched_tokens < end)
+                        return setError("Prefix cache restore boundary lies inside a multimodal atomic span");
                 LOG_DEBUG("[OrchestrationRunner] Prefix cache lookup summary: local_tokens="
                           << local_hit.cached_tokens
                           << " coordinated_tokens=" << coordinated_hit.cached_tokens
@@ -4380,7 +4406,7 @@ namespace llaminar2
                 local_hit = local_hit.forHarvest(matched_tokens);
                 common_hit = common_hit.forHarvest(matched_tokens);
                 if (!runner_->preparePrefixHarvest(
-                        local_hit, prompt_tokens, harvest_schedule))
+                        local_hit, prefix_key_tokens, harvest_schedule))
                 {
                     return setError("Prefix cache prefill archive preparation failed");
                 }
@@ -4472,7 +4498,7 @@ namespace llaminar2
                     // here is essential: recurrent state cannot be rewound
                     // from the final prompt checkpoint on the next request.
                     const std::vector<int32_t> checkpoint_tokens(
-                        prompt_tokens.begin(), prompt_tokens.begin() + checkpoint);
+                        prefix_key_tokens.begin(), prefix_key_tokens.begin() + checkpoint);
                     if (!runner_->harvestPrefix(local_hit, checkpoint_tokens, checkpoint))
                         return setError("Prefix cache reusable-boundary harvest failed");
                 }
@@ -4522,7 +4548,7 @@ namespace llaminar2
                 }
                 if (!runner_->harvestPrefix(
                         local_hit,
-                        prompt_tokens,
+                        prefix_key_tokens,
                         static_cast<int>(prompt_tokens.size())))
                 {
                     return setError(
