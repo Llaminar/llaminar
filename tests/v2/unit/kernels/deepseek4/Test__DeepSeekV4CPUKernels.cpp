@@ -872,7 +872,13 @@ TEST(DeepSeekV4QAT, IntegerIndexerBlockDotIsBitIdentical)
     std::vector<float> query(128);
     for (int trial = 0; trial < 4096; ++trial)
     {
-        for (int c = 0; c < 128; ++c) query[c] = fp4QATValue(static_cast<std::uint8_t>(code(rng)), exponent(rng) / 4 - 40 * (c / 32));
+        // One FP4 scale per 32-value query block, as fp4_act_quant produces.
+        for (int blk = 0; blk < format.scaleCount(); ++blk)
+        {
+            const int k = exponent(rng);
+            for (int i = 0; i < kFP4BlockSize; ++i)
+                query[blk * kFP4BlockSize + i] = fp4QATValue(static_cast<std::uint8_t>(code(rng)), k);
+        }
         for (int b = 0; b < format.scaleOffset(); ++b) entry[b] = static_cast<std::uint8_t>(code(rng) | (code(rng) << 4));
         for (int s = 0; s < format.scaleCount(); ++s)
             entry[format.scaleOffset() + s] = static_cast<std::uint8_t>(trial < 255 ? (trial + s) % 255 : byte(rng));
