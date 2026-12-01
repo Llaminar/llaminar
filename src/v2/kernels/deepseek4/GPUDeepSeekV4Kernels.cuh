@@ -21,7 +21,8 @@
  *    emission split over contiguous per-thread id ranges.
  *  - sparseAttention: one CTA per (row, head); each warp runs an online
  *    softmax over a strided subset of keys, warps merge in shared memory.
- *  - groupedProjection: one warp per output, decoding Q8_0/BF16/FP32 rows.
+ *  - groupedProjection: tiles of 16 rows x 32 outputs; each warp keeps the
+ *    single-row per-lane order for 4 outputs, so tiling never changes bits.
  */
 #pragma once
 #include "DeepSeekV4Kernels.h"
@@ -745,42 +746,97 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
 }
 
 // --------------------------------------------------------------------------- grouped projection
+inline constexpr int kProjectionRowTile = 16;        ///< Token rows sharing one weight read.
+inline constexpr int kProjectionOutputsPerWarp = 4;  ///< Outputs one warp accumulates.
+inline constexpr int kProjectionColumns = 256;       ///< Input columns staged per pass (multiple of 32).
+inline constexpr int kProjectionOutputsPerCTA = kWarps * kProjectionOutputsPerWarp;
+
+/**
+ * @brief Grouped low-rank projection over a tile of rows: grid (output tile of one group, row tile).
+ * @details Each weight element is read once per kProjectionRowTile rows
+ * instead of once per row; the group's input rows are staged in shared memory
+ * kProjectionColumns at a time. Every (row, output) keeps the single-row
+ * arithmetic exactly: lane l accumulates columns l, l + 32, ... in ascending
+ * order with the same multiply and fused multiply-add per element (Q8_0:
+ * fmaf(d, float(q) * x, acc); BF16/FP32: fmaf(w, x, acc)), then warpSum folds
+ * the 32 lane partials with the same XOR tree. Outputs are therefore
+ * bit-identical for any row tiling, and decode (one live row) reads each
+ * weight once as before.
+ */
 __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProjectionArgs a)
 {
+    const int tiles = (a.rank + kProjectionOutputsPerCTA - 1) / kProjectionOutputsPerCTA;
+    const int g = static_cast<int>(blockIdx.x) / tiles;
+    const int firstOutput = (static_cast<int>(blockIdx.x) % tiles) * kProjectionOutputsPerCTA;
+    const int live = liveRows(a.extent);
+    const int r0 = static_cast<int>(blockIdx.y) * kProjectionRowTile;
+    if (r0 >= live) return;
+    const int rows = min(kProjectionRowTile, live - r0);
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
     const int outputs = a.groups * a.rank;
-    const std::size_t warpIndex = static_cast<std::size_t>(blockIdx.x) * kWarps + threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    const std::size_t r = warpIndex / outputs;
-    const int o = static_cast<int>(warpIndex % outputs);
-    if (r >= static_cast<std::size_t>(liveRows(a.extent))) return;
-    const int g = o / a.rank;
-    const float *x = a.input + (r * a.groups + g) * a.groupWidth;
-    float acc = 0.0f;
-    if (a.format == WeightFormat::Q8_0)
+    __shared__ float x[kProjectionRowTile][kProjectionColumns];
+    float acc[kProjectionOutputsPerWarp][kProjectionRowTile];
+#pragma unroll
+    for (int j = 0; j < kProjectionOutputsPerWarp; ++j)
+#pragma unroll
+        for (int t = 0; t < kProjectionRowTile; ++t) acc[j][t] = 0.0f;
+    for (int k0 = 0; k0 < a.groupWidth; k0 += kProjectionColumns)
     {
-        const int blocks = a.groupWidth / 32;
-        const auto *row = static_cast<const std::uint8_t *>(a.weight) +
-                          static_cast<std::size_t>(o) * blocks * math::kQ8BlockBytes;
-        for (int blk = 0; blk < blocks; ++blk)
+        const int width = min(kProjectionColumns, a.groupWidth - k0);
+        __syncthreads();
+        for (int i = static_cast<int>(threadIdx.x); i < kProjectionRowTile * kProjectionColumns;
+             i += static_cast<int>(kThreads))
         {
-            const std::uint8_t *b = row + static_cast<std::size_t>(blk) * math::kQ8BlockBytes;
-            const std::uint16_t dh = static_cast<std::uint16_t>(b[0] | (b[1] << 8));
-            const float value = static_cast<float>(static_cast<std::int8_t>(b[2 + lane])) * x[blk * 32 + lane];
-            acc = fmaf(math::halfToFloat(dh), value, acc);
+            const int t = i / kProjectionColumns, c = i % kProjectionColumns;
+            x[t][c] = t < rows && c < width
+                          ? a.input[(static_cast<std::size_t>(r0 + t) * a.groups + g) * a.groupWidth + k0 + c]
+                          : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < kProjectionOutputsPerWarp; ++j)
+        {
+            const int o = firstOutput + warp * kProjectionOutputsPerWarp + j;
+            if (o >= a.rank) break;
+            const std::size_t out = static_cast<std::size_t>(g) * a.rank + o;
+            for (int c0 = 0; c0 < width; c0 += 32)
+            {
+                const int c = k0 + c0 + lane;
+                if (a.format == WeightFormat::Q8_0)
+                {
+                    const std::uint8_t *b = static_cast<const std::uint8_t *>(a.weight) +
+                                            (out * (a.groupWidth / 32) + (k0 + c0) / 32) * math::kQ8BlockBytes;
+                    const float d = math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
+                    const float q = static_cast<float>(static_cast<std::int8_t>(b[2 + lane]));
+#pragma unroll
+                    for (int t = 0; t < kProjectionRowTile; ++t)
+                        if (t < rows) acc[j][t] = fmaf(d, q * x[t][c0 + lane], acc[j][t]);
+                }
+                else if (c < a.groupWidth)
+                {
+                    const float w = a.format == WeightFormat::BF16
+                        ? math::bf16ToFloat(static_cast<const std::uint16_t *>(a.weight)[out * a.groupWidth + c])
+                        : static_cast<const float *>(a.weight)[out * a.groupWidth + c];
+#pragma unroll
+                    for (int t = 0; t < kProjectionRowTile; ++t)
+                        if (t < rows) acc[j][t] = fmaf(w, x[t][c0 + lane], acc[j][t]);
+                }
+            }
         }
     }
-    else if (a.format == WeightFormat::BF16)
+#pragma unroll
+    for (int j = 0; j < kProjectionOutputsPerWarp; ++j)
     {
-        const auto *w = static_cast<const std::uint16_t *>(a.weight) + static_cast<std::size_t>(o) * a.groupWidth;
-        for (int c = lane; c < a.groupWidth; c += 32) acc = fmaf(math::bf16ToFloat(w[c]), x[c], acc);
+        const int o = firstOutput + warp * kProjectionOutputsPerWarp + j;
+#pragma unroll
+        for (int t = 0; t < kProjectionRowTile; ++t)
+        {
+            const float sum = warpSum(acc[j][t]);
+            if (lane == 0 && o < a.rank && t < rows)
+                a.output[static_cast<std::size_t>(r0 + t) * outputs + static_cast<std::size_t>(g) * a.rank + o] = sum;
+        }
     }
-    else
-    {
-        const float *w = static_cast<const float *>(a.weight) + static_cast<std::size_t>(o) * a.groupWidth;
-        for (int c = lane; c < a.groupWidth; c += 32) acc = fmaf(w[c], x[c], acc);
-    }
-    acc = warpSum(acc);
-    if (lane == 0) a.output[r * outputs + o] = acc;
 }
 
 // --------------------------------------------------------------------------- routing
@@ -976,8 +1032,11 @@ public:
     {
         require(a.weight && a.input && a.output && (a.format != WeightFormat::Q8_0 || a.groupWidth % 32 == 0),
                 "groupedProjection operands");
-        groupedProjectionKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.groups * a.rank, kWarps), kThreads,
-                                  0, explicitStream(stream)>>>(a);
+        require(a.groups > 0 && a.rank > 0 && a.groupWidth > 0 && a.extent.rows > 0, "groupedProjection geometry");
+        const dim3 tiles(grid(static_cast<std::size_t>(a.groups) *
+                                  ((a.rank + kProjectionOutputsPerCTA - 1) / kProjectionOutputsPerCTA), 1),
+                         grid(static_cast<std::size_t>(a.extent.rows), kProjectionRowTile));
+        groupedProjectionKernel<<<tiles, kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("groupedProjection");
     }
     void route(const SqrtSoftplusRouteArgs &a, void *stream) const override

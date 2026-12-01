@@ -21,6 +21,7 @@
  */
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
+#include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IKVCache.h"
 #include "kernels/IHybridKVCache.h"
@@ -432,6 +433,122 @@ TEST_F(DeepSeekV4CUDAKernels, IndexerSelectionOfUniformScoresTakesLowestIds)
     upload(dSelected, std::vector<std::int32_t>(cpuSelected.size(), -7));
     gpu_->indexerTopK(a, stream_);
     EXPECT_EQ(download(dSelected), cpuSelected);
+}
+
+namespace
+{
+/**
+ * @brief Host emulation of one warp's single-row grouped-projection arithmetic.
+ * @details Lane l accumulates columns l, l + 32, ... with the kernel's
+ * per-element operations, then the XOR tree v[l] += v[l ^ s] for
+ * s = 16 .. 1 folds the lanes; lane 0 holds the result.
+ */
+float warpProjection(WeightFormat format, const void *weight, int output, int width, const float *x)
+{
+    float lanes[32];
+    for (int lane = 0; lane < 32; ++lane)
+    {
+        float acc = 0.0f;
+        for (int c = lane; c < width; c += 32)
+        {
+            if (format == WeightFormat::Q8_0)
+            {
+                const auto *b = static_cast<const std::uint8_t *>(weight) +
+                                (static_cast<std::size_t>(output) * (width / 32) + c / 32) * math::kQ8BlockBytes;
+                const float d = math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
+                const float q = static_cast<float>(static_cast<std::int8_t>(b[2 + c % 32]));
+                acc = std::fma(d, q * x[c], acc);
+            }
+            else
+            {
+                const std::size_t at = static_cast<std::size_t>(output) * width + c;
+                const float w = format == WeightFormat::BF16
+                    ? math::bf16ToFloat(static_cast<const std::uint16_t *>(weight)[at])
+                    : static_cast<const float *>(weight)[at];
+                acc = std::fma(w, x[c], acc);
+            }
+        }
+        lanes[lane] = acc;
+    }
+    for (int stride = 16; stride > 0; stride /= 2)
+    {
+        float next[32];
+        for (int lane = 0; lane < 32; ++lane) next[lane] = lanes[lane] + lanes[lane ^ stride];
+        std::copy(next, next + 32, lanes);
+    }
+    return lanes[0];
+}
+} // namespace
+
+/**
+ * @test The row-tiled grouped projection keeps the single-row warp arithmetic bit for bit.
+ *
+ * Regression: one warp per (row, output) re-read every weight row for every
+ * prefill token; on the release model it took about 82% of prefill GPU time.
+ * The tiled kernel reads each weight once per 16 rows. Rows, outputs and
+ * columns exercise partial row tiles, a partial output tile, live rows below
+ * the admitted extent and (BF16/FP32) a width that is not a multiple of 32.
+ */
+TEST_F(DeepSeekV4CUDAKernels, GroupedProjectionTilesKeepSingleRowArithmetic)
+{
+    const int groups = 3, rank = 45, capacity = 40, live = 37;
+    for (const auto format : {WeightFormat::Q8_0, WeightFormat::BF16, WeightFormat::FP32})
+    {
+        const int width = format == WeightFormat::Q8_0 ? 544 : 300;
+        SCOPED_TRACE(static_cast<int>(format));
+        const auto x = randomVector(static_cast<std::size_t>(capacity) * groups * width, 71);
+        const std::size_t outputs = static_cast<std::size_t>(groups) * rank;
+        std::mt19937 rng(72);
+        std::vector<std::uint8_t> weight;
+        if (format == WeightFormat::Q8_0)
+        {
+            weight.resize(outputs * (width / 32) * math::kQ8BlockBytes);
+            for (std::size_t b = 0; b < weight.size() / math::kQ8BlockBytes; ++b)
+            {
+                const std::uint16_t d = static_cast<std::uint16_t>(0x2000 + rng() % 0x1000); // ~2^-7 .. 2^-6
+                weight[b * math::kQ8BlockBytes] = static_cast<std::uint8_t>(d & 0xff);
+                weight[b * math::kQ8BlockBytes + 1] = static_cast<std::uint8_t>(d >> 8);
+                for (int i = 2; i < math::kQ8BlockBytes; ++i)
+                    weight[b * math::kQ8BlockBytes + i] = static_cast<std::uint8_t>(rng());
+            }
+        }
+        else if (format == WeightFormat::BF16)
+        {
+            weight.resize(outputs * width * sizeof(std::uint16_t));
+            auto *w = reinterpret_cast<std::uint16_t *>(weight.data());
+            for (std::size_t i = 0; i < outputs * width; ++i) w[i] = static_cast<std::uint16_t>(0x3c00 + rng() % 0x200 - 0x100) | ((rng() & 1) << 15);
+        }
+        else
+        {
+            const auto w = randomVector(outputs * width, 73, 0.05f);
+            weight.resize(w.size() * sizeof(float));
+            std::memcpy(weight.data(), w.data(), weight.size());
+        }
+        DeviceBuffer<float> dX(x.size()), dOut(static_cast<std::size_t>(capacity) * outputs);
+        DeviceBuffer<std::uint8_t> dW(weight.size());
+        DeviceBuffer<std::int32_t> dLive(1);
+        upload(dX, x);
+        upload(dW, weight);
+        upload(dLive, std::vector<std::int32_t>{live});
+        upload(dOut, std::vector<float>(static_cast<std::size_t>(capacity) * outputs, -3.0f));
+        gpu_->groupedProjection({{capacity, dLive.data}, groups, rank, width, format, dW.data, dX.data, dOut.data},
+                                stream_);
+        const auto out = download(dOut);
+        for (int r = 0; r < capacity; ++r)
+            for (std::size_t o = 0; o < outputs; ++o)
+            {
+                const float got = out[static_cast<std::size_t>(r) * outputs + o];
+                if (r >= live)
+                {
+                    ASSERT_EQ(qat::bitsOf(got), qat::bitsOf(-3.0f)) << "row " << r << " beyond the live count was written";
+                    continue;
+                }
+                const int g = static_cast<int>(o) / rank;
+                const float expected = warpProjection(format, weight.data(), static_cast<int>(o), width,
+                    x.data() + (static_cast<std::size_t>(r) * groups + g) * width);
+                ASSERT_EQ(qat::bitsOf(got), qat::bitsOf(expected)) << "row " << r << " output " << o;
+            }
+    }
 }
 
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
