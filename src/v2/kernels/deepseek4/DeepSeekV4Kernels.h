@@ -281,6 +281,35 @@ struct IndexerTopKArgs
     std::int32_t *selected = nullptr;        ///< [rows, topK] selected block ids or -1.
 };
 
+/** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
+inline constexpr int kDeepSeekV4IndexerScoreThreads = 256;
+
+/**
+ * @brief Upper bound on GPU indexer-score CTAs per scored row.
+ * @details The visible pool grows with the decode position, which is device
+ * owned, so a captured launch cannot size its grid to it. Rather than
+ * launching one CTA per 256 pool blocks of the context capacity (1,024 CTAs
+ * per row at 1M context), each row is covered by at most this many CTAs
+ * that grid-stride over the visible blocks. A CTA with no visible block exits
+ * before staging the 32 KiB query. 256 CTAs keep several resident CTAs per
+ * SM on current GPUs while bounding surplus launches independently of the
+ * context length. Every pool block is scored by exactly one thread with an
+ * unchanged per-score arithmetic order, so the scores do not depend on this
+ * bound.
+ */
+inline constexpr int kDeepSeekV4IndexerScoreMaxBlocksPerRow = 256;
+
+/**
+ * @brief Submitted x-extent of the GPU indexer-score grid for a pool capacity.
+ * @return min(ceil(poolRows / 256), kDeepSeekV4IndexerScoreMaxBlocksPerRow), or 0 for an empty pool.
+ */
+constexpr int deepSeekV4IndexerScoreGridX(int poolRows) noexcept
+{
+    if (poolRows <= 0) return 0;
+    const int blocks = (poolRows + kDeepSeekV4IndexerScoreThreads - 1) / kDeepSeekV4IndexerScoreThreads;
+    return blocks < kDeepSeekV4IndexerScoreMaxBlocksPerRow ? blocks : kDeepSeekV4IndexerScoreMaxBlocksPerRow;
+}
+
 /**
  * @brief Vision sentinel ids of DeepSeek-V4-Flash-Vision-Exp image blocks.
  * @details In-vocab ids ``base + type`` with types START 0, PAD 1, IMAGE 2,

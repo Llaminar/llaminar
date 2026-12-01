@@ -290,6 +290,102 @@ TEST_F(DeepSeekV4CUDAKernels, IndexerScoresAreBitIdenticalAndBoundedPassesSelect
     }
 }
 
+/**
+ * @test The captured indexer-score grid is bounded independently of the pool
+ * capacity, and its grid-stride sweep scores bit-identically.
+ *
+ * Regression: the score kernel launched one CTA per 256 pool blocks of the
+ * context capacity (1,024 per row at 1M), and each CTA staged the 32 KiB
+ * query before testing visibility. The pool here needs 300 CTAs per row; the
+ * captured kernel node must submit kDeepSeekV4IndexerScoreMaxBlocksPerRow,
+ * and rows whose visible extent exceeds one sweep, one CTA, or nothing at all
+ * must reproduce the CPU scores and selections exactly.
+ */
+TEST_F(DeepSeekV4CUDAKernels, IndexerScoreGridIsBoundedAndSweepsVisibleBlocksExactly)
+{
+    const int heads = 64, dim = 128, topK = 16, ratio = 4;
+    const int poolRows = 300 * kDeepSeekV4IndexerScoreThreads;
+    ASSERT_EQ(deepSeekV4IndexerScoreGridX(poolRows), kDeepSeekV4IndexerScoreMaxBlocksPerRow);
+    // Visible blocks per row: none, one, one CTA plus one, more than one
+    // sweep, and the complete pool.
+    const std::vector<int> visible{0, 1, kDeepSeekV4IndexerScoreThreads + 1,
+                                   kDeepSeekV4IndexerScoreMaxBlocksPerRow * kDeepSeekV4IndexerScoreThreads + 77,
+                                   poolRows};
+    const int rows = static_cast<int>(visible.size());
+    const PackedIndexerKeyFormat format{dim};
+    auto query = randomVector(static_cast<std::size_t>(rows) * heads * dim, 41);
+    for (int t = 0; t < rows * heads; ++t) qat::apply(ActivationQuant::HadamardFP4, &query[t * dim], dim, 0);
+    const auto weights = randomVector(static_cast<std::size_t>(rows) * heads, 42);
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(poolRows) * format.entryBytes());
+    for (int b = 0; b < poolRows; ++b)
+    {
+        auto key = randomVector(dim, 5000 + b % 4099);
+        qat::hadamard(key.data(), dim);
+        qat::packIndexerKey(format, key.data(), &pool[static_cast<std::size_t>(b) * format.entryBytes()]);
+    }
+    // Decode-shaped rows at independent positions (no contiguous chunk).
+    std::vector<std::int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = visible[r] * ratio; // (pos + 1) / ratio == visible
+    const float weightScale = 1.0f / std::sqrt(static_cast<float>(dim * heads));
+    std::vector<std::int32_t> cpuSelected(static_cast<std::size_t>(rows) * topK);
+    std::vector<float> cpuScores(static_cast<std::size_t>(rows) * poolRows, NAN);
+    IndexerTopKArgs a{{rows, nullptr}, heads, format, ratio, topK, poolRows, rows, pos.data(), query.data(),
+                      weights.data(), weightScale, pool.data(), cpuScores.data(), cpuSelected.data()};
+    cpu_->indexerTopK(a, nullptr);
+
+    DeviceBuffer<std::int32_t> dPos(rows), dSelected(cpuSelected.size());
+    DeviceBuffer<float> dQuery(query.size()), dWeights(weights.size()), dScores(cpuScores.size());
+    DeviceBuffer<std::uint8_t> dPool(pool.size());
+    a.positions = upload(dPos, pos);
+    a.query = upload(dQuery, query);
+    a.weights = upload(dWeights, weights);
+    a.pool = upload(dPool, pool);
+    a.scores = dScores.data;
+    a.selected = dSelected.data;
+    upload(dSelected, std::vector<std::int32_t>(cpuSelected.size(), -7));
+    CUDA_OK(cudaStreamSynchronize(stream_));
+
+    cudaGraph_t graph = nullptr;
+    CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    gpu_->indexerTopK(a, stream_);
+    CUDA_OK(cudaStreamEndCapture(stream_, &graph));
+    std::size_t count = 0;
+    CUDA_OK(cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &count));
+    std::vector<dim3> grids;
+    for (auto node : nodes)
+    {
+        cudaGraphNodeType type{};
+        CUDA_OK(cudaGraphNodeGetType(node, &type));
+        ASSERT_EQ(type, cudaGraphNodeTypeKernel);
+        cudaKernelNodeParams params{};
+        CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+        grids.push_back(params.gridDim);
+    }
+    // One pass: one score node and one select node.
+    ASSERT_EQ(grids.size(), 2u);
+    const auto score = std::find_if(grids.begin(), grids.end(), [](const dim3 &g) { return g.y > 1; });
+    ASSERT_NE(score, grids.end());
+    EXPECT_EQ(score->x, static_cast<unsigned>(kDeepSeekV4IndexerScoreMaxBlocksPerRow));
+    EXPECT_EQ(score->y, static_cast<unsigned>(rows));
+    EXPECT_EQ(score->z, 1u);
+
+    cudaGraphExec_t exec = nullptr;
+    CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+    CUDA_OK(cudaGraphLaunch(exec, stream_));
+    EXPECT_EQ(download(dSelected), cpuSelected);
+    const auto gpuScores = download(dScores);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < visible[r]; ++b)
+        {
+            const std::size_t at = static_cast<std::size_t>(r) * poolRows + b;
+            ASSERT_EQ(qat::bitsOf(gpuScores[at]), qat::bitsOf(cpuScores[at])) << "row " << r << " block " << b;
+        }
+    CUDA_OK(cudaGraphExecDestroy(exec));
+    CUDA_OK(cudaGraphDestroy(graph));
+}
+
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
 {
     const int heads = 4, window = 8, seq = 40, ratio = 4, topK = 4;

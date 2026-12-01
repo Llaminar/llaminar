@@ -445,32 +445,43 @@ __global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
 }
 
 // --------------------------------------------------------------------------- indexer
+static_assert(kDeepSeekV4IndexerScoreThreads == static_cast<int>(kThreads),
+              "the indexer score grid helper assumes the shared CTA width");
+
 /**
- * @brief Score kernel for one bounded pass: grid (block tile, pass row).
- * @details Each thread scores one pool block against all heads with the
- * shared qat::indexerDot order and a fused-multiply-add head accumulation,
- * the same arithmetic as the CPU bundle (bit-identical scores).
+ * @brief Score kernel for one bounded pass: grid (row sweep CTA, pass row).
+ * @details gridDim.x is deepSeekV4IndexerScoreGridX(poolRows); the CTAs of a
+ * row grid-stride over its visible pool blocks. Each thread scores one pool
+ * block per sweep against all heads with the shared qat::indexerDot order and
+ * a fused-multiply-add head accumulation, the same arithmetic as the CPU
+ * bundle (bit-identical scores). The visibility test precedes the query
+ * staging, so a CTA without a visible block reads nothing else.
  */
 __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a, int rowBase)
 {
     const int r = rowBase + static_cast<int>(blockIdx.y);
     if (r >= liveRows(a.extent)) return;
-    const int dim = a.format.headDim;
     const int visible = min((a.positions[r] + 1) / a.ratio, a.poolRows);
-    const int b = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+    const int first = static_cast<int>(blockIdx.x) * kThreads;
+    if (first >= visible) return;
+    const int dim = a.format.headDim;
     extern __shared__ float query[]; // [heads * headDim]
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
     for (int i = threadIdx.x; i < a.heads * dim; i += kThreads) query[i] = q[i];
     __syncthreads();
-    if (b >= visible) return;
-    const std::uint8_t *entry = a.pool + static_cast<std::size_t>(b) * a.format.entryBytes();
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
-    float score = 0.0f;
-    for (int h = 0; h < a.heads; ++h)
+    float *rowScores = a.scores + static_cast<std::size_t>(blockIdx.y) * a.poolRows;
+    const int stride = static_cast<int>(gridDim.x) * kThreads;
+    for (int b = first + static_cast<int>(threadIdx.x); b < visible; b += stride)
     {
-        score = qat::indexerAccumulate(score, qat::indexerDot(a.format, query + h * dim, entry), w[h], a.weightScale);
+        const std::uint8_t *entry = a.pool + static_cast<std::size_t>(b) * a.format.entryBytes();
+        float score = 0.0f;
+        for (int h = 0; h < a.heads; ++h)
+        {
+            score = qat::indexerAccumulate(score, qat::indexerDot(a.format, query + h * dim, entry), w[h], a.weightScale);
+        }
+        rowScores[b] = score;
     }
-    a.scores[static_cast<std::size_t>(blockIdx.y) * a.poolRows + b] = score;
 }
 
 /** @brief Order-preserving map of a float to an unsigned key (larger float -> larger key). */
@@ -859,7 +870,7 @@ public:
     void indexerTopK(const IndexerTopKArgs &a, void *stream) const override
     {
         require(a.positions && a.query && a.weights && a.pool && a.selected && a.scores && a.topK > 0 &&
-                    a.scoreRows > 0 && a.format.valid(),
+                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid(),
                 "indexerTopK operands (GPU requires bounded score scratch)");
         const std::size_t shared = static_cast<std::size_t>(a.heads) * a.format.headDim * sizeof(float);
         require(shared <= 48 * 1024, "indexer query exceeds the default shared-memory budget");
@@ -869,7 +880,8 @@ public:
         for (int base = 0; base < a.extent.rows; base += a.scoreRows)
         {
             const int passRows = std::min(a.scoreRows, a.extent.rows - base);
-            const dim3 scoreGrid(grid(a.poolRows), static_cast<unsigned>(passRows));
+            const dim3 scoreGrid(static_cast<unsigned>(deepSeekV4IndexerScoreGridX(a.poolRows)),
+                                 static_cast<unsigned>(passRows));
             indexerScoreKernel<<<scoreGrid, kThreads, shared, native>>>(a, base);
             checkLaunch("indexerScore");
             indexerSelectKernel<<<grid(passRows, 1), kThreads, 0, native>>>(a, base);

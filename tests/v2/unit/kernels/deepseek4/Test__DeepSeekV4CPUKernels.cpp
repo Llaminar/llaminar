@@ -802,3 +802,21 @@ TEST(DeepSeekV4BufferLayout, ExtensionBytesEqualResolvedDeclarations)
     EXPECT_EQ(resolver.custom_formulas.at("dsv4_idx_score_rows") * resolver.custom_formulas.at("dsv4_csa_pool_rows") * 4,
               kDeepSeekV4IndexerScoreBudgetBytes);
 }
+
+namespace llaminar2::deepseek4
+{
+/** @test The GPU indexer-score grid grows with the pool only up to its fixed per-row bound. */
+TEST(DeepSeekV4IndexerScoreGrid, BoundedIndependentlyOfContextCapacity)
+{
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(0), 0);
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(1), 1);
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(kDeepSeekV4IndexerScoreThreads), 1);
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(kDeepSeekV4IndexerScoreThreads + 1), 2);
+    // 32K context: 8,192 pool blocks need 32 CTAs (unchanged geometry).
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(32768 / 4), 32);
+    // 1M context previously launched 1,024 CTAs per row.
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(1048576 / 4), kDeepSeekV4IndexerScoreMaxBlocksPerRow);
+    EXPECT_EQ(deepSeekV4IndexerScoreGridX(kDeepSeekV4IndexerScoreMaxBlocksPerRow * kDeepSeekV4IndexerScoreThreads),
+              kDeepSeekV4IndexerScoreMaxBlocksPerRow);
+}
+} // namespace llaminar2::deepseek4
