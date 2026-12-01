@@ -788,6 +788,7 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
     {
         SparseAttentionArgs a = args(RowExtent{1, nullptr}, nullptr, 1);
         a.positions = posVal.data();
+        a.output = cpu.data();
         cpu_->sparseAttention(a, nullptr);
     }
     // GPU monolithic (2-row capacity so the dispatcher keeps chunk count 1)

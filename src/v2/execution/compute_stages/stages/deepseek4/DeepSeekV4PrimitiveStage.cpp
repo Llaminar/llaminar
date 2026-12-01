@@ -359,7 +359,8 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                        a.pool ? bytesIn(*a.pool) : nullptr,
                                        a.selected ? pointer<const std::int32_t>(*a.selected, Access::Input) : nullptr,
                                        w32(a.sinks), out(a.output), a.partial ? out(*a.partial) : nullptr,
-                                       1, a.tokens ? intInput(*a.tokens) : nullptr,
+                                       rows.rows == 1 ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
+                                       a.tokens ? intInput(*a.tokens) : nullptr,
                                        a.imageIds}, stream);
         },
         [&](const ImageMerge &a) {

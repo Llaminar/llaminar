@@ -1456,15 +1456,12 @@ public:
         require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0), "compressed access requires a pool");
         require(a.heads > 0 && a.format.headDim % 2 == 0, "sparseAttention head geometry");
         const std::size_t headGroups = static_cast<std::size_t>((a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile);
-        // A decode graph (one captured row) is latency-bound on the key loop
-        // with one CTA per head group; split its keys across kAttentionChunks
-        // CTAs and merge the online-softmax partials. Prefill keeps the
-        // monolithic arithmetic exactly as validated.
-        if (a.extent.rows == 1 && kDeepSeekV4SparseAttentionChunks > 1)
+        // keyChunks > 1 (production decode graphs) splits the row's keys
+        // across CTAs and merges the online-softmax partials; keyChunks == 1
+        // keeps the monolithic arithmetic exactly as validated (prefill and
+        // direct kernel users).
         {
-            require(a.partial, "sparseAttention split decode requires the admitted partial buffer");
             SparseAttentionArgs args = a;
-            args.keyChunks = kDeepSeekV4SparseAttentionChunks;
             sparseAttentionKernel<<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
                                     explicitStream(stream)>>>(args);
             checkLaunch("sparseAttention");
