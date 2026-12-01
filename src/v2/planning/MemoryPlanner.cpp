@@ -2022,11 +2022,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled ||
-                    persistent_state.main_gdn_layers != 0 || profile.expert_count > 0 ||
+                    persistent_state.main_full_attention_layers <= 0 || profile.expert_count > 0 ||
                     profile.flash_next || local_kv_heads != profile.n_kv_heads)
-                    throw std::invalid_argument("Packed CPU serving plan differs from its dense single-participant rank geometry");
+                    throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
                 // No ring placeholder: the packed owner is sized once all mandatory
                 // host services and the response pool have reached the same physical BOM.
+                // A hybrid model keeps its recurrent line (live_recurrent_state_bytes):
+                // the serving recurrent bank claims exactly those bytes, one local
+                // GDN payload per seat, outside the adaptively sized page pool.
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
             }
@@ -2842,8 +2845,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             [&](const DeviceMemoryPlan &row) { return row.bom().resource().sameAllocator(cfg.deviceResource()); });
         if (allocator == result.devices.end())
             throw std::logic_error("Packed serving lost the mandatory physical allocator BOM");
+        // A frame holds the attention layers the participant owns; recurrent
+        // layers of a hybrid model own no pages (they are priced on their
+        // own RecurrentLiveState line, already in the mandatory BOM).
+        int attention_layers = 0;
+        for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+            attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
         auto packed = planPackedCPUServingKV(allocator->bom(), request.tiers, request.geometry,
-            cfg.batch_size, allocator->max_seq_len(), profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim,
+            cfg.batch_size, allocator->max_seq_len(), attention_layers, profile.n_kv_heads, profile.head_dim,
             parseKVStorageFormat(cfg.kv_precision));
         if (!packed)
             throw PhysicalMemoryCapacityExhausted(

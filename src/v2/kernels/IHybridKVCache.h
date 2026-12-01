@@ -18,6 +18,7 @@
 
 #include "kernels/common/GDNRecurrenceStateLayout.h"
 #include "kernels/CPUGDNStateLayout.h"
+#include "kernels/IGDNLiveStateSource.h"
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -118,7 +119,7 @@ namespace llaminar2
      * for hybrid models (e.g., Qwen 3.5) that mix full-attention
      * and GDN layers.
      */
-    class IHybridKVCache
+    class IHybridKVCache : public IGDNLiveStateSource
     {
     public:
         virtual ~IHybridKVCache() = default;
@@ -177,26 +178,11 @@ namespace llaminar2
         // GDN State Access
         // =====================================================================
 
-        /// Get full GDN state for a layer (nullptr if FA layer)
-        virtual HybridGDNLayerState *getGDNState(int layer) = 0;
-        virtual const HybridGDNLayerState *getGDNState(int layer) const = 0;
+        // getGDNState() and getGDNSequenceState() come from IGDNLiveStateSource.
 
         /// Get CPU-owned complete phase/checkpoint/history state (CPUGDNStateLayout).
         /// Returns nullptr for FA layers and every GPU cache.
         virtual float *getRecurrenceState(int layer) = 0;
-
-        /**
-         * @brief GDN state of one admitted sequence (serving slot).
-         *
-         * Sequence 0 is getGDNState(). CPU caches admitted for several
-         * sequences own one recurrent/conv state per sequence so continuous
-         * batching rows keep independent recurrent history.
-         * @return Null when the sequence has no recurrent state of its own.
-         */
-        virtual HybridGDNLayerState *getGDNSequenceState(int layer, int seq_idx)
-        {
-            return seq_idx == 0 ? getGDNState(layer) : nullptr;
-        }
 
         /// Get CPU-owned conv state [qkv_dim, conv_kernel-1].
         /// Returns nullptr for FA layers and every GPU cache.

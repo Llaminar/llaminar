@@ -74,7 +74,7 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16RefusesWithOneRemedy)
     const PrefixCacheRuntimeConfig defaults;
     ASSERT_EQ(defaults.storage_mode, PrefixCacheStorageMode::Tiered);
     PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .dense_attention_without_mtp = true, .kv_storage = ActivationPrecision::Q16_1,
+        .attention_model_without_mtp = true, .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = resolvePackedCPUServingLimits(defaults).diskEnabled()};
     const auto refused = resolvePackedCPUServingRoute(facts);
     ASSERT_FALSE(refused.ok());
@@ -176,7 +176,7 @@ PackedCPUServingFacts eligibleServing()
     return PackedCPUServingFacts{
         .serving = true,
         .single_cpu_participant = true,
-        .dense_attention_without_mtp = true,
+        .attention_model_without_mtp = true,
         .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = false,
     };
@@ -215,11 +215,29 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts.single_cpu_participant = false;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
-    facts.dense_attention_without_mtp = false;
+    facts.attention_model_without_mtp = false;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
+}
+
+/** @test A hybrid model (recurrent layers beside attention) takes the pool
+ * when prefix reuse is off, on both pooled codecs, and keeps the ring with a
+ * reason while prefix reuse is on: the pool keeps no recurrent checkpoint at
+ * prefix boundaries yet. Prefix reuse alone never moves a dense model. */
+TEST(PagedKVTierConfig, HybridModelTakesThePoolOnlyWithoutPrefixReuse)
+{
+    auto facts = eligibleServing();
+    facts.recurrent_layers = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    facts.kv_storage = ActivationPrecision::FP32;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    facts.prefix_reuse = true;
+    EXPECT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("recurrent checkpoints"), std::string::npos);
+    facts.recurrent_layers = false;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "dense prefix reuse stays on the pool";
 }
 
 /** @test No config value selects the implementation: a configured disk tier

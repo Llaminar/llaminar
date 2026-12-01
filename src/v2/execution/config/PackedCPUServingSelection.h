@@ -7,8 +7,12 @@
  * ordinary single-request execution keeps the ring cache.
  *
  * The route follows from typed topology and codec facts alone: HTTP serving
- * on one original CPU participant running a dense attention-only model
- * without MTP, with a supported pooled KV codec. No configuration value picks
+ * on one original CPU participant running a model without routed experts,
+ * Qwen4exp sparse attention or MTP, with a supported pooled KV codec. A
+ * hybrid model (recurrent layers beside attention) takes the pool when prefix
+ * reuse is off: the pool holds its attention layers and a request-owned bank
+ * holds its recurrent state. Hybrid prefix reuse needs recurrent checkpoints
+ * at prefix boundaries, which the pool does not keep yet. No configuration value picks
  * between the ring and the packed pool. The prefix-cache configuration sizes
  * either route: on the packed pool the RAM budget bounds all KV in the pool,
  * the storage mode decides whether a disk tier exists, and disabling the
@@ -49,8 +53,12 @@ namespace llaminar2
         bool serving = false;
         /** Exactly one original, non-retained CPU participant on one rank. */
         bool single_cpu_participant = false;
-        /** Dense attention-only model with MTP disabled. */
-        bool dense_attention_without_mtp = false;
+        /** No routed experts, no Qwen4exp sparse attention, and MTP disabled. */
+        bool attention_model_without_mtp = false;
+        /** The model has recurrent (GDN) layers beside its attention layers. */
+        bool recurrent_layers = false;
+        /** Prefix reuse is enabled (the prefix cache is on). */
+        bool prefix_reuse = false;
         /** Resolved KV storage precision (never AUTO here). */
         ActivationPrecision kv_storage = ActivationPrecision::FP32;
         /** The prefix-cache configuration requests a disk tier. */
@@ -94,8 +102,12 @@ namespace llaminar2
             ring_reason = "the packed pool serves HTTP continuous batching only";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
-        else if (!facts.dense_attention_without_mtp)
-            ring_reason = "the packed pool currently requires a dense attention-only model without MTP";
+        else if (!facts.attention_model_without_mtp)
+            ring_reason = "the packed pool currently requires a model without routed experts, "
+                          "Qwen4exp sparse attention or MTP";
+        else if (facts.recurrent_layers && facts.prefix_reuse)
+            ring_reason = "the packed pool does not yet keep recurrent checkpoints at prefix boundaries, "
+                          "so a hybrid model with prefix reuse keeps the ring";
         else if (!isPooledServingKVCodec(facts.kv_storage))
             ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
                           "(the other codecs keep the ring until their pooled path lands)";

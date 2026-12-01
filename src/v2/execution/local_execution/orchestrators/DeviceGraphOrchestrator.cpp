@@ -155,6 +155,66 @@ namespace llaminar2
 
     namespace
     {
+        /**
+         * @brief Layer map and GDN geometry of one participant's hybrid state.
+         *
+         * The one construction of recurrent-state geometry, shared by the
+         * hybrid ring cache and the pooled serving recurrent bank, so both
+         * owners hold byte-identical state shapes and layouts.
+         * @param config Resolved graph configuration.
+         * @param device Participant device (selects the recurrence layout).
+         * @param first_layer_index First global layer of the participant.
+         * @param num_layers Layers the participant owns.
+         */
+        HybridKVCacheConfig participantHybridKVCacheConfig(
+            const GraphConfig &config, DeviceId device, int first_layer_index, int num_layers)
+        {
+            HybridKVCacheConfig hybrid;
+            // Freeze the physical recurrence format before bank allocation.
+            // Every graph, snapshot and prefix payload consumes that owner;
+            // execution never rereads this diagnostic environment policy.
+            hybrid.recurrence_layout = gdnRecurrenceStateLayoutForDevice(
+                device, debugEnv().execution.cuda_gdn_state_layout,
+                debugEnv().execution.rocm_gdn_state_layout);
+            hybrid.first_layer_index = first_layer_index;
+            const int first_layer = std::max(0, first_layer_index);
+            const int layer_count = std::max(0, num_layers);
+            if (first_layer < static_cast<int>(config.layer_types.size()) &&
+                layer_count > 0 &&
+                first_layer + layer_count <= static_cast<int>(config.layer_types.size()))
+            {
+                hybrid.layer_types.assign(
+                    config.layer_types.begin() + first_layer,
+                    config.layer_types.begin() + first_layer + layer_count);
+            }
+            else
+            {
+                hybrid.first_layer_index = 0;
+                hybrid.layer_types = config.layer_types;
+            }
+            hybrid.gdn_conv_kernel_size = config.gdn.conv_kernel_size;
+            hybrid.gdn_state_size = config.gdn.state_size;
+            hybrid.gdn_inner_size = config.gdn.inner_size;
+            hybrid.gdn_group_count = config.gdn.group_count;
+            hybrid.gdn_time_step_rank = config.gdn.time_step_rank;
+            hybrid.n_heads = config.n_heads;
+            hybrid.local_n_heads = config.local_n_heads;
+            /*
+             * GraphConfig owns the resolved dense head interval.  In an
+             * ExpertOverlay graph tp_device_idx can identify a sparse
+             * collective participant while dense weights and GDN state
+             * remain fully replicated.  Reconstructing an offset from
+             * that participant index therefore invents a second, false
+             * dense-sharding authority (participant 1 would begin after
+             * the end of the full head range).  Assignment builders set
+             * head_start for genuinely sharded graphs and full-dimension
+             * builders set it to zero, so consume that typed interval
+             * directly for both regimes.
+             */
+            hybrid.local_head_start = config.head_start;
+            return hybrid;
+        }
+
         // The export packer serializes per-layer fields as explicit uint64/uint32
         // words (see exportSlotKV/importSlotKV) — never a struct byte copy, so
         // no padding leaks into the manifest (deterministic replay).
@@ -14436,6 +14496,11 @@ namespace llaminar2
             build_input.pooled_kv = pooled_kv_binding_;
         if (!pooled_kv_binding_group_.empty())
             build_input.pooled_kv_group = &pooled_kv_binding_group_;
+        // The packed route of a hybrid model keeps recurrent state in its
+        // serving bank, never in a cache (none exists on that route), so every
+        // graph it builds, including workspace declarations, borrows the bank.
+        if (serving_recurrent_bank_)
+            build_input.gdn_live_state = serving_recurrent_bank_.get();
         if(build_input.graph_submission_intent!=ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
             build_input.device.is_gpu() && build_input.batch_size==1 &&
             build_input.execution_role==ForwardExecutionRole::MainInference &&
@@ -16388,16 +16453,34 @@ namespace llaminar2
         if (packed_cpu_serving_kv_)
         {
             const auto &packed = *packed_cpu_serving_kv_;
-            if (!device.is_cpu() || !packed.forward_workspaces || config.hasGDN() ||
+            // A hybrid model's pool holds only its attention layers; its
+            // recurrent layers own a request-owned state bank instead.
+            const bool hybrid = config.hasGDN();
+            if (hybrid && config.layer_types.size() != static_cast<std::size_t>(n_layers))
+                throw std::invalid_argument("Packed CPU serving of a hybrid model needs its complete layer map");
+            const int attention_layers = hybrid
+                ? static_cast<int>(std::count(config.layer_types.begin(), config.layer_types.end(), "full_attention"))
+                : n_layers;
+            if (!device.is_cpu() || !packed.forward_workspaces ||
                 config.isMoE() || config.flash_next || pp_stage_config_ ||
                 retainsMTPGraphCapacity(config.mtp) ||
+                (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
-                packed.pool_geometry.layers != static_cast<std::size_t>(n_layers) ||
+                attention_layers <= 0 ||
+                packed.pool_geometry.layers != static_cast<std::size_t>(attention_layers) ||
                 packed.forward_workspaces->heads != config.n_kv_heads ||
                 packed.forward_workspaces->dimension != config.head_dim)
                 throw std::invalid_argument("Packed CPU serving initialization has incompatible sealed native geometry");
-            if (state_.kv_cache)
-                throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache");
+            if (state_.kv_cache || serving_recurrent_bank_)
+                throw std::logic_error("Packed CPU serving cannot duplicate an allocated ring cache or recurrent bank");
+            if (hybrid)
+            {
+                if (!physical_memory_authority_)
+                    throw std::logic_error("Packed CPU serving recurrent state has no physical-memory authority");
+                serving_recurrent_bank_ = std::make_unique<CPUServingRecurrentStateBank>(
+                    participantHybridKVCacheConfig(config, device, 0, n_layers), batch_size, device,
+                    *physical_memory_authority_);
+            }
         }
         else if (!initializeKVCaches(batch_size, max_seq_len, n_layers, device, local_mpi_ctx))
         {
@@ -16567,49 +16650,9 @@ namespace llaminar2
             std::unique_ptr<HybridKVCacheConfig> hybrid_config_storage;
             if (config.hasGDN() && !config.layer_types.empty())
             {
-                hybrid_config_storage = std::make_unique<HybridKVCacheConfig>();
-                // Freeze the physical recurrence format before bank allocation.
-                // Every graph, snapshot and prefix payload consumes that owner;
-                // execution never rereads this diagnostic environment policy.
-                hybrid_config_storage->recurrence_layout = gdnRecurrenceStateLayoutForDevice(
-                    device, debugEnv().execution.cuda_gdn_state_layout,
-                    debugEnv().execution.rocm_gdn_state_layout);
-                hybrid_config_storage->first_layer_index = kv_config.first_layer_index;
-                const int first_layer = std::max(0, kv_config.first_layer_index);
-                const int layer_count = std::max(0, kv_config.num_layers);
-                if (first_layer < static_cast<int>(config.layer_types.size()) &&
-                    layer_count > 0 &&
-                    first_layer + layer_count <= static_cast<int>(config.layer_types.size()))
-                {
-                    hybrid_config_storage->layer_types.assign(
-                        config.layer_types.begin() + first_layer,
-                        config.layer_types.begin() + first_layer + layer_count);
-                }
-                else
-                {
-                    hybrid_config_storage->first_layer_index = 0;
-                    hybrid_config_storage->layer_types = config.layer_types;
-                }
-                hybrid_config_storage->gdn_conv_kernel_size = config.gdn.conv_kernel_size;
-                hybrid_config_storage->gdn_state_size = config.gdn.state_size;
-                hybrid_config_storage->gdn_inner_size = config.gdn.inner_size;
-                hybrid_config_storage->gdn_group_count = config.gdn.group_count;
-                hybrid_config_storage->gdn_time_step_rank = config.gdn.time_step_rank;
-                hybrid_config_storage->n_heads = config.n_heads;
-                hybrid_config_storage->local_n_heads = config.local_n_heads;
-                /*
-                 * GraphConfig owns the resolved dense head interval.  In an
-                 * ExpertOverlay graph tp_device_idx can identify a sparse
-                 * collective participant while dense weights and GDN state
-                 * remain fully replicated.  Reconstructing an offset from
-                 * that participant index therefore invents a second, false
-                 * dense-sharding authority (participant 1 would begin after
-                 * the end of the full head range).  Assignment builders set
-                 * head_start for genuinely sharded graphs and full-dimension
-                 * builders set it to zero, so consume that typed interval
-                 * directly for both regimes.
-                 */
-                hybrid_config_storage->local_head_start = config.head_start;
+                hybrid_config_storage = std::make_unique<HybridKVCacheConfig>(
+                    participantHybridKVCacheConfig(config, device,
+                        kv_config.first_layer_index, kv_config.num_layers));
                 kv_config.hybrid_config = hybrid_config_storage.get();
 
                 LOG_DEBUG("[DeviceGraphOrchestrator] Hybrid KV cache config: "
@@ -18460,6 +18503,7 @@ namespace llaminar2
         input.kv_cache = pooled_attached ? nullptr : state_.kv_cache.get();
         input.pooled_kv = pooled_kv_binding_;
         if (!pooled_kv_binding_group_.empty()) input.pooled_kv_group = &pooled_kv_binding_group_;
+        input.gdn_live_state = serving_recurrent_bank_.get();
 
         // This forward owns exactly the prepared prefix of the member set.
         // Any graph-build, execution or finalization exit unwinds it here;
@@ -62143,6 +62187,9 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
         // Packed byte custody belongs to the serving seat owner, not to a
         // second sequence cache. The row adapter retires that seat first.
         if (!packed_cpu_serving_kv_ && !state_.kv_cache->resetSequenceState(slot, context))
+            return false;
+        // The next request in this seat must not inherit recurrent history.
+        if (serving_recurrent_bank_ && !serving_recurrent_bank_->resetSeat(slot))
             return false;
         serving_slot_positions_.resize(static_cast<size_t>(state_.batch_size), 0);
         serving_slot_positions_[static_cast<size_t>(slot)] = 0;

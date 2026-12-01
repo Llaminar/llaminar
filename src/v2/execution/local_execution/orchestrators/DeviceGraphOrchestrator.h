@@ -77,6 +77,7 @@
 #include "../../mtp/OrdinaryGenerationGraphPlan.h"
 #include "../../mtp/MTPVerifierPolicy.h"
 #include "../../mtp/HostedDeviceGenerationLifecycle.h"
+#include "../../serving/CPUServingRecurrentStateBank.h"
 #include "../../../interfaces/IMPITopology.h"          // For interface-based construction
 #include "../../../interfaces/ICollectiveContext.h"    // For interface-based construction
 #include "../../../config/TPDomain.h"                  // For MultiDomainTPConfig (Phase 6.3)
@@ -702,6 +703,14 @@ namespace llaminar2
     private:
         /** Startup-selected physical cache ownership; never negotiated per forward. */
         std::shared_ptr<const struct PagedKVInstancePlan> packed_cpu_serving_kv_;
+        /**
+         * Request-owned recurrent state of a hybrid model on the packed route.
+         * Present exactly when the packed pool serves a model with GDN layers;
+         * the pool then holds only the attention layers. One seat per serving
+         * seat, zeroed when a seat is retired. Never a second owner beside a
+         * ring cache.
+         */
+        std::unique_ptr<CPUServingRecurrentStateBank> serving_recurrent_bank_;
         /** Original startup-owned packed CPU seat for this request. */
         PooledKVBlockForward *pooled_kv_binding_ = nullptr;
         /** Original seats for one compact grouped decoder forward. */
@@ -4178,6 +4187,9 @@ namespace llaminar2
         {
             resetInferenceState(
                 InferenceStateResetRequest::requestBoundary("clear_cache"));
+            // A cleared runner starts every request seat from zero recurrent state.
+            if (serving_recurrent_bank_)
+                serving_recurrent_bank_->resetAll();
         }
 
         /** @copydoc IInferenceRunner::purgePrefixCache */
@@ -4677,7 +4689,9 @@ namespace llaminar2
             {
                 kv_heads = n_kv_heads();
                 head_dim = graph_builder_->config().head_dim;
-                layers = n_layers();
+                // The pool holds attention layers only; recurrent layers
+                // of a hybrid model live in the serving recurrent bank.
+                layers = serving_recurrent_bank_ ? serving_recurrent_bank_->attentionLayers() : n_layers();
                 return kv_heads > 0 && head_dim > 0 && layers > 0;
             }
             if (!state_.kv_cache) return false;

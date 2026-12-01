@@ -981,7 +981,14 @@ namespace llaminar2
             rows > std::numeric_limits<int>::max() || width > std::numeric_limits<int>::max() ||
             query->cols() != static_cast<std::size_t>(width) || output->cols() != query->cols() ||
             query->rows() < static_cast<std::size_t>(rows) || output->rows() < static_cast<std::size_t>(rows)))
+        {
+            LOG_ERROR("[AttentionComputeStage] Rotated staged block attention has incompatible Q/output geometry: "
+                      << "q=" << (query ? query->rows() : 0) << "x" << (query ? query->cols() : 0)
+                      << " out=" << (output ? output->rows() : 0) << "x" << (output ? output->cols() : 0)
+                      << " rows=" << rows << " width=" << width << " head_dim=" << params_.head_dim
+                      << " block=" << rotation->block_dim());
             return false;
+        }
         const auto in_native_basis = [&](auto &&operation) {
             // Exactly the original cache-backed Q/V transforms: K and V are
             // already rotated by packed append, and only the live output is
@@ -1026,12 +1033,18 @@ namespace llaminar2
                 const PagedKVReadView view{.native_handle = &native, .rows = native.rows(),
                     .heads = native.heads(), .dimension = native.dimension(), .page_tokens = member.pageTokens(),
                     .format = native.format()};
-                return in_native_basis([&] {
+                const bool computed = in_native_basis([&] {
                     return kernel->compute_pooled_snapshot_decoder(
                         params_.Q, view, params_.output, params_.n_heads, params_.n_kv_heads,
                         params_.head_dim, params_.causal, params_.window_size, start,
                         params_.head_start, params_.gqa_n_rep, params_.execution_policy);
                 });
+                if (!computed)
+                    LOG_ERROR("[AttentionComputeStage] Staged block attention kernel refused: rows " << start << ".."
+                              << native.rows() << ", heads " << params_.n_heads << "/" << params_.n_kv_heads
+                              << ", head_dim " << params_.head_dim << ", format "
+                              << static_cast<int>(native.format()));
+                return computed;
             });
         }
         catch (const std::logic_error &error)

@@ -1900,10 +1900,13 @@ namespace llaminar2
             const auto *q = dynamic_cast<const FP32Tensor *>(Q);
             auto *out = dynamic_cast<FP32Tensor *>(output);
             if (!q || !out || !n_heads || !n_kv_heads || !head_dim ||
-                !paged_view.valid())
+                !paged_view.valid() || position_offset < 0 || paged_view.rows <= position_offset)
                 return false;
-            const std::size_t rows = q->rows();
-            if (rows == 0 || out->rows() < rows)
+            // Live query rows are the rows this request appended: the snapshot
+            // ends at the last of them. The Q/output banks may be larger arena
+            // tensors; their capacity is never the attention work extent.
+            const std::size_t rows = static_cast<std::size_t>(paged_view.rows - position_offset);
+            if (q->rows() < rows || out->rows() < rows)
                 return false;
             std::span<const float> query(q->fp32_data(), rows * q->cols());
             std::span<float> result(out->mutable_data(), rows * out->cols());

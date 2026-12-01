@@ -4974,7 +4974,7 @@ namespace llaminar2
                 const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
                 graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
-                    .layer_idx = kv_stage_layer, .live_rows = pooled ? total_tokens : 1,
+                    .layer_idx = pooledKVLayer(kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
                     .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
@@ -5187,6 +5187,19 @@ namespace llaminar2
         if(!forward_input_construction_)
             throw std::logic_error("Model extension requires a complete scoped ForwardInput during graph construction");
         return *forward_input_construction_;
+    }
+
+    int QwenGraphBase::pooledKVLayer(int stage_layer) const
+    {
+        if (config_.layer_types.empty())
+            return stage_layer;
+        if (stage_layer < 0 || stage_layer >= static_cast<int>(config_.layer_types.size()) ||
+            config_.layer_types[static_cast<std::size_t>(stage_layer)] != "full_attention")
+            throw std::invalid_argument("Pooled KV names layer " + std::to_string(stage_layer) +
+                                        ", which is not a full-attention layer of this graph");
+        // Same ordering as HybridLayerMap::toKVIndex: attention layers in model order.
+        return static_cast<int>(std::count(config_.layer_types.begin(),
+                                           config_.layer_types.begin() + stage_layer, "full_attention"));
     }
 
     FullAttentionLayerIdentity QwenGraphBase::mainAttentionIdentity(int source, const IKVCache *cache) const
@@ -5416,7 +5429,7 @@ namespace llaminar2
             if (pooled || pooled_group)
             {
                 attn_params.pooled_forwards = pooled ? std::vector<PooledKVBlockForward *>{pooled} : *pooled_group;
-                attn_params.pooled_layer = kv_stage_layer;
+                attn_params.pooled_layer = pooledKVLayer(kv_stage_layer);
                 // Staged layer data is the only attention source, including
                 // the first prompt chunk; never read transient K/V projections.
                 attn_params.K = nullptr;

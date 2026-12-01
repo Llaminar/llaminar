@@ -20052,7 +20052,7 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 )
 add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=-PooledCPUBatching.*
+        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingHybrid*.*
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
@@ -20063,6 +20063,16 @@ add_v2_test(V2_Integration_PooledContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
         --gtest_filter=PooledCPUBatching.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Regression"
+    MPI_PROCS 1
+    FIXTURES_REQUIRED V2_Models)
+
+# Hybrid (recurrent + attention) model on the paged KV pool: attention pages
+# in the pool, recurrent state in the request-owned bank. Byte-identical to
+# each request alone and to the ring session rows, for fp32 and q16_1.
+add_v2_test(V2_Integration_PooledHybridContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatchingHybrid*.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Hybrid;Regression"
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
 
@@ -45596,6 +45606,20 @@ add_v2_test(V2_Unit_ServingPoolPmaReservation
 add_v2_test(V2_Integration_ServingPoolPmaReservationContract
     COMMAND $<TARGET_FILE:v2_test_serving_pool_pma_reservation>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Memory;Planning;PMA;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+
+# Request-owned recurrent state of a hybrid model on the paged KV pool: exact
+# PMA claim of the priced recurrent line, ring-compatible addressing, seat reset.
+add_executable(v2_test_cpu_serving_recurrent_state_bank unit/execution/serving/Test__CPUServingRecurrentStateBank.cpp)
+target_link_libraries(v2_test_cpu_serving_recurrent_state_bank llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_cpu_serving_recurrent_state_bank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Unit_CPUServingRecurrentStateBank
+    COMMAND $<TARGET_FILE:v2_test_cpu_serving_recurrent_state_bank>
+    LABELS "V2;Unit;Serving;ContinuousBatching;Hybrid;Memory;PMA;Lifecycle"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_CPUServingRecurrentStateBankLifecycle
+    COMMAND $<TARGET_FILE:v2_test_cpu_serving_recurrent_state_bank>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Hybrid;Memory;PMA;Lifecycle;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 
 # Report, never hide, every registration omitted (after all includes) because their compiled backend

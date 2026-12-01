@@ -54,7 +54,7 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
 |---|---|---|
 | 1 | `serve`, one CPU participant, dense, MTP off, KV `fp32` or `q16_1` | **New:** session + page pool |
 | 2 | as 1, KV `fp16`, `q8_1`, `tq4` or `tq` | Transitional: session + ring KV |
-| 3 | `serve`, one CPU participant, hybrid model, prefix cache off | Transitional: session + ring KV |
+| 3 | `serve`, one CPU participant, hybrid model, prefix cache off | **New** for KV `fp32` and `q16_1` (step 4 slice H1): session + page pool for the attention layers, recurrent state in a request-owned bank. Other codecs: transitional, as case 2 |
 | 4 | `serve`, one CPU participant, hybrid model, prefix cache on (the default) | Old: serialized executor + ring KV |
 | 5 | `serve`, MTP on (the default for a model with MTP heads) | Old |
 | 6 | `serve`, routed experts (MoE), including Qwen4exp | Old |
@@ -119,7 +119,7 @@ Rules for every step:
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Flags landed at `8306177b5`; open: the defaults named in §1 and the pool consumer of `--prefix-cache-terminal-state` (moved to step 2) [reported] |
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
-| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: batch-inference-eval (PCAI), assigned by the operator. MoE and Qwen4exp: unassigned | Open |
+| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: batch-inference-eval (PCAI), assigned by the operator. MoE and Qwen4exp: unassigned | H1 landed (hybrid, prefix cache off, on the pool) [run]; H2, H3, M1, M2 open |
 | 5 | The pool on CUDA and ROCm | Drafted by the PCAI implementer; validated on hosts the operator provides | Not started |
 | 6 | More than one participant, rank and host | Unassigned | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Serving implementer (Mac) for HTTP custody; rest unassigned | Open |
@@ -251,6 +251,14 @@ arithmetic are dropped.
 - Qwen4exp: its page classes from 3.5.
 - The shifted MTP role follows the model's convention
   (`MTPShiftedCacheOrigin`: successor pairs, or visible-zero for Qwen4exp).
+
+| Slice | Content | State |
+|---|---|---|
+| H1 | Hybrid model on the pool with prefix cache off: the pool holds the attention layers, `CPUServingRecurrentStateBank` holds each seat's recurrent state (priced as the `RecurrentLiveState` line, zeroed when a seat retires), the graph reads recurrent state through `IGDNLiveStateSource`. Prefix cache on keeps the ring with a reason. | Landed. `V2_Integration_PooledHybridContinuousBatchingE2E` passed on Qwen3.5-4B, `fp32` and `q16_1`: grouped and seat-reuse bytes equal each request alone and the ring session rows. Integration build, plain `mpirun` on PCAI (§8) [run] |
+| H2 | Hybrid prefix reuse (case 4): recurrent and terminal checkpoints at page boundaries as one typed section of the pool's archive record | Open; needs step 2 items 3 and 4 |
+| H3 | Suspension carries the recurrent snapshot | Open; needs step 2 item 6 |
+| M1 | MTP on the session, dense models: main and shifted page roles, tentative pages, grouped verification byte-identical to serial rows | Open |
+| M2 | MTP with hybrid models (the Qwen3.5 default) | Open; needs H1 and M1 |
 
 Done when cases 4–6 on CPU meet design §15 and their old path is no longer
 selected.
@@ -426,7 +434,7 @@ Added by this PR as a transition:
 
 | Piece | Still used by | Deleted in |
 |---|---|---|
-| Ring-backed session rows (`request_kv_slots` in 12 files, `restoreServingRowPrefix` and its siblings) | Cases 2, 3 | 3 and 4 |
+| Ring-backed session rows (`request_kv_slots` in 12 files, `restoreServingRowPrefix` and its siblings) | Case 2, and case 3 with codecs other than `fp32`/`q16_1` | 3 and 4 |
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in `DeviceGraphOrchestrator.cpp`, `QwenGraphBase.cpp`, `AttentionComputeStage.cpp`, `OrchestrationRunner.cpp` | Case 1 against the rest | 8 |
 | 33 virtuals added to `IInferenceRunner` and `IOrchestrationRunner`, only one of them pure, so that old implementers compile unchanged | Old implementers | 8 |
 | `PagedKVTierConfig` and the ten `--paged-kv-*` flags of §3 | Parser, planner, HTTP handler | 1 |

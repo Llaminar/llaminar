@@ -1221,10 +1221,17 @@ namespace llaminar2
         const auto qkv_projection_rows = gdnQKVProjectionRows(gdn_layer->attn_qkv, layer_bindings.attn_qkv,
             layer_idx, seq_len, batch_size, device, sequence_lengths_device);
 
-        // Get GDN state from hybrid KV cache
-        auto *hybrid_cache = dynamic_cast<IHybridKVCache *>(kv_cache);
+        // Live recurrent state has one owner per forward: the serving
+        // recurrent bank beside the paged KV pool, or the hybrid ring cache.
+        // Both lend it through IGDNLiveStateSource, so the stages below are
+        // identical for either owner.
+        IGDNLiveStateSource *const bank =
+            forward_input_construction_ ? forward_input_construction_->gdn_live_state : nullptr;
+        if (bank && kv_cache)
+            throw std::invalid_argument("GDN recurrent state has two owners: a serving bank and a KV cache");
+        IGDNLiveStateSource *hybrid_cache = bank ? bank : dynamic_cast<IHybridKVCache *>(kv_cache);
         LLAMINAR_ASSERT(hybrid_cache != nullptr,
-                        "GDN layers require a hybrid KV cache (IHybridKVCache)");
+                        "GDN layers require recurrent state from a hybrid KV cache or a serving bank");
         auto *gdn_state = hybrid_cache->getGDNState(layer_idx);
         LLAMINAR_ASSERTF(gdn_state != nullptr,
                          "No GDN state found for layer " << layer_idx);

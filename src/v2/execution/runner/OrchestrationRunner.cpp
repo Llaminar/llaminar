@@ -58,6 +58,7 @@
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "planning/PagedKVInstanceFactory.h"
 #include "planning/PagedKVInstancePlan.h"
+#include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/OriginalRankCapacityExchange.h"
 #include "execution/qwen4exp/ImmutableLookupExecutionBoundary.h"
 #include "kernels/qwen4exp/PooledImmutableSourcePreparedStorage.h"
@@ -22703,15 +22704,20 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
                 !(mpi_ctx_ && mpi_ctx_->world_size() != 1) && !config_.moe_routed_expert_plan &&
                 !retained_prepared_weight_plan_validated_;
-            const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
-                profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
+            const bool attention_model = single_cpu && !device_configs.front().mtp_enabled &&
+                profile.expert_count == 0 && !profile.flash_next;
+            int attention_layers = 0;
+            for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+                attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
             const auto &prefix = plan_.runtime.prefix_cache;
             auto limits = resolvePackedCPUServingLimits(prefix);
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
-                .dense_attention_without_mtp = dense,
+                .attention_model_without_mtp = attention_model,
+                .recurrent_layers = attention_layers != profile.mainLayerCount(),
+                .prefix_reuse = prefix.enabled,
                 .kv_storage = kv_storage,
                 .disk_enabled = limits.diskEnabled(),
             });
@@ -22741,7 +22747,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                                     identity_error);
                 limits.disk_dir = (std::filesystem::path(limits.disk_dir) /
                     packedCPUServingDiskSubdirectory(*identity, kv_storage,
-                        static_cast<int>(profile.mainLayerCount()), profile.n_kv_heads,
+                        attention_layers, profile.n_kv_heads,
                         profile.head_dim, serving_geometry.page_tokens)).string();
             }
             if (selection.packed())

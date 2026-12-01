@@ -43,6 +43,7 @@ namespace llaminar2
 {
     class PhysicalMemoryAuthority;
     class PooledKVBlockForward;
+    class IGDNLiveStateSource;
     // Forward declarations
     class TensorBase;
     class ICPUKVCache;
@@ -780,6 +781,16 @@ namespace llaminar2
          * All bindings must share the SAME pool and table (one PMA instance).
          */
         const std::vector<PooledKVBlockForward *> *pooled_kv_group = nullptr;
+        /**
+         * @brief Live recurrent (GDN) state when it is not owned by @p kv_cache.
+         *
+         * Set only on the pooled serving route of a hybrid model, where the
+         * page pool holds the attention layers and the serving recurrent
+         * state bank holds each request's recurrent state. Null otherwise:
+         * a hybrid ring cache supplies its own recurrent state. The runner
+         * owns the bank; the graph borrows it for this construction only.
+         */
+        IGDNLiveStateSource *gdn_live_state = nullptr;
 
         // ----- Pipeline Parallelism -----
 

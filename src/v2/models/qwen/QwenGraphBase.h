@@ -482,6 +482,19 @@ namespace llaminar2
         };
         /** @brief Require the active complete invocation while lowering a model extension. */
         const ForwardInput &modelForwardInput() const;
+        /**
+         * @brief Page-pool layer ordinal of a graph attention layer.
+         *
+         * A pool frame holds the attention layers one participant owns, in
+         * model order. Recurrent (GDN) layers own no pages, so for a hybrid
+         * model the ordinal counts only the full-attention layers before
+         * @p stage_layer. A dense model's ordinal is its stage layer.
+         * @param stage_layer Model layer of the pooled stage (global on the
+         *        single-participant pooled route).
+         * @throws std::invalid_argument when @p stage_layer is not a
+         *         full-attention layer of this graph.
+         */
+        int pooledKVLayer(int stage_layer) const;
         /** @brief Borrow an invocation's exact live row authority for model-specific primitives. */
         Qwen4ExpStageRows modelExtensionRows(int capacity,DeviceId device) const;
         /**

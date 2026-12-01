@@ -975,3 +975,129 @@ namespace llaminar2::test
         }
     }
 } // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    namespace
+    {
+        /**
+         * @brief Hybrid model (recurrent GDN + attention layers) served on the paged KV pool.
+         *
+         * With prefix reuse off, HTTP serving of a hybrid model selects the
+         * packed route: the pool holds the attention layers and the serving
+         * recurrent bank holds each seat's recurrent state. The oracle is the
+         * same model and codec served through the ring session rows (the
+         * transitional path the pool replaces), which ContinuousBatchingCPUHybrid
+         * already ties to scalar generation.
+         */
+        class PooledCPUBatchingHybrid : public ContinuousBatchingCPU
+        {
+        protected:
+            virtual const char *codec() const = 0;
+            std::string defaultModel() const override { return "models/Qwen3.5-4B-Q8_0.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_HYBRID_TEST_MODEL"; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.serve_mode = true;
+                config.mtp.enabled = false; // as --no-mtp: MTP on the pool is a later step-4 slice
+                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+                config.kv_cache_precision = codec();
+                // Explicit page/chunk geometry and pool budget, as in PooledCPUBatching.
+                config.prefix_cache.block_size = 16;
+                config.prefill_max_bucket_size = 64;
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+            }
+
+            /** @brief Outcomes of the same requests on the ring session rows (oracle). */
+            std::map<std::uint64_t, Outcome> ringReference(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries)
+            {
+                auto pooled = std::move(runner_);
+                OrchestrationConfig config = pooled->config();
+                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                runner_ = TestOrchestrationHelper::create(config);
+                EXPECT_NE(runner_, nullptr);
+                std::map<std::uint64_t, Outcome> outcomes;
+                if (runner_ && runner_->initialize())
+                    outcomes = run(entries);
+                else
+                    ADD_FAILURE() << "ring reference runner failed: " << (runner_ ? runner_->lastError() : "");
+                runner_ = std::move(pooled);
+                return outcomes;
+            }
+
+            /** @brief Every request's tokens and decision-logit digests equal the oracle. */
+            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
+                              const std::map<std::uint64_t, Outcome> &want, const char *what)
+            {
+                ASSERT_EQ(got.size(), want.size()) << what;
+                for (const auto &[id, expected] : want)
+                {
+                    const auto &actual = got.at(id);
+                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
+                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
+                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
+                }
+            }
+
+            /** @brief Prefill over several chunks, decode beside a peer, and seat reuse. */
+            void runHybridPoolContract()
+            {
+                auto a = makeRequest(1, 9, 16, 0.0f, 1);
+                auto b = makeRequest(2, 21, 4, 0.0f, 1);
+                auto c = makeRequest(3, 150, 6, 0.8f, 5); // three prompt chunks, stochastic
+                for (auto *r : {&a, &b, &c})
+                    r->record_logit_digests = true;
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                }
+
+                // Grouped decode, co-prefill and C entering B's retired seat:
+                // byte-identical to each request alone on the pool.
+                const std::map<int, std::vector<ServingBatchRequest>> together{{0, {a, b}}, {3, {c}}};
+                expectSameAs(run(together), solo_pool, "pool, composed");
+
+                // Same request alone on the ring session rows: equal bytes.
+                std::map<int, std::vector<ServingBatchRequest>> each;
+                int at = 0;
+                for (const auto &request : {a, b, c})
+                {
+                    each[at].push_back(request);
+                    at += 100; // each request finishes well before the next enters (run() stops at 400 steps)
+                }
+                expectSameAs(ringReference(each), solo_pool, "ring oracle");
+            }
+        };
+
+        class PooledCPUBatchingHybridFP32 : public PooledCPUBatchingHybrid
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+        };
+
+        class PooledCPUBatchingHybridQ16 : public PooledCPUBatchingHybrid
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+        };
+    } // namespace
+
+    /** @test Hybrid fp32 on the pool equals itself alone and the ring session, byte for byte. */
+    TEST_F(PooledCPUBatchingHybridFP32, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
+    {
+        runHybridPoolContract();
+    }
+
+    /** @test Hybrid q16_1 (the CPU default codec) on the pool, same contract. */
+    TEST_F(PooledCPUBatchingHybridQ16, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
+    {
+        runHybridPoolContract();
+    }
+} // namespace llaminar2::test
