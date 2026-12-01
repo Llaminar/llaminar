@@ -1,0 +1,41 @@
+# Continuous batching: decision log
+
+One line per decision that shapes the
+[design](design_continuous_batching_20261201.md) of PR #67. A decision is the
+operator's unless the line says otherwise. The design states the result; this
+file records when it was decided, where that is recorded, and what it
+replaced.
+
+To add a decision: append a line, change the design text in place, and mark
+any line it replaces. Do not edit the wording of an old line.
+
+"Previous design" and "previous plan" are
+`docs/v2/projects/2026-11/design_continuous_batching_20261105.md` and
+`plan_continuous_batching_implementation_20261125.md` at commit `b10bf9693`,
+the last commit that has them.
+
+| # | Date | Decision | Recorded in | Design |
+|---|---|---|---|---|
+| 1 | 2026-11-05 | For GPU serving, document a narrow host boundary: typed admission, cancel and window-grant ingress, and one result per bounded output window. The rules in `AGENTS.md` stay unchanged and runtime work waits for formal adoption. | Review record §7.1 | §10.1 |
+| 2 | 2026-11-19 | The boundary of line 1 is recorded as adopted. | Previous plan §2. No primary record is in the tree, and `AGENTS.md` is unchanged. | §10.1, open item 8 |
+| 3 | 2026-11-25 | Direction: one KV page pool shared by running requests and idle prefixes; the largest pool memory admission allows; RAM and disk tiers; one budget on unified memory; retain and restore before recompute; suspension of running requests in the main path; admission by a completion plan instead of a full-context reservation per request. Approved as a direction, not as an implemented capability. | Previous design, header and §1; previous plan §2 | §1, §4, §8.6, §9 |
+| 4 | 2026-11-26 | Clients express retention only through standard request fields. A class is a minimum lifetime, not a pin. Within a tier an unexpired class outranks value. Demotion is tail first and moves only the deficit. | Previous design §8.4 | §7.3, §7.4 |
+| 5 | 2026-11-26 | Admission is strict first in, first out. Demotion happens only under real pressure. Page size and prefill chunk size are typed and configurable, with defaults from measurement. Complexity is not a reason to reject a design. | `pooled_slab_redesign_20261129.md` at `b10bf9693`, header | §3, §4.4, §5.1. Replaces the lookahead, aging and bypass of the previous design §13.1. |
+| 6 | 2026-11-29 | Page layout, adopted after review rather than decided by the operator: one prefix index; one frame per page for all layers; append-only page lists; 64-bit serials. | `pooled_slab_redesign_20261129.md` at `b10bf9693`, D1–D5 | §5, §7.1 |
+| 7 | 2026-11-30 | One KV codec per instance. It is never transcoded and is part of prefix and archive identity. | Previous design §7.1 | §6.1 |
+| 8 | 2026-11-30 | The `auto` KV codec stays `q16_1` on CPU and `fp16` on GPU until a production evaluation per platform, run after all codecs are implemented. Harness results are input only. | Previous design §7.1; previous plan P9 | §6.2; plan step 9 |
+| 9 | 2026-11-30 | Codec work is accepted by real-model first-logit and KLD. CPU attention reads each KV block once per KV head or token row, byte-identical. Q16_1 gets no new features. CPU attention over the RAM tier is not adopted. Disk compression waits for real KV data. | Previous design §7 and §7.1. The acceptance rule was relayed by the session that wrote those sections. | §6.3, §6.5 |
+| 10 | 2026-11-30 | TurboQuant, anchored Q8 and Q8_1 are not extended to the pool and are refused there. | Previous design §7.1 | **Replaced by line 19** |
+| 11 | by 2026-11-30 | Replacement standard. The PR replaces request handling: nothing old is left behind and no unused code is added. The new system is written as if from zero. Observable behaviour is the oracle. No configuration value selects between implementations. | Operator to the reviewer | §1.3, §16 |
+| 12 | 2026-11-30 | All nine `--prefix-cache*` flags stay. | Previous design §4.3 | §13 |
+| 13 | 2026-11-30 | Removed without aliases: `--paged-kv-pool-mode`, `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`, `--paged-kv-host-cap-mb`, `--paged-kv-disk`, `--paged-kv-disk-cap-mb`, `--paged-kv-disk-dir`, `--paged-kv-disk-journal`. The pool uses the prefix-cache disk budget and directory. | Previous design §4.3 | §13 |
+| 14 | 2026-11-30 | `--prefix-cache-storage` takes `device`, `ram`, `disk`, `tiered`. `disabled` is removed. The default is `device`: a GPU keeps its KV on the GPU, a CPU keeps it in RAM, other tiers are opt-in. An unsupported combination refuses at startup. | Previous design §4.3 | §4.3 |
+| 15 | 2026-11-30 | Each budget is the upper limit of all KV in its tier, running and idle. VRAM defaults to everything left. RAM and disk always have a finite limit. A value the machine cannot admit is refused. | Previous design §4.3 | §4.2 |
+| 16 | 2026-11-30 | Nothing is added to the old ring path. It is replaced in this PR. | Previous design §4.3 | Plan step 1 |
+| 17 | 2026-12-01 | The RAM and disk budget defaults stay at 4096 MB and 32768 MB. | Operator to the reviewer | §4.2 |
+| 18 | 2026-12-01 | PR #67 is a full replacement of serving by one concurrent system on a paged KV cache across tiers. The documents are rewritten first, by the reviewer. | Operator to the reviewer | §1.1 |
+| 19 | 2026-12-01 | No KV codec is lost. `q8_1`, `tq4` and `tq` stay supported on the new system. | Operator to the reviewer | §6.2, §6.4. Replaces line 10. |
+| 20 | 2026-12-01 | The GPU pool is drafted on the PCAI host. The operator provides CUDA and ROCm hosts when it is time to test. | Operator to the reviewer | Plan step 5 |
+| 21 | 2026-12-01 | Interim default, decided by the reviewer at the operator's request: `tiered` stays the default until cutover, and the pool refuses `q16_1` with a disk tier, naming `--prefix-cache-storage ram`. | Reviewer | Plan §3 |
+
+Points the operator has not decided are in the design, §17.

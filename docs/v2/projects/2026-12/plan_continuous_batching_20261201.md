@@ -1,0 +1,399 @@
+# Continuous batching: plan and status
+
+**Status as of `b10bf9693` (2026-12-01).** The code at that commit equals
+`b9d38c866`; the commits after it change documents only. Whoever lands a step
+updates this file in the same change and moves the pin.
+
+- What the system must do: [design](design_continuous_batching_20261201.md).
+- Why: [decision log](decisions_continuous_batching_20261201.md).
+- This file: where the PR stands, what is left, in what order, who does it,
+  and what gets deleted.
+
+Every status line carries its evidence:
+
+- **[source]** read in the code at the pinned commit by the reviewer;
+- **[run]** executed by the reviewer, with the commit it ran at;
+- **[reported]** stated by an implementer and not checked.
+
+Nothing in this file is a qualification. Passing a step's "done when" is.
+
+## 1. Where the PR stands
+
+- The new system (session + page pool) serves **one case**: HTTP serving on
+  one CPU participant with a dense model, MTP off and KV `fp32` or `q16_1`.
+  `q16_1` is the CPU default, so a default dense CPU server already runs on
+  it. [source]
+- Every other case runs on one of two other paths, and the non-serving front
+  ends use a fourth (§2). The PR therefore adds a system; it does not replace
+  one yet. [source]
+- Against develop the branch adds 81 source files and 25,809 lines under
+  `src/v2` (36,108 lines under `tests`), over 283 commits, and deletes no
+  file. [source]
+- There is no CUDA or ROCm code for the pool. [source]
+- Nothing has been run at the pinned commit by the reviewer. The last reviewer
+  run of the real-model suite was at `a099249e5`, before the page layout was
+  redesigned: 11 of 14 tests passed and the three failures were the only
+  end-to-end test of the pool, the only end-to-end test of suspension, and one
+  ring-path prefix test. [run]
+- 13 new flags are installed. Nine are decided to go and are being removed
+  (§3). [source], [reported]
+- The canonical test launcher cannot start on the PCAI host (§8), so complete
+  Unit and preflight results need another host. [run], [reported]
+
+## 2. Cases
+
+"Path at the pin" is what `resolvePackedCPUServingRoute`,
+`DeviceGraphOrchestrator::servingRowsUnsupportedReason` and
+`ServerMode.cpp` select. [source]
+
+| # | Case | Path at the pin |
+|---|---|---|
+| 1 | `serve`, one CPU participant, dense, MTP off, KV `fp32` or `q16_1` | **New:** session + page pool |
+| 2 | as 1, KV `fp16`, `q8_1`, `tq4` or `tq` | Transitional: session + ring KV |
+| 3 | `serve`, one CPU participant, hybrid model, prefix cache off | Transitional: session + ring KV |
+| 4 | `serve`, one CPU participant, hybrid model, prefix cache on (the default) | Old: serialized executor + ring KV |
+| 5 | `serve`, MTP on (the default for a model with MTP heads) | Old |
+| 6 | `serve`, routed experts (MoE), including Qwen4exp | Old |
+| 7 | `serve`, CUDA or ROCm, any model | Old |
+| 8 | `serve`, more than one participant in a rank (TP, PP) | Old |
+| 9 | `serve`, more than one MPI rank | Old |
+| 10 | `oneshot`, single-shot chat | Scalar runner calls (`prefill`, `decodeStep`) + ring KV |
+| 11 | Interactive chat, `benchmark` | `InferenceRunnerAdapter`: scalar calls, and for `benchmark` the fixed-cohort batch calls; ring KV |
+
+On every "Old" row the server runs one request at a time, and asking for more
+than one slot is refused at startup.
+
+Target for every row: the new system, and the other paths deleted (design
+§1.1, §1.2). A case is done when it meets design §15.
+
+## 3. Flags: the pin against the decided surface
+
+| Flag | At the pin [source] | Decided (design §13) |
+|---|---|---|
+| `--serving-resident-slots`, `--serving-queue-capacity`, `--serving-response-leases` | Installed; all three or none | Stay. Omitting R is open. |
+| `--paged-kv-pool-mode`, `-pool-cap-mb`, `-pool-cap-bytes` | Installed | Removed |
+| `--paged-kv-host-tier`, `-host-cap-mb` | Installed; refused on CPU unless `off` | Removed |
+| `--paged-kv-disk`, `-disk-cap-mb`, `-disk-dir`, `-disk-journal` | Installed | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size |
+| `--paged-kv-retention-ceiling` | Installed; takes `none`, `off`, `0`, `1`, `2` | Open |
+| Nine `--prefix-cache*` flags | Unchanged from develop. Ignored on case 1, because the runner switches the old prefix cache off there. | Stay; the pool reads them |
+| `--prefix-cache-storage` values | `disabled`, `ram`, `device`, `tiered`; default `tiered`; `device` disables the cache with a log line | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
+| Page and chunk size | Code defaults 8 and 64. No flag or YAML key; present only in the saved plan document. | Typed and configurable; exposure is open |
+
+Until the default becomes `device` at cutover (step 8), the default stays
+`tiered`. On case 1 that asks for a disk tier, which `q16_1` cannot use yet,
+so the pool refuses at startup and names `--prefix-cache-storage ram`. This
+interim rule was the reviewer's call at the operator's request. It ends with
+step 3.3 or step 8, whichever lands first.
+
+The lines in `OrchestrationRunner.cpp` that set `prefix_cache.enabled = false`
+for case 1 are what keeps the old prefix cache from starting beside the pool.
+The pool must be given the authored values while the old cache stays off
+there.
+
+## 4. Steps
+
+Rules for every step:
+
+- It replaces and deletes in one change (design §16). Its row in §5 goes away
+  with it.
+- README, help text and tests change in the same commits as the code.
+- Its tests drive the production path. Each defect it fixes gets a focused
+  regression that is registered in `ProductionTestPreflight`.
+- New code and help text do not cite design section numbers. 96 lines in 39
+  files under `src/v2` do today, nine of them in `--help` output. [source]
+
+| Step | Delivers | Owner | State |
+|---|---|---|---|
+| 0 | These documents | Reviewer | Done |
+| 1 | The decided flag surface on case 1 | Serving implementer (Mac) | In progress [reported] |
+| 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
+| 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
+| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Unassigned | Open |
+| 5 | The pool on CUDA and ROCm | Drafted by the PCAI implementer; validated on hosts the operator provides | Not started |
+| 6 | More than one participant, rank and host | Unassigned | Not started |
+| 7 | `oneshot`, chat and `benchmark` on the session; response custody | Serving implementer (Mac) for HTTP custody; rest unassigned | Open |
+| 8 | Cutover: the ledger emptied, defaults switched | Unassigned | Not started |
+| 9 | Qualification and economy | Unassigned | Not started |
+
+Owners are as the sessions reported them. "Unassigned" means nobody has been
+named.
+
+Order: 1 → 2 → 3 on CPU. Step 5.0 starts now, in parallel, because it can
+still change the layout. Step 4 follows 2. Step 5.1 follows 5.0 and 2. Steps 6
+and 7 follow 4 and 5. Step 8 is last before 9.
+
+### Step 1: decided flag surface
+
+- Remove the nine `--paged-kv-*` flags of §3 with their YAML keys, help, tests
+  and README text. No aliases.
+- The pool reads the prefix-cache budgets, directory, storage value and
+  on/off switch with the meanings of design §4.2 and §4.3.
+- `--prefix-cache-storage` takes `device`, `ram`, `disk`, `tiered`. `disabled`
+  is refused with a pointer to `--no-prefix-cache`. A combination the pool
+  cannot provide is refused at startup. Nothing is added to the ring path.
+- The interim rule of §3.
+
+Done when the flags at head equal design §13 except for the default, every
+pool test sets the storage value (and a fresh directory when disk is on)
+explicitly, and one device-free test covers the interim refusal.
+
+### Step 2: the pool correct on a real model
+
+1. **One gate first.** A real-model test of the composed path as in design
+   §15 item 3, on a model with at least 24 layers, registered, and kept failing
+   visibly until it passes. Component tests against fixtures sized to pass are
+   not this gate. The reviewer's runs up to `a099249e5` found every end-to-end
+   test of the pool failing while its component tests passed. [run]
+2. **Layout (design §5.1–5.3).** One frame per page for all layers of the
+   participant and role, sized from the codec layout; append-only page lists;
+   64-bit serials. The table source states that serials are 64-bit and no
+   compatibility shim remains. [source] The rest is not checked.
+3. **Prefix index (design §7.1–7.5).** One index with block ancestry, reuse
+   between requests including a request still running, class and namespace
+   from the request, `cached_tokens` in the response. At the pin the HTTP lane
+   builds the session request without `prompt_cache_key` and
+   `prompt_cache_retention` (`ServingBatchDriver.h:595`), so the client's
+   intent never reaches the session, and no code reports `cached_tokens`.
+   [source]
+4. **Disk store (design §7.6).** §6 items D1–D5, a per-instance subdirectory,
+   entries that survive a restart, and no disk I/O on the inference thread.
+5. **Pressure (design §9).** The completion plan decides admission, and
+   pressure ends in a wait or a refusal. At the pin the plan-based admission
+   calls (`tryAdmitWithWitness`, `extendWithWitness`) are not reached from
+   serving (§5). [source]
+6. **Suspension (design §8.6)** reachable from serving. At the pin
+   `suspendServingRequest` and `restoreServingRequest` are defined on the
+   runner and nothing calls them. [source]
+7. **Queue.** The session queue depth is the slot count, not the authored Q
+   (`OrchestrationRunner.cpp:27022` and the comment above it). [source] At
+   `227ab5930`, with that wiring and one slot, the session accepted two
+   requests and refused the third, while the HTTP layer admits 32 as develop
+   does. [run], at session level
+
+Done when the gate of item 1 passes with first-logit and decision equality
+against a cold run, the pool and its metadata are priced at equal useful KV
+capacity without raising a budget to fit the test, and case 1 meets design
+§15.
+
+### Step 3: every CPU codec on the pool
+
+| Slice | Content | State |
+|---|---|---|
+| 3.1 | CPU attention reads each KV block once per KV head or token row, byte-identical for every codec, on contiguous and paged operands | In progress, not pushed [reported] |
+| 3.2 | `fp16`: page layout, view, append, native 16-bit attention, archive section, disk, prefix attach, partial tail, copy on write, rollback | Open |
+| 3.3 | `q16_1` on disk: archive section, put, import, restore. Ends the interim refusal of §3. | Open |
+| 3.4 | Codecs with a request basis (design §6.4): `q8_1`, then `tq4` and `tq`. Basis record, layout, append, attention, copy on write, archive, restore. | Open |
+| 3.5 | Model-defined histories of Qwen4exp as their own page classes | Open; needed by step 4 |
+
+A slice is done when, on a real model, the pooled first logits of its codec
+equal the first logits of the same codec on the ring, a codec mismatch is
+refused at attach, import and restore, and nothing transcodes.
+
+Notes for 3.4 and 3.5, from the code at the pin [source]:
+
+- The basis of an anchored codec is the first serial key of the request per
+  layer and head (`CPURingKVCacheAnchored.inl`,
+  `KVKeyBasisScope::RequestFirstSerialKey`). A page-local mean, or a new basis
+  for a new page, would change the encoded keys. `KVNativeStorageLayout`
+  already separates page bytes from basis bytes (`pagePayload`,
+  `archivePayload`).
+- Qwen4exp keeps persistent indexer pools and separately committed partial
+  raw keys beside its K and V (`QwenSparseAttention.h`). Paging K and V alone
+  would leave a full-context history unaccounted.
+
+When 3.2 and 3.4 are done, case 2 runs on the pool. Case 3 moves with step 4.
+The ring-backed session rows are deleted when both have moved (§5).
+
+`q16_1` gets no new features. The 4-token multi-block path and FP32-query
+arithmetic are dropped.
+
+### Step 4: request state the pool case does not have
+
+- MTP: main and shifted page roles, tentative pages, per-request learner and
+  depth, grouped verification byte-identical to serial rows.
+- Hybrid models: recurrent snapshots owned by the request, checkpoints at
+  prefix boundaries, prefix caching on.
+- Routed experts: expert placement stays instance state and is never restored
+  from a request or a prefix.
+- Qwen4exp: its page classes from 3.5.
+- The shifted MTP role follows the model's convention
+  (`MTPShiftedCacheOrigin`: successor pairs, or visible-zero for Qwen4exp).
+
+Done when cases 4–6 on CPU meet design §15 and their old path is no longer
+selected.
+
+### Step 5: the pool on CUDA and ROCm
+
+- **5.0 Feasibility on both vendors (design §10.4).** This comes before more
+  layout is built on CPU. The CPU layout is already four layers deep (pool,
+  table, binding, prefix flow) without it.
+- **5.1** Device-owned pool, tables and grants; paged append and attention for
+  `fp32`, `fp16`, `q8_1`, `tq4` and `tq`; captured serving with output
+  windows; the serving boundary written into `AGENTS.md`, the architecture
+  instruction and the source sanitizers (design §17 item 8).
+- **5.2** Tiers under a GPU: GPU memory → RAM → disk through
+  `TransferEngine`, and suspension.
+- **5.3** Hybrid, MTP and MoE on GPU.
+- **5.4** Unified memory (design §4.5): observe the physical memory domain and
+  omit the RAM tier there. The previous design note on this found no such
+  observation in the tree and needs a unified-memory host. [reported]
+
+The PCAI host has no CUDA or ROCm compiler and no root access. [run] Code
+drafted there cannot be compiled there today; compiling needs user-space SDKs
+or another host. Running needs the CUDA and ROCm hosts the operator will
+provide.
+
+Done when case 7 meets design §15 on both vendors, including all shipping
+architectures under the spill guard.
+
+### Step 6: more than one participant
+
+Rank-local TP and PP, node-local and global TP, ExpertOverlay tiers, more than
+one rank and host, by design §11. Device-free tests cover counts beyond the
+local hardware; native tests report what they could not run as unqualified.
+
+### Step 7: the other front ends and response custody
+
+- `oneshot`, single-shot and interactive chat, and `benchmark` submit requests
+  to the session. `benchmark` then measures the installed serving path.
+- Response custody by design §12: bounded intake before parsing, and the lease
+  held until the last writer is done. At `227ab5930` the body was parsed
+  before the lease was taken, and the lease was released while a write could
+  still be blocked. [source], not rechecked at the pin.
+
+### Step 8: cutover
+
+- Delete what is left in §5.
+- Default `--prefix-cache-storage device`.
+- `README.md`, help, `.github/instructions/llaminar-v2-architecture.instructions.md`
+  and `AGENTS.md` describe the one installed system.
+- A source-policy test lists the deleted files and symbols and checks that
+  every production file this work added has a caller outside the tests.
+
+Done when §5 is empty and the complete Unit suite and the complete
+`ProductionTestPreflight` label pass on both CPU ISAs and both GPU vendors.
+
+### Step 9: qualification and economy
+
+Design §15, then the ordinary PR and release gates in `AGENTS.md`.
+
+Two items from the previous plan carry over:
+
+- PR #73 (open) raises the prefix-cache version to fence archives written
+  before its change. This PR uses one prefix and archive compatibility
+  identity agreed with #73, and raises the shared version only if its own
+  semantics are incompatible with that identity.
+- Restored pages equal a cold prefill only if the code that produces K and V
+  gives the same bytes whatever the chunking. That has to be verified for
+  every producer.
+
+After the merge, and not as a gate for it: the production evaluation that may
+change the `auto` KV codec per platform (design §6.2). It measures each
+candidate codec with Release builds and real models on every CPU ISA, CUDA and
+ROCm architecture and topology class, and reports throughput, time to first
+token, tail latency, capacity, tier-move cost and first-logit/KLD.
+
+## 5. Deletion ledger
+
+All rows are at the pin. [source]
+
+Old system:
+
+| Piece | Still used by | Deleted in |
+|---|---|---|
+| `SerializedInferenceExecutor` (742 lines; 188 on develop) | Cases 4–9 | 8 |
+| `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `ChatCompletionHandler` on the old path, `CompletionMode`, `SingleShotChatMode`, `InferenceRunnerAdapter` | 7, 8 |
+| `prefillBatch`, `decodeStepBatch` | `InferenceRunnerAdapter` (`benchmark`) | 7 |
+| Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 3 and 4 for CPU serving, 5 for GPU, 8 for the rest |
+| Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Every case but 1 | 8. The index contract stays (design §7.1). |
+
+Added by this PR as a transition:
+
+| Piece | Still used by | Deleted in |
+|---|---|---|
+| Ring-backed session rows (`request_kv_slots` in 12 files, `restoreServingRowPrefix` and its siblings) | Cases 2, 3 | 3 and 4 |
+| Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in `DeviceGraphOrchestrator.cpp`, `QwenGraphBase.cpp`, `AttentionComputeStage.cpp`, `OrchestrationRunner.cpp` | Case 1 against the rest | 8 |
+| 33 virtuals added to `IInferenceRunner` and `IOrchestrationRunner`, only one of them pure, so that old implementers compile unchanged | Old implementers | 8 |
+| `PagedKVTierConfig` and the nine `--paged-kv-*` flags of §3 | Parser, planner | 1 |
+
+Added by this PR and used by no production code:
+
+| Piece | Evidence |
+|---|---|
+| `AdmissionPressureGate.*`, `ServingWindowDecodeBridge.h`, `CPUFP32PagedKVAppend.h`, `AllResourceCompletionWitness.*`, `PageTableAdmission.*` (677 lines) | No production file includes them, directly or through each other |
+| `ServingWindowDecode.h` (1,033 lines), `WindowGrant.h`, `RequestIntrinsicCoordinates.h` | Reached only through `IOrchestrationRunner::decodeServingWindow`, which has a base body that returns a diagnostic and no caller |
+| `suspendServingRequest`, `restoreServingRequest` | Defined on the runner; no call site |
+| `tryAdmitWithWitness` | Called only from `PageTableAdmission.cpp`, which nothing uses |
+| `extendWithWitness`, `tryAdmitTogether`, `closeReaders`, `ServingSession::setPressureProbe` | No call site |
+| `PooledKVPrefixFlow::demoteTail`, `planTailFirstDemotion`, `executePagedDemotionPlan`, `PagedKVArchiveStore::cleanOrphanedTemps` | No call site |
+
+Each of these gets its first production caller in the step that needs it, or
+is deleted now and returns with that caller. The check was by include and by
+name; the source-policy test of step 8 makes it exact.
+
+Code that assumes one KV partition per request, and therefore changes when
+its case moves to the pool:
+
+| Area | Files | What changes |
+|---|---|---|
+| Memory pricing | `planning/KVCacheMemoryEstimator.cpp`, `RankMemoryPlanInputs.cpp`, `MoEOverlayMemoryPlanInputs.cpp`, `ActivationMemoryEstimator.cpp` | KV priced as slots × context becomes a pool per participant and page class |
+| KV interface | `kernels/IKVCache.h`, `kernels/IHybridKVCache.h` | A sequence index that yields contiguous or ring storage becomes typed page views |
+| CPU attention | `kernels/cpu/attention/CPUFlashAttentionKernelT.*`, `CPUFlashAttentionAQ8.inl`, `CPUTQAttentionOperands.h`, `CPUQwenSparseAttention.cpp` | Operands are read through pages, with the same arithmetic order |
+| GPU attention and KV | `kernels/cuda/attention/`, `kernels/rocm/attention/`, `kernels/cuda/kvcache/`, `kernels/rocm/kvcache/` | Device-owned pool and tables; kernels with page indirection |
+| Stages | `KVCacheAppendStage.*`, `AttentionComputeStage.*` | A row maps to a request and its published view, not to a cache sequence |
+| Graph builders | `models/qwen/QwenGraphBase.*`, `models/qwen35/Qwen35Graph.cpp`, `models/qwen4exp/Qwen4ExpPredictorGraph.cpp` | They declare borrowed views; they do not thread sequence indices or allocate |
+| Orchestrators | `DeviceGraphOrchestrator.cpp`, `RankOrchestrator.*`, the MPI and global owners | Cache creation, prefix restore and harvest, and speculative ownership move to the pool and the index |
+| MTP | `execution/mtp/` | Main and shifted cache slots become page roles |
+| Movement | `transfer/TransferEngine.*` | Moves take a source lease and an exclusive destination lease |
+
+## 6. Known defects
+
+Pool disk store, at `b10bf9693`. Probe: the real store sources compiled alone;
+it exercised construction, `retire` and `retireAll`, not `put` or `get`.
+
+| # | Defect | Evidence |
+|---|---|---|
+| D1 | `retireAll()` leaves extent files with a layer suffix on disk. It rebuilds the key without layer and part, so the path is wrong, and a missing file counts as removed. Every production `put` passes a layer, and teardown calls `retireAll()`. | [run] |
+| D2 | Startup does not recognise file names with a layer suffix, so such files are neither counted against the quota nor removed. With D1, disk use grows across runs. | [run] |
+| D3 | The store's unit tests use only names without a layer. | [source] |
+| D4 | The directory must already exist. The old cache creates its directory. | [run] |
+| D5 | File names carry no model identity, and no subdirectory separates instances. Fixing D1 and D2 alone would let two servers on one directory delete each other's files. | [source] |
+
+Found before the page layout was redesigned and not run since. The gate of
+step 2 is their recheck.
+
+| Defect | Found at |
+|---|---|
+| A cache hit restored more rows than the prompt, fed the last prompt token twice, or threw, depending on prompt length | `227ab5930`, `a099249e5` [run] |
+| Under pool pressure a request died with an exception while frames were free | `227ab5930`, `a099249e5` [run] |
+| Page metadata larger than the KV it described | `a099249e5` [run] |
+| A prefill chunk containing a full page failed on a model with more than one layer | `a099249e5` [run] |
+| Serving forwards are not cached; the graph is rebuilt every step | `227ab5930` [source] |
+| Paged attention 4–32% slower than contiguous for decode; grouped decode runs the single-request kernel in a loop | `227ab5930` [run], shared host, indicative only |
+| Suspension read a row after erasing it | `a099249e5` [source] |
+
+## 7. Working rules
+
+- **One writer for these three documents.** Implementers send status and
+  decisions; they do not edit the files in passing. A step's owner updates §1
+  to §6 of this file in the change that lands the step.
+- **Evidence is named.** Registration is not execution. A component test is
+  not an end-to-end result. A result on one backend says nothing about
+  another. What could not be run is reported as unqualified. A result names
+  the exact source, build, binary and host it came from.
+- **Review of every change** checks, besides correctness: it substitutes
+  rather than adds; no legacy or compatibility retention inside new modules;
+  no default-bodied virtual or injection setter to keep old code compiling; no
+  configuration value that selects an implementation; no production branch
+  that only a test takes.
+- **Decisions** go to the operator and then into the decision log. A design
+  question is not settled in a code comment.
+
+## 8. Hosts
+
+| Host | Use | Limits |
+|---|---|---|
+| PCAI pod (x86, AVX-512, 32 CPUs, 32 GiB) | Reviewer; kernel and codec implementer | No GPU and no GPU toolchain. Kernel 4.18 has no `pidfd_open`, so the canonical MPI session owner and CTest launcher cannot start; runs through plain `mpirun` are diagnostics. [run] |
+| Mac (arm64, Docker) | Serving implementer | No GPU [reported] |
+| CUDA host, ROCm host | Step 5 validation | To be provided by the operator |
+| CI runners | Unit, host preflight and hardware-qualified preflight | The PR is a draft, and draft PRs skip the PR jobs |

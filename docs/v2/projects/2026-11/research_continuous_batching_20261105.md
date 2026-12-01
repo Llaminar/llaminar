@@ -1,11 +1,13 @@
 # Continuous batching in Llaminar: architecture, reference engines, and delivery gates
 
-> **Historical record.** Section and gate numbers in this document (§9.4,
-> §10.1, §13–§15, G1–G9) refer to design revision 3. The current design and
-> [implementation plan](plan_continuous_batching_implementation_20261125.md)
-> renumbered them; G1 was adopted on 2026-11-19 (immutable ingress,
-> destination-backed windows and authenticated terminal/ticket/storage
-> receipts; plan §2). Review packets cited here are not in the repository.
+> **Historical record.** This document belongs to the fixed-slot design of
+> 2026-11-05. Its section and gate numbers (§9.4, §10.1, §13–§15, G1–G9) refer
+> to design revision 3, which is in git history at commit `d32c9707c`
+> (`docs/v2/projects/2026-11/design_continuous_batching_20261105.md`). The
+> current [design](../2026-12/design_continuous_batching_20261201.md),
+> [plan](../2026-12/plan_continuous_batching_20261201.md) and
+> [decision log](../2026-12/decisions_continuous_batching_20261201.md) replace
+> it. Review packets cited here are not in the repository.
 
 
 **Date:** 2026-11-05
@@ -14,7 +16,7 @@
 
 **Status:** Research and proposed implementation sequence. No runtime implementation, build, benchmark, deployment, or certification was performed. This is a detailed research record, not a size-limited tuning dashboard.
 
-**Companion design:** [Continuous batching: proposed serving design](design_continuous_batching_20261105.md) records the revised architecture. The [independent review](review_continuous_batching_20261105.md) found material cohort, sampler, memory, publication and lifecycle gaps; its CB-01 through CB-20 dispositions distinguish document corrections from unproved runtime gates.
+**Companion design:** "Continuous batching: proposed serving design" (design revision 3, in git history; see the note above) records the revised architecture. The [independent review](review_continuous_batching_20261105.md) found material cohort, sampler, memory, publication and lifecycle gaps; its CB-01 through CB-20 dispositions distinguish document corrections from unproved runtime gates.
 
 ## Executive summary
 

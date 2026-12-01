@@ -1814,9 +1814,9 @@ optional disk route; `PooledServingSlotOwner` binds slots to seats, and
 by exact cache key and token ancestry, frame-deficit pressure, and, only with a
 configured disk route, demotion to and read-only restore from typed disk
 extents. Without a disk route, pressure releases the lowest-ranked idle backing
-and archive operations refuse. The design, codec set and remaining phases live
-in `docs/v2/projects/2026-11/design_continuous_batching_20261105.md` and the
-implementation plan beside it.
+and archive operations refuse. The design, codec set and remaining steps live
+in `docs/v2/projects/2026-12/design_continuous_batching_20261201.md` and the
+plan beside it.
 
 ## 9. Kernels and backends
 

@@ -1,18 +1,20 @@
 # Continuous batching: independent design review
 
-> **Historical record.** Section and gate numbers in this document (§9.4,
-> §10.1, §13–§15, G1–G9) refer to design revision 3. The current design and
-> [implementation plan](plan_continuous_batching_implementation_20261125.md)
-> renumbered them; G1 was adopted on 2026-11-19 (immutable ingress,
-> destination-backed windows and authenticated terminal/ticket/storage
-> receipts; plan §2). Review packets cited here are not in the repository.
+> **Historical record.** This document belongs to the fixed-slot design of
+> 2026-11-05. Its section and gate numbers (§9.4, §10.1, §13–§15, G1–G9) refer
+> to design revision 3, which is in git history at commit `d32c9707c`
+> (`docs/v2/projects/2026-11/design_continuous_batching_20261105.md`). The
+> current [design](../2026-12/design_continuous_batching_20261201.md),
+> [plan](../2026-12/plan_continuous_batching_20261201.md) and
+> [decision log](../2026-12/decisions_continuous_batching_20261201.md) replace
+> it. Review packets cited here are not in the repository.
 
 
 **Date:** 2026-11-05
 
 **Status:** Both independent read-only reviews are recorded. Revision-3 author responses are in §7. The user selected documentation of a narrow policy proposal; formal adoption is still pending. Revision 3 has not received a third independent review. **No runtime finding or implementation/economy gate is marked fixed by these document edits.**
 
-**Inputs:** [Design](design_continuous_batching_20261105.md) · [Research](research_continuous_batching_20261105.md).
+**Inputs:** the design at revision 3 (in git history; see the note above) · [Research](research_continuous_batching_20261105.md).
 
 ## 1. Reviewer, scope, and snapshots
 
