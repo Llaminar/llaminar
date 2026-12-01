@@ -1728,6 +1728,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMovement.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorServingGraphFamily.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorServingMTP.cpp
     execution/local_execution/orchestrators/MTPGraphPolicyScopes.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPPublication.cpp
     execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp
@@ -2159,7 +2160,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/runner/ContinuationRequestGroup.cpp
     execution/runner/OrchestrationRunner.cpp
     execution/serving/ServingSession.cpp
+    execution/serving/ServingMTPWindow.cpp
     execution/serving/CPUServingRecurrentStateBank.cpp
+    execution/serving/CPUServingMTPState.cpp
     execution/serving/PooledServingSlotOwner.cpp
     execution/serving/ServingContinuationManifest.cpp
     execution/serving/AdmissionPressureGate.cpp

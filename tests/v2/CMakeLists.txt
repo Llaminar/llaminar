@@ -9033,6 +9033,15 @@ add_v2_test(V2_Integration_PageTableAdmissionContract
     ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PageTableAdmissionContract)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PhysicalPagePoolSharingContract)
+# MTP verification publishes only accepted rows: visible-prefix commits and
+# the exact return of unassigned promises.
+add_v2_test(V2_Integration_PhysicalPagePoolVisibleCommitContract
+    COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
+        --gtest_filter=PhysicalPagePoolVisibleCommit.*
+    LABELS "V2;Integration;CPU;DeviceFree;KVCache;Contract;Ownership;MTP;COW;Regression;ProductionTestPreflight"
+    NO_MODELS NO_MPI MPI_PROCS 1 TIMEOUT 30
+    ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=false;LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PhysicalPagePoolVisibleCommitContract)
 add_v2_test(V2_Integration_CompletionWitnessContract
     COMMAND $<TARGET_FILE:v2_test_physical_memory_authority>
         --gtest_filter=CompletionWitness.*
@@ -20052,7 +20061,7 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 )
 add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*
+        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*:PooledCPUBatchingMTP*.*
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
@@ -20085,6 +20094,20 @@ add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
         --gtest_filter=PooledCPUBatchingMoE*.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
     MPI_PROCS 1
+    FIXTURES_REQUIRED V2_Models)
+
+# MTP rounds on the paged KV pool (main and shifted page classes): every
+# request's tokens and decision-logit digests equal itself alone, grouped with
+# seat reuse, and the same requests with MTP off, for fp32 and q16_1. The
+# model is an attention-only qwen35 test model derived from Qwen3.5-0.8B
+# (LLAMINAR_CB_MTP_TEST_MODEL overrides it).
+add_v2_test(V2_Integration_PooledMTPContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatchingMTP*.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MTP;Regression"
+    MPI_PROCS 1
+    # PerfStats collection proves the rounds ran (MTP and serving counters).
+    ENVIRONMENT "LLAMINAR_PERF_STATS_JSON=${CMAKE_CURRENT_BINARY_DIR}/pooled_mtp_perf_stats.json"
     FIXTURES_REQUIRED V2_Models)
 
 # P4 production continuation: ServingSession -> real CPU runner suspend/restore
@@ -30713,6 +30736,7 @@ add_executable(v2_test_physical_memory_authority
     unit/planning/Test__PhysicalMemoryAuthority.cpp
     unit/planning/Test__PhysicalPagePoolReplay.cpp
     unit/planning/Test__PhysicalPagePoolSharing.cpp
+    unit/planning/Test__PhysicalPagePoolVisibleCommit.cpp
     unit/planning/Test__PagedKVPoolGeometry.cpp
     unit/planning/Test__PagedKVInstancePlan.cpp
     unit/planning/Test__AllResourceCompletionWitness.cpp
@@ -45632,6 +45656,52 @@ add_v2_test(V2_Unit_PooledSnapshotDecoderLiveRows
 add_v2_test(V2_Integration_PooledSnapshotDecoderLiveRows
     COMMAND $<TARGET_FILE:v2_test_pooled_snapshot_decoder_live_rows>
     LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;Regression;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# MTP on the pool: a staged verifier publishes only its accepted rows
+# (commit(visible) equals an accepted-only run for every pool codec), a
+# speculation scope withdraws without a copy, and page roles never mix.
+add_executable(v2_test_pooled_kv_speculation
+    unit/kernels/cpu/attention/Test__PooledKVSpeculation.cpp)
+target_link_libraries(v2_test_pooled_kv_speculation llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_pooled_kv_speculation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Unit_PooledKVSpeculation
+    COMMAND $<TARGET_FILE:v2_test_pooled_kv_speculation>
+    LABELS "V2;Unit;Serving;ContinuousBatching;Pooled;CPU;MTP;Lifecycle"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_v2_test(V2_Integration_PooledKVSpeculationLifecycle
+    COMMAND $<TARGET_FILE:v2_test_pooled_kv_speculation>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;MTP;Lifecycle;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+
+# Pending main hidden rows of pooled MTP seats: exact PMA claim, seat lifecycle.
+add_executable(v2_test_cpu_serving_mtp_state unit/execution/serving/Test__CPUServingMTPState.cpp)
+target_link_libraries(v2_test_cpu_serving_mtp_state llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_cpu_serving_mtp_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Unit_CPUServingMTPState
+    COMMAND $<TARGET_FILE:v2_test_cpu_serving_mtp_state>
+    LABELS "V2;Unit;Serving;ContinuousBatching;MTP;Memory;PMA;Lifecycle"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_CPUServingMTPStateLifecycle
+    COMMAND $<TARGET_FILE:v2_test_cpu_serving_mtp_state>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;MTP;Memory;PMA;Lifecycle;DeviceFree"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+
+# MTP verification on the pool: each row of one multi-row pooled attention
+# transaction equals the serial one-row decode of that row, fp32 and q16_1.
+add_executable(v2_test_pooled_verifier_rows_decode_equivalence
+    unit/kernels/cpu/attention/Test__PooledVerifierRowsDecodeEquivalence.cpp)
+target_link_libraries(v2_test_pooled_verifier_rows_decode_equivalence llaminar2_core GTest::gtest GTest::gtest_main)
+target_include_directories(v2_test_pooled_verifier_rows_decode_equivalence PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_v2_test(V2_Unit_PooledVerifierRowsDecodeEquivalence
+    COMMAND $<TARGET_FILE:v2_test_pooled_verifier_rows_decode_equivalence>
+    LABELS "V2;Unit;Serving;ContinuousBatching;Pooled;CPU;Attention;MTP"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+# The pooled MTP verifier attends through the snapshot decoder until the
+# grouped ragged entry lands; its rows must stay equal to serial decode.
+add_v2_test(V2_Integration_PooledVerifierRowsDecodeEquivalence
+    COMMAND $<TARGET_FILE:v2_test_pooled_verifier_rows_decode_equivalence>
+    LABELS "V2;Integration;ProductionTestPreflight;Serving;ContinuousBatching;Pooled;CPU;Attention;MTP;Regression;DeviceFree"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
 # Request-owned recurrent state of a hybrid model on the paged KV pool: exact

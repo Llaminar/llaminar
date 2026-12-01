@@ -8,14 +8,19 @@
  *
  * The route follows from typed topology and codec facts alone: HTTP serving
  * on one original CPU participant running a model without Qwen4exp sparse
- * attention or MTP, with a supported pooled KV codec. Routed experts (MoE)
+ * attention, with a supported pooled KV codec. Routed experts (MoE)
  * take the pool on that participant: every expert is resident there and its
  * placement is instance state that no seat, page or prefix carries; an
  * ExpertOverlay placement plan is not a single participant. A
  * hybrid model (recurrent layers beside attention) takes the pool when prefix
  * reuse is off: the pool holds its attention layers and a request-owned bank
  * holds its recurrent state. Hybrid prefix reuse needs recurrent checkpoints
- * at prefix boundaries, which the pool does not keep yet. No configuration value picks
+ * at prefix boundaries, which the pool does not keep yet. MTP takes the pool
+ * on an attention-only model with prefix reuse off: the predictor's shifted
+ * history is a second page class beside the main history. MTP with prefix
+ * reuse needs the shifted history retained with each prefix entry, and MTP on
+ * a hybrid model needs the recurrent state rewound per rejected verifier row;
+ * neither exists yet, so both keep the old path. No configuration value picks
  * between the ring and the packed pool. The prefix-cache configuration sizes
  * either route: on the packed pool the RAM budget bounds all KV in the pool,
  * the storage mode decides whether a disk tier exists, and disabling the
@@ -56,8 +61,12 @@ namespace llaminar2
         bool serving = false;
         /** Exactly one original, non-retained CPU participant on one rank. */
         bool single_cpu_participant = false;
-        /** No Qwen4exp sparse attention, and MTP disabled (routed experts are allowed). */
-        bool attention_model_without_mtp = false;
+        /** No Qwen4exp sparse attention (routed experts are allowed). */
+        bool attention_model = false;
+        /** The model has routed experts (MoE). */
+        bool routed_experts = false;
+        /** MTP speculative decoding is enabled (the model has an admitted predictor). */
+        bool mtp = false;
         /** The model has recurrent (GDN) layers beside its attention layers. */
         bool recurrent_layers = false;
         /** Prefix reuse is enabled (the prefix cache is on). */
@@ -105,12 +114,20 @@ namespace llaminar2
             ring_reason = "the packed pool serves HTTP continuous batching only";
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
-        else if (!facts.attention_model_without_mtp)
-            ring_reason = "the packed pool currently requires a model without "
-                          "Qwen4exp sparse attention or MTP";
+        else if (!facts.attention_model)
+            ring_reason = "the packed pool currently requires a model without Qwen4exp sparse attention";
+        else if (facts.mtp && facts.routed_experts)
+            ring_reason = "the packed pool does not yet serve MTP rounds of a routed-expert model, "
+                          "so MTP on a MoE model keeps the ring";
         else if (facts.recurrent_layers && facts.prefix_reuse)
             ring_reason = "the packed pool does not yet keep recurrent checkpoints at prefix boundaries, "
                           "so a hybrid model with prefix reuse keeps the ring";
+        else if (facts.mtp && facts.recurrent_layers)
+            ring_reason = "the packed pool does not yet rewind recurrent state for rejected MTP verifier rows, "
+                          "so MTP on a hybrid model keeps the ring";
+        else if (facts.mtp && facts.prefix_reuse)
+            ring_reason = "the packed pool does not yet retain the shifted MTP history with prefix entries, "
+                          "so MTP with prefix reuse keeps the ring";
         else if (!isPooledServingKVCodec(facts.kv_storage))
             ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
                           "(the other codecs keep the ring until their pooled path lands)";
@@ -121,6 +138,35 @@ namespace llaminar2
                 "Packed CPU q16_1 KV has no disk archive yet, and prefix-cache storage "
                 "'tiered' (the default) or 'disk' requests a disk tier; use --prefix-cache-storage ram"};
         return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}, {}};
+    }
+
+    /**
+     * @brief Whether a runner keeps the ring MTP rollback checkpoint pool.
+     *
+     * Only a ring route does: on the packed pool rejected verifier rows are
+     * never published (the accepted prefix is committed), and the pool's MTP
+     * rollback state is the request-owned serving MTP state bank.
+     * @param retains_mtp The runner retains MTP graph capacity.
+     * @param packed The runner serves through the packed pool.
+     */
+    constexpr bool packedCPUServingKeepsRingMTPCheckpoints(bool retains_mtp, bool packed) noexcept
+    {
+        return retains_mtp && !packed;
+    }
+
+    /**
+     * @brief MTP request envelope of a runner: how many requests one verifier may carry.
+     *
+     * A serving runner's seats are its concurrent requests, so its retained
+     * MTP graphs (verifier rows, logits rows, workspaces) must cover every
+     * seat; the configured request batch only describes a fixed cohort.
+     * @param configured Configured MTP request batch (positive).
+     * @param seats Serving seats of the runner.
+     * @param serving Whether the runner serves HTTP requests.
+     */
+    constexpr int servingMTPRequestEnvelope(int configured, int seats, bool serving) noexcept
+    {
+        return serving && seats > configured ? seats : configured;
     }
 
     /** @return Whether the CPU packed pool keeps a disk tier for this storage mode. */

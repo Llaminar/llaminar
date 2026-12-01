@@ -648,6 +648,8 @@ namespace llaminar2::test
             return true;
         }
 
+        /** @brief Recorded traces carry no MTP rounds: replay is ordinary decode. */
+        const ServingMTPBinding *servingMTP() const override { return nullptr; }
         const float *servingRowLogits(int row) const override
         {
             return row >= 0 && static_cast<std::size_t>(row) < dense_.size()

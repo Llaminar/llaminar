@@ -7,6 +7,20 @@
  * completed slices synchronously. The old root remains the request's authority
  * until all layers are consumed and one new root commits. Operation storage is
  * materialized once from PMA; neither a layer nor a token allocates scratch.
+ *
+ * Speculation (MTP). Two typed operations keep proposed tokens out of history:
+ *  - commit(visible_rows) publishes only the accepted prefix of a staged
+ *    verifier transaction. The rows beyond it were readable only by that
+ *    forward's attention; they are never published, wholly invisible fresh
+ *    frames return to the pool, and the next append starts at the visible
+ *    extent and overwrites any invisible bytes of a partly visible private
+ *    tail. Every pool codec keeps no append state besides that cursor, so
+ *    the result equals appending only the accepted rows.
+ *  - A SpeculationScope covers a chain of proposal forwards that must read
+ *    each other's rows. It retains the opening root; roots committed inside
+ *    it admit no borrower and cannot be retained, exported or attached. Its
+ *    close reinstalls exactly the opening root without a copy and releases
+ *    every frame acquired inside the scope.
  */
 #pragma once
 #include "kernels/cpu/attention/CPUFP32PagedKVTable.h"
@@ -158,6 +172,52 @@ public:
     bool ready() const noexcept;
     /** @brief Publish one new root only after every expected layer has completed. */
     void commit();
+
+    /**
+     * @brief Publish only the first @p visible_rows rows of the staged transaction.
+     *
+     * Zero retires the transaction like cancel(). Otherwise the new root ends
+     * at position() + visible_rows; staged rows beyond it are never
+     * published, fresh frames holding no visible row return to the pool
+     * unpublished, and PublicationWork reports the visible rows only.
+     * @throws std::logic_error Before every layer completed or for more rows than staged.
+     */
+    void commit(int visible_rows);
+    /** @return Rows staged by the current transaction (zero when none). */
+    int stagedRows() const noexcept { return update_ ? step_rows_ : 0; }
+
+    /**
+     * @brief RAII speculation scope over one seat (see the file header).
+     *
+     * Closing (explicitly or by destruction) reinstalls the opening root,
+     * releases every frame acquired inside the scope and resets the append
+     * cursor to the opening rows. A scope cannot close while a transaction is
+     * staged; that is a lifecycle defect and terminates.
+     */
+    class SpeculationScope final
+    {
+    public:
+        SpeculationScope(SpeculationScope &&other) noexcept : owner_(std::exchange(other.owner_, nullptr)) {}
+        SpeculationScope &operator=(SpeculationScope &&) = delete;
+        SpeculationScope(const SpeculationScope &) = delete;
+        SpeculationScope &operator=(const SpeculationScope &) = delete;
+        ~SpeculationScope() { close(); }
+        /** @brief Withdraw to the opening root now; idempotent. */
+        void close() noexcept;
+    private:
+        friend class PooledKVBlockForward;
+        explicit SpeculationScope(PooledKVBlockForward &owner) noexcept : owner_(&owner) {}
+        PooledKVBlockForward *owner_ = nullptr;
+    };
+    /**
+     * @brief Open a speculation scope at the committed root.
+     * @return The scope, or empty when the opening root cannot be retained
+     *         (its reader envelope is exhausted); nothing changed then.
+     * @throws std::logic_error Without a live idle request or with a scope already open.
+     */
+    [[nodiscard]] std::optional<SpeculationScope> speculate();
+    /** @return Whether a speculation scope is open. */
+    bool speculating() const noexcept { return speculation_.open; }
     /** @brief Retire unpublished work without changing the committed root. */
     void cancel() noexcept;
     /** @brief Retire the request and its root, retaining only the seat's allocated workspace. */
@@ -194,6 +254,8 @@ public:
         int pageTokens() const noexcept { return rows() ? block_ : 0; }
         /** @return Original retained native codec, including for RAM-only attachments. */
         KVStorageFormat format() const noexcept { return format_; }
+        /** @return Page class of the retained history; attaches only to a seat of the same role. */
+        PagedKVPageRole role() const noexcept { return role_; }
         /** @return Number of block-granular frames this backing retains (rows rounded up). */
         std::size_t framePages() const noexcept
         {
@@ -215,6 +277,7 @@ public:
         PagedKVSnapshotRef producer_;
         int rows_, heads_, dimension_, block_;
         KVStorageFormat format_;
+        PagedKVPageRole role_;
     };
     /**
      * @brief Retain exactly @p rows of completed whole blocks, excluding all suffix frames.
@@ -266,6 +329,8 @@ public:
     int pageTokens() const noexcept { return block_; }
     /** @return Codec fixed by the admitted table; no per-request precision substitution. */
     KVStorageFormat format() const noexcept { return table_.tableGeometry().format; }
+    /** @return Page class fixed by the admitted table (main or MTP-shifted history). */
+    PagedKVPageRole role() const noexcept { return table_.tableGeometry().role; }
     /** @return Current request identity, or zero for an idle admitted seat. */
     std::uint64_t requestId() const noexcept { return request_; }
     /** @return Stable admitted serving seat identity (not a publication bank). */
@@ -282,6 +347,8 @@ private:
     {
         std::optional<PhysicalPagePool::AppendPlan> plan;
         int fresh_rows = 0;
+        int prefix_rows = 0; ///< Copied committed rows before the fresh rows (a copied tail).
+        std::optional<PhysicalPagePool::FrameHandle> fresh_frame; ///< Frame assigned from the step's fresh grant.
     };
     /** @brief The suffix plan shared by prepare() and freshFramesFor(). */
     struct SuffixPlan
@@ -299,7 +366,8 @@ private:
     /** @brief Validate and clear the operation-local borrowed pins before releasing any writers. */
     void dropBorrows() noexcept;
     /** @brief Stage one ordered write with a known extent from an admitted grant. */
-    void addWrite(PhysicalPagePool::AppendPlan write, int rows);
+    void addWrite(PhysicalPagePool::AppendPlan write, int rows, int prefix_rows,
+        std::optional<PhysicalPagePool::FrameHandle> fresh_frame);
     /** @brief Attach complete existing chunks, copying at most one clipped private block. */
     bool replaceFrom(const CPUFP32PagedKVTable::Snapshot &source, int rows,
         PagedKVSnapshotRef ancestor);
@@ -335,5 +403,16 @@ private:
     std::size_t writes_ = 0, next_layer_ = 0;
     PublicationWork staged_work_;
     PublicationWork published_work_;
+    /** @brief The opening state a speculation scope reinstalls. */
+    struct SpeculationOrigin
+    {
+        bool open = false;
+        Publication root; ///< Borrowed opening root (its own reader of the opening bank).
+        int rows = 0;     ///< Committed rows at opening.
+        /// Opening private-tail ownership, held aside so no in-scope write extends the opening tail.
+        std::optional<PhysicalPagePool::Grant> tail_grant;
+    } speculation_;
+    /** @brief Reinstall the opening root and release in-scope frames (SpeculationScope::close). */
+    void endSpeculation() noexcept;
 };
 } // namespace llaminar2

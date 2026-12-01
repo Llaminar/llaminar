@@ -38,6 +38,8 @@ public:
             logits_[r * 8 + 3] = 1.0f;
         return true;
     }
+    /** @brief No MTP: these scripted rows decode one token per step. */
+    const ServingMTPBinding *servingMTP() const override { return nullptr; }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * 8; }
     int prefix_restored_tokens = 0; // >0 simulates a prefix-cache hit admission.
     bool prefix_miss_cache_enabled = false; // cache-enabled admission WITHOUT a hit.

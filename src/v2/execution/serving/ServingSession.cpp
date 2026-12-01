@@ -139,7 +139,8 @@ namespace llaminar2
         return ServingSubmissionOutcome::Queued;
     }
 
-    ServingFinishReason ServingSession::decideRow(Row &row, const float *logits, ServingBatchEvent &event)
+    ServingFinishReason ServingSession::decideRow(Row &row, const float *logits, ServingBatchEvent &event,
+                                                  std::optional<int32_t> law_token)
     {
         if (row.request.record_logit_digests)
         {
@@ -160,9 +161,9 @@ namespace llaminar2
         }
         else
         {
-            token = static_cast<int32_t>(sampleServingDecision(row.sampler, logits,
-                                                               static_cast<std::size_t>(vocab_),
-                                                               row.request.sampling, row.cached_tokens));
+            token = law_token ? *law_token
+                              : static_cast<int32_t>(sampleServingDecision(row.sampler, logits,
+                                    static_cast<std::size_t>(vocab_), row.request.sampling, row.cached_tokens));
             sampled = true;
             if (row.request.paced)
                 --row.grant;
@@ -444,6 +445,7 @@ namespace llaminar2
             row.request = std::move(queue_.front());
             queue_.pop_front();
             row.slot = slot;
+            row.mtp.seed_authored = row.request.sampling.seed != 0; // MTP law: before seed resolution.
             if (row.request.sampling.seed == 0)
             {
                 std::random_device entropy;
@@ -560,7 +562,7 @@ namespace llaminar2
         const auto may_decide = [](const Row &row) { return mayDecide(row); };
         auto decide = [&](std::size_t r) {
             Row &row = rows_[r];
-            const auto ended = decideRow(row, decisionLogits(row.slot), event_of(row));
+            const auto ended = decideRow(row, decisionLogits(row.slot), event_of(row), std::nullopt);
             if (ended != ServingFinishReason::None)
                 finish[r] = ended;
         };
@@ -581,6 +583,8 @@ namespace llaminar2
         };
         std::vector<Work> decode_work;
         std::vector<Work> prefill_work;
+        std::vector<std::size_t> mtp_rows; ///< Requests that decode in one MTP round this step.
+        std::vector<int> mtp_depths;
         for (std::size_t r = 0; r < rows_.size(); ++r)
         {
             if (finish[r] != ServingFinishReason::None)
@@ -600,7 +604,13 @@ namespace llaminar2
             }
             else if (row.needs_feed && may_decide(row))
             {
-                decode_work.push_back({r, {row.last_token}});
+                if (const int depth = mtpRoundDepth(rows_[r]); depth > 0)
+                {
+                    mtp_rows.push_back(r);
+                    mtp_depths.push_back(depth);
+                }
+                else
+                    decode_work.push_back({r, {row.last_token}});
             }
             // else blocked: waiting for a grant or a forced token
         }
@@ -712,7 +722,10 @@ namespace llaminar2
             return ForwardOutcome::Ran;
         };
 
+        MTPStepChannels mtp_channels{finish, finish_error,
+            [&](const Row &row) -> ServingBatchEvent & { return event_of(row); }};
         if (run_forward(decode_work, "decode_forwards") == ForwardOutcome::Failed ||
+            !runMTPWindow(mtp_rows, mtp_depths, mtp_channels) ||
             run_forward(prefill_work, "prefill_forwards") == ForwardOutcome::Failed)
         {
             // A failed shared forward leaves every resident slot's state

@@ -69,6 +69,7 @@ namespace llaminar2
     class Qwen4ExpConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
+    class PooledKVBlockForward;
     class IMPIContext;
     class IGlobalTPContext;
     class ITPContext;
@@ -1058,6 +1059,18 @@ namespace llaminar2
         /// Returns true if this model has GDN (gated delta network) layers
         bool hasGDN() const { return gdn.enabled(); }
 
+        /**
+         * @brief Whether the graph has recurrent (GDN) layers beside its attention layers.
+         *
+         * GDN geometry in the model metadata alone does not make a model
+         * hybrid: a qwen35 model whose layers are all full attention keeps
+         * that geometry and has no recurrent state.
+         */
+        bool hasRecurrentLayers() const
+        {
+            return hasGDN() && std::find(layer_types.begin(), layer_types.end(), "gdn") != layer_types.end();
+        }
+
         /// Returns true if this model uses MoE
         bool isMoE() const { return moe.enabled(); }
 
@@ -1272,6 +1285,14 @@ namespace llaminar2
          * This is not a host-controlled GPU execution input.
          */
         const std::vector<int> *request_kv_slots = nullptr;
+        /**
+         * @brief Pooled serving seat of the MTP-shifted history (CPU), instead of @p kv_cache.
+         *
+         * Set only on the pooled serving route: the predictor's append and
+         * attention then use this seat's prepared transaction for one
+         * request. Excludes @p kv_cache and @p request_kv_slots.
+         */
+        PooledKVBlockForward *pooled_kv = nullptr;
         /**
          * @brief Exact producer stream for one-time sidecar device-state publication.
          *

@@ -10,6 +10,7 @@
  * route, UMA observation or disk durability (those remain P3/P6).
  */
 #include "execution/config/PackedCPUServingSelection.h"
+#include "models/GraphTypes.h"
 #include "execution/config/RuntimeConfig.h"
 #include <gtest/gtest.h>
 
@@ -74,7 +75,7 @@ TEST(PagedKVTierConfig, DefaultTieredStorageWithQ16RefusesWithOneRemedy)
     const PrefixCacheRuntimeConfig defaults;
     ASSERT_EQ(defaults.storage_mode, PrefixCacheStorageMode::Tiered);
     PackedCPUServingFacts facts{.serving = true, .single_cpu_participant = true,
-        .attention_model_without_mtp = true, .kv_storage = ActivationPrecision::Q16_1,
+        .attention_model = true, .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = resolvePackedCPUServingLimits(defaults).diskEnabled()};
     const auto refused = resolvePackedCPUServingRoute(facts);
     ASSERT_FALSE(refused.ok());
@@ -176,7 +177,7 @@ PackedCPUServingFacts eligibleServing()
     return PackedCPUServingFacts{
         .serving = true,
         .single_cpu_participant = true,
-        .attention_model_without_mtp = true,
+        .attention_model = true,
         .kv_storage = ActivationPrecision::Q16_1,
         .disk_enabled = false,
     };
@@ -215,8 +216,12 @@ TEST(PagedKVTierConfig, IneligibleFactsSelectTheRing)
     facts.single_cpu_participant = false;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
-    facts.attention_model_without_mtp = false;
+    facts.attention_model = false;
     EXPECT_TRUE(selectsRing(facts));
+    facts = eligibleServing();
+    facts.attention_model = false;
+    facts.mtp = true;
+    EXPECT_TRUE(selectsRing(facts)) << "Qwen4exp sparse attention keeps the ring with or without MTP";
     facts = eligibleServing();
     facts.kv_storage = ActivationPrecision::FP16;
     EXPECT_TRUE(selectsRing(facts));
@@ -241,8 +246,9 @@ TEST(PagedKVTierConfig, HybridModelTakesThePoolOnlyWithoutPrefixReuse)
 }
 
 /** @test Routed experts are not a model refusal: a hybrid MoE model (qwen35moe)
- * presents the same facts as a hybrid model and follows the same rule, and the
- * remaining model refusal names only Qwen4exp sparse attention and MTP. */
+ * presents the same facts as a hybrid model and follows the same rule, the
+ * remaining model refusal names only Qwen4exp sparse attention, and MTP on a
+ * routed-expert model keeps the ring with its own reason. */
 TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
 {
     auto facts = eligibleServing();
@@ -251,11 +257,16 @@ TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
     facts.prefix_reuse = true;
     EXPECT_TRUE(selectsRing(facts));
     facts = eligibleServing();
-    facts.attention_model_without_mtp = false;
+    facts.routed_experts = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "a dense MoE model takes the pool";
+    facts.mtp = true;
+    ASSERT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("MoE"), std::string::npos);
+    facts = eligibleServing();
+    facts.attention_model = false;
     const auto reason = resolvePackedCPUServingRoute(facts).ring_reason;
     EXPECT_EQ(reason.find("routed experts"), std::string::npos) << reason;
     EXPECT_NE(reason.find("Qwen4exp"), std::string::npos) << reason;
-    EXPECT_NE(reason.find("MTP"), std::string::npos) << reason;
 }
 
 /** @test No config value selects the implementation: a configured disk tier
@@ -286,4 +297,71 @@ TEST(PagedKVTierConfig, Q16PackedServingRefusesDiskTier)
     EXPECT_NE(selection.refusal.find("no disk archive yet"), std::string::npos) << selection.refusal;
     EXPECT_NE(selection.refusal.find("--prefix-cache-storage ram"), std::string::npos) << selection.refusal;
     EXPECT_EQ(selection.refusal.find("fp32"), std::string::npos) << selection.refusal;
+}
+
+/** @test Regression (M1 real-model run): a qwen35 model whose layers are all
+ * full attention keeps GDN geometry in its metadata but has no recurrent
+ * layers, so the packed pool treats it as an attention model; a layer map with
+ * one GDN layer is hybrid. */
+TEST(PagedKVTierConfig, GDNMetadataWithoutRecurrentLayersIsNotHybrid)
+{
+    GraphConfig config;
+    config.gdn.conv_kernel_size = 4;
+    config.gdn.state_size = 128;
+    ASSERT_TRUE(config.hasGDN());
+    config.layer_types = {"full_attention", "full_attention", "full_attention"};
+    EXPECT_FALSE(config.hasRecurrentLayers());
+    config.layer_types[1] = "gdn";
+    EXPECT_TRUE(config.hasRecurrentLayers());
+    GraphConfig dense;
+    dense.layer_types = {"gdn"};
+    EXPECT_FALSE(dense.hasRecurrentLayers()) << "no GDN geometry, no recurrent state";
+}
+
+/** @test Regression (M1 real-model run): a serving runner's MTP request
+ * envelope covers every seat, so its grouped-verifier graph family (seats x
+ * verifier rows) fits the retained row capacity; a fixed cohort keeps its
+ * configured batch. */
+TEST(PagedKVTierConfig, ServingMTPEnvelopeCoversEverySeat)
+{
+    EXPECT_EQ(servingMTPRequestEnvelope(1, 4, /*serving=*/true), 4);
+    EXPECT_EQ(servingMTPRequestEnvelope(6, 4, /*serving=*/true), 6);
+    EXPECT_EQ(servingMTPRequestEnvelope(1, 4, /*serving=*/false), 1);
+}
+
+/** @test Regression (M1 real-model run): the packed pool keeps no ring MTP
+ * rollback checkpoint pool; a ring runner that retains MTP does. */
+TEST(PagedKVTierConfig, PackedMTPKeepsNoRingCheckpointPool)
+{
+    EXPECT_FALSE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/true, /*packed=*/true));
+    EXPECT_TRUE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/true, /*packed=*/false));
+    EXPECT_FALSE(packedCPUServingKeepsRingMTPCheckpoints(/*retains_mtp=*/false, /*packed=*/false));
+}
+
+/** @test MTP takes the pool on an attention-only model with prefix reuse
+ * off, on both pooled codecs. With prefix reuse (the shifted history is not
+ * retained with prefix entries yet) or recurrent layers (no rollback of
+ * recurrent state for rejected verifier rows yet) it keeps the ring with its
+ * reason; the hybrid prefix reason still wins for a hybrid model with prefix
+ * reuse. */
+TEST(PagedKVTierConfig, MTPTakesThePoolOnlyForAttentionModelsWithoutPrefixReuse)
+{
+    auto facts = eligibleServing();
+    facts.mtp = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    facts.kv_storage = ActivationPrecision::FP32;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+
+    facts.prefix_reuse = true;
+    ASSERT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("shifted MTP history"), std::string::npos);
+
+    facts.prefix_reuse = false;
+    facts.recurrent_layers = true;
+    ASSERT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("rewind recurrent state"), std::string::npos);
+
+    facts.prefix_reuse = true;
+    ASSERT_TRUE(selectsRing(facts));
+    EXPECT_NE(resolvePackedCPUServingRoute(facts).ring_reason.find("recurrent checkpoints"), std::string::npos);
 }

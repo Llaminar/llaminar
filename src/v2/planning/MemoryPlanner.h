@@ -252,6 +252,12 @@ struct PackedCPUServingRequest
 {
     PagedKVTierLimits tiers;       ///< Resolved pool cap and disk route; not an allocation.
     ServingGeometry geometry; ///< Physical page and prefill chunk sizes.
+    /**
+     * Verifier rows per request (fed token plus the admitted maximum draft
+     * depth) when MTP runs on the pool; zero without MTP. Positive values add
+     * the shifted page class and the request-owned MTP state bank.
+     */
+    int mtp_verifier_rows = 0;
 };
 
 struct DevicePlanConfig

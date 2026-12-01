@@ -495,6 +495,17 @@ namespace llaminar2
          *         full-attention layer of this graph.
          */
         int pooledKVLayer(int stage_layer) const;
+        /**
+         * @brief Page-pool layer ordinal of @p stage_layer for the pooled members of this forward.
+         *
+         * Main-history members use pooledKVLayer(). The MTP-shifted history
+         * holds only the predictor's attention layers, addressed by their
+         * cache-local ordinal, which is @p stage_layer for a predictor stage.
+         * @throws std::invalid_argument for a layer outside the members' pool.
+         */
+        int pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const;
+        /** @return Whether this graph construction binds a pooled (paged) KV owner. */
+        bool constructsPooledKV() const noexcept;
         /** @brief Borrow an invocation's exact live row authority for model-specific primitives. */
         Qwen4ExpStageRows modelExtensionRows(int capacity,DeviceId device) const;
         /**

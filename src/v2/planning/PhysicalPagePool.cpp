@@ -529,7 +529,7 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareExclusiveTa
     // pin, leaving one (the new publication) — never a double-unpin.
     ++frame.pins;
     return AppendPlan(std::move(self), handle, frame.next_content_version,
-        frame.valid_bytes, bytes, was_closed);
+        frame.valid_bytes, bytes, was_closed, frame.pins);
 }
 std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     const Grant &grant, FrameHandle handle, std::size_t bytes)
@@ -547,18 +547,19 @@ std::optional<PhysicalPagePool::AppendPlan> PhysicalPagePool::prepareAppend(
     frame.writer = true;
     const bool was_closed = std::exchange(frame.readers_closed, true);
     frame.pins = 1;
-    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_bytes, bytes, was_closed);
+    return AppendPlan(std::move(self), handle, frame.next_content_version, frame.valid_bytes, bytes, was_closed,
+        frame.pins);
 }
 
 PhysicalPagePool::AppendPlan::AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
-    std::uint64_t version, std::size_t start, std::size_t count, bool readers_were_closed)
+    std::uint64_t version, std::size_t start, std::size_t count, bool readers_were_closed, std::size_t open_pins)
     : pool_(std::move(pool)), handle_(handle), version_(version), start_(start), count_(count),
-      readers_were_closed_(readers_were_closed) {}
+      readers_were_closed_(readers_were_closed), open_pins_(open_pins) {}
 PhysicalPagePool::AppendPlan::~AppendPlan() { release(); }
 PhysicalPagePool::AppendPlan::AppendPlan(AppendPlan &&other) noexcept
     : pool_(std::move(other.pool_)), handle_(other.handle_), version_(other.version_),
       start_(other.start_), count_(other.count_), frontier_(other.frontier_),
-      readers_were_closed_(other.readers_were_closed_) {}
+      readers_were_closed_(other.readers_were_closed_), open_pins_(other.open_pins_) {}
 PhysicalPagePool::AppendPlan &PhysicalPagePool::AppendPlan::operator=(AppendPlan &&other) noexcept
 {
     if (this != &other)
@@ -566,7 +567,7 @@ PhysicalPagePool::AppendPlan &PhysicalPagePool::AppendPlan::operator=(AppendPlan
         release();
         pool_ = std::move(other.pool_); handle_ = other.handle_; version_ = other.version_;
         start_ = other.start_; count_ = other.count_; frontier_ = other.frontier_;
-        readers_were_closed_ = other.readers_were_closed_;
+        readers_were_closed_ = other.readers_were_closed_; open_pins_ = other.open_pins_;
     }
     return *this;
 }
@@ -630,6 +631,20 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commit()
     // Transfer this plan's pin without an unowned interval. The old
     // publication, if any, retains its own pin and original byte extent.
     return CommittedPage(std::move(pool_), handle_, version_, start_ + count_);
+}
+PhysicalPagePool::CommittedPage PhysicalPagePool::AppendPlan::commitVisible(std::size_t visible_bytes)
+{
+    if (!pool_ || frontier_.layer != pool_->geometry_.layers)
+        throw std::logic_error("Page publication requires every exact layer write to complete");
+    if (!visible_bytes || visible_bytes > count_)
+        throw std::logic_error("Visible page publication must cover a positive prefix of its write extent");
+    // A staged borrow reads the full write extent; narrowing under it would
+    // leave a reader of bytes that are about to become invalid.
+    if (pool_->requireFrame(handle_).pins != open_pins_)
+        throw std::logic_error("Visible page publication refuses while a staged borrow of the write is live");
+    // Only now narrow: commit() then publishes exactly start_ + count_.
+    count_ = visible_bytes;
+    return commit();
 }
 void PhysicalPagePool::AppendPlan::release() noexcept
 {
@@ -1055,6 +1070,19 @@ PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commit()
     pool_->unshare(source_);
     return CommittedPage(std::move(pool_), destination_, destination_version_, source_bytes_ + fresh_bytes_);
 }
+PhysicalPagePool::CommittedPage PhysicalPagePool::COWPlan::commitVisible(std::size_t visible_fresh_bytes)
+{
+    if (!pool_ || !source_copied_ || frontier_.layer != pool_->geometry_.layers)
+        throw std::logic_error("Copy-on-write publication requires every shared and fresh layer");
+    if (!visible_fresh_bytes || visible_fresh_bytes > fresh_bytes_)
+        throw std::logic_error("Visible copy-on-write publication must cover a positive prefix of its fresh rows");
+    // The destination holds exactly the plan's own pin unless a staged
+    // borrow of the copy is still live.
+    if (pool_->requireFrame(destination_).pins != 1)
+        throw std::logic_error("Visible copy-on-write publication refuses while a staged borrow is live");
+    fresh_bytes_ = visible_fresh_bytes;
+    return commit();
+}
 void PhysicalPagePool::COWPlan::release() noexcept
 {
     if (!pool_) return;
@@ -1186,5 +1214,21 @@ std::size_t PhysicalPagePool::Grant::remainingCommitment() const
 {
     if (!pool_) throw std::logic_error("Page commitment uses an empty grant");
     return pool_->require(*this).remaining;
+}
+void PhysicalPagePool::Grant::returnUnassigned()
+{
+    if (!pool_) throw std::logic_error("Page commitment return uses an empty grant");
+    (void)pool_->require(*this);
+    // A discard deferred behind a borrower restores its promise to this
+    // request when the borrower completes. Returning the promises first
+    // would let that late restoration re-protect a frame after the return.
+    for (const auto &frame : pool_->frames_)
+        if (frame.owned && frame.retiring && frame.return_commitment &&
+            frame.record == record_ && frame.request_generation == generation_)
+            throw std::logic_error("Page commitment return waits for a deferred discard of the same grant");
+    auto &request = pool_->requests_[record_];
+    if (request.remaining > pool_->protected_pages_) std::terminate();
+    pool_->protected_pages_ -= request.remaining;
+    request.remaining = 0;
 }
 }

@@ -26,13 +26,21 @@ std::uint64_t contentHash(const void *data, std::size_t bytes)
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     int slots, std::uint64_t trust_domain,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::size_t ram_capacity, PooledPrefixReuse reuse)
-    : instance_(instance), slots_(slots),
+    std::size_t ram_capacity, PooledPrefixReuse reuse, PagedKVInstance *shifted)
+    : instance_(instance), shifted_(shifted), slots_(slots),
       page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain),
       reuse_(reuse)
 {
     if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount())
         throw std::invalid_argument("Pooled serving requires its original instance's complete admitted seats");
+    if (instance_.table().tableGeometry().role != PagedKVPageRole::Main ||
+        (shifted_ && (static_cast<std::size_t>(slots_) > shifted_->forwardSeatCount() ||
+                      shifted_->table().tableGeometry().role != PagedKVPageRole::Shifted ||
+                      shifted_->table().tableGeometry().format != instance_.table().tableGeometry().format ||
+                      shifted_->table().tableGeometry().page_tokens != page_tokens_ ||
+                      reuse != PooledPrefixReuse::Disabled)))
+        throw std::invalid_argument("Pooled serving roles require a main instance and, for MTP, a shifted "
+                                    "instance of the same codec, page size and seats without prefix reuse");
     identities_.resize(static_cast<std::size_t>(slots_));
     prompt_tokens_.resize(static_cast<std::size_t>(slots_));
     retention_.resize(static_cast<std::size_t>(slots_));
@@ -251,6 +259,13 @@ std::vector<std::size_t> PooledServingSlotOwner::planStep(const std::vector<int>
     return allowed;
 }
 
+PooledKVBlockForward *PooledServingSlotOwner::shiftedBindingFor(int slot) const noexcept
+{
+    if (!shifted_ || slot < 0 || slot >= slots_) return nullptr;
+    auto &seat = shifted_->forwardSeat(static_cast<std::size_t>(slot));
+    return seat.requestId() ? &seat : nullptr;
+}
+
 PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
 {
     if (slot < 0 || slot >= slots_) return nullptr;
@@ -308,7 +323,8 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         return false;
     }
     auto *binding = &instance_.forwardSeat(static_cast<std::size_t>(slot));
-    if (binding->requestId())
+    auto *shifted = shifted_ ? &shifted_->forwardSeat(static_cast<std::size_t>(slot)) : nullptr;
+    if (binding->requestId() || (shifted && shifted->requestId()))
     {
         error = "pooled slot is already live (release before re-admit)";
         return false;
@@ -328,6 +344,8 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
         flow_record_[static_cast<std::size_t>(slot)] = {0, 0};
         intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
+        // Both page classes of the request open together; nothing below can fail.
+        if (shifted) shifted->open(request_id);
         pending.binding = nullptr;
         if (observation)
             observation->source_tier = "-";
@@ -663,6 +681,7 @@ void PooledServingSlotOwner::clearSeat(int slot) noexcept
     if (live_ns || live_prefix)
         flow_->unregisterLiveStem(live_ns, live_prefix, slot);
     instance_.forwardSeat(static_cast<std::size_t>(slot)).clear();
+    if (shifted_) shifted_->forwardSeat(static_cast<std::size_t>(slot)).clear();
     identities_[static_cast<std::size_t>(slot)] = {0, 0};
     prompt_tokens_[static_cast<std::size_t>(slot)].clear();
     retention_[static_cast<std::size_t>(slot)].clear();

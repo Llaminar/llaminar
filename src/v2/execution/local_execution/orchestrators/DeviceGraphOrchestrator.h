@@ -31,6 +31,7 @@
 #pragma once
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/CPUResidentMTPHidden.h"
+#include "execution/serving/ServingMTPExecutor.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
 #include "backends/ReadAheadNativeResourceFamily.h"
@@ -691,7 +692,8 @@ namespace llaminar2
                                     public ICPUCurrentBatchLLEPPhysicalExecutor,
                                     public IMoEOverlayDeviceInferenceBoundary,
                                     public IMoEOverlayDeviceInitialRuntimePublisher,
-                                    public IPrefixRestoreSourceRetirement
+                                    public IPrefixRestoreSourceRetirement,
+                                    public IServingMTPExecutor
     {
         // Pipeline composition borrows participant-local recordings and the
         // existing event handoff; it never owns a second sampler/controller.
@@ -721,6 +723,29 @@ namespace llaminar2
          * position instead of requiring a host-side cursor setter. */
         std::uint64_t pooled_cursor_epoch_seen_single_ = 0;
         std::vector<std::uint64_t> pooled_cursor_epochs_seen_group_;
+        /**
+         * Pooled serving MTP, lent by the serving session for its lifetime
+         * (bindServingMTP): the seat owner of both page classes and the
+         * request-owned MTP state bank. Null outside a pooled MTP session.
+         */
+        PooledServingSlotOwner *serving_mtp_seats_ = nullptr;
+        CPUServingMTPState *serving_mtp_state_ = nullptr;
+        /**
+         * Seat whose verifier transaction stays staged after its forward and
+         * awaits settleServingVerifier; -1 when none. While set, the forward
+         * leaves its packed member staged instead of committing it.
+         */
+        int serving_verifier_slot_ = -1;
+        /** The next pooled forward is a verifier: keep its transaction staged. */
+        bool pooled_verifier_forward_ = false;
+        /** Rows of the latest verifier forward; its logits stay readable until the next forward. */
+        int serving_verifier_rows_ = 0;
+        /** Tokens of the staged verifier (fed token, drafts); sized once when the session binds. */
+        std::vector<int32_t> serving_verifier_tokens_;
+        /** The latest serving forward produced one terminal row in the ordinary logits (MTP prefill). */
+        bool serving_logits_terminal_only_ = false;
+        /** Shifted-history seat bound to the predictor forward being built; null for the ring cache. */
+        PooledKVBlockForward *pooled_shifted_binding_ = nullptr;
     private:
         // Only the original Rank can order these phases across every participant.
         /** @brief Join original prior producers and publish this grouped channel's reset close before any TP peer awaits. */
@@ -7319,6 +7344,58 @@ namespace llaminar2
          * @return True only after every draft hidden row is published back to its slot.
          * @throws std::logic_error For missing, stale or foreign CPU publication state.
          */
+        // ----- Pooled serving MTP (DeviceGraphOrchestratorServingMTP.cpp) -----
+    public:
+        /** @copydoc IInferenceRunner::servingMTPExecutor */
+        IServingMTPExecutor *servingMTPExecutor() override;
+        /** @copydoc IServingMTPExecutor::bindServingMTP */
+        bool bindServingMTP(PooledServingSlotOwner *seats, CPUServingMTPState *state) override;
+        /** @copydoc IServingMTPExecutor::maxServingDraftDepth */
+        int maxServingDraftDepth() const override;
+        /** @copydoc IServingMTPExecutor::proposeServingDrafts */
+        bool proposeServingDrafts(int slot, int32_t fed_token, int depth,
+                                  const ServingDraftSelector &select, std::vector<int32_t> &drafts) override;
+        /** @copydoc IServingMTPExecutor::forwardServingVerifier */
+        bool forwardServingVerifier(int slot, std::span<const int32_t> rows) override;
+        /** @copydoc IServingMTPExecutor::servingVerifierLogits */
+        const float *servingVerifierLogits(int row) const override;
+        /** @copydoc IServingMTPExecutor::settleServingVerifier */
+        bool settleServingVerifier(int slot, int accepted_rows) override;
+        /** @brief The runner itself never refuses before submission; the serving adapter's pool gate does. */
+        bool servingVerifierRefusedBeforeSubmission() const override { return false; }
+    private:
+        /** @return Whether the pooled serving route runs MTP on this runner. */
+        bool pooledServingMTP() const;
+        /** @return Most shifted rows one predictor transaction carries (condition rows and input mailbox). */
+        std::size_t servingShiftedRowGroup() const;
+        /**
+         * @brief Drop every predictor graph bound to a pooled shifted seat.
+         *
+         * Those graphs' stages borrow the seats; they are retired while the
+         * seats still exist, before the serving session releases them.
+         */
+        void retireServingShiftedSidecarGraphs() noexcept;
+        /**
+         * @brief After a committed main forward on an MTP seat: append the shifted pairs it completes.
+         *
+         * The seat's pending row pairs with the forward's first token; each
+         * forward row but the last pairs with the next token. The final row's
+         * hidden state becomes the seat's pending row.
+         * @param tokens The forward's tokens on this seat (a prompt chunk or a decode row).
+         * @param hidden One main hidden row per token.
+         */
+        bool appendServingShiftedAfterMain(int slot, std::span<const int32_t> tokens,
+                                           std::span<const float> hidden);
+        /**
+         * @brief One predictor transaction over consecutive shifted rows of a seat.
+         * @param hidden Row-major main (or chained predictor) hidden rows.
+         * @param tokens One successor token per hidden row.
+         * @param kv_only Append only (no logits) when true.
+         * @return The rows are committed to the seat's shifted history.
+         */
+        bool runServingShiftedRows(int slot, std::span<const float> hidden,
+                                   std::span<const int32_t> tokens, bool kv_only);
+
         bool executeCPUResidentMTPDraft(const std::vector<int> &slots,
             std::span<const int32_t> tokens, std::span<const int> positions, CPUResidentMTPHidden::Bank source);
 
@@ -7583,6 +7660,8 @@ namespace llaminar2
             int first_seq_idx = 0;
             /// CPU graph identity owns its exact row-to-cache-slot mapping.
             std::vector<int> request_kv_slots;
+            /// Pooled shifted-history seat the graph's stages are bound to; null for the ring cache.
+            PooledKVBlockForward *pooled_kv = nullptr;
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
             int condition_token_slot = -1;
@@ -7661,6 +7740,8 @@ namespace llaminar2
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;
+                request_kv_slots.clear();
+                pooled_kv = nullptr;
                 valid = false;
             }
         };

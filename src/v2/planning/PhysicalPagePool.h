@@ -277,6 +277,17 @@ public:
         bool overlaps(std::span<const std::byte> source) const;
         /** @brief Publish the completed copy-on-write page as this writer's private publication. */
         CommittedPage commit();
+        /**
+         * @brief Publish the copied source and only the first @p visible_fresh_bytes of the fresh rows.
+         *
+         * The publication's extent is source bytes plus the visible fresh
+         * bytes. Fresh bytes beyond it stay physically present but are
+         * unreadable through any publication, and the next exclusive tail
+         * append of the frame overwrites them.
+         * @throws std::logic_error Before every layer completed, while a staged
+         *         borrow of this plan is live, or unless 0 < visible_fresh_bytes <= fresh bytes.
+         */
+        CommittedPage commitVisible(std::size_t visible_fresh_bytes);
     private:
         friend class PhysicalPagePool;
         COWPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle destination,
@@ -318,11 +329,23 @@ public:
         bool destinationAligned(std::size_t alignment) const;
         /** @brief Publish only after the exact CPU copy completed; cancellation cannot publish. */
         CommittedPage commit();
+        /**
+         * @brief Publish only the first @p visible_bytes of the completed per-layer write extent.
+         *
+         * Bytes beyond start + visible_bytes stay physically present but are
+         * unreadable: every publication, view, read and share uses the
+         * published extent, and the next exclusive tail append of this frame
+         * starts at that extent and overwrites them. An empty visible extent
+         * is not a publication: the caller cancels the plan instead.
+         * @throws std::logic_error Before every layer completed, while a staged
+         *         borrow of this plan is live, or unless 0 < visible_bytes <= write extent.
+         */
+        CommittedPage commitVisible(std::size_t visible_bytes);
     private:
         friend class PhysicalPagePool;
         AppendPlan(std::shared_ptr<PhysicalPagePool> pool, FrameHandle handle,
             std::uint64_t version, std::size_t start, std::size_t count,
-            bool readers_were_closed);
+            bool readers_were_closed, std::size_t open_pins);
         void release() noexcept;
         std::shared_ptr<PhysicalPagePool> pool_;
         FrameHandle handle_;
@@ -331,6 +354,7 @@ public:
         std::size_t count_ = 0;
         WriteFrontier frontier_; ///< Monotonic per-layer writes of the original append extent.
         bool readers_were_closed_ = false; ///< Restore only on transaction cancellation.
+        std::size_t open_pins_ = 0; ///< Frame pins when the plan opened; more means a live staged borrow.
     };
 
     /** @brief Move-only unpublished request commitment; destruction rolls it back. */
@@ -384,6 +408,19 @@ public:
         std::span<const FrameHandle> assignedFrames() const;
         /** @return Remaining guaranteed private growth for this unpublished request. */
         std::size_t remainingCommitment() const;
+        /**
+         * @brief Return every unassigned promise of this grant to the pool.
+         *
+         * Used when a staged transaction publishes fewer frames than it
+         * protected (an MTP verifier whose rejected rows were never
+         * published): the request keeps only what it occupies. The protected
+         * count drops by exactly remainingCommitment(); assigned frames are
+         * unchanged; a second call returns nothing more.
+         * @throws std::logic_error For an empty grant, or while a discarded
+         *         frame of this grant still waits for its last borrower (that
+         *         discard would otherwise restore a promise after the return).
+         */
+        void returnUnassigned();
     private:
         friend class PhysicalPagePool;
         Grant(std::shared_ptr<PhysicalPagePool> pool, std::size_t record, std::uint64_t generation);

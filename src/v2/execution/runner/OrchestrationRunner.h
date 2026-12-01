@@ -31,6 +31,7 @@
 
 #include "execution/serving/ServingSession.h"
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "execution/serving/CPUServingMTPState.h"
 #include "../../models/ModelGenerationPolicy.h"
 
 #include "IOrchestrationRunner.h"
@@ -2394,8 +2395,16 @@ namespace llaminar2
          * binding owner (present only when the operator configured an
          * explicit paged-KV pool cap; the default ring path is untouched). */
         std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_kv_; ///< Frozen rank BOM input, never repriced per session.
+        /// Frozen MTP-shifted pool geometry beside the main pool; null without pooled MTP.
+        std::shared_ptr<const PagedKVInstancePlan> admitted_packed_serving_shifted_kv_;
         std::unique_ptr<PagedKVInstance> pooled_instance_;
+        /// MTP-shifted history instance (page role Shifted); null without pooled MTP.
+        std::unique_ptr<PagedKVInstance> pooled_shifted_instance_;
+        /// Request-owned pending main hidden rows of pooled MTP seats; null without pooled MTP.
+        std::unique_ptr<CPUServingMTPState> pooled_mtp_state_;
         std::unique_ptr<PooledServingSlotOwner> pooled_slots_;
+        /** @brief Detach pooled MTP from the runner and retire the seat owner, state and instances in order. */
+        void releasePooledServing() noexcept;
         std::shared_ptr<IServingTraceRecorder> serving_trace_recorder_;
         bool batched_decode_active_{false};
         int decode_step_token_budget_{0};                               // Optional per-step cap used by generate(); 0 means unlimited

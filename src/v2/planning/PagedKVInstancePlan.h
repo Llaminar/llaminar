@@ -50,6 +50,7 @@ struct PagedKVInstancePolicy
     std::size_t request_records = 0;  ///< Concurrent request record slots.
     std::optional<PagedKVForwardWorkspacePlan> forward_workspaces; ///< Present for serving, absent for storage-only users.
     KVStorageFormat format = KVStorageFormat::FP32; ///< Native codec of every physical layer in the table.
+    PagedKVPageRole role = PagedKVPageRole::Main;   ///< Page class of every history in the instance.
 };
 
 /** @brief Bundled candidate; both geometries are consistent or none exists. */
@@ -112,5 +113,30 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
+    CPUStoragePlacement placement = CPUStoragePlacement::local());
+
+/** @brief The main and MTP-shifted pool instances of one CPU serving participant. */
+struct PackedCPUServingRolePlans
+{
+    PagedKVInstancePlan main;    ///< Main history (role Main), with the optional disk route.
+    PagedKVInstancePlan shifted; ///< MTP predictor history (role Shifted), RAM only.
+};
+
+/**
+ * @brief Price the main and shifted CPU packed instances together within one budget.
+ *
+ * Each role is its own page class and instance. The budget (authored, the
+ * adaptive default, or all remaining bytes, exactly as for one instance) is
+ * split between the roles by their per-token frame bytes: the main instance
+ * gets the largest share for which the shifted instance, priced in the rest,
+ * still has at least as many frames (a shifted history never has more rows
+ * than its main history). Each holds at least one full-context request, and
+ * the two totals together never exceed the budget.
+ * @param shifted_layers Attention layers of the MTP predictor (positive).
+ * @return Both candidates, or empty when either cannot hold one full-context request.
+ */
+std::optional<PackedCPUServingRolePlans> planPackedCPUServingRoleKV(
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometry &geometry,
+    int seats, int context, int layers, int shifted_layers, int heads, int dimension, KVStorageFormat format,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

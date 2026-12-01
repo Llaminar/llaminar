@@ -530,7 +530,12 @@ namespace llaminar2
             (!input.draft_token_ids && !input.draft_token_ids_device &&
              missing("draft_token_ids", input.draft_token_ids)) ||
             missing("terminal_hidden", input.terminal_hidden) ||
-            (kv_cache_only && missing("kv_cache", input.kv_cache)) ||
+            // A pooled serving seat is the shifted history's owner instead of a
+            // ring cache; the packed route declares its workspaces before any
+            // seat exists, with no cache owner.
+            (kv_cache_only && !input.pooled_kv &&
+             input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration &&
+             missing("kv_cache", input.kv_cache)) ||
             missing("mtp.fc", weights.fc) ||
             missing("mtp.pre_fc_norm_hidden", weights.pre_fc_norm_hidden) ||
             missing("mtp.pre_fc_norm_embedding", weights.pre_fc_norm_embedding) ||
@@ -1878,9 +1883,10 @@ namespace llaminar2
                 throw std::invalid_argument("Dense0 KV-only requires exact original rows/count and cache0/slot0");
         }
         ComputeGraph graph;
-        if (!kv_cache)
+        if (!kv_cache && !constructsPooledKV() &&
+            modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
         {
-            LOG_ERROR("[Qwen35Graph::buildMTPFAKVCacheAppendGraph] KV-only graph requires a KV cache");
+            LOG_ERROR("[Qwen35Graph::buildMTPFAKVCacheAppendGraph] KV-only graph requires a KV cache or a pooled seat");
             return graph;
         }
 

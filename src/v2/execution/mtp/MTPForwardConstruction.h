@@ -56,8 +56,12 @@ inline ForwardInput mtpForwardConstructionInput(const MTPForwardInput &input)
         throw std::invalid_argument("Unknown original sidecar cache role");
     }
     validateMTPRequestKVSlots(input);
+    if (input.pooled_kv && (!input.device.is_cpu() || input.kv_cache || input.request_kv_slots ||
+                            input.batch_size != 1 || input.first_sequence_index != 0))
+        throw std::invalid_argument("A pooled MTP seat serves one CPU request without a ring cache or slot map");
     ForwardInput result;
     result.request_kv_slots = input.request_kv_slots;
+    result.pooled_kv = input.pooled_kv;
     result.mtp_sidecar_capture_role = input.kv_cache_only
         ? MTPSidecarCaptureRole::KVOnly : input.capture_role;
     result.graph_submission_intent = input.graph_submission_intent;

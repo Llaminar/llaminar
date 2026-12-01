@@ -22674,6 +22674,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         std::optional<std::vector<int>> captured_prefill_buckets;
         if (debugEnv().execution.gpu_graphs && debugEnv().execution.prefill_graph_buckets)
             captured_prefill_buckets = debugEnv().execution.prefill_graph_bucket_sizes;
+        // A serving runner's MTP graphs are priced and built for every seat.
+        if (retainsMTPGraphCapacity(plan_.runtime.mtp))
+            plan_.runtime.mtp.max_request_batch = servingMTPRequestEnvelope(
+                plan_.runtime.mtp.max_request_batch, plan_.runtime.batch_size, config_.serve_mode);
         auto device_configs = buildRankMemoryPlanInputs({
             .model = profile,
             .plan = plan_,
@@ -22707,8 +22711,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // Routed experts (MoE) are admitted: on this single participant
             // every expert is resident and placement is fixed instance state.
             // An ExpertOverlay placement plan is excluded by single_cpu above.
-            const bool attention_model = single_cpu && !device_configs.front().mtp_enabled &&
-                !profile.flash_next;
+            const bool attention_model = single_cpu && !profile.flash_next;
             int attention_layers = 0;
             for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;
@@ -22718,7 +22721,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
-                .attention_model_without_mtp = attention_model,
+                .attention_model = attention_model,
+                .routed_experts = profile.expert_count > 0,
+                .mtp = device_configs.front().mtp_enabled,
                 .recurrent_layers = attention_layers != profile.mainLayerCount(),
                 .prefix_reuse = prefix.enabled,
                 .kv_storage = kv_storage,
@@ -22761,8 +22766,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 // and seals the resolved KV codec into the packed table geometry. The
                 // prefix-cache RAM budget bounds the pool and its disk settings bound
                 // the disk tier.
+                // MTP on the pool adds the shifted page class, sized for the
+                // same verifier rows the runner's graph family retains.
                 participant.packed_cpu_serving_request = PackedCPUServingRequest{
-                    limits, serving_geometry};
+                    limits, serving_geometry,
+                    participant.mtp_enabled ? resolveMTPRetainedDraftCapacity(plan_.runtime.mtp) + 1 : 0};
                 // The ring prefix cache does not exist on this route: the pool is
                 // the prefix store, so the ring's separate tiers are not priced.
                 participant.prefix_cache.enabled = false;
@@ -23038,6 +23046,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         if (!publishPhysicalMemoryAuthority())
             return false;
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
+        admitted_packed_serving_shifted_kv_ = plan.packedCPUServingShiftedKV();
+        if (admitted_packed_serving_shifted_kv_)
+            LOG_INFO("Packed CPU MTP-shifted KV pool: " << (admitted_packed_serving_shifted_kv_->total_bytes >> 20)
+                     << " MB (" << admitted_packed_serving_shifted_kv_->pool_geometry.frames << " pages)");
         if (admitted_packed_serving_kv_)
         {
             // Report the size actually chosen: an authored RAM budget is exact,
@@ -26872,13 +26884,81 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
     namespace
     {
+        /**
+         * @brief The session's MTP rounds, behind the same pool gate as every pooled forward.
+         *
+         * Before a verifier is submitted, idle retained prefixes yield the
+         * frames its real row count protects (reclaimForStep); a shortfall is
+         * a refusal before submission that fails only that request. Proposals
+         * and settlement go straight to the runner. The shifted page class has
+         * no step plan of its own yet: its demand is covered by the shifted
+         * pool's sizing (at least as many frames as the main pool).
+         */
+        class PooledServingMTPRounds final : public IServingMTPExecutor
+        {
+        public:
+            PooledServingMTPRounds(IServingMTPExecutor &runner, PooledServingSlotOwner &pooled)
+                : runner_(runner), pooled_(pooled) {}
+            bool bindServingMTP(PooledServingSlotOwner *seats, CPUServingMTPState *state) override
+            {
+                return runner_.bindServingMTP(seats, state);
+            }
+            int maxServingDraftDepth() const override { return runner_.maxServingDraftDepth(); }
+            bool proposeServingDrafts(int slot, int32_t fed_token, int depth, const ServingDraftSelector &select,
+                                      std::vector<int32_t> &drafts) override
+            {
+                return runner_.proposeServingDrafts(slot, fed_token, depth, select, drafts);
+            }
+            bool forwardServingVerifier(int slot, std::span<const int32_t> rows) override
+            {
+                refused_before_submission_ = false;
+                error_.clear();
+                if (!pooled_.reclaimForStep({slot}, {std::vector<int>(rows.begin(), rows.end())}, error_))
+                {
+                    refused_before_submission_ = true;
+                    return false;
+                }
+                return runner_.forwardServingVerifier(slot, rows);
+            }
+            const float *servingVerifierLogits(int row) const override { return runner_.servingVerifierLogits(row); }
+            bool settleServingVerifier(int slot, int accepted_rows) override
+            {
+                return runner_.settleServingVerifier(slot, accepted_rows);
+            }
+            bool servingVerifierRefusedBeforeSubmission() const override { return refused_before_submission_; }
+            /** @return Why the pool refused the latest verifier, or empty. */
+            const std::string &error() const noexcept { return error_; }
+        private:
+            IServingMTPExecutor &runner_;
+            PooledServingSlotOwner &pooled_;
+            std::string error_;
+            bool refused_before_submission_ = false;
+        };
+
         /** @brief The session's row-execution seam over the inference runner. */
         class InferenceRunnerServingRows final : public IServingRowExecutor
         {
         public:
+            /**
+             * @param mtp Resolved depth policy of pooled MTP rounds; used only
+             *        when the runner serves MTP on the pool.
+             */
             InferenceRunnerServingRows(IInferenceRunner &runner,
-                                       PooledServingSlotOwner *pooled)
-                : runner_(runner), pooled_(pooled) {}
+                                       PooledServingSlotOwner *pooled,
+                                       std::optional<ServingMTPBinding> mtp)
+                : runner_(runner), pooled_(pooled)
+            {
+                if (auto *rounds = runner_.servingMTPExecutor(); rounds && pooled_ && mtp)
+                {
+                    mtp_rounds_.emplace(*rounds, *pooled_);
+                    mtp_binding_ = *mtp;
+                    mtp_binding_->executor = &*mtp_rounds_;
+                }
+            }
+            const ServingMTPBinding *servingMTP() const override
+            {
+                return mtp_binding_ ? &*mtp_binding_ : nullptr;
+            }
             bool forwardServingRows(const std::vector<int> &slots,
                                     const std::vector<std::vector<int>> &rows) override
             {
@@ -26995,7 +27075,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             }
             std::string servingRowError() const override
             {
-                return pooled_error_.empty() ? runner_.servingRowError() : pooled_error_;
+                if (!pooled_error_.empty()) return pooled_error_;
+                if (mtp_rounds_ && !mtp_rounds_->error().empty()) return mtp_rounds_->error();
+                return runner_.servingRowError();
             }
             // R56 (architecture-review finding 8): the production continuation
             // seam. The RING path forwards to the DGO's ring exporter (the
@@ -27026,6 +27108,8 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             PooledServingSlotOwner *pooled_;
             std::string pooled_error_;
             bool refused_before_submission_ = false;
+            std::optional<PooledServingMTPRounds> mtp_rounds_;
+            std::optional<ServingMTPBinding> mtp_binding_;
         };
     } // namespace
 
@@ -27080,11 +27164,44 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             // is the admitted pool, not the request count: a prompt longer than
             // one page per running request must still be retainable.
             const auto pool_frames = admitted->pool().geometry().frames;
+            // Pooled MTP: the shifted history is its own instance (page role
+            // Shifted) from the same authority, and each seat's pending main
+            // hidden rows are a request-owned bank on the priced rollback line.
+            std::unique_ptr<PagedKVInstance> shifted;
+            std::unique_ptr<CPUServingMTPState> mtp_state;
+            if (const auto &shifted_plan = admitted_packed_serving_shifted_kv_)
+            {
+                auto *mtp = runner_->servingMTPExecutor();
+                if (!mtp || shifted_plan->table_geometry.role != PagedKVPageRole::Shifted)
+                {
+                    error = "packed CPU MTP serving has no runner MTP executor or shifted page class";
+                    return false;
+                }
+                auto instance = PagedKVInstance::create(physical_memory_authority_, *shifted_plan,
+                    runner_->primaryDeviceId(), CPUStoragePlacement::local(), &error);
+                if (!instance) return false;
+                shifted = std::make_unique<PagedKVInstance>(std::move(*instance));
+                mtp_state = std::make_unique<CPUServingMTPState>(CPUServingMTPGeometry{
+                        // Every admitted seat, as priced: a session may open
+                        // fewer, but it resets all of them.
+                        .seats = static_cast<int>(workspace.seats),
+                        .verifier_rows = resolveMTPRetainedDraftCapacity(plan_.runtime.mtp) + 1,
+                        .residual_width = model_ctx_->embeddingLength(),
+                    }, runner_->primaryDeviceId(), *physical_memory_authority_);
+            }
             auto slots = std::make_unique<PooledServingSlotOwner>(
                 *admitted, capacity, kLocalCPURouteTrustDomain, capacity, capacity, pool_frames,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
-                                                   : PooledPrefixReuse::Disabled);
+                                                   : PooledPrefixReuse::Disabled,
+                shifted.get());
+            if (mtp_state && !runner_->servingMTPExecutor()->bindServingMTP(slots.get(), mtp_state.get()))
+            {
+                error = runner_->servingRowError();
+                return false;
+            }
             pooled_instance_ = std::move(admitted);
+            pooled_shifted_instance_ = std::move(shifted);
+            pooled_mtp_state_ = std::move(mtp_state);
             pooled_slots_ = std::move(slots);
             return true;
         }
@@ -27117,8 +27234,18 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         // that retains the exact owner pointer for the whole serving lifetime.
         if (!setupPooledServing(capacity, error))
             return setError(error);
+        // Pooled MTP rounds use the request depth policy of the admitted
+        // continuation (backend and model class bound as for scalar MTP).
+        std::optional<ServingMTPBinding> mtp_binding;
+        if (pooled_mtp_state_)
+            mtp_binding = ServingMTPBinding{
+                .executor = nullptr,
+                .depth_policy = resolveMTPDepthPolicyConfig(resolveMTPRequestDepthPolicyContext(
+                    plan_.runtime.mtp, runner_->primaryDeviceId(), model_ctx_.get())),
+                .configured_draft_tokens = plan_.runtime.mtp.draft_tokens,
+            };
         serving_rows_adapter_ = std::make_unique<InferenceRunnerServingRows>(
-            *runner_, pooled_slots_.get());
+            *runner_, pooled_slots_.get(), std::move(mtp_binding));
         serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
             vocabSize(), servingGeometry().chunk_tokens);
         serving_session_->setTraceRecorder(serving_trace_recorder_);
@@ -27132,8 +27259,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         {
             serving_session_.reset();
             serving_rows_adapter_.reset();
-            pooled_slots_.reset();
-            pooled_instance_.reset();
+            releasePooledServing();
             return setError(error);
         }
         return true;
@@ -27206,7 +27332,19 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             serving_session_->end();
         serving_session_.reset();
         serving_rows_adapter_.reset();
+        releasePooledServing();
+    }
+
+    void OrchestrationRunner::releasePooledServing() noexcept
+    {
+        // The runner borrows the seat owner and the MTP state; detach it
+        // before either retires. Seats retire before the instances they use.
+        if (runner_ && pooled_mtp_state_)
+            if (auto *mtp = runner_->servingMTPExecutor())
+                (void)mtp->bindServingMTP(nullptr, nullptr);
         pooled_slots_.reset();
+        pooled_mtp_state_.reset();
+        pooled_shifted_instance_.reset();
         pooled_instance_.reset();
     }
 

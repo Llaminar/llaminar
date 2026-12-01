@@ -91,12 +91,15 @@ PooledKVBlockForward::~PooledKVBlockForward()
     std::destroy_n(cells_, max_suffix_blocks_);
 }
 
-void PooledKVBlockForward::addWrite(PhysicalPagePool::AppendPlan write, int rows)
+void PooledKVBlockForward::addWrite(PhysicalPagePool::AppendPlan write, int rows, int prefix_rows,
+    std::optional<PhysicalPagePool::FrameHandle> fresh_frame)
 {
     if (writes_ >= max_suffix_blocks_) std::terminate();
     auto &cell = cells_[writes_++];
     cell.plan.emplace(std::move(write));
     cell.fresh_rows = rows;
+    cell.prefix_rows = prefix_rows;
+    cell.fresh_frame = fresh_frame;
 }
 
 PooledKVBlockForward::SuffixPlan PooledKVBlockForward::planSuffix(int rows) const
@@ -171,15 +174,15 @@ bool PooledKVBlockForward::prepare(int rows)
                 auto write = private_tail_grant_->prepareExclusiveTail(tail->frameIdentity(),
                     *tail->privatePublication(), added * stride);
                 if (!write) throw std::logic_error("Admitted exclusive block tail became unavailable");
-                addWrite(std::move(*write), added);
+                addWrite(std::move(*write), added, 0, std::nullopt);
                 extended_tail_ = true;
             }
             else
             {
-                auto write = fresh_grant_->prepareFreshWrite(fresh_grant_->assignFrame(),
-                    (prefix_tail + added) * stride);
+                const auto frame = fresh_grant_->assignFrame();
+                auto write = fresh_grant_->prepareFreshWrite(frame, (prefix_tail + added) * stride);
                 if (!write) throw std::logic_error("Admitted private block copy destination became unavailable");
-                addWrite(std::move(*write), added);
+                addWrite(std::move(*write), added, prefix_tail, frame);
                 copied_tail_ = tail;
             }
             remaining -= added;
@@ -187,9 +190,10 @@ bool PooledKVBlockForward::prepare(int rows)
         while (remaining)
         {
             const int added = std::min(block_, remaining);
-            auto write = fresh_grant_->prepareFreshWrite(fresh_grant_->assignFrame(), added * stride);
+            const auto frame = fresh_grant_->assignFrame();
+            auto write = fresh_grant_->prepareFreshWrite(frame, added * stride);
             if (!write) throw std::logic_error("Admitted fresh block destination became unavailable");
-            addWrite(std::move(*write), added);
+            addWrite(std::move(*write), added, 0, frame);
             remaining -= added;
         }
         step_rows_ = rows;
@@ -241,6 +245,53 @@ void PooledKVBlockForward::writeLayer(PhysicalPagePool::FrameLayer layer,
         borrows_[i] = write.stagedLayer(layer);
     }
     native_view_ = update_->stagedView(layer, {borrows_, writes_}, heads_, dimension_);
+}
+
+std::optional<PooledKVBlockForward::SpeculationScope> PooledKVBlockForward::speculate()
+{
+    if (!request_ || update_ || speculation_.open)
+        throw std::logic_error("Pooled speculation requires a live idle request without an open scope");
+    SpeculationOrigin origin;
+    if (current_.live())
+    {
+        // The scope holds its own reader of the opening bank, so the root
+        // survives every in-scope install and can be reinstalled unchanged.
+        auto borrowed = current_.snapshot.tryBorrow();
+        if (!borrowed) return std::nullopt;
+        origin.root.snapshot = std::move(*borrowed);
+        origin.root.ref = current_.ref;
+    }
+    origin.open = true;
+    origin.rows = position_;
+    // Hold the opening private tail aside: no in-scope transaction may extend
+    // the opening tail frame in place (that would advance its valid extent
+    // beyond the opening root). The first in-scope append copies the tail
+    // into an in-scope frame instead; later ones extend that frame.
+    origin.tail_grant = std::exchange(private_tail_grant_, std::nullopt);
+    speculation_ = std::move(origin);
+    return SpeculationScope(*this);
+}
+
+void PooledKVBlockForward::SpeculationScope::close() noexcept
+{
+    if (auto *owner = std::exchange(owner_, nullptr)) owner->endSpeculation();
+}
+
+void PooledKVBlockForward::endSpeculation() noexcept
+{
+    if (!speculation_.open) return; // The seat was cleared inside the scope.
+    if (update_) std::terminate();  // A scope never closes under a staged transaction.
+    const bool moved = position_ != speculation_.rows;
+    // Reinstall exactly the opening root. Replacing the in-scope root drops
+    // its last reader (in-scope roots admit no borrower), so its bank and
+    // every in-scope page reference retire here.
+    current_ = std::move(speculation_.root);
+    position_ = speculation_.rows;
+    // Restoring the opening tail ownership releases the in-scope private
+    // tail grant: its frames return to the pool once unpinned.
+    private_tail_grant_ = std::move(speculation_.tail_grant);
+    speculation_ = SpeculationOrigin{};
+    if (moved) advanceCursorEpoch();
 }
 
 PooledKVBlockForward::PooledKVReadViewLease::PooledKVReadViewLease(
@@ -310,18 +361,57 @@ void PooledKVBlockForward::commit()
 {
     if (!ready())
         throw std::logic_error("Pooled block commit requires every layer to be consumed");
-    const bool partial = (position_ + step_rows_) % block_ != 0;
-    const bool keep_old_grant = partial && extended_tail_ && writes_ == 1;
-    const auto prior_entries = table_.descriptorLookupWork().page_entries_installed;
-    for (std::size_t i = 0; i < writes_; ++i)
+    commit(step_rows_);
+}
+
+void PooledKVBlockForward::commit(int visible_rows)
+{
+    if (!ready())
+        throw std::logic_error("Pooled block commit requires every layer to be consumed");
+    if (visible_rows < 0 || visible_rows > step_rows_)
+        throw std::logic_error("Pooled block commit can publish at most the staged rows");
+    if (!visible_rows)
     {
-        auto committed = cells_[i].plan->commit();
-        if (partial && i + 1 == writes_)
+        cancel();
+        return;
+    }
+    // The cells holding visible rows form a prefix of the staged writes.
+    std::size_t visible_writes = 0;
+    int covered = 0;
+    while (covered < visible_rows) covered += cells_[visible_writes++].fresh_rows;
+    const int last_cell_rows = cells_[visible_writes - 1].fresh_rows - (covered - visible_rows);
+    // Fresh frames with no visible row return to the grant unpublished,
+    // before anything is published. Their staged pins were dropped when
+    // their last layer was consumed, so each frame is reclaimed at once.
+    for (std::size_t i = writes_; i-- > visible_writes;)
+    {
+        auto &cell = cells_[i];
+        if (!cell.fresh_frame || !fresh_grant_) std::terminate();
+        cell.plan.reset();
+        fresh_grant_->discardFrame(*cell.fresh_frame);
+    }
+    const int end = position_ + visible_rows;
+    const bool partial = end % block_ != 0;
+    const bool keep_old_grant = partial && extended_tail_ && visible_writes == 1;
+    const auto prior_entries = table_.descriptorLookupWork().page_entries_installed;
+    for (std::size_t i = 0; i < visible_writes; ++i)
+    {
+        auto &cell = cells_[i];
+        const int rows = i + 1 == visible_writes ? last_cell_rows : cell.fresh_rows;
+        // A partly visible write publishes only its visible byte prefix;
+        // its later bytes stay invalid and the next append overwrites them.
+        auto committed = rows == cell.fresh_rows
+            ? cell.plan->commit()
+            : cell.plan->commitVisible(static_cast<std::size_t>(cell.prefix_rows + rows) * token_stride_);
+        if (partial && i + 1 == visible_writes)
             update_->append(CPUNativeKVPage(std::move(committed), heads_, dimension_, format()));
         else
             update_->appendShared(committed.share(), heads_, dimension_);
     }
-    install(update_->commit(), position_ + step_rows_);
+    install(update_->commit(), end);
+    // Report what an accepted-rows-only transaction would have done.
+    staged_work_.projection_bytes = token_stride_ * static_cast<std::size_t>(visible_rows) * pool_.geometry().layers;
+    staged_work_.fresh_frames = visible_writes - static_cast<std::size_t>(extended_tail_);
     staged_work_.block_entries = table_.descriptorLookupWork().page_entries_installed - prior_entries;
     published_work_ = staged_work_;
     // A touch represents actual use only after the whole consuming forward
@@ -334,7 +424,13 @@ void PooledKVBlockForward::commit()
     if (!keep_old_grant)
     {
         private_tail_grant_.reset();
-        if (partial) private_tail_grant_ = std::move(fresh_grant_);
+        if (partial)
+        {
+            private_tail_grant_ = std::move(fresh_grant_);
+            // The tail grant keeps only the frame it occupies; promises of
+            // discarded invisible frames return to the pool now.
+            private_tail_grant_->returnUnassigned();
+        }
     }
     update_.reset();
     retireWrites();
@@ -360,6 +456,9 @@ void PooledKVBlockForward::clear() noexcept
     ancestor_ = {};
     published_work_ = {};
     position_ = 0;
+    // A seat retired inside a speculation scope drops the opening root and
+    // tail ownership too; the scope's later close is then a no-op.
+    speculation_ = SpeculationOrigin{};
     if (std::exchange(request_, 0)) advanceCursorEpoch();
 }
 
@@ -371,7 +470,9 @@ void PooledKVBlockForward::advanceCursorEpoch() noexcept
 
 std::optional<PagedKVArchive> PooledKVBlockForward::exportLayer(int layer) const
 {
-    if (format() != KVStorageFormat::FP32 || layer < 0 || layer >= layerCount() || !current_.live())
+    // Rows committed inside a speculation scope are not history.
+    if (format() != KVStorageFormat::FP32 || role() != PagedKVPageRole::Main || layer < 0 ||
+        layer >= layerCount() || !current_.live() || speculation_.open)
         return std::nullopt;
     return PagedKVArchive::fromView(current_.snapshot.view(
         PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
@@ -382,15 +483,23 @@ void PooledKVBlockForward::install(CPUFP32PagedKVTable::Snapshot next, int rows)
     if (!table_.bindPublication(next, request_, slot_)) std::terminate();
     const auto ref = table_.refFor(next, request_, slot_);
     if (!ref.valid()) std::terminate();
-    if (current_.live()) table_.closeBorrowers(current_.snapshot);
+    // The replaced root admits no new readers, except a speculation scope's
+    // opening root: the scope reinstalls it, and later scopes borrow it.
+    const bool replacing_origin = speculation_.open && speculation_.root.live() &&
+        current_.live() && current_.snapshot.version() == speculation_.root.snapshot.version();
+    if (current_.live() && !replacing_origin) table_.closeBorrowers(current_.snapshot);
     current_.snapshot = std::move(next);
     current_.ref = ref;
     position_ = rows;
+    // In-scope roots are seat-private: nothing outside the seat can borrow
+    // one, so the scope's close never strands an outside reader.
+    if (speculation_.open) table_.closeBorrowers(current_.snapshot);
 }
 
 bool PooledKVBlockForward::attachPrefix(const PooledKVBlockForward &source, int rows)
 {
-    if (current_.live() || this == &source || source.update_ ||
+    if (current_.live() || this == &source || source.update_ || source.speculation_.open ||
+        source.role() != role() ||
         &pool_ != &source.pool_ || &table_ != &source.table_ ||
         format() != source.format() || heads_ != source.heads_ ||
         dimension_ != source.dimension_ || rows > source.position_)
@@ -402,14 +511,14 @@ PooledKVBlockForward::ResidentPrefix::ResidentPrefix(const PooledKVBlockForward 
     CPUFP32PagedKVTable::Snapshot snapshot, int rows)
     : snapshot_(std::move(snapshot)), table_(&owner.table_), pool_(&owner.pool_),
       producer_(owner.current_.ref), rows_(rows), heads_(owner.heads_),
-      dimension_(owner.dimension_), block_(owner.block_), format_(owner.format())
+      dimension_(owner.dimension_), block_(owner.block_), format_(owner.format()), role_(owner.role())
 {
 }
 
 std::optional<PooledKVBlockForward::ResidentPrefix>
 PooledKVBlockForward::retainResidentPrefix(int rows) const
 {
-    if (!current_.live() || update_ || rows <= 0 || rows > position_)
+    if (!current_.live() || update_ || speculation_.open || rows <= 0 || rows > position_)
         return std::nullopt;
     // Give the cache its own immutable frontier: the complete blocks stay
     // shared by reference, and exactly ONE clipped block is copied privately
@@ -445,14 +554,16 @@ PooledKVBlockForward::retainResidentPrefix(int rows) const
 
 std::optional<PagedKVArchive> PooledKVBlockForward::ResidentPrefix::exportLayer(int layer) const
 {
-    if (format() != KVStorageFormat::FP32 || !rows() || layer < 0 || layer >= layerCount())
+    // Archive sections carry no page class yet: only main history leaves the pool.
+    if (format() != KVStorageFormat::FP32 || role_ != PagedKVPageRole::Main || !rows() ||
+        layer < 0 || layer >= layerCount())
         return std::nullopt;
     return PagedKVArchive::fromView(snapshot_.view(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(layer)}), block_);
 }
 
 bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
 {
-    if (current_.live() || rows <= 0 || rows > source.rows() ||
+    if (current_.live() || rows <= 0 || rows > source.rows() || source.role() != role() ||
         source.table_ != &table_ || source.pool_ != &pool_ ||
         source.format() != format() || source.heads_ != heads_ || source.dimension_ != dimension_)
         return false;
@@ -461,7 +572,7 @@ bool PooledKVBlockForward::attachPrefix(const ResidentPrefix &source, int rows)
 
 bool PooledKVBlockForward::truncate(int rows)
 {
-    if (!request_ || update_ || rows < 0 || rows > position_) return false;
+    if (!request_ || update_ || speculation_.open || rows < 0 || rows > position_) return false;
     if (!rows)
     {
         // A one-token full hit restores P-1 == 0. Retire the prefix and its
@@ -522,8 +633,9 @@ bool PooledKVBlockForward::replaceFrom(const CPUFP32PagedKVTable::Snapshot &sour
 bool PooledKVBlockForward::importPrefix(std::span<const PagedKVArchive> layers,
     std::uint64_t trust_domain, std::uint64_t ancestry, std::optional<std::size_t> max_visible_rows)
 {
-    if (format() != KVStorageFormat::FP32 || !request_ || current_.live() || update_ ||
-        layers.empty() || layers.size() != pool_.geometry().layers)
+    // Archive sections carry no page class yet: only main history is imported.
+    if (format() != KVStorageFormat::FP32 || role() != PagedKVPageRole::Main || !request_ ||
+        current_.live() || update_ || layers.empty() || layers.size() != pool_.geometry().layers)
         return false;
     const auto &first = layers.front().meta();
     if (!first.rows || first.rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))

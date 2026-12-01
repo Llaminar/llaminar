@@ -1522,3 +1522,146 @@ namespace llaminar2::test
         runMoEPoolContract();
     }
 } // namespace llaminar2::test
+
+namespace llaminar2::test
+{
+    namespace
+    {
+        /**
+         * @brief MTP rounds on the paged KV pool (step 4 slice M1.a).
+         *
+         * The model is an attention-only qwen35 GGUF with a trained nextn head,
+         * derived from the real Qwen3.5-0.8B checkpoint (its full-attention
+         * blocks and its MTP block; a mechanism-test model, not a supported
+         * case). With prefix reuse off, HTTP serving of an MTP model selects the
+         * packed route: the main and the MTP-shifted histories are two page
+         * classes of the pool, and every request decodes in speculative rounds.
+         *
+         * Oracle: the same model and codec served on the pool with MTP off. For
+         * greedy and authored-seed requests MTP commits exactly the serial
+         * decoder's tokens, so tokens AND decision-logit digests must be equal,
+         * alone, grouped and in a reused seat.
+         */
+        class PooledCPUBatchingMTP : public ContinuousBatchingCPU
+        {
+        protected:
+            virtual const char *codec() const = 0;
+            /** @brief Pin a fixed draft depth (positive), or keep the default dynamic learner (zero). */
+            virtual int fixedDepth() const = 0;
+            std::string defaultModel() const override { return "models/Qwen3.5-0.8B-attn-only-mtp-Q8_0.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MTP_TEST_MODEL"; }
+            void adjust(OrchestrationConfig &config) const override
+            {
+                config.serve_mode = true;
+                config.mtp.enabled = true;
+                config.mtp_activation_policy = MTPActivationPolicy::Enabled;
+                if (fixedDepth() > 0)
+                {
+                    config.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+                    config.mtp.draft_tokens = fixedDepth();
+                }
+                config.kv_cache_precision = codec();
+                config.prefix_cache.block_size = 16;
+                config.prefill_max_bucket_size = 64;
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
+            }
+
+            /** @brief Outcomes of the same requests on the pool with MTP off (oracle). */
+            std::map<std::uint64_t, Outcome> mtpOffReference(
+                const std::map<int, std::vector<ServingBatchRequest>> &entries, int capacity)
+            {
+                auto speculative = std::move(runner_);
+                OrchestrationConfig config = speculative->config();
+                config.mtp.enabled = false;
+                config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+                runner_ = TestOrchestrationHelper::create(config);
+                EXPECT_NE(runner_, nullptr);
+                std::map<std::uint64_t, Outcome> outcomes;
+                if (runner_ && runner_->initialize())
+                    outcomes = run(entries, {}, capacity);
+                else
+                    ADD_FAILURE() << "MTP-off reference runner failed: " << (runner_ ? runner_->lastError() : "");
+                runner_ = std::move(speculative);
+                return outcomes;
+            }
+
+            void expectSameAs(const std::map<std::uint64_t, Outcome> &got,
+                              const std::map<std::uint64_t, Outcome> &want, const char *what)
+            {
+                ASSERT_EQ(got.size(), want.size()) << what;
+                for (const auto &[id, expected] : want)
+                {
+                    const auto &actual = got.at(id);
+                    EXPECT_EQ(actual.finish, expected.finish) << what << " request " << id;
+                    EXPECT_EQ(actual.tokens, expected.tokens) << what << " request " << id;
+                    EXPECT_EQ(actual.logit_digests, expected.logit_digests) << what << " request " << id;
+                }
+            }
+
+            /** @brief Alone, grouped with seat reuse, and against MTP off: equal bytes; MTP rounds ran. */
+            void runMTPPoolContract()
+            {
+                auto a = makeRequest(1, 9, 24, 0.0f, 1);
+                auto b = makeRequest(2, 21, 6, 0.0f, 1);
+                auto c = makeRequest(3, 150, 12, 0.8f, 5); // three prompt chunks, stochastic, authored seed
+                for (auto *r : {&a, &b, &c})
+                    r->record_logit_digests = true;
+                PerfStatsCollector::reset();
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+                }
+                // MTP proof: rounds ran, drafts were proposed and accepted.
+                EXPECT_GT(perfCounter("serving", "mtp_rounds"), 0.0);
+                EXPECT_GT(perfCounter("serving", "mtp_proposed_drafts"), 0.0);
+                EXPECT_GT(perfCounter("serving", "mtp_accepted_drafts"), 0.0);
+                EXPECT_GT(perfCounter("mtp", "pooled_serving_verifier_rows"), 0.0);
+
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding.
+                const std::map<int, std::vector<ServingBatchRequest>> together{{0, {a, b}}, {3, {c}}};
+                const auto composed = run(together, {}, 2);
+                expectSameAs(composed, solo_pool, "MTP pool, composed");
+
+                // The serial decoder's bytes: the same requests with MTP off.
+                const auto serial = mtpOffReference(together, 2);
+                expectSameAs(serial, solo_pool, "MTP off oracle");
+            }
+        };
+
+        /** fp32 with a pinned depth of three drafts per round. */
+        class PooledCPUBatchingMTPFP32 : public PooledCPUBatchingMTP
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+            int fixedDepth() const override { return 3; }
+        };
+
+        /** q16_1 (the CPU default codec) with the default dynamic depth learner. */
+        class PooledCPUBatchingMTPQ16 : public PooledCPUBatchingMTP
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+            int fixedDepth() const override { return 0; }
+        };
+    } // namespace
+
+    /** @test fp32: MTP rounds on the pool commit the serial decoder's bytes alone, grouped and in a reused seat. */
+    TEST_F(PooledCPUBatchingMTPFP32, RoundsMatchSoloGroupedAndMTPOff)
+    {
+        runMTPPoolContract();
+    }
+
+    /** @test q16_1: same contract on the CPU default codec. */
+    TEST_F(PooledCPUBatchingMTPQ16, RoundsMatchSoloGroupedAndMTPOff)
+    {
+        runMTPPoolContract();
+    }
+} // namespace llaminar2::test

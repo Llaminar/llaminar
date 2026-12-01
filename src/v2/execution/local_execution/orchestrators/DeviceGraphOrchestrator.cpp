@@ -27,6 +27,8 @@
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "DeviceGraphOrchestrator.h"
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
+#include "execution/serving/CPUServingMTPState.h"
+#include "execution/config/PackedCPUServingSelection.h"
 #include "planning/PagedKVInstancePlan.h"
 #include "execution/qwen4exp/QwenSparseQueryProgramObservation.h"
 #include "loaders/ModelContext.h"
@@ -16455,17 +16457,21 @@ namespace llaminar2
             const auto &packed = *packed_cpu_serving_kv_;
             // A hybrid model's pool holds only its attention layers; its
             // recurrent layers own a request-owned state bank instead.
-            const bool hybrid = config.hasGDN();
+            const bool hybrid = config.hasRecurrentLayers();
             if (hybrid && config.layer_types.size() != static_cast<std::size_t>(n_layers))
                 throw std::invalid_argument("Packed CPU serving of a hybrid model needs its complete layer map");
             const int attention_layers = hybrid
                 ? static_cast<int>(std::count(config.layer_types.begin(), config.layer_types.end(), "full_attention"))
                 : n_layers;
             // Routed experts need no seat state: one participant holds every
-            // expert and its placement is instance state.
+            // expert and its placement is instance state. MTP keeps its
+            // shifted history in a second page class owned by the serving
+            // seats; it is admitted for dense attention-only models (no
+            // recurrent rollback for rejected verifier rows yet).
             if (!device.is_cpu() || !packed.forward_workspaces ||
                 config.flash_next || pp_stage_config_ ||
-                retainsMTPGraphCapacity(config.mtp) ||
+                (retainsMTPGraphCapacity(config.mtp) &&
+                 (hybrid || config.isMoE() || config.prefix_cache.enabled)) ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
                 attention_layers <= 0 ||
@@ -16500,7 +16506,11 @@ namespace llaminar2
         state_.d_model = config.d_model;
         state_.vocab_size = config.vocab_size;
         state_.device_id = device;
-        if (retainsMTPGraphCapacity(config.mtp) &&
+        // Pooled MTP keeps no ring rollback sets: rejected verifier rows are
+        // never published (commit of the visible prefix), and its only
+        // rollback state is the serving MTP state bank on the same line.
+        if (packedCPUServingKeepsRingMTPCheckpoints(retainsMTPGraphCapacity(config.mtp),
+                packed_cpu_serving_kv_ != nullptr) &&
             !initializeLiveCheckpointStoragePool())
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize transient MTP checkpoint storage");
@@ -18530,6 +18540,8 @@ namespace llaminar2
                 for (auto *member : members.first(prepared)) member->commit();
                 prepared = 0;
             }
+            /** @brief Hand a complete verifier transaction to its settlement, staged. */
+            void keepStaged() noexcept { prepared = 0; }
         } packed_step{};
         if (pooled_attached)
         {
@@ -18549,7 +18561,16 @@ namespace llaminar2
                 return std::nullopt;
             }
             const auto *first = packed_step.members.front();
-            const int rows = input.execution_phase == ForwardExecutionPhase::Prefill ? seq_len : 1;
+            // A verifier forward appends every one of its rows (fed token
+            // and proposals) to its single seat; decode groups append one.
+            const bool verifier = pooled_verifier_forward_;
+            if (verifier && (!pooled_kv_binding_ || !pooled_kv_binding_group_.empty() ||
+                             execution_role != ForwardExecutionRole::GroupedMTPVerifier))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP verifier requires one seat in the verifier role");
+                return std::nullopt;
+            }
+            const int rows = input.execution_phase == ForwardExecutionPhase::Prefill || verifier ? seq_len : 1;
             for (std::size_t index = 0; index < packed_step.members.size(); ++index)
             {
                 const auto *member = packed_step.members[index];
@@ -18897,7 +18918,13 @@ namespace llaminar2
             return std::nullopt;
         }
 
-        if (success)
+        if (success && pooled_verifier_forward_)
+        {
+            // The verifier's rows become history only when the session has
+            // decided them: settleServingVerifier publishes the accepted ones.
+            packed_step.keepStaged();
+        }
+        else if (success)
         {
             packed_step.commit();
             if (!packed_step.members.empty() && PerfStatsCollector::isDomainEnabled("pooled_kv_decode"))
@@ -25634,7 +25661,16 @@ namespace llaminar2
         if (!graph_builder_ || (!graph_builder_->config().mtp.enabled &&
             !(materialize_only && retainsMTPGraphCapacity(graph_builder_->config().mtp))))
             return false;
-        if (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0])
+        // The pooled serving route keeps the shifted history in a pooled
+        // seat bound for this one transaction instead of a ring cache.
+        PooledKVBlockForward *const pooled_shifted = pooled_shifted_binding_;
+        if (pooled_shifted && (!state_.device_id.is_cpu() || materialize_only || request_kv_slots ||
+                               request_batch != 1 || first_seq_idx != 0))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] A pooled MTP seat serves one CPU request transaction");
+            return false;
+        }
+        if (!pooled_shifted && (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0]))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] MTP sidecar requires an initialized MTP KV cache");
             return false;
@@ -25870,7 +25906,8 @@ namespace llaminar2
         input.draft_token_ids_device =
             use_device_condition_tokens ? condition_token_device : nullptr;
         input.terminal_hidden = terminal_hidden;
-        input.kv_cache = state_.mtp_kv_caches[0].get();
+        input.kv_cache = pooled_shifted ? nullptr : state_.mtp_kv_caches[0].get();
+        input.pooled_kv = pooled_shifted;
         input.position_ids = &position_id;
         input.position_ids_device = effective_position_ids_device;
         input.sequence_lengths = nullptr;
@@ -25908,6 +25945,7 @@ namespace llaminar2
             sidecar_cache.seq_len != token_count ||
             sidecar_cache.batch_size != request_batch ||
             sidecar_cache.first_seq_idx != first_seq_idx ||
+            sidecar_cache.pooled_kv != pooled_shifted ||
             (request_kv_slots ? sidecar_cache.request_kv_slots != *request_kv_slots
                               : !sidecar_cache.request_kv_slots.empty());
         const bool token_binding_changed =
@@ -25971,6 +26009,7 @@ namespace llaminar2
             sidecar_cache.batch_size = request_batch;
             sidecar_cache.first_seq_idx = first_seq_idx;
             sidecar_cache.request_kv_slots = request_kv_slots ? *request_kv_slots : std::vector<int>{};
+            sidecar_cache.pooled_kv = pooled_shifted;
             sidecar_cache.uses_device_token_ids = use_device_condition_tokens;
             sidecar_cache.uses_device_position_ids = use_device_position_ids;
             sidecar_cache.condition_token_slot = condition_token_slot;
@@ -27020,6 +27059,24 @@ namespace llaminar2
 
         const bool has_sidecar_collectives = !sidecar_cache.collective_nodes.empty();
 
+        // A pooled seat's rows are admitted before any stage runs and are
+        // published only after the whole graph completed; any exit between
+        // retires the unpublished transaction.
+        struct PooledShiftedTransaction
+        {
+            PooledKVBlockForward *seat = nullptr;
+            ~PooledShiftedTransaction() { if (seat) seat->cancel(); }
+        } pooled_transaction;
+        if (pooled_shifted)
+        {
+            if (!pooled_shifted->prepare(total_rows))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP shifted rows could not be admitted");
+                return false;
+            }
+            pooled_transaction.seat = pooled_shifted;
+        }
+
         bool ok = false;
         {
             ScopedStringOverride snapshot_scope(snapshot_context_, sidecar_context);
@@ -27366,6 +27423,16 @@ namespace llaminar2
                  {"path", used_graph_replay
                               ? DeviceGraphCaptureController::replayModeName(sidecar_cache.segment_cache)
                               : "plain"}});
+        }
+        if (ok && pooled_transaction.seat)
+        {
+            if (!pooled_shifted->ready())
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Pooled MTP shifted graph left an incomplete layer");
+                return false;
+            }
+            pooled_shifted->commit();
+            pooled_transaction.seat = nullptr;
         }
         if (ok && terminal_hidden_read)
         {
@@ -61811,8 +61878,11 @@ namespace llaminar2
         if (!packed_cpu_serving_kv_ &&
             ((graph_builder_ && graph_builder_->config().isMoE()) || isPrefixCacheMoEModel()))
             return "routed-expert (MoE) models serve concurrent rows only on the packed KV pool";
-        if (!state_.mtp_kv_caches.empty() || (graph_builder_ && graph_builder_->config().mtp.enabled))
-            return "MTP speculative decoding has no per-slot serving rows yet (use --no-mtp)";
+        // Pooled serving keeps MTP state per seat (both page classes and the
+        // pending hidden rows); ring rows keep none.
+        if (!packed_cpu_serving_kv_ &&
+            (!state_.mtp_kv_caches.empty() || (graph_builder_ && graph_builder_->config().mtp.enabled)))
+            return "MTP speculative decoding has no per-slot ring serving rows (use --no-mtp)";
         if (graph_builder_ && graph_builder_->config().prefix_cache.enabled &&
             graph_builder_->prefixCacheRuntimeStateCapacity() > 0)
             return "prefix caching of model runtime state has no per-slot serving rows yet "
@@ -61947,13 +62017,23 @@ namespace llaminar2
             terminal_rows.push_back(static_cast<int>(row) * width +
                                     static_cast<int>(rows[row].size()) - 1);
         const int row_count = static_cast<int>(rows.size());
-        if (!graph_builder_ || !setComputeAllPositionLogits(true) ||
-            !setComputeRowIndexedAllPositionLogits(true, row_count) ||
-            !graph_builder_->setRowIndexedAllPositionLogitRows(terminal_rows))
+        // With MTP retained, all-position logits also select the grouped
+        // verifier's serial-decode program. A single seat's prompt chunk keeps
+        // the ordinary prefill program instead: its terminal row is the
+        // forward's own last row, the ordinary logits output.
+        const bool mtp_seats = pooledServingMTP() && serving_mtp_state_ != nullptr;
+        serving_logits_terminal_only_ = mtp_seats && single;
+        if (packed && pooledServingMTP() && !mtp_seats)
+            return fail("Pooled MTP serving forward has no bound MTP state");
+        if (!graph_builder_ ||
+            (!serving_logits_terminal_only_ &&
+             (!setComputeAllPositionLogits(true) ||
+              !setComputeRowIndexedAllPositionLogits(true, row_count) ||
+              !graph_builder_->setRowIndexedAllPositionLogitRows(terminal_rows))))
         {
             return fail("Serving rows could not select terminal logits rows");
         }
-        request_batched_prefill_logits_row_count_ = row_count;
+        request_batched_prefill_logits_row_count_ = serving_logits_terminal_only_ ? 0 : row_count;
 
         // The compact RoPE input is a projection of each original owner's
         // cursor in query-row order, not a second publication authority.
@@ -61967,14 +62047,33 @@ namespace llaminar2
             state_.sequence_lengths[row] = position;
         }
         serving_row_slots_ = slots;
-        const bool ok = forwardHostTokenBatchImpl(rows, ForwardExecutionRole::MainInference);
+        bool ok = forwardHostTokenBatchImpl(rows, ForwardExecutionRole::MainInference);
         serving_row_slots_.clear();
         graph_builder_->setRowIndexedAllPositionLogitRows({});
         setComputeRowIndexedAllPositionLogits(false, 0);
         setComputeAllPositionLogits(false);
         request_batched_prefill_logits_row_count_ = 0;
+        if (ok && mtp_seats)
+        {
+            // Append the shifted pairs this forward's tokens complete, per
+            // seat; each seat's rows sit at its own offset of the padded batch.
+            const auto hidden_width = static_cast<std::size_t>(graph_builder_->config().residualWidth());
+            const float *hidden = state_.hidden ? state_.hidden->fp32_data() : nullptr;
+            if (!hidden || state_.hidden->numel() < rows.size() * static_cast<std::size_t>(width) * hidden_width)
+                return fail("Pooled MTP serving forward has no main hidden rows");
+            for (std::size_t row = 0; ok && row < rows.size(); ++row)
+            {
+                const auto &tokens = rows[row];
+                ok = appendServingShiftedAfterMain(slots[row],
+                    std::span<const int32_t>(tokens.data(), tokens.size()),
+                    std::span<const float>(hidden + row * static_cast<std::size_t>(width) * hidden_width,
+                                           tokens.size() * hidden_width));
+            }
+            if (!ok)
+                serving_row_error_ = "Pooled MTP shifted history append failed (see the preceding error)";
+        }
         serving_logits_rows_ = ok ? row_count : 0;
-        if (!ok)
+        if (!ok && serving_row_error_.empty())
             serving_row_error_ = "Serving forward failed in the graph executor (see the preceding error)";
         if (ok && !packed)
             for (std::size_t row = 0; row < rows.size(); ++row)
@@ -61986,6 +62085,8 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
     {
         if (row < 0 || row >= serving_logits_rows_)
             return nullptr;
+        if (serving_logits_terminal_only_)
+            return row == 0 ? logits() : nullptr;
         const float *base = getAllPositionLogits();
         return base ? base + static_cast<size_t>(row) * static_cast<size_t>(state_.vocab_size) : nullptr;
     }
@@ -62200,6 +62301,12 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
         serving_slot_positions_[static_cast<size_t>(slot)] = 0;
         if (cpu_resident_mtp_hidden_)
             cpu_resident_mtp_hidden_->retire(slot);
+        // A retired seat's staged verifier was withdrawn with its pages; its
+        // pending hidden rows never reach the next request.
+        if (serving_verifier_slot_ == slot)
+            serving_verifier_slot_ = -1;
+        if (serving_mtp_state_)
+            serving_mtp_state_->resetSeat(slot);
         return true;
     }
 
@@ -63841,7 +63948,11 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
             LOG_ERROR("[DGO] Cannot declare the MTP workspace family before inference state and weights are initialized");
             return false;
         }
-        if (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0])
+        // On the packed pool the shifted history lives in serving seats that
+        // exist only once a session opens; the family is declared without a
+        // cache owner, exactly as the main-model family is on that route.
+        const bool pooled_shifted_history = packed_cpu_serving_kv_ != nullptr;
+        if (!pooled_shifted_history && (state_.mtp_kv_caches.empty() || !state_.mtp_kv_caches[0]))
         {
             LOG_ERROR("[DGO] Cannot declare the MTP workspace family without its depth-zero KV cache");
             return false;
@@ -63983,7 +64094,7 @@ const float *DeviceGraphOrchestrator::servingRowLogits(int row) const
                 .draft_token_ids = host_tokens.data(),
                 .draft_token_ids_device = condition_tokens,
                 .terminal_hidden = terminal_hidden,
-                .kv_cache = state_.mtp_kv_caches[0].get(),
+                .kv_cache = pooled_shifted_history ? nullptr : state_.mtp_kv_caches[0].get(),
                 .position_ids = host_positions.data(),
                 .position_ids_device = state_.device_id.is_gpu()
                                            ? mtp_sidecar_position_ids_dev_

@@ -14,6 +14,7 @@
 #include "EffectiveUseOrdering.h"
 #include "PagedKVArchive.h"
 #include "kernels/PagedKVSnapshotRef.h"
+#include "kernels/kvcache/PagedKVPageRole.h"
 #include <array>
 #include <limits>
 #include <memory>
@@ -35,6 +36,7 @@ struct CPUFP32PagedKVTableGeometry
      * of the same frame. Independent of lifetime publication count. */
     size_t frame_capacity = 0;
     KVStorageFormat format = KVStorageFormat::FP32; ///< Exact payload codec for all publications in this table.
+    PagedKVPageRole role = PagedKVPageRole::Main;   ///< Page class of every history in this table.
     /** @brief Reject empty, overflowing or unrepresentable metadata geometry before allocation. */
     void validate() const;
 };

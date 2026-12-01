@@ -29,6 +29,8 @@
 #include "execution/serving/ServingBatch.h"
 #include "execution/serving/PooledServingSlotOwner.h"
 #include "execution/serving/ServingContinuationManifest.h"
+#include "execution/serving/ServingMTPExecutor.h"
+#include "execution/mtp/MTPDepthController.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "utils/Sampler.h"
 
@@ -63,6 +65,15 @@ namespace llaminar2
 
         /** @brief Logits (vocab floats) of row @p row's last token after the last forward. */
         virtual const float *servingRowLogits(int row) const = 0;
+
+        /**
+         * @brief MTP rounds of this executor's seats, or null when it serves without MTP.
+         *
+         * When present, every request decodes in speculative rounds (propose,
+         * verify, decide each row as serial decode would, settle) instead of
+         * one token per step.
+         */
+        virtual const ServingMTPBinding *servingMTP() const = 0;
 
         /** @brief Empty slot @p slot (sequence retirement). */
         virtual bool resetServingRow(int slot) = 0;
@@ -234,6 +245,22 @@ namespace llaminar2
     class ServingSession
     {
     public:
+        /** @brief How a request's verifier decides its rows (fixed when the request starts MTP). */
+        enum class MTPLaw : std::uint8_t
+        {
+            Greedy,           ///< Temperature zero: argmax drafts, accept while equal to the serial argmax.
+            SerialEquivalent, ///< Authored seed: every token is the serial keyed sample; a draft is accepted when equal.
+            Rejection,        ///< Unauthored seed: probability-ratio acceptance with residual correction.
+        };
+        /** @brief Per-request MTP state: whether the seed was authored, its law and its own depth learner. */
+        struct MTPRequestState
+        {
+            /// The client authored the seed (recorded at admission, before a zero seed is resolved).
+            bool seed_authored = false;
+            MTPLaw law = MTPLaw::Greedy;
+            /// Engaged on the request's first MTP round.
+            std::optional<MTPDepthController> learner;
+        };
         /** @brief Max prompt tokens one entering request adds per shared step. */
         // R55d (review-sealed geometry): the per-request prefill compute chunk
         // is a TYPED CONFIGURABLE token count (default 64 = page 8 * 8), not a
@@ -362,7 +389,33 @@ namespace llaminar2
             PrefixLookupResult prefix_admission; ///< Immutable identity for the prompt harvest.
             std::vector<int32_t> sampler_decisions; ///< Every committed decision (RNG history).
             Sampler::State sampler_state;           ///< Exact RNG/penalty/DRY state (P4).
+            /// Per-request MTP state: seed authorship from admission, law and learner from the first round.
+            MTPRequestState mtp;
         };
+
+        /** @brief Step-local channels the MTP window writes (ServingMTPWindow.cpp). */
+        struct MTPStepChannels
+        {
+            std::vector<ServingFinishReason> &finish;
+            std::vector<std::string> &finish_error;
+            std::function<ServingBatchEvent &(const Row &)> event_of;
+        };
+        /**
+         * @brief Draft depth of the request's next round, or zero for one plain decode row.
+         *
+         * Zero without an MTP binding, with a forced token pending, or when
+         * the output budget, the context or the pacing grant leaves room for
+         * one decision only. Lazily creates the request's MTP state.
+         */
+        int mtpRoundDepth(Row &row);
+        /**
+         * @brief One MTP round for each listed row, through the pool's step plan.
+         * @param rows Indices into rows_ of requests ready to feed their last token.
+         * @param depths Their mtpRoundDepth() values (positive).
+         * @return False when a shared failure leaves seat state unknown (the session seals).
+         */
+        bool runMTPWindow(const std::vector<std::size_t> &rows, const std::vector<int> &depths,
+                          MTPStepChannels &channels);
 
         /**
          * @brief Fail all resident and queued requests, seal, and return @p events.
@@ -400,9 +453,13 @@ namespace llaminar2
          * only when mayDecide(row) holds.
          * @param logits Vocabulary logits of the row's current position.
          * @param event The row's event of this step; tokens and digests append.
+         * @param law_token A token the request's MTP rejection law decided from
+         *        these logits; it takes the place of the serial draw (with the
+         *        same grant, stop and length effects). A forced token still wins.
          * @return Stop or Length when this decision ends the request, otherwise None.
          */
-        ServingFinishReason decideRow(Row &row, const float *logits, ServingBatchEvent &event);
+        ServingFinishReason decideRow(Row &row, const float *logits, ServingBatchEvent &event,
+                                      std::optional<int32_t> law_token);
 
         IServingRowExecutor &executor_;
         const int context_;

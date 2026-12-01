@@ -92,11 +92,17 @@ public:
      * @param ram_capacity Retained-backing frame cap (0 = retention capacity).
      * @param reuse Whether retired prompts stay reusable; disabled admits
      *        every request fresh and retains nothing.
+     * @param shifted The MTP-shifted history instance when MTP runs on the
+     *        pool (role Shifted, the same seat count), else null. Its seat
+     *        `s` belongs to the request on slot `s`: admission opens both
+     *        seats and every retirement path clears both, together. MTP
+     *        runs with prefix reuse disabled, so no shifted prefix is retained.
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots,
         std::uint64_t trust_domain,
         std::size_t metadata_capacity, std::size_t retention_capacity,
-        std::size_t ram_capacity = 0, PooledPrefixReuse reuse = PooledPrefixReuse::Enabled);
+        std::size_t ram_capacity = 0, PooledPrefixReuse reuse = PooledPrefixReuse::Enabled,
+        PagedKVInstance *shifted = nullptr);
 
     /** @brief Admit one request on @p slot (miss or restored hit); see the
      * file header for the identity policy. @p restored_tokens is the restored
@@ -160,6 +166,9 @@ public:
     /** @return The slot's live binding (nullptr after release). */
     PooledKVBlockForward *bindingFor(int slot) const noexcept;
 
+    /** @return The slot's live MTP-shifted binding; nullptr without MTP or after release. */
+    PooledKVBlockForward *shiftedBindingFor(int slot) const noexcept;
+
     /** @return The owned prefix flow (the one typed retention path). */
     PooledKVPrefixFlow &flow() noexcept { return *flow_; }
     const PooledKVPrefixFlow &flow() const noexcept { return *flow_; }
@@ -179,6 +188,7 @@ public:
 
 private:
     PagedKVInstance &instance_;
+    PagedKVInstance *const shifted_; ///< MTP-shifted history instance; null without pooled MTP.
     const int slots_;
     const int page_tokens_;
     const std::uint64_t trust_domain_;

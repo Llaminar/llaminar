@@ -4974,8 +4974,10 @@ namespace llaminar2
                 const auto node = pooled ? prefix + "kv_append" : prefix + "kv_append_r" + std::to_string(row);
                 graph.addNode(node, ComputeStageFactory::createPooledKVAppend({
                     .device_id = device, .K = buffers.K, .V = buffers.V, .forward = member,
-                    .layer_idx = pooledKVLayer(kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
+                    .layer_idx = pooledKVLayerFor(*member, kv_stage_layer), .live_rows = pooled ? total_tokens : 1,
                     .row_offset = static_cast<int>(row), .kv_rotation = config_.kv_rotation,
+                    // A KV-only predictor graph has no attention reader of the layer.
+                    .completes_layer = mtp_kv_cache_only_graph_active_,
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
                 graph.addDependency(node, dependency);
@@ -5187,6 +5189,21 @@ namespace llaminar2
         if(!forward_input_construction_)
             throw std::logic_error("Model extension requires a complete scoped ForwardInput during graph construction");
         return *forward_input_construction_;
+    }
+
+    int QwenGraphBase::pooledKVLayerFor(const PooledKVBlockForward &member, int stage_layer) const
+    {
+        const int layer = member.role() == PagedKVPageRole::Shifted ? stage_layer : pooledKVLayer(stage_layer);
+        if (layer < 0 || layer >= member.layerCount())
+            throw std::invalid_argument("Pooled " + std::string(toString(member.role())) + " history has no layer " +
+                                        std::to_string(layer));
+        return layer;
+    }
+
+    bool QwenGraphBase::constructsPooledKV() const noexcept
+    {
+        return forward_input_construction_ &&
+               (forward_input_construction_->pooled_kv || forward_input_construction_->pooled_kv_group);
     }
 
     int QwenGraphBase::pooledKVLayer(int stage_layer) const
@@ -5429,7 +5446,7 @@ namespace llaminar2
             if (pooled || pooled_group)
             {
                 attn_params.pooled_forwards = pooled ? std::vector<PooledKVBlockForward *>{pooled} : *pooled_group;
-                attn_params.pooled_layer = pooledKVLayer(kv_stage_layer);
+                attn_params.pooled_layer = pooledKVLayerFor(*attn_params.pooled_forwards.front(), kv_stage_layer);
                 // Staged layer data is the only attention source, including
                 // the first prompt chunk; never read transient K/V projections.
                 attn_params.K = nullptr;

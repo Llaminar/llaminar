@@ -279,6 +279,12 @@ public:
         return packed_cpu_serving_kv_;
     }
 
+    /** @return Exact MTP-shifted packed geometry priced beside the main pool, or null without pooled MTP. */
+    [[nodiscard]] std::shared_ptr<const PagedKVInstancePlan> packedCPUServingShiftedKV() const noexcept
+    {
+        return packed_cpu_serving_shifted_kv_;
+    }
+
     /** @return Complete topology footprint from the canonical aggregate. */
     [[nodiscard]] size_t total_bytes() const
     {
@@ -330,6 +336,7 @@ private:
 
     std::shared_ptr<const PhysicalMemoryPlan> physical_plan_;
     std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_kv_;
+    std::shared_ptr<const PagedKVInstancePlan> packed_cpu_serving_shifted_kv_;
 };
 
 } // namespace llaminar2

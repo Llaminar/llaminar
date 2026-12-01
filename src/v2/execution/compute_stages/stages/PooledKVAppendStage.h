@@ -29,6 +29,12 @@ public:
         int live_rows = 1;  ///< Live token rows belonging to this request.
         int row_offset = 0; ///< First token row of this request in the projection.
         const ActivationRotation *kv_rotation = nullptr; ///< Original graph Q16_1 basis retained by its runner.
+        /**
+         * The graph has no attention reader of this layer (a KV-only MTP
+         * predictor row): the append completes the layer itself so the
+         * transaction can commit.
+         */
+        bool completes_layer = false;
     };
 
     /** @brief Bind a packed block append node. */

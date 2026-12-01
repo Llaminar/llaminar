@@ -971,6 +971,8 @@ public:
             logits_[r * kVocab + 3] = 1.0f;
         return true;
     }
+    /** @brief No MTP: these scripted rows decode one token per step. */
+    const ServingMTPBinding *servingMTP() const override { return nullptr; }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }
     bool resetServingRow(int) override { return true; }
     int restoreServingRowPrefix(int, const std::vector<int32_t> &, PrefixLookupResult &admission) override
@@ -1244,6 +1246,8 @@ public:
             logits_[r * kVocab + 3] = 1.0f;
         return true;
     }
+    /** @brief No MTP: these scripted rows decode one token per step. */
+    const ServingMTPBinding *servingMTP() const override { return nullptr; }
     const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }
     bool resetServingRow(int) override { return true; }
     int restoreServingRowPrefix(int, const std::vector<int32_t> &, PrefixLookupResult &admission) override

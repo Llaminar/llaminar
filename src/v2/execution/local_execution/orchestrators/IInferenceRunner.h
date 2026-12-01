@@ -1285,6 +1285,7 @@ namespace llaminar2
      * Implemented by DeviceGraphOrchestrator for transformer model inference.
      */
     class PooledKVBlockForward;
+    class IServingMTPExecutor;
     class IInferenceRunner
     {
     public:
@@ -3386,6 +3387,13 @@ namespace llaminar2
             (void)kv_heads; (void)head_dim; (void)layers;
             return false;
         }
+
+        /**
+         * @brief Seat-addressed MTP rounds of the pooled serving route.
+         * @return The runner's MTP executor when MTP runs on its packed pool,
+         *         otherwise null (serving then runs without speculation).
+         */
+        virtual IServingMTPExecutor *servingMTPExecutor() { return nullptr; }
 
         /**
          * @brief Get padded sequence length for current batch

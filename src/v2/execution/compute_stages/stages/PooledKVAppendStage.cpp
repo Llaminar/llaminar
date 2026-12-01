@@ -41,8 +41,15 @@ bool PooledKVAppendStage::execute(IDeviceContext *)
         LOG_ERROR("[PooledKVAppendStage] Live row interval exceeds the original FP32 projection storage");
         return false;
     }
-    owner->writeLayer(PhysicalPagePool::FrameLayer{static_cast<std::size_t>(params_.layer_idx)},
-        {keys + first * width, rows * width}, {values + first * width, rows * width}, params_.kv_rotation);
+    const PhysicalPagePool::FrameLayer layer{static_cast<std::size_t>(params_.layer_idx)};
+    owner->writeLayer(layer, {keys + first * width, rows * width}, {values + first * width, rows * width},
+        params_.kv_rotation);
+    // Without an attention reader the written layer is complete as is.
+    if (params_.completes_layer && !owner->consumeLayer(layer, [](const CPUNativePagedKVView &) { return true; }))
+    {
+        LOG_ERROR("[PooledKVAppendStage] KV-only pooled layer could not complete");
+        return false;
+    }
     return true;
 }
 
