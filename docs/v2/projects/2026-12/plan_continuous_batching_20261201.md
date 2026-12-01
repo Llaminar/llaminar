@@ -454,6 +454,7 @@ Added by this PR as a transition:
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in `DeviceGraphOrchestrator.cpp`, `QwenGraphBase.cpp`, `AttentionComputeStage.cpp`, `OrchestrationRunner.cpp` | Case 1 against the rest | 8 |
 | 33 virtuals added to `IInferenceRunner` and `IOrchestrationRunner`, only one of them pure, so that old implementers compile unchanged | Old implementers | 8 |
 | `PagedKVTierConfig` and the ten `--paged-kv-*` flags of §3 | Parser, planner, HTTP handler | 1 |
+| Default-bodied hooks of `IServingRowExecutor` (`pooledConfigured`, `pooledAdmit`, `pooledDemote`, `servingRowError`, `exportSlotKV`, `importSlotKV`, `resumedSlotKVLength`) and `IServingTraceRecorder` (`suspended`, `restored`); the four completion-plan hooks are already pure | Executors written before the pool hooks | 2, made pure as items 3 and 6 touch them |
 
 Added by this PR and used by no production code:
 
