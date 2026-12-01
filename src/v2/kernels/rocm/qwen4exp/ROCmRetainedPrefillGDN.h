@@ -109,6 +109,8 @@ namespace llaminar2::rocm::retained_prefill_gdn
         int n_v_heads = 0;                          ///< Local value heads (e.g. 12 on TP4).
         int global_v_offset = 0;                    ///< Global head offset for modular Q/K mapping (0 on packed TP).
         bool use_qk_l2norm = true;
+        ///< Internal optimization: skip unread attn_output FP32 HBM stores when fused WY 6c+6d writes gdn_out_q8 directly.
+        bool skip_attn_output_store = false;
 
         // Phase 7: GDN ssm_out projection
         PrefillProjectionOperand ssm_out{};         ///< [H, N_z] NativeQuantised (all 18 codebooks).

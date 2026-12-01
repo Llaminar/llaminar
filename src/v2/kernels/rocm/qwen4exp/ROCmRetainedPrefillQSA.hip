@@ -233,10 +233,18 @@ namespace
     {
         struct
         {
-            float sums0[kThreads];         // 1,024 B (parallel Wave0+Wave1 0-ULP reduction!)
-            float sums1[kThreads];         // 1,024 B
-            float inj[8][8];               //   256 B (disjoint from sums -> zero union barrier!)
-        } norm_red; // 2,304 B (<< 21,504 B; both rows stay in 24 VGPRs -> ZERO sV LDS traffic!)
+            union {
+                struct {
+                    float sums0[kThreads];         // 1,024 B (parallel Wave0+Wave1 0-ULP reduction!)
+                    float sums1[kThreads];         // 1,024 B
+                    float inj[8][8];               //   256 B (disjoint from sums -> zero union barrier!)
+                };
+                struct {
+                    float sums2w[2][2][128];       // 2,048 B (double-buffered 2-wave-per-row 0-ULP reduction!)
+                    float inj2w[2][2][4][8];       //   512 B (double-buffered 0-ULP 8-subgroup inj reduction!)
+                };
+            };
+        } norm_red; // 2,304 B (<< 21,504 B; both rows stay in VGPRs -> ZERO sV LDS traffic!)
         struct
         {
             struct {
@@ -591,6 +599,195 @@ namespace
         const int total_tasks = live_rows * 4;
         const bool fast_2row = (H <= 3072 && (H % 64) == 0 && live_rows >= 2);
         const bool fast_reg = (H <= 3072 && (H % 64) == 0);
+
+#if defined(__GFX9__)
+        if constexpr (SkipNormStore && !ShortChunk)
+        {
+            if (H == 2560 && live_rows >= 2)
+            {
+                const unsigned half = lane >> 7;
+                const unsigned l128 = lane & 127u;
+                const int row_pairs = (live_rows + 1) >> 1;
+                const int pair_tasks = row_pairs * 4;
+                const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
+                constexpr bool kUseNtRes = !ShortChunk;
+                const bool has_prev = __builtin_amdgcn_readfirstlane(inv.has_previous_write ? 1 : 0) != 0;
+
+                int iter = 0;
+                #pragma unroll 1
+                for (int ptask = static_cast<int>(blockIdx.x); ptask < pair_tasks; ptask += static_cast<int>(gridDim.x), ++iter)
+                {
+                    const int db = iter & 1;
+                    const unsigned branch = static_cast<unsigned>(ptask & 3);
+                    const int row = (ptask >> 2) * 2 + static_cast<int>(half);
+                    const bool valid = (row < live_rows);
+                    const int t0 = row * 4 + static_cast<int>(branch);
+                    const std::size_t b0 = static_cast<std::size_t>(t0) * uH;
+
+                    float4 c[5];
+                    float p_even = 0.0f, p_odd = 0.0f;
+                    if (valid)
+                    {
+                        const auto *res0 = reinterpret_cast<const float4 *>(
+                            (has_prev ? inv.prev_write_residual : inv.trunk_out) + b0);
+                        if (has_prev)
+                        {
+                            const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]);
+                            const auto *blk0 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
+                            auto *out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
+                            #pragma unroll
+                            for (unsigned k = 0u; k < 5u; ++k)
+                            {
+                                const unsigned idx = k * 128u + l128;
+                                float4 v0;
+                                if constexpr (kUseNtRes)
+                                {
+                                    const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(res0 + idx));
+                                    v0 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                                }
+                                else
+                                {
+                                    v0 = res0[idx];
+                                }
+                                const float4 bv = blk0[idx];
+                                v0 = make_float4(
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
+                                __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, out0 + idx);
+                                c[k] = v0;
+                                if ((k & 1u) == 0u)
+                                {
+                                    p_even = fmaf(v0.x, v0.x, p_even); p_even = fmaf(v0.y, v0.y, p_even);
+                                    p_even = fmaf(v0.z, v0.z, p_even); p_even = fmaf(v0.w, v0.w, p_even);
+                                }
+                                else
+                                {
+                                    p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
+                                    p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            #pragma unroll
+                            for (unsigned k = 0u; k < 5u; ++k)
+                            {
+                                const unsigned idx = k * 128u + l128;
+                                float4 v0;
+                                if constexpr (kUseNtRes)
+                                {
+                                    const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(res0 + idx));
+                                    v0 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                                }
+                                else
+                                {
+                                    v0 = res0[idx];
+                                }
+                                c[k] = v0;
+                                if ((k & 1u) == 0u)
+                                {
+                                    p_even = fmaf(v0.x, v0.x, p_even); p_even = fmaf(v0.y, v0.y, p_even);
+                                    p_even = fmaf(v0.z, v0.z, p_even); p_even = fmaf(v0.w, v0.w, p_even);
+                                }
+                                else
+                                {
+                                    p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
+                                    p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
+                                }
+                            }
+                        }
+                    }
+                    smem.norm_red.sums2w[db][half][l128] = __fadd_rn(p_even, p_odd);
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                    if (l128 < 64u && valid)
+                    {
+                        float sum = __fadd_rn(smem.norm_red.sums2w[db][half][l128], smem.norm_red.sums2w[db][half][l128 + 64u]);
+                        #pragma unroll
+                        for (unsigned stride = 32u; stride > 0u; stride >>= 1)
+                        {
+                            const float partner = __shfl_down(sum, static_cast<int>(stride), 64);
+                            if (l128 < stride) sum = __fadd_rn(sum, partner);
+                        }
+                        if (l128 == 0u) smem.norm_red.sums2w[db][half][0] = sum;
+                    }
+                    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                    const float ir = valid
+                        ? qwen4exp::branch_norm_native::normalizationInverse(smem.norm_red.sums2w[db][half][0], H, inv.hc_eps)
+                        : 0.0f;
+                    if (valid && l128 == 0u) inv_rms_out[t0] = ir;
+
+                    float ae0 = 0.0f, ae1 = 0.0f, ae2 = 0.0f, ae3 = 0.0f;
+                    float ao0 = 0.0f, ao1 = 0.0f, ao2 = 0.0f, ao3 = 0.0f;
+                    const unsigned elane = static_cast<unsigned>(freshTid());
+                    const unsigned ehalf = elane >> 7;
+                    const unsigned el128 = elane & 127u;
+                    if (valid)
+                    {
+                        const auto *gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
+                        auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
+                        float *sc0 = norm_scales + (b0 >> 5);
+                        const auto *w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
+                        #pragma unroll
+                        for (unsigned k = 0u; k < 5u; ++k)
+                        {
+                            const unsigned idx = k * 128u + el128;
+                            const float4 g = gain4[idx];
+                            const float4 q0 = c[k];
+                            const float4 n0 = make_float4(
+                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g.x),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g.y),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g.z),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g.w));
+                            quantizeFloat4Group8(n0, code0 + k * 128u, sc0 + k * 16u, el128, el128 >> 3);
+                            if (do_inj_fp32)
+                            {
+                                const float4 w0 = (w_b + 0u * vh4)[idx];
+                                const float4 w1 = (w_b + 1u * vh4)[idx];
+                                const float4 w2 = (w_b + 2u * vh4)[idx];
+                                const float4 w3 = (w_b + 3u * vh4)[idx];
+                                if ((k & 1u) == 0u)
+                                {
+                                    ae0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, ae0))));
+                                    ae1 = fmaf(n0.x, w1.x, fmaf(n0.y, w1.y, fmaf(n0.z, w1.z, fmaf(n0.w, w1.w, ae1))));
+                                    ae2 = fmaf(n0.x, w2.x, fmaf(n0.y, w2.y, fmaf(n0.z, w2.z, fmaf(n0.w, w2.w, ae2))));
+                                    ae3 = fmaf(n0.x, w3.x, fmaf(n0.y, w3.y, fmaf(n0.z, w3.z, fmaf(n0.w, w3.w, ae3))));
+                                }
+                                else
+                                {
+                                    ao0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, ao0))));
+                                    ao1 = fmaf(n0.x, w1.x, fmaf(n0.y, w1.y, fmaf(n0.z, w1.z, fmaf(n0.w, w1.w, ao1))));
+                                    ao2 = fmaf(n0.x, w2.x, fmaf(n0.y, w2.y, fmaf(n0.z, w2.z, fmaf(n0.w, w2.w, ao2))));
+                                    ao3 = fmaf(n0.x, w3.x, fmaf(n0.y, w3.y, fmaf(n0.z, w3.z, fmaf(n0.w, w3.w, ao3))));
+                                }
+                            }
+                        }
+                    }
+                    if (do_inj_fp32)
+                    {
+                        const unsigned sg = el128 >> 5;
+                        auto redSg = [&](float v, int j, unsigned sg_off) __attribute__((always_inline)) {
+                            v += fastXorF32<16>(v); v += fastXorF32<8>(v);
+                            v += fastXorF32<4>(v);  v += fastXorF32<2>(v); v += fastXorF32<1>(v);
+                            if ((el128 & 31u) == 0u) smem.norm_red.inj2w[db][ehalf][j][sg + sg_off] = v;
+                        };
+                        redSg(ae0, 0, 0u); redSg(ae1, 1, 0u); redSg(ae2, 2, 0u); redSg(ae3, 3, 0u);
+                        redSg(ao0, 0, 4u); redSg(ao1, 1, 4u); redSg(ao2, 2, 4u); redSg(ao3, 3, 4u);
+                        __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                        if (valid && el128 < 4u)
+                        {
+                            float t = 0.0f;
+                            #pragma unroll
+                            for (int s = 0; s < 8; ++s) t += smem.norm_red.inj2w[db][ehalf][el128][s];
+                            inj_partials[static_cast<std::size_t>(t0) * 4u + el128] = t;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+#endif
 
         if (fast_2row)
         {

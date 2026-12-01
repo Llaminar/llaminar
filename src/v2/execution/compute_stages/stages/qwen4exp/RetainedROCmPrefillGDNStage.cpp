@@ -433,6 +433,9 @@ namespace
             inv.n_v_heads = decl_.rec.n_heads;
             inv.global_v_offset = decl_.rec.global_v_head_offset;
             inv.use_qk_l2norm = decl_.rec.use_qk_l2norm;
+            // rec.output (attn_output) is strictly internal to this lowered GDN megakernel region:
+            // fuse WY output + GatedRMSNorm + SingleQ8 in-register and skip 340 MB of unread attn_output HBM traffic.
+            inv.skip_attn_output_store = true;
 
             require(exportOperand(eng_out_, decl_.hidden, decl_.gdn_proj.n_z, false, inv.ssm_out),
                 "RetainedROCmPrefillGDN unsupported GDN ssm_out weight encoding");
@@ -514,6 +517,7 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(inv.w_qkv.quantised.payload));
                 mix(reinterpret_cast<std::uintptr_t>(inv.w_z.quantised.payload));
                 mix(reinterpret_cast<std::uintptr_t>(inv.ssm_out.quantised.payload));
+                mix(inv.skip_attn_output_store ? 1ull : 0ull);
                 for (const auto &in : inputs_) mix(reinterpret_cast<std::uintptr_t>(in.tensor->gpu_data_ptr()));
                 for (const auto &out : outputs_) mix(reinterpret_cast<std::uintptr_t>(out.tensor->gpu_data_ptr()));
             }
