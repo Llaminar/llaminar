@@ -50,5 +50,6 @@ the last commit that has them.
 | 32 | 2026-12-01 | `--batch-size` and `--mtp-max-request-batch` are removed at cutover, without aliases. `--parallel` is the number of concurrent requests for every front end. | Operator to the reviewer | §13; plan step 7 |
 | 33 | 2026-12-01 | The RAM budget default adapts when no value is given: the CPU pool grows to what one full-context request needs and shrinks to what the machine can admit, and startup reports the size. An explicit value stays exact or refused. Startup refuses when not even one full-context request fits. | Operator to the reviewer | §4.2. Refines line 17. |
 | 34 | 2026-12-01 | The exchanges between host and GPU in design §10.1 (admission, cancellation, window grant, one result per output window) are within the host-boundary rule of `AGENTS.md` as it stands; no rule change is needed to proceed. One clarifying sentence goes into `AGENTS.md` and the architecture instruction together with the GPU serving code. | Operator to the reviewer | §10.1; plan step 5.1. Settles lines 1 and 2. |
+| 35 | 2026-12-01 | The KV of a generated answer may back a later request's prefix only where it is proved, per backend and codec, that generation and a prompt pass write identical bytes. Otherwise prefix entries cover the prompt only, as on develop. Not required for the merge. | Operator to the reviewer | §7.2; plan step 9 |
 
-Points the operator has not decided are in the design, §17.
+Points that are still open, if any, are in the design, §17.

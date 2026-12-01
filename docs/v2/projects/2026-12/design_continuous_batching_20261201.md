@@ -563,7 +563,13 @@ domain.
   is cached in full needs no forward pass before the first sample. `off` saves
   that storage, one logits row per cached prompt end.
 
-Whether pages written during decode may back a later request's prefix is open.
+A prefix entry covers the prompt, as on develop. The KV a request wrote while
+generating its answer may also back a later request's prefix, so that the next
+turn of a conversation hits the previous answer, but only where it is proved
+that generation and a prompt pass write identical bytes for those tokens. The
+proof is per backend and codec, by a test. Without it the answer is computed
+again, and a hit still gives the same result as no cache. Answer reuse is not
+required for the merge.
 
 ### 7.3 What the client can ask for
 
@@ -1146,12 +1152,8 @@ hardware and context. No advantage over another engine is assumed.
 
 ## 17. Open decisions
 
-For the operator:
-
-- **Decode-written pages as a prefix (§7.2).** Reusing the KV a request wrote
-  while generating gives multi-turn conversations a hit on the previous
-  answer. It is exact only if decode and prefill produce the same bytes at
-  that boundary. Recommended: allow it per case once that is proved.
+No design decision is open with the operator. Add new ones here as they come
+up, and move them to the decision log when they are settled.
 
 Resolved by the writer while writing, to be confirmed:
 

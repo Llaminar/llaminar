@@ -320,6 +320,12 @@ Two items from the previous plan carry over:
   gives the same bytes whatever the chunking. That has to be verified for
   every producer.
 
+Optional and not a merge gate: reuse of a generated answer's KV as a prefix
+(design §7.2). A backend and codec gets it once a test shows that generation
+and a prompt pass write identical KV. At the pin the pool truncates to the
+prompt before it retains a prefix (`PooledServingSlotOwner.cpp`), and develop
+harvests prefixes only during prefill. [source]
+
 After the merge, and not as a gate for it: the production evaluation that may
 change the `auto` KV codec per platform (design §6.2). It measures each
 candidate codec with Release builds and real models on every CPU ISA, CUDA and
