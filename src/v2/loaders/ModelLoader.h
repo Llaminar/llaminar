@@ -32,6 +32,7 @@
 #include "../backends/DeviceId.h"
 #include "../execution/config/RuntimeConfig.h" // for WeightPrecision
 #include "../tensors/TensorFactory.h"          // for owned_factory_
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <map>
@@ -39,6 +40,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llaminar2
@@ -196,6 +198,7 @@ namespace llaminar2
 
         std::map<std::string, GGUFValue> metadata;
         std::vector<GGUFTensorInfo> tensors;
+        std::unordered_map<std::string, size_t> tensor_index;
 
         uint64_t data_offset = 0; // Byte offset to tensor data region
 
@@ -206,6 +209,7 @@ namespace llaminar2
         std::vector<uint64_t> split_data_offsets; // Data offset for each split
 
         // Helper methods
+        void rebuildTensorIndex();
         bool hasMetadata(const std::string &key) const;
         GGUFTensorInfo *findTensor(const std::string &name);
         const GGUFTensorInfo *findTensor(const std::string &name) const;
@@ -676,7 +680,7 @@ namespace llaminar2
 
         // Source binding is a metadata-only startup transaction. Both loaders share factory_.
         mutable std::mutex source_mutex_;
-        bool tensor_sources_sealed_ = false;
+        std::atomic<bool> tensor_sources_sealed_{false};
         SharedPredictorMaterialization predictor_materialization_ = SharedPredictorMaterialization::Inactive;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
@@ -686,8 +690,12 @@ namespace llaminar2
         std::string file_path_;
         std::ifstream file_stream_;
         std::vector<std::ifstream> split_streams_; // Additional file streams for multi-part GGUF
+        std::vector<int> read_fds_;                // Lock-free POSIX pread() descriptors per split (0 = main file)
         GGUFModel model_;
         mutable std::mutex file_mutex_; // Protects file_stream_ and split_streams_ for thread-safety
+
+        /** @brief Close all owned POSIX read descriptors without throwing. */
+        void closeReadFds() noexcept;
 
         // mmap state (when use_mmap_ is true)
         bool use_mmap_ = true;

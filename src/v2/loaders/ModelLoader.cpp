@@ -27,17 +27,65 @@
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace llaminar2
 {
     namespace
     {
+        /** Bounded per-thread batch buffer for strided K-slice pread() calls. */
+        constexpr size_t kStridedPreadScratchBytes = 256u * 1024u;
+
+#if !defined(_WIN32)
+        int openReadOnlyDescriptor(const std::string &path)
+        {
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+            {
+                throw std::runtime_error(
+                    "[ModelLoader] Failed to open read descriptor for '" + path +
+                    "' errno=" + std::to_string(errno));
+            }
+#ifdef POSIX_FADV_SEQUENTIAL
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+            return fd;
+        }
+
+        void preadExact(int fd, std::byte *out, size_t bytes, uint64_t offset, const std::string &name)
+        {
+            size_t completed = 0;
+            while (completed < bytes)
+            {
+                ssize_t got = -1;
+                do
+                {
+                    got = ::pread(
+                        fd,
+                        out + completed,
+                        bytes - completed,
+                        static_cast<off_t>(offset + completed));
+                } while (got < 0 && errno == EINTR);
+                if (got <= 0)
+                {
+                    throw std::runtime_error(
+                        "Short/error buffered pread of original native weight source: " + name);
+                }
+                completed += static_cast<size_t>(got);
+            }
+        }
+#endif
+
         /** Minimum selected payload that repays one OpenMP team launch. */
         constexpr size_t kParallelExpertSelectionCopyBytes =
             8u * 1024u * 1024u;
@@ -533,6 +581,16 @@ namespace llaminar2
     // GGUF MODEL HELPERS
     // =============================================================================
 
+    void GGUFModel::rebuildTensorIndex()
+    {
+        tensor_index.clear();
+        tensor_index.reserve(tensors.size());
+        for (size_t i = 0; i < tensors.size(); ++i)
+        {
+            tensor_index.emplace(tensors[i].name, i);
+        }
+    }
+
     bool GGUFModel::hasMetadata(const std::string &key) const
     {
         return metadata.find(key) != metadata.end();
@@ -540,6 +598,16 @@ namespace llaminar2
 
     GGUFTensorInfo *GGUFModel::findTensor(const std::string &name)
     {
+        if (tensor_index.size() == tensors.size())
+        {
+            const auto it = tensor_index.find(name);
+            if (it != tensor_index.end() && it->second < tensors.size() &&
+                tensors[it->second].name == name)
+            {
+                return &tensors[it->second];
+            }
+            return nullptr;
+        }
         for (auto &t : tensors)
         {
             if (t.name == name)
@@ -550,6 +618,16 @@ namespace llaminar2
 
     const GGUFTensorInfo *GGUFModel::findTensor(const std::string &name) const
     {
+        if (tensor_index.size() == tensors.size())
+        {
+            const auto it = tensor_index.find(name);
+            if (it != tensor_index.end() && it->second < tensors.size() &&
+                tensors[it->second].name == name)
+            {
+                return &tensors[it->second];
+            }
+            return nullptr;
+        }
         for (const auto &t : tensors)
         {
             if (t.name == name)
@@ -578,12 +656,27 @@ namespace llaminar2
         }
     }
 
-    ModelLoader::~ModelLoader() = default;
+    ModelLoader::~ModelLoader()
+    {
+        closeReadFds();
+    }
+
+    void ModelLoader::closeReadFds() noexcept
+    {
+#if !defined(_WIN32)
+        for (const int fd : read_fds_)
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+#endif
+        read_fds_.clear();
+    }
 
     void ModelLoader::bindSharedPredictor(const SharedPredictorGGUFSource &source, SharedPredictorMaterialization materialization)
     {
         std::lock_guard lock(source_mutex_);
-        if (!loaded_ || predictor_loader_ || tensor_sources_sealed_)
+        if (!loaded_ || predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
@@ -603,13 +696,16 @@ namespace llaminar2
     void ModelLoader::sealTensorSources()
     {
         std::lock_guard lock(source_mutex_);
-        tensor_sources_sealed_ = true;
+        tensor_sources_sealed_.store(true, std::memory_order_release);
     }
 
     ModelLoader *ModelLoader::sealAndSelectTensorSource(const std::string &name)
     {
-        std::lock_guard lock(source_mutex_);
-        tensor_sources_sealed_ = true;
+        if (!tensor_sources_sealed_.load(std::memory_order_acquire))
+        {
+            std::lock_guard lock(source_mutex_);
+            tensor_sources_sealed_.store(true, std::memory_order_release);
+        }
         if (predictor_loader_ && predictor_loader_->hasTensor(name))
         {
             if (predictor_materialization_ != SharedPredictorMaterialization::Active)
@@ -656,9 +752,11 @@ namespace llaminar2
     bool ModelLoader::loadModel(const std::string &file_path)
     {
         std::lock_guard lock(source_mutex_);
-        if (predictor_loader_ || tensor_sources_sealed_)
+        if (predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
             throw std::logic_error("Cannot replace model source after predictor binding or tensor materialization");
         // Close any existing file
+        closeReadFds();
+        model_.tensor_index.clear();
         if (file_stream_.is_open())
         {
             file_stream_.close();
@@ -670,6 +768,9 @@ namespace llaminar2
         {
             throw std::runtime_error("[ModelLoader] Failed to open GGUF file: " + file_path);
         }
+#if !defined(_WIN32)
+        read_fds_.assign(1u, openReadOnlyDescriptor(file_path));
+#endif
 
         file_path_ = file_path;
 
@@ -730,6 +831,7 @@ namespace llaminar2
                 throw std::runtime_error("[ModelLoader] Failed to load split files for multi-part GGUF: " + file_path);
             }
         }
+        model_.rebuildTensorIndex();
 
         LOG_DEBUG("[ModelLoader] Loaded " << file_path);
         LOG_DEBUG("  Architecture: " << model_.architecture);
@@ -1989,30 +2091,69 @@ namespace llaminar2
             column_offset > std::numeric_limits<size_t>::max() - outer_offset - row_offset)
             throw std::overflow_error("Native source window offset overflows");
         const size_t source_offset = outer_offset + row_offset + column_offset;
-        // The original filebuf coalesces strided source gaps. Full-K windows are
-        // a single read; narrow K windows never issue a pread/seek for each row.
-        std::lock_guard<std::mutex> lock(file_mutex_);
-        auto *stream = &file_stream_;
         uint64_t base = model_.data_offset;
+        uint16_t split_idx = 0;
         if (model_.split_count > 1) {
             if (info->split_idx >= model_.split_count)
                 throw std::invalid_argument("Native source window has a foreign split index");
             base = model_.split_data_offsets[info->split_idx];
-            if (info->split_idx) stream = &split_streams_[info->split_idx - 1];
+            split_idx = info->split_idx;
         }
         if (info->offset > std::numeric_limits<uint64_t>::max() - base ||
             source_offset > std::numeric_limits<uint64_t>::max() - base - info->offset ||
             base + info->offset + source_offset > uint64_t(std::numeric_limits<std::streamoff>::max()))
             throw std::overflow_error("Native source file offset exceeds stream extent");
+        const uint64_t file_offset = base + info->offset + source_offset;
+        const size_t gap = row_bytes - window.native_row_bytes;
+#if !defined(_WIN32)
+        // Lock-free POSIX pread() lets every GPU staging lane read concurrently
+        // without contending on file_mutex_, without faulting mmap_region_ pages,
+        // and without paying libstdc++ 8 KiB filebuf seekg/ignore syscall storms.
+        if (split_idx >= read_fds_.size() || read_fds_[split_idx] < 0)
+            throw std::runtime_error("Native source window has no open read descriptor: " + name);
+        const int fd = read_fds_[split_idx];
+        if (!gap || window.rows <= 1u) {
+            preadExact(fd, destination.data(), destination.size(), file_offset, name);
+        } else if (row_bytes <= kStridedPreadScratchBytes) {
+            // Bounded per-thread scratch batches consecutive strided rows into
+            // one contiguous pread(), then extracts exact K-slice columns in L2.
+            thread_local std::unique_ptr<std::byte[]> strided_scratch;
+            if (!strided_scratch)
+                strided_scratch = std::make_unique<std::byte[]>(kStridedPreadScratchBytes);
+            const size_t batch_rows = std::min(window.rows, kStridedPreadScratchBytes / row_bytes);
+            const size_t copy_bytes = window.native_row_bytes;
+            for (size_t row = 0; row < window.rows; row += batch_rows) {
+                const size_t n = std::min(batch_rows, window.rows - row);
+                const size_t span_bytes = (n - 1u) * row_bytes + copy_bytes;
+                preadExact(fd, strided_scratch.get(), span_bytes,
+                    file_offset + static_cast<uint64_t>(row) * row_bytes, name);
+                std::byte *dst = destination.data() + row * copy_bytes;
+                const std::byte *src = strided_scratch.get();
+                for (size_t i = 0; i < n; ++i) {
+                    std::memcpy(dst, src, copy_bytes);
+                    dst += copy_bytes;
+                    src += row_bytes;
+                }
+            }
+        } else {
+            const size_t copy_bytes = window.native_row_bytes;
+            for (size_t row = 0; row < window.rows; ++row) {
+                preadExact(fd, destination.data() + row * copy_bytes, copy_bytes,
+                    file_offset + static_cast<uint64_t>(row) * row_bytes, name);
+            }
+        }
+#else
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        auto *stream = &file_stream_;
+        if (split_idx) stream = &split_streams_[split_idx - 1];
         stream->clear();
-        stream->seekg(std::streamoff(base + info->offset + source_offset), std::ios::beg);
+        stream->seekg(std::streamoff(file_offset), std::ios::beg);
         if (!*stream) throw std::runtime_error("Cannot seek original native weight source: " + name);
         const auto read = [&](std::byte *out, size_t bytes) {
             if (bytes > size_t(std::numeric_limits<std::streamsize>::max()) ||
                 !stream->read(reinterpret_cast<char *>(out), std::streamsize(bytes)))
                 throw std::runtime_error("Short/error buffered read of original native weight source: " + name);
         };
-        const size_t gap = row_bytes - window.native_row_bytes;
         if (!gap) read(destination.data(), destination.size());
         else {
             if (gap > size_t(std::numeric_limits<std::streamsize>::max()))
@@ -2026,6 +2167,7 @@ namespace llaminar2
                 }
             }
         }
+#endif
     }
 
     /** @copydoc ModelLoader::loadTensorExpertSelectionImpl */
@@ -3442,6 +3584,9 @@ namespace llaminar2
 
         // Load additional split files (1 to split_count-1)
         split_streams_.resize(model_.split_count - 1);
+#if !defined(_WIN32)
+        read_fds_.resize(model_.split_count, -1);
+#endif
 
         for (uint16_t idx = 1; idx < model_.split_count; ++idx)
         {
@@ -3456,6 +3601,9 @@ namespace llaminar2
             {
                 throw std::runtime_error("[ModelLoader] Failed to open split file: " + split_path);
             }
+#if !defined(_WIN32)
+            read_fds_[idx] = openReadOnlyDescriptor(split_path);
+#endif
 
             // Parse split header to get tensor info
             std::ifstream &stream = split_streams_[idx - 1];

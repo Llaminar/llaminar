@@ -184,5 +184,75 @@ TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
     EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
 }
+
+/** @test Parallel RAM materialization (>32 MiB) preserves exact bytes across worker chunks and NUMA placement. */
+TEST(ImmutableRowTableNUMA, ParallelLargeRAMTablePreservesEveryByteAcrossWorkers)
+{
+    constexpr size_t kRowBytes = 4096u;
+    constexpr size_t kRows = 12288u; // 48 MiB -> spans 3 x 16 MiB parallel pread chunks
+    constexpr size_t kTotalBytes = kRows * kRowBytes;
+    char pattern[] = "/tmp/llaminar-ram-parallel-XXXXXX";
+    const int fd = ::mkstemp(pattern);
+    ASSERT_GE(fd, 0);
+    const std::string path = pattern;
+    struct UnlinkGuard
+    {
+        std::string p;
+        ~UnlinkGuard() { ::unlink(p.c_str()); }
+    } unlink_guard{path};
+
+    // Write distinct deterministic header/tail words at every row across all chunks.
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(kTotalBytes)), 0);
+    const std::array<size_t, 8> probe_rows = {0u, 1u, 4095u, 4096u, 8191u, 8192u, 10000u, kRows - 1u};
+    for (const size_t row : probe_rows)
+    {
+        std::array<uint32_t, 1024> buf{};
+        for (size_t i = 0; i < buf.size(); ++i)
+            buf[i] = static_cast<uint32_t>((row + 1u) * 2654435761u ^ (i * 40503u));
+        const ssize_t written = ::pwrite(fd, buf.data(), kRowBytes, static_cast<off_t>(row * kRowBytes));
+        ASSERT_EQ(written, static_cast<ssize_t>(kRowBytes));
+    }
+    ::close(fd);
+
+    const ImmutableRowTableSource source{
+        .path = path,
+        .tensor_name = "fixture.parallel_ple.weight",
+        .rows = kRows,
+        .row_elements = 1024u,
+        .format = GGUFTensorType::F32};
+    const DeviceId device = DeviceId::cpu();
+    auto memory = authority(source, device);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM, 4096, 1);
+
+    auto &numa = NUMAAllocator::instance();
+    const int cpu = ::sched_getcpu();
+    ASSERT_GE(cpu, 0);
+    const int target = ::numa_node_of_cpu(cpu);
+    void *probe = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(probe, MAP_FAILED);
+    const bool capable = numa.prepareExternalReceiveRangeOnNode(probe, 4096, target);
+    ::munmap(probe, 4096);
+    const auto host_placement = capable
+        ? ImmutableRowTableHostPlacement::onNode(target)
+        : ImmutableRowTableHostPlacement::taskPolicy();
+
+    ImmutableRowTable table(source, policy, device, memory, host_placement);
+    std::vector<int64_t> ids;
+    ids.reserve(probe_rows.size());
+    for (const size_t row : probe_rows)
+        ids.push_back(static_cast<int64_t>(row));
+    std::vector<std::byte> gathered(ids.size() * kRowBytes, std::byte{0xAA});
+    table.gather(ids, gathered);
+
+    for (size_t k = 0; k < probe_rows.size(); ++k)
+    {
+        const size_t row = probe_rows[k];
+        std::array<uint32_t, 1024> expected{};
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = static_cast<uint32_t>((row + 1u) * 2654435761u ^ (i * 40503u));
+        EXPECT_EQ(std::memcmp(gathered.data() + k * kRowBytes, expected.data(), kRowBytes), 0)
+            << "Mismatch on row " << row;
+    }
+}
 } // namespace
 } // namespace llaminar2::test

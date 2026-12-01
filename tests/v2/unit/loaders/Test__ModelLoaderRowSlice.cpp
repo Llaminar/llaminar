@@ -39,10 +39,12 @@
 #include "../../utils/TestModelHelper.h"
 #include "backends/DeviceId.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <cmath>
 #include <numeric>
 #include <limits>

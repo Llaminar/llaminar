@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <numeric>
 #include <set>
@@ -613,5 +614,132 @@ TEST(MoEPreparedArrivalPublication, RejectsChangedOriginalSourceAndIncompleteNat
         EXPECT_FALSE(MoEOverlayDevicePreparedArrivalInbox::matchesExportedFragment(*source, changed));
         EXPECT_TRUE(matches(exported));
     }
+}
+
+/** @test Full-scale 48L x 512E x 4P preparation queries stay O(1) without quadratic scans, including after copies/filters. */
+TEST(MoEProjectionPreparation, LargeScaleIndexedQueriesAvoidQuadraticScan)
+{
+    constexpr int kLayers = 48;
+    constexpr int kExperts = 512;
+    constexpr int kParticipants = 4;
+
+    class MultiLayerSourceDirectory final : public MockModelLoader
+    {
+    public:
+        MultiLayerSourceDirectory()
+        {
+            for (int layer = 0; layer < kLayers; ++layer)
+            {
+                const auto prefix = "blk." + std::to_string(layer) + ".";
+                for (const auto *role : {"ffn_gate_exps.weight", "ffn_up_exps.weight"})
+                    shapes[prefix + role] = {2560u, 512u, static_cast<size_t>(kExperts)};
+                shapes[prefix + "ffn_down_exps.weight"] = {512u, 2560u, static_cast<size_t>(kExperts)};
+            }
+        }
+        std::optional<std::vector<size_t>> getTensorShape(const std::string &name) const override
+        {
+            const auto found = shapes.find(name);
+            return found == shapes.end() ? std::nullopt : std::optional(found->second);
+        }
+        std::map<std::string, std::vector<size_t>> shapes;
+    };
+
+    const MultiLayerSourceDirectory directory;
+    auto source = planFor(true, kParticipants, RoutedExpertOwnerOrder::Ordinal, kExperts);
+    source->placements.clear();
+    source->placements.reserve(kLayers);
+    for (int layer = 0; layer < kLayers; ++layer)
+        source->placements.push_back({.layer = layer, .routed_expert_tier = std::vector<int>(kExperts, 0)});
+
+    const auto runtime = resolveMoEExpertOverlayRuntimePlan(source);
+    const auto owners = MoEExpertOwnerMap::build(*source);
+    const auto prep = MoEExpertOverlayPreparationPlan::build(*runtime, directory);
+    ASSERT_GT(prep.requests().size(), 100000u);
+
+    // Copying must retain valid indexed lookups pointing into the copy's own requests_ storage.
+    const MoEExpertOverlayPreparationPlan copy = prep;
+    const auto &first_req = copy.requests().front();
+    const auto *found_in_copy = copy.requestFor(
+        first_req.device, first_req.layer, first_req.expert_id, first_req.role);
+    ASSERT_NE(found_in_copy, nullptr);
+    EXPECT_GE(found_in_copy, copy.requests().data());
+    EXPECT_LT(found_in_copy, copy.requests().data() + copy.requests().size());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const auto &participant : owners.participants())
+    {
+        EXPECT_TRUE(copy.hasRequestsForDevice(participant.device));
+        for (int layer = 0; layer < kLayers; ++layer)
+        {
+            const auto ownership = copy.requireProjectionOwnershipForParticipant(participant, layer);
+            EXPECT_EQ(ownership.participant(), participant.domain_participant_index);
+            EXPECT_TRUE(copy.hasAnyRequestForDeviceLayerRole(participant.device, layer, Role::DOWN));
+            EXPECT_EQ(copy.expertsForDeviceLayerRole(participant.device, layer, Role::DOWN).size(),
+                      static_cast<size_t>(kExperts));
+            EXPECT_EQ(copy.expertsForDomainDeviceLayerRole(
+                          participant.domain_name, participant.device, layer, Role::DOWN).size(),
+                      static_cast<size_t>(kExperts));
+            EXPECT_EQ(copy.domainsForDeviceLayerRole(participant.device, layer, Role::DOWN),
+                      std::vector<std::string>{participant.domain_name});
+            const auto owned_experts = owners.expertsForParticipant(layer, participant.participant_id);
+            EXPECT_EQ(owned_experts.size(), static_cast<size_t>(kExperts / kParticipants));
+            for (int e = 0; e < kExperts; e += 16)
+            {
+                const auto *down_req = copy.requestForParticipant(
+                    participant.domain_name, participant.device,
+                    participant.world_rank_known ? participant.world_rank : -1,
+                    participant.domain_participant_index, layer, e, Role::DOWN);
+                ASSERT_NE(down_req, nullptr);
+                EXPECT_TRUE(copy.shouldPrepare(participant.device, layer, e, Role::DOWN));
+            }
+        }
+    }
+    const auto filtered = copy.filteredForDevice(owners.participants().front().device);
+    EXPECT_GT(filtered.requests().size(), 25000u);
+    for (int layer = 0; layer < kLayers; ++layer)
+    {
+        const auto ownership = filtered.requireProjectionOwnershipForParticipant(owners.participants().front(), layer);
+        EXPECT_EQ(ownership.participant(), owners.participants().front().domain_participant_index);
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    // Previously O(N^2) took tens of seconds; indexed O(1) queries complete in milliseconds.
+    EXPECT_LT(elapsed_ms, 5000) << "Indexed queries regressed to quadratic scan: " << elapsed_ms << " ms";
+
+    // Also prove TensorSharded shardSourceFor stays O(1) across 16L x 512E x 4P (~98K requests).
+    constexpr int kJointLayers = 16;
+    const PlanningGGUFFixture joint_file(true, false, GGUFTensorType::Q4_K, 1024,
+        std::nullopt, 8, PlanningGGUFFixture::Geometry::Directory, kJointLayers, kExperts);
+    ModelLoader joint_loader;
+    ASSERT_TRUE(joint_loader.loadModel(joint_file.path()));
+    auto joint_plan = planFor(true, kParticipants, RoutedExpertOwnerOrder::Ordinal, kExperts);
+    joint_plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+    joint_plan->domains.front().routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+    joint_plan->placements.clear();
+    joint_plan->placements.reserve(kJointLayers);
+    for (int layer = 0; layer < kJointLayers; ++layer)
+        joint_plan->placements.push_back({.layer = layer, .routed_expert_tier = std::vector<int>(kExperts, 0)});
+    joint_plan->authority_execution = resolveMoEOverlayAuthorityExecutionKind(*joint_plan);
+    const auto joint_runtime = resolveMoEExpertOverlayRuntimePlan(joint_plan);
+    const auto joint_prep = MoEExpertOverlayPreparationPlan::build(*joint_runtime, joint_loader);
+    ASSERT_EQ(joint_prep.requests().size(), static_cast<size_t>(kJointLayers) * kExperts * 3u * kParticipants);
+    const auto joint_owners = joint_prep.jointOwnerMap();
+    ASSERT_NE(joint_owners, nullptr);
+    const auto tj0 = std::chrono::steady_clock::now();
+    for (int repeat = 0; repeat < 32; ++repeat)
+    {
+        for (const auto &member : joint_owners->participants())
+        {
+            for (int layer = 0; layer < kJointLayers; ++layer)
+            {
+                const auto src = joint_prep.shardSourceFor(layer, member);
+                ASSERT_NE(src, nullptr);
+                EXPECT_EQ(src->expertIds().size(), static_cast<size_t>(kExperts));
+            }
+        }
+    }
+    const auto joint_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tj0).count();
+    EXPECT_LT(joint_elapsed_ms, 5000) << "shardSourceFor regressed to quadratic scan: " << joint_elapsed_ms << " ms";
 }
 } // namespace llaminar2::test
