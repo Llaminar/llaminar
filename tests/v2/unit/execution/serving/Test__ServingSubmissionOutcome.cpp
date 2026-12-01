@@ -111,11 +111,12 @@ TEST(ServingSubmissionOutcome, DirectQueuedRefusedWithBoundedQueue)
     ScriptedRows rows;
     ServingSession session(rows, 32, 8);
     std::string error;
-    ASSERT_TRUE(session.begin(1, 1, error, nullptr, 2));
+    ASSERT_TRUE(session.begin(1, 1, error, nullptr, 1));
     // Slot free: Direct (no earlier queue positions).
     EXPECT_EQ(session.submit(greedy(1), error), ServingSubmissionOutcome::Direct);
     EXPECT_TRUE(error.empty());
-    // Queue bound Q=2: the second request is Queued (one seat left).
+    // Queue bound Q=1 counts only requests beyond the free slots: the second
+    // request takes the one waiting position.
     EXPECT_EQ(session.submit(greedy(2), error), ServingSubmissionOutcome::Queued);
     // Beyond the admitted queue (resident full, queue full): Refused typed.
     EXPECT_EQ(session.submit(greedy(3), error), ServingSubmissionOutcome::Refused);
@@ -130,11 +131,11 @@ TEST(ServingSubmissionOutcome, FifoAdmissionOrderPreserved)
     ScriptedRows rows;
     ServingSession session(rows, 32, 8);
     std::string error;
-    ASSERT_TRUE(session.begin(1, 1, error, nullptr, 2));
+    ASSERT_TRUE(session.begin(1, 1, error, nullptr, 1));
     EXPECT_EQ(session.submit(greedy(1), error), ServingSubmissionOutcome::Direct);
     EXPECT_EQ(session.submit(greedy(2), error), ServingSubmissionOutcome::Queued);
-    // Q=2 admitted one queued seat after the direct admission consumed the
-    // resident slot; a third request beyond the admitted queue is Refused.
+    // Q=1 waiting position after the direct request claims the slot; a third
+    // request beyond the admitted queue is Refused.
     EXPECT_EQ(session.submit(greedy(3), error), ServingSubmissionOutcome::Refused);
     EXPECT_FALSE(error.empty());
     // One step promotes request 1 into the slot (FIFO); 2 stays queued.

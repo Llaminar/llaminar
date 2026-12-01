@@ -124,7 +124,12 @@ namespace llaminar2
             queue_.push_back(std::move(request));
             return ServingSubmissionOutcome::Direct;
         }
-        if (static_cast<int>(queue_.size()) >= queue_capacity_)
+        // Requests promoted into free slots at the next step start do not
+        // hold a queue position; only those beyond the free slots wait.
+        const std::size_t free_slots = rows_.size() < static_cast<std::size_t>(capacity_)
+            ? static_cast<std::size_t>(capacity_) - rows_.size() : 0;
+        const std::size_t waiting = queue_.size() > free_slots ? queue_.size() - free_slots : 0;
+        if (waiting >= static_cast<std::size_t>(queue_capacity_))
         {
             error = "Serving queue is full (admitted Q=" +
                 std::to_string(queue_capacity_) + ")";

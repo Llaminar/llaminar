@@ -27119,12 +27119,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         serving_session_ = std::make_unique<ServingSession>(*serving_rows_adapter_, context,
             vocabSize(), servingGeometry().chunk_tokens);
         serving_session_->setTraceRecorder(serving_trace_recorder_);
-        // The admitted queue depth Q is the running capacity's authored
-        // preparing-or-queued bound; until the capacity object is threaded
-        // through the runner, the queue remains bounded by the SAME admitted
-        // slot count (the response pool cannot exceed R = S + Q, and the
-        // serving layer imposes its own external intake bound on top).
-        const int queue_depth = capacity;
+        // The session queues as many requests as the HTTP layer admits to
+        // wait: the fixed waiting depth of every --parallel N server (its
+        // response buffers are N + that depth). A smaller session queue
+        // would refuse requests the HTTP layer has already accepted.
+        const int queue_depth = kServingWaitingRequests;
         if (!serving_session_->begin(capacity, supported, error, std::move(decision_storage),
                 queue_depth))
         {

@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "backends/BackendManager.h"
+#include "execution/config/ServingCapacity.h"
 #include "execution/runner/IOrchestrationRunner.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/PrefillGraphBucketDefaults.h"
@@ -789,6 +790,32 @@ namespace llaminar2::test
         EXPECT_EQ(batched.at(4).tokens, four_solo.tokens);
         EXPECT_GT(batched.at(5).first_token_step, batched.at(2).finished_at_step - 1);
         EXPECT_LT(batched.at(5).first_token_step, batched.at(1).finished_at_step);
+    }
+
+    /**
+     * The session queues the same fixed waiting depth the HTTP layer admits:
+     * with every seat busy, 32 more requests wait and the next is refused.
+     * Every accepted request then finishes.
+     */
+    TEST_F(ContinuousBatchingCPU, SessionQueuesTheServerWaitingDepth)
+    {
+        ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+        const int accepted = kCapacity + kServingWaitingRequests;
+        for (int id = 1; id <= accepted; ++id)
+            EXPECT_TRUE(runner_->submitServingRequest(makeRequest(static_cast<std::uint64_t>(id), 4, 1, 0.0f, 1)))
+                << "request " << id << " of " << accepted;
+        EXPECT_FALSE(runner_->submitServingRequest(makeRequest(static_cast<std::uint64_t>(accepted + 1), 4, 1, 0.0f, 1)))
+            << "beyond N running and the waiting depth the session refuses";
+        int finished = 0;
+        for (int step = 0; step < 400 && !runner_->servingBatchIdle(); ++step)
+            for (const auto &event : runner_->stepServingBatch())
+                if (event.finished())
+                {
+                    EXPECT_EQ(event.finish, ServingFinishReason::Length) << event.error;
+                    ++finished;
+                }
+        runner_->endServingBatch();
+        EXPECT_EQ(finished, accepted);
     }
 
     TEST_F(ContinuousBatchingCPU, CancellationRetiresOnlyThatRequest)
