@@ -542,25 +542,6 @@ struct ServingGeometryConfig
 };
 
     /**
-     * @brief Authored paged-KV serving policy (design §4.3/§8.4).
-     *
-     * Pool and tier capacities are authored through the prefix-cache
-     * budgets, storage and directory; this record holds only serving policy
-     * with no prefix-cache equivalent.
-     */
-    struct PagedKVTierConfig
-    {
-        /** @brief Operator ceiling on accepted retention classes (§8.4/P0 §4).
-         * When set, a request retention class whose rank exceeds the ceiling
-         * is REFUSED with a precise invalid_request_error (never demoted to a
-         * lower class silently). Nullopt = no ceiling. */
-        std::optional<RetentionClass> retention_classes_ceiling;
-
-        /** @return Whether the typed intent is complete and representable. */
-        bool valid(std::string * = nullptr) const noexcept { return true; }
-    };
-
-    /**
      * @brief Resolved capacities for one packed KV instance.
      *
      * Derived once from the prefix-cache configuration (never authored
@@ -2364,8 +2345,6 @@ struct ServingGeometryConfig
         /// Cross-request prefix-state cache configuration.
         PrefixCacheRuntimeConfig prefix_cache;
 
-        /// Typed pooled paged-KV tier intents (design §4.3); resolved through PMA.
-        PagedKVTierConfig paged_kv_tiers;
         /** @brief Review-sealed serving geometry pair (page/chunk). */
         ServingGeometryConfig serving_geometry;
 
@@ -2419,7 +2398,6 @@ struct ServingGeometryConfig
             RoutedExpertPrefillRuntimeConfig moe_routed_prefill = {},
             MoERebalanceRuntimeConfig moe_rebalance = {},
             PrefixCacheRuntimeConfig prefix_cache = {},
-            PagedKVTierConfig paged_kv_tiers = {},
             MTPRuntimeConfig mtp = {},
             std::string tp_allreduce_precision_override = {},
             ImmutableRowTablePolicy ngram_table_policy = {},
@@ -2447,10 +2425,6 @@ struct ServingGeometryConfig
             rc.moe_routed_prefill = moe_routed_prefill;
             rc.moe_rebalance = moe_rebalance;
             rc.prefix_cache = prefix_cache;
-            std::string tier_error;
-            if (!paged_kv_tiers.valid(&tier_error))
-                throw std::invalid_argument(tier_error);
-            rc.paged_kv_tiers = paged_kv_tiers;
             ngram_table_policy.validate();
             rc.ngram_table_policy = ngram_table_policy;
             rc.mtp = mtp;

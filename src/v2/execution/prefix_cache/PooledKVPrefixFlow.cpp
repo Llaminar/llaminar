@@ -29,10 +29,8 @@ void retireReplacedExtents(PooledKVPrefixFlow &flow, PooledPrefixRecord &rec,
 
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
-    std::size_t ram_capacity)
-    : instance_(instance), owner_(retention_capacity),
-      resolver_(RetentionIntentResolver(ceiling)), trust_domain_(trust_domain),
+    std::uint64_t trust_domain, std::size_t ram_capacity)
+    : instance_(instance), owner_(retention_capacity), trust_domain_(trust_domain),
       ram_capacity_(ram_capacity ? ram_capacity : retention_capacity),
       records_(metadata_capacity)
 {
@@ -48,9 +46,9 @@ PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
 
 PooledKVPrefixFlow::PooledKVPrefixFlow(PagedKVInstance &instance,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::optional<RetentionClass> ceiling, std::uint64_t trust_domain)
+    std::uint64_t trust_domain)
     : PooledKVPrefixFlow(instance, metadata_capacity, retention_capacity,
-          ceiling, trust_domain, retention_capacity)
+          trust_domain, retention_capacity)
 {}
 
 PooledPrefixRecord *PooledKVPrefixFlow::findRecord(std::uint64_t ns,

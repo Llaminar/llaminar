@@ -26975,7 +26975,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
     bool OrchestrationRunner::setupPooledServing(int capacity, std::string &error)
     {
-        const auto &tiers = plan_.runtime.paged_kv_tiers;
         const auto &packed = admitted_packed_serving_kv_;
         // Startup selection decided the KV owner: only a sealed packed plan
         // installs pooled slots; the ring route serves slots from its cache.
@@ -27007,8 +27006,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             if (!instance) return false;
             auto admitted = std::make_unique<PagedKVInstance>(std::move(*instance));
             auto slots = std::make_unique<PooledServingSlotOwner>(
-                *admitted, capacity, tiers.retention_classes_ceiling,
-                kLocalCPURouteTrustDomain, capacity, capacity, 0,
+                *admitted, capacity, kLocalCPURouteTrustDomain, capacity, capacity, 0,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled);
             pooled_instance_ = std::move(admitted);

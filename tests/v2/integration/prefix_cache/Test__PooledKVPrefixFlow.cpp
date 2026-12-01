@@ -117,16 +117,14 @@ PagedKVArchive publishArchive(FlowFixture &fx, int rows, int seed = 1)
 }
 } // namespace
 
-/** @test ADMISSION: the resolver+ceiling+owner path admits the standard
- * fields and refuses unsupported/above-ceiling precisely. */
+/** @test ADMISSION: the resolver+owner path admits the standard fields and
+ * refuses unsupported values and duplicates precisely. */
 TEST(PooledKVPrefixFlow, AdmissionResolvesAndRefuses)
 {
     FlowFixture fx;
     PooledKVPrefixFlow flow(*fx.instance, /*metadata_capacity=*/4,
-        /*retention_capacity=*/8, RetentionClass::Default, /*trust=*/42);
-    auto rec = flow.admit(3, 99, "24h", "shared-key");
-    EXPECT_FALSE(rec.has_value()); // Above the Default ceiling.
-    rec = flow.admit(3, 99, "in_memory", "shared-key");
+        /*retention_capacity=*/8, /*trust=*/42);
+    auto rec = flow.admit(3, 99, "in_memory", "shared-key");
     ASSERT_TRUE(rec.has_value());
     EXPECT_EQ(rec->live, true);
     EXPECT_EQ(flow.count(), 1u);
@@ -143,7 +141,7 @@ TEST(PooledKVPrefixFlow, DemoteThenRestoreRoundTripByteExact)
     FlowFixture fx;
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/4);
     {
-        PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, /*trust=*/42);
+        PooledKVPrefixFlow flow(*fx.instance, 4, 8, /*trust=*/42);
         auto rec = flow.admit(3, 99, "24h", "key");
         ASSERT_TRUE(rec.has_value());
         ASSERT_TRUE(flow.setLive(3, 99, false));
@@ -197,7 +195,7 @@ TEST(PooledKVPrefixFlow, DiskOffRefusesArchiveOperationsWithoutMutation)
     FlowFixture fx(/*frames=*/2, /*records=*/4, /*disk_cap=*/1u << 20,
                    /*layers=*/1, /*disk=*/false);
     ASSERT_EQ(fx.instance->diskStore(), nullptr);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/7);
     ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 96, false));
@@ -231,7 +229,7 @@ TEST(PooledKVPrefixFlow, RestoreReadsOnlyRequiredSections)
 {
     FlowFixture fx;
     auto source = publishArchive(fx, /*rows=*/12, /*seed=*/6);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 95, false));
     auto &binding = fx.open(820);
@@ -271,7 +269,7 @@ TEST(PooledKVPrefixFlow, TamperedTailRefusesRestore)
 {
     FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto &binding = fx.open(803);
@@ -330,7 +328,7 @@ TEST(PooledKVPrefixFlow, RestoreAfterIOFailureKeepsOwnedExtentAndHeals)
                         "failure-injection must run unprivileged";
     FlowFixture fx(/*frames=*/8, /*records=*/8);
     auto source = publishArchive(fx, 12, 2);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     auto &binding = fx.open(803);
@@ -383,7 +381,7 @@ TEST(PooledKVPrefixFlow, CompetingBackingEvictionAfterNoCopyHit)
     // (receipt order decided by the no-copy hit's refresh).
     FlowFixture fx(/*frames=*/16, /*records=*/10,
                    /*disk_cap=*/4 * FlowFixture::kSectionBytes);
-    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, 42);
     auto a = publishArchive(fx, 12, 2);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "a").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
@@ -440,7 +438,7 @@ TEST(PooledKVPrefixFlow, DemoteCompactionKeepsDestinationIdentifiable)
     // compaction while the last record is still in flight.
     FlowFixture fx(/*frames=*/12, /*records=*/8,
                    /*disk_cap=*/4 * FlowFixture::kSectionBytes);
-    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, 42);
     // B and C store first (2 extents each = the 4-extent cap), both idle.
     auto store = [&](std::uint64_t ns, std::uint64_t prefix, int seed) {
         auto source = publishArchive(fx, 16, seed);
@@ -490,7 +488,7 @@ TEST(PooledKVPrefixFlow, MultiLayerDemoteMidPutRefusalLeavesNoPersistence)
     // fourth put exceeds the quota after three successful puts.
     FlowFixture fx(/*frames=*/12, /*records=*/8,
                    /*disk_cap=*/3 * FlowFixture::kSectionBytes, /*layers=*/2);
-    PooledKVPrefixFlow flow(*fx.instance, 8, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 8, 42);
     ASSERT_TRUE(flow.admit(3, 99, "24h", "key").has_value());
     ASSERT_TRUE(flow.setLive(3, 99, false));
     // Two layers share one root, but each has its own head/tail disk section.
@@ -570,7 +568,7 @@ TEST(PooledKVPrefixFlow, WholePrefixDemotionRefusalLeavesEverything)
 {
     FlowFixture fx;
     auto source = publishArchive(fx, 12, 5);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 95, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 95, false));
     auto &binding = fx.open(807);
@@ -615,7 +613,7 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
                         "elsewhere";
     FlowFixture fx;
     auto source = publishArchive(fx, 12, 7);
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 96, "24h", "k").has_value());
     ASSERT_TRUE(flow.setLive(3, 96, false));
     auto &binding = fx.open(808);
@@ -646,7 +644,7 @@ TEST(PooledKVPrefixFlow, RetireFailureKeepsOwnedExtentAndHeals)
 TEST(PooledKVPrefixFlow, GateNegatives)
 {
     FlowFixture fx;
-    PooledKVPrefixFlow flow(*fx.instance, 4, 8, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 4, 8, 42);
     ASSERT_TRUE(flow.admit(3, 98, "24h", "k").has_value());
     auto &binding = fx.open(805);
     auto source = publishArchive(fx, 12, 3);

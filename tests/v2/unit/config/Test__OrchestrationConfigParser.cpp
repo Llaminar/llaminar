@@ -315,34 +315,18 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
     EXPECT_EQ(config.moe_rebalance.device_max_post_wave_load_spread_per_mille, 100u);
 }
 
-TEST(Test__OrchestrationConfigParser, ParseArgs_PagedKVRetentionCeiling)
-{
-    OrchestrationConfigParser parser;
-    ArgvHelper args{"llaminar2", "--paged-kv-retention-ceiling", "2"};
-    const auto config = parser.parseArgs(args.argc(), args.argv());
-    ASSERT_TRUE(config.paged_kv_tiers.retention_classes_ceiling.has_value());
-    EXPECT_EQ(*config.paged_kv_tiers.retention_classes_ceiling, RetentionClass::TieredDay);
-
-    ArgvHelper none{"llaminar2", "--paged-kv-retention-ceiling", "none"};
-    const auto unbounded = parser.parseArgs(none.argc(), none.argv());
-    EXPECT_FALSE(unbounded.paged_kv_tiers.retention_classes_ceiling.has_value());
-
-    const auto yaml = parser.parseYamlString("paged_kv_tiers:\n  retention_classes_ceiling: 2\n");
-    ASSERT_TRUE(yaml.paged_kv_tiers.retention_classes_ceiling.has_value());
-    EXPECT_EQ(*yaml.paged_kv_tiers.retention_classes_ceiling, RetentionClass::TieredDay);
-}
-
 /** @test Pool and tier capacities are authored only through the prefix-cache
- * budgets, storage and directory: the retired paged-KV capacity controls are
- * unknown flags and YAML keys, with no aliases. */
-TEST(Test__OrchestrationConfigParser, RetiredPagedKVCapacityControlsAreRejected)
+ * budgets, storage and directory, and the server does not cap client
+ * retention: every retired paged-KV control is an unknown flag and YAML key,
+ * with no aliases. */
+TEST(Test__OrchestrationConfigParser, RetiredPagedKVControlsAreRejected)
 {
     OrchestrationConfigParser parser;
     for (const char *flag : {"--paged-kv-pool-mode", "--paged-kv-pool-cap-mb",
                              "--paged-kv-pool-cap-bytes", "--paged-kv-host-tier",
                              "--paged-kv-host-cap-mb", "--paged-kv-disk",
                              "--paged-kv-disk-journal", "--paged-kv-disk-cap-mb",
-                             "--paged-kv-disk-dir"})
+                             "--paged-kv-disk-dir", "--paged-kv-retention-ceiling"})
     {
         SCOPED_TRACE(flag);
         ArgvHelper args{"llaminar2", flag, "1"};
@@ -351,7 +335,8 @@ TEST(Test__OrchestrationConfigParser, RetiredPagedKVCapacityControlsAreRejected)
     for (const char *key : {"pool_budget_mode", "pool_cap_mb", "pool_cap_bytes",
                             "host_tier_mode", "host_cap_mb", "host_cap_bytes",
                             "disk_enabled", "disk", "disk_journal_membership",
-                            "disk_cap_mb", "disk_cap_bytes", "disk_dir"})
+                            "disk_cap_mb", "disk_cap_bytes", "disk_dir",
+                            "retention_classes_ceiling"})
     {
         SCOPED_TRACE(key);
         EXPECT_THROW(parser.parseYamlString(std::string("paged_kv_tiers:\n  ") + key + ": 1\n"),

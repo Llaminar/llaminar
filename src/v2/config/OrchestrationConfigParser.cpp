@@ -760,35 +760,6 @@ namespace llaminar2
             }
         }
 
-        void applyPagedKVTiersYamlKey(OrchestrationConfig &config,
-                                      const std::string &key,
-                                      const std::string &value)
-        {
-            // Paged-KV serving policy (design §8.4). Pool and tier capacities
-            // are authored through the prefix-cache budgets, storage and
-            // directory; only policy without a prefix-cache equivalent lives
-            // here.
-            auto &tiers = config.paged_kv_tiers;
-            if (key == "retention_classes_ceiling")
-            {
-                if (value == "none" || value == "off")
-                {
-                    tiers.retention_classes_ceiling = std::nullopt;
-                }
-                else
-                {
-                    const auto rank = parseNonNegativeSizeTValue(
-                        value, "paged_kv_tiers.retention_classes_ceiling");
-                    if (rank > static_cast<unsigned>(RetentionClass::TieredDay))
-                        throw std::invalid_argument(
-                            "paged_kv_tiers.retention_classes_ceiling is outside the "
-                            "code-owned class map");
-                    tiers.retention_classes_ceiling = static_cast<RetentionClass>(rank);
-                }
-            }
-            else throw std::invalid_argument("unknown paged_kv_tiers field '" + key + "'");
-        }
-
         void applyMTPYamlKey(OrchestrationConfig &config,
                              const std::string &key,
                              const std::string &value)
@@ -1563,17 +1534,6 @@ namespace llaminar2
                 }),
         });
 
-        spec.add({
-            .long_name = "--paged-kv-retention-ceiling",
-            .category = "Paged KV Pool Configuration",
-            .value_label = "<none|class-rank>",
-            .description = "Operator ceiling on accepted retention classes (design §8.4/P0 §4): a request class above the ceiling is refused precisely; none = no ceiling.",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &config, const std::string &value)
-                {
-                    applyPagedKVTiersYamlKey(config, "retention_classes_ceiling", value);
-                }),
-        });
         spec.add({
             .long_name = "--threads",
             .category = "Inference Configuration",
@@ -3800,10 +3760,9 @@ namespace llaminar2
                 continue;
             }
             if (normalized_section == "paged_kv_tiers")
-            {
-                applyPagedKVTiersYamlKey(config, normalized_key, value);
-                continue;
-            }
+                throw std::invalid_argument(
+                    "YAML section paged_kv_tiers was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             if (normalized_section == "mtp")
             {
                 applyMTPYamlKey(config, normalized_key, value);
@@ -4016,9 +3975,11 @@ namespace llaminar2
             {
                 applyPrefixCacheYamlKey(config, normalized_key.substr(std::string("prefix_cache_").size()), value);
             }
-            else if (normalized_key.rfind("paged_kv_tiers_", 0) == 0)
+            else if (normalized_key.rfind("paged_kv_tiers", 0) == 0)
             {
-                applyPagedKVTiersYamlKey(config, normalized_key.substr(std::string("paged_kv_tiers_").size()), value);
+                throw std::invalid_argument(
+                    "YAML key " + normalized_key + " was removed: the KV pool is sized by "
+                    "prefix_cache (ram_budget_mb, disk_budget_mb, disk_dir, storage)");
             }
             else if (normalized_key == "mtp")
             {

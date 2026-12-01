@@ -180,7 +180,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
 {
     SlotFixture fx(2);
     PooledServingSlotOwner owner(*fx.instance, /*slots=*/2,
-        std::nullopt, /*trust_domain=*/42, /*metadata_capacity=*/4,
+        /*trust_domain=*/42, /*metadata_capacity=*/4,
         /*retention_capacity=*/8);
 
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
@@ -235,8 +235,7 @@ TEST(PooledServingSlotOwner, MissDemoteHitDemoteRoundTrip)
 TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls)
 {
     SlotFixture fx(3);
-    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3,
-        std::nullopt, 42, 8, 8);
+    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3, 42, 8, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
@@ -342,7 +341,7 @@ TEST(PooledServingSlotOwner, OverlappingPromptSharesFramesAndFinalReaderControls
 TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
 {
     SlotFixture fx(2);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42, 4, 8);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
@@ -380,14 +379,13 @@ TEST(PooledServingSlotOwner, SharedReleaseDoesNotFlipLiveRecord)
     EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), 0u);
 }
 /** @test D1 retention-first: an identical warm request with an UNSUPPORTED
- * or ABOVE-CEILING retention value is refused BEFORE any mutation — the
- * seat stays empty, the cache record/backing and the disk quota are
- * unchanged, no write ever happens on the refused path. */
-TEST(PooledServingSlotOwner, InvalidOrAboveCeilingWarmRequestsLeaveEverythingUnchanged)
+ * retention value is refused BEFORE any mutation — the seat stays empty, the
+ * cache record/backing and the disk quota are unchanged, no write ever
+ * happens on the refused path. */
+TEST(PooledServingSlotOwner, InvalidRetentionWarmRequestLeavesEverythingUnchanged)
 {
     SlotFixture fx(2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        RetentionClass::InMemory, 42, 4, 4);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 4);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
     int restored = -1;
@@ -399,15 +397,7 @@ TEST(PooledServingSlotOwner, InvalidOrAboveCeilingWarmRequestsLeaveEverythingUnc
     ASSERT_TRUE(owner.flow().count() == 1u);
     const auto quota_before = fx.instance->diskStore()->quota().bytesAdmitted();
     EXPECT_EQ(quota_before, 0u);
-    // Above-ceiling warm request: "24h" is rank 2, ceiling is InMemory.
-    restored = -1;
-    error.clear();
-    EXPECT_FALSE(owner.admitSlot(1, 502, "24h", "k", prompt, restored, error));
-    EXPECT_NE(error.find("ceiling"), std::string::npos) << error;
-    EXPECT_TRUE(owner.bindingFor(1) == nullptr);
-    EXPECT_EQ(owner.flow().count(), 1u); // No duplicate record, no mutation.
-    EXPECT_EQ(fx.instance->diskStore()->quota().bytesAdmitted(), quota_before);
-    // Unsupported value: no mutation either.
+    // Unsupported value: no mutation.
     restored = -1;
     error.clear();
     EXPECT_FALSE(owner.admitSlot(1, 503, "not-a-value", "k", prompt, restored, error));
@@ -424,7 +414,7 @@ TEST(PooledServingSlotOwner, InvalidOrAboveCeilingWarmRequestsLeaveEverythingUnc
 TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCold)
 {
     SlotFixture fx(3);
-    PooledServingSlotOwner owner(*fx.instance, 3, std::nullopt, 42, 8, 4);
+    PooledServingSlotOwner owner(*fx.instance, 3, 42, 8, 4);
     const std::vector<int32_t> full{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     const std::vector<int32_t> stem{1, 3, 5, 7, 9, 11, 13, 15, 17}; // first 9 tokens
     std::string error;
@@ -499,7 +489,7 @@ TEST(PooledServingSlotOwner, RamStemSharesLongestBoundaryAndDivergentStemStaysCo
 TEST(PooledServingSlotOwner, CascadeRelocationPreservesArchivingRecordCustody)
 {
     TraceFixture fx(4 * 8192, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/8, /*retention_capacity=*/8, /*ram_capacity=*/1);
     // Distinct 8-token prefixes; every demotion evicts the previous backing
     // and stores it, so the quota fills and LATER stores force the cascade
@@ -558,7 +548,7 @@ TEST(PooledServingSlotOwner, RamBackingEvictsToDiskOnlyUnderPressure)
     // Distinct capacities: the retention OWNER keeps both records; the RAM
     // CAP (2 frames = 12 rows) is the tier pressure that forces the oldest
     // backing to disk, and an oversized candidate alone can never pass.
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/2);
     const std::vector<int32_t> prompt_a{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
@@ -650,7 +640,7 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
     ScopedPrefixKVCounters counters;
     SlotFixture fx(2, /*disk=*/false);
     ASSERT_EQ(fx.instance->diskStore(), nullptr);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/2);
     const std::vector<int32_t> prompt_a{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     const std::vector<int32_t> prompt_b{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
@@ -698,7 +688,7 @@ TEST(PooledServingSlotOwner, DiskOffRamCustodyReleasesUnderPressure)
 TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
 {
     SlotFixture fx(2, /*disk=*/false);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
     std::string error;
@@ -724,8 +714,7 @@ TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
 TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
 {
     SlotFixture fx(3);
-    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3,
-        std::nullopt, 42, 4, 8);
+    PooledServingSlotOwner owner(*fx.instance, /*slots=*/3, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
@@ -750,8 +739,7 @@ TEST(PooledServingSlotOwner, IdentityPolicyIsByteIdentityPerNamespace)
 TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
 {
     SlotFixture fx(2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        std::nullopt, 42, 4, 8);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
@@ -780,20 +768,18 @@ TEST(PooledServingSlotOwner, SinglePagePrefixIsStoreResidentAndHitsLater)
     EXPECT_EQ(b.size(), a.size() - 64u); // The 8th prompt row outstanding.
 }
 
-/** @test R52 wiring: the operator ceiling refuses at slot admission (the
- * flow's resolver is the single typed path; the HTTP admission enforcement
- * is the outer layer's and remains). */
-TEST(PooledServingSlotOwner, CeilingRefusesAboveClass)
+/** @test The server does not cap the retention a client may ask for: the
+ * longest supported class admits at slot admission. */
+TEST(PooledServingSlotOwner, LongestRetentionAdmitsWithoutServerCap)
 {
     SlotFixture fx(1);
-    PooledServingSlotOwner owner(*fx.instance, 1,
-        RetentionClass::InMemory, 42, 4, 8);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7};
     std::string error;
     int restored = -1;
-    EXPECT_FALSE(owner.admitSlot(0, 831, "24h", "k", prompt, restored, error));
-    EXPECT_NE(error.find("ceiling"), std::string::npos) << error;
-    EXPECT_TRUE(owner.bindingFor(0) == nullptr);
+    EXPECT_TRUE(owner.admitSlot(0, 831, "24h", "k", prompt, restored, error)) << error;
+    EXPECT_TRUE(owner.bindingFor(0) != nullptr);
+    owner.releaseSlot(0);
 }
 
 namespace
@@ -975,8 +961,7 @@ TEST(PooledServingSlotOwner, ServingSessionCallsPooledHooksInsteadOfRing)
 TEST(PooledServingSlotOwner, ConcurrentIdenticalPromptRefusesInsteadOfAliasing)
 {
     SlotFixture fx(2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        std::nullopt, 42, 4, 8);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 8);
     const std::vector<int32_t> prompt{1, 3, 5, 7, 9, 11, 13, 15};
     std::string error;
     int restored = -1;
@@ -1004,8 +989,7 @@ TEST(PooledServingSlotOwner, SequentialUniquePromptsAdmitBeyondMetadataCapacity)
 {
     SlotFixture fx(1);
     // Tiny metadata capacity (2) so the gate is exercised quickly.
-    PooledServingSlotOwner owner(*fx.instance, 1,
-        std::nullopt, 42, /*metadata_capacity=*/2, 8);
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, /*metadata_capacity=*/2, 8);
     std::string error;
     int restored = -1;
     for (int i = 0; i < 6; ++i)
@@ -1070,7 +1054,7 @@ TEST(PooledServingSlotOwner, PooledFullHitLeavesOneRowTerminalForward)
 TEST(PooledServingSlotOwner, SingleTokenDiskHitLeavesNoRootAndOneTerminalRow)
 {
     SlotFixture fx(1);
-    PooledServingSlotOwner owner(*fx.instance, 1, std::nullopt, 42, 2, 2,
+    PooledServingSlotOwner owner(*fx.instance, 1, 42, 2, 2,
         /*ram_capacity=*/1);
     const std::vector<int32_t> prompt{37};
     int restored = -1;
@@ -1141,8 +1125,7 @@ TEST(PooledServingSlotOwner, RetentionWorkedTraceThroughRealAuthority)
 {
     TraceFixture fx;
     std::unique_ptr<PooledKVPrefixFlow> flow;
-    flow = std::make_unique<PooledKVPrefixFlow>(*fx.instance, 8, 16,
-        std::nullopt, 42);
+    flow = std::make_unique<PooledKVPrefixFlow>(*fx.instance, 8, 16, 42);
     const std::vector<int32_t> promptA{1, 3, 5, 7, 9, 11, 13, 15, 17, 2, 4, 6};
     auto &hit = fx.instance->forwardSeat(1);
     hit.open(902); // used by (1) restore and (2) re-demotion
@@ -1219,7 +1202,7 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
     // 4 extents of floor: cap 4*8192 admits exactly two 12-row prefixes
     // (head+tail per prefix = 2 extents each).
     TraceFixture fx(4 * 8192);
-    PooledKVPrefixFlow flow(*fx.instance, 8, 16, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 16, 42);
     auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
                            std::uint64_t request_id, int seed) {
         auto rec = flow.admit(ns, prefix, "", "");
@@ -1270,7 +1253,7 @@ TEST(PooledServingSlotOwner, StoreQuotaCascadeDiscardsLowestIdleVictim)
 TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
 {
     TraceFixture fx(1 << 20, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
@@ -1335,7 +1318,7 @@ TEST(PooledServingSlotOwner, PendingOwnedDiscardRetiresExactAndHeals)
 TEST(PooledServingSlotOwner, PendingOwnedRefusesAdmissionUntilHealed)
 {
     TraceFixture fx(1 << 20, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2, std::nullopt, 42,
+    PooledServingSlotOwner owner(*fx.instance, 2, 42,
         /*metadata_capacity=*/4, /*retention_capacity=*/4, /*ram_capacity=*/1);
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
@@ -1398,8 +1381,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
 {
     // Prompt-boundary storage: each 8-row prefix = ONE rounded extent.
     TraceFixture fx(2 * 8192, 2);
-    PooledServingSlotOwner owner(*fx.instance, 2,
-        std::nullopt, 42, 4, 8, /*ram_capacity=*/1);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 8, /*ram_capacity=*/1);
     const std::vector<int32_t> p1{1, 3, 5, 7, 9, 11, 13, 15};
     const std::vector<int32_t> p2{2, 4, 6, 8, 10, 12, 14, 16};
     const std::vector<int32_t> p3{3, 5, 7, 9, 11, 13, 15, 17};
@@ -1455,7 +1437,7 @@ TEST(PooledServingSlotOwner, ContentLessRecordReadmitsThroughOwnerChannel)
 TEST(PooledServingSlotOwner, CascadeWithOnlyLiveRecordsRefusesIntact)
 {
     TraceFixture fx(4 * 8192);
-    PooledKVPrefixFlow flow(*fx.instance, 8, 16, std::nullopt, 42);
+    PooledKVPrefixFlow flow(*fx.instance, 8, 16, 42);
     auto storePrefix = [&](std::uint64_t ns, std::uint64_t prefix,
                            std::uint64_t request_id, int seed) {
         auto rec = flow.admit(ns, prefix, "", "");

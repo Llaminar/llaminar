@@ -77,8 +77,6 @@ public:
      * @param instance The composed instance (pool + table + optional disk
      *        route; disk-off serves RAM-only custody).
      * @param slots Resident serving slots (one binding per slot at a time).
-     * @param ceiling Operator retention-class ceiling (the flow resolver
-     *        enforces it at admission).
      * @param trust_domain The local route's authenticated trust domain
      *        (stamped at demotion, enforced at restore; never 0).
      * @param metadata_capacity/retention_capacity Bounded flow membership.
@@ -87,7 +85,7 @@ public:
      *        every request fresh and retains nothing.
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots,
-        std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
+        std::uint64_t trust_domain,
         std::size_t metadata_capacity, std::size_t retention_capacity,
         std::size_t ram_capacity = 0, PooledPrefixReuse reuse = PooledPrefixReuse::Enabled);
 

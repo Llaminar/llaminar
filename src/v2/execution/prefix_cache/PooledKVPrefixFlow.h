@@ -3,7 +3,7 @@
  * @brief One typed prefix flow over a composed instance (P3 M11).
  *
  * The prefix-flow WIRING: request admission (standard retention fields via
- * the §8.4 resolver with the operator ceiling) -> retention-owner record
+ * the §8.4 resolver) -> retention-owner record
  * (bounded admitted metadata) -> demotion run (PagedKVRetentionDemotion plan
  * + PagedKVDemotionExecutor over REAL binding exports, RAM-side retirement =
  * the binding truncate at the call boundary) -> restore run (real
@@ -122,25 +122,23 @@ public:
      *        disk route; disk-off keeps RAM-only custody).
      * @param metadata_capacity Bounded prefix-record membership (typed, > 0).
      * @param retention_capacity Bounded retention-owner membership (typed).
-     * @param ceiling Optional operator retention-class ceiling.
      * @param trust_domain The authenticated route trust domain (never 0).
      * @param ram_capacity Retained-backing frame cap (0 = retention capacity).
      * @throws std::invalid_argument on zero metadata capacity or trust domain.
      */
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,
-        std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
-        std::size_t ram_capacity);
+        std::uint64_t trust_domain, std::size_t ram_capacity);
     /** @overload RAM cap defaults to the retention capacity. */
     [[maybe_unused]]
     PooledKVPrefixFlow(PagedKVInstance &instance,
         std::size_t metadata_capacity, std::size_t retention_capacity,
-        std::optional<RetentionClass> ceiling, std::uint64_t trust_domain);
+        std::uint64_t trust_domain);
 
     /**
      * @brief Admit one request's retention intent (standard fields).
      * @return The typed record identity on success, or a precise refusal
-     * (unsupported retention value, above ceiling, full metadata).
+     * (unsupported retention value, full metadata).
      */
     std::optional<PooledPrefixRecord> admit(std::uint64_t namespace_id,
         std::uint64_t prefix_id, std::string_view cache_retention,

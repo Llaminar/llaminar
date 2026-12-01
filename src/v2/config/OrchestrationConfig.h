@@ -564,7 +564,6 @@ namespace llaminar2
         // =========================================================================
 
         PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents. ///< Enabled bounded tiered prefix-state cache settings
-        PagedKVTierConfig paged_kv_tiers; ///< Typed pooled paged-KV tier intents (design §4.3).
         /** @brief Review-sealed configurable, aligned serving geometry (page +
          * per-request prefill chunk as ONE typed pair; resolved once through
          * the canonical config + admission path). */

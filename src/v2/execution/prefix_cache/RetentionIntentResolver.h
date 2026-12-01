@@ -6,8 +6,6 @@
  * (Chat Completions `prompt_cache_retention`, `prompt_cache_key`). This
  * resolver is the single typed path from those fields to a §8.4 intent:
  * it validates the value against the code-owned class map (RetentionClassMap),
- * applies the operator ceiling (P0 baseline §4: a class rank GREATER than the
- * ceiling is refused with a precise diagnostic — never silently demoted),
  * hashes an explicit cache key into a retention namespace (keyless requests
  * carry no namespace and are reachable only through their own request), and
  * returns the exact typed intent or a precise refusal. No mutation, no
@@ -45,13 +43,6 @@ class RetentionIntentResolver final
 {
 public:
     /**
-     * @param ceiling Optional operator ceiling on accepted classes.
-     * @throws std::invalid_argument For an unrepresentable ceiling value
-     * (only explicit, valid RetentionClass values are accepted).
-     */
-    explicit RetentionIntentResolver(std::optional<RetentionClass> ceiling);
-
-    /**
      * @brief Resolve the two standard fields.
      * @param cache_retention The standard `prompt_cache_retention` value, or
      * empty when absent (absent -> code-owned default class).
@@ -62,11 +53,5 @@ public:
      */
     RetentionIntentResolution resolve(std::string_view cache_retention,
         std::string_view cache_key) const;
-
-    /** @return The operator ceiling (nullopt = no ceiling). */
-    std::optional<RetentionClass> ceiling() const noexcept { return ceiling_; }
-
-private:
-    std::optional<RetentionClass> ceiling_;
 };
 } // namespace llaminar2

@@ -13,7 +13,7 @@ namespace llaminar2
  * namespace. */
 TEST(RetentionIntentResolver, StandardFieldsResolvePrecisely)
 {
-    RetentionIntentResolver resolver{std::nullopt};
+    RetentionIntentResolver resolver;
     auto r = resolver.resolve("in_memory", "my-key");
     ASSERT_TRUE(r.ok()) << r.refusal;
     EXPECT_EQ(r.intent->cls, RetentionClass::InMemory);
@@ -43,7 +43,7 @@ TEST(RetentionIntentResolver, StandardFieldsResolvePrecisely)
  * never silently mapped (P0 §1: invalid_request_error semantics). */
 TEST(RetentionIntentResolver, UnsupportedValueRefuses)
 {
-    RetentionIntentResolver resolver{std::nullopt};
+    RetentionIntentResolver resolver;
     auto r = resolver.resolve("48h", "k");
     EXPECT_FALSE(r.ok());
     EXPECT_FALSE(r.refusal.empty());
@@ -51,32 +51,13 @@ TEST(RetentionIntentResolver, UnsupportedValueRefuses)
     EXPECT_FALSE(resolver.resolve("forever", "k").ok());
 }
 
-/** @test The operator ceiling (P0 §4) refuses a class rank above the ceiling
- * precisely and never demotes; a ceiling at or above the class accepts. */
-TEST(RetentionIntentResolver, CeilingRefusesAboveNeverDemotes)
+/** @test The server does not cap the retention a client may ask for: every
+ * supported value resolves. */
+TEST(RetentionIntentResolver, EverySupportedValueResolvesWithoutServerCap)
 {
-    RetentionIntentResolver ceiling_default{RetentionClass::Default};
-    auto r = ceiling_default.resolve("24h", "k");
-    EXPECT_FALSE(r.ok());
-    EXPECT_NE(r.refusal.find("exceeds the configured retention classes ceiling"),
-        std::string::npos);
-    // At the ceiling -> accepted.
-    EXPECT_TRUE(ceiling_default.resolve("in_memory", "k").ok());
-    EXPECT_TRUE(ceiling_default.resolve("", "k").ok()); // Default == ceiling.
-    RetentionIntentResolver ceiling_day{RetentionClass::TieredDay};
-    EXPECT_TRUE(ceiling_day.resolve("24h", "k").ok());
-    EXPECT_TRUE(ceiling_day.resolve("in_memory", "k").ok());
-    // No ceiling -> everything accepted.
-    RetentionIntentResolver none{std::nullopt};
-    EXPECT_TRUE(none.resolve("24h", "k").ok());
-    EXPECT_TRUE(none.resolve("in_memory", "k").ok());
-}
-
-/** @test An invalid ceiling value is unrepresentable and refuses at
- * construction. */
-TEST(RetentionIntentResolver, InvalidCeilingRefusesConstruction)
-{
-    EXPECT_THROW(RetentionIntentResolver{
-        static_cast<RetentionClass>(999)}, std::invalid_argument);
+    RetentionIntentResolver resolver;
+    EXPECT_TRUE(resolver.resolve("24h", "k").ok());
+    EXPECT_TRUE(resolver.resolve("in_memory", "k").ok());
+    EXPECT_TRUE(resolver.resolve("", "k").ok());
 }
 } // namespace llaminar2

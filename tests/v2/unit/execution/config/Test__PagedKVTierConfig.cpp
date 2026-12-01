@@ -93,19 +93,6 @@ TEST(PagedKVTierConfig, DiskLimitsRequireQuotaAndDirectory)
     EXPECT_FALSE(limits.valid()); // A directory alone is unconsumed.
 }
 
-/** @test The authored serving policy survives resolution unchanged. */
-TEST(PagedKVTierConfig, RetentionCeilingSurvivesResolutionUnchanged)
-{
-    PagedKVTierConfig intent;
-    intent.retention_classes_ceiling = RetentionClass::TieredDay;
-    auto runtime = RuntimeConfig::fromOrchestrationConfig(4096, 2, "fp32", "fp32",
-        FusedAttentionBackend::JIT, RoutedExpertComputePolicy::Apportioned,
-        MoEHotExpertCacheConfig{}, RoutedExpertPrefillRuntimeConfig{},
-        MoERebalanceRuntimeConfig{}, {}, intent);
-    ASSERT_TRUE(runtime.paged_kv_tiers.retention_classes_ceiling.has_value());
-    EXPECT_EQ(*runtime.paged_kv_tiers.retention_classes_ceiling, RetentionClass::TieredDay);
-}
-
 /** @test 'disabled' is not a storage mode: it refuses with a pointer to
  * --no-prefix-cache, and the four table modes parse. */
 TEST(PagedKVTierConfig, StorageModesParseAndDisabledRefuses)

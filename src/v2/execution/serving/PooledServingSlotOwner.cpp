@@ -21,7 +21,7 @@ std::uint64_t contentHash(const void *data, std::size_t bytes)
 } // namespace
 
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
-    int slots, std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
+    int slots, std::uint64_t trust_domain,
     std::size_t metadata_capacity, std::size_t retention_capacity,
     std::size_t ram_capacity, PooledPrefixReuse reuse)
     : instance_(instance), slots_(slots),
@@ -37,7 +37,7 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     flow_record_.resize(static_cast<std::size_t>(slots_));
     intent_cls_.resize(static_cast<std::size_t>(slots_));
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
-        metadata_capacity, retention_capacity, ceiling, trust_domain_,
+        metadata_capacity, retention_capacity, trust_domain_,
         ram_capacity);
 }
 
@@ -84,7 +84,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         return false;
     }
     // D1 correction: retention intent resolves BEFORE any mutation — the
-    // resolver/ceiling gate applies to misses, disk hits AND ram stem hits.
+    // resolver gate applies to misses, disk hits AND ram stem hits.
     const auto resolution = flow_->resolveIntent(retention, key);
     if (!resolution.ok())
     {
@@ -333,7 +333,7 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
     if (!admitted)
     {
         error = "pooled retention admission refused (unsupported value, "
-                "above the operator ceiling, duplicate or full metadata)";
+                "duplicate or full metadata)";
         return false;
     }
     if (!flow_->takeHolder(ns, prefix))
