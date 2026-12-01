@@ -10066,6 +10066,8 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PrefixAr
 add_executable(v2_test_prompt_embedding_staging unit/execution/Test__PromptEmbeddingStaging.cpp)
 target_include_directories(v2_test_prompt_embedding_staging PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(v2_test_prompt_embedding_staging PRIVATE GTest::gtest GTest::gtest_main)
+# Device-produced rows use std::span (C++20); this target links no core library.
+target_compile_features(v2_test_prompt_embedding_staging PRIVATE cxx_std_20)
 add_v2_test(V2_Integration_PromptEmbeddingMapLifecycle
     COMMAND $<TARGET_FILE:v2_test_prompt_embedding_staging>
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;Lifecycle;Regression"
