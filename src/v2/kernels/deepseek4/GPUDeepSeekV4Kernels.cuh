@@ -17,7 +17,8 @@
  *    the CPU bundle bit-for-bit despite the TU's fast-math policy.
  *  - indexer: bounded passes of scoreRows rows; each pass scores (row, block
  *    tile) into the admitted scratch, then runs a per-row 4-pass radix
- *    selection of the top-k float keys (ties by lower id).
+ *    selection of the top-k float keys (ties by lower id) and an ordered
+ *    emission split over contiguous per-thread id ranges.
  *  - sparseAttention: one CTA per (row, head); each warp runs an online
  *    softmax over a strided subset of keys, warps merge in shared memory.
  *  - groupedProjection: one warp per output, decoding Q8_0/BF16/FP32 rows.
@@ -448,12 +449,65 @@ __global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
 static_assert(kDeepSeekV4IndexerScoreThreads == static_cast<int>(kThreads),
               "the indexer score grid helper assumes the shared CTA width");
 
+/** @brief Heads whose block dots one thread keeps live while a decoded key block is reused. */
+inline constexpr int kIndexerHeadGroup = 16;
+
+/**
+ * @brief One pool block's indexer score, decoding each FP4 key block once per head group.
+ * @details Bit-identical to accumulating qat::indexerDot per head: every head's
+ * dot still sums its 32-element blocks in ascending order with the same fused
+ * multiply-adds and per-block E8M0 scale, and heads still enter the score in
+ * ascending order. Only the decode of the shared key, which qat::indexerDot
+ * repeats for every head, is hoisted across kIndexerHeadGroup heads.
+ */
+__device__ inline float indexerScore(const IndexerTopKArgs &a, const float *query, const float *w,
+                                     const std::uint8_t *entry)
+{
+    const int dim = a.format.headDim;
+    float score = 0.0f;
+    for (int h0 = 0; h0 < a.heads; h0 += kIndexerHeadGroup)
+    {
+        float dot[kIndexerHeadGroup];
+#pragma unroll
+        for (int j = 0; j < kIndexerHeadGroup; ++j) dot[j] = 0.0f;
+        for (int blk = 0; blk < a.format.scaleCount(); ++blk)
+        {
+            float key[kFP4BlockSize];
+#pragma unroll
+            for (int i = 0; i < kFP4BlockSize; i += 2)
+            {
+                const std::uint8_t pair = entry[(blk * kFP4BlockSize + i) / 2];
+                key[i] = qat::decodeE2M1(static_cast<std::uint8_t>(pair & 0xFu));
+                key[i + 1] = qat::decodeE2M1(static_cast<std::uint8_t>(pair >> 4));
+            }
+            const float scale = qat::exp2i(static_cast<int>(entry[a.format.scaleOffset() + blk]) - 127);
+#pragma unroll
+            for (int j = 0; j < kIndexerHeadGroup; ++j)
+            {
+                if (h0 + j >= a.heads) break;
+                const float *q = query + (h0 + j) * dim + blk * kFP4BlockSize;
+                float block = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kFP4BlockSize; ++i) block = qat::fmaRn(q[i], key[i], block);
+                dot[j] = qat::fmaRn(block, scale, dot[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kIndexerHeadGroup; ++j)
+        {
+            if (h0 + j >= a.heads) break;
+            score = qat::indexerAccumulate(score, dot[j], w[h0 + j], a.weightScale);
+        }
+    }
+    return score;
+}
+
 /**
  * @brief Score kernel for one bounded pass: grid (row sweep CTA, pass row).
  * @details gridDim.x is deepSeekV4IndexerScoreGridX(poolRows); the CTAs of a
  * row grid-stride over its visible pool blocks. Each thread scores one pool
- * block per sweep against all heads with the shared qat::indexerDot order and
- * a fused-multiply-add head accumulation, the same arithmetic as the CPU
+ * block per sweep against all heads (indexerScore: the qat::indexerDot order
+ * and a fused-multiply-add head accumulation), the same arithmetic as the CPU
  * bundle (bit-identical scores). The visibility test precedes the query
  * staging, so a CTA without a visible block reads nothing else.
  */
@@ -474,13 +528,7 @@ __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a
     const int stride = static_cast<int>(gridDim.x) * kThreads;
     for (int b = first + static_cast<int>(threadIdx.x); b < visible; b += stride)
     {
-        const std::uint8_t *entry = a.pool + static_cast<std::size_t>(b) * a.format.entryBytes();
-        float score = 0.0f;
-        for (int h = 0; h < a.heads; ++h)
-        {
-            score = qat::indexerAccumulate(score, qat::indexerDot(a.format, query + h * dim, entry), w[h], a.weightScale);
-        }
-        rowScores[b] = score;
+        rowScores[b] = indexerScore(a, query, w, a.pool + static_cast<std::size_t>(b) * a.format.entryBytes());
     }
 }
 
@@ -534,23 +582,49 @@ __global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs 
         }
         __syncthreads();
     }
-    // Emit keys > T, then the lowest-id `remaining` keys equal to T, in id order.
-    __shared__ int written;
-    __shared__ int tiesTaken;
-    if (threadIdx.x == 0) { written = 0; tiesTaken = 0; }
-    __syncthreads();
-    if (keep > 0 && threadIdx.x == 0)
+    // Emit keys > T, then the lowest-id `remaining` keys equal to T, in id
+    // order. Each thread owns one contiguous id range; a fixed serial scan of
+    // the per-thread counts gives every range its output offset and the number
+    // of threshold ties before it, so the output equals one in-order scan.
+    __shared__ int aboveBefore[kThreads];
+    __shared__ int tiesBefore[kThreads];
+    if (keep > 0)
     {
-        // Sequential in-order emission keeps the output deterministic and
-        // sorted; the scan touches each visible block once.
-        for (int b = 0; b < visible; ++b)
+        const int span = (visible + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads);
+        const int begin = min(visible, static_cast<int>(threadIdx.x) * span);
+        const int end = min(visible, begin + span);
+        int above = 0, ties = 0;
+        for (int b = begin; b < end; ++b)
         {
             const unsigned key = orderedKey(scores[b]);
-            if (key > prefix || (key == prefix && tiesTaken < static_cast<int>(remaining)))
+            above += key > prefix;
+            ties += key == prefix;
+        }
+        aboveBefore[threadIdx.x] = above;
+        tiesBefore[threadIdx.x] = ties;
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            int aboveSum = 0, tieSum = 0;
+            for (unsigned t = 0; t < kThreads; ++t)
             {
-                if (key == prefix) ++tiesTaken;
-                out[written++] = b;
+                const int nextAbove = aboveSum + aboveBefore[t], nextTies = tieSum + tiesBefore[t];
+                aboveBefore[t] = aboveSum;
+                tiesBefore[t] = tieSum;
+                aboveSum = nextAbove;
+                tieSum = nextTies;
             }
+        }
+        __syncthreads();
+        int tie = tiesBefore[threadIdx.x];
+        int at = aboveBefore[threadIdx.x] + min(tie, static_cast<int>(remaining));
+        for (int b = begin; b < end; ++b)
+        {
+            const unsigned key = orderedKey(scores[b]);
+            if (key > prefix)
+                out[at++] = b;
+            else if (key == prefix && tie++ < static_cast<int>(remaining))
+                out[at++] = b;
         }
     }
     __syncthreads();

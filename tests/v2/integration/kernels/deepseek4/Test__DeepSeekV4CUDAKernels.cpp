@@ -386,6 +386,54 @@ TEST_F(DeepSeekV4CUDAKernels, IndexerScoreGridIsBoundedAndSweepsVisibleBlocksExa
     CUDA_OK(cudaGraphDestroy(graph));
 }
 
+/**
+ * @test Ordered top-k emission is exact when threshold ties span every thread range.
+ *
+ * Every pool key is identical, so every visible score ties at the threshold.
+ * The parallel emission must still return the lowest block ids in ascending
+ * order, exactly as the CPU and the former single-thread scan do. Visible
+ * extents cover fewer blocks than threads, one per thread, and uneven ranges.
+ */
+TEST_F(DeepSeekV4CUDAKernels, IndexerSelectionOfUniformScoresTakesLowestIds)
+{
+    const int heads = 4, dim = 128, topK = 37, ratio = 4, poolRows = 5000;
+    const std::vector<int> visible{1, 36, 37, 255, 256, 1000, 4999, 5000};
+    const int rows = static_cast<int>(visible.size());
+    const PackedIndexerKeyFormat format{dim};
+    auto query = randomVector(static_cast<std::size_t>(rows) * heads * dim, 61);
+    for (int t = 0; t < rows * heads; ++t) qat::apply(ActivationQuant::HadamardFP4, &query[t * dim], dim, 0);
+    std::vector<float> weights(static_cast<std::size_t>(rows) * heads, 1.0f);
+    auto key = randomVector(dim, 62);
+    qat::hadamard(key.data(), dim);
+    std::vector<std::uint8_t> one(format.entryBytes());
+    qat::packIndexerKey(format, key.data(), one.data());
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(poolRows) * format.entryBytes());
+    for (std::size_t i = 0; i < pool.size(); ++i) pool[i] = one[i % one.size()];
+    std::vector<std::int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = visible[r] * ratio;
+    std::vector<std::int32_t> cpuSelected(static_cast<std::size_t>(rows) * topK);
+    std::vector<float> cpuScores(static_cast<std::size_t>(rows) * poolRows, NAN);
+    IndexerTopKArgs a{{rows, nullptr}, heads, format, ratio, topK, poolRows, rows, pos.data(), query.data(),
+                      weights.data(), 0.125f, pool.data(), cpuScores.data(), cpuSelected.data()};
+    cpu_->indexerTopK(a, nullptr);
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < topK; ++i)
+            ASSERT_EQ(cpuSelected[static_cast<std::size_t>(r) * topK + i], i < visible[r] ? i : -1);
+
+    DeviceBuffer<std::int32_t> dPos(rows), dSelected(cpuSelected.size());
+    DeviceBuffer<float> dQuery(query.size()), dWeights(weights.size()), dScores(cpuScores.size());
+    DeviceBuffer<std::uint8_t> dPool(pool.size());
+    a.positions = upload(dPos, pos);
+    a.query = upload(dQuery, query);
+    a.weights = upload(dWeights, weights);
+    a.pool = upload(dPool, pool);
+    a.scores = dScores.data;
+    a.selected = dSelected.data;
+    upload(dSelected, std::vector<std::int32_t>(cpuSelected.size(), -7));
+    gpu_->indexerTopK(a, stream_);
+    EXPECT_EQ(download(dSelected), cpuSelected);
+}
+
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
 {
     const int heads = 4, window = 8, seq = 40, ratio = 4, topK = 4;
