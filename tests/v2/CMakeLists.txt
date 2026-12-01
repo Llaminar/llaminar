@@ -10218,7 +10218,7 @@ if(HAVE_CUDA)
         COMMAND $<TARGET_FILE:v2_test_deepseek4_device_vision_tower>
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Vision;Multimodal;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 300)
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DeviceVisionTower)
 endif()
 
