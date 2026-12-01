@@ -210,6 +210,7 @@ capacity without raising a budget to fit the test, and case 1 meets design
 | Slice | Content | State |
 |---|---|---|
 | 3.1 | CPU attention reads each KV block once per KV head or token row, byte-identical for every codec, on contiguous and paged operands | In progress, not pushed [reported] |
+| 3.1b | Fixed arithmetic order in the CPU attention and codec kernels this PR rewrites (design §6.3, decision 38). One change to develop's attention bytes, with KLD and throughput evidence against develop; the `noinline` remedies of 3.1 that only guarded compiler choices go. Before 3.2. | Open |
 | 3.2 | `fp16`: page layout, view, append, native 16-bit attention, archive section, disk, prefix attach, partial tail, copy on write, rollback | Open |
 | 3.3 | `q16_1` on disk: archive section, put, import, restore. Ends the interim refusal of §3. | Open |
 | 3.4 | Codecs with a request basis (design §6.4): `q8_1`, then `tq4` and `tq`. Basis record, layout, append, attention, copy on write, archive, restore. | Open |

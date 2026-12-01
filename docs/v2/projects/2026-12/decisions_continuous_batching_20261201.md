@@ -53,5 +53,6 @@ the last commit that has them.
 | 35 | 2026-12-01 | The KV of a generated answer may back a later request's prefix only where it is proved, per backend and codec, that generation and a prompt pass write identical bytes. Otherwise prefix entries cover the prompt only, as on develop. Not required for the merge. | Operator to the reviewer | §7.2; plan step 9 |
 | 36 | 2026-12-01 | If a request carries both TTL fields, the longer TTL applies. | Operator to the reviewer | §7.3 |
 | 37 | 2026-12-01 | "Nothing is lost" is measured against what is on develop. Models that are coming, DeepSeek-V4 first, are considered in the design now, so that they fit the pool when they arrive. | Operator to the reviewer | §6.6; plan, "Coming: DeepSeek-V4" |
+| 38 | 2026-12-01 | The CPU attention and codec kernels this PR rewrites fix their own arithmetic order, so bytes no longer depend on compiler choices. Develop's attention results change once in the last bits; against develop these kernels are judged by KLD and throughput, and byte equality is required inside the new system. No global contraction flag. | Operator to the reviewer, on a question from plan step 3.1 | §6.3; plan step 3.1b |
 
 Points that are still open, if any, are in the design, §17.

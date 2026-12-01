@@ -484,11 +484,29 @@ scale across physical cores.
 
 On CPU, attention reads each KV block once per KV head, or once per token row,
 chosen by geometry. It never re-reads a block once per query head of a grouped
-query, and it stays byte-identical for every codec.
+query.
 
-Acceptance is on real models. The pooled path of a codec gives the same first
-logits as that codec gives on develop. The quality of a codec against the
-`fp32` reference is judged by KLD.
+The attention and codec kernels this work rewrites fix their own arithmetic
+order: explicit fused operations, or the per-function attribute develop uses
+for its exact kernels (`optimize("fp-contract=off", "no-associative-math")`).
+Develop leaves contraction to the compiler in these kernels, so GCC decides
+where a multiply and an add are fused, and that changes with inlining, with
+the instantiation and with unrelated edits in the same file. With a fixed
+order the bytes depend only on the source: not on inlining, the worker count,
+the chunking, or contiguous against paged operands. Tests pin that inside the
+build.
+
+Fixing the order changes develop's attention results once, in the last bits.
+For these kernels the comparison against develop is therefore an accuracy
+bound, not byte equality: KLD against the `fp32` reference no worse than
+develop's for the same codec, and no loss of throughput. Byte equality is
+required inside the new system. Bytes are not promised across compilers for
+kernels outside this set; the version of the numerical boundary in prefix
+identity (§7.1) changes with the order, so entries stored before it are not
+reused.
+
+Acceptance is on real models. The quality of a codec against the `fp32`
+reference is judged by KLD.
 
 ### 6.4 Codecs that need more than the page bytes
 
@@ -1201,35 +1219,4 @@ hardware and context. No advantage over another engine is assumed.
 Add new ones here as they come up, and move them to the decision log when
 they are settled.
 
-- **What "identical bytes" is measured against (§6, §7.2).** Raised from plan
-  step 3.1. Develop sets no floating-point contraction flag for CPU kernels,
-  so GCC may fuse a multiply and an add where it likes, and the choice can
-  change with the compiler version or an unrelated edit in the same file.
-  Develop switches this off per function for kernels that must be exact
-  (`optimize("fp-contract=off", "no-associative-math")`, for example in
-  `CPUAttentionKeyQ8.h`).
-
-  Step 3.1 kept the CPU attention bytes equal to develop while restructuring
-  the traversal. That took four rounds of work on compiled code with the
-  source arithmetic unchanged: a differently typed instantiation, a changed
-  inlining budget, two inlined copies of one callback (which made bytes depend
-  on the worker count) and a dispatcher that became inlined. The remedies are
-  `noinline` bodies and single call sites, pinned by tests. Every later slice
-  that adds a 16-bit path pays the same. [reported by the step 3 implementer]
-
-  Three options:
-
-  1. Keep develop's bytes. Identity holds within one build; paths that must
-     agree share one out-of-line body, pinned by a test. The cost above
-     recurs per slice.
-  2. The attention and codec kernels this PR rewrites fix their own
-     arithmetic order, by explicit fused operations or the attribute. Bytes
-     then no longer depend on inlining. This changes develop's attention
-     results once, in the last bits, and needs KLD and performance evidence.
-     Recommended, as one slice before step 3.2.
-  3. Contraction off for all CPU kernels. Changes every CPU result and may
-     cost speed; not for this PR.
-
-  In every option bytes are not promised across compilers for kernels outside
-  the fixed set, and the version of the numerical boundary in prefix identity
-  (§7.1) covers stored entries.
+Nothing is open at present.
