@@ -456,9 +456,12 @@ namespace llaminar2
                 ChatTemplateResolver::resolve(config.chat_template_override, tokenizer, mpi_ctx->rank());
                 if (!config.image_paths.empty() && config.mmproj_path.empty())
                     throw std::invalid_argument("--image requires --mmproj");
-                // Multi-rank placements reject image requests at prefill
-                // admission; the tower is host-only and needs no device.
-                image_encoder = createPromptImageEncoder(config.mmproj_path, config.model_path, *mpi_ctx);
+                // The tower runs on the continuation device (CUDA: device
+                // tower in its admitted VisionDeviceTower line; CPU: host
+                // tower). Multi-rank placements reject image requests at
+                // prefill admission.
+                image_encoder = createPromptImageEncoder(config.mmproj_path, config.model_path, *mpi_ctx,
+                                                         runner->primaryDeviceId(), runner->physicalMemoryAuthority());
                 if (image_encoder)
                 {
                     const auto ids = tokenizer->encode(image_encoder->placeholderText(), false);

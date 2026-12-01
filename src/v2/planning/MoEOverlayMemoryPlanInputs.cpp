@@ -582,7 +582,8 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             .gpu_weight_load = request.gpu_weight_load,
             .graph_family = family, .original_expert_manifest=request.original_expert_manifest,
             .weight_precision=request.weight_precision,.native_source_placement=request.native_source_placement,
-            .original_cpu_stage_program=request.original_cpu_stage_program},
+            .original_cpu_stage_program=request.original_cpu_stage_program,
+            .vision_tower=request.vision_tower},
         .prefill_segment_rows = segment_rows,
         .model_graph_identity_count = graph_identities};
 }

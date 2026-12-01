@@ -70,8 +70,10 @@ namespace llaminar2
      * @brief Prefix-cache key tokens of a multimodal prompt.
      * @details Prefix keys hash token ids, but every image uses the same
      * sentinel ids. Each position whose embedding is replaced by a prompt row
-     * is keyed instead by an FNV-1a hash of its sentinel id and the exact
-     * FP32 row bytes, mapped to a negative id that no vocabulary token uses.
+     * is keyed instead by an FNV-1a hash of its sentinel id and the row's
+     * content hash (PromptEmbeddingRows::rowContentHash: exact FP32 bytes for
+     * host rows, the producing image inputs for device-produced rows), mapped
+     * to a negative id that no vocabulary token uses.
      * Forwards always consume the real tokens; only lookup and harvest keys
      * use this vector, so equal images share prefix state and different
      * images never do.
@@ -376,6 +378,10 @@ namespace llaminar2
         PrefixRuntimeStateSnapshot prefixStateProbe(
             const PrefixProbeCapturePolicy &capture_policy = PrefixProbeCapturePolicy::fromEnvironment()) const override;
         DeviceId primaryDeviceId() const override;
+        std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const override
+        {
+            return physical_memory_authority_;
+        }
 
         // =====================================================================
         // IOrchestrationRunner: Advanced

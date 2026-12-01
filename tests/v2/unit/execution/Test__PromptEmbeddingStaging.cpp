@@ -8,6 +8,10 @@
  * never reads a stale image row. Only manual HTTP image -> text -> image runs
  * had observed this; these tests exercise the staging owner that both CPU and
  * GPU participants use, without a model or accelerator.
+ *
+ * Device-produced rows (the CUDA vision tower writes the bank at admission)
+ * follow the same map lifecycle; the DeviceRows tests prove that, and that a
+ * malformed deferred payload is rejected before it can owe any words.
  */
 #include "execution/PromptEmbeddingStaging.h"
 
@@ -38,6 +42,43 @@ void publish(PromptEmbeddingStaging &staging, std::vector<std::int32_t> &bank_ma
     const auto &words = staging.mapWords();
     std::copy(words.begin(), words.end(), bank_map.begin());
     staging.markPublished(/*retain_rows=*/true);
+}
+/** @brief Device-free producer: only geometry, no GPU work (encodeIntoBank is never called here). */
+class FakeDeviceEncoder final : public IPromptEmbeddingDeviceEncoder
+{
+public:
+    DeviceId device() const noexcept override { return DeviceId::cuda(0); }
+    int width() const noexcept override { return kBank.width; }
+    std::size_t learnedRowCount() const noexcept override { return 2; }
+    void validate(std::span<const PromptImagePatches>) const override {}
+    void encodeIntoBank(std::span<const PromptImagePatches>, float *, std::size_t, void *) const override
+    {
+        ADD_FAILURE() << "staging never encodes";
+    }
+};
+
+/** @brief Device rows: 2 learned rows, then one image per entry of @p slots. */
+std::shared_ptr<PromptEmbeddingRows> deviceRows(std::vector<std::int32_t> positions, std::vector<std::size_t> slots)
+{
+    auto device = std::make_shared<PromptEmbeddingDeviceRows>();
+    device->encoder = std::make_shared<FakeDeviceEncoder>();
+    device->row_count = 2;
+    device->row_hashes = {11, 12};
+    for (const auto count : slots)
+    {
+        PromptImagePatches image;
+        image.bank_row = device->row_count;
+        image.perm.assign(count, 0);
+        image.content_hash = 100 + device->row_count;
+        for (std::size_t s = 0; s < count; ++s) device->row_hashes.push_back(image.content_hash * 1000 + s);
+        device->row_count += count;
+        device->images.push_back(std::move(image));
+    }
+    auto rows = std::make_shared<PromptEmbeddingRows>();
+    rows->width = kBank.width;
+    rows->device_rows = std::move(device);
+    rows->position_rows = std::move(positions);
+    return rows;
 }
 } // namespace
 
@@ -173,5 +214,99 @@ TEST(PromptEmbeddingStaging, RandomRequestStreamsNeverExposeAStaleRow)
             ASSERT_EQ(bank, expected) << "stream " << stream << " request " << request;
         }
     }
+}
+/** @test Device rows follow the same image -> text -> image map lifecycle as host rows. */
+TEST(PromptEmbeddingStaging, DeviceRowsImageTextImageClearsEveryPreviouslyNamedPosition)
+{
+    PromptEmbeddingStaging staging;
+    std::vector<std::int32_t> bank(kBank.map_capacity, 0);
+    const auto first = deviceRows({0, 1, 3, 4, 5, 2, 0}, {3});
+    ASSERT_TRUE(first->valid());
+    EXPECT_EQ(first->source(), PromptEmbeddingRowSource::Device);
+    EXPECT_EQ(first->rowCount(), 5u);
+    ASSERT_TRUE(staging.stage(first, kBank));
+    ASSERT_NE(staging.rows(), nullptr);
+    EXPECT_EQ(staging.rows()->source(), PromptEmbeddingRowSource::Device);
+    publish(staging, bank);
+    EXPECT_EQ(std::vector<std::int32_t>(bank.begin(), bank.begin() + 7), (std::vector<std::int32_t>{0, 1, 3, 4, 5, 2, 0}));
+    // The producer's host inputs stay retained as the asynchronous source.
+    EXPECT_NE(staging.rows(), nullptr);
+
+    ASSERT_TRUE(staging.stage(nullptr, kBank));
+    EXPECT_EQ(staging.mapWords(), std::vector<std::int32_t>(7, 0));
+    publish(staging, bank);
+    EXPECT_EQ(bank, std::vector<std::int32_t>(kBank.map_capacity, 0));
+
+    ASSERT_TRUE(staging.stage(deviceRows({3, 1}, {1}), kBank));
+    publish(staging, bank);
+    EXPECT_EQ(std::vector<std::int32_t>(bank.begin(), bank.begin() + 3), (std::vector<std::int32_t>{3, 1, 0}));
+}
+
+/** @test A device request that fails before publication still leaves the published map owed. */
+TEST(PromptEmbeddingStaging, DeviceRowsFailedBeforePublicationStillClearsThePublishedMap)
+{
+    PromptEmbeddingStaging staging;
+    std::vector<std::int32_t> bank(kBank.map_capacity, 0);
+    ASSERT_TRUE(staging.stage(deviceRows(std::vector<std::int32_t>(9, 3), {2, 1}), kBank));
+    publish(staging, bank);
+    ASSERT_TRUE(staging.stage(deviceRows({3}, {1}), kBank)); // fails before admission
+    ASSERT_TRUE(staging.stage(imageRows({1, 1}, 1), kBank));  // host rows after device rows
+    EXPECT_EQ(staging.mapWords(), (std::vector<std::int32_t>{1, 1, 0, 0, 0, 0, 0, 0, 0}));
+    publish(staging, bank);
+    EXPECT_EQ(std::vector<std::int32_t>(bank.begin(), bank.begin() + 10),
+              (std::vector<std::int32_t>{1, 1, 0, 0, 0, 0, 0, 0, 0, 0}));
+}
+
+/** @test Malformed device payloads are invalid and never change the owed words. */
+TEST(PromptEmbeddingStaging, MalformedDeviceRowsAreRejectedBeforeStaging)
+{
+    PromptEmbeddingStaging staging;
+    ASSERT_TRUE(staging.stage(imageRows({1, 0, 1}, 1), kBank));
+    const auto owed = staging.mapWords();
+
+    auto both_sources = deviceRows({1}, {1});
+    both_sources->rows.assign(kBank.width, 1.0f);
+    auto no_encoder = deviceRows({1}, {1});
+    {
+        auto device = std::make_shared<PromptEmbeddingDeviceRows>(*no_encoder->device_rows);
+        device->encoder.reset();
+        no_encoder->device_rows = device;
+    }
+    auto hash_count = deviceRows({1}, {1});
+    {
+        auto device = std::make_shared<PromptEmbeddingDeviceRows>(*hash_count->device_rows);
+        device->row_hashes.pop_back();
+        hash_count->device_rows = device;
+    }
+    auto gap = deviceRows({1}, {1, 1});
+    {
+        auto device = std::make_shared<PromptEmbeddingDeviceRows>(*gap->device_rows);
+        device->images.back().bank_row += 1;
+        gap->device_rows = device;
+    }
+    auto wrong_width = deviceRows({1}, {1});
+    wrong_width->width = kBank.width + 1;
+    auto beyond_rows = deviceRows({7}, {2});
+    for (const auto &rejected : {both_sources, no_encoder, hash_count, gap, wrong_width, beyond_rows,
+                                 deviceRows({1}, {kBank.row_capacity})})
+    {
+        EXPECT_FALSE(staging.stage(rejected, kBank));
+        EXPECT_EQ(staging.mapWords(), owed);
+        EXPECT_TRUE(staging.pending());
+    }
+}
+
+/** @test Content hashes: host rows hash their exact bytes, device rows report the producer's hashes. */
+TEST(PromptEmbeddingStaging, RowContentHashesBindRowContent)
+{
+    auto host = imageRows({1, 2}, 2);
+    auto changed = std::make_shared<PromptEmbeddingRows>(*host);
+    changed->rows[2] = 2.0f; // first value of row 1
+    EXPECT_EQ(host->rowContentHash(0), changed->rowContentHash(0));
+    EXPECT_NE(host->rowContentHash(1), changed->rowContentHash(1));
+    EXPECT_EQ(host->rowContentHash(0), host->rowContentHash(1)) << "equal bytes, equal hash";
+    const auto device = deviceRows({1, 3}, {2});
+    EXPECT_EQ(device->rowContentHash(0), 11u);
+    EXPECT_EQ(device->rowContentHash(3), device->device_rows->row_hashes[3]);
 }
 } // namespace llaminar2

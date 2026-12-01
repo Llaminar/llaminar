@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include "../../utils/OpenMPUtils.h"
 
@@ -339,7 +340,8 @@ namespace llaminar2::deepseek4
         return sentinels_[static_cast<int>(role)];
     }
 
-    std::vector<float> DeepSeekV4VisionEncoder::encode(const PreparedImage &img) const
+    std::vector<float> DeepSeekV4VisionEncoder::encode(const PreparedImage &img,
+                                                       std::vector<std::vector<float>> *layer_trace) const
     {
         const int N = img.vit_h * img.vit_w, D = dim_, H = heads_, hd = D / H, K = 3 * config_.patch * config_.patch;
         if (N <= 0 || img.patches.size() != static_cast<std::size_t>(N) * K)
@@ -448,8 +450,10 @@ namespace llaminar2::deepseek4
                 linear(mlp_g.data(), rows, inter_, blk.down_w, nullptr, D, &o[static_cast<std::size_t>(r0) * D], widen);
             }
             for (std::size_t i = 0; i < ND; ++i) x[i] += o[i];
+            if (layer_trace) layer_trace->push_back(x);
         }
         rmsNorm(x.data(), N, D, post_ln_, a.data());
+        if (layer_trace) layer_trace->push_back(a);
 
         // Aligner: 3x3 (merge x merge) unfold over the zero-padded grid, channel-major.
         const int r = config_.merge, LH = img.llm_h, LW = img.llm_w, U = D * r * r, L = LH * LW;
@@ -499,6 +503,7 @@ namespace llaminar2::deepseek4
             if (src < 0 || src >= L) throw std::invalid_argument("DeepSeek-V4 vision block order is out of range");
             std::copy_n(&h2[static_cast<std::size_t>(src) * text_dim_], text_dim_, &rows[slot * text_dim_]);
         }
+        if (layer_trace) layer_trace->push_back(rows);
         return rows;
     }
 
@@ -592,6 +597,33 @@ namespace llaminar2::deepseek4
     }
 
     /**
+     * @brief Host bytes of one image's decode/prepare phase (single authority).
+     * @details stb's buffer and its RgbImage copy (2 x 3P); then the decoded
+     * image, one resize intermediate (<= 3P), the resized/padded pixels and the
+     * padded copy (each <= N*K bytes), and finally the FP32 patches beside the
+     * decoded image and pixels. P is the admitted decoded-pixel bound.
+     */
+    static std::size_t visionPrepareImageHostBytes(std::size_t N, std::size_t K)
+    {
+        const std::size_t P = static_cast<std::size_t>(kHostDecodedPixelBound);
+        return std::max({2u * 3u * P, 3u * P + 3u * P + 2u * N * K, 3u * P + N * K + sizeof(float) * N * K});
+    }
+
+    std::size_t visionPreparedRequestHostBytes(const VisionTowerGeometry &g)
+    {
+        g.validate();
+        // Device placement: each image keeps only its FP32 patches and its
+        // block/perm order on the host until the request-admission H2D; the
+        // decode/prepare transient is one image at a time.
+        const std::size_t N = static_cast<std::size_t>(g.maxPatches());
+        const std::size_t K = static_cast<std::size_t>(g.patchWidth());
+        const std::size_t retained = sizeof(float) * N * K + sizeof(std::int32_t) *
+            (static_cast<std::size_t>(maxImageSlotsPerImage(g.preprocess.max_tokens)) +
+             static_cast<std::size_t>(g.maxSlots()));
+        return retained * static_cast<std::size_t>(kMaxImagesPerRequest) + visionPrepareImageHostBytes(N, K);
+    }
+
+    /**
      * @brief Shared worst-case host request workspace (bytes); single authority.
      *
      * Mirrors the lifetimes of DeepSeekV4PromptImageEncoder::expand and encode():
@@ -610,7 +642,6 @@ namespace llaminar2::deepseek4
         const std::size_t U = D * merge * merge;                           // unfolded width
         const std::size_t hd = D / heads;
         const std::size_t tile = std::min<std::size_t>(kVisionRowTile, N);
-        const std::size_t P = static_cast<std::size_t>(kHostDecodedPixelBound);
         constexpr std::size_t f = sizeof(float);
 
         // Widening scratch: the largest chunk any projection uses.
@@ -618,12 +649,7 @@ namespace llaminar2::deepseek4
         for (const std::size_t k : {K, D, I, U, T})
             widen = std::max(widen, widenChunkRows(k) * k);
 
-        // Decode/prepare phase (bytes): stb's buffer and its RgbImage copy
-        // (2 x 3P); then the decoded image, one resize intermediate (<= 3P),
-        // the resized/padded pixels and the padded copy (each <= N*K bytes),
-        // and finally the FP32 patches beside the decoded image and pixels.
-        const std::size_t prepare = std::max({2u * 3u * P, 3u * P + 3u * P + 2u * N * K,
-                                              3u * P + N * K + f * N * K});
+        const std::size_t prepare = visionPrepareImageHostBytes(N, K);
         // Encode phase (bytes): patches, widening scratch, RoPE tables and the
         // larger of the ViT working set and the aligner working set.
         const std::size_t vit = 6u * N * D + tile * N + 2u * tile * I;
@@ -641,6 +667,52 @@ namespace llaminar2::deepseek4
             static_cast<std::size_t>(inter_), static_cast<std::size_t>(text_dim_),
             static_cast<std::size_t>(config_.merge), static_cast<std::size_t>(config_.patch),
             static_cast<std::size_t>(heads_));
+    }
+
+    void VisionTowerGeometry::validate() const
+    {
+        if (dim <= 0 || heads <= 0 || inter <= 0 || text_dim <= 0 || layers <= 0 || dim % heads != 0 ||
+            (dim / heads) % 4 != 0 || preprocess.patch <= 0 || preprocess.merge <= 0 || preprocess.min_pixels <= 0 ||
+            preprocess.max_tokens <= kCompressPadTo)
+            throw std::invalid_argument("DeepSeek-V4 vision tower geometry is degenerate");
+    }
+
+    VisionTowerGeometry VisionTowerGeometry::fromMmproj(const std::string &path, const IMPIContext &mpi, int text_dim)
+    {
+        TensorFactory factory(mpi);
+        ModelLoader loader(&factory);
+        loader.setUseMmap(false);
+        if (!loader.loadModel(path))
+            throw std::runtime_error("Cannot read DeepSeek-V4 mmproj metadata from " + path);
+        loader.sealTensorSources();
+        if (loader.architecture() != "clip" || loader.getString("clip.projector_type") != "deepseek4v")
+            throw std::invalid_argument("--mmproj " + path + " is not a llama.cpp deepseek4v projector");
+        const auto find = [&](const std::string &needle) -> std::optional<std::vector<size_t>>
+        {
+            for (const auto &name : loader.tensorNames())
+                if (name.find(needle) != std::string::npos) return loader.getTensorShape(name);
+            return std::nullopt;
+        };
+        // Same derivations as the encoder constructor: D from the patch
+        // embedding's last ggml axis, I and T from the first file axis of the
+        // 2-D ffn_gate / mm.1 shapes (the loader reports 2-D shapes in file order).
+        const auto patch_shape = find("patch_embd.weight");
+        const auto gate_shape = find("ffn_gate.weight");
+        const auto mm1_shape = loader.getTensorShape("mm.1.weight");
+        VisionTowerGeometry g;
+        g.dim = patch_shape && patch_shape->size() == 4 ? static_cast<int>((*patch_shape)[3]) : 0;
+        g.inter = gate_shape && gate_shape->size() == 2 ? static_cast<int>((*gate_shape)[0]) : 0;
+        g.text_dim = mm1_shape && mm1_shape->size() == 2 ? static_cast<int>((*mm1_shape)[0]) : 0;
+        g.heads = static_cast<int>(loader.getInt("clip.vision.attention.head_count", 0));
+        g.layers = static_cast<int>(loader.getInt("clip.vision.block_count", 0));
+        g.preprocess.patch = static_cast<int>(loader.getInt("clip.vision.patch_size", 0));
+        g.preprocess.merge = static_cast<int>(loader.getInt("clip.vision.projector.scale_factor", 0));
+        g.preprocess.min_pixels = static_cast<int>(loader.getInt("clip.vision.image_min_pixels", 0));
+        g.validate();
+        if (text_dim > 0 && g.text_dim != text_dim)
+            throw std::invalid_argument("DeepSeek-V4 mmproj projects to width " + std::to_string(g.text_dim) +
+                                        " but the text model is " + std::to_string(text_dim));
+        return g;
     }
 
     std::size_t visionTowerWorkspaceBytes(const std::string &path, const IMPIContext &mpi, int text_dim)

@@ -915,6 +915,15 @@ namespace llaminar2
          */
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
 
+        /**
+         * @brief Rank-bound physical-memory authority published at initialization.
+         * @return The same ledger that admitted this runner's plan, or null for
+         *         runners without an admitted plan (tests, adapters). Startup
+         *         owners outside the runner (the --mmproj device vision tower)
+         *         claim their admitted lines through it; never a second ledger.
+         */
+        virtual std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const { return nullptr; }
+
         // =====================================================================
         // Advanced
         // =====================================================================

@@ -450,6 +450,7 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
         kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
         kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
@@ -1681,6 +1682,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
     execution/prefix_cache/PrefixArchivePersistence.cpp
+    execution/PromptEmbeddingAdmission.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
     execution/prefix_cache/PrefixRestoreMetadata.cpp
     execution/prefix_cache/PrefixCacheFingerprint.cpp
@@ -2005,6 +2007,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4Config.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp
+    models/deepseek4/DeepSeekV4DeviceVisionTower.cpp
     models/deepseek4/DeepSeekV4PromptImages.cpp
     models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
     models/deepseek4/DeepSeekV4BufferLayout.cpp

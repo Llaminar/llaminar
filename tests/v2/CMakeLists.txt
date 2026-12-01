@@ -10181,6 +10181,36 @@ add_v2_test(V2_Integration_DeepSeekV4VisionBF16Residency
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;Memory;Admission;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VisionBF16Residency)
+# CUDA vision tower (device-free half): CUDA continuation selects the device
+# tower and CPU the host tower; the device layout is the exact admitted
+# VisionDeviceTower line, the tower's claim fits only that line, and the
+# device-produced prompt rows keep the host bank layout with content-bound
+# prefix keys.
+add_v2_test(V2_Integration_DeepSeekV4DeviceVisionTowerAdmission
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_vision_encoder>
+            --gtest_filter=DeepSeekV4DeviceVisionTower.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Vision;Memory;Admission;Multimodal;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DeviceVisionTowerAdmission)
+if(HAVE_CUDA)
+    # CUDA vision tower versus the host tower layer by layer (golden and a
+    # wider two-tile tower), versus the PyTorch golden rows, and the production
+    # request-admission body encoding into a real device bank (image -> text
+    # -> image).
+    add_executable(v2_test_deepseek4_device_vision_tower
+        integration/models/deepseek4/Test__DeepSeekV4DeviceVisionTower.cpp "${DSV4_VISION_GOLDEN_HEADER}")
+    target_include_directories(v2_test_deepseek4_device_vision_tower PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+    target_link_libraries(v2_test_deepseek4_device_vision_tower PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DeviceVisionTower
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_device_vision_tower>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Vision;Multimodal;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 300)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DeviceVisionTower)
+endif()
 
 # Note: ArgParser tests removed - replaced by OrchestrationConfigParser tests
 

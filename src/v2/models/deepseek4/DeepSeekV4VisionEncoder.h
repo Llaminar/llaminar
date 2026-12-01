@@ -43,6 +43,8 @@ namespace llaminar2
 
 namespace llaminar2::deepseek4
 {
+    class DeepSeekV4DeviceVisionTower;
+
     /** @brief Resident precision of a host vision tensor. */
     enum class VisionHostPrecision : std::uint8_t
     {
@@ -86,6 +88,36 @@ namespace llaminar2::deepseek4
         }
     };
 
+    /** @brief Tower geometry shared by the metadata reader, the host tower and the device tower. */
+    struct VisionTowerGeometry
+    {
+        int dim = 0;       ///< ViT width D.
+        int heads = 0;     ///< ViT attention heads H (head width D / H, divisible by 4).
+        int inter = 0;     ///< ViT SwiGLU width I.
+        int text_dim = 0;  ///< Aligner output width T (text d_model).
+        int layers = 0;    ///< ViT blocks.
+        VisionPreprocessConfig preprocess; ///< Patch, merge and token budget.
+
+        /** @return Flattened patch width 3 * patch * patch. */
+        [[nodiscard]] int patchWidth() const noexcept { return 3 * preprocess.patch * preprocess.patch; }
+        /** @return Head width D / H. */
+        [[nodiscard]] int headDim() const noexcept { return heads > 0 ? dim / heads : 0; }
+        /** @return Unfolded aligner width D * merge^2. */
+        [[nodiscard]] int unfoldWidth() const noexcept { return dim * preprocess.merge * preprocess.merge; }
+        /** @return Largest admitted ViT patch count of one image. */
+        [[nodiscard]] int maxPatches() const { return maxPatchesPerImage(preprocess); }
+        /** @return Largest admitted aligner row (IMAGE slot) count of one image. */
+        [[nodiscard]] int maxSlots() const { return maxImageSlotsPerImage(preprocess.max_tokens); }
+        /** @throws std::invalid_argument when any dimension is degenerate. */
+        void validate() const;
+
+        /**
+         * @brief Read the geometry from a deepseek4v mmproj header (no tensor payload).
+         * @param text_dim Text-model width the projector must match (0 skips the check).
+         */
+        static VisionTowerGeometry fromMmproj(const std::string &path, const IMPIContext &mpi, int text_dim);
+    };
+
     /** @brief Host vision tower; immutable after construction, safe for concurrent encode(). */
     class DeepSeekV4VisionEncoder
     {
@@ -115,11 +147,23 @@ namespace llaminar2::deepseek4
         /** @return Output (text model) width. */
         int textDim() const noexcept { return text_dim_; }
 
+        /** @return Complete tower geometry (shared with the device tower and the metadata reader). */
+        VisionTowerGeometry geometry() const noexcept
+        {
+            return {.dim = dim_, .heads = heads_, .inter = inter_, .text_dim = text_dim_, .layers = layers_,
+                    .preprocess = config_};
+        }
+
         /**
          * @brief Encode one image.
+         * @param layer_trace Diagnostics only: when non-null, receives the
+         *        residual [N, D] after every block, the final-norm output
+         *        [N, D] and the returned rows, in that order (the device
+         *        tower's traceImage() layout).
          * @return [perm.size(), textDim()] aligner outputs in block order.
          */
-        std::vector<float> encode(const PreparedImage &image) const;
+        std::vector<float> encode(const PreparedImage &image,
+                                  std::vector<std::vector<float>> *layer_trace = nullptr) const;
 
         /** @return Learned vector of a non-IMAGE sentinel role (START, PAD, NEWLINE, END). */
         const std::vector<float> &sentinel(ImageSentinel role) const;
@@ -150,6 +194,9 @@ namespace llaminar2::deepseek4
         std::size_t encodeWorkspaceBytes() const noexcept;
 
     private:
+        /** The device tower uploads these parsed weights once at load. */
+        friend class DeepSeekV4DeviceVisionTower;
+
         struct Layer
         {
             std::vector<float> ln1, qkv_b, out_b, ln2;
@@ -175,4 +222,13 @@ namespace llaminar2::deepseek4
      * @param text_dim Text-model width; the projector must match (0 skips the check).
      */
     std::size_t visionTowerWorkspaceBytes(const std::string &path, const IMPIContext &mpi, int text_dim);
+
+    /**
+     * @brief Host request bytes when the tower runs on a device (bytes, single authority).
+     *
+     * Images are decoded and prepared one at a time; each keeps only its FP32
+     * patches and block order until the request-admission upload, for up to
+     * kMaxImagesPerRequest images. No host encode workspace exists.
+     */
+    std::size_t visionPreparedRequestHostBytes(const VisionTowerGeometry &geometry);
 } // namespace llaminar2::deepseek4

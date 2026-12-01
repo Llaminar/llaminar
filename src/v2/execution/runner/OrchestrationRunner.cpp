@@ -156,6 +156,7 @@
 #include "../../backends/ComputeBackend.h"
 #include "../../planning/ClusterInventoryGatherer.h"
 #include "../../planning/ModelMemoryProfile.h"
+#include "../../models/deepseek4/DeepSeekV4DeviceVisionTower.h"
 #include "../../models/deepseek4/DeepSeekV4VisionEncoder.h"
 #include "../../config/OrchestrationStartupPolicy.h"
 #include "../../planning/ActivationBufferSizing.h"
@@ -3725,20 +3726,22 @@ namespace llaminar2
         const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows)
     {
         std::vector<int32_t> keyed = tokens;
-        const std::size_t width = static_cast<std::size_t>(rows.width);
         for (std::size_t position = 0; position < rows.position_rows.size() && position < keyed.size(); ++position)
         {
             const int32_t row = rows.position_rows[position];
             if (row <= 0)
                 continue;
-            // FNV-1a over the sentinel id and the exact FP32 row bytes.
+            // FNV-1a over the sentinel id and the row's content hash: exact
+            // FP32 bytes for host rows, the producing image inputs for rows a
+            // device tower writes at admission (no host copy exists).
             std::uint64_t hash = 1469598103934665603ull;
             const auto mix = [&hash](const void *data, std::size_t bytes) {
                 const auto *byte = static_cast<const unsigned char *>(data);
                 for (std::size_t i = 0; i < bytes; ++i) hash = (hash ^ byte[i]) * 1099511628211ull;
             };
+            const std::uint64_t content = rows.rowContentHash(static_cast<std::size_t>(row - 1));
             mix(&keyed[position], sizeof(int32_t));
-            mix(rows.rows.data() + static_cast<std::size_t>(row - 1) * width, width * sizeof(float));
+            mix(&content, sizeof(content));
             // Negative ids never collide with a vocabulary token.
             keyed[position] = -1 - static_cast<int32_t>(hash % 2147483646ull);
         }
@@ -18841,6 +18844,12 @@ namespace llaminar2
                         activation_max_mtp_draft_depth);
                 const std::size_t model_graph_topology_variant_count =
                     snapshot_capture_setup_.retainedModelGraphTopologyVariantCount();
+                // The --mmproj vision tower is priced before automatic expert
+                // capacity fills the remaining memory.
+                std::optional<VisionTowerMemoryDemand> vision_tower;
+                if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+                    vision_tower = deepseek4::visionTowerMemoryDemand(
+                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId());
                 const MoEOverlayMemoryPlanInputRequest memory_request{
                     .model = profile,
                     .rank_plan = plan_,
@@ -18860,7 +18869,8 @@ namespace llaminar2
                     .model_graph_topology_variant_count = model_graph_topology_variant_count,
                     .original_expert_manifest=layer_weight_manifest,
                     .weight_precision=WeightPrecision::NATIVE,
-                    .native_source_placement=model_ctx_->concreteLoader().nativeWeightSourcePlacement()};
+                    .native_source_placement=model_ctx_->concreteLoader().nativeWeightSourcePlacement(),
+                    .vision_tower=vision_tower};
 
                 /** A successful local admission retains the exact inputs it priced. */
                 struct LocalCapacityCandidate
@@ -22778,41 +22788,61 @@ namespace llaminar2
             }
         }
 
-        // DeepSeek-V4 vision tower: the exact host FP32 weights and the
-        // worst-case per-request encode workspace are this rank's host RAM.
-        // Admit the metadata-derived bytes into the CPU allocator envelope
-        // before the tower is loaded, so the fit check and the admission
-        // certificate cover the complete host load peak.
+        // DeepSeek-V4 vision tower: admit the metadata-derived bytes of the
+        // tower selected for this rank's continuation before it is loaded, so
+        // the fit check and the admission certificate cover the complete load
+        // peak. A CPU continuation holds the host tower (VisionHostTower); a
+        // CUDA continuation holds the device tower (VisionDeviceTower on that
+        // GPU) plus the host request/load bound (VisionHostTower).
         if (profile.deepseek_v4 && !config_.mmproj_path.empty())
         {
-            const auto weights = deepseek4::DeepSeekV4VisionEncoder::mmprojHostWeightBytes(
-                config_.mmproj_path, *mpi_ctx_);
-            const auto workspace = deepseek4::visionTowerWorkspaceBytes(
-                config_.mmproj_path, *mpi_ctx_, profile.d_model);
-            const std::size_t demand = weights + workspace;
-            if (demand < weights)
-                return setError("DeepSeek-V4 vision tower host demand overflows");
-            const PhysicalMemoryResource *cpu = nullptr;
-            for (const auto &bom : final_plan.resources())
-                if (bom.resource().device.is_cpu()) { cpu = &bom.resource(); break; }
-            if (!cpu)
-                return setError("DeepSeek-V4 vision tower has no admitted CPU allocator");
+            VisionTowerMemoryDemand demand;
+            try
+            {
+                demand = deepseek4::visionTowerMemoryDemand(config_.mmproj_path, *mpi_ctx_, profile.d_model,
+                                                            plan_.primary_device.toLocalDeviceId());
+            }
+            catch (const std::exception &error)
+            {
+                return setError(std::string("DeepSeek-V4 vision tower admission failed: ") + error.what());
+            }
             PhysicalMemoryPlanBuilder builder(final_plan);
-            builder.add(*cpu, PhysicalMemoryOwner::VisionHostTower, demand);
+            bool host_line = false, device_line = !demand.device_tower.is_gpu();
+            for (const auto &bom : final_plan.resources())
+            {
+                for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                {
+                    const std::size_t bytes = demand.bytesFor(bom.resource().device, owner);
+                    if (bytes == 0) continue;
+                    if (owner == PhysicalMemoryOwner::VisionHostTower)
+                    {
+                        if (host_line) continue; // one rank host allocator line
+                        host_line = true;
+                    }
+                    else device_line = true;
+                    builder.add(bom.resource(), owner, bytes);
+                }
+            }
+            if (!host_line)
+                return setError("DeepSeek-V4 vision tower has no admitted CPU allocator");
+            if (!device_line)
+                return setError("DeepSeek-V4 device vision tower has no admitted allocator for " +
+                                demand.device_tower.toString());
             final_plan = builder.build();
             if (!final_plan.fits())
             {
                 // Name every exhausted member: on an integrated GPU the host
-                // tower shares one pool with the device weights.
+                // and device lines share one pool with the model weights.
                 std::string deficits;
                 for (const auto &bom : final_plan.resources())
                     if (bom.deficitBytes() > 0)
                         deficits += " " + bom.resource().id() + " deficit_bytes=" + std::to_string(bom.deficitBytes());
                 if (deficits.empty())
                     deficits = " the rank's shared host pool (CPU + integrated accelerator) is exhausted";
-                return setError("Memory plan validation failed — DeepSeek-V4 vision tower (" + std::to_string(demand) +
-                                " bytes: weights " + std::to_string(weights) + ", workspace " + std::to_string(workspace) +
-                                ") exceeds the admitted physical memory:" + deficits);
+                return setError("Memory plan validation failed — DeepSeek-V4 vision tower (host " +
+                                std::to_string(demand.host_bytes) + " bytes, device " +
+                                std::to_string(demand.device_bytes) + " bytes on " +
+                                demand.device_tower.toString() + ") exceeds the admitted physical memory:" + deficits);
             }
         }
 

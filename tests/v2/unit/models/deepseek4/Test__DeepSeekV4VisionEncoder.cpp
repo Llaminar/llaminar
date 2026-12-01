@@ -7,11 +7,19 @@
  * below and records python/reference/deepseek4_vision.py outputs; this test
  * builds identical tensors and compares the block-ordered rows. Grids cover
  * aligner padding in both directions and the 1x1 image.
+ *
+ * The DeviceVisionTower* tests cover the device-free half of the CUDA tower:
+ * placement policy, the admitted byte layout, the metadata demand applied to
+ * PhysicalMemoryAuthority, and the device-produced prompt payload (bank layout
+ * identical to the host rows, content-bound prefix keys).
  */
+#include "execution/runner/OrchestrationRunner.h"
+#include "models/deepseek4/DeepSeekV4DeviceVisionTower.h"
+#include "models/deepseek4/DeepSeekV4PromptImages.h"
 #include "models/deepseek4/DeepSeekV4VisionEncoder.h"
+#include "planning/PhysicalMemoryAuthority.h"
 #include "mocks/MockMPIContext.h"
-
-#include "DeepSeekV4VisionEncoderGolden.generated.h"
+#include "unit/models/deepseek4/DeepSeekV4VisionTestTower.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -19,67 +27,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <array>
 #include <fstream>
+#include <stdexcept>
 #include <unistd.h>
 
 using namespace llaminar2;
 using namespace llaminar2::deepseek4;
+using namespace llaminar2::test::dsv4;
 
-namespace
-{
-std::vector<float> synth(std::int64_t seed, std::size_t n, float scale)
-{
-    std::vector<float> out(n);
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        const std::int64_t v = (static_cast<std::int64_t>(i) * 2654435761LL + seed * 97 + 12345) % 2001;
-        float x = static_cast<float>(v - 1000);
-        x = x / 1000.0f;
-        out[i] = x * scale;
-    }
-    return out;
-}
-
-float bf16(float v)
-{
-    std::uint32_t b;
-    std::memcpy(&b, &v, 4);
-    b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
-    std::memcpy(&v, &b, 4);
-    return v;
-}
-
-std::map<std::string, VisionHostTensor> tensors(const nlohmann::json &golden)
-{
-    // Same scales as the generator; seeds are the sorted-name ordinals.
-    std::map<std::string, float> scales;
-    for (const auto &[name, _] : golden["tensors"].items())
-    {
-        float s = 0.2f;
-        if (name == "v.patch_embd.weight") s = 0.05f;
-        else if (name.ends_with(".bias")) s = 0.1f;
-        else if (name.ends_with("ln1.weight") || name.ends_with("ln2.weight") || name == "v.post_ln.weight") s = 0.5f;
-        else if (name == "mm.1.weight") s = 0.08f;
-        else if (name == "mm.2.weight") s = 0.15f;
-        else if (name.starts_with("v.token_embd") || name == "v.image_newline") s = 1.0f;
-        scales[name] = s;
-    }
-    std::map<std::string, VisionHostTensor> out;
-    std::int64_t seed = 0;
-    for (const auto &[name, scale] : scales) // std::map: sorted like Python's sorted()
-    {
-        VisionHostTensor t;
-        t.shape = golden["tensors"][name].get<std::vector<std::size_t>>();
-        std::size_t n = 1;
-        for (auto d : t.shape) n *= d;
-        t.data = synth(seed++, n, scale);
-        if (name.ends_with("ln1.weight") || name.ends_with("ln2.weight") || name == "v.post_ln.weight")
-            for (auto &v : t.data) v = v + 1.0f;
-        out.emplace(name, std::move(t));
-    }
-    return out;
-}
-} // namespace
 
 /** @test Rows and sentinel vectors match the reference within FP32 BLAS reassociation. */
 TEST(DeepSeekV4VisionEncoder, MatchesReferenceOnSyntheticTower)
@@ -180,61 +137,6 @@ TEST(DeepSeekV4VisionEncoder, RejectsInconsistentProjector)
     EXPECT_THROW(DeepSeekV4VisionEncoder(t, VisionPreprocessConfig{}, 2, 2), std::invalid_argument);
 }
 
-namespace
-{
-/** @brief Minimal GGUF v3 writer: string/u32 metadata and F32 tensors with ggml (ne0-first) dims. */
-void writeMmproj(const std::string &path, const std::map<std::string, VisionHostTensor> &tensors, int layers, int heads,
-                 bool bf16_matrices = false)
-{
-    // BF16 storage for rank >= 2 tensors: the production mmproj layout.
-    const auto asBF16 = [&](const VisionHostTensor &t) { return bf16_matrices && t.shape.size() >= 2; };
-    std::ofstream out(path, std::ios::binary);
-    const auto u32 = [&](std::uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
-    const auto u64 = [&](std::uint64_t v) { out.write(reinterpret_cast<const char *>(&v), 8); };
-    const auto str = [&](const std::string &v) { u64(v.size()); out.write(v.data(), static_cast<std::streamsize>(v.size())); };
-    const std::vector<std::pair<std::string, std::string>> strings{
-        {"general.architecture", "clip"}, {"clip.projector_type", "deepseek4v"}};
-    const std::vector<std::pair<std::string, std::uint32_t>> ints{
-        {"clip.vision.patch_size", 14}, {"clip.vision.projector.scale_factor", 3},
-        {"clip.vision.image_min_pixels", 147456}, {"clip.vision.block_count", std::uint32_t(layers)},
-        {"clip.vision.attention.head_count", std::uint32_t(heads)}};
-    out.write("GGUF", 4);
-    u32(3);
-    u64(tensors.size());
-    u64(strings.size() + ints.size());
-    for (const auto &[k, v] : strings) { str(k); u32(8); str(v); }  // GGUF_TYPE_STRING
-    for (const auto &[k, v] : ints) { str(k); u32(4); u32(v); }     // GGUF_TYPE_UINT32
-    std::uint64_t offset = 0;
-    const auto aligned = [](std::uint64_t v) { return (v + 31) / 32 * 32; };
-    for (const auto &[name, t] : tensors)
-    {
-        str(name);
-        u32(static_cast<std::uint32_t>(t.shape.size()));
-        for (const auto d : t.shape) u64(d);
-        u32(asBF16(t) ? 30u : 0u); // GGML_TYPE_BF16 / F32
-        u64(offset);
-        offset = aligned(offset + t.data.size() * (asBF16(t) ? 2u : 4u));
-    }
-    out.seekp(static_cast<std::streamoff>(aligned(static_cast<std::uint64_t>(out.tellp()))));
-    const auto base = static_cast<std::uint64_t>(out.tellp());
-    for (const auto &[name, t] : tensors)
-    {
-        if (asBF16(t))
-            for (const float v : t.data)
-            {
-                std::uint32_t b;
-                std::memcpy(&b, &v, 4);
-                const std::uint16_t h = static_cast<std::uint16_t>(b >> 16); // values are BF16-exact
-                out.write(reinterpret_cast<const char *>(&h), 2);
-            }
-        else
-            out.write(reinterpret_cast<const char *>(t.data.data()), static_cast<std::streamsize>(t.data.size() * 4));
-        const auto end = static_cast<std::uint64_t>(out.tellp()) - base;
-        const std::vector<char> pad(aligned(end) - end, 0);
-        out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
-    }
-}
-} // namespace
 
 /**
  * @test A projector file loads to the same tower as the in-memory tensors.
@@ -402,4 +304,245 @@ TEST(DeepSeekV4VisionEncoder, BF16SplitQKVProjectorHoldsExactlyTheAdmittedBytes)
     ASSERT_TRUE(loaded);
     EXPECT_EQ(loaded->weightBytes(), admitted);
     EXPECT_EQ(loaded->physicalWeightBytes(), admitted) << "fused QKV assembly left vector capacity slack";
+}
+
+// ============================================================ device tower (device-free)
+namespace
+{
+/** @brief Producer stand-in: the golden tower's geometry, no device work. */
+class GeometryOnlyProducer final : public IPromptEmbeddingDeviceEncoder
+{
+public:
+    explicit GeometryOnlyProducer(int width) : width_(width) {}
+    DeviceId device() const noexcept override { return DeviceId::cuda(0); }
+    int width() const noexcept override { return width_; }
+    std::size_t learnedRowCount() const noexcept override { return kImageSentinelCount; }
+    void validate(std::span<const PromptImagePatches>) const override {}
+    void encodeIntoBank(std::span<const PromptImagePatches>, float *, std::size_t, void *) const override
+    {
+        throw std::logic_error("device-free test never encodes");
+    }
+
+private:
+    int width_;
+};
+
+PreparedImage preparedImage(int vit_h, int vit_w, std::int64_t seed)
+{
+    PreparedImage img;
+    img.vit_h = vit_h;
+    img.vit_w = vit_w;
+    img.llm_h = (vit_h + 2) / 3;
+    img.llm_w = (vit_w + 2) / 3;
+    img.patches = syntheticPatches(vit_h, vit_w, seed);
+    buildImageBlock(img.llm_h, img.llm_w, img.block, img.perm);
+    return img;
+}
+
+/** @brief Write the golden tower as a BF16 mmproj; returns its path (caller unlinks). */
+std::string writeGoldenMmproj(const nlohmann::json &golden)
+{
+    auto t = tensors(golden);
+    for (auto &[name, tensor] : t)
+        if (tensor.shape.size() >= 2)
+            for (auto &v : tensor.data) v = bf16(v);
+    char pattern[] = "/tmp/dsv4-mmproj-device-XXXXXX";
+    const int fd = ::mkstemp(pattern);
+    if (fd < 0) throw std::runtime_error("mkstemp failed");
+    ::close(fd);
+    writeMmproj(pattern, t, golden["layers"], golden["heads"], /*bf16_matrices=*/true);
+    return pattern;
+}
+} // namespace
+
+/** @test The tower follows the continuation: CUDA => device tower, CPU => host, ROCm rejected. */
+TEST(DeepSeekV4DeviceVisionTower, PlacementFollowsTheContinuationDevice)
+{
+    EXPECT_EQ(selectVisionTowerPlacement(DeviceId::cpu()), VisionTowerPlacement::Host);
+    EXPECT_EQ(selectVisionTowerPlacement(DeviceId::cuda(0)), VisionTowerPlacement::CUDADevice);
+    EXPECT_EQ(selectVisionTowerPlacement(DeviceId::cuda(3)), VisionTowerPlacement::CUDADevice);
+    EXPECT_THROW(selectVisionTowerPlacement(DeviceId::rocm(0)), std::invalid_argument);
+    EXPECT_THROW(selectVisionTowerPlacement(DeviceId::invalid()), std::invalid_argument);
+    EXPECT_STREQ(visionTowerPlacementName(VisionTowerPlacement::CUDADevice), "cuda_device");
+}
+
+/** @test The device layout is aligned, disjoint, holds every BF16 weight and sizes the maximum image. */
+TEST(DeepSeekV4DeviceVisionTower, LayoutIsAlignedDisjointAndSizedForTheMaximumImage)
+{
+    // The golden tower and the published projector geometry (ViT 1024 x 16 heads).
+    for (const VisionTowerGeometry g :
+         {VisionTowerGeometry{.dim = 16, .heads = 2, .inter = 24, .text_dim = 32, .layers = 2},
+          VisionTowerGeometry{.dim = 1024, .heads = 16, .inter = 4096, .text_dim = 4096, .layers = 32}})
+    {
+        SCOPED_TRACE(g.dim);
+        const auto l = VisionDeviceTowerLayout::plan(g);
+        EXPECT_EQ(l.patch_k_padded % 8, 0);
+        EXPECT_GE(l.patch_k_padded, g.patchWidth());
+        EXPECT_EQ(l.max_patches, maxPatchesPerImage(g.preprocess));
+        EXPECT_EQ(l.max_slots, maxImageSlotsPerImage(g.preprocess.max_tokens));
+        std::vector<VisionDeviceRegion> regions{l.patch_w, l.patch_b, l.post_ln, l.mm1_w, l.mm1_b, l.mm2_w, l.mm2_b,
+                                                l.sentinels, l.inv_freq};
+        for (const auto &b : l.blocks)
+            regions.insert(regions.end(), {b.ln1, b.qkv_w, b.qkv_b, b.out_w, b.out_b, b.ln2, b.gate_up_w, b.down_w});
+        // Exact weight bytes: BF16 matrices (padded patch K), FP32 vectors.
+        const std::size_t D = g.dim, I = g.inter, T = g.text_dim, U = g.unfoldWidth();
+        std::size_t exact = 2 * (D * l.patch_k_padded + T * U + T * T) + 4 * (D + D + T + T + 5 * T + g.headDim() / 4);
+        exact += g.layers * (2 * (3 * D * D + D * D + 2 * I * D + D * I) + 4 * (D + 3 * D + D + D));
+        std::size_t sum = 0;
+        for (const auto &r : regions) sum += r.bytes;
+        EXPECT_EQ(sum, exact);
+        EXPECT_GE(l.weight_bytes, exact);
+        const std::size_t N = l.max_patches;
+        regions.insert(regions.end(), {l.patches_f32, l.patches_bf16, l.residual, l.gemm_out, l.normed, l.qkv,
+                                       l.attention, l.hidden, l.scores, l.probs, l.rope_cos, l.rope_sin, l.perm,
+                                       l.blas_workspace});
+        std::sort(regions.begin(), regions.end(), [](auto a, auto b) { return a.offset < b.offset; });
+        for (std::size_t i = 0; i < regions.size(); ++i)
+        {
+            EXPECT_EQ(regions[i].offset % VisionDeviceTowerLayout::kAlignment, 0u);
+            if (i) EXPECT_GE(regions[i].offset, regions[i - 1].offset + regions[i - 1].bytes) << "regions overlap";
+        }
+        EXPECT_LE(regions.back().offset + regions.back().bytes, l.totalBytes());
+        EXPECT_EQ(l.totalBytes(), l.weight_bytes + l.workspace_bytes);
+        EXPECT_GE(l.residual.bytes, 4 * N * D);
+        EXPECT_GE(l.qkv.bytes, 2 * N * 3 * D);
+        EXPECT_GE(l.gemm_out.bytes, 4 * N * std::max(3 * D, 2 * I));
+        EXPECT_GE(l.hidden.bytes, 2 * std::max(N * I, std::size_t(l.max_slots) * U));
+        EXPECT_GE(l.scores.bytes, 4 * std::size_t(g.heads) * l.attention_rows * N);
+    }
+    EXPECT_THROW(VisionDeviceTowerLayout::plan(VisionTowerGeometry{.dim = 18, .heads = 3, .inter = 8, .text_dim = 8,
+                                                                   .layers = 1}),
+                 std::invalid_argument); // head width 6 is not divisible by 4
+}
+
+/** @test Metadata demand: host placement = weights + workspace; CUDA placement = the device layout. */
+TEST(DeepSeekV4DeviceVisionTower, MmprojDemandMatchesTheSelectedTower)
+{
+    const auto golden = nlohmann::json::parse(test::dsv4::kVisionEncoderGolden);
+    const int T = golden["text_dim"].get<int>();
+    const auto path = writeGoldenMmproj(golden);
+    test::MockMPIContext mpi;
+    const auto weights = DeepSeekV4VisionEncoder::mmprojHostWeightBytes(path, mpi);
+    const auto geometry = VisionTowerGeometry::fromMmproj(path, mpi, T);
+    const auto loaded = DeepSeekV4VisionEncoder::load(path, mpi, T);
+    const auto host = visionTowerMemoryDemand(path, mpi, T, DeviceId::cpu());
+    const auto device = visionTowerMemoryDemand(path, mpi, T, DeviceId::cuda(0));
+    EXPECT_THROW(visionTowerMemoryDemand(path, mpi, T, DeviceId::rocm(0)), std::invalid_argument);
+    EXPECT_THROW(VisionTowerGeometry::fromMmproj(path, mpi, T + 1), std::invalid_argument);
+    ::unlink(path.c_str());
+
+    const auto g = loaded->geometry();
+    EXPECT_EQ(geometry.dim, g.dim);
+    EXPECT_EQ(geometry.heads, g.heads);
+    EXPECT_EQ(geometry.inter, g.inter);
+    EXPECT_EQ(geometry.text_dim, g.text_dim);
+    EXPECT_EQ(geometry.layers, g.layers);
+    EXPECT_EQ(geometry.preprocess.patch, g.preprocess.patch);
+    EXPECT_EQ(geometry.preprocess.merge, g.preprocess.merge);
+
+    EXPECT_FALSE(host.device_tower.is_valid());
+    EXPECT_EQ(host.device_bytes, 0u);
+    EXPECT_EQ(host.host_bytes, loaded->weightBytes() + loaded->encodeWorkspaceBytes());
+    EXPECT_EQ(device.device_tower, DeviceId::cuda(0));
+    EXPECT_EQ(device.device_bytes, VisionDeviceTowerLayout::plan(g).totalBytes());
+    EXPECT_EQ(device.host_bytes, weights + visionPreparedRequestHostBytes(g));
+    EXPECT_GT(visionPreparedRequestHostBytes(g), 0u);
+    EXPECT_EQ(device.bytesFor(DeviceId::cuda(0), PhysicalMemoryOwner::VisionDeviceTower), device.device_bytes);
+    EXPECT_EQ(device.bytesFor(DeviceId::cuda(1), PhysicalMemoryOwner::VisionDeviceTower), 0u);
+    EXPECT_EQ(device.bytesFor(DeviceId::cpu(), PhysicalMemoryOwner::VisionHostTower), device.host_bytes);
+    EXPECT_EQ(device.bytesFor(DeviceId::cuda(0), PhysicalMemoryOwner::VisionHostTower), 0u);
+    EXPECT_EQ(host.bytesFor(DeviceId::cuda(0), PhysicalMemoryOwner::VisionDeviceTower), 0u);
+}
+
+/**
+ * @test The demand becomes PhysicalMemoryAuthority owner lines; the tower's
+ * claim fits its own line exactly and nothing beyond it (no second ledger).
+ */
+TEST(DeepSeekV4DeviceVisionTower, AdmissionPlansAndClaimsExactlyTheVisionDeviceTowerLine)
+{
+    const VisionTowerGeometry g{.dim = 16, .heads = 2, .inter = 24, .text_dim = 32, .layers = 2};
+    const VisionTowerMemoryDemand demand{.device_tower = DeviceId::cuda(0),
+                                         .device_bytes = VisionDeviceTowerLayout::plan(g).totalBytes(),
+                                         .host_bytes = 1u << 20};
+    PhysicalMemoryPlanBuilder builder;
+    for (const DeviceId device : {DeviceId::cpu(), DeviceId::cuda(0)})
+    {
+        const PhysicalMemoryResource resource{.world_rank = 0, .device = device, .total_bytes = 1ull << 32,
+                                              .admission_available_bytes = 1ull << 32};
+        for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+            if (const auto bytes = demand.bytesFor(device, owner)) builder.add(resource, owner, bytes);
+    }
+    const auto plan = builder.build();
+    ASSERT_TRUE(plan.fits());
+    auto authority = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(plan), 0);
+    EXPECT_EQ(authority->plannedBytes(DeviceId::cuda(0), PhysicalMemoryOwner::VisionDeviceTower), demand.device_bytes);
+    EXPECT_EQ(authority->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::VisionHostTower), demand.host_bytes);
+    EXPECT_EQ(authority->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::VisionDeviceTower), 0u);
+    auto lease = authority->claimNewAllocation(DeviceId::cuda(0), PhysicalMemoryOwner::VisionDeviceTower,
+                                               demand.device_bytes);
+    EXPECT_TRUE(lease.valid());
+    EXPECT_ANY_THROW((void)authority->claimNewAllocation(DeviceId::cuda(0), PhysicalMemoryOwner::VisionDeviceTower, 1));
+    // An unplanned device has no line: a tower selected there fails loudly.
+    EXPECT_ANY_THROW((void)authority->claimNewAllocation(DeviceId::cuda(1), PhysicalMemoryOwner::VisionDeviceTower,
+                                                         demand.device_bytes));
+}
+
+/**
+ * @test Device expansion keeps the host bank layout (same tokens, map and
+ * spans) and binds prefix keys to image content: equal images key equally,
+ * a changed image never collides.
+ */
+TEST(DeepSeekV4DeviceVisionTower, DeviceExpansionMatchesHostLayoutAndBindsPrefixKeysToContent)
+{
+    const auto golden = nlohmann::json::parse(test::dsv4::kVisionEncoderGolden);
+    DeepSeekV4VisionEncoder encoder(tensors(golden), VisionPreprocessConfig{}, golden["layers"], golden["heads"]);
+    const int T = encoder.textDim();
+    const std::vector<std::int32_t> tokens{1, kImagePlaceholderToken, 2, kImagePlaceholderToken, 3};
+    const auto expandDevice = [&](std::int64_t second_seed) {
+        std::vector<PreparedImage> images{preparedImage(5, 4, 11), preparedImage(7, 8, second_seed)};
+        return DeepSeekV4PromptImageEncoder::expandForDevice(tokens, std::move(images),
+                                                             std::make_shared<GeometryOnlyProducer>(T));
+    };
+    const auto device = expandDevice(11);
+    const auto changed = expandDevice(12);
+    std::vector<PreparedImage> images{preparedImage(5, 4, 11), preparedImage(7, 8, 11)};
+    std::vector<std::vector<float>> encoded;
+    for (const auto &img : images) encoded.push_back(encoder.encode(img));
+    std::array<const std::vector<float> *, kImageSentinelCount> sentinels{};
+    for (int s = 0; s < kImageSentinelCount; ++s)
+        sentinels[s] = &encoder.sentinel(static_cast<ImageSentinel>(s) == ImageSentinel::Image ? ImageSentinel::Pad
+                                                                                                : static_cast<ImageSentinel>(s));
+    const auto host = DeepSeekV4PromptImageEncoder::expandPrepared(tokens, images, encoded, sentinels, T);
+
+    ASSERT_TRUE(device.rows && host.rows);
+    EXPECT_EQ(device.tokens, host.tokens);
+    EXPECT_EQ(device.rows->position_rows, host.rows->position_rows);
+    EXPECT_EQ(device.rows->atomic_spans, host.rows->atomic_spans);
+    EXPECT_EQ(device.rows->rowCount(), host.rows->rowCount());
+    EXPECT_EQ(device.rows->source(), PromptEmbeddingRowSource::Device);
+    EXPECT_TRUE(device.rows->rows.empty()) << "no host image rows exist for a device tower";
+    const auto &payload = *device.rows->device_rows;
+    ASSERT_EQ(payload.images.size(), 2u);
+    EXPECT_EQ(payload.images[0].bank_row, std::size_t(kImageSentinelCount));
+    EXPECT_EQ(payload.images[1].bank_row, kImageSentinelCount + images[0].perm.size());
+    EXPECT_EQ(payload.images[1].perm, images[1].perm);
+    EXPECT_EQ(payload.images[1].patches, images[1].patches);
+    EXPECT_EQ(payload.images[0].content_hash, changed.rows->device_rows->images[0].content_hash);
+    EXPECT_NE(payload.images[1].content_hash, changed.rows->device_rows->images[1].content_hash);
+
+    // Prefix keys: identical prompts key identically; only the changed image's
+    // positions differ; text positions keep their ids.
+    const auto keys = promptEmbeddingPrefixKeyTokens(device.tokens, *device.rows);
+    const auto again = promptEmbeddingPrefixKeyTokens(device.tokens, *expandDevice(11).rows);
+    const auto other = promptEmbeddingPrefixKeyTokens(changed.tokens, *changed.rows);
+    EXPECT_EQ(keys, again);
+    const auto second_image_row = static_cast<std::int32_t>(payload.images[1].bank_row);
+    for (std::size_t p = 0; p < keys.size(); ++p)
+    {
+        const auto row = device.rows->position_rows[p];
+        if (row == 0) EXPECT_EQ(keys[p], device.tokens[p]);
+        else if (row > second_image_row) EXPECT_NE(keys[p], other[p]) << "changed image position " << p;
+        else EXPECT_EQ(keys[p], other[p]) << "unchanged position " << p;
+    }
 }

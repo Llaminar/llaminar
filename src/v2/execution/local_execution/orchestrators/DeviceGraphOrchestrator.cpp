@@ -20,6 +20,7 @@
  * admission, including explicit phase-split and retained MTP mailboxes.
  */
 
+#include "execution/PromptEmbeddingAdmission.h"
 #include "execution/qwen4exp/PooledImmutableParticipantExecutionPolicy.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "execution/qwen4exp/PooledImmutableLocalHotTransportGeometry.h"
@@ -55601,6 +55602,31 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
             return !rows;
         }
+        if (rows && rows->valid() && rows->source() == PromptEmbeddingRowSource::Device)
+        {
+            // Device-produced rows: the producer must own this participant's
+            // device, and its complete payload is checked before staging, so
+            // admission never fails midway and a rejected request leaves the
+            // owed map unchanged. There is no host-tower substitute.
+            const auto &device_rows = *rows->device_rows;
+            if (device_rows.encoder->device() != state_.device_id)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Prompt-embedding rows are produced on "
+                          << device_rows.encoder->device().toString() << ", not on this participant "
+                          << state_.device_id.toString());
+                return false;
+            }
+            try
+            {
+                device_rows.encoder->validate(device_rows.images);
+            }
+            catch (const std::exception &error)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Device prompt-embedding producer rejected the request: "
+                          << error.what());
+                return false;
+            }
+        }
         const std::size_t row_count = rows ? rows->rowCount() : 0;
         const std::size_t positions = rows ? rows->position_rows.size() : 0;
         if (!prompt_embedding_staging_.stage(std::move(rows),
@@ -55632,27 +55658,11 @@ namespace llaminar2
         const auto bank = graph_builder_->promptEmbeddingBank();
         if (!bank)
             return false;
-        // One request-admission H2D per member, on the admission stream; the
-        // readiness event published after this orders every graph reader.
-        const int ordinal = state_.device_id.gpu_ordinal();
-        const auto &words = prompt_embedding_staging_.mapWords();
-        const auto *staged = prompt_embedding_staging_.rows();
-        if (!backend.hostToDeviceOnStream(bank->map->gpu_data_ptr(), words.data(),
-                                          words.size() * sizeof(std::int32_t), ordinal, stream))
-            return false;
-        if (staged && !staged->rows.empty() &&
-            !backend.hostToDeviceOnStream(bank->rows->gpu_data_ptr(), staged->rows.data(),
-                                          staged->rows.size() * sizeof(float), ordinal, stream))
-            return false;
-        TransferEngine::publishDeviceWrite(bank->map, state_.device_id, stream);
-        TransferEngine::publishDeviceWrite(bank->rows, state_.device_id, stream);
-        PerfStatsCollector::addCounter("request_admission", "prompt_embedding_rows",
-            static_cast<double>(staged ? staged->rowCount() : 0),
-            "prefill", state_.device_id.toString(), {{"owner", "model_prompt_embedding_bank"}});
-        // The asynchronous H2D reads the host words and rows; both stay owned
-        // until the next request replaces them.
-        prompt_embedding_staging_.markPublished(/*retain_rows=*/true);
-        return true;
+        // Map words, then host-row upload or in-place device encoding, then
+        // publication, all on this admission stream; the readiness event
+        // published after this call orders every graph reader.
+        return admitPromptEmbeddingBankOnStream(prompt_embedding_staging_,
+            {.rows = bank->rows, .map = bank->map, .width = bank->width}, backend, state_.device_id, stream);
     }
 
     bool DeviceGraphOrchestrator::admitRequestInputsOnDevice(

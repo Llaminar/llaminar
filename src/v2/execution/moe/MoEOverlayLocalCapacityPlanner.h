@@ -35,6 +35,7 @@
 #include "planning/MemoryPlanner.h"
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/VisionTowerMemoryDemand.h"
 
 #include <cstddef>
 #include <optional>
@@ -182,6 +183,8 @@ namespace llaminar2
         std::span<const OriginalCPUPipelineProgram> original_cpu_pipeline_programs;
         /// Actual local stage's original program, absent for ordinary single-device/GPU stages.
         const OriginalCPUPipelineProgram* original_cpu_stage_program=nullptr;
+        /// Request vision tower (--mmproj) priced before expert capacity fills memory; absent without one.
+        std::optional<VisionTowerMemoryDemand> vision_tower;
 
     };
 

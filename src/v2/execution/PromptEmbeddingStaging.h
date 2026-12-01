@@ -10,7 +10,9 @@
  * that sequence for one participant. The orchestrator writes the prepared
  * words into the bank (host-owned CPU storage directly; GPU storage in the
  * request-admission H2D on the admission stream) and then marks them
- * published.
+ * published. Device-produced rows (PromptEmbeddingRowSource::Device) follow
+ * the same map lifecycle; only the row writer differs (the producer encodes
+ * them into the bank on the admission stream).
  *
  * A request can be staged and then fail before its words reach the bank.
  * The clearing extent therefore follows what was actually published, not
@@ -81,8 +83,9 @@ public:
 
     /**
      * @brief Record that the words and rows reached the bank.
-     * @param retain_rows Keep the rows as the source of an asynchronous H2D
-     *        until the next stage(); a synchronous host write releases them.
+     * @param retain_rows Keep the rows (host rows, or a device producer's
+     *        host inputs) as the source of asynchronous admission work until
+     *        the next stage(); a synchronous host write releases them.
      */
     void markPublished(bool retain_rows) noexcept
     {
