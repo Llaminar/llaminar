@@ -3481,6 +3481,24 @@ TEST(Test__OrchestrationConfigParser, RetiredServingCapacityFlagsAreRejected)
     EXPECT_EQ(help.find("--serving-resident-slots"), std::string::npos);
 }
 
+/** @test The RAM budget records whether it was authored: an authored value
+ * is exact on the CPU pool, the default adapts. The flag survives the
+ * lossless document. */
+TEST(Test__OrchestrationConfigParser, RamBudgetRecordsAuthoredIntent)
+{
+    ArgvHelper defaults{"llaminar2"};
+    EXPECT_FALSE(OrchestrationConfigParser{}.parseArgs(defaults.argc(), defaults.argv())
+                     .prefix_cache.ram_budget_authored);
+    ArgvHelper authored{"llaminar2", "--prefix-cache-ram-budget-mb", "4096"};
+    const auto config = OrchestrationConfigParser{}.parseArgs(authored.argc(), authored.argv());
+    EXPECT_TRUE(config.prefix_cache.ram_budget_authored)
+        << "an authored value equal to the default is still authored";
+    EXPECT_TRUE(deserializeOrchestrationConfig(serializeOrchestrationConfig(config))
+                    .prefix_cache.ram_budget_authored);
+    EXPECT_TRUE(OrchestrationConfigParser{}.parseYamlString("prefix_cache:\n  ram_budget_mb: 512\n")
+                    .prefix_cache.ram_budget_authored);
+}
+
 TEST(Test__OrchestrationConfigParser, ParallelDocumentRoundTrip)
 {
     ArgvHelper args{"llaminar2", "--parallel", "5"};

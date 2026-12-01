@@ -21,6 +21,11 @@ using namespace llaminar2;
 TEST(PagedKVTierConfig, PackedLimitsDeriveFromPrefixCacheConfig)
 {
     PrefixCacheRuntimeConfig prefix;
+    EXPECT_FALSE(resolvePackedCPUServingLimits(prefix).pool_cap_exact)
+        << "the default RAM budget adapts";
+    prefix.ram_budget_authored = true;
+    EXPECT_TRUE(resolvePackedCPUServingLimits(prefix).pool_cap_exact)
+        << "--prefix-cache-ram-budget-mb is exact";
     prefix.ram_budget_bytes = 96ull << 20;
     prefix.disk_budget_bytes = 64ull << 20;
     prefix.disk_dir = "/tmp/llaminar-kv-tier";

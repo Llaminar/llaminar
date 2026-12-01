@@ -565,6 +565,12 @@ struct ServingGeometry
     {
         /** Complete instance cap; 0 means the remaining admitted bytes. */
         size_t pool_cap_bytes = 0;
+        /**
+         * Whether the cap is exact. An exact cap is admitted as given or
+         * refused. A default cap adapts: it grows to hold one full-context
+         * request and shrinks to what the allocator admits.
+         */
+        bool pool_cap_exact = true;
         size_t disk_cap_bytes = 0;        ///< Finite disk quota; > 0 enables the disk tier.
         std::string disk_dir;             ///< Configured directory, required with a quota.
 
@@ -594,6 +600,9 @@ struct ServingGeometry
         PrefixCacheStorageMode storage_mode = PrefixCacheStorageMode::Tiered;
         int block_size = 64;
         size_t ram_budget_bytes = kDefaultPrefixCacheRamBudgetBytes;
+        /** Whether --prefix-cache-ram-budget-mb was given. An authored budget
+         *  is exact; the default adapts on the CPU pool (see PagedKVTierLimits). */
+        bool ram_budget_authored = false;
         size_t device_budget_bytes = kDefaultPrefixCacheDeviceBudgetBytes;
         size_t disk_budget_bytes = kDefaultPrefixCacheDiskBudgetBytes;
         std::string disk_dir = defaultPrefixCacheDiskDirectory();

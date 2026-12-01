@@ -23024,6 +23024,18 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         if (!publishPhysicalMemoryAuthority())
             return false;
         admitted_packed_serving_kv_ = plan.packedCPUServingKV();
+        if (admitted_packed_serving_kv_)
+        {
+            // Report the size actually chosen: an authored RAM budget is exact,
+            // the default adapts to one full-context request and the machine.
+            LOG_INFO("Packed CPU KV pool: " << (admitted_packed_serving_kv_->total_bytes >> 20) << " MB ("
+                     << admitted_packed_serving_kv_->pool_geometry.frames << " pages of "
+                     << admitted_packed_serving_kv_->table_geometry.page_tokens << " tokens; "
+                     << (plan_.runtime.prefix_cache.ram_budget_authored
+                             ? "--prefix-cache-ram-budget-mb"
+                             : "adaptive default, set --prefix-cache-ram-budget-mb to fix it")
+                     << ")");
+        }
         plan_.runtime.attention_participants =
             projectAdmittedQwenSparseAttentionPrograms(profile, device_configs, plan_.rank);
 

@@ -465,6 +465,75 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
     }
 }
 
+/** @test Without --prefix-cache-ram-budget-mb the CPU pool budget adapts: a
+ * default too small for one full-context request grows to fit it, a default
+ * larger than what remains shrinks to it, and a machine that cannot hold one
+ * full-context request refuses naming the flag. An authored budget is exact:
+ * too small or too large refuses. */
+TEST(Test__MemoryPlanner, PackedCPUServingDefaultRamBudgetAdapts)
+{
+    const auto profile = createTestProfile();
+    const auto cpu = DeviceId::cpu();
+    DevicePlanConfig cfg;
+    cfg.world_rank = 0;
+    cfg.device = cpu;
+    cfg.device_total_bytes = 8ull << 30;
+    cfg.device_free_bytes = cfg.device_total_bytes;
+    cfg.max_seq_len = 1024;
+    cfg.batch_size = 1;
+    cfg.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    cfg.device_compute_units = 4;
+    cfg.kv_precision = "FP32";
+    const auto one_context_pages = static_cast<std::size_t>(cfg.max_seq_len / 8);
+
+    PagedKVTierLimits tiny;
+    tiny.pool_cap_bytes = 1; // Far below one full-context request.
+    tiny.pool_cap_exact = false;
+    cfg.packed_cpu_serving_request = PackedCPUServingRequest{tiny, ServingGeometry{8, 64}};
+    const auto grown = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(grown.fits());
+    ASSERT_TRUE(grown.packedCPUServingKV());
+    EXPECT_GE(grown.packedCPUServingKV()->pool_geometry.frames, one_context_pages)
+        << "the default grows to hold one full-context request";
+    const auto *bom = grown.physicalPlan().find({0, cpu});
+    ASSERT_NE(bom, nullptr);
+    const auto non_kv = bom->incrementalBytes() - grown.packedCPUServingKV()->total_bytes;
+    EXPECT_LT(grown.packedCPUServingKV()->total_bytes, cfg.device_free_bytes - non_kv)
+        << "growth stops at the smallest sufficient pool, not at all remaining memory";
+
+    auto exact_tiny = tiny;
+    exact_tiny.pool_cap_exact = true;
+    cfg.packed_cpu_serving_request->tiers = exact_tiny;
+    EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted)
+        << "an authored budget is exact";
+
+    PagedKVTierLimits huge;
+    huge.pool_cap_bytes = cfg.device_total_bytes * 4; // Above what remains.
+    huge.pool_cap_exact = false;
+    cfg.packed_cpu_serving_request->tiers = huge;
+    const auto shrunk = MemoryPlanner::plan(profile, {cfg});
+    ASSERT_TRUE(shrunk.fits());
+    ASSERT_TRUE(shrunk.packedCPUServingKV());
+    EXPECT_LE(shrunk.packedCPUServingKV()->total_bytes, cfg.device_free_bytes - non_kv);
+    auto exact_huge = huge;
+    exact_huge.pool_cap_exact = true;
+    cfg.packed_cpu_serving_request->tiers = exact_huge;
+    EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+
+    // A machine that cannot hold one full-context request refuses, naming the flag.
+    cfg.packed_cpu_serving_request->tiers = tiny;
+    cfg.device_free_bytes = non_kv + (1u << 16);
+    try
+    {
+        (void)MemoryPlanner::plan(profile, {cfg});
+        ADD_FAILURE() << "one full-context request cannot fit";
+    }
+    catch (const PhysicalMemoryCapacityExhausted &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("--prefix-cache-ram-budget-mb"), std::string::npos) << e.what();
+    }
+}
+
 /** @test Exact native Q16_1 plan replaces the ring without another KV owner or a disk route. */
 TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
 {

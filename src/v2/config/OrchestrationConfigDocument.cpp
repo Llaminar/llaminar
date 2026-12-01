@@ -141,7 +141,7 @@ namespace
     X(device_initial_maintenance_period_tokens) X(release_raw_expert_weights)
     RECORD(MoERebalanceRuntimeConfig, mode, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(device_budget_bytes) \
+#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS

@@ -198,16 +198,44 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
     // not just its payload frames. The BOM already accounts for retained credits.
     const auto remaining = mandatory.remainingBytes();
-    // The pool cap bounds ALL KV in the tier (running and idle). A cap the
-    // allocator cannot admit is refused, never clamped to what fits.
-    if (config.pool_cap_bytes > remaining)
-        throw PhysicalMemoryCapacityExhausted("Packed CPU KV budget " +
-            std::to_string(config.pool_cap_bytes) + " bytes exceeds the " +
-            std::to_string(remaining) + " bytes remaining after the mandatory memory demand");
-    const auto limit = config.pool_cap_bytes > 0 ? config.pool_cap_bytes : remaining;
-    if (!limit) return std::nullopt;
-    const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
-        static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);
-    return planPagedKVInstance(config, budget, policy, device, placement);
+    // Every candidate must hold at least one full-context request
+    // (max_pages_per_request); planPagedKVInstance returns empty otherwise.
+    const auto plan_within = [&](std::size_t limit) -> std::optional<PagedKVInstancePlan> {
+        if (!limit) return std::nullopt;
+        auto bounded = config;
+        bounded.pool_cap_bytes = 0; // The limit below is the complete bound.
+        const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
+            static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);
+        return planPagedKVInstance(bounded, budget, policy, device, placement);
+    };
+    if (config.pool_cap_bytes == 0)
+        return plan_within(remaining);
+    if (config.pool_cap_exact)
+    {
+        // An authored budget bounds ALL KV in the tier (running and idle). A
+        // budget the allocator cannot admit is refused, never clamped.
+        if (config.pool_cap_bytes > remaining)
+            throw PhysicalMemoryCapacityExhausted("Packed CPU KV budget " +
+                std::to_string(config.pool_cap_bytes) + " bytes exceeds the " +
+                std::to_string(remaining) + " bytes remaining after the mandatory memory demand");
+        return plan_within(config.pool_cap_bytes);
+    }
+    // Default budget: start at the default, shrink to what the allocator
+    // admits, and grow (never past what it admits) until one full-context
+    // request fits. The smallest such bound is chosen by bisection; plans are
+    // pure arithmetic over the exact BOM.
+    auto low = std::min(config.pool_cap_bytes, remaining);
+    if (auto plan = plan_within(low)) return plan;
+    if (!plan_within(remaining)) return std::nullopt;
+    auto high = remaining; // Known to fit; low is known not to.
+    while (high - low > 1)
+    {
+        const auto mid = low + (high - low) / 2;
+        if (plan_within(mid))
+            high = mid;
+        else
+            low = mid;
+    }
+    return plan_within(high);
 }
 } // namespace llaminar2

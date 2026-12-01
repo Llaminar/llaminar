@@ -2847,7 +2847,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             parseKVStorageFormat(cfg.kv_precision));
         if (!packed)
             throw PhysicalMemoryCapacityExhausted(
-                "Packed CPU KV cannot hold one full-context request per seat within "
+                "Packed CPU KV cannot hold one full-context request within "
                 "--prefix-cache-ram-budget-mb and the remaining physical capacity");
         PhysicalMemoryBOMBuilder complete(allocator->bom());
         complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);

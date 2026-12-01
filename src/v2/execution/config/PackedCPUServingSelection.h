@@ -142,13 +142,16 @@ namespace llaminar2
      * @brief Resolve the packed CPU pool limits from the prefix-cache config.
      *
      * On CPU, RAM is the pool: the RAM budget bounds all KV in it, running
-     * requests and idle prefixes alike. The disk budget and directory bound
+     * requests and idle prefixes alike. An authored budget is exact; the
+     * default adapts to hold one full-context request within what the
+     * allocator admits. The disk budget and directory bound
      * the disk tier when the storage mode includes disk.
      */
     inline PagedKVTierLimits resolvePackedCPUServingLimits(const PrefixCacheRuntimeConfig &prefix)
     {
         PagedKVTierLimits limits;
         limits.pool_cap_bytes = prefix.ram_budget_bytes;
+        limits.pool_cap_exact = prefix.ram_budget_authored;
         if (packedCPUServingUsesDisk(prefix))
         {
             limits.disk_cap_bytes = prefix.disk_budget_bytes;

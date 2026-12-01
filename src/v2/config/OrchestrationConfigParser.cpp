@@ -731,6 +731,7 @@ namespace llaminar2
             else if (key == "ram_budget_mb")
             {
                 config.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(value, "prefix_cache.ram_budget_mb");
+                config.prefix_cache.ram_budget_authored = true;
             }
             else if (key == "vram_budget_mb" || key == "device_budget_mb")
             {
@@ -2937,6 +2938,7 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.prefix_cache.ram_budget_bytes = parseMegabytesToBytes(v, "--prefix-cache-ram-budget-mb");
+                    c.prefix_cache.ram_budget_authored = true;
                 }),
         });
         spec.add({

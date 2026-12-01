@@ -437,7 +437,7 @@ the topology and model alone. The prefix-cache flags size that pool:
 
 | Flag | Meaning |
 |---|---|
-| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike (default 4096). On CPU this is the pool. A value the machine cannot admit is refused, never reduced. |
+| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike. On CPU this is the pool. Without the flag the pool starts at 4096 MB, grows to hold one full-context request, shrinks to what the machine admits, and startup reports the size it chose. A value you set is exact: one the machine cannot admit, or one too small for a full-context request, is refused. |
 | `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
 | `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
 | `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
