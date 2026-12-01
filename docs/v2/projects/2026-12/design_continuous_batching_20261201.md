@@ -1207,10 +1207,29 @@ they are settled.
   change with the compiler version or an unrelated edit in the same file.
   Develop switches this off per function for kernels that must be exact
   (`optimize("fp-contract=off", "no-associative-math")`, for example in
-  `CPUAttentionKeyQ8.h`). Recommended: identity is defined within one build.
-  Two paths that this design requires to write identical bytes do so by
-  sharing one function body or by carrying that attribute, each pinned by a
-  test. Bytes are not promised to be stable across compilers or builds; the
-  version of the numerical boundary in prefix identity (§7.1) covers stored
-  entries. No global flag change, because that would change develop's
-  results.
+  `CPUAttentionKeyQ8.h`).
+
+  Step 3.1 kept the CPU attention bytes equal to develop while restructuring
+  the traversal. That took four rounds of work on compiled code with the
+  source arithmetic unchanged: a differently typed instantiation, a changed
+  inlining budget, two inlined copies of one callback (which made bytes depend
+  on the worker count) and a dispatcher that became inlined. The remedies are
+  `noinline` bodies and single call sites, pinned by tests. Every later slice
+  that adds a 16-bit path pays the same. [reported by the step 3 implementer]
+
+  Three options:
+
+  1. Keep develop's bytes. Identity holds within one build; paths that must
+     agree share one out-of-line body, pinned by a test. The cost above
+     recurs per slice.
+  2. The attention and codec kernels this PR rewrites fix their own
+     arithmetic order, by explicit fused operations or the attribute. Bytes
+     then no longer depend on inlining. This changes develop's attention
+     results once, in the last bits, and needs KLD and performance evidence.
+     Recommended, as one slice before step 3.2.
+  3. Contraction off for all CPU kernels. Changes every CPU result and may
+     cost speed; not for this PR.
+
+  In every option bytes are not promised across compilers for kernels outside
+  the fixed set, and the version of the numerical boundary in prefix identity
+  (§7.1) covers stored entries.
