@@ -11,8 +11,8 @@ updates this file in the same change and moves the pin.
 
 Every status line carries its evidence:
 
-- **[source]** read in the code at the pinned commit by the reviewer;
-- **[run]** executed by the reviewer, with the commit it ran at;
+- **[source]** read in the code at the pinned commit by the docs writer;
+- **[run]** executed by the docs writer, with the commit it ran at;
 - **[reported]** stated by an implementer and not checked.
 
 Nothing in this file is a qualification. Passing a step's "done when" is.
@@ -30,7 +30,7 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
   `src/v2` (36,108 lines under `tests`), over 283 commits, and deletes no
   file. [source]
 - There is no CUDA or ROCm code for the pool. [source]
-- Nothing has been run at the pinned commit by the reviewer. The last reviewer
+- Nothing has been run at the pinned commit by the docs writer. The last docs-writer
   run of the real-model suite was at `a099249e5`, before the page layout was
   redesigned: 11 of 14 tests passed and the three failures were the only
   end-to-end test of the pool, the only end-to-end test of suspension, and one
@@ -89,7 +89,7 @@ Target for every row: the new system, and the other paths deleted (design
 Until the default becomes `device` at cutover (step 8), the default stays
 `tiered`. On case 1 that asks for a disk tier, which `q16_1` cannot use yet,
 so the pool refuses at startup and names `--prefix-cache-storage ram`. This
-interim rule was the reviewer's call at the operator's request. It ends with
+interim rule was the docs writer's call at the operator's request. It ends with
 step 3.3 or step 8, whichever lands first.
 
 The rule is a state of the branch before the merge, not of the merged system.
@@ -115,7 +115,7 @@ Rules for every step:
 
 | Step | Delivers | Owner | State |
 |---|---|---|---|
-| 0 | These documents | Reviewer | Done |
+| 0 | These documents | Docs writer | Done |
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Done at `8306177b5`, except the defaults named in §1 [reported] |
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
@@ -165,7 +165,7 @@ explicitly, and one device-free test covers the interim refusal.
 1. **One gate first.** A real-model test of the composed path as in design
    §15 item 3, on a model with at least 24 layers, registered, and kept failing
    visibly until it passes. Component tests against fixtures sized to pass are
-   not this gate. The reviewer's runs up to `a099249e5` found every end-to-end
+   not this gate. The docs writer's runs up to `a099249e5` found every end-to-end
    test of the pool failing while its component tests passed. [run]
 2. **Layout (design §5.1–5.3).** One frame per page for all layers of the
    participant and role, sized from the codec layout; append-only page lists;
@@ -437,7 +437,7 @@ step 2 is their recheck.
 ## 7. Working rules
 
 - **Who edits what.** The design and the decision log have one writer, the
-  reviewer; everyone else sends what should change. In this plan, the owner of
+  docs writer; everyone else sends what should change. In this plan, the owner of
   a step updates the state of that step and the affected rows of §1, §2, §3,
   §5 and §6 in the change that lands it, and moves the pin. Changes to the
   steps themselves go through the writer.
@@ -457,7 +457,7 @@ step 2 is their recheck.
 
 | Host | Use | Limits |
 |---|---|---|
-| PCAI pod (x86, AVX-512, 32 CPUs, 32 GiB) | Reviewer; kernel and codec implementer | No GPU and no GPU toolchain. Kernel 4.18 has no `pidfd_open`, so the canonical MPI session owner and CTest launcher cannot start; runs through plain `mpirun` are diagnostics. [run] |
+| PCAI pod (x86, AVX-512, 32 CPUs, 32 GiB) | Docs writer; kernel and codec implementer | No GPU and no GPU toolchain. Kernel 4.18 has no `pidfd_open`, so the canonical MPI session owner and CTest launcher cannot start; runs through plain `mpirun` are diagnostics. [run] |
 | Mac (arm64, Docker) | Serving implementer | No GPU [reported] |
 | CUDA host, ROCm host | Step 5 validation | To be provided by the operator |
 | CI runners | Unit, host preflight and hardware-qualified preflight | The PR is a draft, and draft PRs skip the PR jobs |
