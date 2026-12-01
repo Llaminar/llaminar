@@ -146,6 +146,9 @@ and 7 follow 4 and 5. Step 8 is last before 9.
 - The page size is `--prefix-cache-block-size` and the prefill chunk is
   `--prefill-max-bucket-size`; a chunk that is not a multiple of the page is
   refused. `ServingGeometryConfig` and its code-only defaults go.
+- The RAM default adapts as in design §4.2: without the flag the CPU pool is
+  at least what one full-context request needs and at most what the machine
+  admits, and startup reports it. An explicit value stays exact or refused.
 - The interim rule of §3.
 
 Done when the flags at head equal design §13 except for the default, every

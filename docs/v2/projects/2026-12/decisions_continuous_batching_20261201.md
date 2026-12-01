@@ -48,5 +48,6 @@ the last commit that has them.
 | 30 | 2026-12-01 | `--prefix-cache-terminal-state` takes `on` (default) and `off`. `auto` and `always`, which did the same thing, are removed. | Operator to the reviewer | §7.2, §13 |
 | 31 | 2026-12-01 | Two token sizes, both existing flags and no new one. The page size is `--prefix-cache-block-size` (64), so one block of the prefix index is one page. The prefill chunk is `--prefill-max-bucket-size` (512) and must be a multiple of the page size. Defaults stand until measured. | Operator to the reviewer | §5.1, §13. Settles how line 5 exposes page and chunk size. |
 | 32 | 2026-12-01 | `--batch-size` and `--mtp-max-request-batch` are removed at cutover, without aliases. `--parallel` is the number of concurrent requests for every front end. | Operator to the reviewer | §13; plan step 7 |
+| 33 | 2026-12-01 | The RAM budget default adapts when no value is given: the CPU pool grows to what one full-context request needs and shrinks to what the machine can admit, and startup reports the size. An explicit value stays exact or refused. Startup refuses when not even one full-context request fits. | Operator to the reviewer | §4.2. Refines line 17. |
 
 Points the operator has not decided are in the design, §17.

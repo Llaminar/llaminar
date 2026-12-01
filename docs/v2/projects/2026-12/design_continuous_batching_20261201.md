@@ -217,13 +217,20 @@ requests and idle cached prefixes together.
 | Flag | What it limits | Default |
 |---|---|---|
 | `--prefix-cache-vram-budget-mb` | The pool of a GPU participant | Everything left on the device after the rest of the bill |
-| `--prefix-cache-ram-budget-mb` | The pool of a CPU participant; under a GPU participant, its RAM tier | 4096 MB |
+| `--prefix-cache-ram-budget-mb` | The pool of a CPU participant; under a GPU participant, its RAM tier | 4096 MB, adapting (below) |
 | `--prefix-cache-disk-budget-mb` | The disk tier | 32768 MB |
 
 - RAM and disk always have a finite limit. Only the GPU default is "all that
   is left".
-- A value larger than the machine can admit is refused at startup. It is not
-  clamped. What happens when a default does not fit is open.
+- A value given on the command line or in a config is exact. One that the
+  machine cannot admit is refused at startup. It is not clamped.
+- The RAM default adapts when no value is given. It starts at 4096 MB. If one
+  request at the full context needs more, the pool of a CPU participant grows
+  to that, as develop reserves a full context of KV for a request. If the
+  machine can admit less than 4096 MB, the pool or RAM tier shrinks to what
+  can be admitted. Startup reports the size it chose.
+- Startup refuses, naming the flag, when not even one request at the full
+  context fits in the memory the machine has.
 - A budget is a limit on bytes, not a promise of usable payload: alignment and
   metadata come out of it. Startup reports the requested and the effective
   size of every tier.
@@ -1005,7 +1012,7 @@ tests change in the same commit as the code.
 | `--prefix-cache`, `--no-prefix-cache` | — | on | Unchanged |
 | `--prefix-cache-storage` | `device`, `ram`, `disk`, `tiered` | `device` | Decided (§4.3) |
 | `--prefix-cache-vram-budget-mb` | megabytes | all that is left | Decided (§4.2) |
-| `--prefix-cache-ram-budget-mb` | megabytes | 4096 | Decided (§4.2) |
+| `--prefix-cache-ram-budget-mb` | megabytes | 4096, adapting (§4.2) | Decided (§4.2) |
 | `--prefix-cache-disk-budget-mb` | megabytes | 32768 | Decided (§4.2) |
 | `--prefix-cache-disk-dir` | path | `$HOME/.llaminar/kvcache` | Unchanged |
 | `--prefix-cache-block-size` | tokens | 64 | Decided: the page size (§5.1) |
@@ -1126,10 +1133,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **RAM default on small hosts (§4.2).** The 4096 MB default now bounds the
-  CPU pool. Recommended: an authored value is exact or refused; a default
-  that does not fit becomes what can be admitted, reported at startup; and
-  startup refuses, naming the flag, when one full-context request cannot fit.
 - **Serving boundary on GPU (§10.1).** The old plan records an adoption on
   2026-11-19, but no primary record is in the tree and `AGENTS.md` is
   unchanged. It needs the operator's confirmation and its text.
