@@ -377,10 +377,25 @@ the first two bring, read from diffs against this branch at `31fe53c60` and
   into 7. This PR changes them by +749/−30 and +871/−230 lines, and those
   edits are placed by hand in the new files. Until then, new serving code
   goes into this PR's own files and edits in those two stay thin.
-- **The ring KV cache grows.** `qfn-megakernels` adds about 190 lines to
-  `CPURingKVCache.cpp`, `IKVCache.h` and the CUDA and ROCm ring caches. This
-  PR deletes the ring, so what those lines do is carried into the pool. They
-  have not been read yet; they are a ledger entry of §5 once they are.
+- **The ring KV cache grows.** `qfn-megakernels` adds three things to the
+  ring caches, which this PR deletes. Each has to exist on the pool after
+  that rebase; they are entries of §5 from then on.
+  - *FP32 to FP16 conversion on append moves into the cache.*
+    `KVCacheAppendStage` loses its two conversion paths and their scratch
+    tensors; `CPURingKVCache::appendConvertedFP16` converts straight into the
+    ring slots, for ordinary and for grouped-verifier appends (including
+    head-major verifier input). The pool's `fp16` append (slice 3.2) converts
+    straight into page rows in the same way and takes both geometries.
+  - *Fused GPU kernels advance the KV metadata themselves.*
+    `IKVCache::mutableDeviceCachedTokenCountPtr` and
+    `mutableDeviceRingHeadPtr` hand the device-side count and ring head to
+    the retained Qwen4exp attention stages on CUDA and ROCm, which append KV
+    and advance both inside one kernel. The GPU pool (step 5.1) needs the
+    equivalent: a kernel that appends also advances the request's
+    device-owned row count. There is no ring head on the pool.
+  - *The `q8_1` anchored append is safe inside an OpenMP team.* The basis
+    capture and the cursor update run once (`OMP_SINGLE`). The request-basis
+    append of slice 3.4 keeps that property.
 - **Qwen4exp sparse attention on CPU is reworked** (about 1,170 lines in
   three files). Slice 3.5 and the Qwen4exp part of step 4 build on it and
   wait for that rebase.
