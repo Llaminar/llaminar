@@ -822,7 +822,8 @@ TEST(Test__DiskPrefixStorageBackend, MetadataSelectionRetainsVersionAndRecency)
 /** @test An incompatible archive is rejected intact rather than reinterpreted or erased. */
 TEST(Test__DiskPrefixStorageBackend, MetadataFormatRejectsLegacyArchiveIntact)
 {
-    for (const char version : {1, 2, 3, 4})
+    // Version 5 stored per-attention-layer auxiliary strides; v6 packs blocks.
+    for (const char version : {1, 2, 3, 4, 5})
     {
         SCOPED_TRACE(static_cast<unsigned>(version));
         const auto directory = tempDir();
@@ -844,7 +845,7 @@ TEST(Test__DiskPrefixStorageBackend, MetadataFormatRejectsLegacyArchiveIntact)
             DiskPrefixStorageBackend reopened(archivePath(directory), 1024u, kModelArtifactIdentity);
             EXPECT_FALSE(reopened.ready());
             EXPECT_NE(reopened.initializationError().find("header"), std::string::npos);
-            EXPECT_NE(reopened.initializationError().find("expected 5; use a fresh cache directory"), std::string::npos);
+            EXPECT_NE(reopened.initializationError().find("expected 6; use a fresh cache directory"), std::string::npos);
         }
         std::ifstream retained(archivePath(directory), std::ios::binary);
         const std::string after((std::istreambuf_iterator<char>(retained)), {});
