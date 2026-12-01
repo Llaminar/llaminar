@@ -461,6 +461,7 @@ exactly what `KVStorageLayout` admits, no less.
 
 A format a model defines for its own state (Qwen4exp's FP16 sparse-attention
 program) is fixed by the model and carried unchanged in its own page class.
+§6.6 gives the rules for such models, including one that is on its way.
 
 The `auto` default does not change in this PR. After all codecs are
 implemented, a production evaluation per platform may change it, and only for
@@ -515,6 +516,49 @@ Both are named in the codec's layout and priced by PMA like the pages.
 - Compression on disk, until it can be measured on real KV data.
 - New Q16_1 features beyond what develop has.
 
+### 6.6 Models that keep their own attention state
+
+Some models do not use plain K and V per token. Qwen4exp, which is in the
+tree, keeps indexer keys and a compressed history beside its K and V.
+DeepSeek-V4 is on its way (PR #71, a draft on `feat/deepseek-v4-flash-vision`)
+and keeps all of its attention state itself. The rules below hold for any such
+model; DeepSeek-V4 is the worked case, read from that branch at `875931aac`.
+
+1. **The model fixes the format.** `--kv-cache-precision` does not apply to
+   it. The format is part of prefix and archive identity and moves between
+   tiers unchanged (§6.1). DeepSeek-V4 is trained with its storage formats, so
+   its records are exact: a 584-byte KV record (FP8 values, BF16 rotary
+   channels, scale bytes) and a 68-byte MXFP4 indexer key.
+2. **State that grows with the context is paged, each kind in its own page
+   class.** A row of such a class can stand for several tokens. DeepSeek-V4
+   has compressed pools with one row per 4 tokens and one row per 128 tokens,
+   and an indexer pool with one key per 4 tokens. A page of a class holds a
+   whole number of its rows, so its token span is a multiple of the class's
+   ratio and can differ from the page size of plain K and V.
+3. **State that does not grow is a snapshot owned by the request** (§5.1),
+   like recurrent state. For DeepSeek-V4 that is the sliding window of raw KV
+   records and the carry state of each compressor. It is saved with a
+   suspended request and with every prefix checkpoint.
+4. **A prefix can end only where the snapshots of item 3 were checkpointed**
+   (§7.2). A boundary that falls inside a compression block is usable only
+   with the compressor carry saved there. The sliding window is overwritten as
+   the request advances, so it is never shared as pages; a hit restores a copy
+   of the checkpoint.
+5. **Prompt content that is not tokens belongs to prefix identity.** For a
+   vision model the image behind a placeholder token is part of what must be
+   equal (§7.1).
+6. **Everything is declared to PMA by the model's own layout** and priced with
+   the pool. No bank is sized as requests × full context.
+7. **The model follows the merge rule (§1.2).** If it reaches develop before
+   this PR merges, it is a develop case and runs on the new system at the
+   merge. If it lands afterwards, it lands on the new system directly. Either
+   way it gets no private full-context partition per request.
+
+At `875931aac` DeepSeek-V4 runs one request per graph on CPU and CUDA, with
+its state in banks sized for the full context, no prefix-cache archive and MTP
+refused. Its banks already separate what grows (the pools) from what does not
+(window and compressor state), which is the split items 2 and 3 need.
+
 ## 7. Prefix reuse and retention
 
 ### 7.1 One index
@@ -525,7 +569,8 @@ longest-prefix lookup, clamping to a usable boundary), but its entries
 reference pool pages and disk extents instead of owning copies.
 
 Two requests may share a prefix only if all of this is equal: the exact token
-ancestry, model and weights, graph policy, positions, cache family, layout and
+ancestry, the content behind placeholder tokens such as images, model and
+weights, graph policy, positions, cache family, layout and
 codec, the version of the numerical boundary that produced the KV, the
 placement history it depends on, the checkpoint semantics, and the trust
 domain.
@@ -604,7 +649,8 @@ long. It is not an expiry.
   the older one, which OpenAI marks as deprecated; clients still send it.
 - OpenAI's own endpoint accepts `12h` at request level only on its Responses
   API. Llaminar accepts it here.
-- If a request carries both fields, the longer TTL applies.
+- If a request carries both fields, the longer TTL applies. `30m` with `24h`
+  gives 24 hours.
 - Any other value of these fields fails the request with
   `invalid_request_error`. It is never mapped to another TTL.
 - `prompt_cache_key` names a group of requests, typically one session, for
@@ -1154,9 +1200,3 @@ hardware and context. No advantage over another engine is assumed.
 
 No design decision is open with the operator. Add new ones here as they come
 up, and move them to the decision log when they are settled.
-
-Resolved by the writer while writing, to be confirmed:
-
-- If a request carries both TTL fields, the longer TTL applies (§7.3).
-- Formats of models that are not in this tree are not specified here. They
-  come with their model, under §6.2.

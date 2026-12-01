@@ -332,6 +332,23 @@ candidate codec with Release builds and real models on every CPU ISA, CUDA and
 ROCm architecture and topology class, and reports throughput, time to first
 token, tail latency, capacity, tier-move cost and first-logit/KLD.
 
+### Coming: DeepSeek-V4
+
+PR #71 (draft, `feat/deepseek-v4-flash-vision`, 497 commits ahead of develop
+at `875931aac`) adds DeepSeek-V4 with its own attention state. Design §6.6
+gives the rules it has to meet on the new system. At that commit [source]:
+
+- CPU and CUDA kernels; no ROCm.
+- One request per graph; no prefix-cache archive; MTP refused; routed experts.
+- State in model-owned banks sized for the full context: a raw window ring,
+  compressor state, compressed pools (one row per 4 and per 128 tokens) and an
+  MXFP4 indexer pool. Only the pools grow with the context.
+
+Whichever of the two PRs merges second does the work: if #71 reaches develop
+first, DeepSeek-V4 becomes a case of §2 and a merge prerequisite here
+(decision 23); if this PR merges first, #71 lands on the new system. Owner
+and order are not set.
+
 ## 5. Deletion ledger
 
 All rows are at the pin. [source]
