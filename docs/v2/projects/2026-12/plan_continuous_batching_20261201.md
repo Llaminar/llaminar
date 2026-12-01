@@ -79,7 +79,7 @@ Target for every row: the new system, and the other paths deleted (design
 | Nine `--prefix-cache*` flags | Unchanged from develop. Ignored on case 1, because the runner switches the old prefix cache off there. | Stay; the pool reads them |
 | `--prefix-cache-storage` values | `disabled`, `ram`, `device`, `tiered`; default `tiered`; `device` disables the cache with a log line | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
 | `--prefix-cache-terminal-state` values | `off`, `auto`, `always`; default `auto`; `auto` and `always` behave the same | `on`, `off`; default `on` |
-| Page and chunk size | Code defaults 8 and 64. No flag or YAML key; present only in the saved plan document. | Typed and configurable; exposure is open |
+| Page and chunk size | Code defaults 8 and 64 in `ServingGeometryConfig`, with no flag or YAML key. `--prefix-cache-block-size` (64) and `--prefill-max-bucket-size` (512) are not read on case 1. | Page size is `--prefix-cache-block-size`; prefill chunk is `--prefill-max-bucket-size`, a multiple of it. `ServingGeometryConfig` goes. |
 
 Until the default becomes `device` at cutover (step 8), the default stays
 `tiered`. On case 1 that asks for a disk tier, which `q16_1` cannot use yet,
@@ -143,6 +143,9 @@ and 7 follow 4 and 5. Step 8 is last before 9.
   are still being delivered, and answers 503 beyond that (design §3).
 - `--prefix-cache-terminal-state` takes `on` and `off`; `auto` and `always`
   are refused with a pointer to the new values.
+- The page size is `--prefix-cache-block-size` and the prefill chunk is
+  `--prefill-max-bucket-size`; a chunk that is not a multiple of the page is
+  refused. `ServingGeometryConfig` and its code-only defaults go.
 - The interim rule of §3.
 
 Done when the flags at head equal design §13 except for the default, every

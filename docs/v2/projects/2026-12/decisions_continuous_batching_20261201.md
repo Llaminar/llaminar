@@ -46,5 +46,6 @@ the last commit that has them.
 | 28 | 2026-12-01 | `--paged-kv-retention-ceiling` is removed. The server does not cap the TTL a client may ask for. | Operator to the reviewer | §7.3, §13. Completes line 13: no `--paged-kv-*` flag remains. |
 | 29 | 2026-12-01 | One number describes a server: `--parallel N` (default 1), the requests that run at the same time. There are no "slots": running requests share the pool. `--serving-resident-slots`, `--serving-queue-capacity` and `--serving-response-leases` are removed. Requests beyond N wait in arrival order. The waiting limit is fixed in the code at 32, with HTTP 503 beyond it. | Operator to the reviewer | §3, §13 |
 | 30 | 2026-12-01 | `--prefix-cache-terminal-state` takes `on` (default) and `off`. `auto` and `always`, which did the same thing, are removed. | Operator to the reviewer | §7.2, §13 |
+| 31 | 2026-12-01 | Two token sizes, both existing flags and no new one. The page size is `--prefix-cache-block-size` (64), so one block of the prefix index is one page. The prefill chunk is `--prefill-max-bucket-size` (512) and must be a multiple of the page size. Defaults stand until measured. | Operator to the reviewer | §5.1, §13. Settles how line 5 exposes page and chunk size. |
 
 Points the operator has not decided are in the design, §17.

@@ -296,7 +296,8 @@ executed. They do not extend the context a request can use.
 
 ### 5.1 What a page holds
 
-A page covers `page_tokens` consecutive tokens. Its frame holds, for those
+A page covers a fixed number of consecutive tokens, the page size. Its frame
+holds, for those
 tokens, the keys and values of every attention layer that one participant owns
 for one role, in the instance's codec (§6). A request therefore has one page
 list per role, not one per layer.
@@ -315,14 +316,24 @@ list per role, not one per layer.
 - The last page of a history can be partly filled. Unwritten positions and
   padding cannot be read through any view.
 
-`page_tokens` and the prefill chunk size `chunk_tokens` are two separate typed
-settings. A chunk is a whole number of pages. A pair that does not align is
-refused; work is never rounded up to fit. The values in the code (8 and 64) are
-a starting point. Defaults are chosen from measurement: 16/16 against 16/64 at
-equal useful capacity, with a 2048-token long-prefill point as a separate
-comparison. The values actually used are checked against the configured ones
-at run time. How these settings are exposed, and how they relate to
-`--prefix-cache-block-size`, is open.
+Two settings give the token sizes. Both are existing flags.
+
+| Setting | Flag | Default | What it controls |
+|---|---|---|---|
+| Page size | `--prefix-cache-block-size` | 64 | The unit of KV the pool hands out and shares, and the boundary at which a prefix hit can end. One block of the prefix index is one page. |
+| Prefill chunk | `--prefill-max-bucket-size` | 512 | How many prompt tokens one request processes in a step before the other running requests get a turn (§8.1). |
+
+- The chunk is a whole number of pages. A pair that does not align is refused
+  at startup; work is never rounded up to fit.
+- A larger chunk loads a long prompt faster and pauses the other running
+  responses longer.
+- The defaults are today's values of the two flags and stand until measured:
+  16 against 64 for the page at equal useful capacity, and the chunk against
+  the delay it causes to running responses, with a 2048-token long-prefill
+  point.
+- The values actually used are checked against the configured ones at run
+  time.
+- There is no separate page-size setting and no code-only chunk setting.
 
 ### 5.2 History and published views
 
@@ -997,7 +1008,8 @@ tests change in the same commit as the code.
 | `--prefix-cache-ram-budget-mb` | megabytes | 4096 | Decided (§4.2) |
 | `--prefix-cache-disk-budget-mb` | megabytes | 32768 | Decided (§4.2) |
 | `--prefix-cache-disk-dir` | path | `$HOME/.llaminar/kvcache` | Unchanged |
-| `--prefix-cache-block-size` | tokens | 64 | Kept; its meaning on the pool is open |
+| `--prefix-cache-block-size` | tokens | 64 | Decided: the page size (§5.1) |
+| `--prefill-max-bucket-size` | tokens, a multiple of the page size | 512 | Decided: the prefill chunk (§5.1) |
 | `--prefix-cache-terminal-state` | `on`, `off` | `on` | Decided. `auto` and `always` are refused with a pointer to the new values. |
 | `--prefix-cache-moe-policy` | `disabled`, `placement-fingerprint`, `invalidate-on-rebalance` | `placement-fingerprint` | Unchanged |
 
@@ -1108,10 +1120,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Page, chunk and block size (§5.1).** Recommended:
-  `--prefix-cache-block-size` is the granularity at which a hit can end and
-  equals the prefill chunk; the page size is a code-owned default that
-  divides it and gets a flag only if measurement calls for one.
 - **Batch flags.** `--batch-size` and `--mtp-max-request-batch`. With every
   front end on the session, `--parallel` is the number of concurrent requests.
   Recommended: both go at cutover.
