@@ -41,8 +41,8 @@ The operator's statement of the target:
 PR #67 replaces the serving of requests. After it merges there is one serving
 system. Every front end (`serve`, `oneshot`, the chat modes and `benchmark`)
 runs requests through the same session, with one or many requests at a time,
-on the same paged KV pool. A server with one slot uses the same code as a
-server with sixteen.
+on the same paged KV pool. A server that runs one request at a time uses the
+same code as one that runs sixteen.
 
 These are deleted in the same PR, each by the step that replaces it (§16):
 
@@ -102,7 +102,7 @@ front ends: serve (HTTP), oneshot, chat, benchmark
    |  prepared request (immutable), response lease, cancel
    v
 ServingSession          one per runner, owned by OrchestrationRunner
-   |  slots, FIFO queue, request lifecycle, step order
+   |  running and waiting requests, FIFO queue, step order
    v
 participant-local graphs <--- read and write pages ---> KV page pool
    |                                                    one per participant
@@ -118,7 +118,7 @@ Each thing has one owner:
 |---|---|
 | Physical memory: admission, reservation, release | `PhysicalMemoryAuthority` (PMA) |
 | Pages inside a pool: grants, references, retirement | The page pool, a suballocator owned by PMA. It has no byte budget of its own. |
-| Slots, queue, request lifecycle, step order | `ServingSession`, owned by `OrchestrationRunner` |
+| Running and waiting requests, their lifecycle, step order | `ServingSession`, owned by `OrchestrationRunner` |
 | Which pages form a reusable prefix, and what stays cached | The prefix index |
 | Moving bytes between GPU, RAM and disk, and the order of readers and writers around a move | `TransferEngine` |
 | Disk space | The disk store, one per instance |
@@ -129,8 +129,8 @@ Terms:
 
 - **Participant:** one CPU NUMA endpoint or one GPU that executes a
   participant-local graph.
-- **Slot:** an execution record for one running request. It is not a memory
-  partition.
+- **Running request:** one of the at most N requests that execute at the
+  same time (§3). It has a small fixed record and no memory partition.
 - **Page:** the KV of a fixed number of consecutive tokens. **Frame:** the
   storage in the pool that holds one page.
 - **History:** the ordered list of pages of one request.
@@ -142,40 +142,49 @@ Terms:
 
 ## 3. Capacity and admission order
 
-Three limits describe a server. They are typed, resolved once at startup, and
-exact: if the system cannot provide them, startup fails. They are never
-reduced silently.
+One number describes a server: how many requests run in parallel.
 
-| Limit | Flag | Meaning |
-|---|---|---|
-| S, resident slots | `--serving-resident-slots` | Requests that execute at the same time, including ones that are suspended (§8.6) |
-| Q, queue capacity | `--serving-queue-capacity` | Requests accepted and waiting for a slot; 0 is allowed |
-| R, response leases | `--serving-response-leases` | Responses that exist at once, including ones still being delivered after their request left its slot; R ≥ S + Q |
+| Flag | Values | Default | Meaning |
+|---|---|---|---|
+| `--parallel` | integer N ≥ 1 | 1 | Requests that execute at the same time, including ones that are suspended (§8.6) |
 
-With none of them given, the server runs one request at a time and accepts as
-many waiting requests as develop does (a code-owned default). Whether R can be
-left out when S and Q are given is open.
+- N is exact. If the system cannot provide it, startup fails. It is never
+  reduced silently.
+- Running requests share the pool; none has a partition of it. What each
+  needs for itself is small and fixed: its sampler state, one row of logits
+  and its response buffer. PMA prices that for N requests at startup, which is
+  why N is a number and not "unlimited".
+- A request beyond N waits, in arrival order.
+- Waiting is bounded by a limit in the code, not by a flag. Besides the N
+  running requests the server holds at most 32 that wait or whose response is
+  still being delivered. Beyond that it answers HTTP 503. A waiting request
+  holds an HTTP worker and its parsed prompt, so the limit cannot be absent.
+  Develop accepts 32 requests including the one that runs.
+- A request stops counting as running when it has finished generating, also
+  while its client is still reading. A slow client therefore never holds one
+  of the N.
 
 A request has one of three outcomes when it arrives:
 
-1. **Run:** it takes a slot. The session holds its record, its response lease,
-   the resources of its next step and a valid completion plan for all running
-   requests (§9).
-2. **Wait:** it takes a queue place and bounded storage for its input and
-   response. It is promised no pages.
-3. **Refuse:** the queue or the response leases are full (HTTP 503), or the
-   request can never run, for example because its prompt exceeds the context.
-   The two reasons are reported differently.
+1. **Run:** it becomes one of the N running requests. The session holds its
+   record, its response lease, the resources of its next step and a valid
+   completion plan for all running requests (§9).
+2. **Wait:** it takes a place in the queue and bounded storage for its input
+   and response. It is promised no pages.
+3. **Refuse:** the waiting limit is reached (HTTP 503), or the request can
+   never run, for example because its prompt exceeds the context. The two
+   reasons are reported differently.
 
-**Admission is first in, first out.** Requests take slots in arrival order.
+**Admission is first in, first out.** Requests start in arrival order.
 Cache hits, size and TTLs never reorder the queue. The request at
 the head of the queue waits for as long as it cannot start; no later request
-overtakes it. A free slot alone does not mean the head request can start: it
-also needs the pages of its first step and a valid completion plan.
+overtakes it. Fewer than N running requests alone does not mean the head
+request can start: it also needs the pages of its first step and a valid
+completion plan.
 
-Cancellation names the response, not a slot number. It is idempotent, it works
-before a slot exists and after the slot was reused, and it never frees storage
-by itself (§5.5).
+Cancellation names the response, not a position among the running requests.
+It is idempotent, it works before the request runs and after its record was
+reused, and it never frees storage by itself (§5.5).
 
 Preparing a request (rendering, tokenising, merging defaults) uses an
 immutable snapshot of model policy and changes no runner state. A request that
@@ -323,7 +332,7 @@ count. Because history only grows, an older view stays valid when new tokens
 are appended: nothing is copied per token. A new list is created only when a
 history is truncated or diverges, and then only the tail page is copied.
 
-Metadata is sized from what can exist at once (slots × pages per request, plus
+Metadata is sized from what can exist at once (N × pages per request, plus
 the views that readers can still hold), not from the number of tokens a server
 will ever produce. When the metadata for a new view or reader is used up, the
 work waits before it is submitted. Nothing is allocated in the hot path.
@@ -672,7 +681,7 @@ Queued -> Running -> ExecutionDone -> Delivering -> Released
              +-> Suspending -> Suspended -> Restoring -> Running
 ```
 
-Execution and delivery end separately: a request can leave its slot while its
+Execution and delivery end separately: a request can stop running while its
 response is still being written (§12).
 
 ### 8.1 Steps
@@ -701,7 +710,7 @@ an authored MTP depth or cut short what the depth learner observes.
 
 For the same policy, resolved seed, prefix boundary, control trace and
 placement history, a request commits the same bytes whether it runs alone or
-with others. Which frames it gets, which slot or batch row it occupies and
+with others. Which frames it gets, which record or batch row it occupies and
 when it was queued do not change its arithmetic, its random draws or its
 learner.
 
@@ -750,8 +759,8 @@ rebaselined silently.
 ### 8.6 Suspending and restoring a request
 
 Suspension moves a running request's state to a lower tier and frees its
-frames. It keeps its slot record and its response lease, and it is not a new
-admission.
+frames. It still counts as one of the N running requests, keeps its record
+and its response lease, and it is not a new admission.
 
 - It starts only between complete steps, with no speculative work unresolved.
 - Its manifest holds everything needed to continue: committed KV and auxiliary
@@ -950,9 +959,10 @@ window result -> ordered transfer -> host demux -> per-request publications
    -> framer -> socket or result
 ```
 
-- A response lease (one of R) holds the bytes of a response from admission
+- A response lease holds the bytes of a response from admission
   until the last writer has finished with them, also after the producer
-  thread has exited and while a write is blocked. It can outlive the slot.
+  thread has exited and while a write is blocked. It can outlive the
+  request's execution. There is one lease per accepted request (§3).
 - One window grant per request is outstanding at most. It reserves storage
   for the largest complete window before the work runs. Returning the storage
   allows a new grant; it never writes device state.
@@ -978,9 +988,7 @@ tests change in the same commit as the code.
 
 | Flag | Values | Default | State |
 |---|---|---|---|
-| `--serving-resident-slots` | integer ≥ 1 | 1 | Decided |
-| `--serving-queue-capacity` | integer ≥ 0 | code-owned | Decided |
-| `--serving-response-leases` | integer ≥ S + Q | code-owned | Decided; whether it may be omitted is open |
+| `--parallel` | integer ≥ 1 | 1 | Decided (§3) |
 | `--kv-cache-precision` | `auto`, `fp32`, `fp16`, `q8_1`, `q16_1`, `tq4`, `tq` | `auto` | Unchanged |
 | `--prefix-cache`, `--no-prefix-cache` | — | on | Unchanged |
 | `--prefix-cache-storage` | `device`, `ram`, `disk`, `tiered` | `device` | Decided (§4.3) |
@@ -996,7 +1004,9 @@ Removed, with their YAML keys and without aliases: `--paged-kv-pool-mode`,
 `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`,
 `--paged-kv-host-cap-mb`, `--paged-kv-disk`, `--paged-kv-disk-cap-mb`,
 `--paged-kv-disk-dir`, `--paged-kv-disk-journal`,
-`--paged-kv-retention-ceiling`. No `--paged-kv-*` flag remains. The budgets in
+`--paged-kv-retention-ceiling`, `--serving-resident-slots`,
+`--serving-queue-capacity`, `--serving-response-leases`. No `--paged-kv-*` or
+`--serving-*` flag remains. `--parallel` replaces the three serving flags. The budgets in
 §4.2 bound the pool, `--prefix-cache-storage` names the tiers, the pool uses
 the prefix-cache disk directory and budget, the engine derives the size of the
 disk index, and client TTLs are not capped (§7.3).
@@ -1030,8 +1040,8 @@ when all of this holds for it at one commit:
 2. Recorded inputs and initial state replay through the real controller and
    kernels with the recorded decisions and outputs. Constructed examples are
    contract or lifecycle tests, and are named so.
-3. A real model runs the composed path: more than one layer, one slot and
-   several, a prompt longer than one chunk, more distinct prompts than slots,
+3. A real model runs the composed path: more than one layer, `--parallel` 1
+   and several, a prompt longer than one chunk, more distinct prompts than N,
    prefix hits that end on a page boundary, inside a page and inside the
    first page, and pool pressure that ends in a clean wait or refusal. First
    logits and decisions equal a cold run under the same policy and seed.
@@ -1054,7 +1064,7 @@ The old path of a case is deleted in the change that closes it (§16).
 | Frame ownership | Every step of §5.4 through shared tails, copy on write, speculation, cancellation and late retirement; exact-fit refusals |
 | Content states | Unwritten, tentative and committed; readers registered but not enqueued; late readers refused; rollback and re-append in one frame |
 | Completion plan | All requests need to grow; tiers off and full; shortage of staging or metadata; no circular dependency |
-| Admission | Pressure with free slots; Q = 0; full queue; cancel before a slot exists; strict arrival order under mixed hits and sizes |
+| Admission | Pressure while fewer than N run; the waiting limit reached; cancel before a request runs; a slow client that does not hold one of the N; strict arrival order under mixed hits and sizes |
 | Sharing | Identical frames, diverging tails, surviving references, joined imports, basis records, refusal of incompatible, foreign-domain or corrupt content before payload access |
 | Arithmetic | Frames out of order, partial pages, every codec, live M/N/K, CPU ISA and thread counts, ordinary and MTP paths |
 | Continuation | Full state through suspend and restore, same-request restore against new-request attach, corrections exactly once, repeated moves without repeated output |
@@ -1062,13 +1072,13 @@ The old path of a case is deleted in the change that closes it (§16).
 | Disk | Directory and quota, rounding and replacement peaks, full or missing disk, partial and corrupt writes, restart, files of other owners |
 | Retention | The example in §7.4 through the real authority; TTLs that run out and are renewed, by a hit in memory and by a restore; both TTL fields; shared pages under mixed TTLs; tail-first hits; unsupported values; different keys sharing a prefix inside a trust domain and never across |
 | Capture | Both vendors; large-to-small replay; exact grids and traffic; no recapture, no readback, no host copy of state |
-| Responses | Oversized event behind a slow reader, blocked last write after the producer exits, refill of R, rejected parses, a client that stops reading, non-streaming caps |
+| Responses | Oversized event behind a slow reader, blocked last write after the producer exits, the response limit refilling, rejected parses, a client that stops reading, non-streaming caps |
 | Topology | Incompatible but locally valid proposals; failure before and after commit; empty and expert-only participants; one, odd and larger counts; unequal widths; more than two stages; CPU and GPU together |
 
 ### 15.2 Economy
 
 Measure with Release builds, production defaults, and one identified change at
-a time: one slot and many, long and short contexts, shared and distinct
+a time: `--parallel` 1 and many, long and short contexts, shared and distinct
 prefixes, bursts and sustained load, streaming and not, slow clients,
 cancellation, pressure, hits that copy nothing, and real restores from RAM and
 disk.
@@ -1097,8 +1107,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Response leases (§3).** `--serving-response-leases`. Recommended:
-  optional, default S + Q.
 - **Terminal state (§13).** `--prefix-cache-terminal-state`. Recommended: on
   and off, or give `auto` a meaning.
 - **Page, chunk and block size (§5.1).** Recommended:
@@ -1106,7 +1114,7 @@ For the operator:
   equals the prefill chunk; the page size is a code-owned default that
   divides it and gets a flag only if measurement calls for one.
 - **Batch flags.** `--batch-size` and `--mtp-max-request-batch`. With every
-  front end on the session, S is the number of concurrent requests.
+  front end on the session, `--parallel` is the number of concurrent requests.
   Recommended: both go at cutover.
 - **RAM default on small hosts (§4.2).** The 4096 MB default now bounds the
   CPU pool. Recommended: an authored value is exact or refused; a default

@@ -35,8 +35,9 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
   redesigned: 11 of 14 tests passed and the three failures were the only
   end-to-end test of the pool, the only end-to-end test of suspension, and one
   ring-path prefix test. [run]
-- 13 new flags are installed. Ten are decided to go and are being removed
-  (§3). [source], [reported]
+- 13 new flags are installed. All are decided to go: the ten `--paged-kv-*`
+  flags, and the three `--serving-*` flags, which `--parallel` replaces (§3).
+  [source], [reported]
 - The canonical test launcher cannot start on the PCAI host (§8), so complete
   Unit and preflight results need another host. [run], [reported]
 
@@ -61,7 +62,7 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
 | 11 | Interactive chat, `benchmark` | `InferenceRunnerAdapter`: scalar calls, and for `benchmark` the fixed-cohort batch calls; ring KV |
 
 On every "Old" row the server runs one request at a time, and asking for more
-than one slot is refused at startup.
+is refused at startup.
 
 Target for every row: the new system, and the other paths deleted (design
 §1.1, §1.2). A case is done when it meets design §15.
@@ -70,7 +71,7 @@ Target for every row: the new system, and the other paths deleted (design
 
 | Flag | At the pin [source] | Decided (design §13) |
 |---|---|---|
-| `--serving-resident-slots`, `--serving-queue-capacity`, `--serving-response-leases` | Installed; all three or none | Stay. Omitting R is open. |
+| `--serving-resident-slots`, `--serving-queue-capacity`, `--serving-response-leases` | Installed; all three or none | Removed. One flag, `--parallel N` (default 1). The waiting limit of 32 and one response buffer per accepted request are code-owned. |
 | `--paged-kv-pool-mode`, `-pool-cap-mb`, `-pool-cap-bytes` | Installed | Removed |
 | `--paged-kv-host-tier`, `-host-cap-mb` | Installed; refused on CPU unless `off` | Removed |
 | `--paged-kv-disk`, `-disk-cap-mb`, `-disk-dir`, `-disk-journal` | Installed | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size |
@@ -135,6 +136,10 @@ and 7 follow 4 and 5. Step 8 is last before 9.
 - `--prefix-cache-storage` takes `device`, `ram`, `disk`, `tiered`. `disabled`
   is refused with a pointer to `--no-prefix-cache`. A combination the pool
   cannot provide is refused at startup. Nothing is added to the ring path.
+- `--parallel N` replaces the three `--serving-*` flags, with their YAML keys,
+  help, tests and README text, and the "all three or none" validator rule. No
+  aliases. Besides the N running requests the server holds 32 that wait or
+  are still being delivered, and answers 503 beyond that (design §3).
 - The interim rule of §3.
 
 Done when the flags at head equal design §13 except for the default, every
@@ -175,11 +180,11 @@ explicitly, and one device-free test covers the interim refusal.
 6. **Suspension (design §8.6)** reachable from serving. At the pin
    `suspendServingRequest` and `restoreServingRequest` are defined on the
    runner and nothing calls them. [source]
-7. **Queue.** The session queue depth is the slot count, not the authored Q
-   (`OrchestrationRunner.cpp:27022` and the comment above it). [source] At
-   `227ab5930`, with that wiring and one slot, the session accepted two
-   requests and refused the third, while the HTTP layer admits 32 as develop
-   does. [run], at session level
+7. **Queue.** The session lets only as many requests wait as it runs
+   (`OrchestrationRunner.cpp:27022` and the comment above it), not the 32 of
+   design §3. [source] At `227ab5930`, with that wiring and one running
+   request, the session accepted two requests and refused the third, while
+   the HTTP layer admits 32 as develop does. [run], at session level
 
 Done when the gate of item 1 passes with first-logit and decision equality
 against a cold run, the pool and its metadata are priced at equal useful KV
@@ -347,14 +352,14 @@ its case moves to the pool:
 
 | Area | Files | What changes |
 |---|---|---|
-| Memory pricing | `planning/KVCacheMemoryEstimator.cpp`, `RankMemoryPlanInputs.cpp`, `MoEOverlayMemoryPlanInputs.cpp`, `ActivationMemoryEstimator.cpp` | KV priced as slots × context becomes a pool per participant and page class |
+| Memory pricing | `planning/KVCacheMemoryEstimator.cpp`, `RankMemoryPlanInputs.cpp`, `MoEOverlayMemoryPlanInputs.cpp`, `ActivationMemoryEstimator.cpp` | KV priced as requests × context becomes a pool per participant and page class |
 | KV interface | `kernels/IKVCache.h`, `kernels/IHybridKVCache.h` | A sequence index that yields contiguous or ring storage becomes typed page views |
 | CPU attention | `kernels/cpu/attention/CPUFlashAttentionKernelT.*`, `CPUFlashAttentionAQ8.inl`, `CPUTQAttentionOperands.h`, `CPUQwenSparseAttention.cpp` | Operands are read through pages, with the same arithmetic order |
 | GPU attention and KV | `kernels/cuda/attention/`, `kernels/rocm/attention/`, `kernels/cuda/kvcache/`, `kernels/rocm/kvcache/` | Device-owned pool and tables; kernels with page indirection |
 | Stages | `KVCacheAppendStage.*`, `AttentionComputeStage.*` | A row maps to a request and its published view, not to a cache sequence |
 | Graph builders | `models/qwen/QwenGraphBase.*`, `models/qwen35/Qwen35Graph.cpp`, `models/qwen4exp/Qwen4ExpPredictorGraph.cpp` | They declare borrowed views; they do not thread sequence indices or allocate |
 | Orchestrators | `DeviceGraphOrchestrator.cpp`, `RankOrchestrator.*`, the MPI and global owners | Cache creation, prefix restore and harvest, and speculative ownership move to the pool and the index |
-| MTP | `execution/mtp/` | Main and shifted cache slots become page roles |
+| MTP | `execution/mtp/` | Main and shifted cache sequences become page roles |
 | Movement | `transfer/TransferEngine.*` | Moves take a source lease and an exclusive destination lease |
 
 ## 6. Known defects
