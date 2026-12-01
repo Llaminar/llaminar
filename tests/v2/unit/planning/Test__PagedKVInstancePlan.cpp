@@ -31,7 +31,7 @@ PagedKVPoolBudget budgetFor(std::size_t remaining = 4096 * 1024)
 /** @test Auto intent bundles pool + table whose complete BOM fits the budget. */
 TEST(PagedKVInstancePlan, AutoIntentProducesCompleteCandidate)
 {
-    PagedKVTierConfig config; // Auto pool, host off, disk off (defaults).
+    PagedKVTierLimits config; // Auto pool, host off, disk off (defaults).
     auto plan = planPagedKVInstance(config, budgetFor(),
         PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
     ASSERT_TRUE(plan);
@@ -55,8 +55,7 @@ TEST(PagedKVInstancePlan, AutoIntentProducesCompleteCandidate)
 /** @test An explicit cap bounds the pool frames without exceeding the budget. */
 TEST(PagedKVInstancePlan, ExplicitCapBoundsPoolWithinBudget)
 {
-    PagedKVTierConfig config;
-    config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    PagedKVTierLimits config;
     config.pool_cap_bytes = 256 * 1024; // Exactly 4 frames at 64KiB.
     auto plan = planPagedKVInstance(config, budgetFor(),
         PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
@@ -72,7 +71,7 @@ TEST(PagedKVInstancePlan, ExplicitCapBoundsPoolWithinBudget)
 /** @test Insufficient remaining budget yields NO candidate (no partial plan). */
 TEST(PagedKVInstancePlan, InsufficientBudgetYieldsNoPartialPlan)
 {
-    PagedKVTierConfig config;
+    PagedKVTierLimits config;
     // 64KiB remaining: metadata fits but no frame can, or per-request bound
     // exceeds the frame count: either way no candidate exists.
     auto plan = planPagedKVInstance(config, budgetFor(64 * 1024),
@@ -94,8 +93,7 @@ TEST(PagedKVInstancePlan, AllLayerFramesPriceEqualUsefulCapacity)
     const auto packed = pricePagedKVAttentionFrames(limit, layout, page_tokens, layers, seats + 2, pages);
     EXPECT_EQ(packed.frame_bytes, layers * per_layer_bytes);
 
-    PagedKVTierConfig config;
-    config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    PagedKVTierLimits config;
     config.pool_cap_bytes = useful_frames * packed.frame_bytes;
     const PagedKVForwardWorkspacePlan workspaces{seats, 64, 2, 64};
     EXPECT_EQ(workspaces.maxSuffixBlocks(page_tokens), 9u);
@@ -128,8 +126,7 @@ TEST(PagedKVInstancePlan, ServingWorkspaceIsSeatedOnceAndReused)
     auto budget = pricePagedKVAttentionFrames(1024 * 1024,
         KVNativeStorageLayout::resolve(KVCacheFamily::AttentionOnly, 1, dimension, "fp32", device),
         page_tokens, 3, 5, 4);
-    PagedKVTierConfig config;
-    config.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    PagedKVTierLimits config;
     config.pool_cap_bytes = 6 * budget.frame_bytes;
     const PagedKVForwardWorkspacePlan workspaces{3, 4, 1, dimension};
     const PagedKVInstancePolicy policy{page_tokens, 8, 4, 5, workspaces};
@@ -193,59 +190,25 @@ TEST(PagedKVInstancePlan, CompleteBOMMaximizesUnderRoundedCapacity)
             CPUFP32PagedKVTable::physicalBytes({4, 2, 4, 8, 2 * frames + 4}, device);
     };
     budget.remaining_budget_bytes = quote(5) - 1;
-    const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    const auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     EXPECT_EQ(plan->pool_geometry.frames, 4u);
     EXPECT_EQ(plan->total_bytes, quote(4));
     budget.remaining_budget_bytes = quote(4) - 1;
-    EXPECT_FALSE(planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device));
+    EXPECT_FALSE(planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device));
 }
 
 /** @test Invalid intents and policies fail typed before any plan exists. */
-/** @test R54c: the host retained tier (auto/cap) is a parsed-but-unconsumed
- * operator surface on a CPU pooled route (the discrete GPU/RAM tier is the
- * O3 route's consumer). An inert capability grant is forbidden — the typed
- * planner refuses the intent precisely, and the OFF control remains the
- * only admitted CPU host-tier value. */
-TEST(PagedKVInstancePlan, CPURouteRefusesHostRetainedTierPrecisely)
-{
-    PagedKVTierConfig tiers;
-    tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
-    tiers.pool_cap_bytes = 1u << 20;
-    tiers.disk_enabled = true;
-    tiers.disk_cap_bytes = 8u << 20;
-    tiers.disk_journal_membership = 64;
-    tiers.disk_dir = "/tmp";
-    tiers.host_tier_mode = PagedKVHostTierMode::Cap;
-    tiers.host_cap_bytes = 1u << 20;
-    try
-    {
-        planPagedKVInstance(tiers, budgetFor(),
-            PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu());
-        FAIL() << "a CPU route must refuse an unconsumed host retained tier";
-    }
-    catch (const std::invalid_argument &e)
-    {
-        const std::string what = e.what();
-        EXPECT_NE(what.find("host retained tier"), std::string::npos) << what;
-        EXPECT_NE(what.find("GPU/RAM"), std::string::npos) << what;
-    }
-    // Auto host tier is equally inert on this route.
-    tiers.host_tier_mode = PagedKVHostTierMode::Auto;
-    EXPECT_THROW(planPagedKVInstance(tiers, budgetFor(),
-        PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()), std::invalid_argument);
-    // The OFF control stays the only admitted CPU host-tier value (control).
-    tiers.host_tier_mode = PagedKVHostTierMode::Off;
-    EXPECT_TRUE(planPagedKVInstance(tiers, budgetFor(),
-        PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()).has_value());
-}
-
 TEST(PagedKVInstancePlan, InvalidIntentsFailTyped)
 {
-    PagedKVTierConfig disk_without_dir;
-    disk_without_dir.disk_enabled = true; // No quota/dir: invalid intent.
+    PagedKVTierLimits disk_without_dir;
+    disk_without_dir.disk_cap_bytes = 8u << 20; // A quota without a directory.
     EXPECT_THROW(planPagedKVInstance(disk_without_dir, budgetFor(),
         PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()), std::invalid_argument);
-    EXPECT_THROW(planPagedKVInstance(PagedKVTierConfig{}, budgetFor(),
+    PagedKVTierLimits dir_without_disk;
+    dir_without_disk.disk_dir = "/tmp"; // An unconsumed directory.
+    EXPECT_THROW(planPagedKVInstance(dir_without_disk, budgetFor(),
+        PagedKVInstancePolicy{8, 2, 4, 4}, DeviceId::cpu()), std::invalid_argument);
+    EXPECT_THROW(planPagedKVInstance(PagedKVTierLimits{}, budgetFor(),
         PagedKVInstancePolicy{0, 2, 4, 4}, DeviceId::cpu()), std::invalid_argument);
 }

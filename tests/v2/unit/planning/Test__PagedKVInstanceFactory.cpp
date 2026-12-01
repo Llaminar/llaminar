@@ -28,7 +28,7 @@ struct FactoryFixture
         budget.max_pages_per_request = 4;
         const auto device = DeviceId::cpu();
         // Admit exactly the viable instance BOM so the factory can charge it.
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) throw std::logic_error("Factory fixture plan refused");
         PhysicalMemoryPlanBuilder builder;
         builder.add({.world_rank=0, .device=device,
@@ -45,7 +45,7 @@ struct FactoryFixture
 TEST(PagedKVInstanceFactory, ValidAutoIntentYieldsLiveInstance)
 {
     FactoryFixture fx;
-    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierConfig{},
+    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierLimits{},
         fx.budget, fx.policy, DeviceId::cpu());
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     EXPECT_GT(outcome.instance->pool().geometry().frames, 0u);
@@ -63,7 +63,7 @@ TEST(PagedKVInstanceFactory, InsufficientBudgetRefusesPrecisely)
     FactoryFixture fx;
     auto small = fx.budget;
     small.remaining_budget_bytes = 64 * 1024; // One frame, no table room.
-    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierConfig{},
+    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierLimits{},
         small, fx.policy, DeviceId::cpu());
     EXPECT_FALSE(outcome.ok());
     EXPECT_FALSE(outcome.refusal.empty());
@@ -75,8 +75,8 @@ TEST(PagedKVInstanceFactory, InsufficientBudgetRefusesPrecisely)
 TEST(PagedKVInstanceFactory, InvalidAuthoredIntentFailsTyped)
 {
     FactoryFixture fx;
-    PagedKVTierConfig invalid;
-    invalid.disk_enabled = true; // No quota/directory.
+    PagedKVTierLimits invalid;
+    invalid.disk_cap_bytes = 8u << 20; // A quota without a directory.
     EXPECT_THROW(admitConfiguredPagedKVInstance(fx.authority, invalid,
         fx.budget, fx.policy, DeviceId::cpu()), std::invalid_argument);
 }

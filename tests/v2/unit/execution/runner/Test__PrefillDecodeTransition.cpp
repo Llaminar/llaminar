@@ -7846,13 +7846,9 @@ namespace
              * production default cannot silently change this test topology.
              */
             config.prefix_cache.enabled = false;
-            config.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
 
             RankExecutionPlan runner_plan = plan_;
             runner_plan.runtime.prefix_cache.enabled = false;
-            runner_plan.runtime.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
             if (local_pp_topology)
             {
                 /*
@@ -8000,13 +7996,9 @@ namespace
             config.mtp.verify_mode = verify_mode;
             config.mtp.depth_policy = depth_policy;
             config.prefix_cache.enabled = false;
-            config.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
 
             RankExecutionPlan runner_plan = plan_;
             runner_plan.runtime.prefix_cache.enabled = false;
-            runner_plan.runtime.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
             runner_plan.primary_device = devices.front();
             runner_plan.local_tp_devices = devices;
             runner_plan.local_tp_backend = devices.front().isCUDA()
@@ -17265,13 +17257,9 @@ namespace
         config.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
         config.mtp.verify_mode = MTPVerifyMode::Greedy;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         RankExecutionPlan runner_plan = plan_;
         runner_plan.runtime.prefix_cache.enabled = false;
-        runner_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         auto runner = std::make_unique<OrchestrationRunner>(
             std::move(config), std::move(runner_plan),
@@ -17341,13 +17329,9 @@ namespace
         config.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
         config.mtp.verify_mode = MTPVerifyMode::Greedy;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         RankExecutionPlan runner_plan = plan_;
         runner_plan.runtime.prefix_cache.enabled = false;
-        runner_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         auto runner = std::make_unique<OrchestrationRunner>(
             std::move(config), std::move(runner_plan),

@@ -2102,8 +2102,6 @@ namespace llaminar2
         rank_plan.runtime.max_seq_len = 32;
         rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
         rank_plan.runtime.prefix_cache.enabled = false;
-        rank_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         constexpr std::size_t kLargeBudget =
             64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -2645,8 +2643,6 @@ namespace llaminar2
             rank_plan.runtime.max_seq_len = profile.max_seq_len;
             rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
             rank_plan.runtime.prefix_cache.enabled = false;
-            rank_plan.runtime.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
 
             RankInventory inventory;
             inventory.rank = 0;
@@ -2794,7 +2790,6 @@ namespace llaminar2
             rank.runtime.max_seq_len = 32;
             rank.runtime.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
             rank.runtime.prefix_cache.enabled = false;
-            rank.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
             RankInventory inventory;
             inventory.rank = 0;
             inventory.cpu_cores = inventory.cpu_worker_threads = 8;
@@ -2911,8 +2906,6 @@ namespace llaminar2
         rank_plan.runtime.max_seq_len = 32;
         rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
         rank_plan.runtime.prefix_cache.enabled = false;
-        rank_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         RankInventory inventory;
         inventory.rank = 5;
@@ -3193,8 +3186,6 @@ namespace llaminar2
             rank_plan.runtime.max_seq_len = profile.max_seq_len;
             rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
             rank_plan.runtime.prefix_cache.enabled = false;
-            rank_plan.runtime.prefix_cache.storage_mode =
-                PrefixCacheStorageMode::Disabled;
             rank_plan.runtime.moe_rebalance.mode =
                 MoERebalanceRuntimeMode::Off;
 
@@ -3292,8 +3283,6 @@ namespace llaminar2
         rank_plan.runtime.max_seq_len = 32;
         rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
         rank_plan.runtime.prefix_cache.enabled = false;
-        rank_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         RankInventory inventory;
         inventory.rank = 1;
@@ -3458,8 +3447,6 @@ namespace llaminar2
         rank_plan.runtime.max_seq_len = 4096;
         rank_plan.runtime.kv_cache_precision = KVCachePrecision::FP16;
         rank_plan.runtime.prefix_cache.enabled = false;
-        rank_plan.runtime.prefix_cache.storage_mode =
-            PrefixCacheStorageMode::Disabled;
 
         constexpr std::size_t kLargeBudget =
             64ULL * 1024ULL * 1024ULL * 1024ULL;

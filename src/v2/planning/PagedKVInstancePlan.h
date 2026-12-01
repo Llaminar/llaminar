@@ -4,7 +4,7 @@
  *
  * Design §4.2/§4.3: the resident pool and its table metadata are one admitted
  * instance whose complete BOM must be checked and validated together before
- * PMA admission. This bundler combines the tier intent (auto/cap, host tier),
+ * PMA admission. This bundler combines the tier intent (optional disk route),
  * the exact page geometry and the typed table geometry into a single
  * candidate and prices it overflow-checked. It performs NO accounting: PMA
  * remains the sole physical authority, and the caller re-validates the
@@ -78,8 +78,9 @@ struct PagedKVInstancePlan
 
 /**
  * @brief Bundle one candidate from the typed tier intent and exact policy.
- * @param config Authoring tier intents (pool auto/cap rule applied here).
- * @param remaining PRef-resolved remaining budget (pool bytes after non-pool BOM).
+ * @param config Authoring tier intents (optional disk route).
+ * @param remaining PRef-resolved remaining budget (pool bytes after non-pool
+ *        BOM; `capped` bounds it for planner-owned geometry tests).
  * @param policy Exact geometric policy for frames/table/banks.
  * @param device CPU device whose storage root prices the tables.
  * @param placement Original placement (typically local).
@@ -89,13 +90,15 @@ struct PagedKVInstancePlan
  * or a table metadata size that exceeds the remaining budget.
  */
 std::optional<PagedKVInstancePlan> planPagedKVInstance(
-    const PagedKVTierConfig &config, const PagedKVPoolBudget &remaining,
+    const PagedKVTierLimits &config, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 /**
  * @brief Price the largest complete CPU packed instance in the allocator's uncommitted bytes.
  * @param mandatory Fully merged non-KV demand for the original CPU allocator; no ring charge.
- * @param config Tier intent. A cap only tightens the complete instance limit; Auto adds no limit.
+ * @param config Resolved limits: a positive pool cap is the exact complete
+ *        instance bound and must fit the remaining bytes (never clamped);
+ *        zero takes all remaining bytes. Optional disk route.
  * @param geometry Physical block and compute chunk sizes.
  * @param seats Number of admitted serving seats.
  * @param context Maximum context rows per seat.
@@ -107,7 +110,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
  * @return Immutable candidate inputs, or empty if the minimum complete layout cannot fit.
  */
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometryConfig &geometry,
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

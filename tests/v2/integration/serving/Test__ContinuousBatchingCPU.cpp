@@ -173,37 +173,30 @@ namespace llaminar2::test
         };
 
         /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
-         * admits a finite paged-KV pool cap (Cap typed intent), a finished
-         * request's prefix is demoted to the disk retention tier, and a later
-         * request with the SAME prompt content is restored from that tier —
-         * the event carries pooled_hit + the restored-row count and the
-         * storage tier. The packed pool follows from serving facts alone:
-         * this harness drives serving rows directly, so it declares serve
-         * mode, and the authored cap only bounds the pool. */
+         * admits a pool bounded by the prefix-cache RAM budget, a finished
+         * request's prefix is retained, and a later request with the SAME
+         * prompt content is restored — the event carries pooled_hit + the
+         * restored-row count and the storage tier. The packed pool follows
+         * from serving facts alone: this harness drives serving rows
+         * directly, so it declares serve mode. */
         class PooledCPUBatching : public ContinuousBatchingCPU
         {
         protected:
+            // Prefix reuse on the pool follows --prefix-cache; the base then
+            // installs a hermetic disk directory.
+            bool prefixCache() const override { return true; }
             void adjust(OrchestrationConfig &config) const override
             {
                 config.serve_mode = true;
-                auto &tiers = config.paged_kv_tiers;
-                tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
                 config.kv_cache_precision = "fp32";
-                // Do not increase this cap to make a particular topology fit.
-                // The planner must cover the packed whole-layer BOM.
-                tiers.pool_cap_bytes = 1024ull * 1024ull * 1024ull;
-                tiers.disk_enabled = true;
-                tiers.disk_cap_bytes = 64ull * 1024ull * 1024ull;
-                // The journal membership must seat the geometry's typed
-                // extent need (pool frames + 4) for the REAL model geometry
-                // under this pool cap — the unit fixtures compute it from
-                // the plan; here a generous upper bound is admitted as the
-                // typed metadata cap (the first x86 run proved 256 is far
-                // below the ~120K-frame geometry).
-                tiers.disk_journal_membership = 1u << 18;
-                char dir[] = "/tmp/llaminar-cb-pooled-kv-XXXXXX";
-                ASSERT_NE(::mkdtemp(dir), nullptr);
-                tiers.disk_dir = dir;
+                // The RAM budget bounds the whole packed pool. Do not increase
+                // it to make a particular topology fit; the planner must cover
+                // the packed whole-layer BOM.
+                config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                // Tiered storage adds the disk tier on CPU; its directory is
+                // the hermetic prefix directory set by the base fixture.
+                config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
+                config.prefix_cache.disk_budget_bytes = 64ull * 1024ull * 1024ull;
             }
         };
 

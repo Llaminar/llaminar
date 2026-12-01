@@ -62,6 +62,13 @@ struct PooledServingObservation
     std::string source_tier;
 };
 
+/** @brief Whether retired prompts stay reusable as shared prefixes. */
+enum class PooledPrefixReuse
+{
+    Enabled,  ///< Retain, share and restore prefixes (`--prefix-cache`).
+    Disabled, ///< Every request starts fresh; nothing is retained (`--no-prefix-cache`).
+};
+
 /** @brief R52 serving-side pooled slot owner. */
 class PooledServingSlotOwner final
 {
@@ -75,11 +82,14 @@ public:
      * @param trust_domain The local route's authenticated trust domain
      *        (stamped at demotion, enforced at restore; never 0).
      * @param metadata_capacity/retention_capacity Bounded flow membership.
+     * @param ram_capacity Retained-backing frame cap (0 = retention capacity).
+     * @param reuse Whether retired prompts stay reusable; disabled admits
+     *        every request fresh and retains nothing.
      */
     PooledServingSlotOwner(PagedKVInstance &instance, int slots,
         std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
         std::size_t metadata_capacity, std::size_t retention_capacity,
-        std::size_t ram_capacity = 0);
+        std::size_t ram_capacity = 0, PooledPrefixReuse reuse = PooledPrefixReuse::Enabled);
 
     /** @brief Admit one request on @p slot (miss or restored hit); see the
      * file header for the identity policy. @p restored_tokens is the restored
@@ -122,6 +132,7 @@ private:
     const int slots_;
     const int page_tokens_;
     const std::uint64_t trust_domain_;
+    const PooledPrefixReuse reuse_;
     /** @brief R55 (architecture-review finding 3): the PROMPT token ancestry
      * per slot (admission identity). Retirement archives the prompt boundary
      * ONLY — generated suffix rows are request-private and never stored

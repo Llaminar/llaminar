@@ -20,7 +20,7 @@ struct InstanceFixture
     InstanceFixture()
     {
         const auto device = DeviceId::cpu();
-        PagedKVTierConfig config; // Auto pool.
+        PagedKVTierLimits config; // Auto pool.
         PagedKVPoolBudget budget;
         budget.remaining_budget_bytes = 2 * 1024 * 1024;
         budget.frame_bytes = 64 * 1024;

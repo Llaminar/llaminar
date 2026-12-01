@@ -6,14 +6,17 @@
 
 #include "execution/prefix_cache/BlockHash.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
 #include <signal.h>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <unistd.h>
 
@@ -113,11 +116,16 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
     // applied because no store ever touches storage.
     if (route.directory.empty())
         return;
+    // The route names an engine-owned per-instance directory; create it on
+    // demand (the shared parent, e.g. the default prefix directory, may not
+    // exist yet). A path that exists as anything but a directory refuses.
     std::error_code ec;
+    if (!std::filesystem::exists(directory_, ec) && !ec)
+        std::filesystem::create_directories(directory_, ec);
     const auto status = std::filesystem::status(directory_, ec);
     if (ec || !std::filesystem::is_directory(status))
         throw std::invalid_argument(
-            "Paged KV archive store directory is not an existing directory: " + directory_);
+            "Paged KV archive store directory is not a directory and cannot be created: " + directory_);
     // R55 (finding 5) restart reconcile: the store's ledger is the single
     // quota authority — a NEW store over an EXISTING directory must adopt the
     // engine-shaped extent files (charged size = the same extent rule applied
@@ -132,26 +140,40 @@ PagedKVArchiveStore::PagedKVArchiveStore(const PagedKVDiskRoute &route)
         const auto &entry = *it;
         if (!entry.is_regular_file(ec) || ec) continue;
         const auto name = entry.path().filename().string();
-        const auto last1 = name.rfind('.');
-        if (last1 == std::string::npos) continue;
-        const auto last2 = name.rfind('.', last1 - 1);
-        if (last2 == std::string::npos) continue;
-        std::uint64_t gen = 0, ns = 0, digest = 0;
+        // S7 typed suffix `.l<layer>.p<part>` is stripped first so the
+        // digest/namespace/generation fields parse from the untyped base;
+        // legacy untyped names stay layer=-1/part=0 and are adopted as-is.
+        std::string base = name;
         int layer = -1, part = 0;
-        try
+        const auto digits = [](std::string_view text) {
+            return !text.empty() && std::all_of(text.begin(), text.end(),
+                [](unsigned char c) { return std::isdigit(c) != 0; });
+        };
+        if (const auto dotp = name.rfind(".p"); dotp != std::string::npos && dotp > 0)
         {
-            digest = std::stoull(name.substr(0, last2), nullptr, 16);
-            ns = std::stoull(name.substr(last2 + 1, last1 - last2 - 1));
-            gen = std::stoull(name.substr(last1 + 1));
-            // S7 typed suffix `.l<layer>.p<part>`; legacy untyped names stay
-            // layer=-1/part=0 and are adopted as-is.
-            const auto dotp = name.rfind(".p");
-            const auto dotl = name.rfind(".l");
-            if (dotp != std::string::npos && dotl != std::string::npos && dotl < dotp)
+            const auto dotl = name.rfind(".l", dotp - 1);
+            if (dotl != std::string::npos &&
+                digits(std::string_view(name).substr(dotl + 2, dotp - dotl - 2)) &&
+                digits(std::string_view(name).substr(dotp + 2)))
             {
                 layer = std::stoi(name.substr(dotl + 2, dotp - dotl - 2));
                 part = std::stoi(name.substr(dotp + 2));
+                base = name.substr(0, dotl);
             }
+        }
+        const auto last1 = base.rfind('.');
+        if (last1 == std::string::npos || last1 == 0) continue;
+        const auto last2 = base.rfind('.', last1 - 1);
+        if (last2 == std::string::npos) continue;
+        std::uint64_t gen = 0, ns = 0, digest = 0;
+        try
+        {
+            if (!digits(std::string_view(base).substr(last2 + 1, last1 - last2 - 1)) ||
+                !digits(std::string_view(base).substr(last1 + 1)))
+                continue;
+            digest = std::stoull(base.substr(0, last2), nullptr, 16);
+            ns = std::stoull(base.substr(last2 + 1, last1 - last2 - 1));
+            gen = std::stoull(base.substr(last1 + 1));
         }
         catch (const std::exception &) { continue; /* Not engine-shaped. */ }
         std::error_code fec;
@@ -350,7 +372,11 @@ bool PagedKVArchiveStore::removeExtentFile(const PagedKVArchiveExtentKey &key) c
 std::size_t PagedKVArchiveStore::retireAll()
 {
     return quota_.retireProvenExtents([&](const DiskExtentKey &key) {
-        return removeExtentFile({key.generation, key.namespace_id, key.digest, key.bytes});
+        // The typed layer/part are part of the file name: rebuild the full
+        // identity so teardown unlinks the exact extent (never a near miss
+        // that ENOENT would report as removed).
+        return removeExtentFile({key.generation, key.namespace_id, key.digest, key.bytes,
+            key.layer, key.part});
     });
 }
 

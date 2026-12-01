@@ -631,8 +631,7 @@ namespace
         plan.has_lm_head = true;
         plan.primary_device = GlobalDeviceAddress::cpu();
         plan.runtime.prefix_cache.enabled = prefix_cache_enabled;
-        plan.runtime.prefix_cache.storage_mode =
-            prefix_cache_enabled ? PrefixCacheStorageMode::Ram : PrefixCacheStorageMode::Disabled;
+        plan.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         plan.runtime.prefix_cache.block_size = prefix_block_size;
         plan.runtime.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
         plan.runtime.moe_routed_prefill.assignment_window_tokens =
@@ -655,8 +654,7 @@ namespace
         OrchestrationConfig config;
         config.device_for_this_rank = GlobalDeviceAddress::cpu();
         config.prefix_cache.enabled = prefix_cache_enabled;
-        config.prefix_cache.storage_mode =
-            prefix_cache_enabled ? PrefixCacheStorageMode::Ram : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = prefix_block_size;
         config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
         config.moe_routed_prefill.assignment_window_tokens =

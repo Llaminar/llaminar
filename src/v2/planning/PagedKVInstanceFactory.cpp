@@ -8,7 +8,7 @@ namespace llaminar2
 {
 PagedKVInstanceOutcome admitConfiguredPagedKVInstance(
     std::shared_ptr<PhysicalMemoryAuthority> authority,
-    const PagedKVTierConfig &tiers, const PagedKVPoolBudget &remaining,
+    const PagedKVTierLimits &tiers, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement)
 {

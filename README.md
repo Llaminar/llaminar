@@ -437,18 +437,30 @@ fails instead of serializing. Continuous batching is currently available for a
 single CPU participant; other topologies keep the serialized path.
 
 On a single CPU participant running a dense model without MTP, with fp32 or
-q16_1 KV storage, the server keeps the KV cache of all slots in one shared
-paged pool (the packed pool) instead of a separate cache per request. This
-choice follows from the topology and model alone. The `--paged-kv-*` flags
-adjust that pool and are refused when a run does not use it:
+q16_1 KV storage, the server keeps the KV cache of all requests in one shared
+paged pool instead of a separate cache per request. This choice follows from
+the topology and model alone. The prefix-cache flags size that pool:
 
 | Flag | Meaning |
 |---|---|
-| `--paged-kv-pool-mode auto\|cap` | `auto` sizes the pool from the remaining admitted memory; `cap` bounds it by the budget below |
-| `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes` | The finite pool budget for `cap` |
-| `--paged-kv-disk true`, `--paged-kv-disk-cap-mb`, `--paged-kv-disk-dir`, `--paged-kv-disk-journal` | Optional disk tier for retained prefixes (fp32 KV only for now) |
-| `--paged-kv-host-tier`, `--paged-kv-host-cap-mb` | Host retained tier for GPU routes; CPU pools use `off` |
-| `--paged-kv-retention-ceiling` | Highest request retention class the server accepts |
+| `--prefix-cache-ram-budget-mb` | Upper limit for all KV in RAM, running requests and cached prefixes alike (default 4096). On CPU this is the pool. A value the machine cannot admit is refused, never reduced. |
+| `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
+| `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
+| `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
+
+| `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |
+|---|---|---|---|
+| `device` | GPU | GPU | RAM |
+| `ram` | GPU + RAM | GPU | RAM |
+| `disk` | GPU + disk | GPU + disk | RAM + disk |
+| `tiered` (default) | GPU + RAM + disk | GPU + disk | RAM + disk |
+
+The table describes the shared pool. Runs that do not use it yet keep the
+previous prefix cache: `ram` and `tiered` behave as before, `device` leaves
+the cache off, and `disk` is refused. To disable prefix caching, use
+`--no-prefix-cache`; `disabled` is not a storage mode. The shared pool does not have a q16_1 disk tier yet, so with the
+default `tiered` storage and the default q16_1 KV codec the server refuses to
+start and asks for `--prefix-cache-storage ram`.
 
 See `llaminar2 serve --help` for the exact syntax.
 

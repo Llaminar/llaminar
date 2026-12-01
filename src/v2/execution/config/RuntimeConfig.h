@@ -325,11 +325,21 @@ namespace llaminar2
         return value;
     }
 
+    /**
+     * @brief Where reusable prefix state is kept (on/off is `--prefix-cache`).
+     *
+     * | Mode   | Discrete GPU     | UMA          | CPU        |
+     * |--------|------------------|--------------|------------|
+     * | device | GPU              | GPU          | RAM        |
+     * | ram    | GPU + RAM        | GPU          | RAM        |
+     * | disk   | GPU + disk       | GPU + disk   | RAM + disk |
+     * | tiered | GPU + RAM + disk | GPU + disk   | RAM + disk |
+     */
     enum class PrefixCacheStorageMode
     {
-        Disabled,
-        Ram,
         Device,
+        Ram,
+        Disk,
         Tiered,
     };
 
@@ -337,12 +347,12 @@ namespace llaminar2
     {
         switch (mode)
         {
-        case PrefixCacheStorageMode::Disabled:
-            return "disabled";
-        case PrefixCacheStorageMode::Ram:
-            return "ram";
         case PrefixCacheStorageMode::Device:
             return "device";
+        case PrefixCacheStorageMode::Ram:
+            return "ram";
+        case PrefixCacheStorageMode::Disk:
+            return "disk";
         case PrefixCacheStorageMode::Tiered:
             return "tiered";
         default:
@@ -350,15 +360,25 @@ namespace llaminar2
         }
     }
 
+    /**
+     * @brief Parse one storage mode.
+     * @return The mode, or empty for an unknown token.
+     * @throws std::invalid_argument For `disabled`/`off`: disabling prefix
+     *         caching is `--no-prefix-cache`, never a storage mode.
+     */
     inline std::optional<PrefixCacheStorageMode> parsePrefixCacheStorageMode(const std::string &value)
     {
         const std::string normalized = normalizeRuntimeConfigToken(value);
         if (normalized == "disabled" || normalized == "off")
-            return PrefixCacheStorageMode::Disabled;
+            throw std::invalid_argument(
+                "prefix cache storage '" + value + "' is not a storage mode; "
+                "use --no-prefix-cache (prefix_cache.enabled: false) to disable prefix caching");
+        if (normalized == "device")
+            return PrefixCacheStorageMode::Device;
         if (normalized == "ram")
             return PrefixCacheStorageMode::Ram;
-        if (normalized == "device" || normalized == "vram")
-            return PrefixCacheStorageMode::Device;
+        if (normalized == "disk")
+            return PrefixCacheStorageMode::Disk;
         if (normalized == "tiered")
             return PrefixCacheStorageMode::Tiered;
         return std::nullopt;
@@ -492,23 +512,6 @@ namespace llaminar2
     inline constexpr size_t kDefaultPrefixCacheDiskBudgetBytes =
         32ull * 1024ull * 1024ull * 1024ull;
 
-    /** @brief Resident shared-KV pool intent: `auto` maximizes after the
-     *         complete non-pool BOM; an explicit cap bounds the same pool. */
-    enum class PagedKVPoolBudgetMode
-    {
-        Auto,   ///< PMA resolves after complete execution/non-pool admission.
-        Cap,    ///< Explicit finite byte cap (per real participant identity).
-    };
-    inline const char *pagedKVPoolBudgetModeToString(PagedKVPoolBudgetMode mode)
-    {
-        switch (mode)
-        {
-        case PagedKVPoolBudgetMode::Auto: return "auto";
-        case PagedKVPoolBudgetMode::Cap: return "cap";
-        default: return "unknown";
-        }
-    }
-
     /** @brief Review-sealed configurable, aligned serving geometry pair: the
  * physical KV page size and the per-request prefill compute chunk are SEPARATE
  * configurable token counts, resolved once through the canonical config +
@@ -538,49 +541,15 @@ struct ServingGeometryConfig
     }
 };
 
-/** @brief Host retained tier intent: off, auto, or an explicit bounded cap. */
-    enum class PagedKVHostTierMode
-    {
-        Off,   ///< No resident host retained tier (disk-only possible).
-        Auto,  ///< Bounded by the remaining admitted host budget.
-        Cap,   ///< Explicit finite per-host/NUMA cap, never duplicated per rank.
-    };
-    inline const char *pagedKVHostTierModeToString(PagedKVHostTierMode mode)
-    {
-        switch (mode)
-        {
-        case PagedKVHostTierMode::Off: return "off";
-        case PagedKVHostTierMode::Auto: return "auto";
-        case PagedKVHostTierMode::Cap: return "cap";
-        default: return "unknown";
-        }
-    }
-
     /**
-     * @brief Typed pooled paged-KV tier intents (design §4.3).
+     * @brief Authored paged-KV serving policy (design §4.3/§8.4).
      *
-     * Resolved through the canonical parser, lossless configuration, MPI/
-     * startup publication and PMA admission path. No frontend-private default
-     * or duplicate budget exists here; the prefix-cache namespace is a
-     * SEPARATE retained prefix store and is not reinterpreted as the live KV
-     * pool cap.
-     *
-     * Disk enablement requires an explicit finite cap and configured
-     * directory; an impossible combination fails typed validation before any
-     * instance is constructed. UMA omission of a redundant retained RAM copy
-     * is derived from the observed canonical physical domain, never a
-     * frontend heuristic.
+     * Pool and tier capacities are authored through the prefix-cache
+     * budgets, storage and directory; this record holds only serving policy
+     * with no prefix-cache equivalent.
      */
     struct PagedKVTierConfig
     {
-        PagedKVPoolBudgetMode pool_budget_mode = PagedKVPoolBudgetMode::Auto;
-        size_t pool_cap_bytes = 0;        ///< Required with Cap; ignored for Auto.
-        PagedKVHostTierMode host_tier_mode = PagedKVHostTierMode::Off;
-        size_t host_cap_bytes = 0;        ///< Required with Cap; ignored otherwise.
-        bool disk_enabled = false;        ///< Disk is never an implicit fallback.
-        size_t disk_cap_bytes = 0;        ///< Required finite quota when enabled.
-        size_t disk_journal_membership = 0; ///< Admitted extent-record membership (typed journal cap).
-        std::string disk_dir;             ///< Configured directory, validated nonempty.
         /** @brief Operator ceiling on accepted retention classes (§8.4/P0 §4).
          * When set, a request retention class whose rank exceeds the ceiling
          * is REFUSED with a precise invalid_request_error (never demoted to a
@@ -588,21 +557,39 @@ struct ServingGeometryConfig
         std::optional<RetentionClass> retention_classes_ceiling;
 
         /** @return Whether the typed intent is complete and representable. */
+        bool valid(std::string * = nullptr) const noexcept { return true; }
+    };
+
+    /**
+     * @brief Resolved capacities for one packed KV instance.
+     *
+     * Derived once from the prefix-cache configuration (never authored
+     * separately): the resident pool cap bounds all KV in the tier, running
+     * requests and idle prefixes alike; a positive disk quota enables the disk
+     * retention tier, whose extent journal membership the planner derives from
+     * the admitted pool geometry.
+     */
+    struct PagedKVTierLimits
+    {
+        /** Complete instance cap; 0 means the remaining admitted bytes. */
+        size_t pool_cap_bytes = 0;
+        size_t disk_cap_bytes = 0;        ///< Finite disk quota; > 0 enables the disk tier.
+        std::string disk_dir;             ///< Configured directory, required with a quota.
+
+        /** @return Whether a disk retention tier is configured. */
+        bool diskEnabled() const noexcept { return disk_cap_bytes > 0; }
+
+        /** @return Whether the resolved limits are complete and representable. */
         bool valid(std::string *error = nullptr) const noexcept
         {
-            if (pool_budget_mode == PagedKVPoolBudgetMode::Cap && pool_cap_bytes == 0)
+            if (disk_cap_bytes > 0 && disk_dir.empty())
             {
-                if (error) *error = "paged KV pool cap requires a positive finite byte budget";
+                if (error) *error = "paged KV disk tier requires a configured directory with its quota";
                 return false;
             }
-            if (host_tier_mode == PagedKVHostTierMode::Cap && host_cap_bytes == 0)
+            if (disk_cap_bytes == 0 && !disk_dir.empty())
             {
-                if (error) *error = "paged KV host tier cap requires a positive finite byte budget";
-                return false;
-            }
-            if (disk_enabled && (disk_cap_bytes == 0 || disk_journal_membership == 0 || disk_dir.empty()))
-            {
-                if (error) *error = "paged KV disk tier requires an explicit finite quota, an admitted extent membership and a configured directory";
+                if (error) *error = "paged KV disk directory requires a positive disk quota (a directory alone would be unconsumed)";
                 return false;
             }
             return true;
@@ -621,6 +608,23 @@ struct ServingGeometryConfig
         PrefixCacheTerminalStateMode terminal_state = PrefixCacheTerminalStateMode::Auto;
         PrefixCacheMoEPolicy moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
     };
+
+    /**
+     * @brief Refusal for a storage mode the ring prefix cache cannot serve.
+     *
+     * The ring cache keeps RAM as its base tier, so `disk` (a disk tier
+     * without RAM) is not representable there; a run that keeps the ring
+     * refuses it at startup rather than substituting another combination.
+     * `device` keeps its existing ring behaviour.
+     * @return Empty when the ring serves the configuration.
+     */
+    inline const char *ringPrefixCacheStorageRefusal(const PrefixCacheRuntimeConfig &prefix) noexcept
+    {
+        if (prefix.enabled && prefix.storage_mode == PrefixCacheStorageMode::Disk)
+            return "--prefix-cache-storage disk is not available on this execution path yet "
+                   "(use ram or tiered, or --no-prefix-cache)";
+        return "";
+    }
 
     inline const char *mtpVerifyModeToString(MTPVerifyMode mode)
     {

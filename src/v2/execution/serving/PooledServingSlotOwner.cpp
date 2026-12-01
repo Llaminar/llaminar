@@ -23,9 +23,10 @@ std::uint64_t contentHash(const void *data, std::size_t bytes)
 PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     int slots, std::optional<RetentionClass> ceiling, std::uint64_t trust_domain,
     std::size_t metadata_capacity, std::size_t retention_capacity,
-    std::size_t ram_capacity)
+    std::size_t ram_capacity, PooledPrefixReuse reuse)
     : instance_(instance), slots_(slots),
-      page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain)
+      page_tokens_(instance.table().tableGeometry().page_tokens), trust_domain_(trust_domain),
+      reuse_(reuse)
 {
     if (slots_ <= 0 || static_cast<std::size_t>(slots_) > instance_.forwardSeatCount())
         throw std::invalid_argument("Pooled serving requires its original instance's complete admitted seats");
@@ -108,6 +109,20 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
         PooledKVBlockForward *binding;
         ~PendingSeat() { if (binding) binding->clear(); }
     } pending{binding};
+
+    if (reuse_ == PooledPrefixReuse::Disabled)
+    {
+        // Prefix caching is off: every request starts fresh and retires
+        // without retention. No record, holder or stem is ever created.
+        identities_[static_cast<std::size_t>(slot)] = {0, 0};
+        prompt_tokens_[static_cast<std::size_t>(slot)] = prompt;
+        flow_record_[static_cast<std::size_t>(slot)] = {0, 0};
+        intent_cls_[static_cast<std::size_t>(slot)] = intent_cls;
+        pending.binding = nullptr;
+        if (observation)
+            observation->source_tier = "-";
+        return true;
+    }
 
     // Typed identity policy: namespace = the resolver's key namespace (single
     // authority); prefix = prompt content hash. STEAM/ANCESTRY is proven by

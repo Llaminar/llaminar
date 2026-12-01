@@ -51,7 +51,7 @@ struct Composition
         budget.request_records = 4;
         budget.max_pages_per_request = 4;
         const auto device = DeviceId::cpu();
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) throw std::logic_error("executor fixture base plan refused");
         // The authority admits TWO instance BOMs (one composed, one plain) so
         // the disk-less refusal test can admit its own instance.
@@ -63,10 +63,8 @@ struct Composition
             PhysicalMemoryOwner::KVCache, plan->total_bytes);
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-        PagedKVTierConfig tiers;
-        tiers.disk_enabled = true;
+        PagedKVTierLimits tiers;
         tiers.disk_cap_bytes = 1 << 20;
-        tiers.disk_journal_membership = membership;
         tiers.disk_dir = dir.path;
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget, policy, device);
         if (!outcome.ok()) throw std::logic_error("executor fixture refuse: " + outcome.refusal);
@@ -211,7 +209,7 @@ TEST(PagedKVDemotionExecutor, NonOkPlanAndNoStoreRefuse)
     TempDir dir2;
     auto [auth2, plan2] = ([&] {
         const auto device = DeviceId::cpu();
-        auto p = planPagedKVInstance(PagedKVTierConfig{}, fx.budget, fx.policy, device);
+        auto p = planPagedKVInstance(PagedKVTierLimits{}, fx.budget, fx.policy, device);
         if (!p) throw std::logic_error("executor plain plan refused");
         PhysicalMemoryPlanBuilder builder;
         builder.add({.world_rank=0, .device=device,
@@ -224,7 +222,7 @@ TEST(PagedKVDemotionExecutor, NonOkPlanAndNoStoreRefuse)
                     builder.build()), 0),
             *p);
     }());
-    auto outcome = admitConfiguredPagedKVInstance(auth2, PagedKVTierConfig{},
+    auto outcome = admitConfiguredPagedKVInstance(auth2, PagedKVTierLimits{},
         fx.budget, fx.policy, DeviceId::cpu());
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     PagedDemotionPlan good = oneMovePlan(3, 100, 7, {100, 3, 42, 4096});

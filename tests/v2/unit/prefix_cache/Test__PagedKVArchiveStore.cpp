@@ -79,12 +79,10 @@ PagedKVArchive makeArchive(ArchiveFixture &fx, int tokens = 4, int heads = 1, in
     return PagedKVArchive::fromView(snapshot.view());
 }
 
-PagedKVTierConfig tierWithDisk(const std::string &dir, std::size_t cap, std::size_t membership)
+PagedKVTierLimits tierWithDisk(const std::string &dir, std::size_t cap)
 {
-    PagedKVTierConfig tiers;
-    tiers.disk_enabled = true;
+    PagedKVTierLimits tiers;
     tiers.disk_cap_bytes = cap;
-    tiers.disk_journal_membership = membership;
     tiers.disk_dir = dir;
     return tiers;
 }
@@ -95,7 +93,7 @@ PagedKVTierConfig tierWithDisk(const std::string &dir, std::size_t cap, std::siz
 TEST(PagedKVArchiveStore, PutGetRoundTripPreservesExactBytes)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -124,7 +122,7 @@ TEST(PagedKVArchiveStore, PutGetRoundTripPreservesExactBytes)
 TEST(PagedKVArchiveStore, RetireRemovesExtentAndReleasesQuota)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -151,7 +149,7 @@ TEST(PagedKVArchiveStore, RetireRemovesExtentAndReleasesQuota)
 TEST(PagedKVArchiveStore, RetireHealsAdmittedButMissingExtent)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -175,7 +173,7 @@ TEST(PagedKVArchiveStore, RetireHealsAdmittedButMissingExtent)
 TEST(PagedKVArchiveStore, QuotaFullRefusesBeforeAnyFile)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 512, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 512), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -190,7 +188,7 @@ TEST(PagedKVArchiveStore, QuotaFullRefusesBeforeAnyFile)
     EXPECT_EQ(std::filesystem::directory_iterator(dir.path, ec) ==
               std::filesystem::directory_iterator(), true);
     // A later larger quota admits the same section (no burned state).
-    const auto route2 = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route2 = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     PagedKVArchiveStore store2(route2);
     EXPECT_TRUE(store2.put(archive, 1, 7).has_value());
 }
@@ -199,7 +197,7 @@ TEST(PagedKVArchiveStore, QuotaFullRefusesBeforeAnyFile)
 TEST(PagedKVArchiveStore, CorruptAndTamperedExtentRefuse)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -233,7 +231,7 @@ TEST(PagedKVArchiveStore, CorruptAndTamperedExtentRefuse)
 TEST(PagedKVArchiveStore, CleanupIsNamespaceSafeAndOwnershipProof)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -279,7 +277,7 @@ TEST(PagedKVArchiveStore, CleanupIsNamespaceSafeAndOwnershipProof)
 TEST(PagedKVArchiveStore, LiveTempNegativeIsNeverCleaned)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     {
@@ -296,7 +294,7 @@ TEST(PagedKVArchiveStore, LiveTempNegativeIsNeverCleaned)
 TEST(PagedKVArchiveStore, ConcurrentPutsUseFreshExclusiveTemps)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 32));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 32);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -341,7 +339,7 @@ TEST(PagedKVArchiveStore, ConcurrentPutsUseFreshExclusiveTemps)
 TEST(PagedKVArchiveStore, RestartReconcileAdoptsExistingExtents)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 64));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 64);
     ASSERT_TRUE(route.valid);
     ArchiveFixture fx;
     auto archive = makeArchive(fx, 4);
@@ -376,7 +374,7 @@ TEST(PagedKVArchiveStore, RestartReconcileAdoptsExistingExtents)
 TEST(PagedKVArchiveStore, RestartOverQuotaDirectoryRefusesConstruction)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 64));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 64);
     ASSERT_TRUE(route.valid);
     ArchiveFixture fx;
     auto archive = makeArchive(fx, 4);
@@ -386,8 +384,8 @@ TEST(PagedKVArchiveStore, RestartOverQuotaDirectoryRefusesConstruction)
         ASSERT_TRUE(first.put(archive, 7, 7, &refusal).has_value()) << refusal;
     }
     // A store with a quota below the adopted extent refuses construction.
-    PagedKVTierConfig small = tierWithDisk(dir.path, 1, 64);
-    const auto small_route = validatePagedKVDiskRoute(small);
+    PagedKVTierLimits small = tierWithDisk(dir.path, 1);
+    const auto small_route = validatePagedKVDiskRoute(small, 64);
     ASSERT_TRUE(small_route.valid);
     EXPECT_THROW(PagedKVArchiveStore second(small_route), std::invalid_argument);
 }
@@ -402,14 +400,70 @@ TEST(PagedKVArchiveStore, WrongDirectoryRefusesConstruction)
         std::ofstream f(bad);
         f << "x";
     }
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(bad, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(bad, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     EXPECT_THROW(PagedKVArchiveStore{route}, std::invalid_argument);
-    // A route that never existed also refuses.
-    const auto route2 = validatePagedKVDiskRoute(
-        tierWithDisk(dir.path + "/does-not-exist", 1 << 20, 8));
+    // A missing per-instance directory (and its missing parents) is created
+    // on demand: the shared prefix directory may not exist yet.
+    const auto fresh = dir.path + "/parent/pooled-kv.instance";
+    const auto route2 = validatePagedKVDiskRoute(tierWithDisk(fresh, 1 << 20), 8);
     ASSERT_TRUE(route2.valid);
-    EXPECT_THROW(PagedKVArchiveStore{route2}, std::invalid_argument);
+    PagedKVArchiveStore created{route2};
+    EXPECT_TRUE(std::filesystem::is_directory(fresh));
+}
+
+/** @test Teardown retires typed extents exactly: retireAll rebuilds the full
+ * layer/part identity, so every typed file is unlinked (never an ENOENT near
+ * miss that would retire the ledger entry while the file stays). */
+TEST(PagedKVArchiveStore, RetireAllUnlinksTypedExtents)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
+    ASSERT_TRUE(route.valid);
+    PagedKVArchiveStore store(route);
+    ArchiveFixture fx;
+    const auto archive = makeArchive(fx);
+    std::string refusal;
+    const auto head = store.put(archive, 1, 7, &refusal, /*layer=*/3, /*part=*/0);
+    const auto tail = store.put(archive, 1, 7, &refusal, /*layer=*/3, /*part=*/1);
+    ASSERT_TRUE(head) << refusal;
+    ASSERT_TRUE(tail) << refusal;
+    std::size_t files = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir.path))
+        files += entry.is_regular_file() ? 1u : 0u;
+    ASSERT_EQ(files, 2u);
+    EXPECT_EQ(store.retireAll(), 2u);
+    EXPECT_EQ(store.quota().count(), 0u);
+    EXPECT_TRUE(std::filesystem::is_empty(dir.path))
+        << "every typed extent file is removed with its ledger entry";
+}
+
+/** @test Restart reconcile adopts typed extent names: they are charged against
+ * the quota (never treated as foreign and left outside it) and retired at the
+ * next teardown. */
+TEST(PagedKVArchiveStore, RestartReconcileAdoptsTypedExtents)
+{
+    TempDir dir;
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
+    ASSERT_TRUE(route.valid);
+    ArchiveFixture fx;
+    const auto archive = makeArchive(fx);
+    std::string refusal;
+    PagedKVArchiveExtentKey key;
+    {
+        PagedKVArchiveStore first(route);
+        const auto put = first.put(archive, 5, 9, &refusal, /*layer=*/3, /*part=*/1);
+        ASSERT_TRUE(put) << refusal;
+        key = *put;
+        // "Crash": the ledger drops without retireAll; the typed file stays.
+    }
+    PagedKVArchiveStore second(route);
+    EXPECT_EQ(second.quota().count(), 1u);
+    EXPECT_EQ(second.quota().bytesAdmitted(), key.bytes);
+    const auto loaded = second.get(key);
+    ASSERT_TRUE(loaded.has_value()) << "the adopted typed identity is the exact key";
+    EXPECT_EQ(second.retireAll(), 1u);
+    EXPECT_TRUE(std::filesystem::is_empty(dir.path));
 }
 
 /** @test Pending/old replacement extents: two generations coexist under the
@@ -417,7 +471,7 @@ TEST(PagedKVArchiveStore, WrongDirectoryRefusesConstruction)
 TEST(PagedKVArchiveStore, ReplacementGenerationsCoexistUntilRetired)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -447,7 +501,7 @@ TEST(PagedKVArchiveStore, ReplacementGenerationsCoexistUntilRetired)
 TEST(PagedKVArchiveStore, RetireAllVisitsEveryExtentAcrossLedgerCompaction)
 {
     TempDir dir;
-    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20, 8));
+    const auto route = validatePagedKVDiskRoute(tierWithDisk(dir.path, 1 << 20), 8);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;
@@ -484,9 +538,8 @@ TEST(PagedKVArchiveStore, RetireAllVisitsEveryExtentAcrossLedgerCompaction)
 TEST(PagedKVArchiveStore, DisabledRouteNeverAdmits)
 {
     TempDir dir;
-    PagedKVTierConfig tiers;
-    tiers.disk_enabled = false;
-    const auto route = validatePagedKVDiskRoute(tiers);
+    PagedKVTierLimits tiers;
+    const auto route = validatePagedKVDiskRoute(tiers, 0);
     ASSERT_TRUE(route.valid);
     PagedKVArchiveStore store(route);
     ArchiveFixture fx;

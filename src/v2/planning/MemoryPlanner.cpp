@@ -2048,8 +2048,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.device.is_gpu() &&
                 cfg.prefix_cache.enabled &&
                 cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
-                cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device &&
                 has_prefix_main_state;
             if (prefix_enabled)
@@ -2217,8 +2215,6 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
-                cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
                 has_prefix_main_state)
             {
                 /*
@@ -2850,7 +2846,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             cfg.batch_size, allocator->max_seq_len(), profile.mainLayerCount(), profile.n_kv_heads, profile.head_dim,
             parseKVStorageFormat(cfg.kv_precision));
         if (!packed)
-            throw PhysicalMemoryCapacityExhausted("Packed CPU KV minimum geometry exceeds remaining physical capacity or the authored cap");
+            throw PhysicalMemoryCapacityExhausted(
+                "Packed CPU KV cannot hold one full-context request per seat within "
+                "--prefix-cache-ram-budget-mb and the remaining physical capacity");
         PhysicalMemoryBOMBuilder complete(allocator->bom());
         complete.add(PhysicalMemoryOwner::KVCache, packed->total_bytes);
         *allocator = DeviceMemoryPlan(complete.build(), allocator->max_seq_len(), allocator->activation_seq_len());

@@ -75,6 +75,7 @@
 #include "execution/moe/ExpertHistogramServingRegime.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "execution/config/PackedCPUServingSelection.h"
+#include "utils/Sha256.h"
 #include "execution/config/ServingCapacity.h"
 #include "execution/config/ServingPoolMemoryDemand.h"
 #include "execution/runner/PreparedWeightAuthorityIdentity.h"
@@ -4014,9 +4015,7 @@ namespace llaminar2
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
             active_mtp.require_terminal_hidden_for_full_hit;
@@ -4701,9 +4700,7 @@ namespace llaminar2
         const auto &plan_prefix = plan_.runtime.prefix_cache;
         const auto &config_prefix = config_.prefix_cache;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         if (prefix_cache_enabled)
             return false;
 
@@ -4749,9 +4746,7 @@ namespace llaminar2
         const auto &plan_prefix = plan_.runtime.prefix_cache;
         const auto &config_prefix = config_.prefix_cache;
         const bool prefix_cache_enabled =
-            (plan_prefix.enabled || config_prefix.enabled) &&
-            plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
-            config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+            plan_prefix.enabled || config_prefix.enabled;
         if (prefix_cache_enabled)
         {
             return setError(
@@ -22512,6 +22507,17 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 "Graph snapshot capture requires a complete pre-initialization device-memory capacity declaration");
         }
 
+        // MoE pipeline and ExpertOverlay runs always keep the ring prefix
+        // cache; the packed pool (dense single-participant CPU) is selected
+        // below for the remaining local path.
+        if (moe_pipeline_topology_ ||
+            (config_.moe_routed_expert_plan && config_.moe_routed_expert_plan->usesExpertOverlayAuthority()))
+        {
+            const std::string refusal = ringPrefixCacheStorageRefusal(plan_.runtime.prefix_cache);
+            if (!refusal.empty())
+                return setError(refusal);
+        }
+
         if (moe_pipeline_topology_)
         {
             if (!moe_pipeline_prepared_plan_ || !physical_memory_authority_ ||
@@ -22692,7 +22698,6 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 ServingSlotDecisionGeometry::forVocabulary(profile.vocab_size)),
         });
 
-        const auto &paged_tiers = plan_.runtime.paged_kv_tiers;
         {
             const bool single_cpu = device_configs.size() == 1 && device_configs.front().device.is_cpu() &&
                 !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
@@ -22700,25 +22705,53 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 !retained_prepared_weight_plan_validated_;
             const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
                 profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
+            const auto &prefix = plan_.runtime.prefix_cache;
+            auto limits = resolvePackedCPUServingLimits(prefix);
+            const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
                 .single_cpu_participant = single_cpu,
                 .dense_attention_without_mtp = dense,
-                .kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true),
-                .pool_cap_authored = paged_tiers.pool_budget_mode == PagedKVPoolBudgetMode::Cap,
-                .disk_enabled = paged_tiers.disk_enabled,
+                .kv_storage = kv_storage,
+                .disk_enabled = limits.diskEnabled(),
             });
             if (!selection.ok())
                 return setError(selection.refusal);
+            if (selection.packed() && limits.diskEnabled())
+            {
+                // One engine-owned subdirectory per model artifact, codec and
+                // KV geometry: servers sharing the prefix directory never
+                // share (or retire) each other's extents.
+                std::vector<std::filesystem::path> artifacts;
+                for (const auto &path : model_ctx_->artifactPaths())
+                    artifacts.emplace_back(path);
+                std::string identity_error;
+                const auto identity = sha256FileSetIdentityHex(artifacts, &identity_error);
+                if (!identity)
+                    return setError("Packed CPU KV disk tier cannot identify the loaded model artifact: " +
+                                    identity_error);
+                limits.disk_dir = (std::filesystem::path(limits.disk_dir) /
+                    packedCPUServingDiskSubdirectory(*identity, kv_storage,
+                        static_cast<int>(profile.mainLayerCount()), profile.n_kv_heads,
+                        profile.head_dim, plan_.runtime.serving_geometry.page_tokens)).string();
+            }
             if (selection.packed())
             {
                 auto &participant = device_configs.front();
                 // Geometry is an input, not a byte claim. The planner resolves this only
                 // after every mandatory owner is represented on the original allocator,
-                // and seals the resolved KV codec into the packed table geometry.
+                // and seals the resolved KV codec into the packed table geometry. The
+                // prefix-cache RAM budget bounds the pool and its disk settings bound
+                // the disk tier.
                 participant.packed_cpu_serving_request = PackedCPUServingRequest{
-                    paged_tiers, plan_.runtime.serving_geometry};
-                participant.prefix_cache.enabled = false; // Retention uses the admitted packed route only.
+                    limits, plan_.runtime.serving_geometry};
+                // The ring prefix cache does not exist on this route: the pool is
+                // the prefix store, so the ring's separate tiers are not priced.
+                participant.prefix_cache.enabled = false;
+            }
+            else if (const std::string refusal = ringPrefixCacheStorageRefusal(prefix); !refusal.empty())
+            {
+                return setError(refusal);
             }
         }
 
@@ -26975,7 +27008,9 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             auto admitted = std::make_unique<PagedKVInstance>(std::move(*instance));
             auto slots = std::make_unique<PooledServingSlotOwner>(
                 *admitted, capacity, tiers.retention_classes_ceiling,
-                kLocalCPURouteTrustDomain, capacity, capacity);
+                kLocalCPURouteTrustDomain, capacity, capacity, 0,
+                plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
+                                                   : PooledPrefixReuse::Disabled);
             pooled_instance_ = std::move(admitted);
             pooled_slots_ = std::move(slots);
             return true;

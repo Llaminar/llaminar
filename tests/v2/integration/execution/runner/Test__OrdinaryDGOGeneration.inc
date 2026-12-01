@@ -366,7 +366,6 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryGenerationRunsThroughPublicRequestBoun
         graph_config.layer_types.assign(1, "full_attention");
         graph_config.max_seq_len = 512;
         graph_config.prefix_cache.enabled = false;
-        graph_config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         auto graph = std::make_shared<OrdinaryDGOGraph>(graph_config);
         ASSERT_TRUE(graph->table.ensureOnDevice(device, context.defaultStream()));
         TransferEngine::publishDeviceWrite(&graph->table, device, context.defaultStream());
@@ -381,7 +380,6 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryGenerationRunsThroughPublicRequestBoun
         config.max_seq_len = 512;
         config.mtp.enabled = false;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         RankExecutionPlan plan;
         plan.primary_device = device.is_cuda() ? GlobalDeviceAddress::cuda(0) : GlobalDeviceAddress::rocm(0);
         plan.runtime.max_seq_len = 512;
@@ -492,7 +490,6 @@ TEST_P(PipelineMTPStateOwnership, ForcedOrdinaryPublicationRetiresExactLogitsHan
         config.max_seq_len = 512;
         config.mtp.enabled = false;
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         auto graph = std::make_shared<OrdinaryDGOGraph>(config);
         ASSERT_TRUE(graph->table.ensureOnDevice(device, context.defaultStream()));
         TransferEngine::publishDeviceWrite(&graph->table, device, context.defaultStream());
@@ -689,7 +686,6 @@ TEST_P(PipelineMTPStateOwnership, OrdinaryPipelineForwardOnlyPreservesPendingTea
     config.max_seq_len = 1024;
     config.prefill_max_bucket_size = 256;
     config.prefix_cache.enabled = false;
-    config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
     RankExecutionPlan plan;
     plan.primary_device = GlobalDeviceAddress::fromLocalDeviceId(stages.back()->primaryDeviceId());
     plan.runtime.max_seq_len = 1024;

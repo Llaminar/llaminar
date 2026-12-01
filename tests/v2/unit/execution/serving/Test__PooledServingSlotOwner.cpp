@@ -69,7 +69,7 @@ struct SlotFixture
         // Materialize exactly the concurrently selectable slots.
         const PagedKVInstancePolicy policy{8, 8, 4, 16,
             PagedKVForwardWorkspacePlan{seats, 16, 1, 8}};
-        const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget,
+        const auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget,
             policy, device);
         EXPECT_TRUE(plan.has_value()) << "slot fixture base plan refused";
         pool_frames = plan->pool_geometry.frames;
@@ -81,12 +81,10 @@ struct SlotFixture
             PhysicalMemoryOwner::KVCache, plan->total_bytes);
         auto authority0 = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder0.build()), 0);
-        PagedKVTierConfig tiers;
-        tiers.disk_enabled = disk;
+        PagedKVTierLimits tiers;
         if (disk)
         {
             tiers.disk_cap_bytes = 1 << 20;
-            tiers.disk_journal_membership = membership;
             tiers.disk_dir = dir.path;
         }
         auto outcome = admitConfiguredPagedKVInstance(authority0, tiers, budget,
@@ -117,7 +115,7 @@ struct TraceFixture
         budget.max_pages_per_request = 16;
         const auto device = DeviceId::cpu();
         const PagedKVInstancePolicy policy{8, 12, 4, 16, PagedKVForwardWorkspacePlan{seats, 16, 1, 8}};
-        const auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        const auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         EXPECT_TRUE(plan.has_value());
         membership = plan->pool_geometry.frames + 4;
         PhysicalMemoryPlanBuilder builder;
@@ -127,16 +125,14 @@ struct TraceFixture
             PhysicalMemoryOwner::KVCache, plan->total_bytes);
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-        tiers.disk_enabled = true;
         tiers.disk_cap_bytes = disk_cap;
-        tiers.disk_journal_membership = membership;
         tiers.disk_dir = dir.path;
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget,
             policy, device);
         EXPECT_TRUE(outcome.ok()) << outcome.refusal;
         instance = std::move(*outcome.instance);
     }
-    PagedKVTierConfig tiers;
+    PagedKVTierLimits tiers;
 };
 
 /** @brief Publish `rows` rows (page-sized chunks) through the REAL table

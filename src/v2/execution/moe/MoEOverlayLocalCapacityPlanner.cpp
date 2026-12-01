@@ -830,8 +830,6 @@ namespace llaminar2
                     role == DeviceExecutionMemoryRole::ContinuationGraph &&
                     config.prefix_cache.enabled &&
                     config.prefix_cache.storage_mode !=
-                        PrefixCacheStorageMode::Disabled &&
-                    config.prefix_cache.storage_mode !=
                         PrefixCacheStorageMode::Device;
                 if (device.is_gpu() &&
                     (owns_host_prefix_tier ||

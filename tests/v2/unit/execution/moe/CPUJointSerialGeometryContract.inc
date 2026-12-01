@@ -340,7 +340,7 @@ TEST(CPUJointSerialGeometry, SourceWindowIsPrepricedOnRootAndFollowerWithoutChan
   RankExecutionPlan local;local.rank=rank;local.first_layer=0;local.last_layer=profile.n_layers-1;
   local.primary_device=GlobalDeviceAddress::cpu(rank);local.runtime.batch_size=1;local.runtime.max_seq_len=32;
   local.runtime.moe_rebalance.mode=MoERebalanceRuntimeMode::Off;
-  local.runtime.prefix_cache.enabled=false;local.runtime.prefix_cache.storage_mode=PrefixCacheStorageMode::Disabled;
+  local.runtime.prefix_cache.enabled=false;
   const MoEOverlayGPUWeightLoadCapacityInput load{.policy={.staging_stream_count=1,.staging_budget_bytes=32768},.maximum_source_bytes=65536};
   const auto result=test::planWithRecordedHostServices({.model_profile=&profile,.rank_plan=&local,.overlay_plan=&overlay,
    .rank_inventory=&cluster.ranks[rank],.cluster_inventory=&cluster,

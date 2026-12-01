@@ -48,20 +48,14 @@ void PagedKVForwardWorkspacePlan::validate(const PhysicalPagePoolGeometry &pool,
 }
 
 std::optional<PagedKVInstancePlan> planPagedKVInstance(
-    const PagedKVTierConfig &config, const PagedKVPoolBudget &remaining,
+    const PagedKVTierLimits &config, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement)
 {
     std::string error;
     if (!config.valid(&error)) throw std::invalid_argument(error);
-    if (config.disk_enabled && policy.format != KVStorageFormat::FP32)
+    if (config.diskEnabled() && policy.format != KVStorageFormat::FP32)
         throw std::invalid_argument("Packed CPU Q16_1 KV does not support disk archives; disk must be disabled");
-    if (device.is_cpu() && config.host_tier_mode != PagedKVHostTierMode::Off)
-        throw std::invalid_argument(
-            "paged KV host retained tier (auto/cap) is the discrete GPU/RAM "
-            "tier's consumer (the O3 GPU route); a CPU pooled route admits "
-            "host_tier_mode=off only — the CPU pool's retained tier is the "
-            "configured disk route, never an inert parsed-but-unconsumed cap");
     if (policy.page_tokens <= 0 || !policy.bank_count || !policy.readers_per_bank ||
         !policy.request_records)
         throw std::invalid_argument("Paged KV instance policy requires positive exact geometry");
@@ -69,7 +63,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
         throw std::invalid_argument("Paged KV instance budget requires exact frame and per-request geometry");
     auto pool_budget = remaining;
     pool_budget.request_records = policy.request_records;
-    if (config.pool_budget_mode == PagedKVPoolBudgetMode::Cap)
+    if (config.pool_cap_bytes > 0)
     {
         pool_budget.cap_bytes = pool_budget.capped
             ? std::min(pool_budget.cap_bytes, config.pool_cap_bytes)
@@ -131,26 +125,17 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     const auto total = price(smallest);
     if (!total)
         throw std::logic_error("Paged KV exact seat changed after pricing");
-    if (config.disk_enabled)
+    // Composed route: one journal record per admitted frame, plus one
+    // in-flight write, one pending replacement, one retained old generation
+    // and one journal/rounding record. Derived, never authored.
+    const std::size_t membership_need = pool_geometry.frames + 4;
+    if (config.diskEnabled())
     {
-        // Composed route: the disk membership is sized from the PLANNED
-        // geometry's typed need — one record per admitted frame, plus one
-        // in-flight write, one pending replacement, one retained old
-        // generation (old+new extents are both admitted until retired) and
-        // one journal/rounding record. The quota must hold at least one
-        // rounded extent of the admitted frame geometry (floor note: without
-        // the archive header; a per-section put refuses precisely when its
-        // exact serialized size crosses a block boundary). An authored cap
-        // below the need, or a quota that cannot hold the smallest possible
-        // section, fails closed here with a precise diagnostic (never a
-        // silent boundary, never a default).
-        const std::size_t membership_need =
-            pool_geometry.frames + 4; // + in-flight + pending + old gen + rounding.
-        if (config.disk_journal_membership < membership_need)
-            throw std::invalid_argument("paged KV disk membership " +
-                std::to_string(config.disk_journal_membership) +
-                " is below the planned geometry's typed extent need (" +
-                std::to_string(membership_need) + ")");
+        // The quota must hold at least one rounded extent of the admitted
+        // frame geometry (floor note: without the archive header; a
+        // per-section put refuses precisely when its exact serialized size
+        // crosses a block boundary). A quota that cannot hold the smallest
+        // possible section fails closed here with a precise diagnostic.
         const auto smallest_extent =
             pagedKVArchiveExtentBytes(pool_geometry.layerBytes());
         if (config.disk_cap_bytes < smallest_extent)
@@ -164,9 +149,9 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     plan.table_geometry = table_geometry;
     plan.total_bytes = *total;
     plan.forward_workspaces = policy.forward_workspaces;
-    if (config.disk_enabled)
+    if (config.diskEnabled())
     {
-        auto route = validatePagedKVDiskRoute(config);
+        auto route = validatePagedKVDiskRoute(config, membership_need);
         if (!route.valid)
             throw std::invalid_argument(route.refusal);
         plan.disk_route = route;
@@ -174,7 +159,7 @@ std::optional<PagedKVInstancePlan> planPagedKVInstance(
     return plan;
 }
 std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
-    const PhysicalMemoryBOM &mandatory, const PagedKVTierConfig &config, const ServingGeometryConfig &geometry,
+    const PhysicalMemoryBOM &mandatory, const PagedKVTierLimits &config, const ServingGeometryConfig &geometry,
     int seats, int context, int layers, int heads, int dimension, KVStorageFormat format, CPUStoragePlacement placement)
 {
     const auto device = mandatory.resource().device;
@@ -213,8 +198,13 @@ std::optional<PagedKVInstancePlan> planPackedCPUServingKV(
     // Bound the COMPLETE candidate (including map, persistent seats and allocator rounding),
     // not just its payload frames. The BOM already accounts for retained credits.
     const auto remaining = mandatory.remainingBytes();
-    const auto limit = config.pool_budget_mode == PagedKVPoolBudgetMode::Cap
-        ? std::min(config.pool_cap_bytes, remaining) : remaining;
+    // The pool cap bounds ALL KV in the tier (running and idle). A cap the
+    // allocator cannot admit is refused, never clamped to what fits.
+    if (config.pool_cap_bytes > remaining)
+        throw PhysicalMemoryCapacityExhausted("Packed CPU KV budget " +
+            std::to_string(config.pool_cap_bytes) + " bytes exceeds the " +
+            std::to_string(remaining) + " bytes remaining after the mandatory memory demand");
+    const auto limit = config.pool_cap_bytes > 0 ? config.pool_cap_bytes : remaining;
     if (!limit) return std::nullopt;
     const auto budget = pricePagedKVAttentionFrames(limit, native, page_tokens,
         static_cast<std::size_t>(layers), policy.request_records, context_blocks + 4);

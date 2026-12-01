@@ -63,9 +63,7 @@ namespace
     ENUM(RoutedExpertOwnerOrder, VALUE(Ordinal), VALUE(Random))
     ENUM(MoEHotExpertCacheConfig::Kind, VALUE(Percent), VALUE(Count), VALUE(Off))
     ENUM(MoERebalanceRuntimeMode, VALUE(Off), VALUE(Observe), VALUE(Dynamic))
-    ENUM(PrefixCacheStorageMode, VALUE(Disabled), VALUE(Ram), VALUE(Device), VALUE(Tiered))
-    ENUM(PagedKVPoolBudgetMode, VALUE(Auto), VALUE(Cap))
-    ENUM(PagedKVHostTierMode, VALUE(Off), VALUE(Auto), VALUE(Cap))
+    ENUM(PrefixCacheStorageMode, VALUE(Device), VALUE(Ram), VALUE(Disk), VALUE(Tiered))
     ENUM(AdaptiveGPUCachePlacementMode, VALUE(ConsumerLocal), VALUE(DeclaredRankLocal))
     ENUM(ImmutableRowTableDistribution, VALUE(Replicated), VALUE(FixedHeadSharded))
     ENUM(AdaptiveImmutableRowBacking, VALUE(SSD), VALUE(RAM))
@@ -147,10 +145,8 @@ namespace
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(pool_cap_bytes) X(host_tier_mode) X(host_cap_bytes) \
-    X(disk_enabled) X(disk_cap_bytes) X(disk_journal_membership) X(disk_dir) \
-    X(retention_classes_ceiling)
-    RECORD(PagedKVTierConfig, pool_budget_mode, MEMBERS)
+#define MEMBERS(X)
+    RECORD(PagedKVTierConfig, retention_classes_ceiling, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(chunk_tokens)
     RECORD(ServingGeometryConfig, page_tokens, MEMBERS)

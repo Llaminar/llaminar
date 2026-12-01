@@ -624,7 +624,6 @@ namespace llaminar2
         fixture.rank.primary_device = GlobalDeviceAddress::cpu();
         fixture.rank.runtime.max_seq_len = 32;
         fixture.rank.runtime.prefix_cache.enabled = false;
-        fixture.rank.runtime.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         fixture.rank.runtime.mtp.enabled = true;
         auto &overlay = *fixture.config.moe_routed_expert_plan;
         overlay.first_model_layer = 47;

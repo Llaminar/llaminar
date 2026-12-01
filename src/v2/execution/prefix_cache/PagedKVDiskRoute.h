@@ -42,11 +42,14 @@ struct PagedKVDiskRoute
 
 /**
  * @brief Validate one typed disk-tier route.
- * @param tiers Paged tier intents (disk_enabled/quota/directory authoritative).
+ * @param tiers Paged tier intents (quota/directory authoritative).
+ * @param admitted_extent_membership Journal membership the planner derived
+ *        from the admitted pool geometry (ignored when disk is disabled).
  * @return Valid with the exact admitted quota, or invalid with the precise
- * diagnostic (impossible quota, empty directory, disabled-with-requirements).
+ * diagnostic (impossible quota, empty directory, missing membership).
  */
-PagedKVDiskRoute validatePagedKVDiskRoute(const PagedKVTierConfig &tiers);
+PagedKVDiskRoute validatePagedKVDiskRoute(const PagedKVTierLimits &tiers,
+    std::size_t admitted_extent_membership);
 
 /**
  * @brief Build a checked disk extent quota for the admitted route.

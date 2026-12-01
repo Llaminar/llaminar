@@ -250,7 +250,7 @@ class NativeContextPreparation;
 /** @brief Unpriced packed CPU KV intent. Only the complete allocator BOM sets its budget. */
 struct PackedCPUServingRequest
 {
-    PagedKVTierConfig tiers;       ///< Authored bound and persistence route; not an allocation.
+    PagedKVTierLimits tiers;       ///< Resolved pool cap and disk route; not an allocation.
     ServingGeometryConfig geometry; ///< Emitted physical block and prefill dimensions.
 };
 
@@ -511,7 +511,6 @@ struct DevicePlanConfig
     {
         PrefixCacheRuntimeConfig disabled;
         disabled.enabled = false;
-        disabled.storage_mode = PrefixCacheStorageMode::Disabled;
         return disabled;
     }();
 

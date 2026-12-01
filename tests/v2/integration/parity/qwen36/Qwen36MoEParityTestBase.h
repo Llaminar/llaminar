@@ -1751,9 +1751,7 @@ namespace llaminar2::test::parity::qwen36
         config.tp_allreduce_precision_override =
             test_case.tp_allreduce_precision_override;
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;

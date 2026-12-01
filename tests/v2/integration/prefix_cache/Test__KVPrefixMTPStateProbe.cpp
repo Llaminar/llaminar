@@ -3819,9 +3819,7 @@ namespace
         config.activation_precision = "fp32";
         config.kv_cache_precision = test_case.kv_cache_precision;
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
@@ -5929,9 +5927,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36ROCmPrefixCacheMTPRealModelSmoke)
         config.device_for_this_rank = GlobalDeviceAddress::rocm(rocm_ordinal);
         config.kv_cache_precision = "auto";
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 4;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.ram_budget_bytes = 4ull * 1024ull * 1024ull * 1024ull;
@@ -6105,9 +6101,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36ROCmLocalTPPrefixCacheMTPRealModelSmoke)
         config.pp_degree = 1;
         config.kv_cache_precision = "auto";
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 2;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
@@ -6269,9 +6263,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayROCm2TPLLEPLongContextSt
         config.kv_cache_precision = "auto";
         config.tp_allreduce_precision_override = "schema";
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
@@ -6651,9 +6643,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayCUDA2TPLLEPLongContextSt
         config.kv_cache_precision = "auto";
         config.tp_allreduce_precision_override = "schema";
         config.prefix_cache.enabled = enable_prefix_cache;
-        config.prefix_cache.storage_mode = enable_prefix_cache
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = block_size;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
@@ -6982,9 +6972,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayROCm2TPLLEPNeedleRecallM
         [](OrchestrationConfig &config, bool enabled)
     {
         config.prefix_cache.enabled = enabled;
-        config.prefix_cache.storage_mode = enabled
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 64;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
@@ -7198,9 +7186,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEExpertOverlayCUDA2TPLLEPNeedleRecallM
         [](OrchestrationConfig &config, bool enabled)
     {
         config.prefix_cache.enabled = enabled;
-        config.prefix_cache.storage_mode = enabled
-                                               ? PrefixCacheStorageMode::Ram
-                                               : PrefixCacheStorageMode::Disabled;
+        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
         config.prefix_cache.block_size = 64;
         config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
         config.prefix_cache.moe_policy = PrefixCacheMoEPolicy::PlacementFingerprint;
@@ -7425,7 +7411,6 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36SingleCUDAPaddedPrefillMatchesExactActiv
         config.activation_precision = "fp32";
         config.kv_cache_precision = "auto";
         config.prefix_cache.enabled = false;
-        config.prefix_cache.storage_mode = PrefixCacheStorageMode::Disabled;
         config.mtp.enabled = false;
         config.mtp_activation_policy = MTPActivationPolicy::Disabled;
         config.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
@@ -7643,10 +7628,7 @@ TEST(Test__KVPrefixMTPStateProbe, Qwen36MoEDynamicPrefixMTPPenaltyCUDA2LongReque
     config.kv_cache_precision = "auto";
     config.tp_allreduce_precision_override = "schema";
     config.prefix_cache.enabled = diagnostic_prefix_enabled;
-    config.prefix_cache.storage_mode =
-        diagnostic_prefix_enabled
-            ? PrefixCacheStorageMode::Ram
-            : PrefixCacheStorageMode::Disabled;
+    config.prefix_cache.storage_mode = PrefixCacheStorageMode::Ram;
     config.prefix_cache.block_size = 64;
     config.prefix_cache.terminal_state = PrefixCacheTerminalStateMode::Auto;
     config.prefix_cache.moe_policy =

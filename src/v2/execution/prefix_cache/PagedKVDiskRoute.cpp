@@ -6,15 +6,16 @@
 
 namespace llaminar2
 {
-PagedKVDiskRoute validatePagedKVDiskRoute(const PagedKVTierConfig &tiers)
+PagedKVDiskRoute validatePagedKVDiskRoute(const PagedKVTierLimits &tiers,
+    std::size_t admitted_extent_membership)
 {
-    if (!tiers.disk_enabled)
-        // Disabled: no route, no quota, one reserved journal record so the
-        // off state is representable and every admit still refuses (quota 0).
-        return PagedKVDiskRoute{true, {}, 0, 1, {}};
     std::string error;
     if (!tiers.valid(&error))
         return PagedKVDiskRoute{false, error, 0};
+    if (!tiers.diskEnabled())
+        // Disabled: no route, no quota, one reserved journal record so the
+        // off state is representable and every admit still refuses (quota 0).
+        return PagedKVDiskRoute{true, {}, 0, 1, {}};
     // The quota is FINITE and includes metadata/rounding: zero quota or an
     // unrepresentable byte count is refused before the backend opens.
     if (tiers.disk_cap_bytes == 0)
@@ -27,11 +28,11 @@ PagedKVDiskRoute validatePagedKVDiskRoute(const PagedKVTierConfig &tiers)
     // no system/network default, never a silent fallback. The journal
     // membership is ADMITTED by the caller (typed extent geometry from the
     // planned pool); an enabled route without one is refused, never defaulted.
-    if (tiers.disk_journal_membership == 0)
+    if (admitted_extent_membership == 0)
         return PagedKVDiskRoute{false,
             "paged KV disk route requires an admitted extent membership (typed journal cap)"};
     return PagedKVDiskRoute{true, {}, tiers.disk_cap_bytes,
-        tiers.disk_journal_membership, tiers.disk_dir};
+        admitted_extent_membership, tiers.disk_dir};
 }
 
 DiskExtentQuota makePagedKVDiskQuota(const PagedKVDiskRoute &route)

@@ -531,8 +531,6 @@ namespace llaminar2
             const bool owns_host_prefix_tier =
                 cfg.prefix_cache.enabled &&
                 cfg.prefix_cache.storage_mode !=
-                    PrefixCacheStorageMode::Disabled &&
-                cfg.prefix_cache.storage_mode !=
                     PrefixCacheStorageMode::Device;
             if (device.is_gpu() &&
                 (owns_host_prefix_tier ||

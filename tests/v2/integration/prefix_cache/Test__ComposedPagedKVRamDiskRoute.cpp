@@ -51,7 +51,7 @@ struct ComposedFixture
         budget.request_records = 4;
         budget.max_pages_per_request = 4;
         const auto device = DeviceId::cpu();
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) throw std::logic_error("Composed fixture base plan refused");
         membership = plan->pool_geometry.frames + 4;
         PhysicalMemoryPlanBuilder builder;
@@ -62,12 +62,10 @@ struct ComposedFixture
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
     }
-    PagedKVTierConfig tier() const
+    PagedKVTierLimits tier() const
     {
-        PagedKVTierConfig tiers;
-        tiers.disk_enabled = true;
+        PagedKVTierLimits tiers;
         tiers.disk_cap_bytes = 1 << 20;
-        tiers.disk_journal_membership = membership;
         tiers.disk_dir = dir.path;
         return tiers;
     }
@@ -145,21 +143,16 @@ TEST(ComposedPagedKVRamDiskRoute, ComposedRouteRamDiskActualReuse)
     EXPECT_TRUE(std::filesystem::is_empty(store->directory(), ec));
 }
 
-/** @test A membership cap below the planned geometry's typed extent need
- * refuses BEFORE any instance exists, with the precise number. */
-TEST(ComposedPagedKVRamDiskRoute, MembershipBelowGeometryRefuses)
+/** @test The journal membership is derived from the planned geometry (one
+ * record per admitted frame plus in-flight, pending, old-generation and
+ * rounding records), never authored. */
+TEST(ComposedPagedKVRamDiskRoute, MembershipDerivesFromPlannedGeometry)
 {
     ComposedFixture fx;
-    auto tiers = fx.tier();
-    tiers.disk_journal_membership = fx.membership - 1;
-    auto outcome = admitConfiguredPagedKVInstance(fx.authority, tiers,
-        fx.budget, fx.policy, DeviceId::cpu());
-    EXPECT_FALSE(outcome.ok());
-    EXPECT_NE(outcome.refusal.find("membership"), std::string::npos);
-    EXPECT_FALSE(outcome.instance.has_value());
-    // No instance was admitted: the authority still holds nothing.
-    EXPECT_EQ(fx.authority->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::KVCache,
-        PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+    const auto plan = planPagedKVInstance(fx.tier(), fx.budget, fx.policy, DeviceId::cpu());
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_TRUE(plan->disk_route.has_value());
+    EXPECT_EQ(plan->disk_route->admitted_extent_membership, plan->pool_geometry.frames + 4);
 }
 
 /** @test A quota that cannot hold one rounded extent of the admitted frame
@@ -177,13 +170,15 @@ TEST(ComposedPagedKVRamDiskRoute, QuotaBelowOneExtentRefuses)
         PhysicalMemoryMaterializationKind::NewAllocation), 0u);
 }
 
-/** @test A wrong (missing) directory refuses the whole composed instance —
- * no pool, no table, no disk store partials. */
+/** @test A directory path occupied by a non-directory refuses the whole
+ * composed instance — no pool, no table, no disk store partials. (A missing
+ * directory is created on demand.) */
 TEST(ComposedPagedKVRamDiskRoute, WrongDirectoryRefusesWholeInstance)
 {
     ComposedFixture fx;
     auto tiers = fx.tier();
-    tiers.disk_dir = fx.dir.path + "/does-not-exist";
+    tiers.disk_dir = fx.dir.path + "/occupied";
+    std::ofstream(tiers.disk_dir) << "x";
     auto outcome = admitConfiguredPagedKVInstance(fx.authority, tiers,
         fx.budget, fx.policy, DeviceId::cpu());
     EXPECT_FALSE(outcome.ok());
@@ -198,7 +193,7 @@ TEST(ComposedPagedKVRamDiskRoute, WrongDirectoryRefusesWholeInstance)
 TEST(ComposedPagedKVRamDiskRoute, DisabledTierHasNoStore)
 {
     ComposedFixture fx;
-    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierConfig{},
+    auto outcome = admitConfiguredPagedKVInstance(fx.authority, PagedKVTierLimits{},
         fx.budget, fx.policy, DeviceId::cpu());
     ASSERT_TRUE(outcome.ok()) << outcome.refusal;
     EXPECT_TRUE(outcome.instance->diskStore() == nullptr);

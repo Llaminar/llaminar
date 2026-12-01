@@ -82,7 +82,7 @@ TEST(PooledDenseDecode, RunnerPooledDecodeMatchesUninterruptedControl)
     ASSERT_OK("control prefill", control.forward(prompt.data(), 3, 1) != nullptr);
 
     // Pooled instance (fresh PMA authority) admitted, then pooled runner.
-    PagedKVTierConfig tier_config; // Auto pool.
+    PagedKVTierLimits tier_config; // Auto pool.
     PagedKVPoolBudget budget;
     budget.remaining_budget_bytes = 8 * 1024 * 1024;
     budget.layers = pooled_fx.config.n_layers;
@@ -162,7 +162,7 @@ TEST(PooledDenseDecode, BindingToggleIsObservedByNextForwardGraph)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, geometry.n_kv_heads, geometry.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -287,7 +287,7 @@ TEST(PooledDenseDecode, RunnerInPlacePrivateTailMatchesControl)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, pooled_fx.config.n_kv_heads, pooled_fx.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     // Slightly larger table so the binding's tail grant and all banks seat.
     PhysicalMemoryPlanBuilder mbuilder;
@@ -393,7 +393,7 @@ TEST(PooledDenseDecode, TwoRequestsShareOnePoolWithoutCrossTalk)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, ctl_a.config.n_kv_heads, ctl_a.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     // Table needs 2 bindings x 2 banks/layer; widen it explicitly.
     PhysicalMemoryPlanBuilder mbuilder;
@@ -493,7 +493,7 @@ TEST(PooledDenseDecode, RunnerTruncateExportImportRoundTrip)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -622,7 +622,7 @@ TEST(PooledDenseDecode, GroupedMemberTruncateReseatsOnlyThatMember)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     PhysicalMemoryPlanBuilder mbuilder;
     mbuilder.add({.world_rank=0, .device=device,
@@ -722,7 +722,7 @@ TEST(PooledDenseDecode, GroupedGateRefusesShortCursorVector)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     PhysicalMemoryPlanBuilder mbuilder;
     mbuilder.add({.world_rank=0, .device=device,
@@ -805,7 +805,7 @@ TEST(PooledDenseDecode, RunnerCancellationRetiresBorrowersExactly)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -933,7 +933,7 @@ TEST(PooledDenseDecode, GroupedPooledDecodeTwoRequestsOneGraph)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     PhysicalMemoryPlanBuilder mbuilder;
     mbuilder.add({.world_rank=0, .device=device,
@@ -1063,7 +1063,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachDeduplicatesAndDiverges)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -1282,7 +1282,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachPageBoundaryCopiesNothing)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -1453,7 +1453,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachEffectiveUseOrdering)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -1585,7 +1585,7 @@ TEST(PooledDenseDecode, SharedPrefixAttachTouchRefusalLeavesDestinationFresh)
         // small bank count keeps the fill deterministic).
         const PagedKVInstancePolicy policy{8, 8, 1, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -1722,7 +1722,7 @@ TEST(PooledDenseDecode, ContinuedPrefillAfterSharedAttachMatchesControl)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,
@@ -1848,7 +1848,7 @@ TEST(PooledDenseDecode, ServingRowsPooledGroupDecodeMatchesRingControl)
     budget.max_pages_per_request = 64;
     const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
         PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-    auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+    auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
     ASSERT_TRUE(plan);
     PhysicalMemoryPlanBuilder mbuilder;
     mbuilder.add({.world_rank=0, .device=device,
@@ -1955,7 +1955,7 @@ TEST(PooledDenseDecode, ServingRowsPooledSingleContinuedPrefillMatchesControl)
         budget.max_pages_per_request = 64;
         const PagedKVInstancePolicy policy{8, 8, 4, budget.request_records,
             PagedKVForwardWorkspacePlan{3, 32, fx.config.n_kv_heads, fx.config.head_dim}};
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) return false;
         PhysicalMemoryPlanBuilder mb;
         mb.add({.world_rank=0, .device=device,

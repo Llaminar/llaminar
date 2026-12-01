@@ -393,8 +393,7 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
 {
     const auto profile = createTestProfile();
     const auto cpu = DeviceId::cpu();
-    PagedKVTierConfig tiers;
-    tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
+    PagedKVTierLimits tiers;
     tiers.pool_cap_bytes = std::size_t{1} << 30;
     for (const int seats : {1, 3})
     {
@@ -440,17 +439,21 @@ TEST(Test__MemoryPlanner, PackedCPUServingReplacesTheRingKVLine)
         EXPECT_EQ(automatic.packedCPUServingKV()->table_geometry.frame_capacity, packed->table_geometry.frame_capacity);
         EXPECT_EQ(automatic.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::SequenceMetadata), 0u);
 
-        // A new mandatory response reservation competes on the SAME allocator. Even an
-        // authored cap must shrink rather than overcommit, and all non-KV demand stays intact.
+        // A new mandatory response reservation competes on the SAME allocator.
+        // The budget bounds all KV in the pool and must be admittable: a budget
+        // above what remains is refused, never clamped to what fits, and all
+        // non-KV demand stays intact.
         cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes / 2;
         cfg.packed_cpu_serving_request->tiers = tiers;
+        EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
+        cfg.packed_cpu_serving_request->tiers.pool_cap_bytes = tiers.pool_cap_bytes / 4;
         const auto constrained = MemoryPlanner::plan(profile, {cfg});
         ASSERT_TRUE(constrained.fits());
         ASSERT_TRUE(constrained.packedCPUServingKV());
         EXPECT_LT(constrained.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
         EXPECT_EQ(constrained.physicalPlan().find({0, cpu})->bytes(PhysicalMemoryOwner::ServingResponsePool),
                   *cfg.serving_pool_demand_bytes);
-        EXPECT_LE(constrained.packedCPUServingKV()->total_bytes, tiers.pool_cap_bytes / 2);
+        EXPECT_LE(constrained.packedCPUServingKV()->total_bytes, tiers.pool_cap_bytes / 4);
         cfg.serving_pool_demand_bytes = tiers.pool_cap_bytes;
         EXPECT_THROW(MemoryPlanner::plan(profile, {cfg}), PhysicalMemoryCapacityExhausted);
         cfg.serving_pool_demand_bytes.reset();
@@ -505,7 +508,6 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         EXPECT_FALSE(packed->disk_route);
 
         auto &tiers = cfg.packed_cpu_serving_request->tiers;
-        tiers.pool_budget_mode = PagedKVPoolBudgetMode::Cap;
         tiers.pool_cap_bytes = packed->total_bytes;
         const auto capped = MemoryPlanner::plan(profile, {cfg});
         ASSERT_TRUE(capped.fits());
@@ -514,9 +516,7 @@ TEST(Test__MemoryPlanner, PackedCPUQ16AdmitsOneNativeKVCharge)
         EXPECT_EQ(capped.packedCPUServingKV()->pool_geometry.frames, packed->pool_geometry.frames);
         EXPECT_EQ(capped.devices.at(0).kv_cache_bytes(), packed->total_bytes);
 
-        tiers.disk_enabled = true;
         tiers.disk_cap_bytes = 1u << 20;
-        tiers.disk_journal_membership = 1024;
         tiers.disk_dir = "/unused-packed-q16-archive-route";
         EXPECT_THROW({
             try { (void)MemoryPlanner::plan(profile, {cfg}); }
@@ -2978,11 +2978,12 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     for (const std::string precision : {"fp32", "fp16", "bf16", "q8_1"})
     for (const bool mtp_enabled : {false, true})
-    for (const auto mode : {PrefixCacheStorageMode::Disabled,
-                           PrefixCacheStorageMode::Ram, PrefixCacheStorageMode::Tiered})
+    for (const bool enabled : {false, true})
+    for (const auto mode : {PrefixCacheStorageMode::Ram, PrefixCacheStorageMode::Tiered})
     {
         SCOPED_TRACE(device.toString() + ":" + precision + ":mtp=" +
-            std::to_string(mtp_enabled) + ":mode=" + std::to_string(static_cast<int>(mode)));
+            std::to_string(mtp_enabled) + ":enabled=" + std::to_string(enabled) +
+            ":mode=" + std::to_string(static_cast<int>(mode)));
         DevicePlanConfig cfg;
         cfg.device = device;
         cfg.cpu_execution = device.is_cpu()
@@ -2995,7 +2996,7 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
         cfg.last_layer = 1;
         cfg.owns_embedding = true;
         cfg.mtp_enabled = mtp_enabled;
-        cfg.prefix_cache.enabled = true;
+        cfg.prefix_cache.enabled = enabled;
         cfg.prefix_cache.storage_mode = mode;
         cfg.prefix_cache.ram_budget_bytes = 64u << 20;
         cfg.prefix_cache.device_budget_bytes = 32u << 20;
@@ -3007,11 +3008,10 @@ TEST(Test__MemoryPlanner, RecurrentOnlyPipelinePrefixAdmission)
         const auto entry = std::find_if(plan.devices.begin(), plan.devices.end(),
             [&](const auto &candidate) { return candidate.device() == device; });
         ASSERT_NE(entry, plan.devices.end());
-        const bool enabled = mode != PrefixCacheStorageMode::Disabled;
         EXPECT_EQ(entry->prefix_cache_staging_bytes(),
             enabled && device.is_gpu() ? recurrent_bytes : 0u);
         EXPECT_EQ(entry->prefix_cache_device_hot_bytes(),
-            mode == PrefixCacheStorageMode::Tiered && device.is_gpu()
+            enabled && mode == PrefixCacheStorageMode::Tiered && device.is_gpu()
                 ? prefixCacheWholeBlockReservationBytes(
                     cfg.prefix_cache.device_budget_bytes, recurrent_bytes) : 0u);
         const auto host = std::find_if(plan.devices.begin(), plan.devices.end(),

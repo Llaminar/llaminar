@@ -9,17 +9,17 @@
  * The route follows from typed topology and codec facts alone: HTTP serving
  * on one original CPU participant running a dense attention-only model
  * without MTP, with a supported pooled KV codec. No configuration value picks
- * between the ring and the packed pool. The paged-KV pool controls only bound
- * the packed pool, so authoring one where the facts select the ring is a
- * precise refusal rather than an inert setting.
+ * between the ring and the packed pool. The prefix-cache configuration sizes
+ * either route: on the packed pool the RAM budget bounds all KV in the pool,
+ * the storage mode decides whether a disk tier exists, and disabling the
+ * prefix cache turns prefix reuse off.
  *
  * Pooled and tier paths support only the needed codecs: FP32 is the oracle
  * and FP16 is the general production codec once its pooled view, append and
- * archive exist. Q16_1 is a CPU-only exception (the CPU Auto default).
- * Design §7.1 gives every pooled codec, including Q16_1, native archive
- * sections; until the Q16_1 archive lands, a Q16_1 instance requires the
- * disk tier off. Other ring codecs (TQ, Q8_1) are not extended to the
- * pooled route.
+ * archive exist. Q16_1 is CPU-only (the CPU Auto default). Every codec a
+ * user can select keeps a route: codecs whose pooled path has not landed yet
+ * keep the ring. Until the Q16_1 archive lands, a Q16_1 instance requires the
+ * disk tier off.
  *
  * The codec is not chosen here. The planner seals the resolved KV precision
  * into the packed table geometry; this file only decides whether the packed
@@ -29,7 +29,9 @@
 
 #include "execution/config/RuntimeConfig.h"
 
+#include <cctype>
 #include <string>
+#include <string_view>
 
 namespace llaminar2
 {
@@ -51,8 +53,7 @@ namespace llaminar2
         bool dense_attention_without_mtp = false;
         /** Resolved KV storage precision (never AUTO here). */
         ActivationPrecision kv_storage = ActivationPrecision::FP32;
-        /** An explicit pool cap was authored (bounds the packed pool only). */
-        bool pool_cap_authored = false;
+        /** The prefix-cache configuration requests a disk tier. */
         bool disk_enabled = false;
     };
 
@@ -83,9 +84,8 @@ namespace llaminar2
     /**
      * @brief Resolve the CPU serving KV route from typed startup facts.
      * @param facts Resolved startup facts.
-     * @return The selected route, or a refusal for a pool cap authored where
-     *         the facts select the ring, or a disk tier the codec cannot
-     *         consume.
+     * @return The selected route, or a refusal for a disk tier the packed
+     *         codec cannot consume.
      */
     inline PackedCPUServingSelection resolvePackedCPUServingRoute(const PackedCPUServingFacts &facts)
     {
@@ -97,19 +97,63 @@ namespace llaminar2
         else if (!facts.dense_attention_without_mtp)
             ring_reason = "the packed pool currently requires a dense attention-only model without MTP";
         else if (!isPooledServingKVCodec(facts.kv_storage))
-            ring_reason = "the packed pool supports the fp32 and q16_1 KV codecs only "
-                          "(fp16 until its pooled path lands, q8_1 and tq are ring-only)";
+            ring_reason = "the packed pool implements the fp32 and q16_1 KV codecs so far "
+                          "(the other codecs keep the ring until their pooled path lands)";
         if (ring_reason != nullptr)
-        {
-            PackedCPUServingSelection ring{PackedCPUServingRoute::Ring, ring_reason, {}};
-            if (facts.pool_cap_authored)
-                ring.refusal = std::string("--paged-kv-pool-mode cap bounds the packed KV pool, "
-                                           "which this run does not use: ") + ring_reason;
-            return ring;
-        }
+            return PackedCPUServingSelection{PackedCPUServingRoute::Ring, ring_reason, {}};
         if (facts.disk_enabled && facts.kv_storage != ActivationPrecision::FP32)
             return PackedCPUServingSelection{PackedCPUServingRoute::Ring, {},
-                "Packed CPU q16_1 KV disk archive is not implemented yet; disable the paged KV disk tier or select fp32 KV storage"};
+                "Packed CPU q16_1 KV has no disk archive yet, and prefix-cache storage "
+                "'tiered' (the default) or 'disk' requests a disk tier; use --prefix-cache-storage ram"};
         return PackedCPUServingSelection{PackedCPUServingRoute::Packed, {}, {}};
+    }
+
+    /** @return Whether the CPU packed pool keeps a disk tier for this storage mode. */
+    constexpr bool packedCPUServingUsesDisk(const PrefixCacheRuntimeConfig &prefix) noexcept
+    {
+        // CPU storage table: device and ram keep prefixes in RAM (the pool);
+        // disk and tiered add the disk tier.
+        return prefix.enabled && prefix.disk_budget_bytes > 0 &&
+               (prefix.storage_mode == PrefixCacheStorageMode::Disk ||
+                prefix.storage_mode == PrefixCacheStorageMode::Tiered);
+    }
+
+    /**
+     * @brief Per-instance disk subdirectory under the prefix-cache directory.
+     *
+     * Extent names carry no model identity, so two servers sharing the
+     * default directory must never share an extent namespace: one instance
+     * owns exactly the directory named by its model artifact identity, codec
+     * and KV geometry, and teardown retires only its own typed extents.
+     */
+    inline std::string packedCPUServingDiskSubdirectory(std::string_view model_identity,
+        ActivationPrecision codec, int layers, int kv_heads, int head_dim, int page_tokens)
+    {
+        std::string codec_name = activationPrecisionToString(codec);
+        for (auto &c : codec_name)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return "pooled-kv." + std::string(model_identity) + "." +
+               codec_name + ".l" + std::to_string(layers) +
+               ".h" + std::to_string(kv_heads) + ".d" + std::to_string(head_dim) +
+               ".p" + std::to_string(page_tokens);
+    }
+
+    /**
+     * @brief Resolve the packed CPU pool limits from the prefix-cache config.
+     *
+     * On CPU, RAM is the pool: the RAM budget bounds all KV in it, running
+     * requests and idle prefixes alike. The disk budget and directory bound
+     * the disk tier when the storage mode includes disk.
+     */
+    inline PagedKVTierLimits resolvePackedCPUServingLimits(const PrefixCacheRuntimeConfig &prefix)
+    {
+        PagedKVTierLimits limits;
+        limits.pool_cap_bytes = prefix.ram_budget_bytes;
+        if (packedCPUServingUsesDisk(prefix))
+        {
+            limits.disk_cap_bytes = prefix.disk_budget_bytes;
+            limits.disk_dir = prefix.disk_dir;
+        }
+        return limits;
     }
 } // namespace llaminar2

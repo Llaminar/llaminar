@@ -2,7 +2,7 @@
  * @file PagedKVInstanceFactory.h
  * @brief One step from authored tier intent to a live admitted instance.
  *
- * The factory composes the typed tier config (PagedKVTierConfig), the exact
+ * The factory composes the resolved tier limits (PagedKVTierLimits), the exact
  * native geometry policy and the PMA-reported remaining budget into one
  * planned candidate and admits it through PagedKVInstance::create. It is the
  * ONLY path a caller uses to obtain a live pooled instance; it never performs
@@ -38,7 +38,7 @@ struct PagedKVInstanceOutcome
  */
 PagedKVInstanceOutcome admitConfiguredPagedKVInstance(
     std::shared_ptr<PhysicalMemoryAuthority> authority,
-    const PagedKVTierConfig &tiers, const PagedKVPoolBudget &remaining,
+    const PagedKVTierLimits &tiers, const PagedKVPoolBudget &remaining,
     const PagedKVInstancePolicy &policy, DeviceId device,
     CPUStoragePlacement placement = CPUStoragePlacement::local());
 } // namespace llaminar2

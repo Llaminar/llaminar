@@ -76,7 +76,7 @@ struct Composition
         budget.request_records = 4;
         budget.max_pages_per_request = 4;
         const auto device = DeviceId::cpu();
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) throw std::logic_error("demotion fixture base plan refused");
         membership = plan->pool_geometry.frames + 4;
         PhysicalMemoryPlanBuilder builder;
@@ -86,10 +86,8 @@ struct Composition
             PhysicalMemoryOwner::KVCache, plan->total_bytes);
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-        PagedKVTierConfig tiers;
-        tiers.disk_enabled = true;
+        PagedKVTierLimits tiers;
         tiers.disk_cap_bytes = 1 << 20;
-        tiers.disk_journal_membership = membership;
         tiers.disk_dir = dir.path;
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget, policy, device);
         if (!outcome.ok()) throw std::logic_error("demotion fixture composed refuse: " + outcome.refusal);

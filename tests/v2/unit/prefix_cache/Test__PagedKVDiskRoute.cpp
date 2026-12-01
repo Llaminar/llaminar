@@ -16,12 +16,10 @@ using namespace llaminar2;
 /** @test A complete configured disk route admits with the exact finite quota. */
 TEST(PagedKVDiskRoute, CompleteRouteAdmitsExactQuota)
 {
-    PagedKVTierConfig config;
-    config.disk_enabled = true;
+    PagedKVTierLimits config;
     config.disk_cap_bytes = 4 * 1024 * 1024;
-    config.disk_journal_membership = 64;
     config.disk_dir = "/var/lib/llaminar/cb-kv";
-    auto route = validatePagedKVDiskRoute(config);
+    auto route = validatePagedKVDiskRoute(config, 64);
     EXPECT_TRUE(route.valid) << route.refusal;
     EXPECT_EQ(route.quota_bytes, 4 * 1024 * 1024u);
     EXPECT_EQ(route.admitted_extent_membership, 64u);
@@ -36,8 +34,8 @@ TEST(PagedKVDiskRoute, CompleteRouteAdmitsExactQuota)
 /** @test Disabled tier is a qualified off state (no quota demanded). */
 TEST(PagedKVDiskRoute, DisabledTierIsQualifiedOff)
 {
-    PagedKVTierConfig config; // Defaults: disk disabled.
-    auto route = validatePagedKVDiskRoute(config);
+    PagedKVTierLimits config; // Defaults: disk disabled.
+    auto route = validatePagedKVDiskRoute(config, 0);
     EXPECT_TRUE(route.valid) << route.refusal;
     EXPECT_EQ(route.quota_bytes, 0u);
     auto quota = makePagedKVDiskQuota(route);
@@ -59,26 +57,23 @@ TEST(PagedKVDiskRoute, ZeroQuotaNeverAdmits)
 /** @test Impossible configured tiers fail admission with the precise diagnostic. */
 TEST(PagedKVDiskRoute, ImpossibleTiersFailWithPreciseDiagnostic)
 {
-    PagedKVTierConfig no_quota;
-    no_quota.disk_enabled = true;
-    auto route = validatePagedKVDiskRoute(no_quota);
+    PagedKVTierLimits no_quota;
+    no_quota.disk_dir = "/cache/cb"; // A directory alone is unconsumed.
+    auto route = validatePagedKVDiskRoute(no_quota, 64);
     EXPECT_FALSE(route.valid);
     EXPECT_NE(route.refusal.find("quota"), std::string::npos) << route.refusal;
 
-    PagedKVTierConfig no_membership;
-    no_membership.disk_enabled = true;
+    PagedKVTierLimits no_membership;
     no_membership.disk_cap_bytes = 1024;
     no_membership.disk_dir = "/cache/cb";
-    auto no_membership_route = validatePagedKVDiskRoute(no_membership);
+    auto no_membership_route = validatePagedKVDiskRoute(no_membership, 0);
     EXPECT_FALSE(no_membership_route.valid);
     EXPECT_NE(no_membership_route.refusal.find("membership"), std::string::npos)
         << no_membership_route.refusal;
 
-    PagedKVTierConfig no_dir;
-    no_dir.disk_enabled = true;
+    PagedKVTierLimits no_dir;
     no_dir.disk_cap_bytes = 1024;
-    no_dir.disk_journal_membership = 8;
-    auto no_dir_route = validatePagedKVDiskRoute(no_dir);
+    auto no_dir_route = validatePagedKVDiskRoute(no_dir, 64);
     EXPECT_FALSE(no_dir_route.valid);
     EXPECT_NE(no_dir_route.refusal.find("directory"), std::string::npos) << no_dir_route.refusal;
 }

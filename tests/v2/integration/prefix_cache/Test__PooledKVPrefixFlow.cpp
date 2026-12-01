@@ -56,7 +56,7 @@ struct FlowFixture
         const PagedKVInstancePolicy policy{8, kSeats * 2, 4,
             std::max<std::size_t>(records, kSeats), PagedKVForwardWorkspacePlan{kSeats, 8, 1, 8}};
         const auto device = DeviceId::cpu();
-        auto plan = planPagedKVInstance(PagedKVTierConfig{}, budget, policy, device);
+        auto plan = planPagedKVInstance(PagedKVTierLimits{}, budget, policy, device);
         if (!plan) throw std::logic_error("flow fixture base plan refused");
         membership = plan->pool_geometry.frames + 4;
         PhysicalMemoryPlanBuilder builder;
@@ -66,12 +66,10 @@ struct FlowFixture
             PhysicalMemoryOwner::KVCache, plan->total_bytes);
         authority = std::make_shared<PhysicalMemoryAuthority>(
             std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
-        PagedKVTierConfig tiers;
-        tiers.disk_enabled = disk;
+        PagedKVTierLimits tiers;
         if (disk)
         {
             tiers.disk_cap_bytes = disk_cap;
-            tiers.disk_journal_membership = membership;
             tiers.disk_dir = dir.path;
         }
         auto outcome = admitConfiguredPagedKVInstance(authority, tiers, budget,
