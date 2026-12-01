@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV4GraphConfigBuilder.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4TopologySupport.h"
 #include "../GraphTypes.h"
 #include "../../interfaces/IModelContext.h"
 #include "../../loaders/IModelLoader.h"
@@ -28,7 +29,7 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
     auto exact = std::make_shared<const DeepSeekV4Config>(model);
     const int layers = exact->layers();
     if (config.pp_layer_offset != 0)
-        throw std::invalid_argument("DeepSeek-V4 pipeline parallelism is not implemented yet");
+        throw std::invalid_argument(deepseek4::kPipelineParallelUnimplemented);
     config.n_layers = layers;
     config.total_n_layers = layers;
     config.d_model = exact->hidden();

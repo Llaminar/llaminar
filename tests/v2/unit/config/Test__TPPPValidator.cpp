@@ -519,8 +519,10 @@ TEST_F(Test__TPPPValidator, QueryConsumerSourceStructuralAndResolvedContractsAre
 }
 /**
  * DeepSeek-V4 archives its model-owned attention banks through the prefix
- * cache, so the production prefix default is admitted. MTP and dense TP still
- * have no DeepSeek-V4 graph and must fail at admission.
+ * cache, so the production prefix default is admitted. MTP, dense TP and PP
+ * still have no DeepSeek-V4 graph and fail at admission with separate
+ * diagnostics. Canonical (overlay) forms are covered by
+ * DeepSeekV4TopologyAdmission in Test__DeepSeekV4TopologyAdmission.cpp.
  */
 TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
 {
@@ -539,8 +541,16 @@ TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
     config_.mtp.enabled = false;
 
     config_.tp_degree = 2;
-    EXPECT_FALSE(TPPPValidator::validate(config_, model_).valid);
+    auto rejected = TPPPValidator::validate(config_, model_);
+    EXPECT_FALSE(rejected.valid);
+    EXPECT_EQ(rejected.errors.front(), deepseek4::kDenseTensorParallelUnimplemented);
     config_.tp_degree = 1;
+
+    config_.pp_degree = 2;
+    rejected = TPPPValidator::validate(config_, model_);
+    EXPECT_FALSE(rejected.valid);
+    EXPECT_EQ(rejected.errors.front(), deepseek4::kPipelineParallelUnimplemented);
+    config_.pp_degree = 1;
 
     // Other architectures keep their prefix-cache default.
     model_.architecture_ = "qwen2";

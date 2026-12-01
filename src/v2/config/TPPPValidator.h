@@ -24,6 +24,8 @@
 #include "OrchestrationConfig.h"
 #include "TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
+#include "models/deepseek4/DeepSeekV4TopologySupport.h"
+#include <algorithm>
 #include <span>
 #include "../interfaces/IModelContext.h"
 #include <vector>
@@ -214,9 +216,15 @@ namespace llaminar2
          * @brief Reject runtime features the DeepSeek-V4 graph does not implement yet.
          *
          * The prefix cache archives DeepSeek-V4's model-owned attention banks
-         * through DeepSeekV4AuxiliaryState and is supported. MTP/DSpark and
-         * dense TP/PP have no DeepSeek-V4 graph. Multi-device placement uses
-         * ExpertOverlay (`--expert-tier`), which is supported.
+         * through DeepSeekV4AuxiliaryState and is supported. MTP/DSpark, dense
+         * TP and PP have no DeepSeek-V4 graph. Multi-device placement uses
+         * ExpertOverlay (`--expert-tier`) with a single-participant
+         * continuation, which is supported.
+         *
+         * The scalar degrees alone are not sufficient: a MoE request's simple
+         * TP selectors are retired when its single-domain ExpertOverlay is
+         * installed (tp_degree becomes 1), before this validation runs. See
+         * DeepSeekV4TopologySupport.h for the contract.
          */
         static void validateDeepSeekV4Capabilities(
             const OrchestrationConfig &config,
@@ -227,9 +235,41 @@ namespace llaminar2
                 return;
             if (config.mtp.enabled)
                 result.addError("DeepSeek V4: MTP/DSpark speculative decoding unimplemented; omit --mtp");
-            if (config.tp_degree > 1 || config.pp_degree > 1)
-                result.addError("DeepSeek V4: dense tensor/pipeline parallelism unimplemented; "
-                                "place experts across devices with --expert-tier");
+            if (denseOwnerParticipantCount(config) > 1)
+                result.addError(deepseek4::kDenseTensorParallelUnimplemented);
+            if (config.pp_degree > 1 || config.pp_stage_definitions.size() > 1)
+                result.addError(deepseek4::kPipelineParallelUnimplemented);
+        }
+
+        /**
+         * @brief Largest participant count of any domain that owns dense (non-routed-expert) work.
+         * @param config Authored or canonical configuration.
+         * @return 1 for a single dense owner; otherwise the widest dense domain.
+         *
+         * Covers every representation a dense TP domain can take before graph
+         * construction: the simple selectors (scalar degrees and --tp-devices),
+         * the continuation, base-model and shared-expert roles of an
+         * ExpertOverlay plan (the canonical form of MoE simple TP and of
+         * compact tiers), and the domains named by pipeline stages. Routed
+         * expert tiers are deliberately excluded: they own no dense work.
+         */
+        static std::size_t denseOwnerParticipantCount(const OrchestrationConfig &config)
+        {
+            std::size_t widest = 1;
+            const auto widen = [&](std::size_t participants) { widest = std::max(widest, participants); };
+            for (const int degree : {config.tp_degree, config.tp_local_degree, config.tp_global_degree})
+                widen(static_cast<std::size_t>(std::max(degree, 1)));
+            widen(config.tp_devices.size());
+            if (const auto *plan = config.moe_routed_expert_plan.get(); plan && plan->usesExpertOverlayAuthority())
+                for (const auto &domain : plan->domains)
+                    if (domain.name == plan->continuation_domain || domain.name == plan->effectiveBaseModelDomain() ||
+                        domain.name == plan->shared_expert_domain)
+                        widen(domain.participants.size());
+            for (const auto &stage : config.pp_stage_definitions)
+                for (const auto &domain : config.domain_definitions)
+                    if (domain.name == stage.domain_name)
+                        widen(domain.devices.size());
+            return widest;
         }
 
         /**

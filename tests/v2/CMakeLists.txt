@@ -18153,7 +18153,8 @@ add_executable(v2_test_execution_plan_builder
     unit/execution/mpi_orchestration/Test__ExecutionPlanBuilder.cpp
     unit/planning/Test__ExecutionRankMembership.cpp
     unit/planning/Test__AutomaticOrchestrationCandidates.cpp
-    unit/planning/Test__ResolvedRankOrchestration.cpp)
+    unit/planning/Test__ResolvedRankOrchestration.cpp
+    unit/planning/Test__DeepSeekV4TopologyAdmission.cpp)
 target_link_libraries(v2_test_execution_plan_builder llaminar2_core GTest::gtest GTest::gtest_main)
 target_include_directories(v2_test_execution_plan_builder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_v2_test(V2_Unit_ExecutionPlanBuilder
@@ -18175,6 +18176,16 @@ add_v2_test(V2_Integration_GlobalStageTPValidationReplay
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MPI;MoE;Pipeline;TP;Replay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GlobalStageTPValidationReplay)
+
+# DeepSeek-V4 admits one dense owner: MoE TP canonicalization retired the
+# scalar selectors the original rule inspected, so --tp-devices, multi-device
+# continuation tiers, pipeline stages and automatic candidates all passed.
+add_v2_test(V2_Integration_DeepSeekV4DenseTopologyAdmission
+    COMMAND $<TARGET_FILE:v2_test_execution_plan_builder>
+        --gtest_filter=DeepSeekV4TopologyAdmission.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MoE;TP;PP;Planning;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DenseTopologyAdmission)
 
 # Rank ownership uses gathered NUMA identity while discovery remains host-wide.
 add_v2_test(V2_Integration_RankLocalGPUOwnership

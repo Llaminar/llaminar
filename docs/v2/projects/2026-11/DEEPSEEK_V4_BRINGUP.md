@@ -44,8 +44,17 @@ The messages below are the current source strings.
 - Prefix cache: `DeepSeek V4: prefix cache unimplemented ...; pass
   --no-prefix-cache`.
 - MTP/DSpark: `DeepSeek V4: MTP/DSpark speculative decoding unimplemented`.
-- Dense TP/PP: `DeepSeek V4: dense tensor/pipeline parallelism
-  unimplemented; place experts across devices with --expert-tier`.
+- Dense TP: `DeepSeek V4: dense tensor parallelism unimplemented; the
+  continuation domain must have exactly one participant (place routed experts
+  on other devices with --expert-tier)`. This covers every form of a
+  multi-participant dense owner, including `--tp-devices` and compact tiers
+  after their canonicalization into a single-domain ExpertOverlay.
+- PP: `DeepSeek V4: pipeline parallelism unimplemented; run every layer on one
+  continuation device (place routed experts on other devices with
+  --expert-tier)`, for authored, local and cross-rank pipelines.
+- Automatic planning proposes only single devices and ExpertOverlays with a
+  one-device continuation for DeepSeek-V4; expert tiers may be wider. See
+  [Dense TP admission and design](#dense-tp-admission-and-design-2026-12-02).
 - Image rows on multi-rank placements: `Multimodal prompt rows are not
   implemented for multi-rank placements`.
 - Activations are FP32 only, as for every model.
@@ -179,6 +188,40 @@ diagnostic and model parity panels.
   single-threaded and re-decodes keys per head; profile it before tuning.
 - **Historical B/C IDs.** IDs from runs before the clamp correction are not
   an oracle.
+
+## Dense TP admission and design (2026-12-02)
+
+### Admission defect (fixed)
+
+The original rule rejected only `tp_degree > 1 || pp_degree > 1`. A MoE
+request is canonicalized into a single-domain ExpertOverlay before
+`validateTPPPConfiguration`, and that installation retires the simple TP
+selectors (`tp_degree` becomes 1, the devices move into the overlay's
+continuation domain). Every multi-device DeepSeek-V4 form therefore passed
+admission and reached graph construction with a multi-participant
+continuation whose attention was silently replicated (the schema replicates
+every attention operand and the graph emits no attention collective), an
+execution mode that was never implemented or validated:
+
+- `--tp-devices` over CUDA devices or CPU NUMA endpoints;
+- a compact `--expert-tier` continuation with more than one participant;
+- authored local pipelines (`--pp-stage` without `--pp`) and cross-rank
+  pipelines, whose projected stage configs no longer carry the stage list;
+  these failed only late, in `DeepSeekV4GraphConfigBuilder`;
+- automatic planning, which proposed multi-device continuations and
+  pipeline splits for DeepSeek-V4 without consulting validation.
+
+`DeepSeekV4TopologySupport.h` owns the contract (one dense owner, no stage
+split; routed-expert tiers of any width) and both diagnostics.
+`TPPPValidator` measures the widest dense owner over the simple selectors,
+the overlay's continuation/base/shared roles and pipeline-stage domains;
+`validateResolvedGlobalStageTP` rejects a cross-rank stage split; automatic
+candidate construction never proposes a multi-participant DeepSeek-V4 dense
+pool or a pipeline. `V2_Integration_DeepSeekV4DenseTopologyAdmission`
+(preflight, device-free) runs the real parser, compiler and candidate search
+for each form, proves with a negative control that the original rule accepted
+the canonical configuration, and keeps the supported overlays (one
+continuation device plus GPU or multi-NUMA CPU expert tiers) admitted.
 
 ## Model summary
 
