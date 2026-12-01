@@ -1030,7 +1030,7 @@ __device__ __forceinline__ float generalGDNBlockContribution(
 
     std::int32_t w[8];
     const std::uint8_t* pay_src = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload) + linear * bytes;
-    decoder.template decode_groups<CB>(pay_src, w);
+    decoder.template decode_groups_vec<CB>(pay_src, w);
     const std::uint16_t iq1m_qh = Traits::is_iq1_m
         ? static_cast<std::uint16_t>(
               static_cast<std::uint16_t>(native_global_weight_read<std::uint8_t>(pay_src + 4u)) |
@@ -1130,6 +1130,77 @@ __device__ __forceinline__ float generalGDNBlockContribution(
     }
 }
 
+/** @brief 2-in-flight vectorized Q6_K K-partition loop (3x uint2 loads + carry-free 6-bit sign-bias, 0-ULP exact). */
+__device__ __forceinline__ float generalGDNPartitionLoopQ6K(
+    const PreAttnIQTablesLds* iq_tables_lds,
+    const PreAttnQ8Block48 __attribute__((opencl_local))* act_lds,
+    unsigned b_begin, unsigned b_end, unsigned n_cols, unsigned col)
+{
+    namespace numeric = llaminar2::device_fp32_contract;
+    using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+    const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload);
+    const auto* sc_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
+        static_cast<const std::uint16_t*>(iq_tables_lds->active_scales));
+    const auto* mn_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
+        static_cast<const std::uint16_t*>(iq_tables_lds->active_mins));
+    llaminar2::NativeEmbeddingIQTables empty_iq{};
+    llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
+
+    auto loadQ6K = [&](std::size_t elem, uint2& ql01, uint2& ql23, uint2& qh01,
+                       std::uint16_t& primary, std::uint16_t& secondary) {
+        const std::uint8_t* src = pay_base + elem * 24u;
+        ql01 = native_global_weight_read<uint2>(src);
+        ql23 = native_global_weight_read<uint2>(src + 8u);
+        qh01 = native_global_weight_read<uint2>(src + 16u);
+        primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
+        secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
+    };
+    auto consumeQ6K = [&](unsigned b, uint2 ql01, uint2 ql23, uint2 qh01,
+                          std::uint16_t primary, std::uint16_t secondary) -> float {
+        const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[b].qs);
+        const RawLdsInt4 a0 = a128[0];
+        const RawLdsInt4 a1 = a128[1];
+        const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+        const std::uint32_t qh_lo = qh01.x;
+        const std::uint32_t qh_hi = qh01.y;
+        std::int32_t dot_lo = 0, dot_hi = 0;
+#pragma unroll
+        for (unsigned g = 0u; g < 4u; ++g) {
+            const std::uint32_t raw = raws[g];
+            const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
+            const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
+            const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
+                ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
+            const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
+                ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+            const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
+            const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
+            dot_lo = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
+            dot_hi = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot_hi);
+        }
+        return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<8u>(
+            dot_lo, dot_hi, act_lds[b].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+    };
+
+    float result = 0.0f;
+    std::size_t elem = static_cast<std::size_t>(b_begin) * n_cols + col;
+    uint2 cur_ql01{}, cur_ql23{}, cur_qh01{};
+    std::uint16_t cur_p = 0u, cur_s = 0u;
+    loadQ6K(elem, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+#pragma unroll 1
+    for (unsigned b = b_begin; b + 1u < b_end; ++b) {
+        const std::size_t next_elem = elem + n_cols;
+        uint2 nxt_ql01{}, nxt_ql23{}, nxt_qh01{};
+        std::uint16_t nxt_p = 0u, nxt_s = 0u;
+        loadQ6K(next_elem, nxt_ql01, nxt_ql23, nxt_qh01, nxt_p, nxt_s);
+        result = numeric::add(result, consumeQ6K(b, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s));
+        cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh01 = nxt_qh01; cur_p = nxt_p; cur_s = nxt_s;
+        elem = next_elem;
+    }
+    result = numeric::add(result, consumeQ6K(b_end - 1u, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s));
+    return result;
+}
+
 /** @brief Per-codebook K-partition loop so LICM only hoists one codebook's constants at a time (0 VGPR spills). */
 template<std::uint8_t CB>
 __device__ __forceinline__ float generalGDNPartitionLoop(
@@ -1137,6 +1208,8 @@ __device__ __forceinline__ float generalGDNPartitionLoop(
     const PreAttnQ8Block48 __attribute__((opencl_local))* act_lds,
     unsigned b_begin, unsigned b_end, unsigned n_cols, unsigned col)
 {
+    if constexpr (CB == 8u)
+        return generalGDNPartitionLoopQ6K(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
     namespace numeric = llaminar2::device_fp32_contract;
     float result = 0.0f;
 #pragma unroll 1
@@ -1148,9 +1221,9 @@ __device__ __forceinline__ float generalGDNPartitionLoop(
     return result;
 }
 
-/** @brief Runtime-dispatched all-18-codebook 32-column projection tile for non-Q8_0 GDN weights. */
+/** @brief Runtime-dispatched all-19-codebook 64-column projection tile (all 64 wave lanes active). */
 template<bool InlineConv = false>
-__device__ __forceinline__ void completeGeneralProjectionTile32(
+__device__ __forceinline__ void completeGeneralProjectionTile64(
     const PreAttnIQTablesLds* iq_tables_lds,
     const PreAttnQ8Block48* activated, unsigned width, float* lds_partials)
 {
@@ -1171,7 +1244,7 @@ __device__ __forceinline__ void completeGeneralProjectionTile32(
         (const unsigned char __attribute__((opencl_local))*)activated);
 
     float result = 0.0f;
-    if (b_begin < b_end && lane < 32u && col < n_cols) {
+    if (b_begin < b_end && col < n_cols) {
         switch (cb) {
         case 0u:  result = generalGDNPartitionLoop<0u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
         case 4u:  result = generalGDNPartitionLoop<4u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
@@ -1204,14 +1277,13 @@ __device__ __forceinline__ void completeGeneralProjectionTile32(
         default: __builtin_trap();
         }
     }
-    if (lane < 32u)
-        lds_partials[part * 32u + lane] = result;
+    lds_partials[part * 64u + lane] = result;
     __syncthreads();
-    if (tid < 32u && (col_base + tid) < n_cols) {
+    if (tid < 64u && (col_base + tid) < n_cols) {
         float total = 0.0f;
 #pragma unroll
         for (unsigned p = 0u; p < parts; ++p)
-            total = numeric::add(total, lds_partials[p * 32u + tid]);
+            total = numeric::add(total, lds_partials[p * 64u + tid]);
         const unsigned column = col_base + tid;
         iq_tables_lds->active_output[column] = total;
         if constexpr (InlineConv) if (iq_tables_lds->active_is_qkv != 0u) {
@@ -1386,15 +1458,16 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                 }
             }
         } else {
-            const unsigned qkv_tiles32 = __builtin_amdgcn_readfirstlane((n_qkv + 31u) >> 5);
-            const unsigned z_tiles32 = __builtin_amdgcn_readfirstlane((n_z + 31u) >> 5);
-            const unsigned total_tiles32 = __builtin_amdgcn_readfirstlane(qkv_tiles32 + z_tiles32);
+            const unsigned qkv_tiles64 = __builtin_amdgcn_readfirstlane((n_qkv + 63u) >> 6);
+            const unsigned z_tiles64 = __builtin_amdgcn_readfirstlane((n_z + 63u) >> 6);
+            const unsigned total_tiles64 = __builtin_amdgcn_readfirstlane(qkv_tiles64 + z_tiles64);
+            const bool parallel_half = FusedHalf && (half.heads > 0u) && (total_tiles64 < __builtin_amdgcn_readfirstlane(gridDim.x));
 #pragma unroll 1
             for (unsigned tile = __builtin_amdgcn_readfirstlane(blockIdx.x);
-                 tile < total_tiles32;
+                 tile < total_tiles64;
                  tile += __builtin_amdgcn_readfirstlane(gridDim.x)) {
                 if (threadIdx.x == 0u) {
-                    const bool is_qkv = tile < qkv_tiles32;
+                    const bool is_qkv = tile < qkv_tiles64;
                     const ProbeProjection& p = is_qkv ? qkv : z;
                     shared_iq.active_payload = p.weights.payload;
                     shared_iq.active_scales = p.weights.scales;
@@ -1403,32 +1476,50 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     shared_iq.active_output = p.output;
                     shared_iq.active_n = static_cast<unsigned>(p.weights.n);
                     shared_iq.active_cb = static_cast<unsigned>(p.weights.codebook_id);
-                    shared_iq.active_col_base = (is_qkv ? tile : (tile - qkv_tiles32)) << 5;
+                    shared_iq.active_col_base = (is_qkv ? tile : (tile - qkv_tiles64)) << 6;
                     shared_iq.active_is_qkv = is_qkv ? 1u : 0u;
                 }
                 __syncthreads();
-                completeGeneralProjectionTile32<FullGDN>(
+                completeGeneralProjectionTile64<FullGDN>(
                     &shared_iq, shared.activation, E, tile_lds);
                 __syncthreads();
             }
             if constexpr (FusedHalf) {
-                __syncthreads();
                 const auto* mixed_fp16_lds = reinterpret_cast<const std::uint16_t*>(
                     dynamic_storage + prefix_bytes - half_lds_bytes);
                 const unsigned half_tasks = __builtin_amdgcn_readfirstlane(2u * half.heads);
-                const unsigned tail_shift = __builtin_amdgcn_readfirstlane(total_tiles32 % gridDim.x);
-                const unsigned shifted_bid = __builtin_amdgcn_readfirstlane((blockIdx.x + gridDim.x - tail_shift) % gridDim.x);
-                const unsigned tail_ctas = __builtin_amdgcn_readfirstlane((tail_shift > 0u) ? (gridDim.x - tail_shift) : gridDim.x);
-                if (shifted_bid < tail_ctas) {
-                    const unsigned h_begin = __builtin_amdgcn_readfirstlane(shifted_bid * half_tasks / tail_ctas);
-                    const unsigned h_end = __builtin_amdgcn_readfirstlane((shifted_bid + 1u) * half_tasks / tail_ctas);
+                if (parallel_half) {
+                    const unsigned bid0 = __builtin_amdgcn_readfirstlane(blockIdx.x);
+                    if (bid0 >= total_tiles64) {
+                        const unsigned h_ctas = __builtin_amdgcn_readfirstlane(gridDim.x) - total_tiles64;
+                        const unsigned h_rank = bid0 - total_tiles64;
+                        const unsigned h_begin = (h_rank * half_tasks) / h_ctas;
+                        const unsigned h_end = ((h_rank + 1u) * half_tasks) / h_ctas;
 #pragma unroll 1
-                    for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
-                        const bool beta = h >= half.heads;
-                        const unsigned row = beta ? (h - half.heads) : h;
-                        const auto* matrix = beta ? half.beta : half.alpha;
-                        auto* output = beta ? half.raw_beta : half.raw_alpha;
-                        completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                        for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
+                            const bool beta = h >= half.heads;
+                            const unsigned row = beta ? (h - half.heads) : h;
+                            const auto* matrix = beta ? half.beta : half.alpha;
+                            auto* output = beta ? half.raw_beta : half.raw_alpha;
+                            completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                        }
+                    }
+                } else {
+                    __syncthreads();
+                    const unsigned tail_shift = __builtin_amdgcn_readfirstlane(total_tiles64 % gridDim.x);
+                    const unsigned shifted_bid = __builtin_amdgcn_readfirstlane((blockIdx.x + gridDim.x - tail_shift) % gridDim.x);
+                    const unsigned tail_ctas = __builtin_amdgcn_readfirstlane((tail_shift > 0u) ? (gridDim.x - tail_shift) : gridDim.x);
+                    if (shifted_bid < tail_ctas) {
+                        const unsigned h_begin = __builtin_amdgcn_readfirstlane(shifted_bid * half_tasks / tail_ctas);
+                        const unsigned h_end = __builtin_amdgcn_readfirstlane((shifted_bid + 1u) * half_tasks / tail_ctas);
+#pragma unroll 1
+                        for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
+                            const bool beta = h >= half.heads;
+                            const unsigned row = beta ? (h - half.heads) : h;
+                            const auto* matrix = beta ? half.beta : half.alpha;
+                            auto* output = beta ? half.raw_beta : half.raw_alpha;
+                            completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
+                        }
                     }
                 }
             }
@@ -1446,9 +1537,12 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned ssm_n = static_cast<unsigned>(full.ssm_out.weights.n);
         const unsigned ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
         const unsigned ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
-        const unsigned min_ssm_lds_bytes = GeneralCodebooks
-            ? (512u * sizeof(float))
-            : (((v_blocks + 16u) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
+        const bool ssm_is_q8 = !GeneralCodebooks ||
+            __builtin_amdgcn_readfirstlane(full.ssm_out.weights.codebook_id == 19u &&
+                                           !full.ssm_out.weights.mins && !full.ssm_out.weights.emins);
+        const unsigned min_ssm_lds_bytes = ssm_is_q8
+            ? (((v_blocks + 16u) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u)
+            : (1024u * sizeof(float));
         DeferredGDNStateFlush deferred_state{};
         const bool authored_q8 = executeFullGDNRecurrenceAndNorm(
             full, z, half, gdn_out_q8_global, head_done, shared, dynamic_storage, prefix_bytes,
@@ -1465,15 +1559,15 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 
         float* ssm_lds = reinterpret_cast<float*>(dynamic_storage);
         const unsigned ssm_lds_floats = (deferred_state.active ? deferred_state.lds_offset_bytes : prefix_bytes) >> 2;
-        if constexpr (!GeneralCodebooks) {
+        if (ssm_is_q8) {
             completeProjectionBlkStrideX2<false>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
                 ssm_lds, ssm_lds_floats);
         } else {
-            const unsigned ssm_tiles32 = __builtin_amdgcn_readfirstlane((ssm_n + 31u) >> 5);
+            const unsigned ssm_tiles64 = __builtin_amdgcn_readfirstlane((ssm_n + 63u) >> 6);
 #pragma unroll 1
             for (unsigned tile = __builtin_amdgcn_readfirstlane(blockIdx.x);
-                 tile < ssm_tiles32;
+                 tile < ssm_tiles64;
                  tile += __builtin_amdgcn_readfirstlane(gridDim.x)) {
                 if (threadIdx.x == 0u) {
                     shared_iq.active_payload = full.ssm_out.weights.payload;
@@ -1483,11 +1577,11 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     shared_iq.active_output = full.ssm_out.output;
                     shared_iq.active_n = ssm_n;
                     shared_iq.active_cb = static_cast<unsigned>(full.ssm_out.weights.codebook_id);
-                    shared_iq.active_col_base = tile << 5;
+                    shared_iq.active_col_base = tile << 6;
                     shared_iq.active_is_qkv = 0u;
                 }
                 __syncthreads();
-                completeGeneralProjectionTile32<false>(
+                completeGeneralProjectionTile64<false>(
                     &shared_iq, shared.out_q8, value_dim, ssm_lds);
                 __syncthreads();
             }
