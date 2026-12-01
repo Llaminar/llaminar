@@ -902,10 +902,25 @@ These are all the exchanges between host and device:
 | Scheduler ticket (HIP) | device → host | A fixed-size authenticated name of one retained complete transaction. The host submits exactly that. |
 | Tier I/O | through `TransferEngine` | Storage commands and identity-bound completions. Not a way to read model state. |
 
-This extends the ordinary boundary in `AGENTS.md` (one result per request) to
-one result per window plus three kinds of ingress. The extension has to be
-written into `AGENTS.md`, the architecture instruction and the source
-sanitizers before GPU serving is installed (open).
+These exchanges are within the host-boundary rule of `AGENTS.md` as it
+stands. The rule keeps decisions on the device after admission and names "one
+small terminal result" as the ordinary boundary, with initial and final I/O
+and the HIP ticket as exceptions.
+
+- Admission is a request's initial I/O.
+- Develop already runs streaming on GPU in windows of 16 tokens. Each window
+  is a complete captured step, admitted by the host with a token budget, and
+  returns its own result. A non-streaming request on develop runs its whole
+  budget in one step; here it runs in windows too.
+- Cancellation is the one exchange the rule does not name. It sends nothing
+  back to the host and reads no device state.
+- All exchanges happen between captured steps, never during one.
+
+One clarifying sentence goes into `AGENTS.md` and the architecture instruction
+together with the GPU serving code: a result is per output window, and
+admission, cancellation and window grants are host inputs between steps. A
+source check for the closed list of exchanges lands in the same change;
+develop has none for the host boundary.
 
 ### 10.2 Captured execution
 
@@ -1133,9 +1148,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Serving boundary on GPU (§10.1).** The old plan records an adoption on
-  2026-11-19, but no primary record is in the tree and `AGENTS.md` is
-  unchanged. It needs the operator's confirmation and its text.
 - **Decode-written pages as a prefix (§7.2).** Reusing the KV a request wrote
   while generating gives multi-turn conversations a hit on the previous
   answer. It is exact only if decode and prefill produce the same bytes at

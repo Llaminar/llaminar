@@ -254,8 +254,9 @@ selected.
   table, binding, prefix flow) without it.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   `fp32`, `fp16`, `q8_1`, `tq4` and `tq`; captured serving with output
-  windows; the serving boundary written into `AGENTS.md`, the architecture
-  instruction and the source sanitizers (design §17, serving boundary on GPU).
+  windows; the clarifying sentence on the host boundary in `AGENTS.md` and
+  the architecture instruction, and a source check for the closed list of
+  exchanges (design §10.1).
 - **5.2** Tiers under a GPU: GPU memory → RAM → disk through
   `TransferEngine`, and suspension.
 - **5.3** Hybrid, MTP and MoE on GPU.
