@@ -436,6 +436,10 @@ public:
         }
         inv.router_weights.n = decl_.router.num_experts;
         inv.router_weights.k = H;
+        // hc_mixed_out is internal to this lowered megakernel region; store as L2-cached packed FP16
+        // for FP16 router GEMM (2.62 MB fits MI50 8 MB L2 and is 0-ULP exact to v_dot2_f32_f16!).
+        inv.hc_mixed_internal_fp16 =
+            (inv.router_weights.encoding == prefill_hc_ffn::WeightEncoding::FP16) && ((H % 32) == 0);
         inv.routing_indices_out = static_cast<float *>(decl_.router.output_indices->gpu_data_ptr());
         inv.routing_weights_out = static_cast<float *>(decl_.router.output_weights->gpu_data_ptr());
 
@@ -543,6 +547,7 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
             mix(static_cast<std::uint64_t>(admission_->invocation.router_weights.encoding));
+            mix(static_cast<std::uint64_t>(admission_->invocation.hc_mixed_internal_fp16));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.router_weights.quantised.payload));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.router_weights.quantised.scales));
             mix(workspace_id_);

@@ -254,13 +254,10 @@ namespace
     {
         struct
         {
-            alignas(16) float4 sV0[640];   // 10,240 B (row 0 in LDS; row 1 in 12 VGPRs -> 2x less LDS traffic!)
-            union
-            {
-                struct { float sums0[kThreads]; float sums1[kThreads]; }; // 2,048 B (parallel Wave0+Wave1 0-ULP reduction!)
-                float inj[8][8];           // 256 B (combined 2-row injection reduction, disjoint from sums)
-            };
-        } norm; // 12,288 B (<< 21,504 B; exact 3 CTAs/CU on gfx906!)
+            float sums0[kThreads];         // 1,024 B (parallel Wave0+Wave1 0-ULP reduction!)
+            float sums1[kThreads];         // 1,024 B
+            float inj[8][8];               //   256 B (disjoint from sums -> zero union barrier!)
+        } norm; // 2,304 B (<< 21,504 B; both rows stay in 24 VGPRs -> ZERO sV LDS traffic!)
         struct
         {
             struct {
@@ -1362,6 +1359,7 @@ namespace
     // Phase 1: Fused HC_Write (optional) + BranchRMSNorm + SingleQ8(norm) + Injection
     //   Zero LDS bounce for post/norm; register-cached float4 + float4 w_inj!
     // =========================================================================
+    template <bool ShortChunk, bool SkipNormStore>
     __device__ __forceinline__ void phase1HCWriteNormQ8Inj(
         const PrefillGDNInvocation &inv,
         PrefillGDNShared &smem,
@@ -1374,7 +1372,7 @@ namespace
     {
         using f32x4 = float __attribute__((ext_vector_type(4)));
         const unsigned lane = static_cast<unsigned>(freshTid());
-        const int H = inv.hidden;
+        const int H = __builtin_amdgcn_readfirstlane(inv.hidden);
         const unsigned uH = static_cast<unsigned>(H);
         const unsigned vh = uH >> 2;
         const std::size_t k4 = static_cast<std::size_t>(4u) * uH;
@@ -1382,7 +1380,7 @@ namespace
         const bool do_inj_fp32 = (inv.injection.encoding == WeightEncoding::FP32 && inv.injection_out != nullptr);
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.injection.floating_weights) : nullptr;
         const int total_tasks = live_rows * 4;
-        const bool fast_2row = (H <= 2560 && (H % 64) == 0 && live_rows >= 2);
+        const bool fast_2row = (H <= 3072 && (H % 64) == 0 && live_rows >= 2);
         const bool fast_reg = (H <= 3072 && (H % 64) == 0);
 
         if (fast_2row)
@@ -1390,93 +1388,91 @@ namespace
             const int row_pairs = (live_rows + 1) >> 1;
             const int pair_tasks = row_pairs * 4;
             const auto *w_inj4 = reinterpret_cast<const float4 *>(w_inj);
-            const bool use_nt_res = (live_rows > 128);
+            constexpr bool kUseNtRes = !ShortChunk;
             #pragma unroll 1
             for (int ptask = static_cast<int>(blockIdx.x); ptask < pair_tasks; ptask += static_cast<int>(gridDim.x))
             {
                 const unsigned branch = static_cast<unsigned>(ptask & 3);
                 const int r0 = (ptask >> 2) * 2;
-                const int r1 = r0 + 1;
-                const bool has_r1 = (r1 < live_rows);
+                const bool has_r1 = (r0 + 1 < live_rows);
                 const int t0 = r0 * 4 + static_cast<int>(branch);
-                const int t1 = r1 * 4 + static_cast<int>(branch);
                 const std::size_t b0 = static_cast<std::size_t>(t0) * uH;
-                const std::size_t b1 = static_cast<std::size_t>(t1) * uH;
-                const float g0 = inv.has_previous_write
-                    ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]) : 0.0f;
-                const float g1 = (has_r1 && inv.has_previous_write)
-                    ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t1]) : 0.0f;
-                const float *res_src = inv.has_previous_write ? inv.prev_write_residual : inv.trunk_out;
-                const auto *res0 = reinterpret_cast<const float4 *>(res_src + b0);
-                const auto *res1 = reinterpret_cast<const float4 *>(res_src + b1);
-                const auto *blk0 = inv.has_previous_write
-                    ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(r0) * uH) : nullptr;
-                const auto *blk1 = (has_r1 && inv.has_previous_write)
-                    ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(r1) * uH) : nullptr;
-                auto *out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
-                auto *out1 = reinterpret_cast<f32x4 *>(inv.trunk_out + b1);
 
-                float4 c1[3];
+                float4 c0[3], c1[3];
                 float p0 = 0.0f, p1 = 0.0f;
-                #pragma unroll
-                for (unsigned k = 0u; k < 3u; ++k)
                 {
-                    const unsigned i = lane + k * kThreads;
-                    if (i < vh)
+                    const float g0 = inv.has_previous_write
+                        ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]) : 0.0f;
+                    const float g1 = (has_r1 && inv.has_previous_write)
+                        ? qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0 + 4]) : 0.0f;
+                    const auto *res0 = reinterpret_cast<const float4 *>(
+                        (inv.has_previous_write ? inv.prev_write_residual : inv.trunk_out) + b0);
+                    const auto *res1 = res0 + vh4;
+                    const auto *blk0 = inv.has_previous_write
+                        ? reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(r0) * uH) : nullptr;
+                    const auto *blk1 = blk0 ? (blk0 + vh) : nullptr;
+                    auto *out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
+                    auto *out1 = out0 + vh4;
+                    #pragma unroll
+                    for (unsigned k = 0u; k < 3u; ++k)
                     {
-                        float4 v0;
-                        if (use_nt_res)
+                        const unsigned koff = k * kThreads;
+                        if (lane + koff < vh)
                         {
-                            const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(&res0[i]));
-                            v0 = make_float4(rv[0], rv[1], rv[2], rv[3]);
-                        }
-                        else
-                        {
-                            v0 = res0[i];
-                        }
-                        if (inv.has_previous_write)
-                        {
-                            const float4 bv = blk0[i];
-                            v0 = make_float4(
-                                qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
-                                qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
-                                qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
-                                qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
-                            __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, &out0[i]);
-                        }
-                        smem.norm.sV0[i] = v0;
-                        p0 = fmaf(v0.x, v0.x, p0);
-                        p0 = fmaf(v0.y, v0.y, p0);
-                        p0 = fmaf(v0.z, v0.z, p0);
-                        p0 = fmaf(v0.w, v0.w, p0);
-
-                        if (has_r1)
-                        {
-                            float4 v1;
-                            if (use_nt_res)
+                            float4 v0;
+                            if constexpr (kUseNtRes)
                             {
-                                const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(&res1[i]));
-                                v1 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                                const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(res0 + koff) + lane);
+                                v0 = make_float4(rv[0], rv[1], rv[2], rv[3]);
                             }
                             else
                             {
-                                v1 = res1[i];
+                                v0 = (res0 + koff)[lane];
                             }
                             if (inv.has_previous_write)
                             {
-                                const float4 bv = blk1[i];
-                                v1 = make_float4(
-                                    qwen4exp::branch_norm_native::residualValue(v1.x, g1, bv.x),
-                                    qwen4exp::branch_norm_native::residualValue(v1.y, g1, bv.y),
-                                    qwen4exp::branch_norm_native::residualValue(v1.z, g1, bv.z),
-                                    qwen4exp::branch_norm_native::residualValue(v1.w, g1, bv.w));
-                                __builtin_nontemporal_store(f32x4{v1.x, v1.y, v1.z, v1.w}, &out1[i]);
+                                const float4 bv = (blk0 + koff)[lane];
+                                v0 = make_float4(
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
+                                __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, (out0 + koff) + lane);
                             }
-                            c1[k] = v1;
-                            p1 = fmaf(v1.x, v1.x, p1);
-                            p1 = fmaf(v1.y, v1.y, p1);
-                            p1 = fmaf(v1.z, v1.z, p1);
-                            p1 = fmaf(v1.w, v1.w, p1);
+                            c0[k] = v0;
+                            p0 = fmaf(v0.x, v0.x, p0);
+                            p0 = fmaf(v0.y, v0.y, p0);
+                            p0 = fmaf(v0.z, v0.z, p0);
+                            p0 = fmaf(v0.w, v0.w, p0);
+
+                            if (has_r1)
+                            {
+                                float4 v1;
+                                if constexpr (kUseNtRes)
+                                {
+                                    const f32x4 rv = __builtin_nontemporal_load(reinterpret_cast<const f32x4 *>(res1 + koff) + lane);
+                                    v1 = make_float4(rv[0], rv[1], rv[2], rv[3]);
+                                }
+                                else
+                                {
+                                    v1 = (res1 + koff)[lane];
+                                }
+                                if (inv.has_previous_write)
+                                {
+                                    const float4 bv = (blk1 + koff)[lane];
+                                    v1 = make_float4(
+                                        qwen4exp::branch_norm_native::residualValue(v1.x, g1, bv.x),
+                                        qwen4exp::branch_norm_native::residualValue(v1.y, g1, bv.y),
+                                        qwen4exp::branch_norm_native::residualValue(v1.z, g1, bv.z),
+                                        qwen4exp::branch_norm_native::residualValue(v1.w, g1, bv.w));
+                                    __builtin_nontemporal_store(f32x4{v1.x, v1.y, v1.z, v1.w}, (out1 + koff) + lane);
+                                }
+                                c1[k] = v1;
+                                p1 = fmaf(v1.x, v1.x, p1);
+                                p1 = fmaf(v1.y, v1.y, p1);
+                                p1 = fmaf(v1.z, v1.z, p1);
+                                p1 = fmaf(v1.w, v1.w, p1);
+                            }
                         }
                     }
                 }
@@ -1535,83 +1531,88 @@ namespace
                 if (lane == 0u)
                 {
                     inv_rms_out[t0] = ir0;
-                    if (has_r1) inv_rms_out[t1] = ir1;
+                    if (has_r1) inv_rms_out[t0 + 4] = ir1;
                 }
 
-                const auto *gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
-                auto *norm0 = reinterpret_cast<f32x4 *>(inv.normalized_out + b0);
-                auto *norm1 = reinterpret_cast<f32x4 *>(inv.normalized_out + b1);
-                auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
-                auto *code1 = reinterpret_cast<std::uint32_t *>(norm_q8 + b1);
-                float *sc0 = norm_scales + b0 / 32u;
-                float *sc1 = norm_scales + b1 / 32u;
-                const std::size_t wv_off = static_cast<std::size_t>(branch) * vh;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-
-                #pragma unroll
-                for (unsigned k = 0u; k < 3u; ++k)
                 {
-                    const unsigned i = lane + k * kThreads;
-                    if (i < vh)
-                    {
-                        const float4 g = gain4[i];
-                        const float4 q0 = smem.norm.sV0[i];
-                        const float4 n0 = make_float4(
-                            qwen4exp::branch_norm_native::normalizedElement(q0.x, ir0, g.x),
-                            qwen4exp::branch_norm_native::normalizedElement(q0.y, ir0, g.y),
-                            qwen4exp::branch_norm_native::normalizedElement(q0.z, ir0, g.z),
-                            qwen4exp::branch_norm_native::normalizedElement(q0.w, ir0, g.w));
-                        if (!skip_norm_fp32_store)
-                            __builtin_nontemporal_store(f32x4{n0.x, n0.y, n0.z, n0.w}, &norm0[i]);
-                        quantizeFloat4Group8(n0, code0, sc0, i, i >> 3);
+                    const auto *gain4 = reinterpret_cast<const float4 *>(inv.norm_gain + static_cast<std::size_t>(branch) * uH);
+                    auto *code0 = reinterpret_cast<std::uint32_t *>(norm_q8 + b0);
+                    auto *code1 = code0 + vh4;
+                    float *sc0 = norm_scales + (b0 >> 5);
+                    float *sc1 = sc0 + (vh4 >> 3);
+                    const auto *w_b = w_inj4 + static_cast<std::size_t>(branch) * vh;
 
-                        float4 n1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        if (has_r1)
+                    #pragma unroll
+                    for (unsigned k = 0u; k < 3u; ++k)
+                    {
+                        const unsigned koff = k * kThreads;
+                        if (lane + koff < vh)
                         {
-                            const float4 q1 = c1[k];
-                            n1 = make_float4(
-                                qwen4exp::branch_norm_native::normalizedElement(q1.x, ir1, g.x),
-                                qwen4exp::branch_norm_native::normalizedElement(q1.y, ir1, g.y),
-                                qwen4exp::branch_norm_native::normalizedElement(q1.z, ir1, g.z),
-                                qwen4exp::branch_norm_native::normalizedElement(q1.w, ir1, g.w));
-                            if (!skip_norm_fp32_store)
-                                __builtin_nontemporal_store(f32x4{n1.x, n1.y, n1.z, n1.w}, &norm1[i]);
-                            quantizeFloat4Group8(n1, code1, sc1, i, i >> 3);
-                        }
-                        if (do_inj_fp32)
-                        {
-                            const float4 w0 = w_inj4[0u * vh4 + wv_off + i];
-                            const float4 w1 = w_inj4[1u * vh4 + wv_off + i];
-                            const float4 w2 = w_inj4[2u * vh4 + wv_off + i];
-                            const float4 w3 = w_inj4[3u * vh4 + wv_off + i];
-                            a0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, a0))));
-                            a1 = fmaf(n0.x, w1.x, fmaf(n0.y, w1.y, fmaf(n0.z, w1.z, fmaf(n0.w, w1.w, a1))));
-                            a2 = fmaf(n0.x, w2.x, fmaf(n0.y, w2.y, fmaf(n0.z, w2.z, fmaf(n0.w, w2.w, a2))));
-                            a3 = fmaf(n0.x, w3.x, fmaf(n0.y, w3.y, fmaf(n0.z, w3.z, fmaf(n0.w, w3.w, a3))));
+                            const float4 g = (gain4 + koff)[lane];
+                            const float4 q0 = c0[k];
+                            const float4 n0 = make_float4(
+                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir0, g.x),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir0, g.y),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir0, g.z),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir0, g.w));
+                            if constexpr (!SkipNormStore)
+                            {
+                                if (!skip_norm_fp32_store)
+                                    __builtin_nontemporal_store(f32x4{n0.x, n0.y, n0.z, n0.w},
+                                        (reinterpret_cast<f32x4 *>(inv.normalized_out + b0) + koff) + lane);
+                            }
+                            quantizeFloat4Group8(n0, code0 + koff, sc0 + (koff >> 3), lane, lane >> 3);
+
+                            float4 n1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                             if (has_r1)
                             {
-                                d0 = fmaf(n1.x, w0.x, fmaf(n1.y, w0.y, fmaf(n1.z, w0.z, fmaf(n1.w, w0.w, d0))));
-                                d1 = fmaf(n1.x, w1.x, fmaf(n1.y, w1.y, fmaf(n1.z, w1.z, fmaf(n1.w, w1.w, d1))));
-                                d2 = fmaf(n1.x, w2.x, fmaf(n1.y, w2.y, fmaf(n1.z, w2.z, fmaf(n1.w, w2.w, d2))));
-                                d3 = fmaf(n1.x, w3.x, fmaf(n1.y, w3.y, fmaf(n1.z, w3.z, fmaf(n1.w, w3.w, d3))));
+                                const float4 q1 = c1[k];
+                                n1 = make_float4(
+                                    qwen4exp::branch_norm_native::normalizedElement(q1.x, ir1, g.x),
+                                    qwen4exp::branch_norm_native::normalizedElement(q1.y, ir1, g.y),
+                                    qwen4exp::branch_norm_native::normalizedElement(q1.z, ir1, g.z),
+                                    qwen4exp::branch_norm_native::normalizedElement(q1.w, ir1, g.w));
+                                if constexpr (!SkipNormStore)
+                                {
+                                    if (!skip_norm_fp32_store)
+                                        __builtin_nontemporal_store(f32x4{n1.x, n1.y, n1.z, n1.w},
+                                            (reinterpret_cast<f32x4 *>(inv.normalized_out + b0) + vh4 + koff) + lane);
+                                }
+                                quantizeFloat4Group8(n1, code1 + koff, sc1 + (koff >> 3), lane, lane >> 3);
+                            }
+                            if (do_inj_fp32)
+                            {
+                                const auto *wk = w_b + koff;
+                                const float4 w0 = (wk + 0u * vh4)[lane];
+                                const float4 w1 = (wk + 1u * vh4)[lane];
+                                const float4 w2 = (wk + 2u * vh4)[lane];
+                                const float4 w3 = (wk + 3u * vh4)[lane];
+                                a0 = fmaf(n0.x, w0.x, fmaf(n0.y, w0.y, fmaf(n0.z, w0.z, fmaf(n0.w, w0.w, a0))));
+                                a1 = fmaf(n0.x, w1.x, fmaf(n0.y, w1.y, fmaf(n0.z, w1.z, fmaf(n0.w, w1.w, a1))));
+                                a2 = fmaf(n0.x, w2.x, fmaf(n0.y, w2.y, fmaf(n0.z, w2.z, fmaf(n0.w, w2.w, a2))));
+                                a3 = fmaf(n0.x, w3.x, fmaf(n0.y, w3.y, fmaf(n0.z, w3.z, fmaf(n0.w, w3.w, a3))));
+                                if (has_r1)
+                                {
+                                    d0 = fmaf(n1.x, w0.x, fmaf(n1.y, w0.y, fmaf(n1.z, w0.z, fmaf(n1.w, w0.w, d0))));
+                                    d1 = fmaf(n1.x, w1.x, fmaf(n1.y, w1.y, fmaf(n1.z, w1.z, fmaf(n1.w, w1.w, d1))));
+                                    d2 = fmaf(n1.x, w2.x, fmaf(n1.y, w2.y, fmaf(n1.z, w2.z, fmaf(n1.w, w2.w, d2))));
+                                    d3 = fmaf(n1.x, w3.x, fmaf(n1.y, w3.y, fmaf(n1.z, w3.z, fmaf(n1.w, w3.w, d3))));
+                                }
                             }
                         }
                     }
                 }
                 if (do_inj_fp32)
                 {
-                    const unsigned sg = lane >> 5;
+                    const unsigned elane = static_cast<unsigned>(freshTid());
+                    const unsigned sg = elane >> 5;
                     auto redSg = [&](float v, int j) __attribute__((always_inline)) {
                         v += shflXor32(v, 16); v += shflXor32(v, 8);
                         v += shflXor32(v, 4);  v += shflXor32(v, 2); v += shflXor32(v, 1);
-                        if ((lane & 31u) == 0u) smem.norm.inj[j][sg] = v;
+                        if ((elane & 31u) == 0u) smem.norm.inj[j][sg] = v;
                     };
-#if defined(__GFX9__)
-                    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-                    __syncthreads();
-#endif
                     redSg(a0, 0); redSg(a1, 1); redSg(a2, 2); redSg(a3, 3);
                     if (has_r1) { redSg(d0, 4); redSg(d1, 5); redSg(d2, 6); redSg(d3, 7); }
 #if defined(__GFX9__)
@@ -1619,19 +1620,13 @@ namespace
 #else
                     __syncthreads();
 #endif
-                    if (lane < 4u)
+                    if (elane < (has_r1 ? 8u : 4u))
                     {
                         float t = 0.0f;
                         #pragma unroll
-                        for (int s = 0; s < 8; ++s) t += smem.norm.inj[lane][s];
-                        inj_partials[static_cast<std::size_t>(t0) * 4u + lane] = t;
-                    }
-                    else if (lane < 8u && has_r1)
-                    {
-                        float t = 0.0f;
-                        #pragma unroll
-                        for (int s = 0; s < 8; ++s) t += smem.norm.inj[lane][s];
-                        inj_partials[static_cast<std::size_t>(t1) * 4u + (lane - 4u)] = t;
+                        for (int s = 0; s < 8; ++s) t += smem.norm.inj[elane][s];
+                        const int dst_t = (elane < 4u) ? t0 : (t0 + 4);
+                        inj_partials[static_cast<std::size_t>(dst_t) * 4u + (elane & 3u)] = t;
                     }
 #if defined(__GFX9__)
                     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -3803,7 +3798,7 @@ namespace
         const bool need_norm_fp32 = !use_fused_p3 ||
             (GeneralCodebooks && inv.injection.encoding != WeightEncoding::Absent &&
              inv.injection.encoding != WeightEncoding::FP32 && inv.injection_out != nullptr);
-        phase1HCWriteNormQ8Inj(inv, smem, live_rows,
+        phase1HCWriteNormQ8Inj<ShortChunk, !GeneralCodebooks>(inv, smem, live_rows,
             reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
             reinterpret_cast<float *>(sp(kOffNormScales)),
             inj_partials, inv_rms_buf, !need_norm_fp32);

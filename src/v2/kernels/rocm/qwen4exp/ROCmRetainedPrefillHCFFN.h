@@ -71,6 +71,8 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         float ffn_eps = 1e-6f;
         bool norm_topk_prob = true;
         bool ffn_norm_subtract_one = false;
+        ///< Internal optimization: pack hc_mixed_out as L2-cached FP16 when router_weights is FP16 and no external stage reads hc_mixed_out.
+        bool hc_mixed_internal_fp16 = false;
 
         // Phase 1: Optional HC attention write + HC FFN BranchRMSNorm + HC FFN injection export
         bool has_previous_write = false;
