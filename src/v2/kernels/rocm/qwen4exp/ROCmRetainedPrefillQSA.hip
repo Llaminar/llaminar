@@ -1237,6 +1237,52 @@ namespace
         }
     }
 
+    /** @brief Promote a wave-uniform 64-bit device pointer into SGPRs via split 32-bit readfirstlane. */
+    template <typename T>
+    __device__ __forceinline__ const T *readfirstlanePtr(const T *p) noexcept
+    {
+        const std::uint64_t raw = reinterpret_cast<std::uintptr_t>(p);
+        const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(raw)));
+        const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(raw >> 32)));
+        return reinterpret_cast<const T *>((static_cast<std::uint64_t>(hi) << 32) | static_cast<std::uint64_t>(lo));
+    }
+
+    /** @brief Explicit addrspace(1) + 32-bit byte-offset loads enabling GFX9/GFX11 saddr addressing. */
+    __device__ __forceinline__ uint4 loadSAddrU4(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        const u32x4 v = *reinterpret_cast<const u32x4 __attribute__((address_space(1))) *>(p + off);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *reinterpret_cast<const uint4 *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    }
+
+    __device__ __forceinline__ std::uint32_t loadSAddrU32(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return *reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(p + off);
+#else
+        return *reinterpret_cast<const std::uint32_t *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    }
+
+    __device__ __forceinline__ std::uint16_t loadSAddrU16(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return *reinterpret_cast<const std::uint16_t __attribute__((address_space(1))) *>(p + off);
+#else
+        return *reinterpret_cast<const std::uint16_t *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    }
+
     // =========================================================================
     // Reusable Fast Double-Buffered 64x64 Q8_0 GEMM (optional Wq Q/gate split!)
     // =========================================================================
@@ -1289,9 +1335,12 @@ namespace
                     const unsigned gm = rowBase + static_cast<unsigned>(idx64);
                     if ((kFull || gb < kEnd) && (mFull || gm < uM))
                     {
-                        const std::size_t ab = static_cast<std::size_t>(gm * kBlocks + gb);
-                        const uint4 *ptr = reinterpret_cast<const uint4 *>(a_q8 + ab * 32u);
-                        d0 = ptr[0]; d1 = ptr[1]; sc_raw = __float_as_uint(a_scales[ab]);
+                        const std::uint32_t ab = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(kBlocks) + static_cast<std::uint32_t>(gb);
+                        const std::uint32_t aoff = ab * 32u;
+                        const auto *ap = readfirstlanePtr(a_q8);
+                        d0 = loadSAddrU4(ap, aoff);
+                        d1 = loadSAddrU4(ap, aoff + 16u);
+                        sc_raw = loadSAddrU32(readfirstlanePtr(a_scales), ab * 4u);
                     }
                     else
                     {
@@ -1307,9 +1356,12 @@ namespace
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
                     if ((kFull || gb < kEnd) && (nFull || gn < nCols))
                     {
-                        const std::size_t wb = static_cast<std::size_t>(gb * nCols + gn);
-                        const uint4 *ptr = reinterpret_cast<const uint4 *>(W.payload + wb * 32u);
-                        d0 = ptr[0]; d1 = ptr[1]; sc_raw = static_cast<const uint16_t *>(W.scales)[wb];
+                        const std::uint32_t wb = static_cast<std::uint32_t>(gb) * static_cast<std::uint32_t>(nCols) + static_cast<std::uint32_t>(gn);
+                        const std::uint32_t woff = wb * 32u;
+                        const auto *wp = readfirstlanePtr(W.payload);
+                        d0 = loadSAddrU4(wp, woff);
+                        d1 = loadSAddrU4(wp, woff + 16u);
+                        sc_raw = loadSAddrU16(readfirstlanePtr(W.scales), wb * 2u);
                     }
                     else
                     {
@@ -1517,9 +1569,12 @@ namespace
                     const unsigned gm = rowBase + static_cast<unsigned>(idx32);
                     if ((kFull || gb < b1) && (mFull || gm < uM))
                     {
-                        const unsigned lin = gm * bpr + static_cast<unsigned>(gb);
-                        const uint4 *p = reinterpret_cast<const uint4 *>(a_q8 + static_cast<std::size_t>(lin) * 32u);
-                        v0 = p[0]; v1 = p[1]; sc = __float_as_uint(a_scales[lin]);
+                        const std::uint32_t lin = static_cast<std::uint32_t>(gm) * static_cast<std::uint32_t>(bpr) + static_cast<std::uint32_t>(gb);
+                        const std::uint32_t aoff = lin * 32u;
+                        const auto *ap = readfirstlanePtr(a_q8);
+                        v0 = loadSAddrU4(ap, aoff);
+                        v1 = loadSAddrU4(ap, aoff + 16u);
+                        sc = loadSAddrU32(readfirstlanePtr(a_scales), lin * 4u);
                     }
                     else
                     {
@@ -1535,9 +1590,12 @@ namespace
                     const unsigned gn = colBase + static_cast<unsigned>(idx64);
                     if ((kFull || gb < b1) && (nFull || gn < nCols))
                     {
-                        const unsigned lin = static_cast<unsigned>(gb) * nCols + gn;
-                        const uint4 *p = reinterpret_cast<const uint4 *>(W.payload + static_cast<std::size_t>(lin) * 32u);
-                        v0 = p[0]; v1 = p[1]; sc = static_cast<const uint16_t *>(W.scales)[lin];
+                        const std::uint32_t lin = static_cast<std::uint32_t>(gb) * static_cast<std::uint32_t>(nCols) + static_cast<std::uint32_t>(gn);
+                        const std::uint32_t woff = lin * 32u;
+                        const auto *wp = readfirstlanePtr(W.payload);
+                        v0 = loadSAddrU4(wp, woff);
+                        v1 = loadSAddrU4(wp, woff + 16u);
+                        sc = loadSAddrU16(readfirstlanePtr(W.scales), lin * 2u);
                     }
                     else
                     {
@@ -1911,11 +1969,13 @@ namespace
                     else if (t < 192)
                     {
                         const int lw = t - 64, br = lw >> 5, ni = lw & 31;
-                        const std::size_t wb = static_cast<std::size_t>(blk) * nCols +
-                            (static_cast<std::size_t>(br) * uH + colBaseH + static_cast<unsigned>(ni));
-                        const uint4 *ptr = reinterpret_cast<const uint4 *>(inv.hc_up.quantised.payload + wb * 32u);
-                        d0 = ptr[0]; d1 = ptr[1];
-                        sc_raw = static_cast<const uint16_t *>(inv.hc_up.quantised.scales)[wb];
+                        const std::uint32_t wb = static_cast<std::uint32_t>(blk) * static_cast<std::uint32_t>(nCols) +
+                            (static_cast<std::uint32_t>(br) * static_cast<std::uint32_t>(uH) + static_cast<std::uint32_t>(colBaseH) + static_cast<std::uint32_t>(ni));
+                        const std::uint32_t woff = wb * 32u;
+                        const auto *wp = readfirstlanePtr(inv.hc_up.quantised.payload);
+                        d0 = loadSAddrU4(wp, woff);
+                        d1 = loadSAddrU4(wp, woff + 16u);
+                        sc_raw = loadSAddrU16(readfirstlanePtr(inv.hc_up.quantised.scales), wb * 2u);
                     }
                 };
                 auto stage = [&](int buf) __attribute__((always_inline)) {
@@ -2105,10 +2165,13 @@ namespace
                     else if (t < 192)
                     {
                         const int lw = t - 64, bi = lw >> 6, ni = lw & 63;
-                        const std::size_t wb = static_cast<std::size_t>(blk) * nCols + ((bi ? cb1 : cb0) + static_cast<unsigned>(ni));
-                        const uint4 *ptr = reinterpret_cast<const uint4 *>(inv.hc_up.quantised.payload + wb * 32u);
-                        d0 = ptr[0]; d1 = ptr[1];
-                        sc_raw = static_cast<const uint16_t *>(inv.hc_up.quantised.scales)[wb];
+                        const std::uint32_t wb = static_cast<std::uint32_t>(blk) * static_cast<std::uint32_t>(nCols) +
+                            static_cast<std::uint32_t>((bi ? cb1 : cb0) + static_cast<unsigned>(ni));
+                        const std::uint32_t woff = wb * 32u;
+                        const auto *wp = readfirstlanePtr(inv.hc_up.quantised.payload);
+                        d0 = loadSAddrU4(wp, woff);
+                        d1 = loadSAddrU4(wp, woff + 16u);
+                        sc_raw = loadSAddrU16(readfirstlanePtr(inv.hc_up.quantised.scales), wb * 2u);
                     }
                 };
                 auto stage = [&](int buf) __attribute__((always_inline)) {
@@ -2165,7 +2228,7 @@ namespace
                         const int localRow2 = ctid >> 4;
                         const int localCol4 = ctid & 15;
                         int d0p[2][4]{}, d0r[2][4]{}, d1p[2][4]{}, d1r[2][4]{};
-                        #pragma unroll 4
+                        #pragma unroll 2
                         for (int word = 0; word < Words; ++word)
                         {
                             const int4 prv = smem.hc_up.sPR[cur][word][localRow2];
@@ -2234,40 +2297,30 @@ namespace
                             using f32x4 = float __attribute__((ext_vector_type(4)));
                             float4 acc = (bp_br == 0u) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : smem.hc_up.sMix[r][etid];
                             const std::size_t bt0 = static_cast<std::size_t>(gr) * 4u + bp_br;
-                            float4 tv0;
+                            float4 tv0, tv1;
                             if (uLive > 128u)
                             {
                                 const f32x4 raw0 = __builtin_nontemporal_load(
                                     reinterpret_cast<const f32x4 *>(inv.trunk_out + bt0 * uH + gc_h));
-                                tv0 = make_float4(raw0[0], raw0[1], raw0[2], raw0[3]);
-                            }
-                            else
-                            {
-                                tv0 = *reinterpret_cast<const float4 *>(inv.trunk_out + bt0 * uH + gc_h);
-                            }
-                            const float ir0 = inv_rms_buf[bt0];
-                            acc.x = qwen4exp::branch_norm_native::appendReadBranch(acc.x, sum0[r][0], qwen4exp::branch_norm_native::normalizedElement(tv0.x, ir0, gv0.x));
-                            acc.y = qwen4exp::branch_norm_native::appendReadBranch(acc.y, sum0[r][1], qwen4exp::branch_norm_native::normalizedElement(tv0.y, ir0, gv0.y));
-                            acc.z = qwen4exp::branch_norm_native::appendReadBranch(acc.z, sum0[r][2], qwen4exp::branch_norm_native::normalizedElement(tv0.z, ir0, gv0.z));
-                            acc.w = qwen4exp::branch_norm_native::appendReadBranch(acc.w, sum0[r][3], qwen4exp::branch_norm_native::normalizedElement(tv0.w, ir0, gv0.w));
-
-                            const std::size_t bt1 = bt0 + 1u;
-                            float4 tv1;
-                            if (uLive > 128u)
-                            {
                                 const f32x4 raw1 = __builtin_nontemporal_load(
-                                    reinterpret_cast<const f32x4 *>(inv.trunk_out + bt1 * uH + gc_h));
+                                    reinterpret_cast<const f32x4 *>(inv.trunk_out + (bt0 + 1u) * uH + gc_h));
+                                tv0 = make_float4(raw0[0], raw0[1], raw0[2], raw0[3]);
                                 tv1 = make_float4(raw1[0], raw1[1], raw1[2], raw1[3]);
                             }
                             else
                             {
-                                tv1 = *reinterpret_cast<const float4 *>(inv.trunk_out + bt1 * uH + gc_h);
+                                tv0 = *reinterpret_cast<const float4 *>(inv.trunk_out + bt0 * uH + gc_h);
+                                tv1 = *reinterpret_cast<const float4 *>(inv.trunk_out + (bt0 + 1u) * uH + gc_h);
                             }
-                            const float ir1 = inv_rms_buf[bt1];
-                            acc.x = qwen4exp::branch_norm_native::appendReadBranch(acc.x, sum1[r][0], qwen4exp::branch_norm_native::normalizedElement(tv1.x, ir1, gv1.x));
-                            acc.y = qwen4exp::branch_norm_native::appendReadBranch(acc.y, sum1[r][1], qwen4exp::branch_norm_native::normalizedElement(tv1.y, ir1, gv1.y));
-                            acc.z = qwen4exp::branch_norm_native::appendReadBranch(acc.z, sum1[r][2], qwen4exp::branch_norm_native::normalizedElement(tv1.z, ir1, gv1.z));
-                            acc.w = qwen4exp::branch_norm_native::appendReadBranch(acc.w, sum1[r][3], qwen4exp::branch_norm_native::normalizedElement(tv1.w, ir1, gv1.w));
+                            const float2 ir01 = *reinterpret_cast<const float2 *>(inv_rms_buf + bt0);
+                            acc.x = qwen4exp::branch_norm_native::appendReadBranch(acc.x, sum0[r][0], qwen4exp::branch_norm_native::normalizedElement(tv0.x, ir01.x, gv0.x));
+                            acc.y = qwen4exp::branch_norm_native::appendReadBranch(acc.y, sum0[r][1], qwen4exp::branch_norm_native::normalizedElement(tv0.y, ir01.x, gv0.y));
+                            acc.z = qwen4exp::branch_norm_native::appendReadBranch(acc.z, sum0[r][2], qwen4exp::branch_norm_native::normalizedElement(tv0.z, ir01.x, gv0.z));
+                            acc.w = qwen4exp::branch_norm_native::appendReadBranch(acc.w, sum0[r][3], qwen4exp::branch_norm_native::normalizedElement(tv0.w, ir01.x, gv0.w));
+                            acc.x = qwen4exp::branch_norm_native::appendReadBranch(acc.x, sum1[r][0], qwen4exp::branch_norm_native::normalizedElement(tv1.x, ir01.y, gv1.x));
+                            acc.y = qwen4exp::branch_norm_native::appendReadBranch(acc.y, sum1[r][1], qwen4exp::branch_norm_native::normalizedElement(tv1.y, ir01.y, gv1.y));
+                            acc.z = qwen4exp::branch_norm_native::appendReadBranch(acc.z, sum1[r][2], qwen4exp::branch_norm_native::normalizedElement(tv1.z, ir01.y, gv1.z));
+                            acc.w = qwen4exp::branch_norm_native::appendReadBranch(acc.w, sum1[r][3], qwen4exp::branch_norm_native::normalizedElement(tv1.w, ir01.y, gv1.w));
 
                             if (bp_br == 0u)
                             {
@@ -3314,6 +3367,14 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
 
     const int n_q_gate = invocation.local_q_heads * 2 * kHeadDim;
     const int n_kv = invocation.local_kv_heads * kHeadDim;
+    const auto fitsU32 = [](std::size_t a, std::size_t b) noexcept {
+        return a <= (static_cast<std::size_t>(0xFFFFFFFFu) / (b ? b : 1u));
+    };
+    if (!fitsU32(static_cast<std::size_t>(invocation.row_capacity), 4u * static_cast<std::size_t>(H)) ||
+        !fitsU32(4u * static_cast<std::size_t>(H), static_cast<std::size_t>(R)) ||
+        !fitsU32(static_cast<std::size_t>(n_q_gate), static_cast<std::size_t>(H)) ||
+        !fitsU32(static_cast<std::size_t>(n_kv), static_cast<std::size_t>(H)))
+        return hipErrorInvalidValue;
     if (!isSupportedQuantised(invocation.hc_down, R, 4 * H) ||
         !isSupportedQuantised(invocation.hc_up, 4 * H, R) ||
         !isSupportedQuantised(invocation.wq, n_q_gate, H) ||
@@ -3410,7 +3471,9 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
 
     const PostScratchLayout L = computePostScratchLayout(
         invocation.row_capacity, invocation.hidden, invocation.feature_dim);
-    if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu)
+    if (invocation.scratch_bytes < L.total_bytes || L.total_bytes > 0xFFFFFFFFu ||
+        static_cast<std::size_t>(invocation.hidden) >
+            (static_cast<std::size_t>(0xFFFFFFFFu) / static_cast<std::size_t>(invocation.feature_dim)))
         return hipErrorInvalidValue;
 
     PrefillQSAPostInvocation bound = invocation;
