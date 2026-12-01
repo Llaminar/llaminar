@@ -78,6 +78,7 @@ Target for every row: the new system, and the other paths deleted (design
 | `--paged-kv-retention-ceiling` | Installed; takes `none`, `off`, `0`, `1`, `2` | Removed; client TTLs are not capped |
 | Nine `--prefix-cache*` flags | Unchanged from develop. Ignored on case 1, because the runner switches the old prefix cache off there. | Stay; the pool reads them |
 | `--prefix-cache-storage` values | `disabled`, `ram`, `device`, `tiered`; default `tiered`; `device` disables the cache with a log line | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
+| `--prefix-cache-terminal-state` values | `off`, `auto`, `always`; default `auto`; `auto` and `always` behave the same | `on`, `off`; default `on` |
 | Page and chunk size | Code defaults 8 and 64. No flag or YAML key; present only in the saved plan document. | Typed and configurable; exposure is open |
 
 Until the default becomes `device` at cutover (step 8), the default stays
@@ -140,6 +141,8 @@ and 7 follow 4 and 5. Step 8 is last before 9.
   help, tests and README text, and the "all three or none" validator rule. No
   aliases. Besides the N running requests the server holds 32 that wait or
   are still being delivered, and answers 503 beyond that (design §3).
+- `--prefix-cache-terminal-state` takes `on` and `off`; `auto` and `always`
+  are refused with a pointer to the new values.
 - The interim rule of §3.
 
 Done when the flags at head equal design §13 except for the default, every

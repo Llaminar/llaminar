@@ -540,9 +540,10 @@ domain.
 - A new request builds its own sampler state, seed, penalties and depth
   learner. It adopts KV and the checkpoint it needs, never another request's
   sampled state. Resuming the same request is a different operation (§8.6).
-- With `--prefix-cache-terminal-state`, an entry can carry the logits (and
-  with MTP the hidden state) of its last token, so a full hit needs no forward
-  pass before the first sample.
+- With `--prefix-cache-terminal-state on` (the default), an entry carries the
+  logits (and with MTP the hidden state) of its last token, so a prompt that
+  is cached in full needs no forward pass before the first sample. `off` saves
+  that storage, one logits row per cached prompt end.
 
 Whether pages written during decode may back a later request's prefix is open.
 
@@ -997,7 +998,7 @@ tests change in the same commit as the code.
 | `--prefix-cache-disk-budget-mb` | megabytes | 32768 | Decided (§4.2) |
 | `--prefix-cache-disk-dir` | path | `$HOME/.llaminar/kvcache` | Unchanged |
 | `--prefix-cache-block-size` | tokens | 64 | Kept; its meaning on the pool is open |
-| `--prefix-cache-terminal-state` | `off`, `auto`, `always` | `auto` | Kept; `auto` and `always` do the same today (open) |
+| `--prefix-cache-terminal-state` | `on`, `off` | `on` | Decided. `auto` and `always` are refused with a pointer to the new values. |
 | `--prefix-cache-moe-policy` | `disabled`, `placement-fingerprint`, `invalidate-on-rebalance` | `placement-fingerprint` | Unchanged |
 
 Removed, with their YAML keys and without aliases: `--paged-kv-pool-mode`,
@@ -1107,8 +1108,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Terminal state (§13).** `--prefix-cache-terminal-state`. Recommended: on
-  and off, or give `auto` a meaning.
 - **Page, chunk and block size (§5.1).** Recommended:
   `--prefix-cache-block-size` is the granularity at which a hit can end and
   equals the prefill chunk; the page size is a code-owned default that
