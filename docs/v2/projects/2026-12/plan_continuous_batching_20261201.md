@@ -35,7 +35,7 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
   redesigned: 11 of 14 tests passed and the three failures were the only
   end-to-end test of the pool, the only end-to-end test of suspension, and one
   ring-path prefix test. [run]
-- 13 new flags are installed. Nine are decided to go and are being removed
+- 13 new flags are installed. Ten are decided to go and are being removed
   (§3). [source], [reported]
 - The canonical test launcher cannot start on the PCAI host (§8), so complete
   Unit and preflight results need another host. [run], [reported]
@@ -74,7 +74,7 @@ Target for every row: the new system, and the other paths deleted (design
 | `--paged-kv-pool-mode`, `-pool-cap-mb`, `-pool-cap-bytes` | Installed | Removed |
 | `--paged-kv-host-tier`, `-host-cap-mb` | Installed; refused on CPU unless `off` | Removed |
 | `--paged-kv-disk`, `-disk-cap-mb`, `-disk-dir`, `-disk-journal` | Installed | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size |
-| `--paged-kv-retention-ceiling` | Installed; takes `none`, `off`, `0`, `1`, `2` | Open |
+| `--paged-kv-retention-ceiling` | Installed; takes `none`, `off`, `0`, `1`, `2` | Removed; client TTLs are not capped |
 | Nine `--prefix-cache*` flags | Unchanged from develop. Ignored on case 1, because the runner switches the old prefix cache off there. | Stay; the pool reads them |
 | `--prefix-cache-storage` values | `disabled`, `ram`, `device`, `tiered`; default `tiered`; `device` disables the cache with a log line | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
 | Page and chunk size | Code defaults 8 and 64. No flag or YAML key; present only in the saved plan document. | Typed and configurable; exposure is open |
@@ -128,8 +128,8 @@ and 7 follow 4 and 5. Step 8 is last before 9.
 
 ### Step 1: decided flag surface
 
-- Remove the nine `--paged-kv-*` flags of §3 with their YAML keys, help, tests
-  and README text. No aliases.
+- Remove all ten `--paged-kv-*` flags of §3 with their YAML keys, help, tests
+  and README text, and the ceiling check in the HTTP handler. No aliases.
 - The pool reads the prefix-cache budgets, directory, storage value and
   on/off switch with the meanings of design §4.2 and §4.3.
 - `--prefix-cache-storage` takes `device`, `ram`, `disk`, `tiered`. `disabled`
@@ -325,7 +325,7 @@ Added by this PR as a transition:
 | Ring-backed session rows (`request_kv_slots` in 12 files, `restoreServingRowPrefix` and its siblings) | Cases 2, 3 | 3 and 4 |
 | Choosing between pool and ring (`PackedCPUServingSelection.h`) and the branches that follow it in `DeviceGraphOrchestrator.cpp`, `QwenGraphBase.cpp`, `AttentionComputeStage.cpp`, `OrchestrationRunner.cpp` | Case 1 against the rest | 8 |
 | 33 virtuals added to `IInferenceRunner` and `IOrchestrationRunner`, only one of them pure, so that old implementers compile unchanged | Old implementers | 8 |
-| `PagedKVTierConfig` and the nine `--paged-kv-*` flags of §3 | Parser, planner | 1 |
+| `PagedKVTierConfig` and the ten `--paged-kv-*` flags of §3 | Parser, planner, HTTP handler | 1 |
 
 Added by this PR and used by no production code:
 

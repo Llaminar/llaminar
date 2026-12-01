@@ -580,8 +580,8 @@ long. It is not an expiry.
 - Not read: `prompt_cache_breakpoint` and `prompt_cache_options.mode`, which
   say where a cache point ends and are later work, and Anthropic-style
   `cache_control` markers, which are not part of the OpenAI API.
-- An operator cap on what a client may ask for, where a request above the cap
-  is refused, exists in the code. Whether it stays is open.
+- The server does not limit the TTL a client may ask for. A TTL costs no
+  capacity; it only orders idle prefixes.
 - The engine reports reuse in `usage.prompt_tokens_details.cached_tokens`.
 - Writing a prefix without sampling (a prewarm) is offered only through an API
   that defines it. Chat Completions does not. A prewarm is an ordinary request
@@ -991,15 +991,15 @@ tests change in the same commit as the code.
 | `--prefix-cache-block-size` | tokens | 64 | Kept; its meaning on the pool is open |
 | `--prefix-cache-terminal-state` | `off`, `auto`, `always` | `auto` | Kept; `auto` and `always` do the same today (open) |
 | `--prefix-cache-moe-policy` | `disabled`, `placement-fingerprint`, `invalidate-on-rebalance` | `placement-fingerprint` | Unchanged |
-| `--paged-kv-retention-ceiling` | a limit on client TTLs | none | Open: keep, rename or drop |
 
 Removed, with their YAML keys and without aliases: `--paged-kv-pool-mode`,
 `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`,
 `--paged-kv-host-cap-mb`, `--paged-kv-disk`, `--paged-kv-disk-cap-mb`,
-`--paged-kv-disk-dir`, `--paged-kv-disk-journal`. The budgets in §4.2 bound
-the pool, `--prefix-cache-storage` names the tiers, the pool uses the
-prefix-cache disk directory and budget, and the engine derives the size of the
-disk index.
+`--paged-kv-disk-dir`, `--paged-kv-disk-journal`,
+`--paged-kv-retention-ceiling`. No `--paged-kv-*` flag remains. The budgets in
+§4.2 bound the pool, `--prefix-cache-storage` names the tiers, the pool uses
+the prefix-cache disk directory and budget, the engine derives the size of the
+disk index, and client TTLs are not capped (§7.3).
 
 ## 14. What the system reports
 
@@ -1097,9 +1097,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Client TTL cap (§7.3, §13).** `--paged-kv-retention-ceiling`: keep,
-  rename or drop. If kept, it should sit with the other `--prefix-cache-*`
-  flags and take a TTL, not a rank.
 - **Response leases (§3).** `--serving-response-leases`. Recommended:
   optional, default S + Q.
 - **Terminal state (§13).** `--prefix-cache-terminal-state`. Recommended: on
