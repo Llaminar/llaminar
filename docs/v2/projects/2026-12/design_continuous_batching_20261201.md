@@ -1069,12 +1069,14 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-1. **Retention classes (§7.3).** The code has three classes. A request that
-   sends no value ranks above an explicit `in_memory`, and requests without a
-   `prompt_cache_key` cannot hit each other's prefixes. Recommended: no value
-   and `in_memory` are the same class, and requests without a key share one
-   namespace per trust domain. The code counts lifetimes in operations, not
-   in time. Recommended: wall-clock time, so that `24h` means 24 hours.
+1. **Retention classes (§7.3).** Three points.
+   - The code has three classes, and a request that sends no value ranks
+     above an explicit `in_memory`. Recommended: one class for both.
+   - In the code a prefix is reused only between requests with the same
+     `prompt_cache_key`; requests without a key reuse each other's.
+     Recommended: the key never blocks reuse inside a trust domain.
+   - The code counts lifetimes in cache operations, not in time.
+     Recommended: wall-clock time, so that `24h` means 24 hours.
 2. **`--paged-kv-retention-ceiling` (§13).** Keep, rename or drop. If kept, it
    should sit with the other `--prefix-cache-*` flags and take class names,
    not ranks.
