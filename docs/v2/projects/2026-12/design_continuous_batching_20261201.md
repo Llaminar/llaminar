@@ -624,9 +624,10 @@ Only 0.9 of A moves to disk because that is the RAM deficit.
 An entry is "used" when a request successfully attaches it, not when it is
 looked up. The use is bound to the exact content and copy, applied in order,
 and applied before the next eviction decision. A hit that copies nothing still
-refreshes the entry and renews its TTL (§7.3). Duplicate reports are harmless and a late report cannot
-refresh a different entry under the same key. Until a use is recorded, the
-entry is held against eviction; afterwards ordinary ranking applies. Nothing
+refreshes the entry and renews its TTL (§7.3). Duplicate reports are harmless
+and a late report cannot refresh a different entry under the same key. Until a
+use is recorded, the entry is held against eviction; afterwards ordinary
+ranking applies. Nothing
 is pinned permanently.
 
 ### 7.6 The disk store
