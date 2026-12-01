@@ -92,6 +92,37 @@ namespace llaminar2
     bool rocmPeerPushResidentCapacity(std::size_t &capacity);
 
     /**
+     * @brief Exact ROCm peer-push launch grid size for a given admitted layout and element count.
+     *
+     * Small allreduces (<= 16,384 elements, <= 64 participants) spread across
+     * single-wave 64-thread CTAs (256 elements/block) whenever the admitted
+     * layout holds enough flag lanes, exploiting multi-CU PCIe write parallelism;
+     * larger payloads use the 256-thread (1024 elements/block) grid.
+     */
+    inline constexpr std::size_t rocmPeerPushWave64Threads = 64u;
+    inline constexpr std::size_t rocmPeerPushWave64ElementsPerBlock = 4u * rocmPeerPushWave64Threads;
+    inline constexpr std::size_t rocmPeerPushWave64MaxElements = 16384u;
+
+    [[nodiscard]] constexpr bool rocmPeerPushUsesWave64(
+        const PeerPushLayout &layout, std::size_t elements) noexcept
+    {
+        if (!elements || elements > rocmPeerPushWave64MaxElements ||
+            layout.participants < 2 || layout.participants > 64)
+            return false;
+        const std::size_t w64_blocks = (elements - 1u) / rocmPeerPushWave64ElementsPerBlock + 1u;
+        return w64_blocks <= layout.blocks;
+    }
+
+    [[nodiscard]] constexpr std::size_t rocmPeerPushBlocksFor(
+        const PeerPushLayout &layout, std::size_t elements) noexcept
+    {
+        if (!elements) return 0u;
+        if (rocmPeerPushUsesWave64(layout, elements))
+            return (elements - 1u) / rocmPeerPushWave64ElementsPerBlock + 1u;
+        return PeerPushLayout::blocksFor(elements);
+    }
+
+    /**
      * @brief Enqueue one lossless FP32 direct-push collective on its exact stream.
      * @param binding Prepared original participant and storage identities.
      * @param input Local FP32 contribution; may alias output exactly.
@@ -170,6 +201,30 @@ namespace llaminar2
      * @return Whether arguments and the launch were accepted.
      */
     bool launchROCmPeerPushFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one bit-exact FP32 direct-push allgather on its exact stream.
+     *
+     * Uses single-pass direct push when `rows * columns <= bank_elements` and
+     * 2-slot streaming direct push for larger payloads (e.g. grouped verifier
+     * vocabulary allgather). Preserves exact bit patterns (including raw/NaN bits),
+     * keeps rank-major capacity bank stride `rows * columns`, writes only the
+     * `[0, live * columns)` prefix per rank, and leaves inactive tails untouched.
+     *
+     * @param binding Prepared original participant and storage identities.
+     * @param input Disjoint local FP32 shard (`rows * columns` floats).
+     * @param output Disjoint rank-major FP32 destination (`participants * rows * columns` floats).
+     * @param live_rows Ordered device-owned equal row count, or null for fully active rows.
+     * @param rows Exact retained transaction row capacity.
+     * @param columns FP32 values per row.
+     * @param payload_bytes Optional device-only receipt of useful outgoing bytes (`(P-1) * live * columns * 4`).
+     * @param metadata_bytes Optional device-only receipt of readiness writes.
+     * @param stream Exact non-default producer/consumer stream.
+     * @return Whether arguments and the launch were accepted; no alternative path on failure.
+     */
+    bool launchROCmPeerPushAllGatherFP32(const PeerPushBinding &binding, const float *input, float *output,
         const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 

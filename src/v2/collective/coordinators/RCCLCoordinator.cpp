@@ -2454,6 +2454,12 @@ namespace llaminar2
             reduction == CollectiveOp::ALLREDUCE_SUM &&
             useNativeRankOrderedPush(true, rows.rows().capacity(), rows.elementsPerRow()))
         {
+            if (payload_bytes && rows.payloadReceipt() && payload_bytes != rows.payloadReceipt())
+            {
+                last_error_ = "RCCL live-row peer-push allreduce has conflicting payload receipt pointers";
+                return false;
+            }
+            unsigned long long *effective_receipt = rows.payloadReceipt() ? rows.payloadReceipt() : payload_bytes;
             const bool accepted = launchROCmPeerPushFP32(
                 rank_ordered_attachment_->storage.at(participant)->binding(),
                 static_cast<const float *>(send),
@@ -2461,12 +2467,46 @@ namespace llaminar2
                 rows.rows().countOwner(),
                 rows.rows().capacity(),
                 rows.elementsPerRow(),
-                payload_bytes,
+                effective_receipt,
                 nullptr,
                 stream);
             if (!accepted)
             {
                 last_error_ = "ROCm peer-push native-rows allreduce enqueue failed";
+                return false;
+            }
+            collective_performed_.store(true);
+            return true;
+        }
+        if (operation == NativeRowCollective::AllGather &&
+            rank_ordered_state_ == RankOrderedPreparationState::Ready &&
+            rank_ordered_attachment_ &&
+            dtype == CollectiveDataType::FLOAT32)
+        {
+            if (payload_bytes && rows.payloadReceipt() && payload_bytes != rows.payloadReceipt())
+            {
+                last_error_ = "RCCL live-row peer-push allgather has conflicting payload receipt pointers";
+                return false;
+            }
+            unsigned long long *effective_receipt = rows.payloadReceipt() ? rows.payloadReceipt() : payload_bytes;
+            if (!rows.rows().countOwner() && effective_receipt)
+            {
+                last_error_ = "RCCL live-row peer-push allgather forbids payload receipt without device count owner";
+                return false;
+            }
+            const bool accepted = launchROCmPeerPushAllGatherFP32(
+                rank_ordered_attachment_->storage.at(participant)->binding(),
+                static_cast<const float *>(send),
+                static_cast<float *>(receive),
+                rows.rows().countOwner(),
+                rows.rows().capacity(),
+                rows.elementsPerRow(),
+                effective_receipt,
+                nullptr,
+                stream);
+            if (!accepted)
+            {
+                last_error_ = "ROCm peer-push native-rows allgather enqueue failed";
                 return false;
             }
             collective_performed_.store(true);
