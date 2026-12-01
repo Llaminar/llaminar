@@ -17,6 +17,11 @@
  * repetition/presence/frequency penalties. That restriction applies only to
  * v1. Full-vocabulary recording retains the observations needed for penalties
  * and unrestricted nucleus sampling; native DRY execution needs separate proof.
+ *
+ * Prefill chunk: v3 (top-K) and v3-full recordings state the session's
+ * prefill chunk in their geometry record and it is required there. The legacy
+ * v1 and v2-full formats predate that field; they were recorded with the
+ * former fixed 64-token chunk and must not carry it.
  */
 #pragma once
 
@@ -156,8 +161,8 @@ namespace llaminar2::test
         void write(const std::string &path) const
         {
             std::ofstream out(path);
-            out << (coverage == LogitCoverage::FullVocabulary ? "llaminar-serving-trace v2-full\n"
-                                                             : "llaminar-serving-trace v1\n");
+            out << (coverage == LogitCoverage::FullVocabulary ? "llaminar-serving-trace v3-full\n"
+                                                             : "llaminar-serving-trace v3\n");
             out << "geometry " << context << ' ' << vocab << ' ' << capacity << ' ' << chunk << '\n';
             for (const auto &c : commands)
             {
@@ -299,9 +304,21 @@ namespace llaminar2::test
             ServingStepTrace trace;
             std::string line;
             std::getline(in, line);
-            if (line == "llaminar-serving-trace v2-full")
+            // Legacy formats were all recorded with the former fixed
+            // 64-token prefill chunk; current formats state their chunk.
+            bool legacy_chunk = false;
+            if (line == "llaminar-serving-trace v3-full")
                 trace.coverage = LogitCoverage::FullVocabulary;
-            else if (line != "llaminar-serving-trace v1")
+            else if (line == "llaminar-serving-trace v3")
+                trace.coverage = LogitCoverage::TopK;
+            else if (line == "llaminar-serving-trace v2-full")
+            {
+                trace.coverage = LogitCoverage::FullVocabulary;
+                legacy_chunk = true;
+            }
+            else if (line == "llaminar-serving-trace v1")
+                legacy_chunk = true;
+            else
                 throw std::runtime_error("unsupported serving trace header: " + line);
             std::size_t laws = 0;
             bool needs_law = false;
@@ -335,19 +352,16 @@ namespace llaminar2::test
                     if (geometry_seen)
                         throw std::runtime_error("duplicate serving trace geometry");
                     s >> trace.context >> trace.vocab >> trace.capacity;
-                    // Recordings made before the chunk was part of the
-                    // geometry ran with the former fixed 64-token chunk. A
-                    // present chunk must be a whole integer token.
-                    trace.chunk = 64;
-                    std::string token;
-                    if (!(s >> token))
-                        s.clear(); // The optional field is absent, not incomplete.
+                    if (legacy_chunk)
+                        trace.chunk = 64; // Any further field is rejected as trailing below.
                     else
                     {
-                        char *end = nullptr;
-                        const long chunk = std::strtol(token.c_str(), &end, 10);
-                        if (end != token.c_str() + token.size())
-                            throw std::runtime_error("trailing serving trace fields: geometry");
+                        // Parse wide and range-check before narrowing, so an
+                        // overflowing chunk can never wrap to a valid int.
+                        long long chunk = 0;
+                        s >> chunk;
+                        if (s.fail() || chunk <= 0 || chunk > std::numeric_limits<int>::max())
+                            throw std::runtime_error("invalid serving trace prefill chunk");
                         trace.chunk = static_cast<int>(chunk);
                     }
                     if (trace.context <= 0 || trace.vocab <= 0 || trace.capacity <= 0 || trace.chunk <= 0)

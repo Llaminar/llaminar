@@ -22706,15 +22706,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
                 profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
             const auto &prefix = plan_.runtime.prefix_cache;
-            PagedKVTierLimits limits;
-            try
-            {
-                limits = resolvePackedCPUServingLimits(prefix);
-            }
-            catch (const std::invalid_argument &refused)
-            {
-                return setError(refused.what());
-            }
+            auto limits = resolvePackedCPUServingLimits(prefix);
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
@@ -22725,6 +22717,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             });
             if (!selection.ok())
                 return setError(selection.refusal);
+            // The zero-budget refusal belongs to the pool only; ring routes
+            // keep develop's handling of small RAM budgets.
+            if (const std::string refusal = packedCPUServingRamBudgetRefusal(prefix);
+                selection.packed() && !refusal.empty())
+                return setError(refusal);
             const auto serving_geometry = servingGeometry();
             if (std::string geometry_error;
                 selection.packed() && !serving_geometry.aligned(&geometry_error))

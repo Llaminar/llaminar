@@ -30,7 +30,6 @@
 #include "execution/config/RuntimeConfig.h"
 
 #include <cctype>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -150,11 +149,6 @@ namespace llaminar2
      */
     inline PagedKVTierLimits resolvePackedCPUServingLimits(const PrefixCacheRuntimeConfig &prefix)
     {
-        // Zero is never "unlimited": an authored RAM budget is an exact upper
-        // limit, and the default is a finite starting point.
-        if (prefix.ram_budget_bytes == 0)
-            throw std::invalid_argument(
-                "--prefix-cache-ram-budget-mb must be positive: the RAM budget is a finite upper limit");
         PagedKVTierLimits limits;
         limits.pool_cap_bytes = prefix.ram_budget_bytes;
         limits.pool_cap_exact = prefix.ram_budget_authored;
@@ -164,5 +158,21 @@ namespace llaminar2
             limits.disk_dir = prefix.disk_dir;
         }
         return limits;
+    }
+
+    /**
+     * @brief Refusal for a RAM budget the packed pool cannot honour, or empty.
+     *
+     * Applies only after the packed route is selected: the pool reads zero as
+     * "no cap", so zero is refused rather than admitting all remaining memory.
+     * Ring routes keep their own handling of small budgets and are not
+     * affected.
+     */
+    inline std::string packedCPUServingRamBudgetRefusal(const PrefixCacheRuntimeConfig &prefix)
+    {
+        if (prefix.ram_budget_bytes == 0)
+            return "--prefix-cache-ram-budget-mb must be positive: the RAM budget is a finite upper limit "
+                   "on the packed CPU KV pool";
+        return {};
     }
 } // namespace llaminar2

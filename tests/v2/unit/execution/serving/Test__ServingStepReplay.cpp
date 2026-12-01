@@ -127,6 +127,15 @@ namespace llaminar2::test
                  "llaminar-serving-trace v2-full\ngeometry 32 2 1\nstep 1\nend\n", // missing event
                  "llaminar-serving-trace v2-full\ngeometry 32 2 1\nend\nstep 0\n", // trailing record
                  "llaminar-serving-trace v1\ngeometry 32 2 1 junk\n", // trailing field
+                 "llaminar-serving-trace v1\ngeometry 32 2 1 64\nend\n", // legacy formats carry no chunk
+                 "llaminar-serving-trace v2-full\ngeometry 32 2 1 64\nend\n",
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1\nend\n", // current formats require it
+                 "llaminar-serving-trace v3\ngeometry 32 2 1\n",
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1 0\nend\n",
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1 -64\nend\n",
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1 4294967360\nend\n", // wraps to 64 as int
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1 99999999999999999999\nend\n",
+                 "llaminar-serving-trace v3-full\ngeometry 32 2 1 64junk\nend\n",
                  "llaminar-serving-trace v1\ngeometry 32 2 1\nforward 1 0 1 1\ntop 1 0 invalid\n",
                  "llaminar-serving-trace v1\ngeometry 32 2 1\nforward 1 0 1 1\ntop 1 0 0x1p+0junk\n",
                  "llaminar-serving-trace v1\ngeometry 32 2 1\nstep 1\nevent 1 0 1 1\n"})
