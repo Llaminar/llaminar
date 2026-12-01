@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
@@ -6776,11 +6777,8 @@ namespace llaminar2
 
         /// Graph builder (declarative layer)
         std::shared_ptr<IGraphBuilder> graph_builder_;
-        /// Next request's prompt-embedding rows; retained as the H2D source until replaced.
-        std::shared_ptr<const PromptEmbeddingRows> staged_prompt_embeddings_;
-        std::vector<std::int32_t> prompt_embedding_map_host_; ///< H2D source of the map prefix.
-        std::size_t prompt_embedding_map_extent_ = 0;         ///< Positions the last admitted map named.
-        bool prompt_embeddings_pending_ = false;              ///< GPU upload owed at the next prefill admission.
+        /// Request-to-request prompt-embedding map and rows; the GPU H2D source until replaced.
+        PromptEmbeddingStaging prompt_embedding_staging_;
         /** @brief Upload staged prompt-embedding rows and map on the request-admission stream. */
         bool admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream);
 

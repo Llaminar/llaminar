@@ -55586,43 +55586,33 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
             return !rows;
         }
-        if (rows &&
-            (!rows->valid() || rows->width != bank->width ||
-             rows->rowCount() > bank->rows->numel() / static_cast<std::size_t>(bank->width) ||
-             rows->position_rows.size() > bank->map->numel()))
+        const std::size_t row_count = rows ? rows->rowCount() : 0;
+        const std::size_t positions = rows ? rows->position_rows.size() : 0;
+        if (!prompt_embedding_staging_.stage(std::move(rows),
+                {.width = bank->width,
+                 .row_capacity = bank->rows->numel() / static_cast<std::size_t>(bank->width),
+                 .map_capacity = bank->map->numel()}))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Prompt-embedding rows exceed the admitted bank"
-                      << " rows=" << (rows ? rows->rowCount() : 0)
-                      << " positions=" << (rows ? rows->position_rows.size() : 0));
+                      << " rows=" << row_count << " positions=" << positions);
             return false;
         }
-        const std::size_t extent = std::max(prompt_embedding_map_extent_, rows ? rows->position_rows.size() : 0);
-        // The map must clear every position the previous request named, then
-        // name this request's rows; [0, extent) is rewritten as one row.
-        prompt_embedding_map_host_.assign(extent, 0);
-        if (rows)
-            std::copy(rows->position_rows.begin(), rows->position_rows.end(), prompt_embedding_map_host_.begin());
-        prompt_embedding_map_extent_ = rows ? rows->position_rows.size() : 0;
         if (!state_.device_id.is_gpu())
         {
             // CPU execution is synchronous and host-owned: the previous
             // request's forwards completed before this admission.
-            std::copy(prompt_embedding_map_host_.begin(), prompt_embedding_map_host_.end(),
-                      static_cast<std::int32_t *>(bank->map->raw_mutable_data()));
-            if (rows)
-                std::copy(rows->rows.begin(), rows->rows.end(), static_cast<float *>(bank->rows->raw_mutable_data()));
-            staged_prompt_embeddings_.reset();
-            prompt_embeddings_pending_ = false;
-            return true;
+            const auto &words = prompt_embedding_staging_.mapWords();
+            std::copy(words.begin(), words.end(), static_cast<std::int32_t *>(bank->map->raw_mutable_data()));
+            if (const auto *staged = prompt_embedding_staging_.rows())
+                std::copy(staged->rows.begin(), staged->rows.end(), static_cast<float *>(bank->rows->raw_mutable_data()));
+            prompt_embedding_staging_.markPublished(/*retain_rows=*/false);
         }
-        staged_prompt_embeddings_ = std::move(rows);
-        prompt_embeddings_pending_ = extent > 0;
         return true;
     }
 
     bool DeviceGraphOrchestrator::admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream)
     {
-        if (!prompt_embeddings_pending_)
+        if (!prompt_embedding_staging_.pending())
             return true;
         const auto bank = graph_builder_->promptEmbeddingBank();
         if (!bank)
@@ -55630,20 +55620,23 @@ namespace llaminar2
         // One request-admission H2D per member, on the admission stream; the
         // readiness event published after this orders every graph reader.
         const int ordinal = state_.device_id.gpu_ordinal();
-        if (!prompt_embedding_map_host_.empty() &&
-            !backend.hostToDeviceOnStream(bank->map->gpu_data_ptr(), prompt_embedding_map_host_.data(),
-                                          prompt_embedding_map_host_.size() * sizeof(std::int32_t), ordinal, stream))
+        const auto &words = prompt_embedding_staging_.mapWords();
+        const auto *staged = prompt_embedding_staging_.rows();
+        if (!backend.hostToDeviceOnStream(bank->map->gpu_data_ptr(), words.data(),
+                                          words.size() * sizeof(std::int32_t), ordinal, stream))
             return false;
-        if (staged_prompt_embeddings_ && !staged_prompt_embeddings_->rows.empty() &&
-            !backend.hostToDeviceOnStream(bank->rows->gpu_data_ptr(), staged_prompt_embeddings_->rows.data(),
-                                          staged_prompt_embeddings_->rows.size() * sizeof(float), ordinal, stream))
+        if (staged && !staged->rows.empty() &&
+            !backend.hostToDeviceOnStream(bank->rows->gpu_data_ptr(), staged->rows.data(),
+                                          staged->rows.size() * sizeof(float), ordinal, stream))
             return false;
         TransferEngine::publishDeviceWrite(bank->map, state_.device_id, stream);
         TransferEngine::publishDeviceWrite(bank->rows, state_.device_id, stream);
         PerfStatsCollector::addCounter("request_admission", "prompt_embedding_rows",
-            static_cast<double>(staged_prompt_embeddings_ ? staged_prompt_embeddings_->rowCount() : 0),
+            static_cast<double>(staged ? staged->rowCount() : 0),
             "prefill", state_.device_id.toString(), {{"owner", "model_prompt_embedding_bank"}});
-        prompt_embeddings_pending_ = false;
+        // The asynchronous H2D reads the host words and rows; both stay owned
+        // until the next request replaces them.
+        prompt_embedding_staging_.markPublished(/*retain_rows=*/true);
         return true;
     }
 
