@@ -26,13 +26,19 @@
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/MemoryPlanner.h"
+#include "execution/config/RuntimeConfig.h"
+#include "execution/prefix_cache/PrefixPayloadLayout.h"
+#include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
+#include <algorithm>
 #include <map>
+#include <tuple>
 
 #include <cstdint>
 #include <string>
@@ -265,4 +271,127 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
                 EXPECT_EQ(ActivationMemoryEstimator::estimate(profile, geometry, device),
                           linearRootBytes(actual, false) + sizeof(std::uint64_t));
         }
+}
+
+
+/**
+ * @test Memory admission and the live cache owner derive identical prefix
+ * archive extents. Planning only knows layer counts per ratio; the live owner
+ * builds layers in model order from the authenticated config. The fixed-slot
+ * capacity layout of both must be byte-identical for every block size and
+ * context, otherwise the planned prefix tiers could undersize the runtime slot.
+ */
+TEST(DeepSeekV4Admission, PlanningPrefixArchiveGeometryEqualsTheLiveOwner)
+{
+    const auto directory = test::deepSeekV4MetadataFixture();
+    const auto profile = ModelMemoryProfile::fromGGUF(directory);
+    ASSERT_TRUE(profile.deepseek_v4.has_value());
+    GraphConfig config;
+    config.default_device = DeviceId::cuda(0);
+    DeepSeekV4GraphConfigBuilder::populateFromDirectory(directory, config);
+    ASSERT_TRUE(config.deepseek_v4);
+    const auto key = [](const deepseek4::DeepSeekV4LayerArchive &l) {
+        return std::make_tuple(l.ratio, l.compressorWidth, l.indexerWidth);
+    };
+    for (const int context : {1, 63, 64, 127, 128, 129, 255, 513, 4096})
+    {
+        SCOPED_TRACE(::testing::Message() << "context=" << context);
+        const auto live = deepSeekV4ArchiveGeometry(*config.deepseek_v4, context);
+        const auto planned = deepSeekV4ArchiveGeometry(*profile.deepseek_v4, context);
+        EXPECT_EQ(planned.window, live.window);
+        EXPECT_EQ(planned.kvEntryBytes, live.kvEntryBytes);
+        EXPECT_EQ(planned.indexerEntryBytes, live.indexerEntryBytes);
+        ASSERT_EQ(planned.layers.size(), live.layers.size());
+        std::vector<std::tuple<int, int, int>> a, b;
+        for (const auto &l : live.layers) a.push_back(key(l));
+        for (const auto &l : planned.layers) b.push_back(key(l));
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        EXPECT_EQ(a, b) << "same per-ratio layer archives";
+        EXPECT_EQ(planned.maximumEndpointBytes(), live.maximumEndpointBytes());
+        for (const int block : {1, 16, 64, 256})
+        {
+            SCOPED_TRACE(::testing::Message() << "block=" << block);
+            EXPECT_EQ(planned.maximumBlockBytes(block), live.maximumBlockBytes(block));
+            PrefixPayloadLayout base;
+            base.device = DeviceId::cuda(0);
+            base.block_size = block;
+            base.model_state_layers = static_cast<int>(live.layers.size());
+            EXPECT_EQ(deepSeekV4PrefixCapacityLayout(base, planned).totalBytes(),
+                      deepSeekV4PrefixCapacityLayout(base, live).totalBytes());
+        }
+    }
+}
+
+/**
+ * @test Defect regression: DeepSeek-V4 layers are model-owned (no K/V, no GDN),
+ * and admission treated that as "no restorable prefix state". It priced zero
+ * prefix-tier bytes while the runtime, which archives the model-owned banks,
+ * reserved the configured RAM tier. Serving then failed with "Physical memory
+ * reservation exceeds admitted prefix_host_tier bytes ... admitted=0
+ * requested=4294967296". Admission must price the RAM tier on the associated
+ * host (GPU) or the device allocator (CPU), and size the device-hot tier in
+ * whole DeepSeek-V4 slots.
+ */
+TEST(DeepSeekV4Admission, PrefixCacheTiersArePricedForModelOwnedState)
+{
+    const auto profile = deepSeekV4Profile();
+    constexpr std::size_t GiB = std::size_t{1} << 30;
+    constexpr int context = 32768;
+    for (const auto device : {DeviceId::cuda(0), DeviceId::cpu()})
+    {
+        SCOPED_TRACE(device.toString());
+        DevicePlanConfig cfg;
+        cfg.device = device;
+        cfg.device_compute_units = 48;
+        cfg.device_total_bytes = 512 * GiB;
+        cfg.device_free_bytes = cfg.device_total_bytes;
+        cfg.batch_size = 1;
+        cfg.max_seq_len = context;
+        cfg.kv_precision = "fp16";
+        cfg.prefix_cache = PrefixCacheRuntimeConfig{};
+        cfg.prefix_cache.disk_budget_bytes = 0;
+        if (device.is_gpu())
+            cfg.associated_host_memory = PhysicalMemoryResource{
+                .world_rank = -1,
+                .device = DeviceId::cpu(),
+                .total_bytes = 512 * GiB,
+                .admission_available_bytes = 512 * GiB,
+            };
+        const auto plan = MemoryPlanner::plan(profile, {cfg});
+        const auto host = std::find_if(plan.devices.begin(), plan.devices.end(),
+                                       [](const auto &candidate) { return candidate.device().is_cpu(); });
+        ASSERT_NE(host, plan.devices.end());
+        EXPECT_EQ(host->bom().bytes(PhysicalMemoryOwner::PrefixHostTier), cfg.prefix_cache.ram_budget_bytes)
+            << plan.renderTable();
+        if (device.is_gpu())
+        {
+            const auto gpu = std::find_if(plan.devices.begin(), plan.devices.end(),
+                                          [](const auto &candidate) { return candidate.device().is_cuda(); });
+            ASSERT_NE(gpu, plan.devices.end());
+            PrefixPayloadLayout base;
+            base.device = device;
+            base.block_size = cfg.prefix_cache.block_size;
+            base.model_state_layers = 43;
+            const auto slot = deepSeekV4PrefixCapacityLayout(
+                base, deepSeekV4ArchiveGeometry(*profile.deepseek_v4, context)).totalBytes();
+            ASSERT_GT(slot, 0u);
+            // The planned slot additionally carries the terminal logits row,
+            // so it is at least the auxiliary-only slot computed here.
+            const auto device_tier = gpu->bom().bytes(PhysicalMemoryOwner::PrefixDeviceTier);
+            ASSERT_GE(cfg.prefix_cache.device_budget_bytes, slot) << "default budget holds one DeepSeek-V4 slot";
+            EXPECT_GE(device_tier, slot) << plan.renderTable();
+            EXPECT_LE(device_tier, cfg.prefix_cache.device_budget_bytes);
+        }
+    }
+    // Control: without the prefix cache no tier is priced.
+    DevicePlanConfig off;
+    off.device = DeviceId::cpu();
+    off.device_total_bytes = off.device_free_bytes = 512 * GiB;
+    off.max_seq_len = context;
+    off.kv_precision = "fp16";
+    off.prefix_cache = PrefixCacheRuntimeConfig{};
+    off.prefix_cache.enabled = false;
+    const auto plan = MemoryPlanner::plan(profile, {off});
+    for (const auto &device : plan.devices) EXPECT_EQ(device.bom().bytes(PhysicalMemoryOwner::PrefixHostTier), 0u);
 }

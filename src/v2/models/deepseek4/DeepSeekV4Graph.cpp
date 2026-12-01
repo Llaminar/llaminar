@@ -141,22 +141,18 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
     const auto bank = [&](BufferId role, std::size_t wordsOrElements) {
         return Owner::Bank{root(role), role, wordsOrElements * sizeof(std::int32_t)};
     };
-    deepseek4::DeepSeekV4ArchiveGeometry geometry;
-    geometry.window = layout.window;
-    geometry.contextTokens = config_.max_seq_len;
-    geometry.kvEntryBytes = static_cast<std::size_t>(layout.kv.entryBytes());
-    geometry.indexerEntryBytes = static_cast<std::size_t>(layout.indexer.entryBytes());
+    // Memory admission derives the same extents from planning geometry
+    // through deepSeekV4ArchiveGeometry(DeepSeekV4MemoryGeometry, ...).
+    auto geometry = deepSeekV4ArchiveGeometry(m, config_.max_seq_len);
     std::vector<Owner::Layer> layers;
     for (int il = 0; il < m.layers(); ++il)
     {
         const int ratio = m.layer(il).ratio;
-        deepseek4::DeepSeekV4LayerArchive archive{ratio, 0, 0};
         Owner::Layer entry;
         entry.layer = config_.pp_layer_offset + il;
         entry.ring = bank(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(il));
         if (ratio != 0)
         {
-            archive.compressorWidth = ratio == 4 ? 2 * m.headDim() : m.headDim();
             const auto state = layout.compStateElementOffset(m, il);
             entry.compKV = bank(BufferId::DSV4_COMP_RING_KV, state);
             entry.compScore = bank(BufferId::DSV4_COMP_RING_SCORE, state);
@@ -164,13 +160,11 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
         }
         if (ratio == 4)
         {
-            archive.indexerWidth = 2 * m.indexerHeadDim();
             const auto state = layout.indexerStateElementOffset(m, il);
             entry.idxKV = bank(BufferId::DSV4_IDX_RING_KV, state);
             entry.idxScore = bank(BufferId::DSV4_IDX_RING_SCORE, state);
             entry.idxPool = bank(BufferId::DSV4_IDX_POOL, layout.indexerPoolWordOffset(m, il));
         }
-        geometry.layers.push_back(archive);
         layers.push_back(entry);
     }
     cache.attachAuxiliaryState(std::make_unique<Owner>(Owner::Params{

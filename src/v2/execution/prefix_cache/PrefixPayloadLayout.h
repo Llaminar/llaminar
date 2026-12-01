@@ -17,6 +17,7 @@
 #include "execution/config/RuntimeConfig.h"
 #include "tensors/TensorLayout.h"
 #include "kernels/kvcache/CacheAuxiliaryState.h"
+#include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 #include <optional>
 
 #include <cstddef>
@@ -165,6 +166,18 @@ namespace llaminar2
     PrefixPayloadLayout qwen4ExpPrefixCapacityLayout(const PrefixPayloadLayout &base,
         qwen4exp::Qwen4ExpArchiveGeometry main, qwen4exp::Qwen4ExpArchiveGeometry mtp,
         int context_tokens);
+
+    /**
+     * @brief Resolve the largest DeepSeek-V4 record layout for fixed-slot admission.
+     * @param base Actual common section layout; DeepSeek-V4 has no shifted predictor cache.
+     * @param geometry Archive extents of the model-owned banks.
+     * @return @p base with the largest block payload (pool rows of every ratio)
+     *         and the largest endpoint (window ring plus carried compressor rows).
+     * @details The single authority for both the live cache owner and memory
+     * admission, so the planned slot and the runtime slot cannot diverge.
+     */
+    PrefixPayloadLayout deepSeekV4PrefixCapacityLayout(const PrefixPayloadLayout &base,
+        const deepseek4::DeepSeekV4ArchiveGeometry &geometry);
 
     /**
      * @brief Project exact cache-owned immutable descriptors into the same slot contract.

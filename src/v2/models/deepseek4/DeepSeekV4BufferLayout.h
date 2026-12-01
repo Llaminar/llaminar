@@ -28,6 +28,7 @@
 #include "../../memory/BufferId.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
 #include "../../kernels/deepseek4/DeepSeekV4KVFormat.h"
+#include "../../kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -133,6 +134,34 @@ struct DeepSeekV4StateLayout
 
 /** @brief Resolve the state-bank geometry from the admitted row and context envelope. */
 DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens);
+
+/**
+ * @brief Prefix-archive geometry of one layer with compression @p ratio.
+ * @details The single definition of the carried compressor widths: a ratio-4
+ * layer carries overlapping (2 * head_dim) main and (2 * indexer_head_dim)
+ * indexer state rows, a ratio-128 layer one head_dim row, a window-only layer
+ * none. Both the live cache owner and memory admission use it.
+ */
+deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim, int indexerHeadDim);
+
+/**
+ * @brief Prefix-archive geometry of the live banks, in model layer order.
+ * @param model Authenticated configuration whose per-layer ratios own the banks.
+ * @param contextTokens Admitted per-request context.
+ */
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens);
+
+/**
+ * @brief The same archive extents from planning geometry, before any graph exists.
+ * @details Planning records layer counts per ratio, not their order. Every
+ * maximum the prefix capacity layout uses (maximumBlockBytes,
+ * maximumEndpointBytes) sums per-layer extents for one block or frontier,
+ * so it is independent of layer order and equals the live owner's value.
+ * @param geometry Authenticated planning projection of the model.
+ * @param contextTokens Admitted per-request context.
+ */
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4MemoryGeometry &geometry,
+                                                              int contextTokens);
 
 /** @brief The single inventory used by schema, resolver, arena binding and admission. */
 std::span<const DeepSeekV4BufferDeclaration> deepSeekV4BufferDeclarations();

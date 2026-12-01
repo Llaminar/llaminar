@@ -391,6 +391,22 @@ namespace llaminar2
         return maximum;
     }
 
+    PrefixPayloadLayout deepSeekV4PrefixCapacityLayout(const PrefixPayloadLayout &base,
+        const deepseek4::DeepSeekV4ArchiveGeometry &geometry)
+    {
+        if (base.block_size <= 0 || base.fa_layers != 0 || base.gdn_layers != 0 || base.mtp_layers != 0 ||
+            base.includes_mtp_state)
+            throw std::invalid_argument(
+                "DeepSeek-V4 prefix capacity owns only model-state layers and no shifted predictor");
+        geometry.validate();
+        PrefixPayloadLayout maximum = base;
+        maximum.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, geometry.maximumBlockBytes(base.block_size),
+            geometry.maximumEndpointBytes(), true};
+        maximum.mtp_auxiliary = {};
+        (void)maximum.totalBytes();
+        return maximum;
+    }
+
     PrefixPayloadLayout prefixPayloadCapacityLayout(const PrefixPayloadLayout &base,
         const IKVCache &main, const IKVCache *mtp)
     {
@@ -403,13 +419,7 @@ namespace llaminar2
             const auto *dsv4 = dynamic_cast<const DeepSeekV4AuxiliaryState *>(owner);
             if (!dsv4 || mtp)
                 throw std::invalid_argument("DeepSeek-V4 prefix capacity requires its typed owner and no predictor cache");
-            PrefixPayloadLayout maximum = base;
-            maximum.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4,
-                dsv4->archiveGeometry().maximumBlockBytes(base.block_size),
-                dsv4->archiveGeometry().maximumEndpointBytes(), true};
-            maximum.mtp_auxiliary = {};
-            (void)maximum.totalBytes();
-            return maximum;
+            return deepSeekV4PrefixCapacityLayout(base, dsv4->archiveGeometry());
         }
         const auto project = [](const IKVCache &cache)
         {

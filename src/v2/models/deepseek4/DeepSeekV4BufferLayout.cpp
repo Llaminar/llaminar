@@ -219,6 +219,50 @@ std::size_t DeepSeekV4StateLayout::indexerPoolWordOffset(const DeepSeekV4Config 
 
 std::span<const DeepSeekV4BufferDeclaration> deepSeekV4BufferDeclarations() { return declarations; }
 
+deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim, int indexerHeadDim)
+{
+    if (!(ratio == 0 || ratio == 4 || ratio == 128) || headDim <= 0 || indexerHeadDim <= 0)
+        throw std::invalid_argument("DeepSeek-V4 archive layer requires a supported ratio and positive head widths");
+    // Ratio 4 pools overlapping windows of two blocks, so its compressor
+    // projects 2 * head_dim channels; ratio 128 projects head_dim.
+    return {ratio, ratio == 0 ? 0 : (ratio == 4 ? 2 * headDim : headDim), ratio == 4 ? 2 * indexerHeadDim : 0};
+}
+
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens)
+{
+    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens);
+    deepseek4::DeepSeekV4ArchiveGeometry geometry;
+    geometry.window = layout.window;
+    geometry.contextTokens = contextTokens;
+    geometry.kvEntryBytes = static_cast<std::size_t>(layout.kv.entryBytes());
+    geometry.indexerEntryBytes = static_cast<std::size_t>(layout.indexer.entryBytes());
+    for (int il = 0; il < model.layers(); ++il)
+        geometry.layers.push_back(deepSeekV4LayerArchive(model.layer(il).ratio, model.headDim(), model.indexerHeadDim()));
+    geometry.validate();
+    return geometry;
+}
+
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4MemoryGeometry &g, int contextTokens)
+{
+    if (contextTokens <= 0 || g.csa_layers + g.hca_layers > g.layers)
+        throw std::invalid_argument("DeepSeek-V4 planning archive geometry has inconsistent layer counts or context");
+    deepseek4::DeepSeekV4ArchiveGeometry geometry;
+    geometry.window = static_cast<int>(g.window);
+    geometry.contextTokens = contextTokens;
+    geometry.kvEntryBytes = static_cast<std::size_t>(g.kvFormat().entryBytes());
+    geometry.indexerEntryBytes = static_cast<std::size_t>(g.indexerFormat().entryBytes());
+    const int head_dim = static_cast<int>(g.head_dim), index_head_dim = static_cast<int>(g.index_head_dim);
+    // Canonical order (window-only, ratio 4, ratio 128); see the header.
+    for (uint32_t i = 0; i < g.layers - g.csa_layers - g.hca_layers; ++i)
+        geometry.layers.push_back(deepSeekV4LayerArchive(0, head_dim, index_head_dim));
+    for (uint32_t i = 0; i < g.csa_layers; ++i)
+        geometry.layers.push_back(deepSeekV4LayerArchive(4, head_dim, index_head_dim));
+    for (uint32_t i = 0; i < g.hca_layers; ++i)
+        geometry.layers.push_back(deepSeekV4LayerArchive(128, head_dim, index_head_dim));
+    geometry.validate();
+    return geometry;
+}
+
 DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::fromConfig(const DeepSeekV4Config &m)
 {
     const auto u = [](int v) { return static_cast<uint32_t>(v); };
