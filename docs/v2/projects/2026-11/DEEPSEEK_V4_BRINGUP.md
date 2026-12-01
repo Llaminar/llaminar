@@ -15,8 +15,10 @@ current status, the current status wins; the affected passages carry a
 
 ## Current status (2026-12-01)
 
-Head `3b0c2e4f1` (code) on PR #73 `de3c12083`: the 45 DeepSeek-V4 commits of the
-rebase (`875931aac`) plus the arrival-declaration fix below.
+Head `2365f1c76` on PR #73 `de3c12083`: the 45 DeepSeek-V4 commits of the
+rebase (`875931aac`) plus the fixes and lane merges below. The validation
+tables were measured on `3b0c2e4f1` unless a row names a later commit; the
+integrated-head results are in *Validation on the integrated head*.
 
 ### Implemented
 
@@ -29,10 +31,19 @@ rebase (`875931aac`) plus the arrival-declaration fix below.
   records and 68 B MXFP4 indexer keys with the official QAT rounding.
 - Native DeepSeek-V4 chat encoding (`reasoning_effort`, DSML tool calls);
   there is no Jinja fallback renderer.
-- Host vision tower (`--mmproj`, BF16 resident weights admitted through
-  `PhysicalMemoryAuthority`), OpenAI `image_url` data URLs and `--image`.
+- Vision tower on the CUDA continuation device for `--device cuda:0`
+  (BF16 weights on device, tensor-core GEMMs, output written directly into
+  the participant's image bank during request admission); CPU continuations
+  keep the host tower. ROCm is rejected. The GPU tower never falls back to
+  the host tower. OpenAI `image_url` data URLs and `--image`.
+- Prefix-cache archive and restore of the model-owned attention banks
+  (packed per-layer auxiliary blocks, disk format v6, model-state frontiers),
+  plus content-hashed prefix keys for image rows.
 - Weights at GGUF file density through PR #73, including CPU expert tiers.
   GPU MXFP4 uses the native 17 B per 32 values.
+- CUDA prefill economy: the grouped output projection is row-tiled, sparse
+  attention scores run on tensor cores (16 heads per block), and indexer
+  block dots are integer tensor-core multiplies, bit-identical to the CPU.
 
 ### Rejected at admission (fail closed)
 
@@ -41,8 +52,6 @@ The messages below are the current source strings.
 - ROCm: `DeepSeek V4: ROCm unimplemented`. ROCm supports the MXFP4 tensor
   type itself (PR #38); the DeepSeek-V4 kernels and scored routing are
   missing.
-- Prefix cache: `DeepSeek V4: prefix cache unimplemented ...; pass
-  --no-prefix-cache`.
 - MTP/DSpark: `DeepSeek V4: MTP/DSpark speculative decoding unimplemented`.
 - Dense TP: `DeepSeek V4: dense tensor parallelism unimplemented; the
   continuation domain must have exactly one participant (place routed experts
@@ -56,14 +65,15 @@ The messages below are the current source strings.
   one-device continuation for DeepSeek-V4; expert tiers may be wider. See
   [Dense TP admission and design](#dense-tp-admission-and-design-2026-12-02).
 - Image rows on multi-rank placements: `Multimodal prompt rows are not
-  implemented for multi-rank placements`.
+  implemented for multi-rank placements`. A GPU vision tower is only
+  admitted on the exact rank that owns the CUDA continuation.
 - Activations are FP32 only, as for every model.
 
 One request per graph is not a DeepSeek-V4 restriction. It is the current
 serving model for all architectures until continuous batching (PR #67)
 lands. The bank layout already has a sequence axis.
 
-### Defect found and fixed on this head
+### Defects found and fixed on this head
 
 After the rebase, every CUDA+CPU ExpertOverlay startup failed with
 `CUDA ExpertOverlay graph builder 'deepseek4' has no native arrival-site
@@ -75,6 +85,97 @@ after the last #73 merge that the pre-rebase branch had validated.
 classifies every built-in architecture. Without the fix it reproduces the
 rejection. It runs in the existing preflight entry
 `V2_Integration_CUDAArrivalOwnerMemoryAdmission`.
+
+`34481b171` bounds the CUDA indexer-score grid. The kernel launched one CTA
+per 256 pool blocks of the context capacity (1,024 CTAs per row and CSA
+layer at 1M context), and every CTA staged the 32 KiB query before testing
+visibility. The grid is now at most 256 CTAs per row, which grid-stride
+over the visible blocks and exit before staging when none are visible. The
+32K geometry is unchanged (32 CTAs). Scores stay bit-identical to the CPU.
+`IndexerScoreGridIsBoundedAndSweepsVisibleBlocksExactly` captures the
+launch, asserts the submitted grid and compares empty, single, multi-CTA
+and multi-sweep rows against the CPU; it runs in
+`V2_Integration_CUDA_DeepSeekV4CompactKV`. The translation unit compiles
+without spills under the production spill-as-error flags for `sm_80`,
+`sm_86`, `sm_89`, `sm_90`, `sm_120` and `sm_121`.
+
+`3520a5919` fixes the participant's persistent image map. It was cleared
+only up to the last *staged* request, so an image request that failed after
+staging but before its request-admission H2D hid the longer *published* map
+from later requests. Those requests could then merge stale image rows at
+sentinel positions. `PromptEmbeddingStaging` now owns the map lifecycle for
+CPU and GPU participants and clears to the last published extent. The new
+preflight entry `V2_Integration_PromptEmbeddingMapLifecycle` covers image →
+text → image, shorter after longer, rejected rows and randomized request
+streams with failed admissions. Its failed-admission and randomized tests
+fail against the previous extent rule.
+
+`3f1ba72e0` fixes the first HIP build of the clamp change. On `josh`, the
+ROCm 10.1 Integration build of `e172257fe` (gfx906 and gfx1100) failed the
+production spill guard: `fullNativeHCFFNKernel<51118065>` certified one
+16-byte spill slot, while the same instantiation was spill-free on #73. That
+kernel fuses the Qwen4Exp low-rank hyper-connection mixer with its FFN
+suffix. No model using that mixer declares an operand limit, and DeepSeek-V4
+(Sinkhorn mixing) is ROCm-unimplemented. The suffix body is back to its #73
+form, and `prepareFullNativeHCFFN` rejects a positive routed or shared limit,
+so a clamped expert cannot run there unclamped.
+
+`c5c8ff6c1` installs prefix-cache archive and restore of the model-owned
+attention banks: `DeepSeekV4AuxiliaryState` attaches to the frontier-only
+cache through `IKVCache::importModelStateFrontier`, and `DeepSeekV4ArchiveGeometry`
+derives every block and endpoint extent from immutable coordinates. `fe8576a4a`
+keys image prefix blocks on row content (FNV-1a over the sentinel plus the
+row bytes) instead of the shared image sentinel ids, and `767ace02c` moves
+the disk archive test expectation to v6. The archive regression
+`V2_Integration_DeepSeekV4PrefixArchive` restores a scrambled bank set from
+its block and endpoint archive and requires continuation to equal
+uninterrupted inference byte for byte at nine frontier classes.
+
+`a5d7c0259` fixes the planner/runtime disagreement that the first
+prefix-cache-capable build exposed: `has_prefix_main_state` counted neither
+KV nor GDN layers for DeepSeek-V4, so admission priced zero bytes for every
+prefix tier while the runtime reserved the default 4 GiB RAM tier, and
+serving with the default prefix cache failed with `Physical memory
+reservation exceeds admitted prefix_host_tier bytes … admitted=0
+requested=4294967296`. Model-owned layers now count as restorable state,
+and the fixed-slot size comes from one authority shared with the live owner
+(`deepSeekV4PrefixCapacityLayout` over `deepSeekV4ArchiveGeometry`).
+Regressions in `V2_Integration_DeepSeekV4ArenaAdmission` prove planned and
+live extents byte-identical across contexts and block sizes, and that CUDA
+and CPU plans price the RAM tier and whole device-hot slots.
+
+`2365f1c76` fixes `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`,
+which the v6 record bump broke: the metadata-only OpenCode archive audit
+pinned the disk wire version at 5. It now expects v6 and its fixtures
+reject the retired v5 header and record.
+
+### Lane work merged into this head
+
+Three parallel lanes (each in `~/repo/llaminar-cb-evidence/dsv4-lanes/`) were
+merged into #71 on top of `fe8576a4a`:
+
+- **Dense TP** (`feat/deepseek-v4-dense-tp2` → `6c7f64a81`, `ec6adee6a`,
+  `146a07bb8`, `173e2f2dd`, `38017d551`): closes the admission hole below
+  (a multi-participant dense owner or pipeline split reached graph
+  construction with silently replicated attention), fixes the generic
+  expert-only-tier head-divisibility bug, and adds the group-aligned
+  partition geometry plus participant arena BOM (not wired into the graph).
+  Report: `dsv4-tp2-REPORT.md`; design and remaining plan in the
+  [dense TP section](#dense-tp-admission-and-design-2026-12-02).
+- **GPU vision tower** (`feat/deepseek-v4-gpu-vision-tower` → `76406ca49`,
+  `59221b479`, `bb17c23f0`, `785e3cfae`): the CUDA tower above, typed
+  `VisionDeviceTower` admission owner, `PromptEmbeddingRows` with exactly one
+  typed source. Workspace is sized for one maximum-resolution image at a
+  time (images are serialized on the admission stream), not eight.
+  Report: `dsv4-vision-gpu-REPORT.md`.
+- **CUDA prefill economy** (`feat/deepseek-v4-cuda-prefill-economy` →
+  `456cbeaf8`, `a1108d84e`, `1e37f7181`): tensor-core sparse attention and
+  indexer scores above, zero spills on `sm_80/86/89/90/120/121`; production
+  spill guard green. Decode-row sparse attention is ~7% slower (one row now
+  gets 4 blocks instead of 64); that is about 1% of decode. 512-row prefill
+  sparse attention is about 8x faster (51.6 → 6.55 ms at 32K, 81.6 → 9.41 ms
+  at 1M); the indexer 512-row call at 1M drops from 603 to 137 ms.
+  Report: `dsv4-prefill-REPORT.md`.
 
 ### Validation on this head
 
@@ -117,7 +218,14 @@ from [Reproduction and scope](#reproduction-and-scope), greedy, 768 tokens:
 A, B and C return identical IDs, and that ID array also equals the
 post-clamp-fix `.79` Integration result recorded below. The single-request
 rates are diagnostics, not benchmarks. The B movement total is the HTTP
-summary before retirement; this harness did not join the retirement ledger.
+summary before retirement. The shared `MovementLedgerObserver`
+(`scripts/ci/generation_movement_ledger.py`) validates B's
+`runtime_summary.expert_movement` as a required-movement cell: 120 edges,
+12 transactions, 60 promotions and 60 demotions, none blocking inference.
+It validates C as a forbidden-movement cell with no edges. Each edge's
+`estimated_weight_bytes` is 100,663,296 B, the FP32 size of one expert. The
+#73 planner never assigns `routed_quant_type`, so the estimate is about 11
+times the completed transfer; this was reported to the #73 owner.
 The single `NV_ERR_NO_MEMORY` finding in B and C has the signature
 described in [Single NVIDIA warning at 32K](#single-nvidia-warning-at-32k).
 An earlier A lifetime on the pre-fix binary, which was the first run after
@@ -142,9 +250,54 @@ CTest logs and JUnit) is under `~/dsv4-pr71/` on `.79` (tests) and `.80`
 (model cells). The `~/dsv4-validation/logs/` directories cited by older
 sections are no longer present on either Spark.
 
-Not run on this head: x86 AVX2/AVX-512, ROCm compile or execution, 1M
-context, retirement-ledger joins, the layer 39–42 nonfinite snapshot
-diagnostic and model parity panels.
+On `3520a5919`: the A cell reproduced the same 768 IDs on `.80`. The
+focused DeepSeek-V4 CPU, CUDA compact-KV and both prompt-row lifecycle
+registrations passed on `.79`.
+
+Not run on this head: x86 AVX2/AVX-512, model parity panels. The x86 host
+session declined the request. The ROCm rebuild of `3f1ba72e0` with gfx906
+execution is in progress on `josh` (round 3, no result yet).
+
+### Validation on the integrated head
+
+A/B/C at 32K on `.80` with `767ace02c` (before `a5d7c0259`) all return the
+same 768 IDs `b6ea3bda…`, and text stays coherent through 16 field-guide
+entries. AIMg with the GPU vision tower works: 208 prompt / 128 completion
+IDs, `39bdf04a…`, answer starts "Based on the image, here…".
+
+The completion IDs changed relative to `6323bd09…` and diverge at token 8:
+`**Why the sky is blue:**` became `**Why the sky is blue**` plus a line
+break. The tensor-core sparse attention change is the only differential and
+its tests are within the CPU tolerance. A GPU-vs-CPU oracle at 4K context,
+16 tokens, is queued to decide whether the new tokens are the reference
+before anything is rebaselined.
+
+Prefix-cache equivalence now passes on `.80` with `a5d7c0259` for both the
+GPU-only A and the static C placement: `PREFIX_EQUIVALENCE PASS`. This was
+broken for DeepSeek-V4 before `a5d7c0259` because the planner priced zero
+prefix-tier bytes for model-owned state while the runtime reserved the
+4 GiB RAM tier (see *Defects found and fixed*).
+
+1M long prompt (279,880 prompt tokens, 200k words, CUDA-only Release,
+`-c 1048576`): the needle `48213` is recalled exactly, the server exits
+cleanly, no OOM. Request wall time 2,643 s. Prefill dominates; this is the
+main remaining performance item.
+
+Whole-request prefill on `767ace02c` (Release server timestamps in
+`pad-measure-m1.log`): 256 tokens 1,976 ms, 257 tokens 2,034 ms,
+384 tokens 2,758 ms. The earlier nsys numbers (4,838/4,953/7,216 ms)
+were on the pre-tiling binary; the tiled grouped projection and tensor-core
+attention together make the same forms about 2.4x faster, with the
+256→257 padding cost still about 3%.
+
+Full gate on `.79` with `b24abdc5d`: 3 of 4,764 failed. Two are harness
+issues (`V2_Unit_OneDNNBuildLifecycle` git-probe ownership under the root
+container; `V2_Integration_PlanningCPUScratchSingleOwner`, #73 itself).
+The third, `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`, was a
+real gap: the metadata-only archive audit pinned format 5 and now expects
+v6 (`2365f1c76`). Everything else passed, including all three lanes' new
+preflight registrations and the CUDA lane. A focused re-run on `2365f1c76`
+repeats the failed tests plus the new prefix-admission regressions.
 
 ### Open
 
@@ -153,40 +306,50 @@ diagnostic and model parity panels.
   same host fails with byte-identical numbers. It is outside the `ARM64PR`
   scope, so the ARM PR check does not run it. It was reported to the #73
   owner.
-- **GPU launch geometry.** The DeepSeek-V4 CUDA primitives size their grids
-  from the admitted extent and then discard surplus blocks on the device:
-  - Row-parallel kernels launch over `extent.rows` and return for
-    `r >= liveRows(extent)`.
-  - `indexerScoreKernel` launches over the pool capacity (`poolRows`, i.e.
-    context/4) and returns for blocks past the visible count.
-  - A zero-live replay still launches every kernel.
-  This violates the GPU launch-work rule in `AGENTS.md`. The live-row tests
-  prove correctness only, not economical launch dimensions. The fix needs
-  device-owned launch geometry and submitted-dimension regressions.
-- **Image request lifecycle at the runner.**
-  `V2_Integration_DeepSeekV4PromptRowsLifecycle` covers the handler: a 400
-  or failed image admission followed by a text request. No registered
-  regression covers the orchestrator's image-map clearing across image →
-  text → image requests on CPU and CUDA
-  (`DeviceGraphOrchestrator::stagePromptEmbeddingRows`). Only manual HTTP
-  runs have observed it.
+- **`V2_Unit_OneDNNBuildLifecycle` under root containers.** The test
+  expects a non-destructive origin probe (`not a git repository`) but the
+  Spark harness previously re-owned only part of `/src`, so the probe hit
+  git's dubious-ownership check (128). The harness now re-owns all of
+  `/src`. CI is unaffected.
+- **Prefill launch geometry.** The pool-capacity grid of the indexer is
+  fixed (above). Row-parallel primitives still launch over the captured
+  prefill bucket (`extent.rows`) and return for `r >= liveRows(extent)`, and
+  a zero-live replay still launches. The same pattern is used by 26 other
+  engine kernels (for example Qwen4Exp). Decode has one row, so the
+  surplus is prefill padding only. The only device-sized launch in the
+  engine is the MoE rebalance unpack (CUDA 13 device-updatable child graph);
+  converting DeepSeek-V4 would add about 650 deferred launch sites per
+  prefill executable. Per the owner, the padding cost is measured first
+  (256 versus 257 prompt rows under nsys node tracing) before choosing the
+  remedy.
+- **GPU-vs-CPU token-8 reference.** The `b6ea3bda…` completions differ
+  from `6323bd09…` at token 8; the 4K oracle decides which side is the
+  reference. No rebaseline before that.
 - **Nonfinite FFN-norm words in layers 39–42.** Earlier snapshot
   diagnostics observed them; byte identity between placements does not
-  clear them. They were not re-observed on this head. The checkpoint harness
-  that produced them is no longer on the Sparks. The
-  `LLAMINAR_SNAPSHOT_TENSOR_DUMP` variables are parsed but no code reads
-  them: an Integration A server with layers 0 and 39–42 selected returned
-  the expected eight IDs and wrote no files. A recheck needs the parity
-  snapshot API against the real checkpoint.
+  clear them. The checkpoint harness that produced them is no longer on
+  the Sparks. The `LLAMINAR_SNAPSHOT_TENSOR_DUMP` variables are parsed but
+  no code reads them: an Integration A server with layers 0 and 39–42
+  selected returned the expected IDs and wrote no files. Stage dumps
+  (`LLAMINAR_STAGE_DUMP_*`) run only outside captured graphs, so a captured
+  CUDA run writes nothing. On the CPU, an Integration UD-IQ1_M run (4K,
+  four tokens) dumped 342 FP32 outputs of layers 0 and 39–42, including the
+  `ffn_norm` output for the 67 prefill rows and every decode row, and none
+  contains a nonfinite value. An eager CUDA recheck of UD-IQ3_XXS is in
+  progress.
 - **Single recovered NVIDIA allocation finding** during persistent-weight
   materialization (see below). No allocator workaround.
 - **CPU-only economy.** Real-weight CPU decode is 0.45 tok/s, and CPU
   activations at 32K are 34.4 GB. Neither has been profiled.
-- **Future scope.** Prefix-cache bank archive and restore
-  (`ICacheAuxiliaryState`), DSpark, dense TP2 (design, geometry layer and
+- **Prefill economics at 1M.** The 1M needle run takes 2,643 s wall and
+  prefill dominates; the row-padding surplus (~3%) and decode-row sparse
+  attention (~1% of decode) are understood, but no profile of the 1M
+  hot path was taken yet.
+- **Future scope.** DSpark, dense TP2 execution (design, geometry layer and
   remaining plan in [Dense TP admission and design](#dense-tp-admission-and-design-2026-12-02)),
-  GPU vision tower, multi-rank images and batched sequences. The GPU indexer selection is
-  single-threaded and re-decodes keys per head; profile it before tuning.
+  multi-rank images, batched sequences and an 8-image GPU-tower workspace.
+  The GPU indexer score pass is single-threaded per row and re-decodes
+  keys after the tensor-core change; tune it only after a profile.
 - **Historical B/C IDs.** IDs from runs before the clamp correction are not
   an oracle.
 
@@ -906,7 +1069,7 @@ None of these choices depend on coded vs per-block storage or the codebook.
 | Shared expert, CUDA and CPU, including grouped verifier | Shared policy supplied independently; prepared fused-down path clamps materialized operands, grouped path uses its grouped kernel | Policy remains independent of the routed limit and of floating/native storage |
 | ROCm one-row decode, explicit packets and shared experts | Main stage rejected nonzero limits; split, ordinary grouped, prequantizing and last-producer epilogues were unclamped | Native and floating decode consume the limit at the actual activation; standalone fused-down stages clamp materialized operands |
 | ROCm grouped prefill, LLEP / current-batch, verifier/MTP | gfx906 and WMMA produced gate/up for a common unclamped SwiGLU/Q8 publisher | The common publisher now takes the policy; grouped floating execution clips at its own epilogue |
-| Intermediate-shard FFN / ROCm retained variants | Fragment producer bypassed the ordinary activation policy; resident ordinary/persistent, native-layout, HC suffix and grouped frontier computed plain SwiGLU | Fragment and retained graph owners carry the limit separately for routed and shared FFN; the final sum/collective does not evaluate an activation |
+| Intermediate-shard FFN / ROCm retained variants | Fragment producer bypassed the ordinary activation policy; resident ordinary/persistent, native-layout, HC suffix and grouped frontier computed plain SwiGLU | Fragment and retained graph owners carry the limit separately for routed and shared FFN; the final sum/collective does not evaluate an activation. *Superseded for the full native HC/FFN suffix:* it stays unclamped and rejects a positive limit at preparation (`3f1ba72e0`) |
 | CPU serial, grouped prefill/verifier, CPU packet/overlay | Native `GPUAlignedExpert` applied limits before second Q8 quantization; floating fused-down clamped materialized operands | Same arithmetic; reads the model policy through the typed stage declaration |
 
 Focused native regression selectors for the 22-source-format sweep, each with
