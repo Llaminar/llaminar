@@ -2,10 +2,183 @@
 
 Dated project plan for adding the `deepseek4` GGUF architecture
 (DeepSeek-V4-Flash-Vision-Exp, HF revision
-`6821d6ad3681a4b137b066b76094fa82ebd0a380`) on top of the QFN stack
-(`feat/qfn-ngram-continuation`). Stable architecture belongs in the
-architecture instruction once installed; this file records scope, decisions
-and progress.
+`6821d6ad3681a4b137b066b76094fa82ebd0a380`). The work started on the QFN
+stack (`feat/qfn-ngram-continuation`); PR #71 is now stacked on PR #73
+(`feat/native-quantised-file-density-storage`). Stable architecture belongs
+in the architecture instruction once installed; this file records scope,
+decisions and progress.
+
+The [current status](#current-status-2026-12-01) section describes the
+rebased head. Later sections are dated records. Where they disagree with the
+current status, the current status wins; the affected passages carry a
+*Superseded* note instead of being rewritten.
+
+## Current status (2026-12-01)
+
+Head `3b0c2e4f1` (code) on PR #73 `de3c12083`: the 45 DeepSeek-V4 commits of the
+rebase (`875931aac`) plus the arrival-declaration fix below.
+
+### Implemented
+
+- Text decoder on CPU and CUDA: single participant and ExpertOverlay
+  (CUDA continuation with a CPU expert tier, static or dynamic residency).
+  Hyper-connections with Sinkhorn mixing, compressed sparse MQA with the
+  lightning indexer, sqrt-softplus and hash routing, and the model SwiGLU
+  clamp on every expert format and activation owner.
+- Model-owned compact KV banks: no generic KV payload, 584 B `fp8_ds_mla`
+  records and 68 B MXFP4 indexer keys with the official QAT rounding.
+- Native DeepSeek-V4 chat encoding (`reasoning_effort`, DSML tool calls);
+  there is no Jinja fallback renderer.
+- Host vision tower (`--mmproj`, BF16 resident weights admitted through
+  `PhysicalMemoryAuthority`), OpenAI `image_url` data URLs and `--image`.
+- Weights at GGUF file density through PR #73, including CPU expert tiers.
+  GPU MXFP4 uses the native 17 B per 32 values.
+
+### Rejected at admission (fail closed)
+
+The messages below are the current source strings.
+
+- ROCm: `DeepSeek V4: ROCm unimplemented`. ROCm supports the MXFP4 tensor
+  type itself (PR #38); the DeepSeek-V4 kernels and scored routing are
+  missing.
+- Prefix cache: `DeepSeek V4: prefix cache unimplemented ...; pass
+  --no-prefix-cache`.
+- MTP/DSpark: `DeepSeek V4: MTP/DSpark speculative decoding unimplemented`.
+- Dense TP/PP: `DeepSeek V4: dense tensor/pipeline parallelism
+  unimplemented; place experts across devices with --expert-tier`.
+- Image rows on multi-rank placements: `Multimodal prompt rows are not
+  implemented for multi-rank placements`.
+- Activations are FP32 only, as for every model.
+
+One request per graph is not a DeepSeek-V4 restriction. It is the current
+serving model for all architectures until continuous batching (PR #67)
+lands. The bank layout already has a sequence axis.
+
+### Defect found and fixed on this head
+
+After the rebase, every CUDA+CPU ExpertOverlay startup failed with
+`CUDA ExpertOverlay graph builder 'deepseek4' has no native arrival-site
+declaration for physical-memory admission`. #73 `2c85ac398` made the
+builder's arrival declaration mandatory for CUDA ExpertOverlay admission,
+after the last #73 merge that the pre-rebase branch had validated.
+`3b0c2e4f1` registers the inherited Qwen35MoE declaration for `deepseek4`.
+`MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder`
+classifies every built-in architecture. Without the fix it reproduces the
+rejection. It runs in the existing preflight entry
+`V2_Integration_CUDAArrivalOwnerMemoryAdmission`.
+
+### Validation on this head
+
+The GB10 runs below used the canonical NEON toolchain for these sources
+(toolchain fingerprint `8a204407…`, image
+`sha256:6f444ac5766e…`). The build was Integration for the tests and
+Release for the model cells: NEON, CUDA `sm_121`, ROCm off.
+
+A full ARM `v2_unit_gate` and `ProductionTestPreflight` run on `.79`
+(`run_production_prerequisites.py`) registered 4,757 tests. Of the 3,618
+preflight tests, 3,455 were hardware-eligible. The other 163 need two GPUs
+or ROCm and remain unqualified.
+
+- CUDA-socket lane: 272/272 passed. ROCm-socket lane: 4/4 device-free tests
+  passed.
+- All 24 DeepSeek-V4, clamp and overlay-admission registrations passed.
+  They include the CUDA compact KV, wide plain norm and scored owned-row
+  router tests, the clamp sweep at limits 7 and 10, the 22-format CPU/CUDA
+  overlay arithmetic, UD variant density, the vision and chat protocol
+  regressions, and `V2_Integration_CUDAArrivalOwnerMemoryAdmission`.
+- The toolchain image has no Python test dependencies on arm64: the
+  `requirements.txt` install is skipped there, and the ARM PR gate runs only
+  the `ARM64PR` scope. 95 tests failed for that reason or one other.
+  Rerun with `requirements.txt` installed on the same build, 94 of 95
+  passed.
+- The remaining failure is `V2_Integration_PlanningCPUScratchSingleOwner`
+  (`CPU_PreparedExpertSamples`). PMA rejects the prepared-service invocation
+  workspace: admitted 118,400 B, claimed 94,848 B, requested 28,672 B. The
+  #73 base fails identically; see *Open* below.
+
+Real UD-IQ3_XXS weights on GB10, Release, 32,768 context, the 67-ID request
+from [Reproduction and scope](#reproduction-and-scope), greedy, 768 tokens:
+
+| Cell | Completion IDs (SHA-256, int32 LE) | Prefill / decode tok/s | Movement | New NVIDIA findings |
+|---|---|---:|---|---:|
+| A: `--device cuda:0` | `6323bd09…7805a2e5f` | 16,764.95 / 13.07 | n/a | 0 |
+| C: static CUDA (192 experts/layer) + CPU | `6323bd09…7805a2e5f` | 30.96 / 5.30 | 0 | 1 |
+| B: dynamic, 64-row windows | `6323bd09…7805a2e5f` | 32.03 / 5.86 | 120 moves (60 up, 60 down), 12 waves, 1,057,357,824 B in the HTTP summary | 1 |
+
+A, B and C return identical IDs, and that ID array also equals the
+post-clamp-fix `.79` Integration result recorded below. The single-request
+rates are diagnostics, not benchmarks. The B movement total is the HTTP
+summary before retirement; this harness did not join the retirement ledger.
+The single `NV_ERR_NO_MEMORY` finding in B and C has the signature
+described in [Single NVIDIA warning at 32K](#single-nvidia-warning-at-32k).
+An earlier A lifetime on the pre-fix binary, which was the first run after
+the build, recorded two such findings and the same IDs.
+
+Additional cells on the same build:
+
+- A-image (`mmproj-BF16.gguf`, `docs/assets/llaminar-bot.png`, 128 tokens):
+  208 prompt IDs. The completion SHA was
+  `be73b144…` both before and after the fix, the driver window was clean,
+  and decode ran at 9.44 tok/s. The answer describes a flat vector llama
+  head with a cyborg theme.
+- UD-IQ1_M, 128 tokens, `--device cuda:0` at 32K: 12.19 decode tok/s.
+- UD-IQ1_M CPU-only (`--device cpu:0`): at 32K, admission rejected the plan
+  (127.2 GB demanded, 109.3 GB available, with 34.4 GB of CPU activations).
+  At 4,096 context it ran at 6.4 prefill / 0.45 decode tok/s. The text is
+  coherent; tokens first differ from the CUDA run at index 12. This is a
+  different graph family, so it is not an equality contract.
+
+Evidence (commands, server logs, responses, `/stats`, kernel log windows and
+CTest logs and JUnit) is under `~/dsv4-pr71/` on `.79` (tests) and `.80`
+(model cells). The `~/dsv4-validation/logs/` directories cited by older
+sections are no longer present on either Spark.
+
+Not run on this head: x86 AVX2/AVX-512, ROCm compile or execution, 1M
+context, retirement-ledger joins, the layer 39–42 nonfinite snapshot
+diagnostic and model parity panels.
+
+### Open
+
+- **`V2_Integration_PlanningCPUScratchSingleOwner` on NEON.** This defect
+  belongs to #73, not to DeepSeek-V4. An exact #73 `de3c12083` build on the
+  same host fails with byte-identical numbers. It is outside the `ARM64PR`
+  scope, so the ARM PR check does not run it. It was reported to the #73
+  owner.
+- **GPU launch geometry.** The DeepSeek-V4 CUDA primitives size their grids
+  from the admitted extent and then discard surplus blocks on the device:
+  - Row-parallel kernels launch over `extent.rows` and return for
+    `r >= liveRows(extent)`.
+  - `indexerScoreKernel` launches over the pool capacity (`poolRows`, i.e.
+    context/4) and returns for blocks past the visible count.
+  - A zero-live replay still launches every kernel.
+  This violates the GPU launch-work rule in `AGENTS.md`. The live-row tests
+  prove correctness only, not economical launch dimensions. The fix needs
+  device-owned launch geometry and submitted-dimension regressions.
+- **Image request lifecycle at the runner.**
+  `V2_Integration_DeepSeekV4PromptRowsLifecycle` covers the handler: a 400
+  or failed image admission followed by a text request. No registered
+  regression covers the orchestrator's image-map clearing across image →
+  text → image requests on CPU and CUDA
+  (`DeviceGraphOrchestrator::stagePromptEmbeddingRows`). Only manual HTTP
+  runs have observed it.
+- **Nonfinite FFN-norm words in layers 39–42.** Earlier snapshot
+  diagnostics observed them; byte identity between placements does not
+  clear them. They were not re-observed on this head. The checkpoint harness
+  that produced them is no longer on the Sparks. The
+  `LLAMINAR_SNAPSHOT_TENSOR_DUMP` variables are parsed but no code reads
+  them: an Integration A server with layers 0 and 39–42 selected returned
+  the expected eight IDs and wrote no files. A recheck needs the parity
+  snapshot API against the real checkpoint.
+- **Single recovered NVIDIA allocation finding** during persistent-weight
+  materialization (see below). No allocator workaround.
+- **CPU-only economy.** Real-weight CPU decode is 0.45 tok/s, and CPU
+  activations at 32K are 34.4 GB. Neither has been profiled.
+- **Future scope.** Prefix-cache bank archive and restore
+  (`ICacheAuxiliaryState`), DSpark, dense TP2, GPU vision tower,
+  multi-rank images and batched sequences. The GPU indexer selection is
+  single-threaded and re-decodes keys per head; profile it before tuning.
+- **Historical B/C IDs.** IDs from runs before the clamp correction are not
+  an oracle.
 
 ## Model summary
 
@@ -49,6 +222,10 @@ skips the QAT rounding, so it is no longer the token oracle.
 4. Vision tower/aligner, image-token routing, OpenAI image content arrays.
 5. DSpark drafter (optional).
 
+*Superseded status (2026-12-01):* phases 1, 2 (#38) and 4 are implemented.
+Phase 3 dense TP/PP and phase 5 are open; multi-GPU placement uses
+ExpertOverlay.
+
 ## Local validation constraints
 
 The release model (>= 81 GiB) cannot run on the development host; tiny random
@@ -70,6 +247,8 @@ structural feature and are converted with stock llama.cpp.
   device needs 115.9 GiB (UD-IQ1_M) / 117.5 GiB (UD-IQ2_XXS) at 32K context
   because CUDA packs IQ2_XS experts at about 1.41x their GGUF size. A single
   H100 (93 GiB) therefore needs a CPU expert tier, or two GPUs.
+  *Superseded:* with #73 every Spark-fitting UD variant is admitted at GGUF
+  file density on CUDA (`V2_Integration_DeepSeekV4UDVariantWeightDensity`).
 
 ## MXFP4 (2026-11-04)
 
@@ -85,10 +264,15 @@ structural feature and are converted with stock llama.cpp.
 - CPU (AVX2/AVX-512 nibble LUT), CUDA (GEMV, dense prefill, grouped MoE
   prefill/decode incl. IMMA, expert-tier movement) and embeddings support it;
   ROCm rejects codebook 25 and RepackFormat::MXFP4 explicitly.
+  *Superseded:* ROCm MXFP4 shipped with #38; only the DeepSeek-V4 graph is
+  ROCm-unimplemented.
 - GPU bytes: 18 per 32 values (1.06x the GGUF). UD-Q8_K_XL needs 158.8 GiB of
   weights (MXFP4 experts 137.1 -> 145.1 GiB), 163.9 GiB at 32K context.
   A 17-byte layout would need a codebook-specific scale plane in every
   NativeVNNI kernel; not done.
+  *Superseded:* #73 stores GPU MXFP4 at the native 17 B per 32 values (see
+  [Native-layout weight storage](#native-layout-weight-storage)); the
+  18-byte figures here and in the planner BOMs below are historical.
 
 ## KV cache architecture (2026-11-04)
 
@@ -291,6 +475,9 @@ loads the lossy UD-IQ* files.
 - GGUF: `unsloth/DeepSeek-V4-Flash-Vision-Exp-GGUF@87ce15810931a270f165e5e50439cd446f6b4ba5`,
   `UD-Q8_K_XL/*-0000{1..5}-of-00005.gguf` (150.75 GiB) in one read-only directory;
   point `-m` at shard 1. Text only: content arrays are not supported yet.
+  *Superseded:* image content arrays are implemented (see Vision); a cluster
+  run would add `--mmproj`. The memory figures in this section predate the
+  17-byte MXFP4 layout.
 - Command: `llaminar2 serve -m <shard1> --expert-tier 'gpu=cuda:0,cuda:1;priority=0'
   -c 32768 --no-prefix-cache --no-mpi-bootstrap --host 0.0.0.0 --port 8080`,
   env `HOME=/tmp OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_BIND=close`.
@@ -317,12 +504,13 @@ official safetensors checkpoint `6821d6ad`. Its measured results are the
 baseline; the comparison reruns the same client suite against Llaminar and
 needs no new vLLM boot.
 
-vLLM arguments and the corresponding Llaminar state:
+vLLM arguments and the corresponding Llaminar state (rows updated
+2026-12-01 where the implementation changed):
 
 | vLLM setting | Value | Llaminar today | Needed for 1:1 |
 |---|---|---|---|
 | Checkpoint | official FP8 + MXFP4 safetensors | UD-Q8_K_XL GGUF: same values, FP8 tensors widened to BF16 | FP8 E4M3 128x128 block weight type, rebuilt exactly from the BF16 copy (-4.6 GiB) |
-| Expert weights on GPU | MXFP4, 17 B/32 | 18 B/32 (FP16 scale) | 17-byte MXFP4 GPU layout (-8 GiB) |
+| Expert weights on GPU | MXFP4, 17 B/32 | done (#73): native 17 B/32 | - |
 | `--tensor-parallel-size=2` | heads and experts split across both GPUs | DSV4 rejects TP/PP; only ExpertOverlay (dense on cuda:0) | dense TP2 for DSV4 attention/shared (balanced 2-GPU memory) |
 | `--max-model-len=1048576` | 1M | done: no generic KV; 3,514 B/token packed pools (3.43 GiB at 1M) | - |
 | `--kv-cache-dtype=fp8`, `--block-size=256` | `fp8_ds_mla` 584 B/entry, FP8 indexer 132 B | done: 584 B fp8_ds_mla + 68 B MXFP4 indexer (lossless under QAT), official QAT rounding | paged blocks with the prefix cache |
@@ -331,9 +519,9 @@ vLLM arguments and the corresponding Llaminar state:
 | `--speculative-config` DSpark k=5, per-batch [[1,2,5],[3,4,3],[5,8,2]] | drafter in checkpoint | MTP rejected; DSpark absent | DSpark drafter (GGUF `dspark` tensors) + dynamic depth |
 | `--moe-backend=humming` | FP8 MoE activations | int8 (Q8) activations on NativeVNNI | none required for function; numerics differ |
 | `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64` | indexer scratch cap | done: row passes bounded by 64 MiB (`kDeepSeekV4IndexerScoreBudgetBytes`) | - |
-| `--offload-backend=uva --cpu-offload-params vision aligner embed_tokens` | 0.93 GiB/GPU freed | no vision; embedding on GPU | vision tower; optional host embedding |
+| `--offload-backend=uva --cpu-offload-params vision aligner embed_tokens` | 0.93 GiB/GPU freed | host vision tower (BF16, PMA-admitted); embedding on GPU | optional host embedding |
 | `--compilation-config FULL_AND_PIECEWISE`, async scheduling | full graphs | full captured graphs | equivalent |
-| `--reasoning-parser/--tool-call-parser deepseek_v4`, thinking `high` default | official DSV4 encoding | GGUF Jinja template, generic thinking split | DSV4 encoding (`reasoning_effort`), DSML tool calls |
+| `--reasoning-parser/--tool-call-parser deepseek_v4`, thinking `high` default | official DSV4 encoding | done: native DSV4 encoder, `reasoning_effort`, DSML tool calls | - |
 | `--enable-prompt-tokens-details` | cached-token usage | — | report prefix-cache hits in usage |
 | `--attention-config indexer_tp_shard_min_rows` (idxshard candidate) | TP split of indexer prefill rows | n/a without TP | row-sharded indexer once dense TP exists |
 
@@ -771,3 +959,10 @@ curl --fail-with-body -H 'Content-Type: application/json' --data-binary @request
 These are focused diagnostics, not a frozen-history panel or a Release
 certificate. A/C exact output equality failed; B never published a stream
 or moved weights. The native driver findings remain red.
+
+*Superseded:* the previous paragraph describes the state before the clamp
+correction and the two startup fixes. After them, A, B and C returned
+identical IDs and B moved weights (see
+[Greedy, 32,768-token context](#greedy-32768-token-context-before-the-clamp-correction-80)
+and the current status). The single recovered driver finding remains an
+observation.
