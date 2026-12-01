@@ -81,7 +81,7 @@ Target for every row: the new system, and the other paths deleted (design
 | `--paged-kv-retention-ceiling` | Removed; a stale `paged_kv_tiers` YAML section refuses | Removed; client TTLs are not capped |
 | Nine `--prefix-cache*` flags | The pool reads them on case 1 (budgets, directory, storage, on/off). The ring prefix cache stays off there. | Stay; the pool reads them |
 | `--prefix-cache-storage` values | `device`, `ram`, `disk`, `tiered`; default still `tiered` (interim rule below); `disabled` refuses naming `--no-prefix-cache`. Ring runs keep `device`/`ram`/`tiered` as on develop and refuse `disk`. | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
-| `--prefix-cache-terminal-state` values | `on`, `off`; default `on`; `auto`/`always` refuse | `on`, `off`; default `on` |
+| `--prefix-cache-terminal-state` values | `on`, `off`; default `on`; `auto`/`always` refuse. Parsed only: the pool stores no terminal row and always recomputes the last prompt row (the `off` behaviour); the `on` consumer is step 2 item 3. | `on`, `off`; default `on` |
 | Page and chunk size | Page is `--prefix-cache-block-size` (64), chunk is `--prefill-max-bucket-size` (512); a chunk that is not a whole number of pages refuses on case 1. `ServingGeometryConfig` removed. | Page size is `--prefix-cache-block-size`; prefill chunk is `--prefill-max-bucket-size`, a multiple of it. `ServingGeometryConfig` goes. |
 | RAM budget default | 4096 MB, adapting on case 1 (grows to one full-context request, shrinks to what is admitted, reported at startup); an authored value is exact | 4096, adapting (§4.2) |
 | VRAM budget default | 256 MB (ring) | All that is left (step 5) |
@@ -115,8 +115,13 @@ Rules for every step:
 
 | Step | Delivers | Owner | State |
 |---|---|---|---|
+<<<<<<< HEAD
 | 0 | These documents | Docs writer | Done |
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Done at `8306177b5`, except the defaults named in §1 [reported] |
+=======
+| 0 | These documents | Reviewer | Done |
+| 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Flags landed at `8306177b5`; open: the defaults named in §1 and the pool consumer of `--prefix-cache-terminal-state` (moved to step 2) [reported] |
+>>>>>>> 5ee219d9c (fix(serving): refuse a zero RAM budget and keep retained prefixes within the pool)
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
 | 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Unassigned | Open |
@@ -173,7 +178,9 @@ explicitly, and one device-free test covers the interim refusal.
    compatibility shim remains. [source] The rest is not checked.
 3. **Prefix index (design §7.1–7.5).** One index with block ancestry, reuse
    between requests including a request still running, TTLs from the request,
-   `cached_tokens` in the response. At the pin [source]:
+   `cached_tokens` in the response, and the terminal-state rule of design §7.2
+   (`on`: a full hit samples its first token without a terminal forward;
+   `off`: no stored terminal row), moved here from step 1. At the pin [source]:
    - the HTTP lane builds the session request without the cache fields
      (`ServingBatchDriver.h:595`), so no client TTL reaches the session;
    - nothing reads `prompt_cache_options`;

@@ -99,6 +99,24 @@ TEST(PagedKVTierConfig, ServingGeometryRequiresWholePageChunks)
     EXPECT_FALSE((ServingGeometry{0, 512}.aligned()));
 }
 
+/** @test A zero RAM budget is never read as "all remaining memory": an
+ * explicitly authored zero is refused, naming the flag. */
+TEST(PagedKVTierConfig, ZeroRamBudgetRefuses)
+{
+    PrefixCacheRuntimeConfig prefix;
+    prefix.ram_budget_bytes = 0;
+    prefix.ram_budget_authored = true;
+    try
+    {
+        (void)resolvePackedCPUServingLimits(prefix);
+        ADD_FAILURE() << "an authored zero RAM budget must refuse";
+    }
+    catch (const std::invalid_argument &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("--prefix-cache-ram-budget-mb"), std::string::npos) << e.what();
+    }
+}
+
 /** @test Resolved limits refuse an unconsumed or incomplete disk tier. */
 TEST(PagedKVTierConfig, DiskLimitsRequireQuotaAndDirectory)
 {

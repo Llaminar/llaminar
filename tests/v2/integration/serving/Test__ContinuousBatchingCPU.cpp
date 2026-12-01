@@ -15,6 +15,7 @@
 
 #include "backends/BackendManager.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/ServingStepTrace.h"
 #include "utils/TestOrchestrationHelper.h"
 
@@ -198,6 +199,7 @@ namespace llaminar2::test
                 // it to make a particular topology fit; the planner must cover
                 // the packed whole-layer BOM.
                 config.prefix_cache.ram_budget_bytes = 1024ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
                 // Tiered storage adds the disk tier on CPU; its directory is
                 // the hermetic prefix directory set by the base fixture.
                 config.prefix_cache.storage_mode = PrefixCacheStorageMode::Tiered;
@@ -205,10 +207,10 @@ namespace llaminar2::test
             }
         };
 
-        TEST_F(PooledCPUBatching, PooledServingMissThenSamePrefixHitOnDisk)
+        TEST_F(PooledCPUBatching, PooledServingMissThenSamePrefixHitFromRetainedBacking)
         {
             // Request A: prefill 64 rows, 6 decode steps, then retire. Its
-            // retirement demotes the whole prefix to the disk tier.
+            // retirement keeps the prompt prefix as retained pool backing.
             const auto first = makeRequest(1, 64, 6, 0.0f, 42, 7);
             // Request B: the SAME prompt content (same retention/key identity
             // policy), submitted AFTER A retired; the pooled restore must
@@ -258,12 +260,14 @@ namespace llaminar2::test
             ASSERT_TRUE(outcomes.count(2));
             EXPECT_FALSE(outcomes[1].pooled_hit);
             EXPECT_EQ(outcomes[1].cached_prompt_tokens, 0);
-            EXPECT_EQ(outcomes[1].pooled_source_tier, "");
+            EXPECT_EQ(outcomes[1].pooled_source_tier, "-") << "a miss names no source tier";
             EXPECT_TRUE(outcomes[2].pooled_hit);
             EXPECT_EQ(outcomes[2].cached_prompt_tokens, 63)
                 << "the full 64-row prompt hit restores 63 rows (the terminal "
                    "prompt row is recomputed — never a duplicated token)";
-            EXPECT_EQ(outcomes[2].pooled_source_tier, "disk");
+            // With RAM headroom the retired prefix stays as retained pool
+            // backing; it reaches disk only under RAM pressure.
+            EXPECT_EQ(outcomes[2].pooled_source_tier, "ram");
             EXPECT_FALSE(outcomes[2].tokens.empty());
             EXPECT_EQ(outcomes[2].finish, outcomes[1].finish);
             EXPECT_EQ(outcomes[2].tokens, outcomes[1].tokens);
@@ -781,6 +785,8 @@ namespace llaminar2::test
         trace.context = 1024;
         trace.vocab = runner_->vocabSize();
         trace.capacity = 2;
+        // The replay must chunk prefill exactly as the recording did.
+        trace.chunk = runner_->config().prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize);
         auto submit = [&](int step, ServingBatchRequest request) {
             ServingStepTrace::Command command;
             command.kind = ServingStepTrace::Command::Kind::Submit;
@@ -849,6 +855,8 @@ namespace llaminar2::test
         trace.context = 1024;
         trace.vocab = runner_->vocabSize();
         trace.capacity = 3;
+        // The replay must chunk prefill exactly as the recording did.
+        trace.chunk = runner_->config().prefill_max_bucket_size.value_or(kDefaultPrefillGraphMaxBucketSize);
         runner_->setServingTraceRecorder(std::make_shared<ServingStepTraceRecorder>(trace));
 
         auto submit = [&](int step, ServingBatchRequest request) {

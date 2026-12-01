@@ -22706,7 +22706,15 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             const bool dense = single_cpu && !device_configs.front().mtp_enabled &&
                 profile.expert_count == 0 && profile.gdn_state_size == 0 && !profile.flash_next;
             const auto &prefix = plan_.runtime.prefix_cache;
-            auto limits = resolvePackedCPUServingLimits(prefix);
+            PagedKVTierLimits limits;
+            try
+            {
+                limits = resolvePackedCPUServingLimits(prefix);
+            }
+            catch (const std::invalid_argument &refused)
+            {
+                return setError(refused.what());
+            }
             const auto kv_storage = resolveKVCacheStoragePrecision(plan_.runtime.kv_cache_precision, true);
             const auto selection = resolvePackedCPUServingRoute({
                 .serving = config_.serve_mode,
@@ -27028,8 +27036,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 runner_->primaryDeviceId(), CPUStoragePlacement::local(), &error);
             if (!instance) return false;
             auto admitted = std::make_unique<PagedKVInstance>(std::move(*instance));
+            // Retained prefixes share the pool's own frames, so their frame cap
+            // is the admitted pool, not the request count: a prompt longer than
+            // one page per running request must still be retainable.
+            const auto pool_frames = admitted->pool().geometry().frames;
             auto slots = std::make_unique<PooledServingSlotOwner>(
-                *admitted, capacity, kLocalCPURouteTrustDomain, capacity, capacity, 0,
+                *admitted, capacity, kLocalCPURouteTrustDomain, capacity, capacity, pool_frames,
                 plan_.runtime.prefix_cache.enabled ? PooledPrefixReuse::Enabled
                                                    : PooledPrefixReuse::Disabled);
             pooled_instance_ = std::move(admitted);

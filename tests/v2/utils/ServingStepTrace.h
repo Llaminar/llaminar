@@ -82,6 +82,8 @@ namespace llaminar2::test
         int context = 0;
         int vocab = 0;
         int capacity = 0;
+        /** Prefill chunk the recording ran with (the session's chunk size). */
+        int chunk = 0;
         std::vector<Command> commands;
         std::vector<Admission> admissions;
         std::vector<ContinuationCell> continuations;
@@ -156,7 +158,7 @@ namespace llaminar2::test
             std::ofstream out(path);
             out << (coverage == LogitCoverage::FullVocabulary ? "llaminar-serving-trace v2-full\n"
                                                              : "llaminar-serving-trace v1\n");
-            out << "geometry " << context << ' ' << vocab << ' ' << capacity << '\n';
+            out << "geometry " << context << ' ' << vocab << ' ' << capacity << ' ' << chunk << '\n';
             for (const auto &c : commands)
             {
                 switch (c.kind)
@@ -333,7 +335,22 @@ namespace llaminar2::test
                     if (geometry_seen)
                         throw std::runtime_error("duplicate serving trace geometry");
                     s >> trace.context >> trace.vocab >> trace.capacity;
-                    if (trace.context <= 0 || trace.vocab <= 0 || trace.capacity <= 0)
+                    // Recordings made before the chunk was part of the
+                    // geometry ran with the former fixed 64-token chunk. A
+                    // present chunk must be a whole integer token.
+                    trace.chunk = 64;
+                    std::string token;
+                    if (!(s >> token))
+                        s.clear(); // The optional field is absent, not incomplete.
+                    else
+                    {
+                        char *end = nullptr;
+                        const long chunk = std::strtol(token.c_str(), &end, 10);
+                        if (end != token.c_str() + token.size())
+                            throw std::runtime_error("trailing serving trace fields: geometry");
+                        trace.chunk = static_cast<int>(chunk);
+                    }
+                    if (trace.context <= 0 || trace.vocab <= 0 || trace.capacity <= 0 || trace.chunk <= 0)
                         throw std::runtime_error("invalid serving trace geometry");
                     geometry_seen = true;
                 }
@@ -678,7 +695,7 @@ namespace llaminar2::test
             try { trace.validateSchedule(); }
             catch (const std::exception &failure) { return failure.what(); }
             auto executor = std::make_shared<ServingStepTraceReplayer>(trace);
-            ServingSession session(*executor, trace.context, trace.vocab);
+            ServingSession session(*executor, trace.context, trace.vocab, trace.chunk);
             session.setTraceRecorder(executor);
             std::map<std::uint64_t, ServingContinuationManifest> suspended;
             std::string error;

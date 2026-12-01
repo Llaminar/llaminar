@@ -52,7 +52,7 @@ namespace llaminar2::test
         } cleanup{path};
         ServingStepTrace trace;
         trace.coverage = ServingStepTrace::LogitCoverage::FullVocabulary;
-        trace.context = 32; trace.vocab = 2; trace.capacity = 1;
+        trace.context = 32; trace.vocab = 2; trace.capacity = 1; trace.chunk = 64;
         trace.steps.emplace_back();
         auto &command = trace.commands.emplace_back();
         command.request.id = 1;

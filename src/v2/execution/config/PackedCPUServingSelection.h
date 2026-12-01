@@ -30,6 +30,7 @@
 #include "execution/config/RuntimeConfig.h"
 
 #include <cctype>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -149,6 +150,11 @@ namespace llaminar2
      */
     inline PagedKVTierLimits resolvePackedCPUServingLimits(const PrefixCacheRuntimeConfig &prefix)
     {
+        // Zero is never "unlimited": an authored RAM budget is an exact upper
+        // limit, and the default is a finite starting point.
+        if (prefix.ram_budget_bytes == 0)
+            throw std::invalid_argument(
+                "--prefix-cache-ram-budget-mb must be positive: the RAM budget is a finite upper limit");
         PagedKVTierLimits limits;
         limits.pool_cap_bytes = prefix.ram_budget_bytes;
         limits.pool_cap_exact = prefix.ram_budget_authored;
