@@ -1130,6 +1130,14 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    # Lightning-indexer throughput at release geometry (512-row prefill chunk and
+    # one decode row at 32K, 256K and 1M). Economy measurement only.
+    add_executable(v2_perf_cuda_deepseek4_indexer performance/kernels/Perf__CUDADeepSeekV4Indexer.cpp)
+    target_link_libraries(v2_perf_cuda_deepseek4_indexer PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    add_v2_test(V2_Perf_CUDA_DeepSeekV4Indexer
+        COMMAND $<TARGET_FILE:v2_perf_cuda_deepseek4_indexer>
+        LABELS "V2;Perf;CUDA;DeepSeekV4;Economy"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 600)
     # The real checkpoint's q_a_norm (q_lora_rank 1024) exceeded the GPU
     # head-staging buffer and failed graph materialization.
     add_v2_test(V2_Integration_CUDA_DeepSeekV4WidePlainNorm
