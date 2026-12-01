@@ -119,7 +119,7 @@ Rules for every step:
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Flags landed at `8306177b5`; open: the defaults named in §1 and the pool consumer of `--prefix-cache-terminal-state` (moved to step 2) [reported] |
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
-| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: batch-inference-eval (PCAI) [reported]. MoE and Qwen4exp: unassigned | Open |
+| 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Hybrid and MTP: batch-inference-eval (PCAI), assigned by the operator. MoE and Qwen4exp: unassigned | Open |
 | 5 | The pool on CUDA and ROCm | Drafted by the PCAI implementer; validated on hosts the operator provides | Not started |
 | 6 | More than one participant, rank and host | Unassigned | Not started |
 | 7 | `oneshot`, chat and `benchmark` on the session; response custody | Serving implementer (Mac) for HTTP custody; rest unassigned | Open |
