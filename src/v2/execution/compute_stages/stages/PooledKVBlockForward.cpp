@@ -121,6 +121,13 @@ std::size_t PooledKVBlockForward::freshFramesFor(int rows) const
     return planSuffix(rows).fresh();
 }
 
+std::size_t PooledKVBlockForward::growthFramesTo(int target_rows) const
+{
+    if (!request_ || target_rows <= position_)
+        return 0;
+    return planSuffix(target_rows - position_).fresh();
+}
+
 bool PooledKVBlockForward::prepare(int rows)
 {
     if (!request_ || update_ || rows <= 0 || rows > std::numeric_limits<int>::max() - position_)

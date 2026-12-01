@@ -180,6 +180,14 @@ public:
     PooledFrameReclaim reclaimIdleFrames(std::size_t needed_frames);
 
     /**
+     * @brief Append the frames of every idle retained backing reclaimIdleFrames() could release.
+     *
+     * The same eligibility: RAM-backed records with no live holder. Frames
+     * may repeat when idle backings share pages; callers count them once.
+     */
+    void appendIdleBackingFrames(std::vector<PhysicalPagePool::FrameHandle> &out) const;
+
+    /**
      * @brief Demote the TAIL pages of one idle prefix to the disk tier.
      * @param namespace_id/prefix_id Record identity.
      * @param binding The binding whose live publication holds the prefix

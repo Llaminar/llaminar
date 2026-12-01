@@ -1082,6 +1082,256 @@ TEST(PooledServingSlotOwner, PooledRefusalNeverFallsBackToRing)
     ASSERT_TRUE(session.idle());
 }
 
+/** @test Completion-plan arithmetic: future growth is overcommitted, never
+ * frames. Two requests at 4K that can each reach 32K are admissible in a 40K
+ * pool (the design example, in pages of 1K), because the first can finish
+ * and hand its frames to the second. */
+TEST(PooledCompletionPlan, OvercommitsGrowthOnlyWhileAnOrderExists)
+{
+    std::vector<PooledPlanEntry> two{{0, 28, 4}, {1, 28, 4}};
+    EXPECT_EQ(pooledPlanRequiredFrames(two), 28u);
+    EXPECT_TRUE(pooledPlanFeasible(two, 40 - 8));
+    // A third such request still fits: each finisher releases its 4K plus
+    // its growth, so the order needs only the largest growth up front.
+    std::vector<PooledPlanEntry> three{{0, 28, 4}, {1, 28, 4}, {2, 28, 4}};
+    EXPECT_TRUE(pooledPlanFeasible(three, 40 - 12));
+    // Too little room for even the smallest remaining growth: no order.
+    EXPECT_FALSE(pooledPlanFeasible(three, 27));
+    // Smallest growth first, and releases accumulate along the order.
+    std::vector<PooledPlanEntry> mixed{{0, 10, 0}, {1, 3, 6}, {2, 12, 1}};
+    EXPECT_EQ(pooledPlanRequiredFrames(mixed), 6u) << "max(3, 10 - 6, 12 - 6)";
+    EXPECT_EQ(mixed.front().slot, 1) << "the plan runs the smallest growth first";
+}
+
+namespace
+{
+/** @brief Run one pooled step of @p rows on @p seat with exact zero projections. */
+void runPooledStep(PooledKVBlockForward &seat, int rows)
+{
+    ASSERT_TRUE(seat.prepare(rows)) << "a planned step never meets pool pressure";
+    std::vector<float> k(static_cast<std::size_t>(rows) * 8, 0.25f), v(k.size(), -0.25f);
+    seat.writeLayer({0}, k, v);
+    ASSERT_TRUE(seat.consumeLayer({0}, [](const auto &) { return true; }));
+    seat.commit();
+}
+} // namespace
+
+/** @test The production owner's plan holds rows when growing every seat at
+ * once would leave no completion order, lets the seat the plan finishes
+ * first grow, and never lets a step meet pool pressure. Peaks overcommit the
+ * pool (two 16-page peaks in 20 frames). */
+TEST(PooledServingSlotOwner, PlanStepHoldsRowsToKeepACompletionOrder)
+{
+    ScopedPrefixKVCounters counters;
+    SlotFixture fx(2, /*disk=*/false, 40 * 1024);
+    ASSERT_EQ(fx.pool_frames, 20u);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 4, fx.pool_frames,
+        PooledPrefixReuse::Disabled);
+    std::string error;
+    int restored = -1;
+    for (int slot = 0; slot < 2; ++slot)
+    {
+        std::vector<int32_t> prompt(16);
+        for (int i = 0; i < 16; ++i) prompt[i] = 100 * (slot + 1) + i;
+        ASSERT_EQ(owner.admissionVerdict(128, error), PooledAdmission::Admit) << error;
+        ASSERT_TRUE(owner.admitSlot(slot, 70 + slot, "", "", prompt, restored, error)) << error;
+        owner.setPeakRows(slot, 128);
+    }
+    // Lockstep growth of both seats, 16 rows per step; a seat that reaches
+    // its peak finishes and releases its frames.
+    bool held = false;
+    std::array<bool, 2> finished{false, false};
+    for (int step = 0; step < 32 && !(finished[0] && finished[1]); ++step)
+    {
+        std::vector<int> slots;
+        std::vector<std::vector<int>> rows;
+        for (int slot = 0; slot < 2; ++slot)
+            if (!finished[static_cast<std::size_t>(slot)])
+            {
+                slots.push_back(slot);
+                rows.emplace_back(16, 1);
+            }
+        const auto allowed = owner.planStep(slots, rows);
+        ASSERT_FALSE(allowed.empty()) << "the plan always lets one request grow";
+        held = held || allowed.size() < slots.size();
+        for (const auto index : allowed)
+        {
+            auto *seat = owner.bindingFor(slots[index]);
+            runPooledStep(*seat, 16);
+            if (seat->position() == 128)
+            {
+                finished[static_cast<std::size_t>(slots[index])] = true;
+                owner.releaseSlot(slots[index]);
+            }
+        }
+    }
+    EXPECT_TRUE(finished[0] && finished[1]) << "both requests reached their peaks";
+    EXPECT_TRUE(held) << "two 16-page peaks in 20 frames cannot grow in lockstep to the end";
+    EXPECT_GT(ScopedPrefixKVCounters::value("pooled_plan_held_rows"), 0.0);
+}
+
+/** @test Admission verdicts: a request that can never fit is refused; one
+ * whose growth exceeds what running work can ever give back waits. */
+TEST(PooledServingSlotOwner, AdmissionVerdictRefusesNeverFitAndWaitsForRelease)
+{
+    SlotFixture fx(2, /*disk=*/false, 40 * 1024);
+    ASSERT_EQ(fx.pool_frames, 20u);
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, 4, 4, fx.pool_frames,
+        PooledPrefixReuse::Disabled);
+    std::string error;
+    // 160 rows need 20 pages plus a copied tail: more than the whole pool.
+    EXPECT_EQ(owner.admissionVerdict(160, error), PooledAdmission::Refuse);
+    EXPECT_NE(error.find("more than the whole pool"), std::string::npos) << error;
+    // Ten frames held outside the serving seats never come back to them.
+    auto outside = fx.instance->pool().tryAdmit(10);
+    ASSERT_TRUE(outside.has_value());
+    std::vector<int32_t> prompt(16, 7);
+    int restored = -1;
+    ASSERT_TRUE(owner.admitSlot(0, 90, "", "", prompt, restored, error)) << error;
+    owner.setPeakRows(0, 48);
+    runPooledStep(*owner.bindingFor(0), 16);
+    // Running: growth 4, release 2; free 8. A request needing 13 pages can
+    // only start after the running one releases (2) and still not fit.
+    EXPECT_EQ(owner.admissionVerdict(96, error), PooledAdmission::Wait);
+    EXPECT_NE(error.find("cannot finish every running request"), std::string::npos) << error;
+    EXPECT_EQ(owner.admissionVerdict(48, error), PooledAdmission::Admit) << error;
+    owner.releaseSlot(0);
+}
+
+namespace
+{
+/** @brief Scripted pooled executor for completion-plan admission and step refusal. */
+class PooledPlanScriptedRows final : public IServingRowExecutor
+{
+public:
+    static constexpr int kVocab = 8;
+    int wait_peak_above = 1 << 30;      ///< Admission waits for peaks above this.
+    std::vector<std::uint64_t> admitted; ///< Request ids in pooled admission order.
+    std::uint64_t refuse_step_with_request = 0; ///< Refuse once when this slot's id is in a decode group.
+    bool refused_once = false;
+    std::vector<std::uint64_t> slot_request = std::vector<std::uint64_t>(4, 0);
+    bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override
+    {
+        refused_ = false;
+        if (!refused_once && refuse_step_with_request && slots.size() > 1)
+            for (const int slot : slots)
+                if (slot_request[static_cast<std::size_t>(slot)] == refuse_step_with_request)
+                {
+                    refused_once = true;
+                    refused_ = true;
+                    return false;
+                }
+        logits_.assign(rows.size() * kVocab, 0.0f);
+        for (std::size_t r = 0; r < rows.size(); ++r)
+            logits_[r * kVocab + 3] = 1.0f;
+        return true;
+    }
+    const float *servingRowLogits(int row) const override { return logits_.data() + row * kVocab; }
+    bool resetServingRow(int) override { return true; }
+    int restoreServingRowPrefix(int, const std::vector<int32_t> &, PrefixLookupResult &admission) override
+    {
+        admission = {};
+        return 0;
+    }
+    bool harvestServingRowPrefix(int, const PrefixLookupResult &, const std::vector<int32_t> &) override
+    {
+        return true;
+    }
+    bool pooledConfigured() const override { return true; }
+    bool pooledAdmit(int slot, std::uint64_t id, std::string_view, std::string_view,
+                     const std::vector<int32_t> &, int &restored,
+                     PooledServingObservation &observation) override
+    {
+        admitted.push_back(id);
+        slot_request[static_cast<std::size_t>(slot)] = id;
+        restored = 0;
+        observation = PooledServingObservation{};
+        observation.source_tier = "-";
+        return true;
+    }
+    PooledAdmission pooledAdmission(int peak_rows, std::string &reason) override
+    {
+        if (peak_rows > wait_peak_above)
+        {
+            reason = "scripted wait";
+            return PooledAdmission::Wait;
+        }
+        reason.clear();
+        return PooledAdmission::Admit;
+    }
+    bool servingStepRefusedBeforeSubmission() const override { return refused_; }
+    std::string servingRowError() const override { return refused_ ? "scripted pool shortfall" : ""; }
+
+private:
+    std::vector<float> logits_;
+    bool refused_ = false;
+};
+
+ServingBatchRequest planRequest(std::uint64_t id, std::size_t prompt, int max_new)
+{
+    ServingBatchRequest request;
+    request.id = id;
+    request.prompt.assign(prompt, 5);
+    request.max_new_tokens = max_new;
+    request.sampling.temperature = 0.0f;
+    request.sampling.top_k = 1;
+    request.sampling.seed = static_cast<unsigned int>(id);
+    return request;
+}
+} // namespace
+
+/** @test FIFO under pool pressure: a big head that must wait keeps waiting
+ * and a smaller request behind it never overtakes it; once the head may
+ * start it is admitted first. */
+TEST(PooledServingSlotOwner, PoolWaitingHeadIsNeverOvertaken)
+{
+    PooledPlanScriptedRows rows;
+    rows.wait_peak_above = 20;
+    ServingSession session(rows, 64, PooledPlanScriptedRows::kVocab);
+    std::string error;
+    ASSERT_TRUE(session.begin(3, 3, error));
+    ASSERT_NE(session.submit(planRequest(1, 4, 6), error), ServingSubmissionOutcome::Refused);
+    (void)session.step(); // Request 1 runs.
+    ASSERT_NE(session.submit(planRequest(2, 4, 30), error), ServingSubmissionOutcome::Refused); // peak 34
+    ASSERT_NE(session.submit(planRequest(3, 4, 2), error), ServingSubmissionOutcome::Refused);  // peak 6
+    for (int step = 0; step < 3; ++step)
+        (void)session.step();
+    EXPECT_EQ(rows.admitted, std::vector<std::uint64_t>({1})) << "the small request must not overtake the head";
+    rows.wait_peak_above = 1 << 30;
+    for (int step = 0; step < 64 && !session.idle(); ++step)
+        (void)session.step();
+    EXPECT_TRUE(session.idle());
+    EXPECT_EQ(rows.admitted, std::vector<std::uint64_t>({1, 2, 3}));
+}
+
+/** @test A step refused before submission fails only the newest request of
+ * that step; its peers keep their state and finish normally. */
+TEST(PooledServingSlotOwner, RefusedStepFailsOnlyItsNewestRequest)
+{
+    PooledPlanScriptedRows rows;
+    rows.refuse_step_with_request = 2;
+    ServingSession session(rows, 64, PooledPlanScriptedRows::kVocab);
+    std::string error;
+    ASSERT_TRUE(session.begin(2, 2, error));
+    ASSERT_NE(session.submit(planRequest(1, 3, 5), error), ServingSubmissionOutcome::Refused);
+    ASSERT_NE(session.submit(planRequest(2, 3, 5), error), ServingSubmissionOutcome::Refused);
+    std::map<std::uint64_t, ServingBatchEvent> terminal;
+    std::map<std::uint64_t, std::size_t> tokens;
+    for (int step = 0; step < 64 && !session.idle(); ++step)
+        for (const auto &event : session.step())
+        {
+            tokens[event.id] += event.tokens.size();
+            if (event.finished()) terminal[event.id] = event;
+        }
+    ASSERT_TRUE(session.idle());
+    ASSERT_TRUE(rows.refused_once);
+    ASSERT_EQ(terminal.size(), 2u);
+    EXPECT_EQ(terminal[1].finish, ServingFinishReason::Length) << terminal[1].error;
+    EXPECT_EQ(tokens[1], 5u) << "the older request continues as if nothing happened";
+    EXPECT_EQ(terminal[2].finish, ServingFinishReason::Error);
+    EXPECT_NE(terminal[2].error.find("scripted pool shortfall"), std::string::npos) << terminal[2].error;
+}
+
 /** @test R52 session wiring: with a pooled executor, promotion calls
  * pooledAdmit INSTEAD of the ring restore (the ring restore is not called),
  * and retirement calls pooledDemote before the reset. */

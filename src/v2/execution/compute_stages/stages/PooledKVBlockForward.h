@@ -45,6 +45,15 @@ public:
      */
     std::size_t freshFramesFor(int rows) const;
     /**
+     * @brief Fresh frames this request still needs to grow to @p target_rows KV rows.
+     *
+     * The suffix plan of one step covering every remaining row: an upper
+     * bound for any split into steps, since each later step extends its own
+     * private tail in place. Zero when no request is live or the target is
+     * already reached.
+     */
+    std::size_t growthFramesTo(int target_rows) const;
+    /**
      * @brief Append the exact projected token rows from the next named layer.
      * @param layer Next authenticated physical layer.
      * @param keys Exact FP32 K projection bank.

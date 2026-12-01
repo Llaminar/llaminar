@@ -206,6 +206,22 @@ PooledFrameReclaim PooledKVPrefixFlow::reclaimIdleFrames(std::size_t needed_fram
     return out;
 }
 
+void PooledKVPrefixFlow::appendIdleBackingFrames(
+    std::vector<PhysicalPagePool::FrameHandle> &out) const
+{
+    for (std::size_t i = 0; i < count_; ++i)
+    {
+        const auto &rec = records_[i];
+        if (rec.ram == nullptr || rec.live || rec.holders != 0)
+            continue;
+        const auto &snapshot = rec.ram->snapshot();
+        if (!snapshot.valid())
+            continue;
+        for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
+            out.push_back(snapshot.pageAt(page)->frameIdentity());
+    }
+}
+
 bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool live)
 {
     auto *rec = findRecord(ns, prefix);

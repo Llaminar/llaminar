@@ -288,14 +288,60 @@ namespace llaminar2::test
             }
         };
 
-        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
-        double prefixKVCounter(const char *name)
+        /** @brief Sum of one PerfStats counter of @p category since the last reset. */
+        double perfCounter(const char *category, const char *name)
         {
             double total = 0;
-            for (const auto &record : PerfStatsCollector::snapshot({"prefix_kv"}))
+            for (const auto &record : PerfStatsCollector::snapshot({category}))
                 if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
                     total += record.value;
             return total;
+        }
+
+        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
+        double prefixKVCounter(const char *name) { return perfCounter("prefix_kv", name); }
+
+        /**
+         * The pool's completion plan admits requests whose peaks together
+         * exceed the pool, because it overcommits only future growth: three
+         * requests of 200 prompt plus 200 output rows (51 pages each, 153 in
+         * all) start at once in a 148-page pool. The plan holds rows when
+         * lockstep growth would leave no completion order, so no step ever
+         * meets a shortfall, no request fails, and every request's tokens
+         * equal its solo run.
+         */
+        TEST_F(PooledCPUBatchingTightPool, AdmitsOvercommittedPeaksAndFinishesEveryRequest)
+        {
+            const std::vector<ServingBatchRequest> requests{
+                makeRequest(11, 200, 200, 0.0f, 42, 31),
+                makeRequest(12, 200, 200, 0.0f, 42, 32),
+                makeRequest(13, 200, 200, 0.0f, 42, 33),
+            };
+            std::map<std::uint64_t, Outcome> alone;
+            for (const auto &request : requests)
+                alone[request.id] = solo(request);
+            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv,serving", 1);
+            PerfStatsCollector::reset();
+            const auto together = run({{0, requests}});
+            for (const auto &request : requests)
+            {
+                ASSERT_TRUE(together.count(request.id));
+                const auto &outcome = together.at(request.id);
+                EXPECT_EQ(outcome.finish, ServingFinishReason::Length) << "request " << request.id;
+                EXPECT_EQ(outcome.tokens.size(), 200u) << "request " << request.id;
+                EXPECT_EQ(outcome.tokens, alone.at(request.id).tokens) << "request " << request.id;
+            }
+            EXPECT_EQ(perfCounter("serving", "pool_admission_waits"), 0.0)
+                << "all three are admitted at once: the plan overcommits growth";
+            EXPECT_EQ(perfCounter("serving", "pool_admission_refusals"), 0.0);
+            EXPECT_EQ(perfCounter("serving", "pool_step_refusals"), 0.0);
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            EXPECT_GT(prefixKVCounter("pooled_plan_held_rows"), 0.0)
+                << "153 pages of peaks in 148 cannot all grow in lockstep";
+            unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            unsetenv("LLAMINAR_PERF_STATS_FILTER");
+            PerfStatsCollector::reset();
         }
 
         /**

@@ -37,6 +37,7 @@
 #pragma once
 #include "execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "execution/prefix_cache/PooledKVPrefixFlow.h"
+#include "execution/serving/PooledCompletionPlan.h"
 #include "planning/PagedKVInstance.h"
 
 #include <cstdint>
@@ -60,6 +61,14 @@ struct PooledServingObservation
     int restored_rows = 0;
     int matched_blocks = 0;
     std::string source_tier;
+};
+
+/** @brief Whether a queued request may enter the pool now. */
+enum class PooledAdmission
+{
+    Admit,  ///< A completion order exists with the request added.
+    Wait,   ///< Not now; it can fit once running requests finish.
+    Refuse, ///< It can never fit in this pool.
 };
 
 /** @brief Whether retired prompts stay reusable as shared prefixes. */
@@ -121,6 +130,33 @@ public:
     bool reclaimForStep(const std::vector<int> &slots,
         const std::vector<std::vector<int>> &rows, std::string &error);
 
+    /**
+     * @brief Decide whether a queued request whose KV can reach @p peak_rows may start.
+     *
+     * The proposed request needs its whole peak as growth (an upper bound:
+     * a prefix hit only lowers it). It is admitted when a completion order
+     * exists for every running request plus it, counting free frames and
+     * the frames idle retained prefixes would give back. Nothing is
+     * reserved: running requests protect only what their next step needs.
+     * @param reason Set for Wait and Refuse.
+     */
+    PooledAdmission admissionVerdict(int peak_rows, std::string &reason) const;
+
+    /** @brief Record the peak KV rows of the request admitted on @p slot. */
+    void setPeakRows(int slot, int peak_rows);
+
+    /**
+     * @brief Choose which rows of a step may run without breaking the completion plan.
+     *
+     * When every row can run and a completion order still exists afterwards,
+     * all run. Otherwise rows are added in plan order (smallest remaining
+     * growth first) while the plan holds, so the request the plan finishes
+     * first grows and the others wait for a later step.
+     * @return Indices into @p slots of the rows that may run, in input order.
+     */
+    std::vector<std::size_t> planStep(const std::vector<int> &slots,
+        const std::vector<std::vector<int>> &rows) const;
+
     /** @return The slot's live binding (nullptr after release). */
     PooledKVBlockForward *bindingFor(int slot) const noexcept;
 
@@ -160,6 +196,16 @@ private:
      * (equals its own identity for miss/disk/ram-owner admissions; names an
      * older record for a shared-stem attach). */
     std::vector<std::pair<std::uint64_t, std::uint64_t>> flow_record_;
+    /** @brief Peak KV rows of each seat's request (0 when no request is admitted). */
+    std::vector<int> peak_rows_;
+    /** @brief Plan entries of the running seats and the frames available to them. */
+    struct PlanState
+    {
+        std::vector<PooledPlanEntry> entries;
+        std::size_t available = 0;
+    };
+    /** @brief Measure the running seats' growth and release and the available frames. */
+    PlanState planState() const;
     /** @brief Close a seat without record operations (holder already dropped). */
     void clearSeat(int slot) noexcept;
     /** @brief Complete a RAM-observation admission on @p slot. */

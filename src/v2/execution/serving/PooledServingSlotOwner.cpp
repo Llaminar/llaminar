@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace llaminar2
@@ -36,6 +39,7 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
     key_.resize(static_cast<std::size_t>(slots_));
     flow_record_.resize(static_cast<std::size_t>(slots_));
     intent_cls_.resize(static_cast<std::size_t>(slots_));
+    peak_rows_.assign(static_cast<std::size_t>(slots_), 0);
     flow_ = std::make_unique<PooledKVPrefixFlow>(instance_,
         metadata_capacity, retention_capacity, trust_domain_,
         ram_capacity);
@@ -67,6 +71,184 @@ bool PooledServingSlotOwner::reclaimForStep(const std::vector<int> &slots,
         " are free after releasing " + std::to_string(reclaim.records) +
         " idle retained prefixes; the rest are held by running requests";
     return false;
+}
+
+namespace
+{
+/** @brief One frame identity within a single pool (index and incarnation). */
+using FrameKey = std::pair<std::size_t, std::uint64_t>;
+
+FrameKey frameKey(const PhysicalPagePool::FrameHandle &handle) noexcept
+{
+    return {handle.index, handle.generation};
+}
+
+/** @brief Distinct frames of one committed seat publication. */
+std::vector<FrameKey> seatFrames(const PooledKVBlockForward &seat)
+{
+    std::vector<FrameKey> frames;
+    const auto &snapshot = seat.publication().snapshot;
+    if (!seat.publication().live() || !snapshot.valid())
+        return frames;
+    frames.reserve(snapshot.pageCount());
+    for (std::size_t page = 0; page < snapshot.pageCount(); ++page)
+        frames.push_back(frameKey(snapshot.pageAt(page)->frameIdentity()));
+    std::sort(frames.begin(), frames.end());
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
+}
+} // namespace
+
+PooledServingSlotOwner::PlanState PooledServingSlotOwner::planState() const
+{
+    PlanState state;
+    // How many running seats reference each frame: a frame is a seat's
+    // release only when no other running seat still reads it.
+    std::vector<std::vector<FrameKey>> frames(static_cast<std::size_t>(slots_));
+    std::map<FrameKey, int> readers;
+    for (int slot = 0; slot < slots_; ++slot)
+    {
+        const auto *seat = bindingFor(slot);
+        if (seat == nullptr || peak_rows_[static_cast<std::size_t>(slot)] <= 0)
+            continue;
+        frames[static_cast<std::size_t>(slot)] = seatFrames(*seat);
+        for (const auto &frame : frames[static_cast<std::size_t>(slot)])
+            ++readers[frame];
+    }
+    for (int slot = 0; slot < slots_; ++slot)
+    {
+        const auto *seat = bindingFor(slot);
+        const int peak = peak_rows_[static_cast<std::size_t>(slot)];
+        if (seat == nullptr || peak <= 0)
+            continue;
+        PooledPlanEntry entry;
+        entry.slot = slot;
+        entry.growth = seat->growthFramesTo(peak);
+        for (const auto &frame : frames[static_cast<std::size_t>(slot)])
+            if (readers[frame] == 1)
+                ++entry.release;
+        state.entries.push_back(entry);
+    }
+    // Idle retained frames no running seat reads are available too: the
+    // reclaim before each step gives them back on demand.
+    std::vector<PhysicalPagePool::FrameHandle> idle;
+    flow_->appendIdleBackingFrames(idle);
+    std::vector<FrameKey> idle_keys;
+    idle_keys.reserve(idle.size());
+    for (const auto &handle : idle)
+        if (!readers.count(frameKey(handle)))
+            idle_keys.push_back(frameKey(handle));
+    std::sort(idle_keys.begin(), idle_keys.end());
+    idle_keys.erase(std::unique(idle_keys.begin(), idle_keys.end()), idle_keys.end());
+    state.available = instance_.pool().unprotectedFrames() + idle_keys.size();
+    return state;
+}
+
+PooledAdmission PooledServingSlotOwner::admissionVerdict(int peak_rows, std::string &reason) const
+{
+    reason.clear();
+    if (peak_rows <= 0)
+    {
+        reason = "pooled admission requires a positive peak";
+        return PooledAdmission::Refuse;
+    }
+    // Upper bound of the request's own growth: every block of its peak plus
+    // one copied tail block after a prefix attach.
+    const auto page = static_cast<std::size_t>(page_tokens_);
+    const std::size_t growth = (static_cast<std::size_t>(peak_rows) + page - 1) / page + 1;
+    const auto &geometry = instance_.pool().geometry();
+    if (growth > geometry.frames)
+    {
+        reason = "the request can reach " + std::to_string(peak_rows) + " KV rows (" +
+            std::to_string(growth) + " pages), more than the whole pool of " +
+            std::to_string(geometry.frames) + " pages";
+        return PooledAdmission::Refuse;
+    }
+    auto state = planState();
+    state.entries.push_back({-1, growth, 0});
+    const auto required = pooledPlanRequiredFrames(state.entries);
+    if (required <= state.available)
+        return PooledAdmission::Admit;
+    reason = "the pool cannot finish every running request with this one added: it needs " +
+        std::to_string(required) + " pages available and has " + std::to_string(state.available);
+    return PooledAdmission::Wait;
+}
+
+void PooledServingSlotOwner::setPeakRows(int slot, int peak_rows)
+{
+    if (slot < 0 || slot >= slots_)
+        throw std::out_of_range("pooled peak for a seat outside the admitted range");
+    peak_rows_[static_cast<std::size_t>(slot)] = std::max(0, peak_rows);
+}
+
+std::vector<std::size_t> PooledServingSlotOwner::planStep(const std::vector<int> &slots,
+    const std::vector<std::vector<int>> &rows) const
+{
+    std::vector<std::size_t> all(slots.size());
+    for (std::size_t i = 0; i < all.size(); ++i)
+        all[i] = i;
+    if (slots.size() != rows.size())
+        return all; // The forward refuses the malformed step itself.
+    const auto state = planState();
+    // The state after a candidate subset of the step runs: its fresh frames
+    // leave the available pool, move from growth to held, and return when
+    // that request finishes.
+    struct Step
+    {
+        std::size_t index;
+        int slot;
+        std::size_t fresh;
+    };
+    std::vector<Step> steps;
+    for (std::size_t i = 0; i < slots.size(); ++i)
+    {
+        const auto *seat = bindingFor(slots[i]);
+        const auto fresh = seat && !rows[i].empty()
+            ? seat->freshFramesFor(static_cast<int>(rows[i].size())) : 0;
+        steps.push_back({i, slots[i], fresh});
+    }
+    const auto feasibleWith = [&](const std::vector<Step> &chosen) {
+        auto entries = state.entries;
+        std::size_t used = 0;
+        for (const auto &step : chosen)
+        {
+            used += step.fresh;
+            for (auto &entry : entries)
+                if (entry.slot == step.slot)
+                {
+                    entry.growth -= std::min(entry.growth, step.fresh);
+                    entry.release += step.fresh;
+                }
+        }
+        return used <= state.available &&
+            pooledPlanRequiredFrames(entries) <= state.available - used;
+    };
+    if (feasibleWith(steps))
+        return all;
+    // Plan order: the request with the least remaining growth finishes first.
+    const auto growthOf = [&](int slot) {
+        for (const auto &entry : state.entries)
+            if (entry.slot == slot) return entry.growth;
+        return std::size_t{0};
+    };
+    std::vector<Step> order = steps;
+    std::stable_sort(order.begin(), order.end(),
+        [&](const Step &a, const Step &b) { return growthOf(a.slot) < growthOf(b.slot); });
+    std::vector<Step> chosen;
+    for (const auto &step : order)
+    {
+        chosen.push_back(step);
+        if (!feasibleWith(chosen))
+            chosen.pop_back();
+    }
+    std::vector<std::size_t> allowed;
+    for (const auto &step : chosen)
+        allowed.push_back(step.index);
+    std::sort(allowed.begin(), allowed.end());
+    if (allowed.size() < steps.size())
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_plan_held_rows",
+            static_cast<double>(steps.size() - allowed.size()), "pooled_prefix", "cpu");
+    return allowed;
 }
 
 PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
@@ -487,6 +669,7 @@ void PooledServingSlotOwner::clearSeat(int slot) noexcept
     key_[static_cast<std::size_t>(slot)].clear();
     flow_record_[static_cast<std::size_t>(slot)] = {0, 0};
     intent_cls_[static_cast<std::size_t>(slot)] = RetentionClass::Default;
+    peak_rows_[static_cast<std::size_t>(slot)] = 0;
 }
 
 void PooledServingSlotOwner::releaseSlot(int slot)

@@ -344,6 +344,45 @@ namespace llaminar2
                 // current cohort (never admit on a broken proof).
                 break;
             }
+            // The KV rows the head request can reach: its prompt plus its
+            // output budget, bounded by the context.
+            const int head_peak = static_cast<int>(std::min<std::size_t>(
+                static_cast<std::size_t>(context_),
+                queue_.front().prompt.size() +
+                    static_cast<std::size_t>(std::max(0, queue_.front().max_new_tokens))));
+            if (executor_.pooledConfigured())
+            {
+                // Pool completion plan: the head starts only when every
+                // running request plus it can still finish in some order.
+                // FIFO: a head that must wait blocks every later request.
+                std::string reason;
+                const auto verdict = executor_.pooledAdmission(head_peak, reason);
+                const bool running = std::any_of(rows_.begin(), rows_.end(),
+                    [](const Row &row) { return !row.cancelled; });
+                if (verdict == PooledAdmission::Wait && running)
+                {
+                    PerfStatsCollector::addCounter("serving", "pool_admission_waits", 1.0,
+                        "serving_rows", "cpu");
+                    break;
+                }
+                if (verdict != PooledAdmission::Admit)
+                {
+                    // Nothing running can release frames for it (or it can
+                    // never fit): refuse the head precisely instead of
+                    // waiting forever.
+                    ServingBatchEvent event;
+                    event.id = queue_.front().id;
+                    event.finish = ServingFinishReason::Error;
+                    event.error = "pooled KV admission refused: " + reason;
+                    event.prompt_tokens = static_cast<int>(queue_.front().prompt.size());
+                    events.push_back(std::move(event));
+                    queue_.pop_front();
+                    PerfStatsCollector::addCounter("serving", "pool_admission_refusals", 1.0,
+                        "serving_rows", "cpu");
+                    --slot; // the slot is still free for the next queued request
+                    continue;
+                }
+            }
             Row row;
             row.request = std::move(queue_.front());
             queue_.pop_front();
@@ -444,6 +483,8 @@ namespace llaminar2
                     ? 1 + (restored - 1) / row.prefix_admission.block_size : 0);
             row.pooled_hit = pooled_obs.hit;
             row.pooled_source_tier = pooled_obs.source_tier;
+            if (executor_.pooledConfigured())
+                executor_.pooledBindPeak(slot, head_peak);
             if (recorder_)
                 recorder_->admitted(row.request, slot, restored);
             PerfStatsCollector::addCounter("serving", "row_admissions", 1.0, "serving_rows", "cpu");
@@ -556,9 +597,33 @@ namespace llaminar2
             // else blocked: waiting for a grant or a forced token
         }
 
-        auto run_forward = [&](const std::vector<Work> &work, const char *kind) -> bool {
-            if (work.empty())
-                return true;
+        // A pooled forward can be refused before anything is submitted (the
+        // pool is out of frames even after idle state yielded). Every slot is
+        // then unchanged, so only one request of that step fails.
+        enum class ForwardOutcome { Ran, RefusedBeforeSubmission, Failed };
+        auto run_forward = [&](const std::vector<Work> &requested, const char *kind) -> ForwardOutcome {
+            if (requested.empty())
+                return ForwardOutcome::Ran;
+            std::vector<Work> work = requested;
+            if (executor_.pooledConfigured())
+            {
+                // The pool's completion plan decides which rows grow now;
+                // held rows keep their state and run in a later step.
+                std::vector<int> plan_slots;
+                std::vector<std::vector<int>> plan_rows;
+                for (const auto &item : requested)
+                {
+                    plan_slots.push_back(rows_[item.r].slot);
+                    plan_rows.push_back(item.tokens);
+                }
+                const auto allowed = executor_.pooledStepPlan(plan_slots, plan_rows);
+                work.clear();
+                for (const auto index : allowed)
+                    if (index < requested.size())
+                        work.push_back(requested[index]);
+                if (work.empty())
+                    return ForwardOutcome::Ran;
+            }
             std::vector<int> slots;
             std::vector<std::vector<int>> rows;
             slots.reserve(work.size());
@@ -569,7 +634,21 @@ namespace llaminar2
                 rows.push_back(item.tokens);
             }
             if (!executor_.forwardServingRows(slots, rows))
-                return false;
+            {
+                if (!executor_.servingStepRefusedBeforeSubmission())
+                    return ForwardOutcome::Failed;
+                // The newest request of the step yields; its peers continue.
+                std::size_t victim = work.front().r;
+                for (const auto &item : work)
+                    victim = std::max(victim, item.r);
+                finish[victim] = ServingFinishReason::Error;
+                finish_error[victim] = executor_.servingRowError().empty()
+                    ? std::string("pooled KV pool is out of frames for this step")
+                    : executor_.servingRowError();
+                PerfStatsCollector::addCounter("serving", "pool_step_refusals", 1.0,
+                    "serving_rows", "cpu");
+                return ForwardOutcome::RefusedBeforeSubmission;
+            }
             // PerfStats proof the serving-row path ran: one count per shared
             // forward and its live rows (decode rows are width one).
             PerfStatsCollector::addCounter("serving", kind, 1.0, "serving_rows", "cpu");
@@ -622,10 +701,11 @@ namespace llaminar2
                 if (may_decide(row))
                     decide(r);
             }
-            return true;
+            return ForwardOutcome::Ran;
         };
 
-        if (!run_forward(decode_work, "decode_forwards") || !run_forward(prefill_work, "prefill_forwards"))
+        if (run_forward(decode_work, "decode_forwards") == ForwardOutcome::Failed ||
+            run_forward(prefill_work, "prefill_forwards") == ForwardOutcome::Failed)
         {
             // A failed shared forward leaves every resident slot's state
             // unknown: fail all resident and queued requests and seal.

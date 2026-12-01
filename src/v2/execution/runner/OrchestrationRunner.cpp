@@ -26886,8 +26886,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     // step is submitted; the forward never meets pressure
                     // that cached state could have relieved.
                     pooled_error_.clear();
+                    refused_before_submission_ = false;
                     if (!pooled_->reclaimForStep(slots, rows, pooled_error_))
+                    {
+                        refused_before_submission_ = true;
                         return false;
+                    }
                     // R52 phase wiring: the DGO gets the pooled shape the
                     // session's phase-split work implies — ONE GROUP for the
                     // decode phase (every row one token) or ONE SINGLE
@@ -26944,6 +26948,29 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                     return true;
                 return pooled_->demoteSlot(slot, pooled_error_);
             }
+            PooledAdmission pooledAdmission(int peak_rows, std::string &reason) override
+            {
+                if (!pooled_)
+                {
+                    reason.clear();
+                    return PooledAdmission::Admit;
+                }
+                return pooled_->admissionVerdict(peak_rows, reason);
+            }
+            void pooledBindPeak(int slot, int peak_rows) override
+            {
+                if (pooled_) pooled_->setPeakRows(slot, peak_rows);
+            }
+            std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+                const std::vector<std::vector<int>> &rows) override
+            {
+                if (pooled_) return pooled_->planStep(slots, rows);
+                return IServingRowExecutor::pooledStepPlan(slots, rows);
+            }
+            bool servingStepRefusedBeforeSubmission() const override
+            {
+                return refused_before_submission_;
+            }
             const float *servingRowLogits(int row) const override
             {
                 return runner_.servingRowLogits(row);
@@ -26995,6 +27022,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             IInferenceRunner &runner_;
             PooledServingSlotOwner *pooled_;
             std::string pooled_error_;
+            bool refused_before_submission_ = false;
         };
     } // namespace
 

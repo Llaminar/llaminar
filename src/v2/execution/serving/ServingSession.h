@@ -110,6 +110,39 @@ namespace llaminar2
          * reset. Default no-op (no pooled flow configured). */
         virtual bool pooledDemote(int slot) { (void)slot; return true; }
 
+        /**
+         * @brief Whether a queued request that can reach @p peak_rows KV rows may start now.
+         * @param reason Set when the request must wait or can never fit.
+         * Default: no pool, always admitted.
+         */
+        virtual PooledAdmission pooledAdmission(int peak_rows, std::string &reason)
+        {
+            (void)peak_rows;
+            reason.clear();
+            return PooledAdmission::Admit;
+        }
+        /** @brief Record the peak KV rows of the request just admitted on @p slot. */
+        virtual void pooledBindPeak(int slot, int peak_rows) { (void)slot; (void)peak_rows; }
+        /**
+         * @brief Rows of a shared forward that may run without breaking the pool's completion plan.
+         * @return Indices into @p slots in input order. Default: every row.
+         */
+        virtual std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+            const std::vector<std::vector<int>> &rows)
+        {
+            (void)rows;
+            std::vector<std::size_t> all(slots.size());
+            for (std::size_t i = 0; i < all.size(); ++i) all[i] = i;
+            return all;
+        }
+        /**
+         * @brief True when the last forwardServingRows() refused before submitting anything.
+         *
+         * Every slot's state is then unchanged, so the session fails only one
+         * request of that step instead of sealing the session.
+         */
+        virtual bool servingStepRefusedBeforeSubmission() const { return false; }
+
         /** @brief Archive a slot's consumed prompt; see IInferenceRunner. */
         virtual bool harvestServingRowPrefix(int slot, const PrefixLookupResult &admission,
                                              const std::vector<int32_t> &prompt) = 0;
