@@ -35,9 +35,12 @@ Nothing in this file is a qualification. Passing a step's "done when" is.
   redesigned: 11 of 14 tests passed and the three failures were the only
   end-to-end test of the pool, the only end-to-end test of suspension, and one
   ring-path prefix test. [run]
-- 13 new flags are installed. All are decided to go: the ten `--paged-kv-*`
-  flags, and the three `--serving-*` flags, which `--parallel` replaces (§3).
-  [source], [reported]
+- Step 1 (flags) landed at `8306177b5`: no `--paged-kv-*` or `--serving-*`
+  flag remains, `--parallel` replaces the serving flags, the pool reads the
+  prefix-cache settings, and the storage, terminal-state, page/chunk and RAM
+  default rules of design §13 are installed. The `device` storage default
+  and the VRAM "all that is left" default are not (step 8 and step 5).
+  Device-free Unit and focused preflight on the Mac ARM64 lane. [reported]
 - The canonical test launcher cannot start on the PCAI host (§8), so complete
   Unit and preflight results need another host. [run], [reported]
 
@@ -69,17 +72,19 @@ Target for every row: the new system, and the other paths deleted (design
 
 ## 3. Flags: the pin against the decided surface
 
-| Flag | At the pin [source] | Decided (design §13) |
+| Flag | At `8306177b5` (step 1) [reported] | Decided (design §13) |
 |---|---|---|
-| `--serving-resident-slots`, `--serving-queue-capacity`, `--serving-response-leases` | Installed; all three or none | Removed. One flag, `--parallel N` (default 1). The waiting limit of 32 and one response buffer per accepted request are code-owned. |
-| `--paged-kv-pool-mode`, `-pool-cap-mb`, `-pool-cap-bytes` | Installed | Removed |
-| `--paged-kv-host-tier`, `-host-cap-mb` | Installed; refused on CPU unless `off` | Removed |
-| `--paged-kv-disk`, `-disk-cap-mb`, `-disk-dir`, `-disk-journal` | Installed | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size |
-| `--paged-kv-retention-ceiling` | Installed; takes `none`, `off`, `0`, `1`, `2` | Removed; client TTLs are not capped |
-| Nine `--prefix-cache*` flags | Unchanged from develop. Ignored on case 1, because the runner switches the old prefix cache off there. | Stay; the pool reads them |
-| `--prefix-cache-storage` values | `disabled`, `ram`, `device`, `tiered`; default `tiered`; `device` disables the cache with a log line | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
-| `--prefix-cache-terminal-state` values | `off`, `auto`, `always`; default `auto`; `auto` and `always` behave the same | `on`, `off`; default `on` |
-| Page and chunk size | Code defaults 8 and 64 in `ServingGeometryConfig`, with no flag or YAML key. `--prefix-cache-block-size` (64) and `--prefill-max-bucket-size` (512) are not read on case 1. | Page size is `--prefix-cache-block-size`; prefill chunk is `--prefill-max-bucket-size`, a multiple of it. `ServingGeometryConfig` goes. |
+| `--serving-resident-slots`, `--serving-queue-capacity`, `--serving-response-leases` | Removed; stale YAML keys refuse. `--parallel N` (default 1); 32 waiting, N + 32 response buffers, N + 34 HTTP workers. | Removed. One flag, `--parallel N` (default 1). The waiting limit of 32 and one response buffer per accepted request are code-owned. |
+| `--paged-kv-pool-mode`, `-pool-cap-mb`, `-pool-cap-bytes` | Removed | Removed |
+| `--paged-kv-host-tier`, `-host-cap-mb` | Removed | Removed |
+| `--paged-kv-disk`, `-disk-cap-mb`, `-disk-dir`, `-disk-journal` | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size | Removed; the pool uses `--prefix-cache-disk-*` and derives the index size |
+| `--paged-kv-retention-ceiling` | Removed; a stale `paged_kv_tiers` YAML section refuses | Removed; client TTLs are not capped |
+| Nine `--prefix-cache*` flags | The pool reads them on case 1 (budgets, directory, storage, on/off). The ring prefix cache stays off there. | Stay; the pool reads them |
+| `--prefix-cache-storage` values | `device`, `ram`, `disk`, `tiered`; default still `tiered` (interim rule below); `disabled` refuses naming `--no-prefix-cache`. Ring runs keep `device`/`ram`/`tiered` as on develop and refuse `disk`. | `device`, `ram`, `disk`, `tiered`; default `device`; unsupported combinations refuse |
+| `--prefix-cache-terminal-state` values | `on`, `off`; default `on`; `auto`/`always` refuse | `on`, `off`; default `on` |
+| Page and chunk size | Page is `--prefix-cache-block-size` (64), chunk is `--prefill-max-bucket-size` (512); a chunk that is not a whole number of pages refuses on case 1. `ServingGeometryConfig` removed. | Page size is `--prefix-cache-block-size`; prefill chunk is `--prefill-max-bucket-size`, a multiple of it. `ServingGeometryConfig` goes. |
+| RAM budget default | 4096 MB, adapting on case 1 (grows to one full-context request, shrinks to what is admitted, reported at startup); an authored value is exact | 4096, adapting (§4.2) |
+| VRAM budget default | 256 MB (ring) | All that is left (step 5) |
 
 Until the default becomes `device` at cutover (step 8), the default stays
 `tiered`. On case 1 that asks for a disk tier, which `q16_1` cannot use yet,
@@ -111,7 +116,7 @@ Rules for every step:
 | Step | Delivers | Owner | State |
 |---|---|---|---|
 | 0 | These documents | Reviewer | Done |
-| 1 | The decided flag surface on case 1 | Serving implementer (Mac) | In progress [reported] |
+| 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Done at `8306177b5`, except the defaults named in §1 [reported] |
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
 | 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Unassigned | Open |
