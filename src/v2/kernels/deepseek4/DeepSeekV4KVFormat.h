@@ -430,5 +430,89 @@ DSV4_KV_HD float indexerAccumulate(float score, float dot, float weight, float w
     return fmaRn(reluBits(dot), mulRn(weight, weightScale), score);
 }
 
+/**
+ * @name Integer form of the indexer's 32-element block dot
+ * @details indexerDot sums q_i * k_i over a block in FP32, where k_i is an
+ * unscaled E2M1 value (an integer multiple of 1/2, |k_i| <= 6). If every q_i
+ * of the block is an integer multiple Q_i * 2^e with |Q_i| <= 127, every
+ * partial sum is an integer multiple of 2^(e-1) below 32 * 127 * 12 < 2^16
+ * granules. With 2^(e-1) >= 2^-149 each partial sum is representable, so
+ * every fused multiply-add of indexerDot is exact and the block equals
+ * S * 2^(e-1) for the integer S = sum Q_i * (2 k_i), whatever the order.
+ * An int8 GEMM (IMMA, one 32-wide reduction per block) therefore produces the
+ * identical binary32 block, which then enters the unchanged scaled
+ * accumulation (fmaRn(block, 2^kk, dot), ascending blocks) and head order.
+ *
+ * The basis exponent is chosen from the block maximum: with biased exponent
+ * class E (field, 1 for subnormals, 0 for zero) the basis is
+ * B = max E + 17, e = B - 150, so the largest value maps to [64, 128) and
+ * e - 1 >= -133. FP4-QAT queries (E2M1 times 2^k with k >= -126, values
+ * multiples of 2^(k-1)) always satisfy e <= k - 4, so they are exact int8
+ * multiples. The granule bound also needs every partial sum to stay finite:
+ * 2^16 granules of 2^(e-1) must not exceed 2^127, so blocks with
+ * max E > kIndexerMaxQueryClass (|q| >= 2^118, far outside any real query) are
+ * rejected; there the sequential sum could overflow to infinity while the
+ * integer sum cancels. Any rejected value must fail the launch.
+ * @{
+ */
+/** @brief Exponent class of a binary32 value: 0 for zero, 1 for subnormals, else the biased field. */
+DSV4_KV_HD int indexerExponentClass(float value)
+{
+    const std::uint32_t bits = bitsOf(value);
+    const int field = static_cast<int>((bits >> 23) & 0xFFu);
+    return field != 0 ? field : ((bits & 0x7FFFFFu) != 0 ? 1 : 0);
+}
+
+/** @brief Largest query exponent class whose block partial sums cannot overflow binary32. */
+inline constexpr int kIndexerMaxQueryClass = 245;
+
+/** @brief Integer basis B of a query block whose largest exponent class is @p maxClass. */
+DSV4_KV_HD int indexerQueryBasis(int maxClass) { return maxClass + 17; }
+
+/**
+ * @brief Exact integer Q with value == Q * 2^(basis - 150), |Q| <= 127.
+ * @return false when the value is not such a multiple (not FP4-QAT), not
+ * finite, or the block's basis exceeds the overflow-free range.
+ */
+DSV4_KV_HD bool indexerQueryInteger(float value, int basis, int &integer)
+{
+    const std::uint32_t bits = bitsOf(value);
+    const int field = static_cast<int>((bits >> 23) & 0xFFu);
+    const std::uint32_t significand = (bits & 0x7FFFFFu) | (field != 0 ? 0x800000u : 0u);
+    integer = 0;
+    if (basis > indexerQueryBasis(kIndexerMaxQueryClass)) return false;
+    if (significand == 0) return true;
+    if (field == 0xFF) return false;
+    const int shift = basis - (field != 0 ? field : 1);
+    if (shift < 17 || shift >= 32 || (significand & ((1u << shift) - 1u)) != 0) return false;
+    const int magnitude = static_cast<int>(significand >> shift);
+    integer = (bits >> 31) ? -magnitude : magnitude;
+    return true;
+}
+
+/** @brief 2 * decodeE2M1(nibble), an integer in [-12, 12]. */
+DSV4_KV_HD int e2m1Twice(std::uint8_t nibble)
+{
+    const int e = (nibble >> 1) & 0x3;
+    const int m = nibble & 0x1;
+    const int magnitude = e == 0 ? m : (2 + m) << (e - 1);
+    return (nibble & 0x8u) ? -magnitude : magnitude;
+}
+
+/**
+ * @brief Exact binary32 block S * 2^(basis - 151) (the indexerDot block for that basis).
+ * @details |S| < 2^24 converts exactly; scaling first by 2^max(e', -126) keeps
+ * an intermediate normal and the second power of two is in [2^-7, 1], so both
+ * products are exact whenever the block is representable, which the integer
+ * contract guarantees.
+ */
+DSV4_KV_HD float indexerBlockValue(int sum, int basis)
+{
+    const int e = basis - 151;
+    const int first = e < -126 ? -126 : e;
+    return mulRn(mulRn(static_cast<float>(sum), exp2i(first)), exp2i(e - first));
+}
+/** @} */
+
 } // namespace qat
 } // namespace llaminar2::deepseek4

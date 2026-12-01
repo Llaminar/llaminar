@@ -16,11 +16,17 @@
  *    explicit non-FTZ qat:: operations, so they keep IEEE subnormals and match
  *    the CPU bundle bit-for-bit despite the TU's fast-math policy.
  *  - indexer: bounded passes of scoreRows rows; each pass scores (row, block
- *    tile) into the admitted scratch, then runs a per-row 4-pass radix
- *    selection of the top-k float keys (ties by lower id) and an ordered
- *    emission split over contiguous per-thread id ranges.
- *  - sparseAttention: one CTA per (row, head); each warp runs an online
- *    softmax over a strided subset of keys, warps merge in shared memory.
+ *    tile) into the admitted scratch with exact int8 tensor-core block dots
+ *    (m16n8k32 IMMA on FP4-QAT integers, bit-identical to qat::indexerDot),
+ *    then runs a per-row 4-pass radix selection of the top-k float keys (ties
+ *    by lower id) and an ordered emission split over contiguous per-thread id
+ *    ranges.
+ *  - sparseAttention: one CTA per (row, 16-head group); every key record is
+ *    decoded once per CTA into exact BF16 and shared by the 16 heads through
+ *    m16n8k16 BF16 tensor-core MMAs (queries and probabilities as exact
+ *    three-term BF16 splits), with a per-tile online softmax.
+ *  - The tensor-core paths use sm_80+ mma.sync PTX; a HIP translation unit
+ *    needs MFMA equivalents (ROCm is unimplemented for DeepSeek-V4).
  *  - groupedProjection: tiles of 16 rows x 32 outputs; each warp keeps the
  *    single-row per-lane order for 4 outputs, so tiling never changes bits.
  */
@@ -450,67 +456,63 @@ __global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
 static_assert(kDeepSeekV4IndexerScoreThreads == static_cast<int>(kThreads),
               "the indexer score grid helper assumes the shared CTA width");
 
-/** @brief Heads whose block dots one thread keeps live while a decoded key block is reused. */
-inline constexpr int kIndexerHeadGroup = 16;
+inline constexpr int kIndexerHeadTile = 16;                       ///< Heads per integer MMA (M).
+inline constexpr int kIndexerQueryPad = 16;                       ///< Bytes past headDim per staged query row.
+inline constexpr int kIndexerDotStride = static_cast<int>(kThreads) + 8; ///< FP32 row stride of the head-tile dots.
+static_assert(kFP4BlockSize == 32, "one FP4 block is one warp-wide query staging step and one m16n8k32 reduction");
+
+/** @brief Dynamic shared bytes of the integer indexer query: int8 rows plus one basis per (head, block). */
+inline std::size_t indexerScoreSharedBytes(int heads, int headDim)
+{
+    const std::size_t rows = static_cast<std::size_t>((heads + kIndexerHeadTile - 1) / kIndexerHeadTile) * kIndexerHeadTile;
+    return rows * static_cast<std::size_t>(headDim + kIndexerQueryPad) +
+           rows * static_cast<std::size_t>(headDim / kFP4BlockSize) * sizeof(int);
+}
 
 /**
- * @brief One pool block's indexer score, decoding each FP4 key block once per head group.
- * @details Bit-identical to accumulating qat::indexerDot per head: every head's
- * dot still sums its 32-element blocks in ascending order with the same fused
- * multiply-adds and per-block E8M0 scale, and heads still enter the score in
- * ascending order. Only the decode of the shared key, which qat::indexerDot
- * repeats for every head, is hoisted across kIndexerHeadGroup heads.
+ * @brief Tensor-core D += A * B for one m16n8k32 signed int8 tile with int32 accumulation.
+ * @details CUDA-only (sm_80+) PTX. Fragment ownership (g = lane / 4,
+ * t = lane % 4): A rows g and g + 8, bytes 4t..4t + 3 (+ 16); B column g,
+ * rows 4t..4t + 3 (+ 16); C rows g and g + 8, columns 2t and 2t + 1.
  */
-__device__ inline float indexerScore(const IndexerTopKArgs &a, const float *query, const float *w,
-                                     const std::uint8_t *entry)
+__device__ inline void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
 {
-    const int dim = a.format.headDim;
-    float score = 0.0f;
-    for (int h0 = 0; h0 < a.heads; h0 += kIndexerHeadGroup)
-    {
-        float dot[kIndexerHeadGroup];
-#pragma unroll
-        for (int j = 0; j < kIndexerHeadGroup; ++j) dot[j] = 0.0f;
-        for (int blk = 0; blk < a.format.scaleCount(); ++blk)
-        {
-            float key[kFP4BlockSize];
-#pragma unroll
-            for (int i = 0; i < kFP4BlockSize; i += 2)
-            {
-                const std::uint8_t pair = entry[(blk * kFP4BlockSize + i) / 2];
-                key[i] = qat::decodeE2M1(static_cast<std::uint8_t>(pair & 0xFu));
-                key[i + 1] = qat::decodeE2M1(static_cast<std::uint8_t>(pair >> 4));
-            }
-            const float scale = qat::exp2i(static_cast<int>(entry[a.format.scaleOffset() + blk]) - 127);
-#pragma unroll
-            for (int j = 0; j < kIndexerHeadGroup; ++j)
-            {
-                if (h0 + j >= a.heads) break;
-                const float *q = query + (h0 + j) * dim + blk * kFP4BlockSize;
-                float block = 0.0f;
-#pragma unroll
-                for (int i = 0; i < kFP4BlockSize; ++i) block = qat::fmaRn(q[i], key[i], block);
-                dot[j] = qat::fmaRn(block, scale, dot[j]);
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < kIndexerHeadGroup; ++j)
-        {
-            if (h0 + j >= a.heads) break;
-            score = qat::indexerAccumulate(score, dot[j], w[h0 + j], a.weightScale);
-        }
-    }
-    return score;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+/**
+ * @brief Four packed E2M1 nibbles (element j in bits 4j..4j + 3) as int8 qat::e2m1Twice values.
+ * @details A byte permutation looks up the magnitudes {0, 1, 2, 3, 4, 6, 8, 12};
+ * a second one spreads the sign bits into byte masks and (m ^ s) - s negates.
+ */
+__device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
+{
+    const std::uint32_t magnitude = __byte_perm(0x03020100u, 0x0C080604u, nibbles & 0x7777u);
+    const std::uint32_t sign = __byte_perm(0x0000FF00u, 0u, (nibbles >> 3) & 0x1111u);
+    return __vsub4(magnitude ^ sign, sign);
 }
 
 /**
  * @brief Score kernel for one bounded pass: grid (row sweep CTA, pass row).
  * @details gridDim.x is deepSeekV4IndexerScoreGridX(poolRows); the CTAs of a
- * row grid-stride over its visible pool blocks. Each thread scores one pool
- * block per sweep against all heads (indexerScore: the qat::indexerDot order
- * and a fused-multiply-add head accumulation), the same arithmetic as the CPU
- * bundle (bit-identical scores). The visibility test precedes the query
- * staging, so a CTA without a visible block reads nothing else.
+ * row grid-stride over its visible pool blocks, 256 blocks per sweep. The
+ * visibility test precedes the query staging, so a CTA without a visible
+ * block reads nothing else.
+ *
+ * Integer formulation (bit-identical to qat::indexerDot / the CPU bundle):
+ * each warp stages one 32-value FP4-QAT query block as exact int8 integers
+ * and its basis exponent (qat::indexerQueryInteger; a value that is not an
+ * FP4-QAT multiple traps). Per sweep, warp w scores pool blocks
+ * [32w, 32w + 32): for every 16-head tile and FP4 block, one m16n8k32 int8
+ * MMA per 8 pool blocks yields the exact integer block sums S, which become
+ * the identical binary32 block (qat::indexerBlockValue) and enter
+ * fmaRn(block, 2^kk, dot) in ascending block order. The tile's dots are
+ * published to shared memory and the thread owning a pool block folds the
+ * 16 heads into its score in ascending head order (qat::indexerAccumulate),
+ * so the score keeps the CPU's operation sequence exactly.
  */
 __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a, int rowBase)
 {
@@ -520,16 +522,101 @@ __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a
     const int first = static_cast<int>(blockIdx.x) * kThreads;
     if (first >= visible) return;
     const int dim = a.format.headDim;
-    extern __shared__ float query[]; // [heads * headDim]
+    const int blocks = a.format.scaleCount();
+    const int heads16 = (a.heads + kIndexerHeadTile - 1) / kIndexerHeadTile * kIndexerHeadTile;
+    const int qStride = dim + kIndexerQueryPad;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int g = lane / 4, t = lane % 4;
+    extern __shared__ __align__(16) std::uint8_t indexerShared[];
+    auto *qInt = reinterpret_cast<std::int8_t *>(indexerShared);                    // [heads16][qStride]
+    auto *basis = reinterpret_cast<int *>(indexerShared + static_cast<std::size_t>(heads16) * qStride); // [heads16][blocks]
+    __shared__ __align__(16) float dots[kIndexerHeadTile][kIndexerDotStride];
+
+    // Stage the row's query: one warp per (head, FP4 block), one value per lane.
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
-    for (int i = threadIdx.x; i < a.heads * dim; i += kThreads) query[i] = q[i];
+    for (int hb = warp; hb < heads16 * blocks; hb += static_cast<int>(kWarps))
+    {
+        const int h = hb / blocks, blk = hb % blocks;
+        const float v = h < a.heads ? q[static_cast<std::size_t>(h) * dim + blk * kFP4BlockSize + lane] : 0.0f;
+        const int maxClass =
+            static_cast<int>(__reduce_max_sync(0xffffffffu, static_cast<unsigned>(qat::indexerExponentClass(v))));
+        const int b = qat::indexerQueryBasis(maxClass);
+        int integer = 0;
+        if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
+        qInt[h * qStride + blk * kFP4BlockSize + lane] = static_cast<std::int8_t>(integer);
+        if (lane == 0) basis[h * blocks + blk] = b;
+    }
     __syncthreads();
+
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
     float *rowScores = a.scores + static_cast<std::size_t>(blockIdx.y) * a.poolRows;
+    const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
+    const int scaleOffset = a.format.scaleOffset();
     const int stride = static_cast<int>(gridDim.x) * kThreads;
-    for (int b = first + static_cast<int>(threadIdx.x); b < visible; b += stride)
+    for (int tile = first; tile < visible; tile += stride) // CTA-uniform
     {
-        rowScores[b] = indexerScore(a, query, w, a.pool + static_cast<std::size_t>(b) * a.format.entryBytes());
+        float score = 0.0f;
+        for (int h0 = 0; h0 < a.heads; h0 += kIndexerHeadTile)
+        {
+            float dot[4][4];
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) dot[n][i] = 0.0f;
+            const std::int8_t *rowLo = qInt + (h0 + g) * qStride;
+            const std::int8_t *rowHi = rowLo + 8 * qStride;
+            for (int blk = 0; blk < blocks; ++blk)
+            {
+                const int off = blk * kFP4BlockSize + 4 * t;
+                const std::uint32_t af[4] = {*reinterpret_cast<const std::uint32_t *>(rowLo + off),
+                                             *reinterpret_cast<const std::uint32_t *>(rowHi + off),
+                                             *reinterpret_cast<const std::uint32_t *>(rowLo + off + 16),
+                                             *reinterpret_cast<const std::uint32_t *>(rowHi + off + 16)};
+                const int basisLo = basis[(h0 + g) * blocks + blk];
+                const int basisHi = basis[(h0 + g + 8) * blocks + blk];
+#pragma unroll
+                for (int n = 0; n < 4; ++n)
+                {
+                    const int col0 = tile + warp * 32 + n * 8;
+                    std::uint32_t b0 = 0u, b1 = 0u;
+                    if (col0 + g < visible)
+                    {
+                        // Elements 4t..4t + 3 (+ 16) of the block: bytes 2t, 2t + 1 (+ 8).
+                        const std::uint8_t *nib = a.pool + static_cast<std::size_t>(col0 + g) * entryBytes +
+                                                  blk * (kFP4BlockSize / 2) + 2 * t;
+                        b0 = e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(nib));
+                        b1 = e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(nib + 8));
+                    }
+                    int c[4] = {0, 0, 0, 0};
+                    mmaS8(c, af, b0, b1);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                    {
+                        const int b = col0 + 2 * t + j;
+                        const float keyScale =
+                            b < visible ? qat::exp2i(static_cast<int>(
+                                              a.pool[static_cast<std::size_t>(b) * entryBytes + scaleOffset + blk]) - 127)
+                                        : 0.0f;
+                        dot[n][j] = qat::fmaRn(qat::indexerBlockValue(c[j], basisLo), keyScale, dot[n][j]);
+                        dot[n][2 + j] = qat::fmaRn(qat::indexerBlockValue(c[2 + j], basisHi), keyScale, dot[n][2 + j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+            {
+                const int col = warp * 32 + n * 8 + 2 * t;
+                *reinterpret_cast<float2 *>(&dots[g][col]) = make_float2(dot[n][0], dot[n][1]);
+                *reinterpret_cast<float2 *>(&dots[g + 8][col]) = make_float2(dot[n][2], dot[n][3]);
+            }
+            __syncthreads();
+            const int tileHeads = min(kIndexerHeadTile, a.heads - h0);
+            for (int j = 0; j < tileHeads; ++j)
+                score = qat::indexerAccumulate(score, dots[j][threadIdx.x], w[h0 + j], a.weightScale);
+            __syncthreads();
+        }
+        if (tile + static_cast<int>(threadIdx.x) < visible) rowScores[tile + threadIdx.x] = score;
     }
 }
 
@@ -634,114 +721,329 @@ __global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs 
 }
 
 // --------------------------------------------------------------------------- sparse attention
-/** @brief One CTA per (row, head): warps run online softmax over strided keys and merge. */
+inline constexpr int kAttentionHeadTile = 16;                                   ///< Query heads per CTA (MMA M).
+inline constexpr int kAttentionKeyTile = 16;                                    ///< Keys per online-softmax step.
+inline constexpr int kAttentionSliceDims = kMaxHeadDim / static_cast<int>(kWarps); ///< Head dims owned by one warp.
+inline constexpr int kAttentionKeyStride = kAttentionSliceDims + 8;             ///< BF16 row stride (conflict-free B loads).
+inline constexpr int kAttentionScoreStride = kAttentionKeyTile + 8;             ///< FP32 row stride of the score tiles.
+inline constexpr int kAttentionSplitTerms = 3;                                  ///< BF16 terms of an exact FP32 split.
+static_assert(kAttentionHeadTile * kAttentionKeyTile == static_cast<int>(kThreads),
+              "the softmax step assigns one (head, key) score to every thread");
+static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 reduction steps");
+
+/**
+ * @brief Tensor-core D += A * B for one m16n8k16 BF16 tile with FP32 accumulation.
+ * @details CUDA-only (sm_80+) PTX; a HIP port needs the MFMA equivalent.
+ * Fragment ownership (g = lane / 4, t = lane % 4): A rows g and g + 8,
+ * columns 2t, 2t + 1 (+ 8); B column g, rows 2t, 2t + 1 (+ 8); C rows g and
+ * g + 8, columns 2t and 2t + 1.
+ */
+__device__ inline void mmaBF16(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
+{
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+/**
+ * @brief Split an FP32 pair into kAttentionSplitTerms packed BF16 pairs whose sum is exact.
+ * @details hi = RN_bf16(x) and x - hi is exact (Sterbenz); a binary32
+ * significand has 24 bits and each round-to-nearest BF16 term absorbs at
+ * least 8 of them, so three terms reproduce x exactly (barring underflow of
+ * the last term). Products of a term with an exactly representable BF16
+ * operand are exact in the tensor core, so a three-term product keeps FP32
+ * accuracy. The integer encoder and explicit .rn subtraction keep the split
+ * independent of the TU's FTZ policy. Element 0 occupies the low half.
+ */
+__device__ inline void splitBF16(float x0, float x1, std::uint32_t (&terms)[kAttentionSplitTerms])
+{
+#pragma unroll
+    for (int k = 0; k < kAttentionSplitTerms; ++k)
+    {
+        const std::uint16_t h0 = qat::encodeBF16(x0), h1 = qat::encodeBF16(x1);
+        terms[k] = static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
+        x0 = qat::subRn(x0, qat::decodeBF16(h0));
+        x1 = qat::subRn(x1, qat::decodeBF16(h1));
+    }
+}
+
+/**
+ * @brief Exact BF16 payload of one QAT kv channel.
+ * @details Packed records decode exactly into BF16: FP8 E4M3 times a normal
+ * power-of-two scale has at most 4 significant bits and BF16 rope channels
+ * are stored as such. Chunk kv is the same QAT value in FP32 (headNormRope
+ * FP8NopeBF16Rope), so its low 16 bits are zero; any other value violates
+ * the SparseAttentionArgs::chunkKV contract and traps rather than being
+ * silently rounded.
+ */
+__device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
+{
+    const std::uint32_t bits = __float_as_uint(value);
+    if (chunk && (bits & 0xFFFFu) != 0u) invalidDeviceState();
+    return static_cast<std::uint16_t>(bits >> 16);
+}
+
+/**
+ * @brief Compressed sparse MQA on tensor cores: one CTA per (row, 16-head group).
+ * @details All heads of a row share one MQA key set, so each key record is
+ * decoded once per CTA into shared memory (exact BF16) and reused by 16 heads
+ * through m16n8k16 BF16 MMAs. Warp w owns head dims
+ * [64w, 64w + 64): it computes partial QK^T scores over its slice and later
+ * accumulates P V for the same slice (K = V in MLA), so every warp only
+ * decodes its own slice of each key.
+ *
+ * Per 16-key tile: (1) each warp decodes its slice; (2) partial scores
+ * S_w = Q_slice K_slice^T with Q held as three exact BF16 terms; (3) every
+ * thread owns one (head, key) score, sums the warp partials in ascending warp
+ * order, and the 16 threads of a head update its online softmax (fixed XOR
+ * trees); (4) each warp rescales its output accumulators and adds P V with P
+ * as three exact BF16 terms. The softmax is seeded with the sink (m = sink,
+ * l = 1), exactly as the CPU bundle.
+ *
+ * Numerical contract: the CPU tolerance of the previous per-head kernel
+ * (products are exact, sums are FP32 tensor-core accumulations). The
+ * arithmetic of a (row, head) depends only on its query, key order and key
+ * values, never on the chunk's row count or which bank holds a key, so
+ * chunked and whole prefills are bit-identical.
+ *
+ * Launch geometry: rows x ceil(heads / 16) CTAs over the captured row extent;
+ * padded rows exit before any load (the live count is device owned). The
+ * key loop covers only the row's live keys, never the pool capacity.
+ */
 __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentionArgs a)
 {
-    const int task = static_cast<int>(blockIdx.x);
-    const int r = task / a.heads;
-    const int h = task % a.heads;
-    if (r >= liveRows(a.extent)) return;
-    const int dim = a.format.headDim; // <= 32 * kMaxPerLane
-    constexpr int kMaxPerLane = kMaxHeadDim / 32;
-    const int warp = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
+    const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    const int r = static_cast<int>(blockIdx.x) / groups;
+    const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
+    const int live = liveRows(a.extent);
+    if (r >= live) return;
+    const int dim = a.format.headDim;
+    const int nope = dim - a.rope.ropeDim;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int g = lane / 4, t = lane % 4;
     const int start = contiguousStart(a.positions, r);
     const int pos = start + r;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
-    const float *q = a.query + static_cast<std::size_t>(task) * dim;
-    float qv[kMaxPerLane];
-    float acc[kMaxPerLane];
-    const int perLane = (dim + 31) / 32;
+    const int slice0 = warp * kAttentionSliceDims;
+    const bool sliceActive = slice0 < dim; // warp-uniform
+    const int activeWarps = (dim + kAttentionSliceDims - 1) / kAttentionSliceDims;
+
+    __shared__ __align__(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
+    __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
+    __shared__ __align__(16) float probs[kAttentionHeadTile][kAttentionScoreStride];
+    __shared__ float rowScale[kAttentionHeadTile];
+
+    // Query A fragments of this warp's slice, split once into exact BF16 terms.
+    constexpr int kSteps = kAttentionSliceDims / 16;
+    std::uint32_t qf[kSteps][kAttentionSplitTerms][4];
 #pragma unroll
-    for (int i = 0; i < kMaxPerLane; ++i)
-    {
-        const int c = lane + 32 * i;
-        qv[i] = i < perLane && c < dim ? q[c] : 0.0f;
-        acc[i] = 0.0f;
-    }
+    for (int ks = 0; ks < kSteps; ++ks)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int h = h0 + g + 8 * (i & 1);
+            const int d = slice0 + ks * 16 + 2 * t + 8 * (i >> 1);
+            float x0 = 0.0f, x1 = 0.0f;
+            if (h < a.heads && d < dim) // dim is even, so d + 1 < dim as well
+            {
+                const float *q = a.query + (static_cast<std::size_t>(r) * a.heads + h) * dim + d;
+                x0 = q[0];
+                x1 = q[1];
+            }
+            std::uint32_t terms[kAttentionSplitTerms];
+            splitBF16(x0, x1, terms);
+#pragma unroll
+            for (int k = 0; k < kAttentionSplitTerms; ++k) qf[ks][k][i] = terms[k];
+        }
+
     // Image spans widen the raw window to the whole span (both directions).
-    const auto span = imageSpanExtent(a.tokens, liveRows(a.extent), r, a.imageIds);
+    const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
     const int rawFirst = max(0, pos - max(a.window - 1, span.left));
     const int rawCount = pos + span.right - rawFirst + 1;
     int compCount = 0;
     if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
     else if (a.access == CompressedAccess::Selected) compCount = a.topK;
     const int total = rawCount + compCount;
-    float m = -FLT_MAX, l = 0.0f;
-    for (int t = warp; t < total; t += kWarps)
+
+    // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
+    const int si = static_cast<int>(threadIdx.x) / kAttentionKeyTile;
+    const int sj = static_cast<int>(threadIdx.x) % kAttentionKeyTile;
+    float m = h0 + si < a.heads ? a.sinks[h0 + si] : 0.0f;
+    float l = 1.0f;
+    float o[kAttentionSliceDims / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
+
+    for (int k0 = 0; k0 < total; k0 += kAttentionKeyTile)
     {
-        // Key source: this chunk's QAT kv (FP32), else a packed record.
-        const float *chunkKey = nullptr;
-        const std::uint8_t *entry = nullptr;
-        if (t < rawCount)
+        // Key source of tile key (lane % 16): 0 none, 1 chunk FP32, 2 packed record.
+        int kind = 0;
+        const void *source = nullptr;
+        const int kt = k0 + (lane & (kAttentionKeyTile - 1));
+        if (kt < rawCount)
         {
-            const int p = rawFirst + t;
-            if (p >= start) chunkKey = a.chunkKV + static_cast<std::size_t>(p - start) * dim;
-            else entry = a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes;
+            const int p = rawFirst + kt;
+            kind = p >= start ? 1 : 2;
+            source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
+                                : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
         }
-        else
+        else if (kt < total)
         {
-            int block = t - rawCount;
-            if (a.access == CompressedAccess::Selected)
+            int block = kt - rawCount;
+            if (a.access == CompressedAccess::Selected) block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
+            if (block >= 0)
             {
-                block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
-                if (block < 0) continue;
+                kind = 2;
+                source = a.pool + static_cast<std::size_t>(block) * entryBytes;
             }
-            entry = a.pool + static_cast<std::size_t>(block) * entryBytes;
         }
-        float kv[kMaxPerLane];
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kMaxPerLane; ++i)
+        // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
+        // P V never multiplies a stale value by a zero probability.
+        __syncwarp();
+        if (sliceActive)
         {
-            const int c = lane + 32 * i;
-            kv[i] = 0.0f;
-            if (i < perLane && c < dim)
-                kv[i] = chunkKey ? chunkKey[c] : qat::decodeKVChannel(a.format, entry, c);
-            dot = fmaf(qv[i], kv[i], dot);
+            for (int jj = 0; jj < kAttentionKeyTile; ++jj)
+            {
+                const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                    __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                const int d = slice0 + 2 * lane;
+                std::uint32_t pair = 0u;
+                if (keyKind != 0 && d < dim)
+                {
+                    float v0, v1;
+                    if (keyKind == 1)
+                    {
+                        const float *chunkKey = static_cast<const float *>(keySource);
+                        v0 = chunkKey[d];
+                        v1 = chunkKey[d + 1];
+                    }
+                    else
+                    {
+                        const auto *entry = static_cast<const std::uint8_t *>(keySource);
+                        v0 = qat::decodeKVChannel(a.format, entry, d);
+                        v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                    }
+                    pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
+                           (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
+                }
+                reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
+            }
         }
-        const float logit = warpSum(dot) * a.scale;
-        const float mNew = fmaxf(m, logit);
-        const float correction = expf(m - mNew);
-        const float p = expf(logit - mNew);
-        l = l * correction + p;
+        __syncwarp();
+        // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
+        float s[kAttentionKeyTile / 8][4];
 #pragma unroll
-        for (int i = 0; i < kMaxPerLane; ++i) acc[i] = acc[i] * correction + p * kv[i];
-        m = mNew;
-    }
-    __shared__ float warpM[kWarps], warpL[kWarps];
-    __shared__ float merged[kWarps][32 * kMaxPerLane];
-    if (lane == 0) { warpM[warp] = m; warpL[warp] = l; }
-#pragma unroll
-    for (int i = 0; i < kMaxPerLane; ++i) merged[warp][lane + 32 * i] = acc[i];
-    __syncthreads();
-    if (warp == 0)
-    {
-        float gm = a.sinks[h];
-        for (int w = 0; w < static_cast<int>(kWarps); ++w) gm = fmaxf(gm, warpM[w]);
-        float denom = expf(a.sinks[h] - gm);
-        for (int w = 0; w < static_cast<int>(kWarps); ++w)
-            if (warpL[w] > 0.0f) denom += warpL[w] * expf(warpM[w] - gm);
-        for (int i = 0; i < perLane; ++i)
+        for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
         {
-            const int c = lane + 32 * i;
-            float value = 0.0f;
-            for (int w = 0; w < static_cast<int>(kWarps); ++w)
-                if (warpL[w] > 0.0f) value += merged[w][c] * expf(warpM[w] - gm);
-            merged[0][c] = value / denom;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[nt][i] = 0.0f;
+            if (sliceActive)
+            {
+                const auto *row = reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+#pragma unroll
+                for (int ks = 0; ks < kSteps; ++ks)
+                {
+                    const std::uint32_t b0 = row[ks * 8 + t], b1 = row[ks * 8 + 4 + t];
+#pragma unroll
+                    for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(s[nt], qf[ks][k], b0, b1);
+                }
+            }
+            *reinterpret_cast<float2 *>(&partial[warp][g][nt * 8 + 2 * t]) = make_float2(s[nt][0], s[nt][1]);
+            *reinterpret_cast<float2 *>(&partial[warp][g + 8][nt * 8 + 2 * t]) = make_float2(s[nt][2], s[nt][3]);
+        }
+        __syncthreads();
+        // (3) Online softmax: one (head, key) score per thread; the 16 threads
+        // of a head are one half-warp, so XOR trees over 8, 4, 2, 1 stay inside it.
+        {
+            float sum = 0.0f;
+            for (int w = 0; w < activeWarps; ++w) sum += partial[w][si][sj];
+            const float logit = sum * a.scale;
+            const bool valid = kind != 0; // this lane's (lane % 16) is sj
+            float tileMax = valid ? logit : -FLT_MAX;
+#pragma unroll
+            for (int stride = kAttentionKeyTile / 2; stride > 0; stride /= 2)
+                tileMax = fmaxf(tileMax, DSV4_SHFL_XOR(tileMax, stride));
+            const float mNew = fmaxf(m, tileMax);
+            const float p = valid ? expf(logit - mNew) : 0.0f;
+            float rowSum = p;
+#pragma unroll
+            for (int stride = kAttentionKeyTile / 2; stride > 0; stride /= 2) rowSum += DSV4_SHFL_XOR(rowSum, stride);
+            const float correction = expf(m - mNew);
+            l = l * correction + rowSum;
+            m = mNew;
+            probs[si][sj] = p;
+            if (sj == 0) rowScale[si] = correction;
+        }
+        __syncthreads();
+        // (4) O = O * correction + P V over this warp's slice.
+        if (sliceActive)
+        {
+            const float c0 = rowScale[g], c1 = rowScale[g + 8];
+#pragma unroll
+            for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+            {
+                o[nt][0] *= c0;
+                o[nt][1] *= c0;
+                o[nt][2] *= c1;
+                o[nt][3] *= c1;
+            }
+            std::uint32_t pf[kAttentionSplitTerms][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                const float2 pv =
+                    *reinterpret_cast<const float2 *>(&probs[g + 8 * (i & 1)][2 * t + 8 * (i >> 1)]);
+                std::uint32_t terms[kAttentionSplitTerms];
+                splitBF16(pv.x, pv.y, terms);
+#pragma unroll
+                for (int k = 0; k < kAttentionSplitTerms; ++k) pf[k][i] = terms[k];
+            }
+#pragma unroll
+            for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+            {
+                const int c = nt * 8 + g;
+                const std::uint32_t b0 = static_cast<std::uint32_t>(keys[warp][2 * t][c]) |
+                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 1][c]) << 16);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(keys[warp][2 * t + 8][c]) |
+                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 9][c]) << 16);
+#pragma unroll
+                for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(o[nt], pf[k], b0, b1);
+            }
         }
     }
     __syncthreads();
-    float *out = a.output + static_cast<std::size_t>(task) * dim;
-    const int nope = dim - a.rope.ropeDim;
-    for (int c = threadIdx.x; c < nope; c += kThreads) out[c] = merged[0][c];
-    for (int pair = threadIdx.x; pair < a.rope.ropeDim / 2; pair += kThreads)
+    if (sj == 0) rowScale[si] = l;
+    __syncthreads();
+    if (!sliceActive) return;
+    // Normalize, de-rotate the rope pairs (each thread holds both channels of
+    // a pair: columns 2t and 2t + 1 of a fragment) and store.
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
     {
-        const float angle = static_cast<float>(pos) * math::ropeFrequency(a.rope, pair);
-        const float c = cosf(angle), s = -sinf(angle);
-        const float x0 = merged[0][nope + 2 * pair], x1 = merged[0][nope + 2 * pair + 1];
-        out[nope + 2 * pair] = x0 * c - x1 * s;
-        out[nope + 2 * pair + 1] = x0 * s + x1 * c;
+        const int h = h0 + g + 8 * half;
+        if (h >= a.heads) continue;
+        const float denom = rowScale[g + 8 * half];
+        float *out = a.output + (static_cast<std::size_t>(r) * a.heads + h) * dim;
+#pragma unroll
+        for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+        {
+            const int d = slice0 + nt * 8 + 2 * t;
+            if (d >= dim) continue;
+            const float x0 = o[nt][2 * half] / denom, x1 = o[nt][2 * half + 1] / denom;
+            float2 y = make_float2(x0, x1);
+            if (d >= nope)
+            {
+                const float angle = static_cast<float>(pos) * math::ropeFrequency(a.rope, (d - nope) / 2);
+                const float c = cosf(angle), s = -sinf(angle);
+                y = make_float2(x0 * c - x1 * s, x0 * s + x1 * c);
+            }
+            *reinterpret_cast<float2 *>(out + d) = y;
+        }
     }
 }
 
@@ -1002,8 +1304,11 @@ public:
         require(a.positions && a.query && a.weights && a.pool && a.selected && a.scores && a.topK > 0 &&
                     a.scoreRows > 0 && a.poolRows > 0 && a.format.valid(),
                 "indexerTopK operands (GPU requires bounded score scratch)");
-        const std::size_t shared = static_cast<std::size_t>(a.heads) * a.format.headDim * sizeof(float);
-        require(shared <= 48 * 1024, "indexer query exceeds the default shared-memory budget");
+        // The int8 query, its bases and the static head-tile dots share the
+        // default (non-opt-in) shared-memory budget.
+        const std::size_t shared = indexerScoreSharedBytes(a.heads, a.format.headDim);
+        require(shared + sizeof(float) * kIndexerHeadTile * kIndexerDotStride <= 48 * 1024,
+                "indexer query exceeds the default shared-memory budget");
         const auto native = explicitStream(stream);
         // Fixed pass count from the admitted row bound: the scratch holds
         // scoreRows rows, reused in stream order by consecutive passes.
@@ -1024,7 +1329,9 @@ public:
                     a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim,
                 "sparseAttention operands");
         require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0), "compressed access requires a pool");
-        sparseAttentionKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.heads, 1), kThreads, 0,
+        require(a.heads > 0 && a.format.headDim % 2 == 0, "sparseAttention head geometry");
+        const std::size_t headGroups = static_cast<std::size_t>((a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile);
+        sparseAttentionKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * headGroups, 1), kThreads, 0,
                                 explicitStream(stream)>>>(a);
         checkLaunch("sparseAttention");
     }

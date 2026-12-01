@@ -767,6 +767,147 @@ TEST(DeepSeekV4QAT, ScaleBytesFollowTheRecordLayout)
     EXPECT_EQ(entry[449], 0x3F);
 }
 
+namespace
+{
+/**
+ * @brief The CUDA indexer's integer block: int8 query integers times 2 * E2M1 keys, rescaled.
+ * @return false when the query block is not an exact int8 multiple (the kernel traps).
+ */
+bool integerIndexerBlock(const float *q, const std::uint8_t *nibbles, float &block)
+{
+    int maxClass = 0;
+    for (int i = 0; i < kFP4BlockSize; ++i) maxClass = std::max(maxClass, qat::indexerExponentClass(q[i]));
+    const int basis = qat::indexerQueryBasis(maxClass);
+    int sum = 0;
+    for (int i = 0; i < kFP4BlockSize; ++i)
+    {
+        int integer = 0;
+        if (!qat::indexerQueryInteger(q[i], basis, integer)) return false;
+        EXPECT_LE(std::abs(integer), 127) << "query integer must fit int8";
+        sum += integer * qat::e2m1Twice(nibbles[i]);
+    }
+    block = qat::indexerBlockValue(sum, basis);
+    return true;
+}
+
+/** @brief qat::indexerDot's block: ascending fused multiply-adds of q and decoded E2M1 keys. */
+float sequentialIndexerBlock(const float *q, const std::uint8_t *nibbles)
+{
+    float block = 0.0f;
+    for (int i = 0; i < kFP4BlockSize; ++i) block = qat::fmaRn(q[i], qat::decodeE2M1(nibbles[i]), block);
+    return block;
+}
+
+/** @brief FP4-QAT value: E2M1 code times the block scale 2^k (k >= -126, exact). */
+float fp4QATValue(std::uint8_t code, int k) { return qat::mulRn(qat::decodeE2M1(code), qat::exp2i(k)); }
+} // namespace
+
+/**
+ * @test The CUDA indexer's integer (IMMA) block dot is bit-identical to qat::indexerDot.
+ *
+ * Proof obligation of the integer formulation (see DeepSeekV4KVFormat.h): every
+ * FP4-QAT query block is an exact int8 multiple, and S * 2^(basis - 151) is the
+ * binary32 word the sequential fused multiply-adds produce. Checked
+ * exhaustively over every (query code, key code) pair at every admissible
+ * query scale exponent, for blocks of 32 equal products (largest partial sums)
+ * and alternating signs (cancellation to zero), then on random blocks from
+ * random and real QAT rounding, and on complete records whose key scale bytes
+ * span 0..254 (including subnormal and zero scales). Values that are not FP4-QAT
+ * multiples, non-finite values and blocks beyond kIndexerMaxQueryClass (where
+ * sequential partial sums could overflow) must be rejected.
+ */
+TEST(DeepSeekV4QAT, IntegerIndexerBlockDotIsBitIdentical)
+{
+    for (int nibble = 0; nibble < 16; ++nibble)
+        ASSERT_EQ(static_cast<float>(qat::e2m1Twice(static_cast<std::uint8_t>(nibble))),
+                  2.0f * qat::decodeE2M1(static_cast<std::uint8_t>(nibble)))
+            << nibble;
+
+    float q[kFP4BlockSize];
+    std::uint8_t k[kFP4BlockSize];
+    const auto expectIdentical = [&](const char *what) {
+        float integer = NAN;
+        ASSERT_TRUE(integerIndexerBlock(q, k, integer)) << what << ": QAT block rejected";
+        const float sequential = sequentialIndexerBlock(q, k);
+        ASSERT_EQ(qat::bitsOf(integer), qat::bitsOf(sequential)) << what << ": q0 " << q[0] << " k0 " << int(k[0]);
+    };
+    // 6 * 2^116 is the largest FP4-QAT magnitude inside kIndexerMaxQueryClass.
+    for (int scale = -126; scale <= 116; ++scale)
+        for (int qc = 0; qc < 16; ++qc)
+            for (int kc = 0; kc < 16; ++kc)
+            {
+                for (int i = 0; i < kFP4BlockSize; ++i)
+                {
+                    q[i] = fp4QATValue(static_cast<std::uint8_t>(qc), scale);
+                    k[i] = static_cast<std::uint8_t>(kc);
+                }
+                expectIdentical("equal products");
+                for (int i = 1; i < kFP4BlockSize; i += 2) k[i] = static_cast<std::uint8_t>(kc ^ 0x8);
+                expectIdentical("alternating signs");
+            }
+
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int> code(0, 15), exponent(-126, 116), byte(0, 254);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (int trial = 0; trial < (1 << 18); ++trial)
+    {
+        // Alternate synthetic E2M1 blocks (sparse, saturated or uniform codes)
+        // with the producer's own rounding of normal values at random scales.
+        const int kq = exponent(rng);
+        for (int i = 0; i < kFP4BlockSize; ++i)
+        {
+            const int mode = trial % 4;
+            const int qc = mode == 0 ? (code(rng) < 12 ? 0 : code(rng)) : mode == 1 ? (0x7 | (code(rng) & 0x8)) : code(rng);
+            q[i] = mode == 3 ? qat::mulRn(normal(rng), qat::exp2i(std::clamp(kq, -100, 100))) : fp4QATValue(static_cast<std::uint8_t>(qc), kq);
+            k[i] = static_cast<std::uint8_t>(code(rng));
+        }
+        if (trial % 4 == 3) qat::fakeQuantFP4Block(q, kFP4BlockSize);
+        expectIdentical("random block");
+    }
+
+    // Whole records: the integer blocks followed by the unchanged scaled
+    // accumulation equal qat::indexerDot for every scale byte.
+    const PackedIndexerKeyFormat format{128};
+    std::vector<std::uint8_t> entry(format.entryBytes());
+    std::vector<float> query(128);
+    for (int trial = 0; trial < 4096; ++trial)
+    {
+        for (int c = 0; c < 128; ++c) query[c] = fp4QATValue(static_cast<std::uint8_t>(code(rng)), exponent(rng) / 4 - 40 * (c / 32));
+        for (int b = 0; b < format.scaleOffset(); ++b) entry[b] = static_cast<std::uint8_t>(code(rng) | (code(rng) << 4));
+        for (int s = 0; s < format.scaleCount(); ++s)
+            entry[format.scaleOffset() + s] = static_cast<std::uint8_t>(trial < 255 ? (trial + s) % 255 : byte(rng));
+        float dot = 0.0f;
+        for (int blk = 0; blk < format.scaleCount(); ++blk)
+        {
+            std::uint8_t nibbles[kFP4BlockSize];
+            for (int i = 0; i < kFP4BlockSize; ++i)
+            {
+                const std::uint8_t pair = entry[(blk * kFP4BlockSize + i) / 2];
+                nibbles[i] = static_cast<std::uint8_t>(i % 2 ? pair >> 4 : pair & 0xF);
+            }
+            float block = NAN;
+            ASSERT_TRUE(integerIndexerBlock(&query[blk * kFP4BlockSize], nibbles, block));
+            dot = qat::fmaRn(block, qat::exp2i(static_cast<int>(entry[format.scaleOffset() + blk]) - 127), dot);
+        }
+        ASSERT_EQ(qat::bitsOf(dot), qat::bitsOf(qat::indexerDot(format, query.data(), entry.data()))) << trial;
+    }
+
+    // Not FP4-QAT: more significant bits than an int8 multiple holds, or non-finite.
+    int integer = 0;
+    const int basis = qat::indexerQueryBasis(qat::indexerExponentClass(1.0f));
+    EXPECT_TRUE(qat::indexerQueryInteger(0.0078125f, basis, integer));
+    EXPECT_EQ(integer, 1);
+    EXPECT_FALSE(qat::indexerQueryInteger(1.0f + 0x1p-10f, basis, integer));
+    EXPECT_FALSE(qat::indexerQueryInteger(1.0f / 3.0f, basis, integer));
+    EXPECT_FALSE(qat::indexerQueryInteger(0x1p-8f, basis, integer));
+    // Blocks whose partial sums could overflow are rejected even when exact multiples.
+    const float huge = fp4QATValue(0x7, 117);
+    EXPECT_GT(qat::indexerExponentClass(huge), qat::kIndexerMaxQueryClass);
+    EXPECT_FALSE(qat::indexerQueryInteger(huge, qat::indexerQueryBasis(qat::indexerExponentClass(huge)), integer));
+    EXPECT_FALSE(qat::indexerQueryInteger(INFINITY, qat::indexerQueryBasis(255), integer));
+    EXPECT_FALSE(qat::indexerQueryInteger(NAN, qat::indexerQueryBasis(255), integer));
+}
+
 // ============================================================================
 // Admission: one inventory prices exactly what the arena allocates
 // ============================================================================

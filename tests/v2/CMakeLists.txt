@@ -1138,6 +1138,14 @@ if(HAVE_CUDA)
         COMMAND $<TARGET_FILE:v2_perf_cuda_deepseek4_indexer>
         LABELS "V2;Perf;CUDA;DeepSeekV4;Economy"
         MPI_PROCS 1 NO_MODELS TIMEOUT 600)
+    # Tensor-core compressed sparse attention throughput at release geometry (64 heads x 512,
+    # window 128, top-512; 512-row prefill chunk and one decode row at 32K, 256K and 1M).
+    add_executable(v2_perf_cuda_deepseek4_sparse_attention performance/kernels/Perf__CUDADeepSeekV4SparseAttention.cpp)
+    target_link_libraries(v2_perf_cuda_deepseek4_sparse_attention PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    add_v2_test(V2_Perf_CUDA_DeepSeekV4SparseAttention
+        COMMAND $<TARGET_FILE:v2_perf_cuda_deepseek4_sparse_attention>
+        LABELS "V2;Perf;CUDA;DeepSeekV4;Economy"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 600)
     # The real checkpoint's q_a_norm (q_lora_rank 1024) exceeded the GPU
     # head-staging buffer and failed graph materialization.
     add_v2_test(V2_Integration_CUDA_DeepSeekV4WidePlainNorm

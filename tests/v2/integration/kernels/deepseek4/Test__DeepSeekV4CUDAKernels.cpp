@@ -12,8 +12,11 @@
  *    fused head accumulation), so selections match exactly, and the bounded
  *    score scratch (passes of scoreRows rows) selects exactly what one
  *    unbounded pass selects;
- *  - sparse attention over chunk kv + packed ring/pool matches the CPU result
- *    and is chunking-invariant;
+ *  - integer (IMMA) indexer scores stay bit-identical for partial head tiles,
+ *    wide keys and extreme query magnitudes;
+ *  - tensor-core sparse attention over chunk kv + packed ring/pool matches the
+ *    CPU result, is chunking-invariant and launches one CTA per (row, 16-head
+ *    group);
  *  - the frontier-only (model_state) CUDA cache publishes no K/V conversion
  *    scratch and advances its device frontier exactly once per forward, at
  *    the terminal layer, with device-owned real row counts.
@@ -616,6 +619,177 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
         const auto gpu = runGPU(chunk);
         for (std::size_t i = 0; i < cpu.size(); ++i) ASSERT_EQ(gpu[i], gpuWhole[i]) << "chunk " << chunk;
     }
+}
+
+/**
+ * @test Tensor-core sparse attention over 16-head tiles matches the CPU at the release head width.
+ *
+ * The kernel decodes each key once per (row, 16-head group) CTA and runs the
+ * scores and P V as BF16 MMAs with exact three-term splits. 20 heads give one
+ * full and one partial head tile; head width 512 (rope 64) is the release
+ * record. Selected ids include -1 holes, unsorted ids and partial 16-key tiles;
+ * window 8 makes early rows read the packed ring. The captured launch must
+ * submit capacity x ceil(heads / 16) CTAs (no per-head CTAs), rows beyond the
+ * device-owned live count stay untouched, and chunked execution is
+ * bit-identical to the whole prompt.
+ */
+TEST_F(DeepSeekV4CUDAKernels, SparseAttentionHeadTilesMatchCPUAtReleaseWidth)
+{
+    const int heads = 20, window = 8, seq = 45, capacity = 48, ratio = 4, topK = 7, dim = 512;
+    const PackedKVEntryFormat format{dim, 64};
+    const RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    auto q = randomVector(static_cast<std::size_t>(capacity) * heads * dim, 81);
+    auto kv = randomVector(static_cast<std::size_t>(capacity) * dim, 82, 2.0f);
+    for (int p = 0; p < capacity; ++p) qat::apply(ActivationQuant::FP8NopeBF16Rope, &kv[p * dim], dim, 64);
+    const int blocks = seq / ratio;
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(blocks) * format.entryBytes());
+    auto poolValues = randomVector(static_cast<std::size_t>(blocks) * dim, 83, 0.5f);
+    for (int b = 0; b < blocks; ++b)
+        qat::packKVEntry(format, &poolValues[b * dim], &pool[static_cast<std::size_t>(b) * format.entryBytes()]);
+    std::vector<std::int32_t> selected(static_cast<std::size_t>(capacity) * topK, -1);
+    for (int p = 0; p < seq; ++p)
+    {
+        const int visible = (p + 1) / ratio;
+        for (int i = 0; i < topK; ++i)
+            if (i < visible && i != 2) selected[p * topK + i] = (visible - 1 - i * 3 % visible + visible) % visible;
+    }
+    std::vector<float> sinks(heads);
+    for (int h = 0; h < heads; ++h) sinks[h] = 0.1f * static_cast<float>(h % 7) - 0.3f;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+
+    std::vector<float> cpu(static_cast<std::size_t>(seq) * heads * dim);
+    {
+        std::vector<std::uint8_t> ring(static_cast<std::size_t>(window) * format.entryBytes(), 0xEE);
+        std::vector<std::int32_t> pos(seq);
+        for (int r = 0; r < seq; ++r) pos[r] = r;
+        cpu_->sparseAttention({{seq, nullptr}, heads, format, window, ratio, topK, CompressedAccess::Selected, scale,
+                               rope, pos.data(), q.data(), kv.data(), ring.data(), pool.data(), selected.data(),
+                               sinks.data(), cpu.data()}, nullptr);
+    }
+    DeviceBuffer<float> dQ(q.size()), dKV(kv.size()), dSinks(sinks.size()), dOut(q.size());
+    DeviceBuffer<std::uint8_t> dPool(pool.size()), dRing(static_cast<std::size_t>(window) * format.entryBytes());
+    DeviceBuffer<std::int32_t> dSelected(selected.size()), dPos(capacity), dLive(1);
+    upload(dQ, q);
+    upload(dKV, kv);
+    upload(dSinks, sinks);
+    upload(dPool, pool);
+    upload(dSelected, selected);
+    const float sentinel = -777.0f;
+    const auto args = [&](int start) {
+        return SparseAttentionArgs{{capacity, dLive.data}, heads, format, window, ratio, topK,
+                                   CompressedAccess::Selected, scale, rope, dPos.data,
+                                   dQ.data + static_cast<std::size_t>(start) * heads * dim,
+                                   dKV.data + static_cast<std::size_t>(start) * dim, dRing.data, dPool.data,
+                                   dSelected.data + static_cast<std::size_t>(start) * topK, dSinks.data,
+                                   dOut.data + static_cast<std::size_t>(start) * heads * dim};
+    };
+    // Whole prompt through a captured graph: live 45 of 48 admitted rows.
+    std::vector<std::int32_t> pos(capacity);
+    for (int r = 0; r < capacity; ++r) pos[r] = r;
+    upload(dPos, pos);
+    upload(dLive, std::vector<std::int32_t>{seq});
+    upload(dOut, std::vector<float>(q.size(), sentinel));
+    CUDA_OK(cudaStreamSynchronize(stream_));
+    cudaGraph_t graph = nullptr;
+    CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    gpu_->sparseAttention(args(0), stream_);
+    CUDA_OK(cudaStreamEndCapture(stream_, &graph));
+    std::size_t count = 0;
+    CUDA_OK(cudaGraphGetNodes(graph, nullptr, &count));
+    ASSERT_EQ(count, 1u);
+    cudaGraphNode_t node{};
+    CUDA_OK(cudaGraphGetNodes(graph, &node, &count));
+    cudaKernelNodeParams params{};
+    CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+    EXPECT_EQ(params.gridDim.x, static_cast<unsigned>(capacity * ((heads + 15) / 16)));
+    EXPECT_EQ(params.gridDim.y, 1u);
+    cudaGraphExec_t exec = nullptr;
+    CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+    CUDA_OK(cudaGraphLaunch(exec, stream_));
+    const auto whole = download(dOut);
+    CUDA_OK(cudaGraphExecDestroy(exec));
+    CUDA_OK(cudaGraphDestroy(graph));
+    for (std::size_t i = 0; i < cpu.size(); ++i)
+        ASSERT_NEAR(whole[i], cpu[i], 2e-5f * (1.0f + std::fabs(cpu[i]))) << "element " << i;
+    for (std::size_t i = cpu.size(); i < whole.size(); ++i)
+        ASSERT_EQ(qat::bitsOf(whole[i]), qat::bitsOf(sentinel)) << "row beyond the live count was written";
+
+    // Chunked: earlier chunks publish the ring; outputs are bit-identical.
+    for (int chunk : {1, 5, 16})
+    {
+        upload(dRing, std::vector<std::uint8_t>(static_cast<std::size_t>(window) * format.entryBytes(), 0xEE));
+        upload(dOut, std::vector<float>(q.size(), sentinel));
+        for (int start = 0; start < seq; start += chunk)
+        {
+            const int rows = std::min(chunk, seq - start);
+            for (int r = 0; r < capacity; ++r) pos[r] = start + r;
+            upload(dPos, pos);
+            upload(dLive, std::vector<std::int32_t>{rows});
+            gpu_->sparseAttention(args(start), stream_);
+            gpu_->rawStore({{capacity, dLive.data}, format, window, dPos.data,
+                            dKV.data + static_cast<std::size_t>(start) * dim, dRing.data}, stream_);
+        }
+        const auto chunked = download(dOut);
+        for (std::size_t i = 0; i < cpu.size(); ++i)
+            ASSERT_EQ(qat::bitsOf(chunked[i]), qat::bitsOf(whole[i])) << "chunk " << chunk << " element " << i;
+    }
+}
+
+/**
+ * @test The integer (IMMA) indexer scores are bit-identical for partial head tiles and wide keys.
+ *
+ * 20 heads leave a partial 16-head tile; head width 256 has eight FP4 blocks.
+ * Each row's query uses a different magnitude (2^-120 .. 2^100 before QAT), so
+ * the per-(head, block) integer bases cover subnormal block values and large
+ * exponents. Every visible score must be the CPU's binary32 word.
+ */
+TEST_F(DeepSeekV4CUDAKernels, IndexerIntegerTilesAreBitIdenticalForPartialHeadTiles)
+{
+    const int heads = 20, dim = 256, topK = 9, ratio = 4, poolRows = 700;
+    const std::vector<float> magnitudes{0x1p-120f, 0x1p-60f, 1.0f, 0x1p+40f, 0x1p+100f};
+    const int rows = static_cast<int>(magnitudes.size());
+    const PackedIndexerKeyFormat format{dim};
+    auto query = randomVector(static_cast<std::size_t>(rows) * heads * dim, 91);
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < heads; ++h)
+        {
+            float *v = &query[(static_cast<std::size_t>(r) * heads + h) * dim];
+            for (int c = 0; c < dim; ++c) v[c] *= magnitudes[r];
+            qat::apply(ActivationQuant::HadamardFP4, v, dim, 0);
+        }
+    const auto weights = randomVector(static_cast<std::size_t>(rows) * heads, 92);
+    std::vector<std::uint8_t> pool(static_cast<std::size_t>(poolRows) * format.entryBytes());
+    for (int b = 0; b < poolRows; ++b)
+    {
+        auto key = randomVector(dim, 9000 + b, b % 3 == 0 ? 1e-30f : 3.0f);
+        qat::hadamard(key.data(), dim);
+        qat::packIndexerKey(format, key.data(), &pool[static_cast<std::size_t>(b) * format.entryBytes()]);
+    }
+    std::vector<std::int32_t> pos{3, 130, 1001, 2111, 2799}; // 0 .. 699 visible blocks
+    const float weightScale = 1.0f / std::sqrt(static_cast<float>(dim * heads));
+    std::vector<std::int32_t> cpuSelected(static_cast<std::size_t>(rows) * topK);
+    std::vector<float> cpuScores(static_cast<std::size_t>(rows) * poolRows, NAN);
+    IndexerTopKArgs a{{rows, nullptr}, heads, format, ratio, topK, poolRows, rows, pos.data(), query.data(),
+                      weights.data(), weightScale, pool.data(), cpuScores.data(), cpuSelected.data()};
+    cpu_->indexerTopK(a, nullptr);
+    DeviceBuffer<std::int32_t> dPos(rows), dSelected(cpuSelected.size());
+    DeviceBuffer<float> dQuery(query.size()), dWeights(weights.size()), dScores(cpuScores.size());
+    DeviceBuffer<std::uint8_t> dPool(pool.size());
+    a.positions = upload(dPos, pos);
+    a.query = upload(dQuery, query);
+    a.weights = upload(dWeights, weights);
+    a.pool = upload(dPool, pool);
+    a.scores = dScores.data;
+    a.selected = dSelected.data;
+    gpu_->indexerTopK(a, stream_);
+    EXPECT_EQ(download(dSelected), cpuSelected);
+    const auto gpuScores = download(dScores);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < (pos[r] + 1) / ratio; ++b)
+        {
+            const std::size_t at = static_cast<std::size_t>(r) * poolRows + b;
+            ASSERT_EQ(qat::bitsOf(gpuScores[at]), qat::bitsOf(cpuScores[at])) << "row " << r << " block " << b;
+        }
 }
 
 TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionAndMergeMatchCPU)
