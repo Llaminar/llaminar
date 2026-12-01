@@ -892,7 +892,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
     const int tileCount = (total + kAttentionKeyTile - 1) / kAttentionKeyTile;
     const int perChunk = (tileCount + chunks - 1) / chunks;
     const int firstTile = chunkIndex * perChunk;
-    const int lastTile = std::min(tileCount, firstTile + perChunk);
+    const int lastTile = firstTile + perChunk < tileCount ? firstTile + perChunk : tileCount;
     for (int tile = firstTile; tile < lastTile; ++tile)
     {
         const int k0 = tile * kAttentionKeyTile;
@@ -1127,7 +1127,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     if (si >= kAttentionHeadTile) return; // 16 * 16 threads exactly
     const int cols = (dim + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int first = dg * cols;
-    const int last = std::min(dim, first + cols);
+    const int last = first + cols < dim ? first + cols : dim;
     float mMax = -FLT_MAX;
     for (int c = 0; c < chunks; ++c)
         mMax = fmaxf(mMax, base[static_cast<std::size_t>(c) * regionSize + si]);
