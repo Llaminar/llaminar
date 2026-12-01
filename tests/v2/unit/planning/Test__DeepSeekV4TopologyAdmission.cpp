@@ -236,7 +236,8 @@ TEST(DeepSeekV4TopologyAdmission, MultiParticipantExpertTierContinuationIsReject
 TEST(DeepSeekV4TopologyAdmission, SingleDeviceContinuationOverlaysRemainAdmitted)
 {
     const auto model = deepSeekV4Model();
-    struct Case { std::vector<std::string> arguments; int cuda; int sockets; };
+    // ranks: one rank per NUMA node (7, 4); the GPUs belong to rank 0 on NUMA 7.
+    struct Case { std::vector<std::string> arguments; int cuda; int ranks; };
     const std::vector<Case> cases{
         {{"--no-mtp", "--device", "cuda:0"}, 1, 1},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0"}, 1, 1},
@@ -250,9 +251,13 @@ TEST(DeepSeekV4TopologyAdmission, SingleDeviceContinuationOverlaysRemainAdmitted
         std::string label;
         for (const auto &argument : entry.arguments) label += argument + " ";
         SCOPED_TRACE(label);
-        const auto resolved = resolve(parse(entry.arguments), inventory(1, entry.cuda, entry.sockets));
-        const auto result = TPPPValidator::validate(resolved.config(), *model);
-        EXPECT_TRUE(result.valid) << result.toString();
+        const auto cluster = inventory(entry.ranks, entry.cuda);
+        for (int rank = 0; rank < entry.ranks; ++rank)
+        {
+            const auto resolved = resolve(parse(entry.arguments), cluster, rank);
+            const auto result = TPPPValidator::validate(resolved.config(), *model);
+            EXPECT_TRUE(result.valid) << "rank " << rank << ": " << result.toString();
+        }
     }
 }
 
@@ -314,7 +319,8 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesOfferOnlyAdmittedSingleDevi
     for (const int gpus : {2, 3})
     {
         SCOPED_TRACE(::testing::Message() << "gpus=" << gpus);
-        const auto cluster = inventory(1, gpus, 2);
+        // Rank 0 (NUMA 7) owns the GPUs; rank 1 (NUMA 4) contributes a CPU endpoint.
+        const auto cluster = inventory(2, gpus);
         OrchestrationConfig request;
         request.mtp.enabled = false;
         request.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::CPU};
@@ -344,10 +350,13 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesOfferOnlyAdmittedSingleDevi
             else
                 ++single;
             ExecutionPlanBuilder builder;
-            const auto resolved = ResolvedRankOrchestration::resolve(candidate.config, deepSeekV4Metadata(),
-                candidate.membership.inventory(), builder, 0);
-            const auto result = TPPPValidator::validate(resolved.config(), *model);
-            EXPECT_TRUE(result.valid) << result.toString();
+            for (int rank = 0; rank < candidate.membership.inventory().world_size; ++rank)
+            {
+                const auto resolved = ResolvedRankOrchestration::resolve(candidate.config, deepSeekV4Metadata(),
+                    candidate.membership.inventory(), builder, rank);
+                const auto result = TPPPValidator::validate(resolved.config(), *model);
+                EXPECT_TRUE(result.valid) << "rank " << rank << ": " << result.toString();
+            }
         });
         EXPECT_GT(single, 0u);
         EXPECT_GT(overlays, 0u);
