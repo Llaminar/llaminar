@@ -33,11 +33,11 @@ namespace llaminar2::test
         }
     } // namespace
 
-    TEST(ServingPoolMemoryDemand, AutomaticCapacityChargesExactProduct)
+    TEST(ServingPoolMemoryDemand, DefaultCapacityChargesExactProduct)
     {
-        const auto capability = ServingCapacityQualificationOwner::installedEnvelope();
+        const auto capability = ServingCapacityQualificationOwner::continuousBatchingEnvelope();
         const auto resolved =
-            resolveServingCapacity(ServingCapacityRequest::automatic(), capability);
+            resolveServingCapacity(ServingCapacityRequest::forParallel(1), capability);
         const ServingPoolPerResponseBudget budget{4096};
         const auto demand = servingPoolMemoryDemand(resolved, budget, ServingSlotDecisionGeometry{});
         EXPECT_EQ(demand, static_cast<std::uint64_t>(resolved.responseLeases()) * 4096u);
@@ -49,7 +49,7 @@ namespace llaminar2::test
 
     TEST(ServingPoolMemoryDemand, AuthoredCapacityHasNoOtherOwnerDelta)
     {
-        const auto capability = ServingCapacityQualificationOwner::installedEnvelope();
+        const auto capability = ServingCapacityQualificationOwner::continuousBatchingEnvelope();
         const auto resolved =
             resolveServingCapacity(ServingCapacityRequest::authored(1, 8, 4), capability);
         const ServingPoolPerResponseBudget budget{2048};
@@ -70,9 +70,9 @@ namespace llaminar2::test
 
     TEST(ServingPoolMemoryDemand, RejectsZeroBudgetAndOverflow)
     {
-        const auto capability = ServingCapacityQualificationOwner::installedEnvelope();
+        const auto capability = ServingCapacityQualificationOwner::continuousBatchingEnvelope();
         const auto resolved =
-            resolveServingCapacity(ServingCapacityRequest::automatic(), capability);
+            resolveServingCapacity(ServingCapacityRequest::forParallel(1), capability);
         EXPECT_THROW(servingPoolMemoryDemand(resolved, ServingPoolPerResponseBudget{0}, ServingSlotDecisionGeometry{}),
                      std::invalid_argument);
         EXPECT_THROW(servingPoolMemoryDemand(
@@ -89,7 +89,7 @@ namespace llaminar2::test
                   40u * budget.bytes_per_response + 4u * 151936u * sizeof(float));
         // Planning prices one row for S = 1 (serving rows may serve it); the
         // serialized executor's own demand (unset vocabulary) retains none.
-        const auto serial = resolveInstalledServingCapacity(ServingCapacityRequest::automatic());
+        const auto serial = resolveInstalledServingCapacity(ServingCapacityRequest::forParallel(1));
         EXPECT_EQ(servingPoolMemoryDemand(serial, budget, slots),
                   servingPoolMemoryDemand(serial, budget, ServingSlotDecisionGeometry{}) + 151936u * sizeof(float));
         // Batched demand without a vocabulary is a pricing error, never zero.

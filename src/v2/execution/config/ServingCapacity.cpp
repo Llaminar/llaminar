@@ -17,9 +17,13 @@ namespace llaminar2
     {
     }
 
-    ServingCapacityRequest ServingCapacityRequest::automatic() noexcept
+    ServingCapacityRequest ServingCapacityRequest::forParallel(int parallel)
     {
-        return ServingCapacityRequest(ServingCapacityIntentKind::Automatic, 0, 0, 0);
+        if (parallel <= 0)
+            throw std::invalid_argument("--parallel must be at least 1");
+        if (parallel > std::numeric_limits<int>::max() - kServingWaitingRequests)
+            throw std::invalid_argument("--parallel is too large");
+        return authored(parallel, parallel + kServingWaitingRequests, kServingWaitingRequests);
     }
 
     ServingCapacityRequest ServingCapacityRequest::authored(int resident_slots, int response_leases,
@@ -31,14 +35,7 @@ namespace llaminar2
             throw std::invalid_argument("Serving capacity response leases must be positive");
         if (queue_capacity < 0)
             throw std::invalid_argument("Serving capacity queue capacity must be nonnegative");
-        return ServingCapacityRequest(ServingCapacityIntentKind::Authored, resident_slots,
-                                      response_leases, queue_capacity);
-    }
-
-    ServingCapacityCapability ServingCapacityQualificationOwner::installedEnvelope() noexcept
-    {
-        return ServingCapacityCapability(1, kDefaultServingResponsePool,
-                                         kDefaultServingResponsePool - 1);
+        return ServingCapacityRequest(resident_slots, response_leases, queue_capacity);
     }
 
     ServingCapacityCapability ServingCapacityQualificationOwner::continuousBatchingEnvelope() noexcept
@@ -102,9 +99,9 @@ namespace llaminar2
         if (!capability.isSelfConsistent())
             throw std::logic_error("Serving capacity capability envelope is self-inconsistent");
 
-        int resident = request.isAutomatic() ? capability.maxResidentSlots() : request.residentSlots();
-        int responses = request.isAutomatic() ? capability.maxResponseLeases() : request.responseLeases();
-        int queue = request.isAutomatic() ? capability.maxQueueCapacity() : request.queueCapacity();
+        const int resident = request.residentSlots();
+        const int responses = request.responseLeases();
+        const int queue = request.queueCapacity();
 
         if (resident <= 0)
             throw std::invalid_argument("Resolved serving capacity resident slots must be positive");
@@ -144,8 +141,6 @@ namespace llaminar2
 
     ResolvedServingCapacity resolveInstalledServingCapacity(const ServingCapacityRequest &request)
     {
-        return resolveServingCapacity(request, request.isAutomatic()
-                                                   ? ServingCapacityQualificationOwner::installedEnvelope()
-                                                   : ServingCapacityQualificationOwner::continuousBatchingEnvelope());
+        return resolveServingCapacity(request, ServingCapacityQualificationOwner::continuousBatchingEnvelope());
     }
 } // namespace llaminar2

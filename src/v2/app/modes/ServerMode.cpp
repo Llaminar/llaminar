@@ -1012,9 +1012,8 @@ namespace llaminar2
 
         ChatCompletionHandler handler(*runner, *tokenizer, model_name);
         // Adopted §9.4: one resolved serving capacity backs the execution response
-        // pool. Automatic intent preserves the existing accepted-response
-        // semantics (active + queued <= kDefaultCapacity); authored intent is
-        // exact and rejected when the installed envelope cannot serve it.
+        // pool: --parallel N running requests plus a fixed number waiting or
+        // still being delivered. N is exact and refused when it cannot be served.
         std::optional<ResolvedServingCapacity> resolved_capacity;
         try
         {
@@ -1045,23 +1044,24 @@ namespace llaminar2
             return 1;
         }
         // One response-storage authority per serving mode, both committing the
-        // admitted ServingResponsePool owner line: S = 1 serializes on the
-        // executor's stable worker; S > 1 (continuous batching) admits against
-        // PMA-backed response leases and per-slot decision storage.
+        // admitted ServingResponsePool owner line: the serialized executor runs
+        // one request at a time; continuous batching admits against PMA-backed
+        // response buffers and per-request decision storage.
         const int batch_capacity = resolved_capacity->residentSlots();
-        // Serving rows serve every resolved S (including S = 1) wherever the
-        // runner provides them; the serialized executor remains only for
-        // topologies without serving rows yet (GPU, MTP, hybrid, multi-rank).
+        // Serving rows serve every N (including 1) wherever the runner provides
+        // them; the serialized executor remains only for topologies without
+        // serving rows yet (GPU, MTP, hybrid, multi-rank).
         const bool serving_rows = !mpi_coordinated && runner->servingBatchCapacity() >= batch_capacity;
         if (batch_capacity > 1 &&
             (mpi_coordinated || runner->servingBatchCapacity() < batch_capacity))
         {
-            // Authored S > 1 is exact: never silently serialize requests.
-            LOG_ERROR("--serving-resident-slots " << batch_capacity
+            // --parallel N > 1 is exact: never silently serialize requests.
+            LOG_ERROR("--parallel " << batch_capacity
                       << " requests continuous batching, which is unavailable: "
                       << (mpi_coordinated ? std::string("multi-rank continuous batching is not implemented yet")
                           : runner->servingBatchCapacity() > 0
-                              ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) + " request slots"
+                              ? "the runner admitted " + std::to_string(runner->servingBatchCapacity()) +
+                                    " concurrent requests"
                               : runner->servingBatchUnsupportedReason()));
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
@@ -1071,7 +1071,7 @@ namespace llaminar2
         }
         PerfStatsCollector::addCounter("server", "serving_path", 1.0, "startup", {},
                                        {{"path", serving_rows ? "serving_rows" : "serialized"},
-                                        {"resident_slots", std::to_string(batch_capacity)}});
+                                        {"parallel", std::to_string(batch_capacity)}});
         if (!serving_rows)
             LOG_INFO("Serving path: serialized executor (" << (mpi_coordinated ? std::string("multi-rank")
                                                                               : runner->servingBatchUnsupportedReason())
@@ -1175,9 +1175,9 @@ namespace llaminar2
 
         // ─── POST /v1/chat/completions ───────────────────────────────
 
-        // Continuous batching (§9.4): resolved resident slots S > 1 run every
-        // chat request concurrently through the runner-owned serving session;
-        // one driver thread owns it. S = 1 keeps the serialized executor.
+        // Continuous batching: chat requests run concurrently through the
+        // runner-owned serving session; one driver thread owns it. Topologies
+        // without serving rows keep the serialized executor.
         std::unique_ptr<ServingBatchDriver> batch_driver;
         auto stream_observer = [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
             request_log_state.attachStreamedResponseBody(request, std::move(body));
@@ -1185,7 +1185,7 @@ namespace llaminar2
         if (serving_rows)
         {
             // The decision store is materialized from the committed serving
-            // pool (one FP32 vocabulary row per resident slot).
+            // pool (one FP32 vocabulary row per running request).
             batch_driver = std::make_unique<ServingBatchDriver>(
                 *runner, batch_capacity, config.max_seq_len,
                 response_leases->claimDecisionStorage(
@@ -1212,18 +1212,18 @@ namespace llaminar2
                 const auto lease_state = leases->snapshot();
                 const auto occupancy = driver->occupancy();
                 return json{{"mode", "continuous_batching"},
-                            {"response_leases", lease_state.response_leases},
+                            {"response_buffers", lease_state.response_leases},
                             {"responses", lease_state.responses},
-                            {"execution_capacity", lease_state.execution_capacity},
+                            {"accepted_capacity", lease_state.execution_capacity},
                             {"executing", lease_state.executing},
-                            {"resident_slots", driver->capacity()},
+                            {"parallel", driver->capacity()},
                             {"active", occupancy.resident}, {"queued", occupancy.queued},
                             {"committed_bytes", lease_state.committed_bytes},
                             {"materialized_bytes", lease_state.materialized_bytes}};
             };
-            LOG_INFO("Serving rows (continuous batching): S=" << batch_capacity << " resident slots, R="
-                     << resolved_capacity->responseLeases() << " response leases, Q="
-                     << resolved_capacity->queueCapacity() << " (PMA serving pool "
+            LOG_INFO("Serving rows (continuous batching): parallel=" << batch_capacity << ", waiting="
+                     << resolved_capacity->queueCapacity() << ", response buffers="
+                     << resolved_capacity->responseLeases() << " (PMA serving pool "
                      << response_leases->snapshot().committed_bytes << " bytes)");
         }
         else

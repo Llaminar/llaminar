@@ -16,11 +16,11 @@ namespace llaminar2::test
     TEST(ServingHttpPoolContract, DefaultHeadroomDerivesFromResolvedCapacity)
     {
         const auto resolved =
-            resolveInstalledServingCapacity(ServingCapacityRequest::automatic());
+            resolveInstalledServingCapacity(ServingCapacityRequest::forParallel(1));
         EXPECT_EQ(servingHttpWorkerCount(resolved),
                   resolved.responseLeases() + kDefaultServingHttpControlHeadroom);
-        // Automatic envelope: R = kDefaultServingResponsePool (32), S = 1, Q = R - S.
-        EXPECT_EQ(servingHttpWorkerCount(resolved), 32 + 2);
+        // --parallel 1: one running request, 32 waiting or delivering, 2 control.
+        EXPECT_EQ(servingHttpWorkerCount(resolved), 1 + 32 + 2);
     }
 
     TEST(ServingHttpPoolContract, ExplicitHeadroomAndAuthoredCapacity)
@@ -35,7 +35,7 @@ namespace llaminar2::test
     TEST(ServingHttpPoolContract, RejectsNonPositiveHeadroom)
     {
         const auto resolved =
-            resolveInstalledServingCapacity(ServingCapacityRequest::automatic());
+            resolveInstalledServingCapacity(ServingCapacityRequest::forParallel(1));
         EXPECT_THROW(servingHttpWorkerCount(resolved, 0), std::invalid_argument);
         EXPECT_THROW(servingHttpWorkerCount(resolved, -1), std::invalid_argument);
     }

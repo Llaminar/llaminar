@@ -1494,43 +1494,18 @@ namespace llaminar2
             .long_name = "--batch-size",
             .category = "Inference Configuration",
             .value_label = "<n>",
-            .description = "Request batch slots for non-serving modes (default: 1). Serve sizes concurrent requests with --serving-resident-slots instead.",
+            .description = "Request batch size for non-serving modes (default: 1). Serve sets concurrent requests with --parallel instead.",
             .setter = setters::parseInt(&OrchestrationConfig::batch_size, "--batch-size"),
         });
         spec.add({
-            .long_name = "--serving-resident-slots",
+            .long_name = "--parallel",
             .category = "Serving Configuration",
             .value_label = "<n>",
-            .description = "Authored resident execution slots S (design §9.4): S > 1 serves requests concurrently with continuous batching (serve only; the runner admits S request slots). Exact, never auto-reduced. Supply with --serving-response-leases and --serving-queue-capacity, or omit all three for the automatic capacity-one pool.",
+            .description = "Requests that run at the same time (serve; default 1). Exact: startup fails if the system cannot provide it. Up to 32 more requests wait in arrival order; beyond that the server answers 503.",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &config, const std::string &value)
                 {
-                    config.serving_resident_slots = parsePositiveIntValue(
-                        value, "--serving-resident-slots");
-                }),
-        });
-        spec.add({
-            .long_name = "--serving-response-leases",
-            .category = "Serving Configuration",
-            .value_label = "<n>",
-            .description = "Authored maximum response/output leases R (design §9.4, R >= S + Q): sizes the HTTP response pool. Exact, never auto-reduced. Supply with --serving-resident-slots and --serving-queue-capacity, or omit all three for the automatic capacity-one pool.",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &config, const std::string &value)
-                {
-                    config.serving_response_leases = parsePositiveIntValue(
-                        value, "--serving-response-leases");
-                }),
-        });
-        spec.add({
-            .long_name = "--serving-queue-capacity",
-            .category = "Serving Configuration",
-            .value_label = "<n>",
-            .description = "Authored queue/preparing capacity Q (design §9.4, zero allowed): requests waiting for a resident slot; admission beyond S + Q answers 503. Exact, never auto-reduced. Supply with --serving-resident-slots and --serving-response-leases, or omit all three for the automatic capacity-one pool.",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &config, const std::string &value)
-                {
-                    config.serving_queue_capacity = parseNonNegativeIntValue(
-                        value, "--serving-queue-capacity");
+                    config.parallel = parsePositiveIntValue(value, "--parallel");
                 }),
         });
 
@@ -3792,17 +3767,14 @@ namespace llaminar2
             {
                 config.batch_size = parsePositiveIntValue(value, key);
             }
-            else if (key == "serving_resident_slots")
+            else if (key == "parallel")
             {
-                config.serving_resident_slots = parsePositiveIntValue(value, key);
+                config.parallel = parsePositiveIntValue(value, key);
             }
-            else if (key == "serving_response_leases")
+            else if (key == "serving_resident_slots" || key == "serving_response_leases" ||
+                     key == "serving_queue_capacity")
             {
-                config.serving_response_leases = parsePositiveIntValue(value, key);
-            }
-            else if (key == "serving_queue_capacity")
-            {
-                config.serving_queue_capacity = parseNonNegativeIntValue(value, key);
+                throw std::invalid_argument("YAML key " + key + " was removed: use parallel");
             }
             else if (key == "hostfile" || key == "mpi_hostfile")
             {

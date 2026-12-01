@@ -422,19 +422,13 @@ before trying another example on the same devices.
 
 ### Serve several requests at once
 
-By default the server runs one request at a time and queues the rest. To serve
-several requests concurrently with continuous batching, author all three
-serving capacities together:
-
-| Flag | Meaning |
-|---|---|
-| `--serving-resident-slots <S>` | Requests that execute concurrently |
-| `--serving-queue-capacity <Q>` | Requests that may wait for a slot (0 allowed); beyond S + Q the server answers 503 |
-| `--serving-response-leases <R>` | Response buffers, at least S + Q |
-
-These values are exact: if the selected runner cannot provide S slots, startup
-fails instead of serializing. Continuous batching is currently available for a
-single CPU participant; other topologies keep the serialized path.
+By default the server runs one request at a time. `--parallel N` runs N
+requests at the same time with continuous batching. Up to 32 more requests
+wait in arrival order (or are still being delivered); beyond that the server
+answers HTTP 503. N is exact: if the system cannot run N requests at once,
+startup fails instead of serializing. Continuous batching is currently
+available for a single CPU participant; other topologies keep the serialized
+path.
 
 On a single CPU participant running a dense model without MTP, with fp32 or
 q16_1 KV storage, the server keeps the KV cache of all requests in one shared
@@ -1387,15 +1381,15 @@ requests that started in the current epoch, making that boundary explicit.
 Queued requests are counted when the inference worker starts them.
 Uptime and request sequence numbers continue across resets.
 
-With continuous batching (`--serving-resident-slots` S > 1) several requests
+With continuous batching (`--parallel` N > 1) several requests
 are active at once: `requests.active` is their count, `active_requests` lists
 each with its own `sequence`, `phase`, `seconds` and `in_current_epoch`, and
 the scalar `active_phase`, `active_sequence` and `active_seconds` describe the
-oldest active request. `inference_queue.mode` is `serialized` (S = 1: the
+oldest active request. `inference_queue.mode` is `serialized` (the
 executor's `capacity`, `admitted`, `queued`, `active`) or
-`continuous_batching` (`response_leases` R and admitted `responses`,
-`execution_capacity` S + Q and `executing` requests, `resident_slots`, the
-session's resident `active` and `queued` rows, and the PMA `committed_bytes`).
+`continuous_batching` (`response_buffers` and admitted `responses`,
+`accepted_capacity` (running plus waiting) and `executing` requests, `parallel`, the
+session's running `active` and `queued` requests, and the PMA `committed_bytes`).
 
 | Field | Meaning |
 |---|---|

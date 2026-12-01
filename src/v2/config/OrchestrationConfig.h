@@ -399,46 +399,27 @@ namespace llaminar2
         int seed = -1;      ///< RNG seed (-1 = random)
 
         // =========================================================================
-        // Serving Capacity (adopted §9.4)
+        // Serving capacity
         // =========================================================================
 
-        /** @brief Authored resident execution slots (--serving-resident-slots). */
-        std::optional<int> serving_resident_slots;
-        /** @brief Authored response/output leases (--serving-response-leases). */
-        std::optional<int> serving_response_leases;
-        /** @brief Authored queue/preparing capacity (--serving-queue-capacity). */
-        std::optional<int> serving_queue_capacity;
+        /** @brief Requests that run at the same time (--parallel, serve). */
+        int parallel = 1;
 
         /**
-         * @brief Whether any serving-capacity axis is authored.
-         * @return True when at least one of the three §9.4 axes was supplied.
-         */
-        [[nodiscard]] bool hasServingCapacityIntent() const noexcept
-        {
-            return serving_resident_slots.has_value() || serving_response_leases.has_value() ||
-                   serving_queue_capacity.has_value();
-        }
-
-        /**
-         * @brief Typed §9.4 intent from the authored axes.
-         * @return Automatic intent when no axis was authored; exact authored
-         *         intent otherwise (completeness is enforced by the validator).
-         */
-        /**
-         * @brief Typed §9.4 intent from the authored axes.
-         * @return Automatic intent when no axis was authored; exact authored
-         *         intent otherwise (completeness is enforced by the validator).
+         * @brief Serving capacity derived from --parallel.
+         * @return N running requests, up to 32 waiting or still being
+         *         delivered, and one response buffer per accepted request.
          */
         [[nodiscard]] ServingCapacityRequest servingCapacityRequest() const;
 
         /**
          * @brief Bind serve-mode capacity to the runner before it is built.
          *
-         * Authored resident slots S become the runner's request slots
-         * (batch_size), so PMA admits KV for every slot. Outside serve mode
-         * authored capacity has no consumer and is rejected; in serve mode a
-         * --batch-size above one without §9.4 intent is rejected because
-         * serving slots have exactly one authority.
+         * --parallel N becomes the runner's request batch (batch_size), so PMA
+         * admits KV for every running request. Outside serve mode --parallel
+         * has no consumer yet and is rejected; in serve mode a --batch-size
+         * that differs from N is rejected because concurrent requests have
+         * exactly one authority.
          * @param serving_consumer True for serve and for plan (whose document
          *        serve applies); false for modes without a serving pool.
          * @throws std::invalid_argument For the rejected combinations.

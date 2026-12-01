@@ -2,16 +2,15 @@
  * @file Test__ServingCapacityIntent.cpp
  * @brief Knob disambiguation: generation/benchmark knobs are NOT serving capacity.
  *
- * A-2c: only the three §9.4 axes (--serving-resident-slots,
- * --serving-response-leases, --serving-queue-capacity) express serving
- * capacity intent. Decode batch size, generation length, RNG seed and MTP
- * depth are generation knobs and must never be read as capacity intent, so no
- * future policy can overload them. Device-free.
+ * Only --parallel expresses serving capacity. Decode batch size, generation
+ * length, RNG seed and MTP depth are generation knobs and must never be read
+ * as capacity, so no future policy can overload them. Device-free.
  */
 
 #include <gtest/gtest.h>
 
 #include "config/OrchestrationConfig.h"
+#include "execution/config/ServingCapacity.h"
 
 namespace llaminar2::test
 {
@@ -21,19 +20,24 @@ namespace llaminar2::test
         config.batch_size = 8;   // decode batch
         config.n_predict = 256;  // generation length
         config.seed = 42;        // RNG
-        EXPECT_FALSE(config.hasServingCapacityIntent());
+        EXPECT_EQ(config.servingCapacityRequest(), ServingCapacityRequest::forParallel(1));
     }
 
-    TEST(ServingCapacityIntent, OnlyTheThreeAxesExpressServingCapacity)
+    TEST(ServingCapacityIntent, ParallelIsTheOnlyServingCapacity)
     {
         OrchestrationConfig config;
-        config.serving_resident_slots = 1;
-        EXPECT_TRUE(config.hasServingCapacityIntent());
-        config = OrchestrationConfig{};
-        config.serving_response_leases = 8;
-        EXPECT_TRUE(config.hasServingCapacityIntent());
-        config = OrchestrationConfig{};
-        config.serving_queue_capacity = 4;
-        EXPECT_TRUE(config.hasServingCapacityIntent());
+        config.parallel = 3;
+        EXPECT_EQ(config.servingCapacityRequest(), ServingCapacityRequest::forParallel(3));
+        // Serve binds the running requests to the runner's request batch.
+        config.bindServingCapacityToRunnerSlots(/*serving_consumer=*/true);
+        EXPECT_EQ(config.batch_size, 3);
+        // A different --batch-size conflicts; --parallel outside serve has no consumer.
+        OrchestrationConfig conflicting;
+        conflicting.parallel = 3;
+        conflicting.batch_size = 2;
+        EXPECT_THROW(conflicting.bindServingCapacityToRunnerSlots(true), std::invalid_argument);
+        OrchestrationConfig oneshot;
+        oneshot.parallel = 2;
+        EXPECT_THROW(oneshot.bindServingCapacityToRunnerSlots(false), std::invalid_argument);
     }
 } // namespace llaminar2::test

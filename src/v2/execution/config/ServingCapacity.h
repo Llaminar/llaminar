@@ -2,26 +2,20 @@
  * @file ServingCapacity.h
  * @brief One typed serving-capacity input and its qualified resolution.
  *
- * This is the adopted §9.4 serving-capacity contract for the continuous
- * batching work. It owns no bytes and is not a second physical-memory ledger:
- * residents, response leases, and queue/preparing capacity are ownership
- * counts. `PhysicalMemoryAuthority` and the typed BOM continue to own the
- * actual backing allocations behind each admission.
+ * The serving capacity of a server is one number, --parallel N: the
+ * requests that run at the same time. The server additionally holds up to
+ * kServingWaitingRequests requests that wait or are still being delivered,
+ * and one response buffer per accepted request. These are ownership counts:
+ * this file owns no bytes, and `PhysicalMemoryAuthority` prices the
+ * resolved counts.
  *
  * Semantics:
- * - `ServingCapacityRequest` carries authored intent (resident slots S,
- *   response leases R, queue/preparing capacity Q) or an explicit automatic
- *   intent. An authored positive capacity is exact: it is never silently
- *   reduced or clamped.
+ * - `ServingCapacityRequest` carries the counts derived from N: running
+ *   requests S = N, waiting/delivering Q, response buffers R = S + Q. N is
+ *   exact: it is never silently reduced or clamped.
  * - `ServingCapacityCapability` names what the implementation is admitted to
- *   serve. Only `capacityOnePreset()` is public and it is explicitly a
- *   self-consistent minimal preset used by the A-1 contract tests: S = 1
- *   (this branch's resident-one bound), R = 1, Q = 0. It is NOT the current
- *   serving admission envelope. The current HTTP accepted-response pool
- *   (`kDefaultCapacity = 32`, accepted responses including active and queued)
- *   remains owned by the existing pool and is bound through this type in
- *   Phase A-2 by the actual qualification-policy owner; no R/Q value is
- *   guessed here and no native/gate certification is asserted by this file.
+ *   serve. `capacityOnePreset()` is a minimal self-consistent fixture
+ *   (S = 1, R = 1, Q = 0) for device-free contract tests.
  * - `resolveServingCapacity` validates the invariant envelope until
  *   `ResolvedServingCapacity` is immutable and every consumer borrows the same
  *   typed result. Constraints: S >= 1, Q >= 0, R >= S + Q.
@@ -46,6 +40,13 @@ namespace llaminar2
     /** @brief Canonical preserved serving response pool (accepted including active and queued). */
     inline constexpr int kDefaultServingResponsePool = 32;
 
+    /**
+     * @brief Requests the server holds besides the N running ones: waiting in
+     * arrival order or still being delivered. Fixed in code; beyond it the
+     * server answers HTTP 503.
+     */
+    inline constexpr int kServingWaitingRequests = 32;
+
     /** @brief Shared installed serving response-pool ceiling (executor and qualification agree). */
     inline constexpr int kServingResponsePoolCeiling = 1024;
 
@@ -55,15 +56,6 @@ namespace llaminar2
     public:
         /** @brief Preserve the incompatible axis and requested/qualified values. */
         explicit ServingCapacityUnqualified(const std::string &message);
-    };
-
-    /** @brief Authoring mode for a serving-capacity intent. */
-    enum class ServingCapacityIntentKind
-    {
-        /** @brief Explicit automatic intent; resolution derives from the quality envelope. */
-        Automatic,
-        /** @brief Exact authored values; never silently reduced by resolution. */
-        Authored,
     };
 
     /**
@@ -77,8 +69,14 @@ namespace llaminar2
     class ServingCapacityRequest final
     {
     public:
-        /** @brief Explicit automatic intent: the qualified ceiling is resolved later. */
-        [[nodiscard]] static ServingCapacityRequest automatic() noexcept;
+        /**
+         * @brief The serving capacity of --parallel N.
+         * @param parallel Requests that run at the same time (N >= 1).
+         * @return N running, kServingWaitingRequests waiting or delivering, and
+         *         N + kServingWaitingRequests response buffers.
+         * @throws std::invalid_argument For N < 1 or an unrepresentable total.
+         */
+        [[nodiscard]] static ServingCapacityRequest forParallel(int parallel);
 
         /**
          * @brief Author exact ownership counts.
@@ -92,19 +90,13 @@ namespace llaminar2
         [[nodiscard]] static ServingCapacityRequest authored(int resident_slots, int response_leases,
                                                              int queue_capacity);
 
-        /** @return Whether this is exact authored intent rather than automatic. */
-        [[nodiscard]] constexpr bool isAutomatic() const noexcept
-        {
-            return kind_ == ServingCapacityIntentKind::Automatic;
-        }
-
-        /** @return Exact authored resident slots; zero with automatic intent. */
+        /** @return Requests that run at the same time. */
         [[nodiscard]] constexpr int residentSlots() const noexcept { return resident_slots_; }
 
-        /** @return Exact authored response leases; zero with automatic intent. */
+        /** @return Response buffers (running plus waiting or delivering). */
         [[nodiscard]] constexpr int responseLeases() const noexcept { return response_leases_; }
 
-        /** @return Exact authored queue capacity; zero with automatic intent. */
+        /** @return Requests that may wait or still be delivered. */
         [[nodiscard]] constexpr int queueCapacity() const noexcept { return queue_capacity_; }
 
         friend constexpr bool operator==(const ServingCapacityRequest &, const ServingCapacityRequest &) noexcept = default;
@@ -117,14 +109,13 @@ namespace llaminar2
 
     private:
         /** @brief Only the checked factories may construct intent. */
-        constexpr ServingCapacityRequest(ServingCapacityIntentKind kind, int resident_slots, int response_leases,
+        constexpr ServingCapacityRequest(int resident_slots, int response_leases,
                                          int queue_capacity) noexcept
-            : kind_(kind), resident_slots_(resident_slots), response_leases_(response_leases),
+            : resident_slots_(resident_slots), response_leases_(response_leases),
               queue_capacity_(queue_capacity)
         {
         }
 
-        ServingCapacityIntentKind kind_;
         int resident_slots_;
         int response_leases_;
         int queue_capacity_;
@@ -195,30 +186,11 @@ namespace llaminar2
         int max_queue_capacity_;
     };
 
-    /**
-     * @brief Sole owner of the installed qualified serving envelope (Phase A).
-     *
-     * Issuance of a production envelope is restricted to this qualification
-     * owner: the envelope encodes the current implementation's resident-one
-     * bound together with a preserved accepted-response pool (active + queued
-     * total), i.e. the existing HTTP admission semantics. No other general
-     * arithmetic factory exists.
-     */
+    /** @brief Sole owner of the installed qualified serving envelope. */
     struct ServingCapacityQualificationOwner final
     {
         /**
-         * @brief Install the Phase-A envelope for the preserved response pool.
-         *
-         * No arithmetic factory exists: the installed envelope is derived only
-         * from the canonical preserved pool constant (active + queued total of
-         * the existing HTTP executor), so an ordinary caller cannot mint an
-         * envelope for a pool that was never served.
-         * @return S = 1, R = kDefaultServingResponsePool, Q = R - S.
-         */
-        [[nodiscard]] static ServingCapacityCapability installedEnvelope() noexcept;
-
-        /**
-         * @brief Envelope of authored continuous-batching capacity.
+         * @brief Envelope of continuous-batching capacity.
          *
          * Counts are bounded only by integer representation (R >= S + Q must
          * stay representable); physical admission of the resolved counts is
@@ -309,12 +281,11 @@ namespace llaminar2
     /**
      * @brief Resolve one immutable serving capacity from intent and the quality envelope.
      *
-     * Automatic intent resolves to the qualified envelope. Authored intent is
-     * exact: it is validated against the invariant envelope and the capability,
-     * and is rejected with `ServingCapacityUnqualified` when the envelope
-     * cannot serve it — never silently reduced.
+     * The request is exact: it is validated against the invariant envelope
+     * and the capability, and is rejected with `ServingCapacityUnqualified`
+     * when the envelope cannot serve it — never silently reduced.
      *
-     * @param request Immutable authored or automatic intent.
+     * @param request Immutable request.
      * @param capability Qualified envelope of the installed implementation.
      * @return Immutable resolved ownership counts.
      * @throws std::invalid_argument For a structurally invalid, overflowed request.
@@ -323,21 +294,6 @@ namespace llaminar2
     ResolvedServingCapacity resolveServingCapacity(const ServingCapacityRequest &request,
                                                    const ServingCapacityCapability &capability);
     /**
-     * @brief Resolve intent against the installed envelope for a preserved pool.
-     *
-     * This is the single enforcement entry: automatic intent resolves to the
-     * installed envelope (behaviour-preserving), authored intent is exact and
-     * is rejected with `ServingCapacityUnqualified` when the installed
-     * envelope cannot serve it (never clamped).
-     *
-     * @param request Immutable authored or automatic intent.
-     * @param http_response_pool Positive preserved accepted-response pool.
-     * @return Immutable resolved ownership counts.
-     * @throws std::invalid_argument For structurally invalid intent or a
-     *         nonpositive pool.
-     * @throws ServingCapacityUnqualified For valid intent outside the envelope.
-     */
-/**
      * @brief Typed control-plane headroom above the accepted response leases.
      *
      * The HTTP listener needs one worker per accepted response that may be
@@ -363,13 +319,12 @@ namespace llaminar2
     /**
      * @brief Resolve intent against the installed implementation.
      *
-     * Automatic intent keeps the preserved capacity-one envelope (S = 1 with
-     * the 32-response pool). Authored intent is exact against the continuous-
-     * batching envelope: resident slots are served by OrchestrationRunner's
-     * slot-addressed rows and response leases by the detached per-request
-     * mailboxes, so the envelope adds no count limit of its own — the runner's
-     * PMA admission of S slots (KV and serving-pool bytes) is the physical
-     * bound, and unsupported runner topologies fail at serving startup.
+     * The request is exact against the continuous-batching envelope: running
+     * requests are served by OrchestrationRunner's serving rows and response
+     * buffers by the detached per-request mailboxes, so the envelope adds no
+     * count limit of its own — the runner's PMA admission (KV and serving-pool
+     * bytes) is the physical bound, and unsupported runner topologies fail at
+     * serving startup.
      */
     ResolvedServingCapacity resolveInstalledServingCapacity(const ServingCapacityRequest &request);
 } // namespace llaminar2

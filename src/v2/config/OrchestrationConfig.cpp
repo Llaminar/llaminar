@@ -1696,33 +1696,19 @@ namespace llaminar2
     {
         if (!serving_consumer)
         {
-            if (hasServingCapacityIntent())
-                throw std::invalid_argument(
-                    "--serving-resident-slots/--serving-response-leases/--serving-queue-capacity apply only to serve");
+            if (parallel != 1)
+                throw std::invalid_argument("--parallel applies only to serve");
             return;
         }
-        if (!hasServingCapacityIntent())
-        {
-            if (batch_size > 1)
-                throw std::invalid_argument(
-                    "serve: --batch-size is not a serving option; continuous batching capacity is "
-                    "--serving-resident-slots S with --serving-response-leases R and --serving-queue-capacity Q");
-            return;
-        }
-        const auto request = servingCapacityRequest();
-        if (batch_size != 1 && batch_size != request.residentSlots())
-            throw std::invalid_argument("--batch-size conflicts with --serving-resident-slots");
-        batch_size = request.residentSlots();
+        if (batch_size != 1 && batch_size != parallel)
+            throw std::invalid_argument(
+                "serve: --batch-size is not a serving option; concurrent requests are set by --parallel");
+        batch_size = parallel;
     }
 
     ServingCapacityRequest OrchestrationConfig::servingCapacityRequest() const
     {
-        if (!hasServingCapacityIntent())
-            return ServingCapacityRequest::automatic();
-        if (!serving_resident_slots || !serving_response_leases || !serving_queue_capacity)
-            throw std::logic_error("Serving capacity axes must be authored together (all or none)");
-        return ServingCapacityRequest::authored(*serving_resident_slots, *serving_response_leases,
-                                                *serving_queue_capacity);
+        return ServingCapacityRequest::forParallel(parallel);
     }
 
 } // namespace llaminar2

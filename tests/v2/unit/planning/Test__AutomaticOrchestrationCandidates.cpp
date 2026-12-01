@@ -1370,11 +1370,9 @@ TEST(AutomaticOrchestrationCandidates, ServingPoolOwnershipTypedDecision)
         {
             auto inadmissible_config = compiled.config();
             inadmissible_config.serve_mode = true;
-            inadmissible_config.serving_resident_slots = 1;
-            // Beyond the continuous-batching envelope (R stays representable
-            // with S + Q); smaller counts resolve and are priced by PMA.
-            inadmissible_config.serving_response_leases = std::numeric_limits<int>::max();
-            inadmissible_config.serving_queue_capacity = 0;
+            // Beyond the continuous-batching envelope (the counts stay
+            // representable); smaller counts resolve and are priced by PMA.
+            inadmissible_config.parallel = std::numeric_limits<int>::max() / 2;
             MoEOverlayMemoryPlanInputRequest inadmissible{
                 .model = request.model, .rank_plan = request.rank_plan,
                 .config = inadmissible_config, .inventory = request.inventory,

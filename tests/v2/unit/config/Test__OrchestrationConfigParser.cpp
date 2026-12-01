@@ -3445,84 +3445,46 @@ TEST(Test__OrchestrationConfigParser, NgramLocalHotCacheHasIndependentExplicitAr
 }
 
 // ============================================================================
-// Serving Capacity (§9.4) Configuration Tests
+// Serving capacity (--parallel) configuration tests
 // ============================================================================
 
-TEST(Test__OrchestrationConfigParser, ServingCapacityFlagsParseAllAxesExact)
+TEST(Test__OrchestrationConfigParser, ParallelParsesAndDefaultsToOne)
 {
-    ArgvHelper args{"llaminar2", "--serving-resident-slots", "1",
-                    "--serving-response-leases", "2", "--serving-queue-capacity", "0"};
-    const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
-    EXPECT_EQ(config.serving_resident_slots, 1);
-    EXPECT_EQ(config.serving_response_leases, 2);
-    EXPECT_EQ(config.serving_queue_capacity, 0);
-    EXPECT_TRUE(config.hasServingCapacityIntent());
+    ArgvHelper defaults{"llaminar2"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(defaults.argc(), defaults.argv()).parallel, 1);
+    ArgvHelper args{"llaminar2", "--parallel", "4"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv()).parallel, 4);
+    ArgvHelper equals{"llaminar2", "--parallel=3"};
+    EXPECT_EQ(OrchestrationConfigParser{}.parseArgs(equals.argc(), equals.argv()).parallel, 3);
+    for (const char *bad : {"0", "-1"})
+    {
+        ArgvHelper rejected{"llaminar2", "--parallel", bad};
+        EXPECT_THROW((void)OrchestrationConfigParser{}.parseArgs(rejected.argc(), rejected.argv()),
+                     std::invalid_argument) << bad;
+    }
+    EXPECT_EQ(OrchestrationConfigParser{}.parseYamlString("parallel: 2\n").parallel, 2);
 }
 
-TEST(Test__OrchestrationConfigParser, ServingCapacityFlagsAbsentIsAutomatic)
-{
-    ArgvHelper args{"llaminar2"};
-    const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
-    EXPECT_FALSE(config.serving_resident_slots.has_value());
-    EXPECT_FALSE(config.serving_response_leases.has_value());
-    EXPECT_FALSE(config.serving_queue_capacity.has_value());
-    EXPECT_FALSE(config.hasServingCapacityIntent());
-}
-
-TEST(Test__OrchestrationConfigParser, ServingCapacityFlagsAcceptEqualsForms)
-{
-    ArgvHelper args{"llaminar2", "--serving-resident-slots=1",
-                    "--serving-response-leases=4", "--serving-queue-capacity=3"};
-    const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
-    EXPECT_EQ(config.serving_resident_slots, 1);
-    EXPECT_EQ(config.serving_response_leases, 4);
-    EXPECT_EQ(config.serving_queue_capacity, 3);
-}
-
-TEST(Test__OrchestrationConfigParser, ServingCapacityFlagRejectsNonpositive)
-{
-    ArgvHelper resident{"llaminar2", "--serving-resident-slots", "0"};
-    EXPECT_THROW((void)OrchestrationConfigParser{}.parseArgs(resident.argc(), resident.argv()),
-                 std::invalid_argument);
-    ArgvHelper leases{"llaminar2", "--serving-response-leases", "-1"};
-    EXPECT_THROW((void)OrchestrationConfigParser{}.parseArgs(leases.argc(), leases.argv()),
-                 std::invalid_argument);
-    ArgvHelper queue{"llaminar2", "--serving-queue-capacity", "0"};
-    const auto config = OrchestrationConfigParser{}.parseArgs(queue.argc(), queue.argv());
-    EXPECT_EQ(config.serving_queue_capacity, 0); // zero queue is a valid axis
-}
-
-TEST(Test__OrchestrationConfigParser, ServingCapacityYamlParsesAllAxes)
+TEST(Test__OrchestrationConfigParser, RetiredServingCapacityFlagsAreRejected)
 {
     OrchestrationConfigParser parser;
-    const std::string yaml = R"(
-serving_resident_slots: 1
-serving_response_leases: 3
-serving_queue_capacity: 2
-)";
-    const auto config = parser.parseYamlString(yaml);
-    EXPECT_EQ(config.serving_resident_slots, 1);
-    EXPECT_EQ(config.serving_response_leases, 3);
-    EXPECT_EQ(config.serving_queue_capacity, 2);
-}
-
-TEST(Test__OrchestrationConfigParser, ServingCapacityHelpMentionsAllFlags)
-{
-    const auto help = OrchestrationConfigParser::getHelpText();
-    for (const auto *flag : {"--serving-resident-slots", "--serving-response-leases",
+    for (const char *flag : {"--serving-resident-slots", "--serving-response-leases",
                              "--serving-queue-capacity"})
     {
-        EXPECT_NE(help.find(flag), std::string::npos) << flag;
+        ArgvHelper args{"llaminar2", flag, "1"};
+        EXPECT_THROW((void)parser.parseArgs(args.argc(), args.argv()), std::invalid_argument) << flag;
     }
+    for (const char *key : {"serving_resident_slots", "serving_response_leases", "serving_queue_capacity"})
+        EXPECT_THROW((void)parser.parseYamlString(std::string(key) + ": 1\n"), std::invalid_argument) << key;
+    const auto help = OrchestrationConfigParser::getHelpText();
+    EXPECT_NE(help.find("--parallel"), std::string::npos);
+    EXPECT_EQ(help.find("--serving-resident-slots"), std::string::npos);
 }
 
-TEST(Test__OrchestrationConfigParser, ServingCapacityDocumentRoundTripPreservesAxes)
+TEST(Test__OrchestrationConfigParser, ParallelDocumentRoundTrip)
 {
-    ArgvHelper args{"llaminar2", "--serving-resident-slots", "1",
-                    "--serving-response-leases", "2", "--serving-queue-capacity", "1"};
+    ArgvHelper args{"llaminar2", "--parallel", "5"};
     const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
     const auto restored = deserializeOrchestrationConfig(serializeOrchestrationConfig(config));
-    EXPECT_EQ(restored.serving_resident_slots, config.serving_resident_slots);
-    EXPECT_EQ(restored.serving_response_leases, config.serving_response_leases);
-    EXPECT_EQ(restored.serving_queue_capacity, config.serving_queue_capacity);
+    EXPECT_EQ(restored.parallel, 5);
 }
