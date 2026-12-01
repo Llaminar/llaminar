@@ -183,6 +183,7 @@ namespace llaminar2::cpu::native_quantised
         case 15: // IQ2_XXS
         case 16: // IQ1_S (delta remains separate minimum metadata)
         case 17: // IQ1_M
+        case 25: // Q2_0 (8-byte packed 2-bit payload, value = (q & 3) - 1)
             return true;
         default:
             return false;
@@ -309,6 +310,16 @@ namespace llaminar2::cpu::native_quantised
             }
             break;
         }
+        case 25: // Q2_0: 8 bytes, 4 2-bit codes per byte, value = (q & 3) - 1 in {-1, 0, +1, +2}.
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint8_t b = payload[g];
+                dst[4 * g + 0] = static_cast<int8_t>((b & 0x03) - 1);
+                dst[4 * g + 1] = static_cast<int8_t>(((b >> 2) & 0x03) - 1);
+                dst[4 * g + 2] = static_cast<int8_t>(((b >> 4) & 0x03) - 1);
+                dst[4 * g + 3] = static_cast<int8_t>(((b >> 6) & 0x03) - 1);
+            }
+            break;
         default:
             throw std::invalid_argument("Unsupported native payload integer decode");
         }
@@ -334,6 +345,10 @@ namespace llaminar2::cpu::native_quantised
     /// IQ1_S exact 3-value signed grid domain (index 0 = 0 so zero padding decodes cleanly).
     alignas(16) inline constexpr int8_t kIQ1SDecodeLUT[16] = {
         0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    /// Q2_0 exact 4-value signed domain {-1, 0, +1, +2} (index 0 = 0 so zero padding decodes cleanly).
+    alignas(16) inline constexpr int8_t kQ2_0DecodeLUT[16] = {
+        0, -1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
     /**
      * @brief Encode one signed decoded weight into its exact 4-bit nibble LUT index.
@@ -373,6 +388,12 @@ namespace llaminar2::cpu::native_quantised
             if (value == 1) return 1;
             if (value == -1) return 2;
             throw std::invalid_argument("IQ1_S value outside canonical {-1,0,1} domain");
+        case 25: // Q2_0: exact {-1, 0, +1, +2} domain (index 0 = 0 for clean zero-padding)
+            if (value == 0) return 0;
+            if (value == -1) return 1;
+            if (value == 1) return 2;
+            if (value == 2) return 3;
+            throw std::invalid_argument("Q2_0 value outside canonical {-1,0,1,2} domain");
         default:
             throw std::invalid_argument("Unsupported repacked nibble codebook");
         }
@@ -419,6 +440,7 @@ namespace llaminar2::cpu::native_quantised
         case 12: lut = kIQ3XXSDecodeLUT; break;
         case 15: lut = kIQ2XXSDecodeLUT; break;
         case 16: lut = kIQ1SDecodeLUT; break;
+        case 25: lut = kQ2_0DecodeLUT; break;
         default:
             throw std::invalid_argument("Unsupported prepared nibble-LUT decode codebook");
         }

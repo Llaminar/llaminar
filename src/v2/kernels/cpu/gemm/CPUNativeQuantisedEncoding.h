@@ -32,6 +32,7 @@ namespace llaminar2::cpu::native_quantised
         case 12: // IQ3_XXS: 16-entry signed LUT [-62..+62]
         case 15: // IQ2_XXS: 6-entry signed LUT [-43..+43]
         case 16: // IQ1_S: 3-entry signed LUT {-1, 0, +1}
+        case 25: // Q2_0: 4-entry signed LUT {-1, 0, +1, +2}
             return true;
         default:
             return false;
@@ -50,7 +51,8 @@ namespace llaminar2::cpu::native_quantised
     inline constexpr bool is_repacked_nibble_lut_format(uint8_t codebook_id) noexcept
     {
         return codebook_id == 11 || codebook_id == 12 ||
-               codebook_id == 15 || codebook_id == 16;
+               codebook_id == 15 || codebook_id == 16 ||
+               codebook_id == kNativeQuantisedQ2_0Codebook;
     }
 
     /**

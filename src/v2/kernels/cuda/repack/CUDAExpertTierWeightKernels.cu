@@ -63,6 +63,8 @@ namespace llaminar2
             }
             if constexpr (CpuCodebook == 16)
                 return static_cast<std::uint8_t>(v == 0 ? 0 : (v > 0 ? 1 : 2));
+            if constexpr (CpuCodebook == kNativeQuantisedQ2_0Codebook)
+                return static_cast<std::uint8_t>(v == 0 ? 0 : (v == -1 ? 1 : (v == 1 ? 2 : 3)));
             return 0u;
         }
 
@@ -77,6 +79,8 @@ namespace llaminar2
                 return kTierIQ2XXSValuesCUDA[nib & 0x0fu];
             if constexpr (CpuCodebook == 16)
                 return static_cast<std::int8_t>(nib == 1u ? 1 : (nib == 2u ? -1 : 0));
+            if constexpr (CpuCodebook == kNativeQuantisedQ2_0Codebook)
+                return static_cast<std::int8_t>(nib == 1u ? -1 : (nib == 2u ? 1 : (nib == 3u ? 2 : 0)));
             return 0;
         }
 
@@ -423,7 +427,8 @@ namespace llaminar2
 
             static_assert(Codebook == 6 || Codebook == 7 || Codebook == 11 ||
                           Codebook == 12 || Codebook == 15 || Codebook == 16 ||
-                          Codebook == 19 || Codebook == kNativeQuantisedExpandedInt8MinCodebook);
+                          Codebook == 19 || Codebook == kNativeQuantisedExpandedInt8MinCodebook ||
+                          Codebook == kNativeQuantisedQ2_0Codebook);
             // These single-scale formats retain their exact integer domain.
             // Multi-scale sources use the native transposition kernel instead.
             for (int group = 0; group < 8; ++group)
@@ -585,6 +590,24 @@ namespace llaminar2
                 for (int i = 0; i < 4; ++i) destination[9 + i] = static_cast<uint8_t>(sign_word >> (8 * i));
                 scales[linear] = reinterpret_cast<const uint16_t *>(unit + (1152u / 64) * columns)[local_column];
                 mins[linear] = secondary;
+                return;
+            }
+            if constexpr (CpuCodebook == kNativeQuantisedQ2_0Codebook)
+            {
+                std::uint8_t *destination = payload + linear * 8u;
+#pragma unroll
+                for (int g = 0; g < 8; ++g)
+                {
+                    std::uint8_t packed = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const int q = static_cast<int>(decoded[4 * g + k]) + 1;
+                        packed |= static_cast<std::uint8_t>((q & 0x3) << (2 * k));
+                    }
+                    destination[g] = packed;
+                }
+                scales[linear] = reinterpret_cast<const uint16_t *>(unit + (1152u / 64) * columns)[local_column];
                 return;
             }
             std::uint8_t *destination = payload + linear * 32u;
@@ -1114,6 +1137,9 @@ namespace llaminar2
                     if (layout.cpu_codebook_id == 16)
                         return layout.gpu_codebook_id == kNativeQuantisedExpandedInt8MinCodebook ||
                                (to_cpu && layout.gpu_codebook_id == 16);
+                    if (layout.cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                        return layout.gpu_codebook_id == kNativeQuantisedQ2_0Codebook ||
+                               (to_cpu && layout.gpu_codebook_id == 19);
                     return layout.gpu_codebook_id == 0 || layout.gpu_codebook_id == 4 ||
                         layout.gpu_codebook_id == 5;
                 case Encoding::NibbleLUTSourceScale:
@@ -1137,6 +1163,7 @@ namespace llaminar2
                     {
                     case 6: case 7: case 11: case 12: case 15: case 16: case 19:
                     case kNativeQuantisedExpandedInt8MinCodebook:
+                    case kNativeQuantisedQ2_0Codebook:
                         return true;
                     default:
                         return false;
@@ -1241,6 +1268,13 @@ namespace llaminar2
                             else
                                 LLAMINAR_TRANSFER_DEMOTE_UNIT(gpuToCpuRepackedNibbleUnitsCUDAUnit, kNativeQuantisedExpandedInt8MinCodebook, 16);
                         }
+                        else if (layout.cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                        {
+                            if (layout.gpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                                LLAMINAR_TRANSFER_DEMOTE_UNIT(gpuToCpuRepackedNibbleUnitsCUDAUnit, kNativeQuantisedQ2_0Codebook, kNativeQuantisedQ2_0Codebook);
+                            else
+                                LLAMINAR_TRANSFER_DEMOTE_UNIT(gpuToCpuRepackedNibbleUnitsCUDAUnit, 19, kNativeQuantisedQ2_0Codebook);
+                        }
                         else if (layout.gpu_codebook_id == 0)
                             LLAMINAR_TRANSFER_DEMOTE_UNIT(gpuToCpuNibbleUnitsCUDAUnit, 0, false);
                         else if (layout.gpu_codebook_id == 4)
@@ -1276,6 +1310,7 @@ namespace llaminar2
                         LLAMINAR_TRANSFER_DECODED_UNIT(16);
                         LLAMINAR_TRANSFER_DECODED_UNIT(19);
                         LLAMINAR_TRANSFER_DECODED_UNIT(kNativeQuantisedExpandedInt8MinCodebook);
+                        LLAMINAR_TRANSFER_DECODED_UNIT(kNativeQuantisedQ2_0Codebook);
                         }
 #undef LLAMINAR_TRANSFER_DECODED_UNIT
                     }
@@ -1308,6 +1343,8 @@ namespace llaminar2
                         cpuToGpuRepackedNibbleUnitsCUDAUnit<15>(chunk, layout, description.first_unit, destination.payload, destination.scales, destination.mins, unit);
                     else if (layout.cpu_codebook_id == 16)
                         cpuToGpuRepackedNibbleUnitsCUDAUnit<16>(chunk, layout, description.first_unit, destination.payload, destination.scales, destination.mins, unit);
+                    else if (layout.cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                        cpuToGpuRepackedNibbleUnitsCUDAUnit<kNativeQuantisedQ2_0Codebook>(chunk, layout, description.first_unit, destination.payload, destination.scales, destination.mins, unit);
                     else if (layout.cpu_is_asymmetric)
                         LLAMINAR_TRANSFER_PROMOTE_UNIT(cpuToGpuNibbleUnitsCUDAUnit, true);
                     else
@@ -1522,6 +1559,15 @@ namespace llaminar2
                     gpuToCpuRepackedNibbleUnitsCUDA<kNativeQuantisedExpandedInt8MinCodebook, 16><<<grid, block, 0, cuda_stream>>>(
                         source.payload, source.scales, source.mins, layout, first_unit, device_cpu_chunk, unit_count);
             }
+            else if (layout.cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+            {
+                if (layout.gpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                    gpuToCpuRepackedNibbleUnitsCUDA<kNativeQuantisedQ2_0Codebook, kNativeQuantisedQ2_0Codebook><<<grid, block, 0, cuda_stream>>>(
+                        source.payload, source.scales, source.mins, layout, first_unit, device_cpu_chunk, unit_count);
+                else
+                    gpuToCpuRepackedNibbleUnitsCUDA<19, kNativeQuantisedQ2_0Codebook><<<grid, block, 0, cuda_stream>>>(
+                        source.payload, source.scales, source.mins, layout, first_unit, device_cpu_chunk, unit_count);
+            }
             else if (layout.gpu_codebook_id == 0)
             {
                 gpuToCpuNibbleUnitsCUDA<0, false><<<grid, block, 0, cuda_stream>>>(
@@ -1597,6 +1643,9 @@ namespace llaminar2
             case kNativeQuantisedExpandedInt8MinCodebook:
                 LLAMINAR_LAUNCH_DECODED_SOURCE(
                     kNativeQuantisedExpandedInt8MinCodebook);
+                break;
+            case kNativeQuantisedQ2_0Codebook:
+                LLAMINAR_LAUNCH_DECODED_SOURCE(kNativeQuantisedQ2_0Codebook);
                 break;
             default:
                 return false;
@@ -1675,6 +1724,9 @@ namespace llaminar2
                     device_cpu_chunk, layout, first_unit, destination.payload, destination.scales, destination.mins, unit_count);
             else if (layout.cpu_codebook_id == 16)
                 cpuToGpuRepackedNibbleUnitsCUDA<16><<<grid, block, 0, cuda_stream>>>(
+                    device_cpu_chunk, layout, first_unit, destination.payload, destination.scales, destination.mins, unit_count);
+            else if (layout.cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                cpuToGpuRepackedNibbleUnitsCUDA<kNativeQuantisedQ2_0Codebook><<<grid, block, 0, cuda_stream>>>(
                     device_cpu_chunk, layout, first_unit, destination.payload, destination.scales, destination.mins, unit_count);
             else if (layout.cpu_is_asymmetric != 0)
             {

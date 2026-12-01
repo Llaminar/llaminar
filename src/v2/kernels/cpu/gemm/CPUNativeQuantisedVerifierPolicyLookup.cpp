@@ -29,7 +29,14 @@ bool selectCPUNativeQuantisedVerifierRowsGeneratedPolicy(
             static_cast<gen::CPUNativeQuantisedBuildISA>(build_isa),
             static_cast<gen::CPUNativeQuantisedRuntimeISA>(runtime_isa),
             threads, codebook, m, n, k, k_tiles, raw, measured_speedup))
-        return false;
+    {
+        if (codebook != 25u ||
+            !gen::selectCPUNativeQuantisedVerifierRowsGeneratedPolicy(
+                static_cast<gen::CPUNativeQuantisedBuildISA>(build_isa),
+                static_cast<gen::CPUNativeQuantisedRuntimeISA>(runtime_isa),
+                threads, uint8_t{0}, m, n, k, k_tiles, raw, measured_speedup))
+            return false;
+    }
     policy = static_cast<CPUNativeQuantisedVerifierRowsPolicy>(raw);
     return true;
 }

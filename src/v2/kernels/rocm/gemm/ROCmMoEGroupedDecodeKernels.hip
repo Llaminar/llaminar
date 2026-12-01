@@ -1509,6 +1509,9 @@ bool rocmMoE_grouped_swiglu_down_native_quantised_decode(
     case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
         LAUNCH_GROUPED_DOWN_DIRECT(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
         break;
+    case NATIVE_QUANTISED_Q2_0:
+        LAUNCH_GROUPED_DOWN_DIRECT(NATIVE_QUANTISED_Q2_0);
+        break;
     default:
         fprintf(stderr, "[rocmMoE_grouped_swiglu_down_native_quantised_decode] unsupported codebook_id=%u\n",
                 static_cast<unsigned>(codebook_id));

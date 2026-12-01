@@ -76,7 +76,7 @@ MoEIntermediateShardArenaGeometry MoEIntermediateShardArenaGeometry::resolve(con
                 const auto *native = floating ? nullptr : native_quantised_formats::forQuantType(tensor.quant_type);
                 if (!floating && !native)
                     throw std::invalid_argument("Intermediate-shard arena has unsupported original shared down codebook");
-                const int group = floating ? 1 : native->is_superblock ? Q4_KBlock::BLOCK_SIZE : Q4_0Block::BLOCK_SIZE;
+                const int group = floating ? 1 : static_cast<int>(nativeQuantisedSourceBlockElements(*native));
                 if (full_predictor && f % group)
                     throw std::invalid_argument("Replicated shared predictor source splits a native down codebook group");
                 if (!full_predictor && shared_assignment &&
@@ -95,7 +95,7 @@ MoEIntermediateShardArenaGeometry MoEIntermediateShardArenaGeometry::resolve(con
                 tensor.quant_type == "F16" || tensor.quant_type == "FP16" || tensor.quant_type == "BF16";
             const auto *native = floating ? nullptr : native_quantised_formats::forQuantType(tensor.quant_type);
             if (!floating && !native) throw std::invalid_argument("Intermediate-shard arena has an unsupported original down codebook");
-            const int group = floating ? 1 : native->is_superblock ? Q4_KBlock::BLOCK_SIZE : Q4_0Block::BLOCK_SIZE;
+            const int group = floating ? 1 : static_cast<int>(nativeQuantisedSourceBlockElements(*native));
             const auto intervals = MoEExpertProjectionOwnership::nativeIntermediateIntervals(f, participants, group, tensor.layer_index, preferredIntermediateGrain(tiling));
             routed_max = std::max(routed_max, intervals[participant].columns);
         }

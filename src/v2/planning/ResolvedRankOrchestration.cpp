@@ -117,7 +117,7 @@ namespace llaminar2
                 const auto* format = native_quantised_formats::forQuantType(tensor.quant_type);
                 if (!format)
                     return false;
-                const auto sourceBlock = format->is_superblock ? Q4_KBlock::BLOCK_SIZE : Q4_0Block::BLOCK_SIZE;
+                const auto sourceBlock = nativeQuantisedSourceBlockElements(*format);
                 const auto grain = static_cast<std::size_t>(std::lcm(sourceBlock, 32));
                 if (tensor.K == 0 || tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
                     return false;

@@ -451,6 +451,9 @@ namespace
         {"Q2_K", true, 0.970f,
          [](size_t N, size_t K)
          { return TestTensorFactory::createQ2_KRandom({N, K}); }},
+        {"Q2_0", false, 0.970f,
+         [](size_t N, size_t K)
+         { return TestTensorFactory::createQ2_0Random({N, K}); }},
         {"Q8_K", true, 0.990f,
          [](size_t N, size_t K)
          { return TestTensorFactory::createQ8_KRandom({N, K}); }, true},

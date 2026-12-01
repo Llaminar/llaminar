@@ -40,7 +40,8 @@
             : (CODEBOOK_ID == 11)                      ? 13
             : (CODEBOOK_ID == 12)                      ? 12
             : (CODEBOOK_ID == 13 || CODEBOOK_ID == 14) ? 9
-            : (CODEBOOK_ID == 15)                      ? 8
+            : (CODEBOOK_ID == 15 ||
+               CODEBOOK_ID == kNativeQuantisedQ2_0Codebook) ? 8
             : (CODEBOOK_ID == 16 || CODEBOOK_ID == 17) ? 6
                                                        : 16;
     };
@@ -698,6 +699,18 @@
             packed_groups[6] = static_cast<int32_t>(static_cast<uint32_t>(grid8));
             packed_groups[7] = static_cast<int32_t>(static_cast<uint32_t>(grid8 >> 32));
         }
+        else if constexpr (CODEBOOK_ID == kNativeQuantisedQ2_0Codebook)
+        {
+            // Q2_0: 8-byte payload, 4 2-bit values per byte, value = (q & 3) - 1 in {-1, 0, +1, +2}.
+            // Exact zero-carry bit scatter into disjoint bytes before -1 centering.
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint32_t bv = static_cast<uint32_t>(payload[g]);
+                const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                packed_groups[g] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+            }
+        }
         else if constexpr (
             CODEBOOK_ID == 19 ||
             CODEBOOK_ID == kNativeQuantisedExpandedInt8MinCodebook)
@@ -765,6 +778,65 @@
             else
             {
                 decode_groups<CODEBOOK_ID>(payload, packed_groups);
+            }
+        }
+        else if constexpr (CODEBOOK_ID == 8)
+        {
+            // Q6_K: 24-byte payload (8-byte aligned) -> 3x 64-bit loads instead of 12 loads.
+            const uint2 ql01 = *reinterpret_cast<const uint2 *>(payload);
+            const uint2 ql23 = *reinterpret_cast<const uint2 *>(payload + 8);
+            const uint2 qh01 = *reinterpret_cast<const uint2 *>(payload + 16);
+            const uint32_t raws[4] = {ql01.x, ql01.y, ql23.x, ql23.y};
+            const uint32_t qh_lo = qh01.x;
+            const uint32_t qh_hi = qh01.y;
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const uint32_t raw = raws[g];
+                const uint8_t qhl = static_cast<uint8_t>((qh_lo >> (g * 8)) & 0xFFu);
+                const uint8_t qhh = static_cast<uint8_t>((qh_hi >> (g * 8)) & 0xFFu);
+                packed_groups[g] = pack_i8x4(
+                    static_cast<int8_t>(((raw & 0x0F) | ((qhl & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 8) & 0x0F) | (((qhl >> 2) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 16) & 0x0F) | (((qhl >> 4) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 24) & 0x0F) | (((qhl >> 6) & 0x03) << 4)) - 32));
+                packed_groups[g + 4] = pack_i8x4(
+                    static_cast<int8_t>((((raw >> 4) & 0x0F) | ((qhh & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 12) & 0x0F) | (((qhh >> 2) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 20) & 0x0F) | (((qhh >> 4) & 0x03) << 4)) - 32),
+                    static_cast<int8_t>((((raw >> 28) & 0x0F) | (((qhh >> 6) & 0x03) << 4)) - 32));
+            }
+        }
+        else if constexpr (CODEBOOK_ID == 12)
+        {
+            // IQ3_XXS: 12-byte payload (4-byte aligned) -> 3x 32-bit loads instead of 12 byte loads.
+            const uint32_t idx_lo = *reinterpret_cast<const uint32_t *>(payload);
+            const uint32_t idx_hi = *reinterpret_cast<const uint32_t *>(payload + 4);
+            const uint32_t signs32 = *reinterpret_cast<const uint32_t *>(payload + 8);
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const uint32_t word = (g < 4) ? idx_lo : idx_hi;
+                const int idx = static_cast<int>((word >> ((g & 3) * 8)) & 0xFFu);
+                const uint32_t grid4 = iq3_grid_lookup<12>(idx);
+                const uint8_t nibble = static_cast<uint8_t>((signs32 >> (g * 4)) & 0x0Fu);
+                packed_groups[g] = static_cast<int32_t>(iq_apply_signs_4(grid4, nibble));
+            }
+        }
+        else if constexpr (CODEBOOK_ID == kNativeQuantisedQ2_0Codebook)
+        {
+            const uint2 raw2 = *reinterpret_cast<const uint2 *>(payload);
+            const uint32_t words[2] = {raw2.x, raw2.y};
+#pragma unroll
+            for (int w = 0; w < 2; ++w)
+            {
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                {
+                    const uint32_t bv = (words[w] >> (b * 8)) & 0xFFu;
+                    const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                    packed_groups[w * 4 + b] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+                }
             }
         }
         else if constexpr (

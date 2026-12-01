@@ -326,6 +326,7 @@ namespace
         case 17: // IQ1_M
         case 19: // Q8_0
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
             return true;
         default:
             return false;

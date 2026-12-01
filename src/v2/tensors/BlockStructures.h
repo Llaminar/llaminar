@@ -391,6 +391,18 @@ namespace llaminar2
         int block_elements() const { return static_cast<int>(block_size); }
     };
 
+    /** @brief Q2_0 block: 2-bit symmetric quantization (64 elements per block, 18 bytes).
+     *  Layout mirrors GGML's block_q2_0: 4 consecutive 2-bit codes per byte in qs[16],
+     *  code q in [0..3] maps to ((int)q - 1) * d -> {-1, 0, +1, +2} * d.
+     */
+    struct Q2_0Block
+    {
+        uint16_t d;     ///< FP16 scale factor
+        uint8_t qs[16]; ///< 64 2-bit values packed (4 per byte, LSB-first)
+        static constexpr size_t BLOCK_SIZE = 64;
+    };
+    static_assert(sizeof(Q2_0Block) == 18, "Q2_0Block must be 18 bytes");
+
     /** @brief Q4_0 block: 4-bit quantization (32 elements per block, 18 bytes) */
     struct Q4_0Block
     {

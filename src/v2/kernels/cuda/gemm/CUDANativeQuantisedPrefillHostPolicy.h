@@ -225,6 +225,7 @@ namespace llaminar2::cuda::prefill_host
         case 17:
         case 19:
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
             return true;
         default:
             return false;
@@ -394,6 +395,7 @@ namespace llaminar2::cuda::prefill_host
         case 17:
         case 19:
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
             return 7;
         default:
             return -1;

@@ -322,6 +322,8 @@ namespace
             weights = TestTensorFactory::createQ3_KRandom({sz.first, sz.second});
         else if (p.format == "Q2_K")
             weights = TestTensorFactory::createQ2_KRandom({sz.first, sz.second});
+        else if (p.format == "Q2_0")
+            weights = TestTensorFactory::createQ2_0Random({sz.first, sz.second});
         else if (p.format == "IQ3_S")
             weights = TestTensorFactory::createIQ3_SRandom({sz.first, sz.second});
         else if (p.format == "IQ3_XXS")
@@ -957,6 +959,11 @@ namespace
         {"Q2_K_Stream_LM05B_M16", "Q2_K", LM_N, 896, 16, "Streaming", 0.970f},
         {"Q2_K_N128M16x3_FFNUp05_M16", "Q2_K", 4864, 896, 16, "N128_M16_3wave", 0.970f},
         {"Q2_K_N64M16x3_Attn05_M32", "Q2_K", 896, 896, 32, "N64_M16_3wave", 0.970f},
+
+        // --- Q2_0 (2-bit symmetric 64-elem block, Pattern S, codebook 25) ---
+        {"Q2_0_Stream_LM05B_M16", "Q2_0", LM_N, 896, 16, "Streaming", 0.970f},
+        {"Q2_0_N128M16x3_FFNUp05_M16", "Q2_0", 4864, 896, 16, "N128_M16_3wave", 0.970f},
+        {"Q2_0_N64M16x3_Attn05_M32", "Q2_0", 896, 896, 32, "N64_M16_3wave", 0.970f},
 
         // --- IQ3_S (3-bit grid+signs, Pattern S) ---
         {"IQ3_S_Stream_LM05B_M16", "IQ3_S", LM_N, 896, 16, "Streaming", 0.985f},

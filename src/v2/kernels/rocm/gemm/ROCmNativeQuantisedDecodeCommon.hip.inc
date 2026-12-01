@@ -168,6 +168,7 @@ enum NativeQuantisedFormat : uint8_t {
     NATIVE_QUANTISED_Q8_0   = 19,  // 8-bit symmetric, direct INT8 payload (32 bytes)
     NATIVE_QUANTISED_EXPANDED_INT8_MIN =
         llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
+    NATIVE_QUANTISED_Q2_0   = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
 // Compile-time format properties
@@ -204,6 +205,7 @@ struct NATIVE_QUANTISEDTraits {
     static constexpr bool is_6bit       = (FMT == NATIVE_QUANTISED_Q6_K);
     static constexpr bool is_3bit       = (FMT == NATIVE_QUANTISED_Q3_K);
     static constexpr bool is_2bit       = (FMT == NATIVE_QUANTISED_Q2_K);
+    static constexpr bool is_q2_0       = (FMT == NATIVE_QUANTISED_Q2_0);
     static constexpr bool is_8bit =
         FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN;
     static constexpr bool requires_secondary_metadata =
@@ -214,7 +216,7 @@ struct NATIVE_QUANTISEDTraits {
         is_iq1_grid ? 6 :                            // IQ1_S(6), IQ1_M(6): qs[4]+qh[2] only
         is_iq3_grid ? (has_qh ? 13 : 12) :
         is_iq2_grid ? (has_qh ? 9 : 8) :
-        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : is_2bit ? 8 : 16;
+        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : (is_2bit || is_q2_0) ? 8 : 16;
     // Centering offset for symmetric formats; asymmetric formats don't center
     static constexpr int center_4bit = (FMT == NATIVE_QUANTISED_Q4_0) ? 8 : 0;
     static constexpr int center_5bit = (FMT == NATIVE_QUANTISED_Q5_0) ? 16 : 0;
@@ -313,7 +315,8 @@ struct NATIVE_QUANTISEDGroupedMoESupported {
         FMT == NATIVE_QUANTISED_Q3_K || FMT == NATIVE_QUANTISED_Q2_K || FMT == NATIVE_QUANTISED_IQ3_S ||
         FMT == NATIVE_QUANTISED_IQ3_XXS || FMT == NATIVE_QUANTISED_IQ2_S || FMT == NATIVE_QUANTISED_IQ2_XS ||
         FMT == NATIVE_QUANTISED_IQ2_XXS || FMT == NATIVE_QUANTISED_IQ1_S || FMT == NATIVE_QUANTISED_IQ1_M ||
-        FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN ||
+        FMT == NATIVE_QUANTISED_Q2_0;
 };
 
 /**
@@ -1451,6 +1454,16 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                             g = iq1_grid_lookup(idx3);
                             packed_groups[6] = static_cast<int32_t>(static_cast<uint32_t>(g));
                             packed_groups[7] = static_cast<int32_t>(static_cast<uint32_t>(g >> 32));
+                        }
+                    }
+                    else if constexpr (Traits::is_q2_0)
+                    {
+                        #pragma unroll
+                        for (int g = 0; g < 8; ++g)
+                        {
+                            const uint32_t bv = static_cast<uint32_t>(payload[g]);
+                            const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                            packed_groups[g] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
                         }
                     }
                     else if constexpr (Traits::is_8bit)

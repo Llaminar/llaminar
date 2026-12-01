@@ -66,6 +66,10 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                 native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook, 0, Packets, order>(
                     gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
                 return;
+            case llaminar2::kNativeQuantisedQ2_0Codebook:
+                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedQ2_0Codebook, 0, Packets, order>(
+                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
+                return;
             default:
                 __trap();
             }

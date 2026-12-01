@@ -57,6 +57,7 @@ inline bool isReversibleFormat(RepackFormat format)
     case RepackFormat::Q8_0:
     case RepackFormat::Q8_1:
     case RepackFormat::Q8_K:
+    case RepackFormat::Q2_0:
         return true;
     default:
         return false;

@@ -583,6 +583,10 @@ __global__ __launch_bounds__(TILE_N / CPT) void gemv_native_quantised_small_m_ba
         gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_EXPANDED_INT8_MIN, Publication>(
             d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
         break;
+    case NATIVE_QUANTISED_Q2_0:
+        gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_Q2_0, Publication>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
+        break;
     default:
         break;
     }
@@ -1506,6 +1510,7 @@ static bool nativeQuantisedCodebookSupported(uint8_t codebook_id)
     case NATIVE_QUANTISED_IQ1_M:
     case NATIVE_QUANTISED_Q8_0:
     case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
+    case NATIVE_QUANTISED_Q2_0:
         return true;
     default:
         return false;
@@ -1943,6 +1948,8 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
     case NATIVE_QUANTISED_Q8_0:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q8_0);
     case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
         LAUNCH_SMALL_M(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
+    case NATIVE_QUANTISED_Q2_0:
+        LAUNCH_SMALL_M(NATIVE_QUANTISED_Q2_0);
     default:
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] unsupported codebook_id=%u (M=%d N=%d K=%d)\n",
                 static_cast<unsigned>(codebook_id), M, N, K);
@@ -2167,6 +2174,8 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
     case NATIVE_QUANTISED_Q8_0:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q8_0);
     case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
         DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
+    case NATIVE_QUANTISED_Q2_0:
+        DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q2_0);
     default:
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] unsupported codebook_id=%u (M=%d K=%d projections=%d)\n",
                 codebook_id, M, K, num_projections);

@@ -2113,6 +2113,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     tensors/Q8_1Tensor.cpp
     tensors/Q16_1Tensor.cpp
     tensors/Q4_0Tensor.cpp
+    tensors/Q2_0Tensor.cpp
     tensors/Q4_1Tensor.cpp
     tensors/Q5_0Tensor.cpp
     tensors/Q5_1Tensor.cpp

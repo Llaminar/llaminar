@@ -768,6 +768,56 @@ namespace llaminar2::test
         }
 
         /**
+         * @brief Create Q2_0 tensor with random quantized data (upstream GGML_TYPE_Q2_0: 64 vals, 18B/block)
+         */
+        static std::unique_ptr<Q2_0Tensor> createQ2_0Random(
+            const std::vector<size_t> &shape,
+            uint32_t seed = 42)
+        {
+            constexpr size_t BLOCK_SIZE = 64;
+
+            size_t rows = shape[0];
+            size_t cols = shape[1];
+            size_t blocks_per_row = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            size_t total_blocks = rows * blocks_per_row;
+
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> dist(0.0f, 0.1f);
+
+            std::vector<uint8_t> raw_data(total_blocks * sizeof(Q2_0Block));
+            auto *blocks = reinterpret_cast<Q2_0Block *>(raw_data.data());
+
+            for (size_t i = 0; i < total_blocks; ++i)
+            {
+                float max_abs = 0.0f;
+                float values[BLOCK_SIZE];
+                for (size_t j = 0; j < BLOCK_SIZE; ++j)
+                {
+                    values[j] = dist(rng);
+                    max_abs = std::max(max_abs, std::abs(values[j]));
+                }
+
+                float scale = max_abs / 2.0f;
+                blocks[i].d = fp32_to_fp16(scale);
+
+                float inv_scale = (scale > 0.0f) ? 1.0f / scale : 0.0f;
+                for (size_t j = 0; j < 16; ++j)
+                {
+                    uint8_t packed = 0;
+                    for (size_t k = 0; k < 4; ++k)
+                    {
+                        int32_t q = static_cast<int32_t>(std::round(values[j * 4 + k] * inv_scale)) + 1;
+                        q = std::clamp(q, 0, 3);
+                        packed |= static_cast<uint8_t>(q << (k * 2));
+                    }
+                    blocks[i].qs[j] = packed;
+                }
+            }
+
+            return std::make_unique<Q2_0Tensor>(shape, raw_data);
+        }
+
+        /**
          * @brief Create Q3_K tensor with random quantized data
          */
         static std::unique_ptr<Q3_KTensor> createQ3_KRandom(

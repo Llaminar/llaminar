@@ -1239,6 +1239,29 @@ __global__ void repack_iq1m_to_vnni(
 }
 
 // ============================================================================
+// Kernel 18: Q2_0 repack (symmetric 2-bit, 64-element blocks -> two 32-element 8-byte blocks)
+// ============================================================================
+
+__global__ void repack_q2_0_to_vnni(
+    const Q2_0Block* __restrict__ d_raw,
+    uint8_t*         __restrict__ d_payload,
+    uint16_t*        __restrict__ d_scales,
+    int N, int blocks_per_row, int raw_blocks_per_row,
+    PackedVnniDestination destination)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = destination.first_source_block + blockIdx.y;
+    if (n >= N || b >= blocks_per_row ||
+        b - destination.first_source_block >= destination.blocks_per_row) return;
+
+    const auto& blk = d_raw[n * raw_blocks_per_row + (b >> 1)];
+    const size_t linear = packedVnniLinearIndex(n, b, destination);
+    memcpy(d_payload + packedVnniPayloadOffset(linear, 8, destination),
+           blk.qs + (b & 1) * 8, 8);
+    d_scales[linear] = blk.d;
+}
+
+// ============================================================================
 // Host dispatch (row-chunk-aware overload — canonical implementation)
 // ============================================================================
 
@@ -1466,6 +1489,15 @@ bool launchVnniRepack(
         repack_iq1m_to_vnni<<<grid, block, 0, hip_stream>>>(
             static_cast<const IQ1_MBlock*>(d_raw_blocks),
             d_payload, d_scales, d_mins, N, source_K, sb_per_row, destination);
+        break;
+    }
+    case RepackFormat::Q2_0: {
+        const int raw_blocks_per_row = source_K / 64 + (source_K % 64 != 0);
+        dim3 block(256, 1);
+        dim3 grid((N + 255) / 256, columns.blocks());
+        repack_q2_0_to_vnni<<<grid, block, 0, hip_stream>>>(
+            static_cast<const Q2_0Block*>(d_raw_blocks),
+            d_payload, d_scales, N, blocks_per_row, raw_blocks_per_row, destination);
         break;
     }
     default:

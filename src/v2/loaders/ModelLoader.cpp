@@ -139,6 +139,8 @@ namespace llaminar2
                 return std::make_shared<IQ1_STensor>(shape, std::move(raw));
             case TensorType::IQ1_M:
                 return std::make_shared<IQ1_MTensor>(shape, std::move(raw));
+            case TensorType::Q2_0:
+                return std::make_shared<Q2_0Tensor>(shape, std::move(raw));
             default:
                 throw std::runtime_error(
                     "ModelLoader cannot materialize selected experts for tensor type " +
@@ -397,6 +399,8 @@ namespace llaminar2
             return TensorType::IQ1_S;
         case GGUFTensorType::IQ1_M:
             return TensorType::IQ1_M;
+        case GGUFTensorType::Q2_0:
+            return TensorType::Q2_0;
         default:
             throw std::invalid_argument(
                 "[ModelLoader] Unsupported GGUF tensor type " +
@@ -428,6 +432,7 @@ namespace llaminar2
         case GGUFTensorType::IQ2_S:
         case GGUFTensorType::IQ4_XS:
         case GGUFTensorType::IQ1_M:
+        case GGUFTensorType::Q2_0:
             return true;
         default:
             return false;
@@ -484,6 +489,8 @@ namespace llaminar2
             return 136; // IQ4_XS uses 256-element super-blocks (136 bytes), not 32-element blocks
         case GGUFTensorType::IQ1_M:
             return 56;
+        case GGUFTensorType::Q2_0:
+            return sizeof(Q2_0Block); // 18 bytes per 64 elements
         default:
             return 0;
         }
@@ -500,6 +507,8 @@ namespace llaminar2
         case GGUFTensorType::Q8_0:
         case GGUFTensorType::IQ4_NL:
             return 32;
+        case GGUFTensorType::Q2_0:
+            return Q2_0Block::BLOCK_SIZE; // 64 elements per block
         case GGUFTensorType::IQ4_XS: // IQ4_XS uses 256-element super-blocks like K-quants
         case GGUFTensorType::Q2_K:
         case GGUFTensorType::Q3_K:
@@ -1351,6 +1360,17 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(shape, raw);
+            }
+            break;
+
         default:
             LOG_ERROR("[ModelLoader] Unsupported tensor type: "
                       << static_cast<int>(info->type) << " for tensor: " << tensor_name);
@@ -1804,6 +1824,17 @@ namespace llaminar2
             else
             {
                 tensor = std::make_shared<IQ1_MTensor>(slice_shape, raw);
+            }
+            break;
+
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, slice_shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(slice_shape, raw);
             }
             break;
 
@@ -2885,6 +2916,17 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, slice_shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(slice_shape, raw);
+            }
+            break;
+
         default:
             LOG_ERROR("[ModelLoader] Unsupported tensor type for column slicing: "
                       << static_cast<int>(info->type));
@@ -3691,6 +3733,9 @@ namespace llaminar2
             case GGUFTensorType::IQ1_M:
                 temp_unique = factory_->createQuantized(TensorType::IQ1_M, shape, raw);
                 break;
+            case GGUFTensorType::Q2_0:
+                temp_unique = factory_->createQuantized(TensorType::Q2_0, shape, raw);
+                break;
             default:
                 LOG_ERROR("[ModelLoader] INT8 dequantization not supported for type: "
                           << static_cast<int>(info->type));
@@ -3761,6 +3806,9 @@ namespace llaminar2
                 break;
             case GGUFTensorType::IQ1_M:
                 temp_unique = std::make_unique<IQ1_MTensor>(shape, raw);
+                break;
+            case GGUFTensorType::Q2_0:
+                temp_unique = std::make_unique<Q2_0Tensor>(shape, raw);
                 break;
             default:
                 LOG_ERROR("[ModelLoader] INT8 dequantization not supported for type: "
@@ -3977,6 +4025,13 @@ namespace llaminar2
         case GGUFTensorType::IQ1_M:
         {
             auto temp_tensor = std::make_shared<IQ1_MTensor>(shape, raw);
+            temp_tensor->to_fp32(fp32_data.data());
+            break;
+        }
+
+        case GGUFTensorType::Q2_0:
+        {
+            auto temp_tensor = std::make_shared<Q2_0Tensor>(shape, raw);
             temp_tensor->to_fp32(fp32_data.data());
             break;
         }

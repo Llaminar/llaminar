@@ -112,7 +112,8 @@ namespace llaminar2
         IQ3_S = 21,
         IQ2_S = 22,
         IQ4_XS = 23,
-        IQ1_M = 29
+        IQ1_M = 29,
+        Q2_0 = 42
     };
 
     /**

@@ -269,7 +269,7 @@ private:
         if(!original)throw std::invalid_argument("Unknown original expert source codebook");
         // The canonical source catalog declares two block families. Their POD
         // source traits own the widths; no shard codec/size table is maintained.
-        return original->is_superblock?Q4_KBlock::BLOCK_SIZE:Q4_0Block::BLOCK_SIZE;
+        return static_cast<int>(nativeQuantisedSourceBlockElements(*original));
     }
     /**
      * @param layer Original complete gate/up/down source metadata.

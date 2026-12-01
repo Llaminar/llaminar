@@ -367,6 +367,8 @@ namespace llaminar2
                 return bytes_for(IQ1_SBlock::BLOCK_SIZE, sizeof(IQ1_SBlock));
             case TensorType::IQ1_M:
                 return bytes_for(IQ1_MBlock::BLOCK_SIZE, sizeof(IQ1_MBlock));
+            case TensorType::Q2_0:
+                return bytes_for(Q2_0Block::BLOCK_SIZE, sizeof(Q2_0Block));
             default:
                 return 0;
             }

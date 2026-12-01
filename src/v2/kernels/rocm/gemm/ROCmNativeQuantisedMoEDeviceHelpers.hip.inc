@@ -207,6 +207,12 @@ __device__ __forceinline__ int32_t moe_decode_native_quantised_group(
         return group&1?static_cast<int32_t>(static_cast<uint32_t>(grid>>32)):
             static_cast<int32_t>(static_cast<uint32_t>(grid));
     }
+    else if constexpr(Traits::is_q2_0)
+    {
+        const uint32_t bv=moe_native_group_byte<Ordered>(payload,group,previous_dot);
+        const uint32_t u=(bv&0x03u)|((bv&0x0Cu)<<6)|((bv&0x30u)<<12)|((bv&0xC0u)<<18);
+        return static_cast<int32_t>((u+0x7F7F7F7Fu)^0x80808080u);
+    }
     else if constexpr(Traits::is_8bit)
         return static_cast<int32_t>(moe_native_group_word<Ordered>(payload,group*4,previous_dot));
     else return moe_decode_q4_group<FMT>(moe_native_group_word<Ordered>(payload,(group%4)*4,previous_dot),group>=4);
@@ -512,6 +518,11 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
             return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_EXPANDED_INT8_MIN>(
                 *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         break;
+    case NATIVE_QUANTISED_Q2_0:
+        if constexpr((DecoderMask&(1u<<NATIVE_QUANTISED_Q2_0))!=0)
+            return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_Q2_0>(
+                *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
+        break;
     default:
         break;
     }
@@ -546,6 +557,7 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
     Apply(NATIVE_QUANTISED_IQ1_M,NATIVE_QUANTISED_IQ1_M) \
     Apply(NATIVE_QUANTISED_Q8_0,NATIVE_QUANTISED_Q8_0) \
     Apply(NATIVE_QUANTISED_EXPANDED_INT8_MIN,NATIVE_QUANTISED_EXPANDED_INT8_MIN) \
+    Apply(NATIVE_QUANTISED_Q2_0,NATIVE_QUANTISED_Q2_0) \
     Apply(NATIVE_QUANTISED_IQ4_NL,NATIVE_QUANTISED_IQ4_XS_SOURCE) \
     Apply(NATIVE_QUANTISED_IQ4_XS_SOURCE,NATIVE_QUANTISED_IQ4_NL)
 

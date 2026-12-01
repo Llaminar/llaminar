@@ -182,6 +182,8 @@ namespace llaminar2
                 return native(native_quantised_formats::IQ4_XS);
             case GGUFTensorType::IQ1_M:
                 return native(native_quantised_formats::IQ1_M);
+            case GGUFTensorType::Q2_0:
+                return native(native_quantised_formats::Q2_0);
             case GGUFTensorType::F32:
                 return ExpertWeightFormat::floating(TensorType::FP32);
             case GGUFTensorType::F16:

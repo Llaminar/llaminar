@@ -19,7 +19,7 @@ struct NativePackGroupScratch {
             cursor=(cursor+alignment-1)&~(alignment-1);const auto offset=cursor;cursor+=bytes;return offset;
         };
         const auto encoding=preparedEncodingForSource(format);
-        const size_t blocks=format.is_superblock?8:1;
+        const size_t blocks=nativeQuantisedSourceBlockElements(format)/32u;
         const bool expanded=encoding==CPUNativeQuantisedEncoding::ExpandedInt8 ||
             encoding==CPUNativeQuantisedEncoding::UnsignedInt8;
         const bool packed=!expanded || is_payload_decodable(format.codebook_id);
@@ -104,7 +104,7 @@ inline void appendNativeWeightGroups(const IINT8Unpackable& source,const NativeQ
        out.native_interleaved.size()!=size_t(out.N_padded/64)*out.blocks_per_row*out.interleaved_block_stride ||
        source_k<=0 || source_k>std::numeric_limits<int>::max()-31)
         throw std::invalid_argument("Native append changed original codec or final owned geometry");
-    const int group_blocks=format.is_superblock?8:1;
+    const int group_blocks=static_cast<int>(nativeQuantisedSourceBlockElements(format)/32u);
     const auto layout=NativePackGroupScratch::checked(format);
     const int groups=blocks>0?1+(blocks-1)/group_blocks:0;
     if(rows<=0 || blocks<=0 || source_row<0 || source_kb<0 || destination_row<0 || destination_kb<0 ||

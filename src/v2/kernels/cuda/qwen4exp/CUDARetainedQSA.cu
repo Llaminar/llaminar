@@ -1010,6 +1010,7 @@ namespace
         case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 19u:
         case kNativeQuantisedExpandedInt8MinCodebook:
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case kNativeQuantisedQ2_0Codebook:
             return true;
         default:
             return false;

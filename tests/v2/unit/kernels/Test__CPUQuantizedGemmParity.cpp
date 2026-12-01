@@ -72,6 +72,7 @@ namespace
         {"Q4_K", 0.01f, 0.999f},
         {"Q3_K", 0.02f, 0.998f},
         {"Q2_K", 0.05f, 0.990f},
+        {"Q2_0", 0.05f, 0.990f},
 
         // IQ formats (importance quantized, superblock path)
         {"IQ4_XS", 0.01f, 0.999f},
@@ -153,6 +154,8 @@ namespace
             return TestTensorFactory::createQ3_KRandom({N, K});
         if (fmt == "Q2_K")
             return TestTensorFactory::createQ2_KRandom({N, K});
+        if (fmt == "Q2_0")
+            return TestTensorFactory::createQ2_0Random({N, K});
         if (fmt == "IQ4_XS")
             return TestTensorFactory::createIQ4_XSRandom({N, K});
         if (fmt == "IQ3_S")
@@ -935,7 +938,7 @@ namespace
         CPUQuantizedGemmParity,
         ::testing::Values(
             "Q8_0", "Q8_1", "Q4_0", "IQ4_NL", "Q4_1", "Q5_0", "Q5_1",
-            "Q6_K", "Q5_K", "Q4_K", "Q3_K", "Q2_K",
+            "Q6_K", "Q5_K", "Q4_K", "Q3_K", "Q2_K", "Q2_0",
             "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
             "IQ1_S", "IQ1_M"),
         [](const ::testing::TestParamInfo<std::string> &info)

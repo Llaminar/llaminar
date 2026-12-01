@@ -22,6 +22,8 @@ namespace llaminar2::cuda::moe
         case 17: return reinterpret_cast<const void*>(retainedQFNM1SuffixGateUp<17>);
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
             return reinterpret_cast<const void*>(retainedQFNM1SuffixGateUp<kNativeQuantisedIQ4XSSourceScaleCodebook>);
+        case kNativeQuantisedQ2_0Codebook:
+            return reinterpret_cast<const void*>(retainedQFNM1SuffixGateUp<kNativeQuantisedQ2_0Codebook>);
         case kRetainedSuffixDynamicCodebook:
             return reinterpret_cast<const void*>(retainedQFNM1SuffixGateUp<kRetainedSuffixDynamicCodebook>);
         default: return nullptr;
@@ -48,6 +50,8 @@ namespace llaminar2::cuda::moe
         case 17: return reinterpret_cast<const void*>(retainedQFNM1SuffixDown<17>);
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
             return reinterpret_cast<const void*>(retainedQFNM1SuffixDown<kNativeQuantisedIQ4XSSourceScaleCodebook>);
+        case kNativeQuantisedQ2_0Codebook:
+            return reinterpret_cast<const void*>(retainedQFNM1SuffixDown<kNativeQuantisedQ2_0Codebook>);
         case kRetainedSuffixDynamicCodebook:
             return reinterpret_cast<const void*>(retainedQFNM1SuffixDown<kRetainedSuffixDynamicCodebook>);
         default: return nullptr;

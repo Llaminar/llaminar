@@ -136,6 +136,9 @@ namespace
             payload_bytes = 32u;
             is_asymmetric = 1u;
             return true;
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
+            payload_bytes = 8u;
+            return true;
         default:
             return false;
         }

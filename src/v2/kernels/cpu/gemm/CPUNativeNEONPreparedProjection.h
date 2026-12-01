@@ -43,7 +43,7 @@ namespace llaminar2::cpu::native_quantised
         using Encoding = CPUNativeQuantisedEncoding;
         using Dot = multi_scale::NEONByteDot;
         /** @brief Exact source nibble interpretation, selected outside K traversal. */
-        enum class NibbleMap { Centered, Unsigned, NonLinear, IQ3S, IQ3XXS, IQ2XXS, IQ1S };
+        enum class NibbleMap { Centered, Unsigned, NonLinear, IQ3S, IQ3XXS, IQ2XXS, IQ1S, Q2_0 };
 
     public:
         /**
@@ -117,7 +117,8 @@ namespace llaminar2::cpu::native_quantised
                 break;
             case Encoding::NibbleLUT:
                 implemented = weights.codebook_id == 0 || weights.codebook_id == 4 || weights.codebook_id == 5 ||
-                              weights.codebook_id == 12 || weights.codebook_id == 15 || weights.codebook_id == 16;
+                              weights.codebook_id == 12 || weights.codebook_id == 15 || weights.codebook_id == 16 ||
+                              weights.codebook_id == 25;
                 break;
             case Encoding::UnsignedNibble:
                 implemented = weights.codebook_id == 0 || weights.codebook_id == 5;
@@ -338,6 +339,7 @@ namespace llaminar2::cpu::native_quantised
                 case 12: return run<Ops, Policy, Encoding::NibbleLUT, NibbleMap::IQ3XXS, false, Strips>();
                 case 15: return run<Ops, Policy, Encoding::NibbleLUT, NibbleMap::IQ2XXS, false, Strips>();
                 case 16: return run<Ops, Policy, Encoding::NibbleLUT, NibbleMap::IQ1S, true, Strips>();
+                case 25: return run<Ops, Policy, Encoding::NibbleLUT, NibbleMap::Q2_0, false, Strips>();
                 }
                 break;
             case Encoding::UnsignedNibble:
@@ -371,6 +373,8 @@ namespace llaminar2::cpu::native_quantised
                 return vqtbl1q_s8(vld1q_s8(kIQ2XXSDecodeLUT), index);
             else if constexpr (Map == NibbleMap::IQ1S)
                 return vqtbl1q_s8(vld1q_s8(kIQ1SDecodeLUT), index);
+            else if constexpr (Map == NibbleMap::Q2_0)
+                return vqtbl1q_s8(vld1q_s8(kQ2_0DecodeLUT), index);
             else if constexpr (Map == NibbleMap::Centered)
                 return vsubq_s8(vreinterpretq_s8_u8(index), vdupq_n_s8(8));
             else

@@ -296,6 +296,7 @@ enum NativeQuantisedFormatPrefill : uint8_t {
     NATIVE_QUANTISED_PF_Q8_0    = 19,
     NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN =
         llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
+    NATIVE_QUANTISED_PF_Q2_0    = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
 extern "C" bool rocmGemv_native_quantised_query_serial_m1_config(
@@ -327,6 +328,7 @@ struct PrefillNATIVE_QUANTISEDTraits {
     static constexpr bool is_6bit = (FMT == NATIVE_QUANTISED_PF_Q6_K);
     static constexpr bool is_3bit = (FMT == NATIVE_QUANTISED_PF_Q3_K);
     static constexpr bool is_2bit = (FMT == NATIVE_QUANTISED_PF_Q2_K);
+    static constexpr bool is_q2_0 = (FMT == NATIVE_QUANTISED_PF_Q2_0);
     static constexpr bool is_8bit =
         FMT == NATIVE_QUANTISED_PF_Q8_0 || FMT == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN;
     static constexpr bool requires_secondary_metadata =
@@ -337,7 +339,7 @@ struct PrefillNATIVE_QUANTISEDTraits {
         is_iq1_grid ? 6 :
         is_iq3_grid ? (has_qh ? 13 : 12) :
         is_iq2_grid ? (has_qh ? 9 : 8) :
-        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : is_2bit ? 8 : 16;
+        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : (is_2bit || is_q2_0) ? 8 : 16;
     static constexpr int center_4bit = (FMT == NATIVE_QUANTISED_PF_Q4_0) ? 8 : 0;
     static constexpr int center_5bit = (FMT == NATIVE_QUANTISED_PF_Q5_0) ? 16 : 0;
 };
@@ -707,6 +709,14 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
             packed_groups[bg + 1] = static_cast<int32_t>((raw >> 2) & 0x03030303u);
             packed_groups[bg + 2] = static_cast<int32_t>((raw >> 4) & 0x03030303u);
             packed_groups[bg + 3] = static_cast<int32_t>((raw >> 6) & 0x03030303u);
+        }
+    }
+    else if constexpr (Traits::is_q2_0) {
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t bv = static_cast<uint32_t>(payload[g]);
+            const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+            packed_groups[g] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
         }
     }
     else if constexpr (Traits::is_5bit) {
@@ -4197,6 +4207,9 @@ __device__ __forceinline__ float moe_prefill_dot_desc_serial_m1_dispatch(
     case NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN:
         return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN>(
             desc, n, slot_A, slot_scales, N, k_partitions);
+    case NATIVE_QUANTISED_PF_Q2_0:
+        return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_Q2_0>(
+            desc, n, slot_A, slot_scales, N, k_partitions);
     default:
         moe_prefill_fail_fast_invalid_grouped_index();
         return 0.0f;
@@ -4749,9 +4762,9 @@ namespace
         // execution and telemetry retain codebook 23.
         const uint8_t policy_codebook =
             format == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
-            format == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN
-                ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0)
-                : static_cast<uint8_t>(format);
+            format == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0) :
+            format == NATIVE_QUANTISED_PF_Q2_0 ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q4_0) :
+            static_cast<uint8_t>(format);
         if (!llaminar2::rocm::generated::selectROCmMoEGroupedPrefillGenerated(
                 policy_codebook, role_id, m, n, k, generated))
         {
@@ -4859,9 +4872,9 @@ namespace
         const auto policy_codebook = [](int codebook)
         {
             return codebook == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
-                   codebook == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN
-                       ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0)
-                       : static_cast<uint8_t>(codebook);
+                   codebook == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0) :
+                   codebook == NATIVE_QUANTISED_PF_Q2_0 ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q4_0) :
+                   static_cast<uint8_t>(codebook);
         };
         if (!llaminar2::rocm::selectROCmMoEProductionPrefillOverlayForOperation(
                 operation,
@@ -5135,6 +5148,7 @@ auto selectMoERouteOwnedFormat(uint8_t codebook, Select select)
     case NATIVE_QUANTISED_PF_IQ1_M: return select.template operator()<NATIVE_QUANTISED_PF_IQ1_M>();
     case NATIVE_QUANTISED_PF_Q8_0: return select.template operator()<NATIVE_QUANTISED_PF_Q8_0>();
     case NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN: return select.template operator()<NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN>();
+    case NATIVE_QUANTISED_PF_Q2_0: return select.template operator()<NATIVE_QUANTISED_PF_Q2_0>();
     default: throw std::invalid_argument("unsupported physical ROCm route-owned native decoder");
     }
 }

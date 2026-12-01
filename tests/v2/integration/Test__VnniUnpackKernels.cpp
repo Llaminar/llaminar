@@ -214,6 +214,7 @@ const std::vector<VnniFormatCase>& allLaunchableVnniFormats()
         {"IQ2_XXS", [](size_t n, size_t k) { return test::TestTensorFactory::createIQ2_XXSRandom({n, k}); }},
         {"IQ1_S", [](size_t n, size_t k) { return test::TestTensorFactory::createIQ1_SRandom({n, k}); }},
         {"IQ1_M", [](size_t n, size_t k) { return test::TestTensorFactory::createIQ1_MRandom({n, k}); }},
+        {"Q2_0", [](size_t n, size_t k) { return test::TestTensorFactory::createQ2_0Random({n, k}); }},
     };
     return formats;
 }

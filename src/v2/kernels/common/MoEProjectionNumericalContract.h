@@ -92,7 +92,8 @@ namespace llaminar2
                    (arithmetic_policy_codebook >= 4u &&
                     arithmetic_policy_codebook <= 17u) ||
                    (arithmetic_policy_codebook >= 19u &&
-                    arithmetic_policy_codebook <= 21u);
+                    arithmetic_policy_codebook <= 21u) ||
+                   arithmetic_policy_codebook == 25u;
         }
 
         /**

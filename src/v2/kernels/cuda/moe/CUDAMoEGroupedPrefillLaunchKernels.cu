@@ -1527,6 +1527,8 @@ extern "C"
                 QUERY_GROUPED_PREFILL_CODEBOOK(19);
                 QUERY_GROUPED_PREFILL_CODEBOOK(
                     llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                QUERY_GROUPED_PREFILL_CODEBOOK(
+                    llaminar2::kNativeQuantisedQ2_0Codebook);
             case kMixedCodebookSentinel:
                 if (component == 1 || component == 2)
                 {
@@ -2011,6 +2013,8 @@ extern "C"
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(19);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(
                         llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                    LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(
+                        llaminar2::kNativeQuantisedQ2_0Codebook);
                     if (!launched_gateup)
                     {
                         std::fprintf(
@@ -2120,6 +2124,8 @@ extern "C"
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(19);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(
                     llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                LAUNCH_GROUPED_GATEUP_IF_PRESENT(
+                    llaminar2::kNativeQuantisedQ2_0Codebook);
                 if (!launched_gateup)
                 {
                     std::fprintf(
@@ -2359,6 +2365,8 @@ extern "C"
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(19);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(
                         llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+                    LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(
+                        llaminar2::kNativeQuantisedQ2_0Codebook);
                 }
                 if (!launched_down)
                 {
@@ -2458,6 +2466,8 @@ extern "C"
             LAUNCH_GROUPED_DOWN_IF_PRESENT(19);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(
                 llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
+            LAUNCH_GROUPED_DOWN_IF_PRESENT(
+                llaminar2::kNativeQuantisedQ2_0Codebook);
             if (!launched_down)
             {
                 std::fprintf(stderr,

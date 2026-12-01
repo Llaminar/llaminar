@@ -199,7 +199,8 @@ namespace llaminar2
             if (format.codebook_id == 6 || format.codebook_id == 7)
                 return 1280 + 128 + (format.is_asymmetric ? 128 : 0); // CompactFiveBit (no inline comp).
             if (format.codebook_id == 4 || format.codebook_id == 12 ||
-                format.codebook_id == 15 || format.codebook_id == 16)
+                format.codebook_id == 15 || format.codebook_id == 16 ||
+                format.codebook_id == kNativeQuantisedQ2_0Codebook)
                 return 1024 + 256 + (format.is_asymmetric ? 128 : 0); // NibbleLUT with inline comp.
             if (format.codebook_id == 19 || format.codebook_id == 20 ||
                 format.codebook_id == 21)
@@ -270,6 +271,10 @@ namespace llaminar2
             if (format.codebook_id == 6 || format.codebook_id == 7)
             {
                 return 20; // CompactFiveBit preserves 5-bit payload across CPU<->GPU migration.
+            }
+            if (format.codebook_id == kNativeQuantisedQ2_0Codebook)
+            {
+                return 8; // Q2_0 preserves compact 2-bit payload across CPU<->GPU migration.
             }
             return 32;
         }
@@ -642,7 +647,7 @@ namespace llaminar2
 
     TEST(MoEOverlayCapacityResolver, EveryCataloguedCodebookHasExactCpuAndGpuFootprint)
     {
-        ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 21u);
+        ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
         for (const auto &source : native_quantised_formats::kAllSourceFormats)
         {
             SCOPED_TRACE(::testing::Message() << source.quant_type);

@@ -143,8 +143,12 @@ resolveNativeQuantisedDecodeGeneratedRuntimeConfigForPolicy(
         return cached;
 
     llaminar2::rocm::generated::ROCmNativeQuantisedDecodeDispatchConfig generated_cfg{};
+    const uint8_t generated_lookup_codebook =
+        (arithmetic_policy_codebook_id == llaminar2::kNativeQuantisedQ2_0Codebook)
+            ? uint8_t{0}
+            : arithmetic_policy_codebook_id;
     if (!llaminar2::rocm::generated::selectROCmNativeQuantisedDecodeGenerated(
-            arithmetic_policy_codebook_id,
+            generated_lookup_codebook,
             lookup_m,
             lookup_n,
             k,
@@ -550,9 +554,10 @@ static bool buildROCmMoESerialM1PolicyTable(
     uint32_t required_policy_mask,
     ROCmMoESerialM1PolicyTable& table)
 {
-    static constexpr std::array<uint8_t, 16> kCanonicalPolicies = {
+    static constexpr std::array<uint8_t, 17> kCanonicalPolicies = {
         0, 4, 5, 6, 7, 8, 9, 10,
-        11, 12, 13, 14, 15, 16, 17, 19};
+        11, 12, 13, 14, 15, 16, 17, 19,
+        llaminar2::kNativeQuantisedQ2_0Codebook};
 
     table = {};
     uint32_t represented_mask = 0;
@@ -1920,6 +1925,9 @@ static bool nativeM1WithReduction(
         }
         case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
             LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
+            break;
+        case NATIVE_QUANTISED_Q2_0:
+            LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q2_0);
             break;
         default:
             fprintf(stderr, "[rocmGemv_native_quantised_fp32] Unknown codebook_id=%u (N=%d K=%d)\n",

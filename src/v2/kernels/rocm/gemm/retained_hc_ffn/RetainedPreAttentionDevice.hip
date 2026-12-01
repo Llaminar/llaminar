@@ -1197,6 +1197,10 @@ __device__ __forceinline__ void completeGeneralProjectionTile32(
             result = generalGDNPartitionLoop<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
                 iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
             break;
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
+            result = generalGDNPartitionLoop<llaminar2::kNativeQuantisedQ2_0Codebook>(
+                iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
+            break;
         default: __builtin_trap();
         }
     }
@@ -1528,6 +1532,7 @@ static bool supportedNativeCodebook(std::uint8_t cb) noexcept
     case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 19u:
     case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
     case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+    case llaminar2::kNativeQuantisedQ2_0Codebook:
         return true;
     default:
         return false;

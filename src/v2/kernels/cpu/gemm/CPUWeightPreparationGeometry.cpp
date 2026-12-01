@@ -44,7 +44,7 @@ std::optional<NativeWeightLoadStagingRequest> quoteCPUWeightPreparation(
     }
     const auto* format=native_quantised_formats::forQuantType(tensorTypeName(type));
     if(!format)throw std::invalid_argument("CPU weight quote has unsupported original native format");
-    const auto elements=format->is_superblock?size_t(256):size_t(32);
+    const auto elements=nativeQuantisedSourceBlockElements(*format);
     if(k%elements)throw std::invalid_argument("CPU native source K must preserve original group boundaries");
     if(n>std::numeric_limits<size_t>::max()/(k/elements))throw std::overflow_error("CPU native group population overflows");
     const auto bytes=cpu::native_quantised::native_block_bytes_for_format(format->codebook_id,format->is_superblock);

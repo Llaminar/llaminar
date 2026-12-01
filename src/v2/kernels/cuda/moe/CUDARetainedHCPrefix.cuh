@@ -227,6 +227,9 @@ namespace llaminar2::cuda::moe
         case ::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
             return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
                 desc, linear, codes, act_scale);
+        case ::llaminar2::kNativeQuantisedQ2_0Codebook:
+            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedQ2_0Codebook>(
+                desc, linear, codes, act_scale);
         default:
             __trap();
             return 0.0f;

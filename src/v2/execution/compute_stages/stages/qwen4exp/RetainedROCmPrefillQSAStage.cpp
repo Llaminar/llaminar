@@ -607,7 +607,6 @@ namespace
             for (auto &out : outputs_) out.lease.reset();
             prepared_stream_ = nullptr;
             workspace_id_ = 0;
-            setGPUStream(nullptr);
         }
 
         StageDumpInfo buildDumpInfoImpl() const override
@@ -828,7 +827,6 @@ namespace
             for (auto &out : outputs_) out.lease.reset();
             prepared_stream_ = nullptr;
             workspace_id_ = 0;
-            setGPUStream(nullptr);
         }
 
         StageDumpInfo buildDumpInfoImpl() const override

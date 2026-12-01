@@ -102,7 +102,7 @@ struct MoEGroupedPopulationKey
  * admission still selects the dot producer for live prefixes through eight. */
 [[nodiscard]] constexpr bool sharedVerifierWmmaQualified(const MoEGroupedPopulationKey &key) noexcept
 {
-    static_assert(native_quantised_formats::kAllSourceFormats.size() == 21,
+    static_assert(native_quantised_formats::kAllSourceFormats.size() == 22,
         "Requalify shared verifier WMMA before extending the source inventory");
     if (key.operation != MoEPrefillMeasuredOperation::CompleteFullWidthSharedVerifierTokenRows ||
         key.input != MoEGroupedPopulationInput::OriginalTokens ||

@@ -296,6 +296,7 @@ extern "C" cudaError_t launch_embedding_lookup_native(
         LLAMINAR_EMBED_SOURCE(Q5_1);
         LLAMINAR_EMBED_SOURCE(Q8_0);
         LLAMINAR_EMBED_SOURCE(Q8_1);
+        LLAMINAR_EMBED_SOURCE(Q2_0);
         LLAMINAR_EMBED_SOURCE(Q2_K);
         LLAMINAR_EMBED_SOURCE(Q3_K);
         LLAMINAR_EMBED_SOURCE(Q4_K);

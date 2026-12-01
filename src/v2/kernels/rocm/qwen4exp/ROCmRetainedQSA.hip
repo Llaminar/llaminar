@@ -580,6 +580,10 @@ namespace
                                 contrib = qsaGeneralBlockContribution<kNativeQuantisedIQ4XSSourceScaleCodebook>(
                                     decoder, proj.weights, elem, activated[b]);
                                 break;
+                            case kNativeQuantisedQ2_0Codebook:
+                                contrib = qsaGeneralBlockContribution<kNativeQuantisedQ2_0Codebook>(
+                                    decoder, proj.weights, elem, activated[b]);
+                                break;
                             default: __builtin_trap();
                             }
                             result = numeric::add(result, contrib);
@@ -1784,6 +1788,7 @@ namespace
         case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 19u:
         case kNativeQuantisedExpandedInt8MinCodebook:
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case kNativeQuantisedQ2_0Codebook:
             return true;
         default:
             return false;

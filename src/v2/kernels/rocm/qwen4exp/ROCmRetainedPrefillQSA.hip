@@ -3,14 +3,15 @@
  * @brief Spill-free resident ROCm cooperative QSA Pre-Attention & Post-Attention Prefill megakernels.
  *
  * Compiles with ZERO VGPR/SGPR spills across both gfx906 (MI50: 3 CTAs/CU = 180 CTAs,
- * 18,432 B LDS) and gfx1100 (RDNA3) and supports ALL 18 NativeQuantised codebooks
- * (0, 4..17, 19, 23, 24) plus BF16/FP16/FP32 indexer and injection projections.
+ * 21,504 B LDS) and gfx1100 (RDNA3) and supports ALL 19 NativeQuantised codebooks
+ * (0, 4..17, 19, 23, 24, 25) plus BF16/FP16/FP32 indexer and injection projections.
  */
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
@@ -285,6 +286,8 @@ namespace
         } f_gemm;
     };
     static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_universal::UniversalGemmShared),
+                  "PrefillQSAShared must overlay UniversalGemmShared");
 
     /** @brief Dedicated <=16 KB LDS for ShortChunk QSAPost -> unlocks 4 CTAs/CU (240 CTAs) on gfx906! */
     struct alignas(16) PrefillQSAPostShortShared
@@ -454,103 +457,6 @@ namespace
         const int qr = max(-127, min(127, static_cast<int>(rintf(res * rinv))));
         r_q8[elem_off] = static_cast<int8_t>(qr);
         if (lane == 0) r_scale[blk_off] = rs;
-    }
-
-    // =========================================================================
-    // Universal All-18-Codebook K32 Block Dot (0, 4..17, 19, 23, 24)
-    // =========================================================================
-    template <int CB>
-    __device__ __forceinline__ float decodeBlockContribution(
-        rocm_q8_residual::NativeDecoder &decoder,
-        const DeviceNativeQuantisedMatrixDesc &desc,
-        std::size_t linear,
-        const int32_t a[8],
-        float a_scale)
-    {
-        using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<CB>;
-        constexpr unsigned bytes = static_cast<unsigned>(Traits::payload_bytes);
-        const std::uint8_t *pay_src = desc.payload + linear * bytes;
-        std::uint8_t pay_buf[32];
-        #pragma unroll
-        for (unsigned i = 0u; i < bytes; ++i)
-            pay_buf[i] = pay_src[i];
-        std::int32_t w[8];
-        decoder.template decode_groups<CB>(pay_buf, w);
-        const std::uint16_t primary = static_cast<const std::uint16_t *>(desc.scales)[linear];
-        const std::uint16_t secondary = Traits::requires_secondary_metadata
-            ? static_cast<const std::uint16_t *>(desc.mins)[linear] : 0u;
-        const std::uint32_t emin = Traits::is_dual_scale_asym
-            ? static_cast<const std::uint32_t *>(desc.emins)[linear] : 0u;
-        constexpr std::int32_t ones = 0x01010101;
-        if constexpr (Traits::is_dual_scale)
-        {
-            std::int32_t dot_lo = 0, dot_hi = 0, sum_lo = 0, sum_hi = 0;
-            #pragma unroll
-            for (unsigned g = 0u; g < 4u; ++g)
-            {
-                dot_lo = rocm_integer_contract::signedDot4(a[g], w[g], dot_lo);
-                dot_hi = rocm_integer_contract::signedDot4(a[g + 4u], w[g + 4u], dot_hi);
-                sum_lo = rocm_integer_contract::signedDot4(a[g], ones, sum_lo);
-                sum_hi = rocm_integer_contract::signedDot4(a[g + 4u], ones, sum_hi);
-            }
-            std::uint16_t iq1m_qh = 0u;
-            std::int32_t sg0 = 0, sg1 = 0, sg2 = 0, sg3 = 0;
-            if constexpr (Traits::is_iq1_m)
-            {
-                iq1m_qh = static_cast<std::uint16_t>(pay_buf[4]) | (static_cast<std::uint16_t>(pay_buf[5]) << 8u);
-                sg0 = rocm_integer_contract::signedDot4(a[1], ones, rocm_integer_contract::signedDot4(a[0], ones, 0));
-                sg1 = rocm_integer_contract::signedDot4(a[3], ones, rocm_integer_contract::signedDot4(a[2], ones, 0));
-                sg2 = rocm_integer_contract::signedDot4(a[5], ones, rocm_integer_contract::signedDot4(a[4], ones, 0));
-                sg3 = rocm_integer_contract::signedDot4(a[7], ones, rocm_integer_contract::signedDot4(a[6], ones, 0));
-            }
-            return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-                dot_lo, dot_hi, a_scale, primary, secondary, emin,
-                sum_lo + sum_hi, sum_lo, sum_hi, iq1m_qh, sg0, sg1, sg2, sg3);
-        }
-        else
-        {
-            std::int32_t dot = 0, sum_a = 0;
-            #pragma unroll
-            for (unsigned g = 0u; g < 8u; ++g)
-            {
-                dot = rocm_integer_contract::signedDot4(a[g], w[g], dot);
-                if constexpr (Traits::is_asymmetric)
-                    sum_a = rocm_integer_contract::signedDot4(a[g], ones, sum_a);
-            }
-            return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-                dot, 0, a_scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
-        }
-    }
-
-    __device__ __forceinline__ float dispatchAllCodebooksBlock(
-        rocm_q8_residual::NativeDecoder &decoder,
-        const DeviceNativeQuantisedMatrixDesc &desc,
-        std::size_t linear,
-        const int32_t a[8],
-        float a_scale)
-    {
-        switch (desc.codebook_id)
-        {
-        case 0:  return decodeBlockContribution<0>(decoder, desc, linear, a, a_scale);
-        case 4:  return decodeBlockContribution<4>(decoder, desc, linear, a, a_scale);
-        case 5:  return decodeBlockContribution<5>(decoder, desc, linear, a, a_scale);
-        case 6:  return decodeBlockContribution<6>(decoder, desc, linear, a, a_scale);
-        case 7:  return decodeBlockContribution<7>(decoder, desc, linear, a, a_scale);
-        case 8:  return decodeBlockContribution<8>(decoder, desc, linear, a, a_scale);
-        case 9:  return decodeBlockContribution<9>(decoder, desc, linear, a, a_scale);
-        case 10: return decodeBlockContribution<10>(decoder, desc, linear, a, a_scale);
-        case 11: return decodeBlockContribution<11>(decoder, desc, linear, a, a_scale);
-        case 12: return decodeBlockContribution<12>(decoder, desc, linear, a, a_scale);
-        case 13: return decodeBlockContribution<13>(decoder, desc, linear, a, a_scale);
-        case 14: return decodeBlockContribution<14>(decoder, desc, linear, a, a_scale);
-        case 15: return decodeBlockContribution<15>(decoder, desc, linear, a, a_scale);
-        case 16: return decodeBlockContribution<16>(decoder, desc, linear, a, a_scale);
-        case 17: return decodeBlockContribution<17>(decoder, desc, linear, a, a_scale);
-        case 19: return decodeBlockContribution<19>(decoder, desc, linear, a, a_scale);
-        case 23: return decodeBlockContribution<23>(decoder, desc, linear, a, a_scale);
-        case 24: return decodeBlockContribution<24>(decoder, desc, linear, a, a_scale);
-        default: __builtin_trap(); return 0.0f;
-        }
     }
 
     // =========================================================================
@@ -1825,9 +1731,10 @@ namespace
                 M, N, K, split_k, tile_begin, tile_end, row_cap);
     }
 
-    // Universal all-18-codebook GEMM fallback (only instantiated in GeneralCodebooks == true kernel)
-    template <bool SplitQGate>
+    // Universal all-19-codebook 64x64 LDS-tiled GEMM (only instantiated in GeneralCodebooks == true kernel)
+    template <bool SplitQGate, typename SmemT>
     __device__ __forceinline__ void phaseGeneralQuantisedGemm(
+        SmemT &smem,
         rocm_q8_residual::NativeDecoder &decoder,
         const int8_t *__restrict__ a_q8,
         const float *__restrict__ a_scales,
@@ -1835,46 +1742,14 @@ namespace
         float *__restrict__ dst_primary,
         float *__restrict__ dst_gate,
         int M, int N, int K,
-        int split_k, int row_cap)
+        int split_k, int row_cap,
+        int tile_begin = 0)
     {
-        const int bpr = K >> 5;
-        const int tid = freshTid();
-        const int total_elems = M * N * split_k;
-        const int total_ctas = (total_elems + kThreads - 1) / kThreads;
-        const int qCols = N >> 1;
-        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
-        {
-            const int idx = c * kThreads + tid;
-            if (idx >= total_elems) continue;
-            const int sk_id = (split_k > 1) ? (idx % split_k) : 0;
-            const int mn = (split_k > 1) ? (idx / split_k) : idx;
-            const int row = mn / N;
-            const int col = mn - row * N;
-            const int b0 = (bpr * sk_id) / split_k;
-            const int b1 = (bpr * (sk_id + 1)) / split_k;
-            float acc = 0.0f;
-            for (int b = b0; b < b1; ++b)
-            {
-                const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
-                const std::size_t wlin = static_cast<std::size_t>(b) * N + col;
-                const int4 *ap = reinterpret_cast<const int4 *>(a_q8 + alin * 32u);
-                const int32_t a[8] = {ap[0].x, ap[0].y, ap[0].z, ap[0].w, ap[1].x, ap[1].y, ap[1].z, ap[1].w};
-                acc = device_fp32_contract::add(acc, dispatchAllCodebooksBlock(decoder, W, wlin, a, a_scales[alin]));
-            }
-            if constexpr (SplitQGate)
-            {
-                const int head = col >> 9;
-                const int within = col & 511;
-                if (within < 256)
-                    dst_primary[static_cast<std::size_t>(row) * qCols + head * 256 + within] = acc;
-                else
-                    dst_gate[static_cast<std::size_t>(row) * qCols + head * 256 + (within - 256)] = acc;
-            }
-            else
-            {
-                dst_primary[(static_cast<std::size_t>(sk_id) * row_cap + row) * N + col] = acc;
-            }
-        }
+        static_assert(sizeof(SmemT) >= sizeof(prefill_universal::UniversalGemmShared),
+                      "Universal GEMM requires >= 13,312 B shared memory");
+        prefill_universal::phaseUniversalDenseGemm64x64<SplitQGate>(
+            &smem, decoder, a_q8, a_scales, W, dst_primary, dst_gate,
+            M, N, K, split_k, row_cap, tile_begin);
     }
 
     // =========================================================================
@@ -1941,28 +1816,9 @@ namespace
         {
             if (inv.hc_up.quantised.codebook_id != 19 || (H & 63) != 0)
             {
-                const int tid = freshTid();
-                const int total = live_rows * N4;
-                const int total_ctas = (total + kThreads - 1) / kThreads;
-                for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
-                {
-                    const int idx = c * kThreads + tid;
-                    if (idx >= total) continue;
-                    const int gm = idx / N4, gn = idx - gm * N4;
-                    float s0 = 0.0f, s1 = 0.0f;
-                    for (int b = 0; b < bpr; ++b)
-                    {
-                        const std::size_t alin = static_cast<std::size_t>(gm) * bpr + b;
-                        const std::size_t wlin = static_cast<std::size_t>(b) * N4 + gn;
-                        const int4 *pp = reinterpret_cast<const int4 *>(pBase + alin * 32u);
-                        const int4 *rp = reinterpret_cast<const int4 *>(rBase + alin * 32u);
-                        const int32_t pa[8] = {pp[0].x, pp[0].y, pp[0].z, pp[0].w, pp[1].x, pp[1].y, pp[1].z, pp[1].w};
-                        const int32_t ra[8] = {rp[0].x, rp[0].y, rp[0].z, rp[0].w, rp[1].x, rp[1].y, rp[1].z, rp[1].w};
-                        s0 = device_fp32_contract::add(s0, dispatchAllCodebooksBlock(decoder, inv.hc_up.quantised, wlin, pa, pScBase[alin]));
-                        s1 = device_fp32_contract::add(s1, dispatchAllCodebooksBlock(decoder, inv.hc_up.quantised, wlin, ra, rScBase[alin]));
-                    }
-                    inv.read_logits_out[static_cast<std::size_t>(gm) * N4 + gn] = device_fp32_contract::add(s0, s1);
-                }
+                prefill_universal::phaseUniversalHCUp32x64(
+                    &smem, decoder, pBase, pScBase, rBase, rScBase,
+                    inv.hc_up.quantised, inv.read_logits_out, live_rows, N4, bpr);
                 return false;
             }
         }
@@ -3077,7 +2933,7 @@ namespace
             if (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection_out)
             {
                 rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
-                phaseGeneralQuantisedGemm<false>(decoder,
+                phaseGeneralQuantisedGemm<false>(smem, decoder,
                     reinterpret_cast<const int8_t *>(sp(kPreOffNormQ8)),
                     reinterpret_cast<const float *>(sp(kPreOffNormScales)),
                     inv.injection.quantised, inv.injection_out, nullptr,
@@ -3116,7 +2972,7 @@ namespace
                 }
                 else
                 {
-                    phaseGeneralQuantisedGemm<false>(decoder, norm_q8, norm_scales, inv.hc_down.quantised,
+                    phaseGeneralQuantisedGemm<false>(smem, decoder, norm_q8, norm_scales, inv.hc_down.quantised,
                         down_partials, nullptr, live_rows, inv.low_rank, inv.hidden * 4, sk_down, live_rows);
                 }
             }
@@ -3167,26 +3023,45 @@ namespace
             else
             {
                 rocm_q8_residual::NativeDecoder decoder{inv.iq_tables};
+                int qkv_cur = 0;
                 if (inv.wq.quantised.codebook_id == 19)
+                {
                     phaseQ8GemmDispatch<true, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wq.quantised,
                         inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, 0, q_tiles, inv.row_capacity);
+                    qkv_cur += q_tiles;
+                }
                 else
-                    phaseGeneralQuantisedGemm<true>(decoder, mixed_q8, mixed_scales, inv.wq.quantised,
-                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, inv.row_capacity);
+                {
+                    const int gt = prefill_universal::universalDenseTileCount(live_rows, inv.wq.n, 1);
+                    phaseGeneralQuantisedGemm<true>(smem, decoder, mixed_q8, mixed_scales, inv.wq.quantised,
+                        inv.Q, inv.fa_gate, live_rows, inv.wq.n, inv.hidden, 1, inv.row_capacity, qkv_cur);
+                    qkv_cur += gt;
+                }
 
                 if (inv.wk.quantised.codebook_id == 19)
+                {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wk.quantised,
-                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, q_tiles, q_tiles + k_tiles, inv.row_capacity);
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, qkv_cur, qkv_cur + k_tiles, inv.row_capacity);
+                    qkv_cur += k_tiles;
+                }
                 else
-                    phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.wk.quantised,
-                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, inv.row_capacity);
+                {
+                    const int gt = prefill_universal::universalDenseTileCount(live_rows, inv.wk.n, 1);
+                    phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.wk.quantised,
+                        inv.K, nullptr, live_rows, inv.wk.n, inv.hidden, 1, inv.row_capacity, qkv_cur);
+                    qkv_cur += gt;
+                }
 
                 if (inv.wv.quantised.codebook_id == 19)
+                {
                     phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.wv.quantised,
-                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, q_tiles + k_tiles, q_tiles + k_tiles + v_tiles, inv.row_capacity);
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, qkv_cur, qkv_cur + v_tiles, inv.row_capacity);
+                }
                 else
-                    phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.wv.quantised,
-                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, inv.row_capacity);
+                {
+                    phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.wv.quantised,
+                        inv.V, nullptr, live_rows, inv.wv.n, inv.hidden, 1, inv.row_capacity, qkv_cur);
+                }
             }
 
             // qsa_key_proj [128, H]: pack into Wave-3 / Wave-1 idle CTAs left over by Q+K+V!
@@ -3232,7 +3107,7 @@ namespace
                         phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_key.quantised,
                             inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, key_tb, key_tb + kt, inv.row_capacity);
                     else
-                        phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_key.quantised,
+                        phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.qsa_key.quantised,
                             inv.qsa_key_out, nullptr, live_rows, inv.qsa_key.n, inv.hidden, 1, inv.row_capacity);
                 }
             }
@@ -3274,7 +3149,7 @@ namespace
                                 phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
                                     inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
                             else
-                                phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
                                     inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, inv.row_capacity);
                         }
                     }
@@ -3312,7 +3187,7 @@ namespace
                                 phaseQ8GemmDispatch<false, ShortChunk>(smem, mixed_q8, mixed_scales, inv.qsa_query.quantised,
                                     inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, 0, qt, inv.row_capacity);
                             else
-                                phaseGeneralQuantisedGemm<false>(decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
+                                phaseGeneralQuantisedGemm<false>(smem, decoder, mixed_q8, mixed_scales, inv.qsa_query.quantised,
                                     inv.qsa_query_out, nullptr, live_rows, inv.qsa_query.n, inv.hidden, 1, inv.row_capacity);
                         }
                     }
@@ -3412,7 +3287,7 @@ namespace
             }
             else
             {
-                phaseGeneralQuantisedGemm<false>(decoder, attn_q8, attn_scales, inv.wo.quantised,
+                phaseGeneralQuantisedGemm<false>(smem, decoder, attn_q8, attn_scales, inv.wo.quantised,
                     dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, inv.row_capacity);
             }
         }
@@ -3430,7 +3305,7 @@ namespace
             op.quantised.n != n || op.quantised.k != k)
             return false;
         const int cb = op.quantised.codebook_id;
-        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24 || cb == 25;
     }
 
     bool isSupportedFlex(const MatrixOperand &op, int n, int k, bool allow_absent) noexcept
@@ -3533,7 +3408,9 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         ? (short_chunk
             ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<false, true>)
             : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<false, false>))
-        : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<true, false>);
+        : (short_chunk
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<true, true>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPreKernel<true, false>));
 
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);
@@ -3607,7 +3484,9 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
         ? (short_chunk
             ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<false, true>)
             : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<false, false>))
-        : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<true, false>);
+        : (short_chunk
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<true, true>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillQSAPostKernel<true, false>));
 
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);

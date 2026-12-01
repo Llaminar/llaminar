@@ -162,6 +162,10 @@ namespace llaminar2
         if (quant_type == "IQ4_XS")
             return 136.0f / 256.0f; // 0.531
 
+        // Q2_0: 18 bytes per 64 elements (2B FP16 scale + 16B packed 2-bit)
+        if (quant_type == "Q2_0")
+            return 18.0f / 64.0f; // 0.28125
+
         // Default to Q4_0 estimate if unknown
         LOG_WARN("[getNativeBytesPerWeight] Unknown quant type '" << quant_type
                                                                   << "', defaulting to Q4_0 estimate");

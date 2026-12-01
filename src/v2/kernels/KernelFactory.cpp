@@ -4811,6 +4811,7 @@ namespace llaminar
                 // 6-bit format
                 case llaminar2::TensorType::Q6_K:
                 // K-quant formats
+                case llaminar2::TensorType::Q2_0:
                 case llaminar2::TensorType::Q2_K:
                 case llaminar2::TensorType::Q3_K:
                 // I-quant formats

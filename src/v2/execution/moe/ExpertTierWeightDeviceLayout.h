@@ -306,7 +306,8 @@ namespace llaminar2
                 const bool normalized_source =
                     (cpu_encoding == Encoding::ExpandedInt8 ||
                      (cpu_encoding == Encoding::NibbleLUT &&
-                      (cpu_codebook_id == 12 || cpu_codebook_id == 15 || cpu_codebook_id == 16))) &&
+                      (cpu_codebook_id == 12 || cpu_codebook_id == 15 ||
+                       cpu_codebook_id == 16 || cpu_codebook_id == kNativeQuantisedQ2_0Codebook))) &&
                     gpu_payload_bytes_per_block == 32 &&
                     gpu_has_emins == 0 &&
                     gpu_is_asymmetric == cpu_is_asymmetric &&
@@ -325,7 +326,8 @@ namespace llaminar2
                 const Encoding expected_encoding =
                     (gpu_codebook_id == kNativeQuantisedIQ4XSSourceScaleCodebook || gpu_codebook_id == 11)
                         ? Encoding::NibbleLUTSourceScale
-                        : (gpu_codebook_id == 4 || cpu_codebook_id == 12 || cpu_codebook_id == 15 || cpu_codebook_id == 16)
+                        : (gpu_codebook_id == 4 || cpu_codebook_id == 12 || cpu_codebook_id == 15 ||
+                           cpu_codebook_id == 16 || cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
                         ? Encoding::NibbleLUT
                         : (gpu_codebook_id == 0 || gpu_codebook_id == 5
                                ? Encoding::UnsignedNibble
@@ -374,6 +376,10 @@ namespace llaminar2
                        ((gpu_codebook_id == 0 && cpu_is_asymmetric == 0) ||
                         (gpu_codebook_id == 5 && cpu_is_asymmetric != 0));
             case Encoding::NibbleLUT:
+                if (cpu_codebook_id == kNativeQuantisedQ2_0Codebook)
+                    return gpu_codebook_id == kNativeQuantisedQ2_0Codebook &&
+                           gpu_payload_bytes_per_block == 8 &&
+                           cpu_is_asymmetric == 0 && gpu_is_asymmetric == 0;
                 if (cpu_codebook_id == 12 || cpu_codebook_id == 15)
                     return gpu_codebook_id == 19 && gpu_payload_bytes_per_block == 32 &&
                            cpu_is_asymmetric == 0 && gpu_is_asymmetric == 0;

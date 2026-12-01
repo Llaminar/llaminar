@@ -1093,7 +1093,8 @@ __device__ __forceinline__ float fastBlockContribution(
             }
         }
     } else if constexpr (CB == 19u || CB == kNativeQuantisedExpandedInt8MinCodebook ||
-                         CB == 5u || CB == 0u || CB == 6u || CB == 7u || CB == 8u) {
+                         CB == 5u || CB == 0u || CB == 6u || CB == 7u || CB == 8u ||
+                         CB == kNativeQuantisedQ2_0Codebook) {
         const int4 a0 = ldsLoadInt4(a128, 0u);
         const int4 a1 = ldsLoadInt4(a128, 1u);
         const std::int32_t a32[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
@@ -1152,6 +1153,18 @@ __device__ __forceinline__ float fastBlockContribution(
                 std::uint32_t hi = ((((raw >> 4) & 0x0F0F0F0Fu) | qhi) ^ 0x80808080u) - 0x20202020u;
                 hi ^= 0x80808080u;
                 dot_hi = rocm_integer_contract::signedDot4(a32[g + 4u], static_cast<std::int32_t>(hi), dot_hi);
+            }
+        } else if constexpr (CB == kNativeQuantisedQ2_0Codebook) {
+#pragma unroll
+            for (unsigned w = 0u; w < 2u; ++w) {
+                const std::uint32_t word = op.words[w];
+#pragma unroll
+                for (unsigned b = 0u; b < 4u; ++b) {
+                    const std::uint32_t bv = (word >> (b * 8u)) & 0xFFu;
+                    const std::uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                    const std::int32_t q = static_cast<std::int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+                    dot_lo = rocm_integer_contract::signedDot4(a32[w * 4u + b], q, dot_lo);
+                }
             }
         }
     } else {
@@ -1283,6 +1296,9 @@ __device__ __forceinline__ float fastStreamBlockContributionIdxDynamic(
             decoder, payload, scales, mins, emins, idx, q8_blk);
     case kNativeQuantisedIQ4XSSourceScaleCodebook:
         return fastStreamBlockContributionIdx<kNativeQuantisedIQ4XSSourceScaleCodebook>(
+            decoder, payload, scales, mins, emins, idx, q8_blk);
+    case kNativeQuantisedQ2_0Codebook:
+        return fastStreamBlockContributionIdx<kNativeQuantisedQ2_0Codebook>(
             decoder, payload, scales, mins, emins, idx, q8_blk);
     default:
         __builtin_trap();
@@ -1573,6 +1589,9 @@ __device__ __forceinline__ float fastPartitionDynamic(
     case kNativeQuantisedIQ4XSSourceScaleCodebook:
         return fastPartition<kNativeQuantisedIQ4XSSourceScaleCodebook>(
             decoder, payload, scales, mins, emins, n, N, b_first, b_last, q8_lds);
+    case kNativeQuantisedQ2_0Codebook:
+        return fastPartition<kNativeQuantisedQ2_0Codebook>(
+            decoder, payload, scales, mins, emins, n, N, b_first, b_last, q8_lds);
     default:
         __builtin_trap();
         return 0.0f;
@@ -1614,6 +1633,7 @@ static __device__ __noinline__ float fastStreamBlockContributionIdxLds(
     LLAMINAR_FAST_BLK_LDS_CASE(19u)
     LLAMINAR_FAST_BLK_LDS_CASE(kNativeQuantisedExpandedInt8MinCodebook)
     LLAMINAR_FAST_BLK_LDS_CASE(kNativeQuantisedIQ4XSSourceScaleCodebook)
+    LLAMINAR_FAST_BLK_LDS_CASE(kNativeQuantisedQ2_0Codebook)
     default:
         __builtin_trap();
         return 0.0f;
@@ -1678,6 +1698,9 @@ __device__ __forceinline__ float fastDownRowDynamic(
             decoder, payload, scales, mins, emins, n, H, blocks, parts, width, q8_lds);
     case kNativeQuantisedIQ4XSSourceScaleCodebook:
         return fastDownRow<kNativeQuantisedIQ4XSSourceScaleCodebook>(
+            decoder, payload, scales, mins, emins, n, H, blocks, parts, width, q8_lds);
+    case kNativeQuantisedQ2_0Codebook:
+        return fastDownRow<kNativeQuantisedQ2_0Codebook>(
             decoder, payload, scales, mins, emins, n, H, blocks, parts, width, q8_lds);
     default:
         __builtin_trap();

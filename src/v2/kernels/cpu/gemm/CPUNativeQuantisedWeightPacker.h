@@ -122,6 +122,7 @@ namespace llaminar2::cpu::native_quantised
         case 19: return 34;  // Q8_0Block
         case 20: return 36;  // Q8_1Block
         case 21: return sizeof(Q8_KBlock); // Original FP32-scale Q8_K source block
+        case 25: return sizeof(Q2_0Block); // Q2_0Block (64 elements, 18 bytes)
         default: return 0;
         }
     }
@@ -726,7 +727,8 @@ namespace llaminar2::cpu::native_quantised
         if(n<=0 || k<=0 || k>std::numeric_limits<int>::max()-31)
             throw std::invalid_argument("Immediate native pack requires representable positive source geometry");
         const auto groups=(size_t(k)+31)/32;
-        const auto native_groups=(groups+(format.is_superblock?7:0))/(format.is_superblock?8:1);
+        const auto group_blocks=nativeQuantisedSourceBlockElements(format)/32u;
+        const auto native_groups=(groups+group_blocks-1)/group_blocks;
         return resolveNativeWeightLoadStaging({NativePackGroupScratch::checked(format).bytes,0,0,
             std::min(size_t(n),size_t{64})*native_groups},placement,configuredNativeWeightLoadStagingBudgetBytes());
     }
@@ -838,7 +840,7 @@ namespace llaminar2::cpu::native_quantised
                     placement.allocatorDevice(),placement.storagePlacement(),CPUStorageInitialization::Uninitialized).allocate(original_memory)
                 : placement.allocate<uint8_t>(geometry.native_bytes);
             initializeNativeWindowOutput(*fmt,N,K,placement,out);
-            const int group_blocks=fmt->is_superblock?8:1;
+            const int group_blocks=static_cast<int>(nativeQuantisedSourceBlockElements(*fmt)/32u);
             const size_t groups=(size_t(blocks_per_row)+group_blocks-1)/group_blocks;
             auto bytes=std::span<std::byte>(reinterpret_cast<std::byte*>(scratch.data()),scratch.size());
             if(geometry.maximum_units_per_window>=groups)

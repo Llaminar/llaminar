@@ -47,7 +47,9 @@ constexpr int shardIndexForCodebook(uint8_t codebook_id)
     case 16: return 14;
     case 17: return 15;
     case 19: return 16;
-    case 23: return 17;
+    case 23:
+    case llaminar2::kNativeQuantisedQ2_0Codebook:
+        return 17;
     default:
         return -1;
     }

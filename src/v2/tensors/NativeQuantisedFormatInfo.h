@@ -39,6 +39,9 @@ namespace llaminar2
     /** @brief IQ4_XS physical tuple: nibble payload, original half base, raw six-bit coefficient. */
     inline constexpr std::uint8_t kNativeQuantisedIQ4XSSourceScaleCodebook = 24;
 
+    /** @brief Q2_0 physical codebook: 8-byte packed 2-bit payload (q - 1 in {-1,0,+1,+2}) + FP16 scale. */
+    inline constexpr std::uint8_t kNativeQuantisedQ2_0Codebook = 25;
+
     /** @brief Test the common IQ4 lookup-table payload family.
      * @param codebook Physical accelerator codebook.
      * @return Whether the unchanged IQ4 LUT decodes its nibble payload.
@@ -205,6 +208,8 @@ namespace llaminar2
             16, 6, true, true, false, 1.125f};
         inline constexpr NativeQuantisedFormatInfo IQ1_M{
             17, 6, true, true, false, 1.125f};
+        inline constexpr NativeQuantisedFormatInfo Q2_0{
+            kNativeQuantisedQ2_0Codebook, 8, false, false, false, 2.0f};
 
         /**
          * @brief Exhaustive set of quantized source formats accepted by the
@@ -215,7 +220,7 @@ namespace llaminar2
          * adding it here therefore fails totality gates rather than silently
          * omitting it from cross-tier correctness coverage.
          */
-        inline constexpr std::array<NativeQuantisedSourceFormat, 21>
+        inline constexpr std::array<NativeQuantisedSourceFormat, 22>
             kAllSourceFormats{{
                 {"IQ4_NL", &IQ4_NL},
                 {"Q8_0", &Q8_0},
@@ -238,6 +243,7 @@ namespace llaminar2
                 {"IQ3_S", &IQ3_S},
                 {"IQ1_S", &IQ1_S},
                 {"IQ1_M", &IQ1_M},
+                {"Q2_0", &Q2_0},
             }};
 
         /**
@@ -396,6 +402,20 @@ namespace llaminar2
     };
 
     /**
+     * @brief Return the exact number of elements in one indivisible source GGUF block.
+     *
+     * Simple 32-value formats return 32, Q2_0 returns 64 (two 32-value K32 blocks
+     * sharing one FP16 scale), and 256-value K/IQ superblocks return 256.
+     */
+    [[nodiscard]] inline constexpr size_t nativeQuantisedSourceBlockElements(
+        const NativeQuantisedFormatInfo &source) noexcept
+    {
+        if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
+            return 64u;
+        return source.is_superblock ? 256u : 32u;
+    }
+
+    /**
      * @brief Derive the one accelerator format produced by CPU-tier promotion.
      * @param source Exact GGUF source-format metadata.
      * @return CUDA/ROCm execution metadata stable across repeated tier cycles.
@@ -406,7 +426,8 @@ namespace llaminar2
     {
         if (source.codebook_id == 0 || source.codebook_id == 4 ||
             source.codebook_id == 5 || source.codebook_id == 6 ||
-            source.codebook_id == 7 || source.codebook_id == 11)
+            source.codebook_id == 7 || source.codebook_id == 11 ||
+            source.codebook_id == kNativeQuantisedQ2_0Codebook)
         {
             return canonicalDeviceVnniFormat(source);
         }

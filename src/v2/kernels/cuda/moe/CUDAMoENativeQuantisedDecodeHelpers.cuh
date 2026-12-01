@@ -1332,6 +1332,10 @@ namespace
             return native_quantised_dot_desc_range<
                 llaminar2::kNativeQuantisedExpandedInt8MinCodebook, Order>(
                 desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
+            return native_quantised_dot_desc_range<
+                llaminar2::kNativeQuantisedQ2_0Codebook, Order>(
+                desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         default:
             return 0.0f;
         }

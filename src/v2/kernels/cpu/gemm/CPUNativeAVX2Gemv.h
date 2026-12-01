@@ -86,6 +86,9 @@ namespace llaminar2::cpu::native_quantised
         case 16: // IQ1_S
             lut_data = kIQ1SDecodeLUT;
             break;
+        case 25: // Q2_0
+            lut_data = kQ2_0DecodeLUT;
+            break;
         default: // Q4_0 (codebook 0)
             lut_data = avx2_luts::Q4_0_DECODE_LUT;
             break;

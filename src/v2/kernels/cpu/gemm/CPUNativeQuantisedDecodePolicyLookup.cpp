@@ -29,7 +29,14 @@ bool selectCPUNativeQuantisedDecodeGeneratedPolicy(
             static_cast<gen::CPUNativeQuantisedDecodeBuildISA>(build_isa),
             static_cast<gen::CPUNativeQuantisedDecodeRuntimeISA>(runtime_isa),
             threads, codebook, n, k, serial_kpart, k_tiles, raw))
-        return false;
+    {
+        if (codebook != 25u ||
+            !gen::selectCPUNativeQuantisedDecodeGeneratedPolicy(
+                static_cast<gen::CPUNativeQuantisedDecodeBuildISA>(build_isa),
+                static_cast<gen::CPUNativeQuantisedDecodeRuntimeISA>(runtime_isa),
+                threads, uint8_t{0}, n, k, serial_kpart, k_tiles, raw))
+            return false;
+    }
     policy = static_cast<CPUNativeQuantisedDecodePolicy>(raw);
     return true;
 }

@@ -173,6 +173,7 @@ __device__ __forceinline__ ProjectionResult<MaxUsers> orderedProjection(
         LLAMINAR_ORDERED_FORMAT(NATIVE_QUANTISED_PF_IQ1_M);
         LLAMINAR_ORDERED_FORMAT(NATIVE_QUANTISED_PF_Q8_0);
         LLAMINAR_ORDERED_FORMAT(NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN);
+        LLAMINAR_ORDERED_FORMAT(NATIVE_QUANTISED_PF_Q2_0);
         default: __builtin_trap();
     }
 #undef LLAMINAR_ORDERED_FORMAT

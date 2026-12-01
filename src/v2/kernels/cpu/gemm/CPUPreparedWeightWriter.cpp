@@ -84,7 +84,7 @@ struct CPUPreparedWeightWriter::Impl {
   const auto* original_format=native_quantised_formats::forQuantType(tensorTypeName(g.original_type));
   const bool original_floating=g.original_type==TensorType::FP32 || g.original_type==TensorType::FP16 || g.original_type==TensorType::BF16;
   if(!original_format && !original_floating)throw std::invalid_argument("CPU source has no canonical native geometry");
-  const size_t expected_group=original_format?(original_format->is_superblock?256:32):1;
+  const size_t expected_group=original_format?nativeQuantisedSourceBlockElements(*original_format):1;
   const size_t expected_bytes=original_format?cpu::native_quantised::native_block_bytes_for_format(original_format->codebook_id,original_format->is_superblock):
     (g.original_type==TensorType::FP32?sizeof(float):sizeof(uint16_t));
   if(g.native_group_elements!=expected_group || g.native_group_bytes!=expected_bytes || g.original_shape[0]%expected_group)

@@ -41,6 +41,7 @@ enum NativeQuantisedGemmFormat : uint8_t {
     NATIVE_QUANTISED_GEMM_Q8_0    = 19,  // 8-bit symmetric, direct INT8 payload (32 bytes)
     NATIVE_QUANTISED_GEMM_EXPANDED_INT8_MIN =
         llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
+    NATIVE_QUANTISED_GEMM_Q2_0    = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
 // ============================================================================
@@ -75,6 +76,7 @@ struct NATIVE_QUANTISEDGemmTraits {
     static constexpr bool is_6bit   = (FMT == NATIVE_QUANTISED_GEMM_Q6_K);
     static constexpr bool is_3bit   = (FMT == NATIVE_QUANTISED_GEMM_Q3_K);
     static constexpr bool is_2bit   = (FMT == NATIVE_QUANTISED_GEMM_Q2_K);
+    static constexpr bool is_q2_0   = (FMT == NATIVE_QUANTISED_GEMM_Q2_0);
     static constexpr bool is_8bit =
         FMT == NATIVE_QUANTISED_GEMM_Q8_0 || FMT == NATIVE_QUANTISED_GEMM_EXPANDED_INT8_MIN;
     static constexpr bool uses_lut  = (FMT == NATIVE_QUANTISED_GEMM_IQ4_NL || FMT == NATIVE_QUANTISED_GEMM_IQ4_XS_SOURCE);
@@ -83,7 +85,7 @@ struct NATIVE_QUANTISEDGemmTraits {
         is_iq1_grid ? 6 :                          // IQ1_S/IQ1_M: qs[4]+qh[2], native size
         is_iq3_grid ? (has_qh ? 13 : 12) :
         is_iq2_grid ? (has_qh ? 9 : 8) :
-        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : is_2bit ? 8 : 16;
+        is_6bit ? 24 : is_5bit ? 20 : is_3bit ? 12 : (is_2bit || is_q2_0) ? 8 : 16;
     static constexpr int center_4bit = (FMT == NATIVE_QUANTISED_GEMM_Q4_0) ? 8 : 0;
     static constexpr int center_5bit = (FMT == NATIVE_QUANTISED_GEMM_Q5_0) ? 16 : 0;
     // Does the compute phase need an auxiliary scale/min?
@@ -321,6 +323,21 @@ __device__ __forceinline__ void decode_block(
         {
             packed_groups[g]     = static_cast<int32_t>(raw[g] & 0x0F0F0F0Fu);
             packed_groups[g + 4] = static_cast<int32_t>((raw[g] >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    else if constexpr (Traits::is_q2_0)
+    {
+        #pragma unroll
+        for (int w = 0; w < 2; ++w)
+        {
+            const uint32_t word = raw[w];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b)
+            {
+                const uint32_t bv = (word >> (b * 8)) & 0xFFu;
+                const uint32_t u = (bv & 0x03u) | ((bv & 0x0Cu) << 6) | ((bv & 0x30u) << 12) | ((bv & 0xC0u) << 18);
+                packed_groups[w * 4 + b] = static_cast<int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+            }
         }
     }
     else if constexpr (Traits::is_8bit)

@@ -67,6 +67,7 @@ bool selectGeneratedDispatchByCodebook(
         LLAMINAR_CUDA_GEN_CASE(16)
         LLAMINAR_CUDA_GEN_CASE(17)
         LLAMINAR_CUDA_GEN_CASE(19)
+        case 25: ok = detail::selectGeneratedDispatch<0>(graph_captured, m, n, k, shape, raw); break;
 #undef LLAMINAR_CUDA_GEN_CASE
     default:
         return false;
@@ -103,6 +104,7 @@ bool selectGeneratedGroupedTuningByCodebook(
         LLAMINAR_CUDA_GROUPED_CASE(16)
         LLAMINAR_CUDA_GROUPED_CASE(17)
         LLAMINAR_CUDA_GROUPED_CASE(19)
+        case 25: ok = detail::selectGeneratedGroupedTuning<0>(graph_captured, m, n, k, raw); break;
 #undef LLAMINAR_CUDA_GROUPED_CASE
     default:
         return false;

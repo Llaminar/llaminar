@@ -47,6 +47,7 @@ namespace llaminar2::native_embedding
     LLAMINAR_EMBED_BLOCK(IQ3_S)
     LLAMINAR_EMBED_BLOCK(IQ4_NL)
     LLAMINAR_EMBED_BLOCK(IQ4_XS)
+    LLAMINAR_EMBED_BLOCK(Q2_0)
 #undef LLAMINAR_EMBED_BLOCK
 
     /**
@@ -164,6 +165,11 @@ namespace llaminar2::native_embedding
         {
             const int code = (b.qs[i & 15] >> (4 * (i >> 4))) & 15;
             return multiply(half(b.d), float(code - 8));
+        }
+        else if constexpr (Format == TensorType::Q2_0)
+        {
+            const int code = (b.qs[i >> 2] >> ((i & 3u) * 2u)) & 3;
+            return multiply(half(b.d), float(code - 1));
         }
         else if constexpr (Format == TensorType::Q4_1)
         {

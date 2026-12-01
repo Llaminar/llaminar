@@ -1554,6 +1554,7 @@ extern "C"
         case 17: LAUNCH_GROUPED_GATE_UP_KPART(17); break;
         case 19: LAUNCH_GROUPED_GATE_UP_KPART(19); break;
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
+        case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_GATE_UP_KPART(kMixedCodebookSentinel); break;
         default:
             std::fprintf(stderr, "[cudaMoE_grouped_gate_up_native_quantised_decode_table_kpart] unsupported codebook_id=%u\n",
@@ -1658,6 +1659,7 @@ extern "C"
         case 17: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(17); break;
         case 19: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(19); break;
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
+        case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(kMixedCodebookSentinel); break;
         default:
             std::fprintf(stderr, "[cudaMoE_grouped_gate_up_native_quantised_decode_runtime_kpart] unsupported codebook_id=%u\n",
@@ -1791,6 +1793,7 @@ extern "C"
         case 17: LAUNCH_GROUPED_DOWN_KPART(17); break;
         case 19: LAUNCH_GROUPED_DOWN_KPART(19); break;
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
+        case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_DOWN_KPART(kMixedCodebookSentinel); break;
         default:
             std::fprintf(stderr, "[cudaMoE_grouped_swiglu_down_native_quantised_decode_table_kpart] unsupported codebook_id=%u\n",
@@ -1902,6 +1905,7 @@ extern "C"
         case 17: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(17); break;
         case 19: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(19); break;
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
+        case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(kMixedCodebookSentinel); break;
         default:
             std::fprintf(stderr, "[cudaMoE_grouped_swiglu_down_native_quantised_decode_runtime_kpart] unsupported codebook_id=%u\n",

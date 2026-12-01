@@ -875,6 +875,7 @@ namespace llaminar2
                 case 17:
                 case 19:
                 case kNativeQuantisedExpandedInt8MinCodebook:
+                case kNativeQuantisedQ2_0Codebook:
                     return true;
                 default:
                     return false;
@@ -1147,7 +1148,8 @@ namespace llaminar2
                                  wt == TensorType::IQ2_S ||
                                  wt == TensorType::IQ3_S ||
                                  wt == TensorType::IQ1_S ||
-                                 wt == TensorType::IQ1_M);
+                                 wt == TensorType::IQ1_M ||
+                                 wt == TensorType::Q2_0);
 
             if (!is_quantized)
             {

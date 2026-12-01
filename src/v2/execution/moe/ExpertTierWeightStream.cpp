@@ -1485,6 +1485,23 @@ namespace llaminar2
                             if (!native_quantised_iq3s_scale::valid(output.mins[linear]))
                                 return reject(error, "IQ3_S source nibble is invalid");
                         }
+                        else if (cpu.codebook_id == kNativeQuantisedQ2_0Codebook)
+                        {
+                            // Invert exact canonical Q2_0 values {-1,0,+1,+2} back into 8-byte GPU payload.
+                            for (int g = 0; g < 8; ++g)
+                            {
+                                uint8_t packed = 0;
+                                for (int k = 0; k < 4; ++k)
+                                {
+                                    const int q = static_cast<int>(decoded[4 * g + k]) + 1;
+                                    if (q < 0 || q > 3)
+                                        return reject(error, "Q2_0 CPU payload value outside {-1,0,+1,+2}");
+                                    packed |= static_cast<uint8_t>((q & 0x3) << (2 * k));
+                                }
+                                destination[g] = packed;
+                            }
+                            output.scales[linear] = cpu.chunkScales(n / 64, kb)[n % 64];
+                        }
                         else
                         {
                             // IQ3_XXS/IQ2_XXS/IQ1_S promote to normalized signed INT8 (codebook 19/23).

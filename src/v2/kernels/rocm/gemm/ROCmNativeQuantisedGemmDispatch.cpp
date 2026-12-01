@@ -72,6 +72,7 @@ constexpr ROCmNativeQuantisedGemmShardFn shardForCodebook(uint8_t codebook_id)
     case 17:
     case 19:
     case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+    case llaminar2::kNativeQuantisedQ2_0Codebook:
         return rocmGemm_native_quantised_fp32_shard_7;
     default:
         return nullptr;
@@ -107,6 +108,7 @@ constexpr ROCmNativeQuantisedGemmShardExFn shardExForCodebook(uint8_t codebook_i
     case 17:
     case 19:
     case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
+    case llaminar2::kNativeQuantisedQ2_0Codebook:
         return rocmGemm_native_quantised_fp32_shard_ex_7;
     default:
         return nullptr;

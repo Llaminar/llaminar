@@ -39,7 +39,7 @@ namespace llaminar2
         }
 
         const auto *native = native_quantised_formats::forQuantType(format);
-        if (!native || k % (native->is_superblock ? 256u : 32u))
+        if (!native || k % nativeQuantisedSourceBlockElements(*native))
             throw std::invalid_argument("CPU preparation requires a supported, block-aligned source format");
         using namespace cpu::native_quantised;
         const auto footprint = preparedFootprintForFormat(*native);
