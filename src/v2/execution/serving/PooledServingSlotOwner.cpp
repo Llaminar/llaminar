@@ -41,6 +41,34 @@ PooledServingSlotOwner::PooledServingSlotOwner(PagedKVInstance &instance,
         ram_capacity);
 }
 
+bool PooledServingSlotOwner::reclaimForStep(const std::vector<int> &slots,
+    const std::vector<std::vector<int>> &rows, std::string &error)
+{
+    if (slots.size() != rows.size())
+    {
+        error = "pooled step has a different number of seats and row lists";
+        return false;
+    }
+    std::size_t needed = 0;
+    for (std::size_t i = 0; i < slots.size(); ++i)
+    {
+        const auto *seat = bindingFor(slots[i]);
+        // A missing seat or an empty row list is refused by the forward
+        // itself; it has no frame demand to reclaim for.
+        if (seat == nullptr || rows[i].empty())
+            continue;
+        needed += seat->freshFramesFor(static_cast<int>(rows[i].size()));
+    }
+    const auto reclaim = flow_->reclaimIdleFrames(needed);
+    if (reclaim.satisfied)
+        return true;
+    error = "pooled KV pool is out of frames for this step: it needs " + std::to_string(needed) +
+        " fresh frames and " + std::to_string(instance_.pool().unprotectedFrames()) +
+        " are free after releasing " + std::to_string(reclaim.records) +
+        " idle retained prefixes; the rest are held by running requests";
+    return false;
+}
+
 PooledKVBlockForward *PooledServingSlotOwner::bindingFor(int slot) const noexcept
 {
     if (slot < 0 || slot >= slots_) return nullptr;
@@ -242,13 +270,23 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             else if (!stem->head_extents.empty() &&
                 (stem->stored_rows > 0 || !stem->tail_extents.empty()))
             {
-                if (flow_->restore(stem->namespace_id, stem->prefix_id,
+                // A disk restore materializes the attached pages: idle
+                // retained prefixes yield their frames first, as for a step.
+                // Releasing a record can relocate the record array, so the
+                // stem is addressed by identity from here on.
+                const auto stem_ns = stem->namespace_id;
+                const auto stem_prefix = stem->prefix_id;
+                stem = nullptr;
+                (void)flow_->reclaimIdleFrames(
+                    (attach_rows + static_cast<std::size_t>(page_tokens_) - 1) /
+                    static_cast<std::size_t>(page_tokens_));
+                if (flow_->restore(stem_ns, stem_prefix,
                         *binding, &error, attach_rows))
                 {
-                    if (flow_->takeHolder(stem->namespace_id, stem->prefix_id))
+                    if (flow_->takeHolder(stem_ns, stem_prefix))
                     {
-                        holder_ns = stem->namespace_id;
-                        holder_prefix = stem->prefix_id;
+                        holder_ns = stem_ns;
+                        holder_prefix = stem_prefix;
                         attached = true;
                         tier = "disk";
                     }
@@ -302,6 +340,9 @@ bool PooledServingSlotOwner::admitSlot(int slot, std::uint64_t request_id,
             error = "pooled disk record token identity does not match the request";
             return false;
         }
+        (void)flow_->reclaimIdleFrames(
+            (static_cast<std::size_t>(rec->stored_rows) + page_tokens_ - 1) /
+            static_cast<std::size_t>(page_tokens_));
         if (!flow_->restore(ns, prefix, *binding, &error, 0))
             return false;
         restored_tokens = binding->position();

@@ -105,6 +105,22 @@ public:
     /** @brief Drop the slot binding without demotion (cancellation path). */
     void releaseSlot(int slot);
 
+    /**
+     * @brief Make room in the pool for one serving step before it is submitted.
+     *
+     * Sums the fresh frames every seat of the step will protect (a prefill
+     * step is one seat with all its rows; a decode step is one row per seat)
+     * and, when the pool is short, has the flow release idle retained
+     * prefixes in retention order. Live seats are never touched.
+     * @param slots Seats of the step, in row order.
+     * @param rows Token rows per seat, as the session submits them.
+     * @param error Set when the pool still lacks room after every idle
+     *        prefix that may yield has yielded.
+     * @return True when the step's frames can be protected.
+     */
+    bool reclaimForStep(const std::vector<int> &slots,
+        const std::vector<std::vector<int>> &rows, std::string &error);
+
     /** @return The slot's live binding (nullptr after release). */
     PooledKVBlockForward *bindingFor(int slot) const noexcept;
 

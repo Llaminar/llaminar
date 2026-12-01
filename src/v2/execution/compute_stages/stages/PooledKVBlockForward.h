@@ -34,6 +34,17 @@ public:
     /** @brief Protect and prepare the complete suffix before any layer executes; false on pressure. */
     bool prepare(int rows);
     /**
+     * @brief Fresh pool frames prepare(@p rows) would protect, without mutating.
+     *
+     * The same suffix plan prepare() executes: every logical block the rows
+     * touch, less an exclusive private tail that is extended in place. A
+     * scheduler reclaims idle retained frames against this demand before it
+     * submits the step. Returns 0 when prepare() would refuse for a reason
+     * other than frame pressure (no live request, a write in flight, or an
+     * unrepresentable extent).
+     */
+    std::size_t freshFramesFor(int rows) const;
+    /**
      * @brief Append the exact projected token rows from the next named layer.
      * @param layer Next authenticated physical layer.
      * @param keys Exact FP32 K projection bank.
@@ -263,6 +274,19 @@ private:
         std::optional<PhysicalPagePool::AppendPlan> plan;
         int fresh_rows = 0;
     };
+    /** @brief The suffix plan shared by prepare() and freshFramesFor(). */
+    struct SuffixPlan
+    {
+        std::size_t prior_full = 0;           ///< Complete committed blocks before the suffix.
+        int prefix_tail = 0;                  ///< Rows already in the partial tail block.
+        std::size_t suffix = 0;               ///< Logical blocks the new rows touch.
+        const CPUNativeKVPage *tail = nullptr; ///< Partial committed tail block, if any.
+        bool extend = false;                  ///< Tail is this request's exclusive private frame.
+        /** @return Fresh frames the step protects. */
+        std::size_t fresh() const noexcept { return suffix - static_cast<std::size_t>(extend); }
+    };
+    /** @brief Plan the suffix of @p rows from the committed root (no mutation). */
+    SuffixPlan planSuffix(int rows) const;
     /** @brief Validate and clear the operation-local borrowed pins before releasing any writers. */
     void dropBorrows() noexcept;
     /** @brief Stage one ordered write with a known extent from an admitted grant. */

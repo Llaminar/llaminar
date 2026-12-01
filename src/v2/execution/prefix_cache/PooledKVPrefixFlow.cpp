@@ -150,6 +150,62 @@ bool PooledKVPrefixFlow::evictIdleForAdmission()
         /*needed_bytes=*/0, /*skip_ns=*/0, /*skip_prefix=*/0);
 }
 
+PooledFrameReclaim PooledKVPrefixFlow::reclaimIdleFrames(std::size_t needed_frames)
+{
+    PooledFrameReclaim out;
+    const auto &pool = instance_.pool();
+    if (pool.unprotectedFrames() >= needed_frames)
+    {
+        out.satisfied = true;
+        return out;
+    }
+    // One ranked pass over every idle entry (the owner excludes live ones).
+    // Records may relocate during a removal, so each step re-locates by
+    // identity.
+    const auto victims = owner_.selectVictims(ordinal(), count_);
+    for (const auto &key : victims)
+    {
+        if (pool.unprotectedFrames() >= needed_frames)
+            break;
+        auto *rec = findRecord(key.namespace_id, key.entry_id);
+        if (rec == nullptr || rec->ram == nullptr || rec->live || rec->holders != 0)
+            continue;
+        const auto before = pool.unprotectedFrames();
+        bool demoted = false;
+        if (instance_.diskStore() != nullptr)
+            demoted = storeRamBacking(key.namespace_id, key.entry_id);
+        if (!demoted)
+        {
+            // Without a disk copy the backing goes with its record. A record
+            // that still owns disk extents is kept: dropping it would strand
+            // admitted quota.
+            rec = findRecord(key.namespace_id, key.entry_id);
+            if (rec == nullptr || !rec->head_extents.empty() || !rec->tail_extents.empty() ||
+                !rec->pending_retire.empty())
+                continue;
+            if (!removeRecord(key.namespace_id, key.entry_id))
+                continue;
+        }
+        const auto freed = pool.unprotectedFrames() - before;
+        (demoted ? out.frames_demoted : out.frames_dropped) += freed;
+        ++out.records;
+    }
+    out.satisfied = pool.unprotectedFrames() >= needed_frames;
+    if (out.frames_demoted)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_frames_demoted",
+            static_cast<double>(out.frames_demoted), "pooled_prefix", "cpu");
+    if (out.frames_dropped)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_frames_dropped",
+            static_cast<double>(out.frames_dropped), "pooled_prefix", "cpu");
+    if (out.records)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_records",
+            static_cast<double>(out.records), "pooled_prefix", "cpu");
+    if (!out.satisfied)
+        PerfStatsCollector::addCounter("prefix_kv", "pooled_reclaim_shortfalls", 1.0,
+            "pooled_prefix", "cpu");
+    return out;
+}
+
 bool PooledKVPrefixFlow::setLive(std::uint64_t ns, std::uint64_t prefix, bool live)
 {
     auto *rec = findRecord(ns, prefix);

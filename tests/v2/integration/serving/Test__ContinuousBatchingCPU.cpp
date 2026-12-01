@@ -15,6 +15,7 @@
 
 #include "backends/BackendManager.h"
 #include "execution/runner/IOrchestrationRunner.h"
+#include "utils/PerfStatsCollector.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/ServingStepTrace.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -271,6 +272,110 @@ namespace llaminar2::test
             EXPECT_FALSE(outcomes[2].tokens.empty());
             EXPECT_EQ(outcomes[2].finish, outcomes[1].finish);
             EXPECT_EQ(outcomes[2].tokens, outcomes[1].tokens);
+        }
+
+        /** @brief A pool holding about one full-context request, so a few idle prefixes fill it. */
+        class PooledCPUBatchingTightPool : public PooledCPUBatching
+        {
+        protected:
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatching::adjust(config);
+                // 28 MiB of FP32 pages is about 140 frames of 8 tokens at this
+                // geometry: just over one 1024-token request.
+                config.prefix_cache.ram_budget_bytes = 28ull * 1024ull * 1024ull;
+                config.prefix_cache.ram_budget_authored = true;
+            }
+        };
+
+        /** @brief Sum of one prefix_kv PerfStats counter since the last reset. */
+        double prefixKVCounter(const char *name)
+        {
+            double total = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({"prefix_kv"}))
+                if (record.kind == PerfStatRecord::Kind::Counter && record.name == name)
+                    total += record.value;
+            return total;
+        }
+
+        /**
+         * Idle retained prefixes yield their frames to running work on the real
+         * model. Two retired 480-token prompts hold most of a pool sized for
+         * about one full-context request; the next request's prefill needs
+         * more frames than are free, so the oldest idle prefix goes to disk
+         * before the step runs. That prefix later returns as a disk hit,
+         * whose restore again needs frames that idle state gives back, and its
+         * tokens equal the cold run.
+         */
+        TEST_F(PooledCPUBatchingTightPool, IdlePrefixesYieldFramesToRunningRequests)
+        {
+            setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+            setenv("LLAMINAR_PERF_STATS_FILTER", "prefix_kv", 1);
+            PerfStatsCollector::reset();
+            // One serving session holds the pool and its retained prefixes
+            // across requests, as the server does. Each request is submitted
+            // after the previous one retired.
+            ASSERT_TRUE(runner_->beginServingBatch(kCapacity)) << runner_->lastError();
+            struct EndSession
+            {
+                IOrchestrationRunner *runner;
+                ~EndSession() { runner->endServingBatch(); }
+            } end_session{runner_.get()};
+            const auto serve = [&](const ServingBatchRequest &request) {
+                Outcome outcome;
+                EXPECT_TRUE(runner_->submitServingRequest(request));
+                for (int step = 0; step < 400 && outcome.finish == ServingFinishReason::None; ++step)
+                    for (const auto &event : runner_->stepServingBatch())
+                    {
+                        if (event.id != request.id) continue;
+                        outcome.tokens.insert(outcome.tokens.end(), event.tokens.begin(), event.tokens.end());
+                        outcome.cached_prompt_tokens =
+                            std::max(outcome.cached_prompt_tokens, event.cached_prompt_tokens);
+                        outcome.pooled_hit = outcome.pooled_hit || event.pooled_hit;
+                        if (outcome.pooled_source_tier.empty())
+                            outcome.pooled_source_tier = event.pooled_source_tier;
+                        if (event.finished())
+                        {
+                            EXPECT_TRUE(event.error.empty()) << "request " << request.id << ": " << event.error;
+                            outcome.finish = event.finish;
+                        }
+                    }
+                EXPECT_TRUE(runner_->servingBatchIdle());
+                return outcome;
+            };
+            const auto oldest = makeRequest(1, 480, 4, 0.0f, 42, 11);
+            const auto cold = serve(oldest);
+            ASSERT_EQ(cold.finish, ServingFinishReason::Length);
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_records"), 0.0);
+            // Two more distinct prompts: the second one's prefill cannot fit
+            // beside two idle prefixes.
+            for (std::uint64_t id : {2u, 3u})
+            {
+                const auto filler = serve(makeRequest(id, 480, 4, 0.0f, 42, 20 + static_cast<int>(id)));
+                EXPECT_EQ(filler.finish, ServingFinishReason::Length) << "request " << id;
+                EXPECT_FALSE(filler.pooled_hit);
+            }
+            EXPECT_GT(prefixKVCounter("pooled_reclaim_frames_demoted"), 0.0)
+                << "a running prefill took frames from idle state";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_frames_dropped"), 0.0)
+                << "with a disk tier idle backing is written, never dropped";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            const double demoted_before_hit = prefixKVCounter("pooled_reclaim_frames_demoted");
+
+            auto again = oldest;
+            again.id = 4;
+            const auto warm = serve(again);
+            EXPECT_TRUE(warm.pooled_hit);
+            EXPECT_EQ(warm.pooled_source_tier, "disk") << "the oldest prefix was the reclaim victim";
+            EXPECT_EQ(warm.cached_prompt_tokens, 479);
+            EXPECT_EQ(warm.finish, cold.finish);
+            EXPECT_EQ(warm.tokens, cold.tokens);
+            EXPECT_GT(prefixKVCounter("pooled_reclaim_frames_demoted"), demoted_before_hit)
+                << "the disk restore also took frames from idle state";
+            EXPECT_EQ(prefixKVCounter("pooled_reclaim_shortfalls"), 0.0);
+            unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+            unsetenv("LLAMINAR_PERF_STATS_FILTER");
+            PerfStatsCollector::reset();
         }
 
         /**

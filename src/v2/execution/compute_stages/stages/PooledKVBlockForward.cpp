@@ -99,13 +99,36 @@ void PooledKVBlockForward::addWrite(PhysicalPagePool::AppendPlan write, int rows
     cell.fresh_rows = rows;
 }
 
+PooledKVBlockForward::SuffixPlan PooledKVBlockForward::planSuffix(int rows) const
+{
+    SuffixPlan plan;
+    plan.prior_full = static_cast<std::size_t>(position_ / block_);
+    plan.prefix_tail = position_ % block_;
+    plan.suffix = 1 + (static_cast<std::size_t>(plan.prefix_tail) + rows - 1) / block_;
+    plan.tail = plan.prefix_tail ? current_.snapshot.pageAt(plan.prior_full) : nullptr;
+    // Choose the concrete ownership path before protecting fresh demand.
+    // Imported or shared tails are copied without changing the old root or
+    // converting its frame ownership, including on abort.
+    plan.extend = plan.tail && plan.tail->privatePublication() && private_tail_grant_ &&
+        pool_.tailFrameExclusive(*private_tail_grant_, plan.tail->frameIdentity());
+    return plan;
+}
+
+std::size_t PooledKVBlockForward::freshFramesFor(int rows) const
+{
+    if (!request_ || update_ || rows <= 0 || rows > std::numeric_limits<int>::max() - position_)
+        return 0;
+    return planSuffix(rows).fresh();
+}
+
 bool PooledKVBlockForward::prepare(int rows)
 {
     if (!request_ || update_ || rows <= 0 || rows > std::numeric_limits<int>::max() - position_)
         throw std::invalid_argument("Pooled block prepare requires a live idle request and representable positive rows");
-    const auto prior_full = static_cast<std::size_t>(position_ / block_);
-    const int prefix_tail = position_ % block_;
-    const auto suffix = 1 + (static_cast<std::size_t>(prefix_tail) + rows - 1) / block_;
+    const auto plan = planSuffix(rows);
+    const auto prior_full = plan.prior_full;
+    const int prefix_tail = plan.prefix_tail;
+    const auto suffix = plan.suffix;
     // The bound constrains logical extent even when shared whole blocks do
     // not consume a private grant in this transaction.
     const auto capacity = std::min(table_.tableGeometry().page_capacity,
@@ -113,17 +136,13 @@ bool PooledKVBlockForward::prepare(int rows)
     if (suffix > max_suffix_blocks_ || prior_full > capacity || suffix > capacity - prior_full)
         return false;
 
-    const auto *tail = prefix_tail ? current_.snapshot.pageAt(prior_full) : nullptr;
-    // Choose the concrete ownership path before protecting fresh demand.
-    // Imported or shared tails are copied without changing the old root or
-    // converting its frame ownership, including on abort.
-    const bool extend = tail && tail->privatePublication() && private_tail_grant_ &&
-        pool_.tailFrameExclusive(*private_tail_grant_, tail->frameIdentity());
+    const auto *tail = plan.tail;
+    const bool extend = plan.extend;
     try
     {
         update_ = table_.tryBeginUpdate(suffix);
         if (!update_) return false;
-        const auto fresh = suffix - static_cast<std::size_t>(extend);
+        const auto fresh = plan.fresh();
         staged_work_.fresh_frames = fresh;
         if (fresh)
         {

@@ -95,6 +95,17 @@ struct PooledPrefixRecord
     bool live = false;
 };
 
+/** @brief Frames idle retained prefixes gave back to a running request. */
+struct PooledFrameReclaim
+{
+    std::size_t frames_demoted = 0; ///< Freed after the backing reached the disk tier.
+    std::size_t frames_dropped = 0; ///< Freed by releasing the backing with its record.
+    std::size_t records = 0;        ///< Idle records whose backing was released.
+    bool satisfied = false;         ///< The pool has the requested headroom now.
+    /** @return Every frame returned to the pool. */
+    std::size_t frames() const noexcept { return frames_demoted + frames_dropped; }
+};
+
 /** @brief The outcome of one demotion run on one prefix. */
 struct PooledPrefixDemotionOutcome
 {
@@ -152,6 +163,21 @@ public:
      * Live/protected records are never candidates. @return True when room was
      * made (or nothing needed evicting); false = precise refusal, intact. */
     bool evictIdleForAdmission();
+
+    /**
+     * @brief Give idle retained frames back until the pool has @p needed_frames headroom.
+     *
+     * Idle state yields to running work. Victims come in the retention
+     * owner's order: expired entries first, then unexpired ones from the
+     * lowest class up. A running TTL ranks an entry; it never locks it. Only
+     * records with a live holder are skipped. With a disk tier each backing is
+     * written to disk before release; without one (or when that write fails
+     * on a record that owns no extents) the backing is released with its
+     * record. Frames are counted from the pool itself, so a frame shared with
+     * a live reader is counted only when its last reader retires.
+     * @return What was released and whether the headroom now exists.
+     */
+    PooledFrameReclaim reclaimIdleFrames(std::size_t needed_frames);
 
     /**
      * @brief Demote the TAIL pages of one idle prefix to the disk tier.

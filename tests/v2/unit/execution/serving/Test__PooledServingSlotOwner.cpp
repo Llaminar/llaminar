@@ -59,9 +59,10 @@ struct SlotFixture
     std::size_t membership = 0;
     std::size_t pool_frames = 0;
     /** @param disk false composes a disk-off instance (RAM-only custody). */
-    explicit SlotFixture(std::size_t seats, bool disk = true)
+    explicit SlotFixture(std::size_t seats, bool disk = true,
+        std::size_t budget_bytes = 2 * 1024 * 1024)
     {
-        budget.remaining_budget_bytes = 2 * 1024 * 1024;
+        budget.remaining_budget_bytes = budget_bytes;
         budget.frame_bytes = 8 * 2 * 1 * 8 * sizeof(float);
         budget.request_records = 24;
         budget.max_pages_per_request = 16;
@@ -706,6 +707,160 @@ TEST(PooledServingSlotOwner, DiskOffOversizedBackingFailsClosed)
     ASSERT_TRUE(owner.admitSlot(1, 542, "", "", prompt, restored, error, &seen)) << error;
     EXPECT_FALSE(seen.hit);
     EXPECT_EQ(restored, 0);
+}
+
+namespace
+{
+/**
+ * Fill the pool with idle retained prefixes, then submit a step whose fresh
+ * frames exceed the headroom. The idle prefixes must yield (oldest first,
+ * even with an unexpired 24h TTL), a running seat must stay untouched, and the
+ * counters must name the frames and their tier.
+ */
+void expectIdlePrefixesYieldToARunningStep(bool disk)
+{
+    ScopedPrefixKVCounters counters;
+    // A small pool (20 frames) that a few idle prefixes can fill.
+    SlotFixture fx(2, disk, 40 * 1024);
+    auto &pool = fx.instance->pool();
+    const auto cap = fx.pool_frames;
+    ASSERT_GE(cap, 16u);
+    // Production wiring: the retained-backing cap is the whole admitted pool.
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, cap, cap, cap);
+    std::string error;
+    int restored = -1;
+    // Seat 1 is a running request; reclaim must never touch it.
+    std::vector<int32_t> running(12);
+    for (int i = 0; i < 12; ++i) running[i] = 5000 + i;
+    ASSERT_TRUE(owner.admitSlot(1, 7000, "", "", running, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
+        std::array{publishArchive(*fx.instance, 12, 70)}, 0, 0));
+    // Each retired prompt keeps its whole blocks as idle retained backing:
+    // 64 rows hold eight frames, 16 rows two. Fill until fewer than two
+    // frames are free.
+    int retained = 0;
+    std::vector<std::vector<int32_t>> prompts;
+    while (pool.unprotectedFrames() >= 2)
+    {
+        ASSERT_LT(static_cast<std::size_t>(retained), cap) << "pool never filled";
+        const int rows = pool.unprotectedFrames() >= 8 ? 64 : 16;
+        std::vector<int32_t> prompt(static_cast<std::size_t>(rows));
+        for (int i = 0; i < rows; ++i) prompt[i] = 1000 * (retained + 1) + i;
+        prompts.push_back(prompt);
+        ASSERT_TRUE(owner.admitSlot(0, 8000 + retained, "24h", "", prompt, restored, error)) << error;
+        ASSERT_TRUE(owner.bindingFor(0)->importPrefix(
+            std::array{publishArchive(*fx.instance, rows, 80 + retained)}, 0, 0));
+        ASSERT_TRUE(owner.demoteSlot(0, error)) << error << " at prefix " << retained
+            << " with " << pool.unprotectedFrames() << " of " << cap << " frames free";
+        ++retained;
+    }
+    ASSERT_GT(retained, 1);
+    const auto free_before = pool.unprotectedFrames();
+    ASSERT_LT(free_before, 2u);
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_records"), 0.0)
+        << "retirement alone never reclaims under headroom";
+
+    // A new 16-row prefill needs two fresh frames the pool does not have.
+    std::vector<int32_t> fresh(16);
+    for (int i = 0; i < 16; ++i) fresh[i] = 90000 + i;
+    ASSERT_TRUE(owner.admitSlot(0, 9000, "", "", fresh, restored, error)) << error;
+    auto *seat = owner.bindingFor(0);
+    ASSERT_EQ(seat->freshFramesFor(16), 2u);
+    EXPECT_FALSE(seat->prepare(16)) << "without reclaim the step meets pressure";
+    ASSERT_TRUE(owner.reclaimForStep({0}, {std::vector<int>(16, 1)}, error)) << error;
+    EXPECT_GE(pool.unprotectedFrames(), 2u);
+
+    const double demoted = ScopedPrefixKVCounters::value("pooled_reclaim_frames_demoted");
+    const double dropped = ScopedPrefixKVCounters::value("pooled_reclaim_frames_dropped");
+    EXPECT_EQ(demoted + dropped, static_cast<double>(pool.unprotectedFrames() - free_before))
+        << "counters report the frames the pool actually regained";
+    EXPECT_GE(demoted + dropped, static_cast<double>(2 - free_before));
+    EXPECT_EQ(disk ? dropped : demoted, 0.0) << "the tier follows the route";
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_records"), 1.0)
+        << "the oldest idle prefix alone covers the shortfall";
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_shortfalls"), 0.0);
+
+    // The step now runs; the running seat is unchanged.
+    ASSERT_TRUE(seat->prepare(16));
+    std::vector<float> k(16 * 8, 0.5f), v(16 * 8, -0.5f);
+    seat->writeLayer({0}, k, v);
+    ASSERT_TRUE(seat->consumeLayer({0}, [](const auto &view) { return view.rows() == 16; }));
+    seat->commit();
+    EXPECT_EQ(owner.bindingFor(1)->position(), 12);
+    owner.releaseSlot(0);
+    owner.releaseSlot(1);
+
+    // The oldest idle prefix was the victim: on disk it is a disk hit, without
+    // a disk tier it is a fresh miss. The newest one is still a RAM hit.
+    const auto &oldest = prompts.front();
+    const auto &newest = prompts.back();
+    PooledServingObservation seen;
+    ASSERT_TRUE(owner.admitSlot(0, 9100, "", "", oldest, restored, error, &seen)) << error;
+    if (disk)
+    {
+        EXPECT_TRUE(seen.hit);
+        EXPECT_EQ(seen.source_tier, "disk");
+    }
+    else
+        EXPECT_FALSE(seen.hit);
+    owner.releaseSlot(0);
+    ASSERT_TRUE(owner.admitSlot(0, 9101, "", "", newest, restored, error, &seen)) << error;
+    EXPECT_TRUE(seen.hit);
+    EXPECT_EQ(seen.source_tier, "ram");
+    owner.releaseSlot(0);
+}
+} // namespace
+
+/** @test Idle retained prefixes give their frames to a running step, written
+ * to disk first when the route has a disk tier. */
+TEST(PooledServingSlotOwner, IdlePrefixesYieldFramesToRunningStepThroughDisk)
+{
+    expectIdlePrefixesYieldToARunningStep(/*disk=*/true);
+}
+
+/** @test Without a disk tier the yielding idle prefixes are released. */
+TEST(PooledServingSlotOwner, IdlePrefixesYieldFramesToRunningStepWithoutDisk)
+{
+    expectIdlePrefixesYieldToARunningStep(/*disk=*/false);
+}
+
+/** @test A step that needs more frames than idle state can give refuses
+ * precisely and counts the shortfall; running seats are never reclaimed. */
+TEST(PooledServingSlotOwner, ReclaimRefusesWhenOnlyRunningSeatsHoldFrames)
+{
+    ScopedPrefixKVCounters counters;
+    SlotFixture fx(2, true, 40 * 1024);
+    const auto cap = fx.pool_frames;
+    PooledServingSlotOwner owner(*fx.instance, 2, 42, cap, cap, cap);
+    std::string error;
+    int restored = -1;
+    std::vector<int32_t> running(12);
+    for (int i = 0; i < 12; ++i) running[i] = 6000 + i;
+    ASSERT_TRUE(owner.admitSlot(1, 7100, "", "", running, restored, error)) << error;
+    ASSERT_TRUE(owner.bindingFor(1)->importPrefix(
+        std::array{publishArchive(*fx.instance, 12, 71)}, 0, 0));
+    // Outside commitments hold every remaining frame: nothing idle to give.
+    auto &pool = fx.instance->pool();
+    std::vector<PhysicalPagePool::Grant> held;
+    while (pool.unprotectedFrames() > 0)
+    {
+        auto grant = pool.tryAdmit(std::min<std::size_t>(pool.unprotectedFrames(),
+            pool.geometry().max_pages_per_request));
+        ASSERT_TRUE(grant.has_value()) << "request records ran out before the frames: free "
+            << pool.unprotectedFrames() << " held " << held.size() << " records "
+            << pool.geometry().request_records << " max " << pool.geometry().max_pages_per_request;
+        held.push_back(std::move(*grant));
+    }
+    std::vector<int32_t> fresh(16);
+    for (int i = 0; i < 16; ++i) fresh[i] = 91000 + i;
+    ASSERT_TRUE(owner.admitSlot(0, 9200, "", "", fresh, restored, error)) << error;
+    EXPECT_FALSE(owner.reclaimForStep({0}, {std::vector<int>(16, 1)}, error));
+    EXPECT_NE(error.find("out of frames"), std::string::npos) << error;
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_shortfalls"), 1.0);
+    EXPECT_EQ(ScopedPrefixKVCounters::value("pooled_reclaim_records"), 0.0);
+    EXPECT_EQ(owner.bindingFor(1)->position(), 12) << "a running seat never yields";
+    owner.releaseSlot(0);
+    owner.releaseSlot(1);
 }
 
 /** @test R52 wiring identity policy: the same prompt under a DIFFERENT key is

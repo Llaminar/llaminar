@@ -26882,6 +26882,12 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 if (pooled_)
                 {
                     if (rows.empty() || rows.size() != slots.size()) return false;
+                    // Idle retained prefixes yield their frames before the
+                    // step is submitted; the forward never meets pressure
+                    // that cached state could have relieved.
+                    pooled_error_.clear();
+                    if (!pooled_->reclaimForStep(slots, rows, pooled_error_))
+                        return false;
                     // R52 phase wiring: the DGO gets the pooled shape the
                     // session's phase-split work implies — ONE GROUP for the
                     // decode phase (every row one token) or ONE SINGLE

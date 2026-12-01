@@ -451,6 +451,12 @@ public:
     }
     /** @return Immutable dimensions; not an observation of device state. */
     const PhysicalPagePoolGeometry &geometry() const noexcept { return geometry_; }
+    /**
+     * @return Frames no live request commitment or retained shared page
+     * protects: the headroom tryAdmit() can grant now. A shared frame stays
+     * protected until its last reader retires.
+     */
+    std::size_t unprotectedFrames() const noexcept { return geometry_.frames - protected_pages_; }
     /** @return Original PMA instance identity for same-authority admission checks. */
     const PhysicalMemoryAuthority *issuerForAdmission() const noexcept { return authority_.get(); }
     /**
