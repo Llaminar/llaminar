@@ -278,6 +278,13 @@ local hardware; native tests report what they could not run as unqualified.
 
 - `oneshot`, single-shot and interactive chat, and `benchmark` submit requests
   to the session. `benchmark` then measures the installed serving path.
+- `--batch-size` and `--mtp-max-request-batch` are removed without aliases,
+  with their YAML keys, help and tests. `benchmark --parallel N` runs N
+  concurrent requests. The benchmark and MTP matrix scripts that pass the old
+  flags move to `--parallel`.
+- A fixed group starts and ends together, while the session lets requests
+  join and leave. Benchmark numbers from before and after are therefore
+  different measurements; a comparison uses the develop binary as its control.
 - Response custody by design §12: bounded intake before parsing, and the lease
   held until the last writer is done. At `227ab5930` the body was parsed
   before the lease was taken, and the lease was released while a write could
@@ -325,7 +332,7 @@ Old system:
 |---|---|---|
 | `SerializedInferenceExecutor` (742 lines; 188 on develop) | Cases 4–9 | 8 |
 | `prefill`, `decodeStep`, `forceDecodeToken` as a request path | `ChatCompletionHandler` on the old path, `CompletionMode`, `SingleShotChatMode`, `InferenceRunnerAdapter` | 7, 8 |
-| `prefillBatch`, `decodeStepBatch` | `InferenceRunnerAdapter` (`benchmark`) | 7 |
+| `prefillBatch`, `decodeStepBatch`, and the flags that size them, `--batch-size` and `--mtp-max-request-batch` | `InferenceRunnerAdapter` (`benchmark`), planners, MTP request-batch scheduler | 7 |
 | Ring KV caches: `kernels/cpu/*RingKVCache*`, `kernels/cuda/kvcache/*`, `kernels/rocm/kvcache/*` | Every case but 1 | 3 and 4 for CPU serving, 5 for GPU, 8 for the rest |
 | Prefix storage that owns copies: `RamPrefixStorageBackend`, `DeviceHotPrefixStorageBackend`, `DiskPrefixStorageBackend`, `PrefixHostArena`, and copy-per-hit restore | Every case but 1 | 8. The index contract stays (design §7.1). |
 

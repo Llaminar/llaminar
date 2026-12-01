@@ -1019,10 +1019,16 @@ Removed, with their YAML keys and without aliases: `--paged-kv-pool-mode`,
 `--paged-kv-disk-dir`, `--paged-kv-disk-journal`,
 `--paged-kv-retention-ceiling`, `--serving-resident-slots`,
 `--serving-queue-capacity`, `--serving-response-leases`. No `--paged-kv-*` or
-`--serving-*` flag remains. `--parallel` replaces the three serving flags. The budgets in
-§4.2 bound the pool, `--prefix-cache-storage` names the tiers, the pool uses
-the prefix-cache disk directory and budget, the engine derives the size of the
-disk index, and client TTLs are not capped (§7.3).
+`--serving-*` flag remains. `--parallel` replaces the three serving flags. The
+budgets in §4.2 bound the pool, `--prefix-cache-storage` names the tiers, the
+pool uses the prefix-cache disk directory and budget, the engine derives the
+size of the disk index, and client TTLs are not capped (§7.3).
+
+Removed at cutover, also without aliases: `--batch-size` and
+`--mtp-max-request-batch`. They size the fixed-group request path, which is
+deleted. `--parallel` is the number of concurrent requests for every front
+end, with or without MTP. Passing either old flag is a startup error that
+names `--parallel`.
 
 ## 14. What the system reports
 
@@ -1120,9 +1126,6 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-- **Batch flags.** `--batch-size` and `--mtp-max-request-batch`. With every
-  front end on the session, `--parallel` is the number of concurrent requests.
-  Recommended: both go at cutover.
 - **RAM default on small hosts (§4.2).** The 4096 MB default now bounds the
   CPU pool. Recommended: an authored value is exact or refused; a default
   that does not fit becomes what can be admitted, reported at startup; and
