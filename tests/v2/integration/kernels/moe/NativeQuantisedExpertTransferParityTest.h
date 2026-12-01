@@ -1337,6 +1337,14 @@ namespace llaminar2::test
                     auto static_output = TestTensorFactory::createFP32(
                         {static_cast<size_t>(rows), kDModel});
                     ASSERT_TRUE(static_output->ensureOnDevice(device, stream));
+                    // Join setup publications before recording, exactly as the
+                    // runtime-decode bank below does. The transaction's kernel
+                    // path requires that every external producer event was
+                    // joined to the exact capture stream before beginCapture.
+                    for (ITensor *tensor : std::array<ITensor *, 4>{
+                             hidden.get(), routing_indices.get(), routing_weights.get(),
+                             static_output.get()})
+                        TransferEngine::requireDeviceInput(tensor, device, stream);
                     auto &context = GPUDeviceContextPool::instance().getContext(device);
                     auto graph = context.createGraphCapture(stream);
                     ASSERT_NE(graph, nullptr);
