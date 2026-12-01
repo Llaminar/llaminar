@@ -22810,6 +22810,8 @@ namespace llaminar2
             bool host_line = false, device_line = !demand.device_tower.is_gpu();
             for (const auto &bom : final_plan.resources())
             {
+                // Each rank loads its own tower: only this rank's allocators.
+                if (bom.resource().world_rank != plan_.rank) continue;
                 for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
                 {
                     const std::size_t bytes = demand.bytesFor(bom.resource().device, owner);
@@ -22841,8 +22843,9 @@ namespace llaminar2
                     deficits = " the rank's shared host pool (CPU + integrated accelerator) is exhausted";
                 return setError("Memory plan validation failed — DeepSeek-V4 vision tower (host " +
                                 std::to_string(demand.host_bytes) + " bytes, device " +
-                                std::to_string(demand.device_bytes) + " bytes on " +
-                                demand.device_tower.toString() + ") exceeds the admitted physical memory:" + deficits);
+                                std::to_string(demand.device_bytes) + " bytes" +
+                                (demand.device_tower.is_gpu() ? " on " + demand.device_tower.toString() : "") +
+                                ") exceeds the admitted physical memory:" + deficits);
             }
         }
 

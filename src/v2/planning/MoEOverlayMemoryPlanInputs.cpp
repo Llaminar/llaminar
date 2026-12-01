@@ -563,7 +563,9 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             .rank_inventory = &request.inventory.ranks[plan.rank],
             .cluster_inventory = &request.inventory,
             .rank_execution_kind = request.execution.currentRankPlan().execution_kind,
-            .require_host_memory_authority = request.capacity_policy.usesPhysicalResidencyFabric(),
+            // The --mmproj vision tower always owns a host line on this rank.
+            .require_host_memory_authority = request.capacity_policy.usesPhysicalResidencyFabric() ||
+                request.vision_tower.has_value(),
             .native_pipeline_maintenance_budget = request.native_pipeline_maintenance_budget,
             .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
             .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
