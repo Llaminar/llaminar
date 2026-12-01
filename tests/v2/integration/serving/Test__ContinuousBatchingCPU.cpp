@@ -8,7 +8,9 @@
  * identical to running it alone — greedy and seeded stochastic alike, including
  * a prompt that streams in over several chunks and a cancellation.
  *
- * Requires LLAMINAR_CB_TEST_MODEL (a dense GGUF without MTP heads).
+ * Requires LLAMINAR_CB_TEST_MODEL (a dense GGUF without MTP heads). The
+ * hybrid and routed-expert fixtures use LLAMINAR_CB_HYBRID_TEST_MODEL and
+ * LLAMINAR_CB_MOE_TEST_MODEL.
  */
 
 #include <gtest/gtest.h>
@@ -27,6 +29,9 @@
 #include <unistd.h>
 #include <algorithm>
 #include <map>
+#include <set>
+#include <chrono>
+#include <iostream>
 #include <memory>
 #include <vector>
 
@@ -133,8 +138,10 @@ namespace llaminar2::test
                             EXPECT_TRUE(runner_->submitServingRequest(request));
                     if (auto it = cancels.find(step); it != cancels.end())
                         runner_->cancelServingRequest(it->second);
+                    std::uint64_t committed = 0;
                     for (const auto &event : runner_->stepServingBatch())
                     {
+                        committed += event.tokens.size();
                         Outcome &outcome = outcomes[event.id];
                         if (!event.tokens.empty() && outcome.first_token_step < 0)
                             outcome.first_token_step = step;
@@ -156,6 +163,10 @@ namespace llaminar2::test
                             outcome.finished_at_step = step;
                         }
                     }
+                    // As ServingBatchDriver::loop: residency maintenance runs
+                    // once per complete step that committed tokens.
+                    if (drive_moe_maintenance_ && committed > 0)
+                        EXPECT_TRUE(runner_->maybeApplyMoERebalance(committed)) << runner_->lastError();
                     bool more_entries = false;
                     for (const auto &[at, _] : entries)
                         more_entries = more_entries || at > step;
@@ -173,6 +184,8 @@ namespace llaminar2::test
             }
 
             std::unique_ptr<IOrchestrationRunner> runner_;
+            /** Call maybeApplyMoERebalance after each committing step, as the HTTP driver does. */
+            bool drive_moe_maintenance_ = false;
         };
 
         /** @test R53 §8.3/§8.4 on the REAL model: a pooled serving session
@@ -1305,6 +1318,184 @@ namespace llaminar2::test
         protected:
             const char *codec() const override { return "q16_1"; }
         };
+
+        /**
+         * @brief Routed-expert (MoE) model served on the paged KV pool.
+         *
+         * The only registered MoE family besides Qwen4exp is qwen35moe, which
+         * is hybrid: GDN recurrent layers, full-attention layers and routed
+         * plus shared experts. With prefix reuse and MTP off it takes the
+         * packed route; the pool holds the attention layers, the serving
+         * recurrent bank the recurrent state, and every expert is resident on
+         * the one participant. Its ring session rows are refused (the pool is
+         * the only route that serves MoE rows), so the scalar ring path is the
+         * oracle.
+         */
+        class PooledCPUBatchingMoE : public PooledCPUBatchingHybrid
+        {
+        protected:
+            std::string defaultModel() const override { return "models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf"; }
+            const char *modelOverrideVariable() const override { return "LLAMINAR_CB_MOE_TEST_MODEL"; }
+
+            void adjust(OrchestrationConfig &config) const override
+            {
+                PooledCPUBatchingHybrid::adjust(config);
+                // The 35B weights dominate the host; the pool needs only one
+                // full-context request (10 attention layers, about 40 MB at
+                // fp32 for 1024 tokens) plus these short requests.
+                config.prefix_cache.ram_budget_bytes = 64ull * 1024ull * 1024ull;
+            }
+
+            void SetUp() override
+            {
+                // Grouped MoE rows publish a seq_len-tagged counter in the
+                // "prefill" domain (the CPU grouped decode-equivalent route).
+                setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1);
+                setenv("LLAMINAR_PERF_STATS_FILTER", "prefill", 1);
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+                PooledCPUBatchingHybrid::SetUp();
+            }
+
+            void TearDown() override
+            {
+                unsetenv("LLAMINAR_PERF_STATS_SUMMARY");
+                unsetenv("LLAMINAR_PERF_STATS_FILTER");
+                PerfStatsCollector::reloadConfigurationFromEnvironment();
+                PerfStatsCollector::reset();
+            }
+
+            /** @brief seq_len tags of grouped CPU MoE rows recorded since the last reset. */
+            static std::set<std::string> groupedMoERowWidths()
+            {
+                std::set<std::string> widths;
+                for (const auto &record : PerfStatsCollector::snapshot({"prefill"}))
+                    if (record.kind == PerfStatRecord::Kind::Counter &&
+                        record.name == "moe_routed_grouped_decode_equivalent_prefill_rows")
+                        if (const auto it = record.tags.find("seq_len"); it != record.tags.end())
+                            widths.insert(it->second);
+                return widths;
+            }
+
+            /**
+             * @brief Solo, grouped (four seats), seat reuse (two seats) and
+             *        driver-paced residency maintenance give each request the
+             *        same bytes; the scalar ring path gives the same greedy tokens.
+             */
+            void runMoEPoolContract()
+            {
+                ASSERT_EQ(runner_->config().moe_rebalance.mode, MoERebalanceRuntimeMode::Dynamic)
+                    << "the production default residency maintenance is dynamic";
+                auto a = makeRequest(1, 9, 12, 0.0f, 1);
+                auto b = makeRequest(2, 21, 4, 0.0f, 1);
+                auto c = makeRequest(3, 150, 6, 0.8f, 5); // three prompt chunks, stochastic
+                auto d = makeRequest(4, 70, 8, 0.9f, 9);  // two prompt chunks, stochastic
+                for (auto *r : {&a, &b, &c, &d})
+                    r->record_logit_digests = true;
+
+                // Alone on the pool, without maintenance calls.
+                PerfStatsCollector::reset();
+                std::map<std::uint64_t, Outcome> solo_pool;
+                for (const auto &request : {a, b, c, d})
+                    solo_pool[request.id] = solo(request);
+                for (const auto &[id, outcome] : solo_pool)
+                {
+                    ASSERT_EQ(outcome.logit_digests.size(), outcome.tokens.size()) << "request " << id;
+                    ASSERT_FALSE(outcome.tokens.empty()) << "request " << id;
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+                }
+                // Prompt chunks are 9, 21, 64, 22, 64 and 6 rows: no solo forward
+                // has two to four MoE rows.
+                for (const char *width : {"2", "3", "4"})
+                    EXPECT_EQ(groupedMoERowWidths().count(width), 0u) << "solo run grouped " << width << " rows";
+
+                // Grouped: A, B and D decode together at four seats, with the
+                // HTTP driver's per-step residency maintenance. Placement is
+                // instance state: no movement epoch is published.
+                const auto epoch_before = runner_->moeRuntimeMovementEpoch();
+                drive_moe_maintenance_ = true;
+                PerfStatsCollector::reset();
+                // Economy evidence (not a gate): the same three requests alone
+                // one after another, then together.
+                using Clock = std::chrono::steady_clock;
+                const auto solo_begin = Clock::now();
+                for (const auto &request : {a, b, d})
+                    (void)solo(request);
+                const double solo_seconds = std::chrono::duration<double>(Clock::now() - solo_begin).count();
+                PerfStatsCollector::reset();
+                const auto grouped_begin = Clock::now();
+                const auto grouped = run({{0, {a, b, d}}}, {}, kCapacity);
+                const double grouped_seconds =
+                    std::chrono::duration<double>(Clock::now() - grouped_begin).count();
+                RecordProperty("solo_abd_seconds", std::to_string(solo_seconds));
+                RecordProperty("grouped_abd_seconds", std::to_string(grouped_seconds));
+                std::cout << "[MoE economy] A,B,D (" << a.max_new_tokens + b.max_new_tokens + d.max_new_tokens
+                          << " tokens): alone in sequence " << solo_seconds << " s, grouped " << grouped_seconds
+                          << " s" << std::endl;
+                const auto grouped_widths = groupedMoERowWidths();
+                EXPECT_TRUE(grouped_widths.count("2") || grouped_widths.count("3"))
+                    << "no grouped CPU MoE decode rows ran";
+                std::map<std::uint64_t, Outcome> solo_abd;
+                for (const auto &request : {a, b, d})
+                    solo_abd[request.id] = solo_pool.at(request.id);
+                expectSameAs(grouped, solo_abd, "pool, grouped at four seats");
+                for (const auto &[id, outcome] : grouped)
+                    EXPECT_EQ(outcome.pooled_source_tier, "-") << "request " << id << " did not run on the pool";
+
+                // Two seats: A and B fill them, C waits and takes B's retired
+                // seat while A is still decoding.
+                auto seats = std::make_shared<SeatRecorder>();
+                runner_->setServingTraceRecorder(seats);
+                const auto composed = run({{0, {a, b}}, {3, {c}}}, {}, 2);
+                runner_->setServingTraceRecorder(nullptr);
+                drive_moe_maintenance_ = false;
+                EXPECT_EQ(runner_->moeRuntimeMovementEpoch(), epoch_before)
+                    << "serving steps moved an expert on a single participant";
+                std::map<std::uint64_t, Outcome> solo_abc;
+                for (const auto &request : {a, b, c})
+                    solo_abc[request.id] = solo_pool.at(request.id);
+                expectSameAs(composed, solo_abc, "pool, seat reuse");
+                ASSERT_EQ(seats->admissions.size(), 3u);
+                const auto &seat_b = seats->admissions.at(b.id);
+                const auto &seat_c = seats->admissions.at(c.id);
+                EXPECT_EQ(seat_c.slot, seat_b.slot) << "C must reuse B's retired seat";
+                EXPECT_NE(seat_c.slot, seats->admissions.at(a.id).slot);
+                EXPECT_GT(seat_c.step, composed.at(b.id).finished_at_step) << "C entered before B retired";
+                EXPECT_LT(seat_c.step, composed.at(a.id).finished_at_step) << "A must still be live when C enters";
+
+                // Oracle: one 35B instance at a time, so the pooled runner
+                // retires before the ring runner loads.
+                OrchestrationConfig config = runner_->config();
+                runner_.reset();
+                config.serve_mode = false; // not HTTP serving: the facts select the ring
+                runner_ = TestOrchestrationHelper::create(config);
+                ASSERT_NE(runner_, nullptr);
+                ASSERT_TRUE(runner_->initialize()) << runner_->lastError();
+                EXPECT_NE(runner_->servingBatchUnsupportedReason().find("only on the packed KV pool"),
+                          std::string::npos)
+                    << "the ring session must not serve MoE rows: " << runner_->servingBatchUnsupportedReason();
+                for (const auto &request : {a, b})
+                {
+                    SamplingParams greedy = request.sampling;
+                    const auto scalar = runner_->generate(request.prompt, request.max_new_tokens, greedy);
+                    ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+                    EXPECT_EQ(scalar.tokens, solo_pool.at(request.id).tokens)
+                        << "request " << request.id << " differs from the scalar ring path";
+                    runner_->clearCache();
+                }
+            }
+        };
+
+        class PooledCPUBatchingMoEFP32 : public PooledCPUBatchingMoE
+        {
+        protected:
+            const char *codec() const override { return "fp32"; }
+        };
+
+        class PooledCPUBatchingMoEQ16 : public PooledCPUBatchingMoE
+        {
+        protected:
+            const char *codec() const override { return "q16_1"; }
+        };
     } // namespace
 
     /** @test Hybrid fp32 on the pool equals itself alone and the ring session, byte for byte. */
@@ -1317,5 +1508,17 @@ namespace llaminar2::test
     TEST_F(PooledCPUBatchingHybridQ16, RecurrentSeatsAndAttentionPagesMatchSoloAndRing)
     {
         runHybridPoolContract();
+    }
+
+    /** @test MoE fp32 on the pool: grouped, seat-reuse and maintained rows equal solo and the scalar path. */
+    TEST_F(PooledCPUBatchingMoEFP32, RoutedExpertRowsMatchSoloAndScalar)
+    {
+        runMoEPoolContract();
+    }
+
+    /** @test MoE q16_1 (the CPU default codec) on the pool, same contract. */
+    TEST_F(PooledCPUBatchingMoEQ16, RoutedExpertRowsMatchSoloAndScalar)
+    {
+        runMoEPoolContract();
     }
 } // namespace llaminar2::test

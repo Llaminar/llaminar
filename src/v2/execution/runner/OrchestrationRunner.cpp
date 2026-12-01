@@ -22704,8 +22704,11 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 !plan_.usesGlobalTP() && !plan_.usesLocalTP() && !plan_.usesLocalPP() &&
                 !(mpi_ctx_ && mpi_ctx_->world_size() != 1) && !config_.moe_routed_expert_plan &&
                 !retained_prepared_weight_plan_validated_;
+            // Routed experts (MoE) are admitted: on this single participant
+            // every expert is resident and placement is fixed instance state.
+            // An ExpertOverlay placement plan is excluded by single_cpu above.
             const bool attention_model = single_cpu && !device_configs.front().mtp_enabled &&
-                profile.expert_count == 0 && !profile.flash_next;
+                !profile.flash_next;
             int attention_layers = 0;
             for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
                 attention_layers += PersistentStateMemoryEstimator::isFullAttentionLayer(profile, layer) ? 1 : 0;

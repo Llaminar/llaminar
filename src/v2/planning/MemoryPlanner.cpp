@@ -2022,7 +2022,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     (format != KVStorageFormat::FP32 && format != KVStorageFormat::Q16_1) ||
                     cfg.total_shards != 1 || cfg.first_layer != 0 ||
                     last_layer != profile.mainLayerCount() - 1 || cfg.mtp_enabled ||
-                    persistent_state.main_full_attention_layers <= 0 || profile.expert_count > 0 ||
+                    persistent_state.main_full_attention_layers <= 0 ||
                     profile.flash_next || local_kv_heads != profile.n_kv_heads)
                     throw std::invalid_argument("Packed CPU serving plan differs from its single-participant rank geometry");
                 // No ring placeholder: the packed owner is sized once all mandatory
@@ -2030,6 +2030,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 // A hybrid model keeps its recurrent line (live_recurrent_state_bytes):
                 // the serving recurrent bank claims exactly those bytes, one local
                 // GDN payload per seat, outside the adaptively sized page pool.
+                // Routed-expert weights and MoE workspaces keep their own lines
+                // for these seats; only KV moves into the pool.
                 kv_cache_bytes = 0;
                 sequence_metadata_bytes = 0;
             }

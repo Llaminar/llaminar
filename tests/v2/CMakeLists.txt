@@ -20052,7 +20052,7 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 )
 add_v2_test(V2_Integration_ContinuousBatchingCPU
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
-        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool.*:PooledCPUBatchingHybrid*.*
+        --gtest_filter=-PooledCPUBatching.*:PooledCPUBatchingTightPool.*:PooledCPUBatchingHybrid*.*:PooledCPUBatchingMoE*.*
     MPI_PROCS 1
     LABELS "V2;Integration;Serving;ContinuousBatching;CPU"
     FIXTURES_REQUIRED V2_Models)
@@ -20073,6 +20073,17 @@ add_v2_test(V2_Integration_PooledHybridContinuousBatchingE2E
     COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
         --gtest_filter=PooledCPUBatchingHybrid*.*
     LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;Hybrid;Regression"
+    MPI_PROCS 1
+    FIXTURES_REQUIRED V2_Models)
+
+# Routed-expert (MoE) model on the paged KV pool (qwen35moe: hybrid with
+# routed and shared experts). Grouped rows, seat reuse and driver-paced
+# residency maintenance give each request its solo bytes; greedy tokens equal
+# the scalar ring path, for fp32 and q16_1.
+add_v2_test(V2_Integration_PooledMoEContinuousBatchingE2E
+    COMMAND $<TARGET_FILE:v2_integration_continuous_batching_cpu>
+        --gtest_filter=PooledCPUBatchingMoE*.*
+    LABELS "V2;Integration;Serving;ContinuousBatching;Pooled;MoE;Regression"
     MPI_PROCS 1
     FIXTURES_REQUIRED V2_Models)
 

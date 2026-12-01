@@ -7,8 +7,11 @@
  * ordinary single-request execution keeps the ring cache.
  *
  * The route follows from typed topology and codec facts alone: HTTP serving
- * on one original CPU participant running a model without routed experts,
- * Qwen4exp sparse attention or MTP, with a supported pooled KV codec. A
+ * on one original CPU participant running a model without Qwen4exp sparse
+ * attention or MTP, with a supported pooled KV codec. Routed experts (MoE)
+ * take the pool on that participant: every expert is resident there and its
+ * placement is instance state that no seat, page or prefix carries; an
+ * ExpertOverlay placement plan is not a single participant. A
  * hybrid model (recurrent layers beside attention) takes the pool when prefix
  * reuse is off: the pool holds its attention layers and a request-owned bank
  * holds its recurrent state. Hybrid prefix reuse needs recurrent checkpoints
@@ -53,7 +56,7 @@ namespace llaminar2
         bool serving = false;
         /** Exactly one original, non-retained CPU participant on one rank. */
         bool single_cpu_participant = false;
-        /** No routed experts, no Qwen4exp sparse attention, and MTP disabled. */
+        /** No Qwen4exp sparse attention, and MTP disabled (routed experts are allowed). */
         bool attention_model_without_mtp = false;
         /** The model has recurrent (GDN) layers beside its attention layers. */
         bool recurrent_layers = false;
@@ -103,7 +106,7 @@ namespace llaminar2
         else if (!facts.single_cpu_participant)
             ring_reason = "the packed pool requires one original, non-retained CPU continuation participant";
         else if (!facts.attention_model_without_mtp)
-            ring_reason = "the packed pool currently requires a model without routed experts, "
+            ring_reason = "the packed pool currently requires a model without "
                           "Qwen4exp sparse attention or MTP";
         else if (facts.recurrent_layers && facts.prefix_reuse)
             ring_reason = "the packed pool does not yet keep recurrent checkpoints at prefix boundaries, "

@@ -16461,8 +16461,10 @@ namespace llaminar2
             const int attention_layers = hybrid
                 ? static_cast<int>(std::count(config.layer_types.begin(), config.layer_types.end(), "full_attention"))
                 : n_layers;
+            // Routed experts need no seat state: one participant holds every
+            // expert and its placement is instance state.
             if (!device.is_cpu() || !packed.forward_workspaces ||
-                config.isMoE() || config.flash_next || pp_stage_config_ ||
+                config.flash_next || pp_stage_config_ ||
                 retainsMTPGraphCapacity(config.mtp) ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
@@ -61804,8 +61806,11 @@ namespace llaminar2
             graph_builder_ && graph_builder_->config().prefix_cache.enabled)
             return "prefix caching of hybrid recurrent state has no per-slot serving rows yet "
                    "(use --no-prefix-cache)";
-        if ((graph_builder_ && graph_builder_->config().isMoE()) || isPrefixCacheMoEModel())
-            return "routed-expert (MoE) models have no qualified serving rows yet";
+        // MoE serving rows are qualified on the packed pool only (grouped
+        // rows byte-equal to solo); the ring path the pool replaces gains none.
+        if (!packed_cpu_serving_kv_ &&
+            ((graph_builder_ && graph_builder_->config().isMoE()) || isPrefixCacheMoEModel()))
+            return "routed-expert (MoE) models serve concurrent rows only on the packed KV pool";
         if (!state_.mtp_kv_caches.empty() || (graph_builder_ && graph_builder_->config().mtp.enabled))
             return "MTP speculative decoding has no per-slot serving rows yet (use --no-mtp)";
         if (graph_builder_ && graph_builder_->config().prefix_cache.enabled &&

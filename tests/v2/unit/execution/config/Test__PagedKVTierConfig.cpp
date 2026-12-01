@@ -240,6 +240,24 @@ TEST(PagedKVTierConfig, HybridModelTakesThePoolOnlyWithoutPrefixReuse)
     EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed()) << "dense prefix reuse stays on the pool";
 }
 
+/** @test Routed experts are not a model refusal: a hybrid MoE model (qwen35moe)
+ * presents the same facts as a hybrid model and follows the same rule, and the
+ * remaining model refusal names only Qwen4exp sparse attention and MTP. */
+TEST(PagedKVTierConfig, RoutedExpertsFollowTheHybridRule)
+{
+    auto facts = eligibleServing();
+    facts.recurrent_layers = true;
+    EXPECT_TRUE(resolvePackedCPUServingRoute(facts).packed());
+    facts.prefix_reuse = true;
+    EXPECT_TRUE(selectsRing(facts));
+    facts = eligibleServing();
+    facts.attention_model_without_mtp = false;
+    const auto reason = resolvePackedCPUServingRoute(facts).ring_reason;
+    EXPECT_EQ(reason.find("routed experts"), std::string::npos) << reason;
+    EXPECT_NE(reason.find("Qwen4exp"), std::string::npos) << reason;
+    EXPECT_NE(reason.find("MTP"), std::string::npos) << reason;
+}
+
 /** @test No config value selects the implementation: a configured disk tier
  * on a ring run belongs to the ring prefix cache and is not a refusal or a
  * forced packed route. */
