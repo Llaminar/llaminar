@@ -488,8 +488,10 @@ public:
         inv.routed_down_codebook_mask = dn_mask;
 
         inv.route_partials = static_cast<float *>(p.route_partials.tensor->gpu_data_ptr());
-        // local_route_fold is internal to this megakernel; skip unread routed_out & gated shared_output HBM stores.
+        // local_route_fold is internal to this megakernel; skip unread routed_out & gated shared_output HBM stores
+        // and store unweighted FP16 route_partials between Phase 8 and Phase 9 (halving 52.4 MB/layer traffic).
         inv.routed_out = nullptr;
+        inv.route_partials_internal_fp16 = ((inv.hidden & 3) == 0);
         inv.combined_out = static_cast<float *>(decl_.gate.combined_output->gpu_data_ptr());
 
         inv.scratch = scratch_->data();
@@ -548,6 +550,7 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
             mix(static_cast<std::uint64_t>(admission_->invocation.router_weights.encoding));
             mix(static_cast<std::uint64_t>(admission_->invocation.hc_mixed_internal_fp16));
+            mix(static_cast<std::uint64_t>(admission_->invocation.route_partials_internal_fp16));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.router_weights.quantised.payload));
             mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.router_weights.quantised.scales));
             mix(workspace_id_);

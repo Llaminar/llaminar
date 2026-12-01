@@ -435,8 +435,9 @@ namespace
         struct
         {
             int eid[kDeviceMoEMaxTopK];
+            float rw[kDeviceMoEMaxTopK];
             uint8_t owned[kDeviceMoEMaxTopK];
-        } fold; // 80 B
+        } fold; // 144 B
     };
     static_assert(sizeof(PrefillHCFFNShared) <= 21504u, "PrefillHCFFNShared must fit 42*512B = 21,504B (3 CTAs/CU on gfx906)");
 
@@ -4767,7 +4768,8 @@ namespace
                 {
                     const int orig_slot = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[17])[off + frow + tid0];
                     smem.moe_dn.sSlot[tid0] = orig_slot;
-                    smem.moe_dn.sW[tid0] = inv.routing_weights_out[orig_slot];
+                    if (!inv.route_partials_internal_fp16)
+                        smem.moe_dn.sW[tid0] = inv.routing_weights_out[orig_slot];
                 }
             }
             const DeviceNativeQuantisedMatrixDesc desc = bank_experts ? bank_experts[eid].down : inv.direct_down_descs[eid];
@@ -4880,15 +4882,32 @@ namespace
                         {
                             // Prevent LLVM from hoisting sSlot/sW LDS loads across the kb loop (guarantees 0B spills!).
                             __asm__ volatile("" ::: "memory");
-                            staticFor<kFastTM>([&](auto R) {
-                                if (R.value < rows)
-                                {
-                                    const int orig_slot = smem.moe_dn.sSlot[R.value];
-                                    const float rw = smem.moe_dn.sW[R.value];
-                                    const float val = device_fp32_contract::multiply(acc[R.value], rw);
-                                    __builtin_nontemporal_store(val, &inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col]);
-                                }
-                            });
+                            if (inv.route_partials_internal_fp16)
+                            {
+                                auto *rp_h = reinterpret_cast<std::uint16_t *>(inv.route_partials);
+                                staticFor<kFastTM>([&](auto R) {
+                                    if (R.value < rows)
+                                    {
+                                        const int orig_slot = smem.moe_dn.sSlot[R.value];
+                                        const __half hv = __float2half_rn(acc[R.value]);
+                                        std::uint16_t bits;
+                                        std::memcpy(&bits, &hv, sizeof(bits));
+                                        __builtin_nontemporal_store(bits, &rp_h[static_cast<std::size_t>(orig_slot) * N + col]);
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                staticFor<kFastTM>([&](auto R) {
+                                    if (R.value < rows)
+                                    {
+                                        const int orig_slot = smem.moe_dn.sSlot[R.value];
+                                        const float rw = smem.moe_dn.sW[R.value];
+                                        const float val = device_fp32_contract::multiply(acc[R.value], rw);
+                                        __builtin_nontemporal_store(val, &inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col]);
+                                    }
+                                });
+                            }
                         }
                     }
                     __syncthreads();
@@ -4962,15 +4981,32 @@ namespace
                         }
                         if (owns)
                         {
-                            staticFor<kMoETM>([&](auto R) {
-                                if (R.value < rows)
-                                {
-                                    const int orig_slot = smem.moe_dn.sSlot[R.value];
-                                    const float rw = smem.moe_dn.sW[R.value];
-                                    inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col] =
-                                        device_fp32_contract::multiply(acc[R.value], rw);
-                                }
-                            });
+                            if (inv.route_partials_internal_fp16)
+                            {
+                                auto *rp_h = reinterpret_cast<std::uint16_t *>(inv.route_partials);
+                                staticFor<kMoETM>([&](auto R) {
+                                    if (R.value < rows)
+                                    {
+                                        const int orig_slot = smem.moe_dn.sSlot[R.value];
+                                        const __half hv = __float2half_rn(acc[R.value]);
+                                        std::uint16_t bits;
+                                        std::memcpy(&bits, &hv, sizeof(bits));
+                                        rp_h[static_cast<std::size_t>(orig_slot) * N + col] = bits;
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                staticFor<kMoETM>([&](auto R) {
+                                    if (R.value < rows)
+                                    {
+                                        const int orig_slot = smem.moe_dn.sSlot[R.value];
+                                        const float rw = smem.moe_dn.sW[R.value];
+                                        inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col] =
+                                            device_fp32_contract::multiply(acc[R.value], rw);
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -5006,9 +5042,19 @@ namespace
                                     dispatchAllCodebooksBlock(decoder, desc, wlin, a8, act_scales[alin]));
                             }
                             const int orig_slot = smem.moe_dn.sSlot[r];
-                            const float rw = smem.moe_dn.sW[r];
-                            inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col] =
-                                device_fp32_contract::multiply(acc_r, rw);
+                            if (inv.route_partials_internal_fp16)
+                            {
+                                const __half hv = __float2half_rn(acc_r);
+                                std::uint16_t bits;
+                                std::memcpy(&bits, &hv, sizeof(bits));
+                                reinterpret_cast<std::uint16_t *>(inv.route_partials)[static_cast<std::size_t>(orig_slot) * N + col] = bits;
+                            }
+                            else
+                            {
+                                const float rw = smem.moe_dn.sW[r];
+                                inv.route_partials[static_cast<std::size_t>(orig_slot) * N + col] =
+                                    device_fp32_contract::multiply(acc_r, rw);
+                            }
                         }
                     }
                 }
@@ -5082,7 +5128,62 @@ namespace
                 };
                 f32x4 rsum;
                 f32x4 sv;
-                if (live_rows > 128)
+                if (inv.route_partials_internal_fp16)
+                {
+                    // Unweighted FP16 route_partials (50% less HBM reads + wave-uniform SGPR rw0..rw9 + exact 0..9 FP32 fold!)
+                    const auto *rp_h4 = reinterpret_cast<const std::uint64_t *>(inv.route_partials);
+                    const float *rw_row = inv.routing_weights_out + sb;
+                    auto readfirstlaneF32 = [](float v) __attribute__((always_inline)) -> float {
+                        return __uint_as_float(static_cast<std::uint32_t>(
+                            __builtin_amdgcn_readfirstlane(static_cast<int>(__float_as_uint(v)))));
+                    };
+                    const float rw0 = readfirstlaneF32(rw_row[0]);
+                    const float rw1 = readfirstlaneF32(rw_row[1]);
+                    const float rw2 = readfirstlaneF32(rw_row[2]);
+                    const float rw3 = readfirstlaneF32(rw_row[3]);
+                    const float rw4 = readfirstlaneF32(rw_row[4]);
+                    const float rw5 = readfirstlaneF32(rw_row[5]);
+                    const float rw6 = readfirstlaneF32(rw_row[6]);
+                    const float rw7 = readfirstlaneF32(rw_row[7]);
+                    const float rw8 = readfirstlaneF32(rw_row[8]);
+                    const float rw9 = readfirstlaneF32(rw_row[9]);
+                    const std::uint64_t h0 = __builtin_nontemporal_load(&rp_h4[(sb + 0u) * vh_sz + i]);
+                    const std::uint64_t h1 = __builtin_nontemporal_load(&rp_h4[(sb + 1u) * vh_sz + i]);
+                    const std::uint64_t h2 = __builtin_nontemporal_load(&rp_h4[(sb + 2u) * vh_sz + i]);
+                    const std::uint64_t h3 = __builtin_nontemporal_load(&rp_h4[(sb + 3u) * vh_sz + i]);
+                    const std::uint64_t h4 = __builtin_nontemporal_load(&rp_h4[(sb + 4u) * vh_sz + i]);
+                    const std::uint64_t h5 = __builtin_nontemporal_load(&rp_h4[(sb + 5u) * vh_sz + i]);
+                    const std::uint64_t h6 = __builtin_nontemporal_load(&rp_h4[(sb + 6u) * vh_sz + i]);
+                    const std::uint64_t h7 = __builtin_nontemporal_load(&rp_h4[(sb + 7u) * vh_sz + i]);
+                    const std::uint64_t h8 = __builtin_nontemporal_load(&rp_h4[(sb + 8u) * vh_sz + i]);
+                    const std::uint64_t h9 = __builtin_nontemporal_load(&rp_h4[(sb + 9u) * vh_sz + i]);
+                    sv = __builtin_nontemporal_load(&sh4_all[row_off4]);
+                    auto unpackMul4 = [](std::uint64_t h, float w) __attribute__((always_inline)) -> f32x4 {
+                        const std::uint32_t lo_u = static_cast<std::uint32_t>(h);
+                        const std::uint32_t hi_u = static_cast<std::uint32_t>(h >> 32);
+                        __half2 hlo, hhi;
+                        std::memcpy(&hlo, &lo_u, sizeof(hlo));
+                        std::memcpy(&hhi, &hi_u, sizeof(hhi));
+                        const float2 flo = __half22float2(hlo);
+                        const float2 fhi = __half22float2(hhi);
+                        return f32x4{
+                            device_fp32_contract::multiply(flo.x, w),
+                            device_fp32_contract::multiply(flo.y, w),
+                            device_fp32_contract::multiply(fhi.x, w),
+                            device_fp32_contract::multiply(fhi.y, w)};
+                    };
+                    rsum = unpackMul4(h0, rw0);
+                    rsum = add4(rsum, unpackMul4(h1, rw1));
+                    rsum = add4(rsum, unpackMul4(h2, rw2));
+                    rsum = add4(rsum, unpackMul4(h3, rw3));
+                    rsum = add4(rsum, unpackMul4(h4, rw4));
+                    rsum = add4(rsum, unpackMul4(h5, rw5));
+                    rsum = add4(rsum, unpackMul4(h6, rw6));
+                    rsum = add4(rsum, unpackMul4(h7, rw7));
+                    rsum = add4(rsum, unpackMul4(h8, rw8));
+                    rsum = add4(rsum, unpackMul4(h9, rw9));
+                }
+                else if (live_rows > 128)
                 {
                     // C1 (M=512): Burst-issue all 10 route_partials + shared_output NT loads before deterministic 0..9 add chain (0-ULP!).
                     const f32x4 v0 = __builtin_nontemporal_load(&rp4[(sb + 0u) * vh_sz + i]);
@@ -5156,47 +5257,82 @@ namespace
             {
                 const int eid = static_cast<int>(inv.routing_indices_out[static_cast<std::size_t>(row) * top_k + tid]);
                 smem.fold.eid[tid] = eid;
+                smem.fold.rw[tid] = inv.routing_weights_out[static_cast<std::size_t>(row) * top_k + tid];
                 smem.fold.owned[tid] = (eid >= 0 && eid < inv.num_experts && (!local_mask || local_mask[eid] != 0u)) ? 1u : 0u;
             }
             __syncthreads();
 
             const float gate = 1.0f / (1.0f + __expf(-shared_gate_sc[row]));
             const std::size_t slot_base = static_cast<std::size_t>(row) * top_k;
+            const auto *rp_h4 = reinterpret_cast<const std::uint64_t *>(inv.route_partials);
+            auto unpackMul4Gen = [](std::uint64_t h, float w) __attribute__((always_inline)) -> f32x4 {
+                const std::uint32_t lo_u = static_cast<std::uint32_t>(h);
+                const std::uint32_t hi_u = static_cast<std::uint32_t>(h >> 32);
+                __half2 hlo, hhi;
+                std::memcpy(&hlo, &lo_u, sizeof(hlo));
+                std::memcpy(&hhi, &hi_u, sizeof(hhi));
+                const float2 flo = __half22float2(hlo);
+                const float2 fhi = __half22float2(hhi);
+                return f32x4{
+                    device_fp32_contract::multiply(flo.x, w),
+                    device_fp32_contract::multiply(flo.y, w),
+                    device_fp32_contract::multiply(fhi.x, w),
+                    device_fp32_contract::multiply(fhi.y, w)};
+            };
 
             #pragma unroll 1
             for (int i = tid; i < vh; i += kThreads)
             {
                 f32x4 rsum = zero_v;
-                int k = 0;
-                #pragma unroll 1
-                for (; k + 1 < top_k; k += 2)
+                if (inv.route_partials_internal_fp16)
                 {
-                    const bool o0 = (smem.fold.owned[k] != 0u);
-                    const bool o1 = (smem.fold.owned[k + 1] != 0u);
-                    const f32x4 v0 = o0 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
-                    const f32x4 v1 = o1 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k + 1)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
-                    if (o0)
+                    #pragma unroll 1
+                    for (int k = 0; k < top_k; ++k)
                     {
+                        if (smem.fold.owned[k] != 0u)
+                        {
+                            const std::uint64_t h = __builtin_nontemporal_load(&rp_h4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]);
+                            const f32x4 v = unpackMul4Gen(h, smem.fold.rw[k]);
+                            rsum[0] = device_fp32_contract::add(rsum[0], v[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v[3]);
+                        }
+                    }
+                }
+                else
+                {
+                    int k = 0;
+                    #pragma unroll 1
+                    for (; k + 1 < top_k; k += 2)
+                    {
+                        const bool o0 = (smem.fold.owned[k] != 0u);
+                        const bool o1 = (smem.fold.owned[k + 1] != 0u);
+                        const f32x4 v0 = o0 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
+                        const f32x4 v1 = o1 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k + 1)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
+                        if (o0)
+                        {
+                            rsum[0] = device_fp32_contract::add(rsum[0], v0[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v0[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v0[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v0[3]);
+                        }
+                        if (o1)
+                        {
+                            rsum[0] = device_fp32_contract::add(rsum[0], v1[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v1[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v1[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v1[3]);
+                        }
+                    }
+                    if (k < top_k && smem.fold.owned[k] != 0u)
+                    {
+                        const f32x4 v0 = __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]);
                         rsum[0] = device_fp32_contract::add(rsum[0], v0[0]);
                         rsum[1] = device_fp32_contract::add(rsum[1], v0[1]);
                         rsum[2] = device_fp32_contract::add(rsum[2], v0[2]);
                         rsum[3] = device_fp32_contract::add(rsum[3], v0[3]);
                     }
-                    if (o1)
-                    {
-                        rsum[0] = device_fp32_contract::add(rsum[0], v1[0]);
-                        rsum[1] = device_fp32_contract::add(rsum[1], v1[1]);
-                        rsum[2] = device_fp32_contract::add(rsum[2], v1[2]);
-                        rsum[3] = device_fp32_contract::add(rsum[3], v1[3]);
-                    }
-                }
-                if (k < top_k && smem.fold.owned[k] != 0u)
-                {
-                    const f32x4 v0 = __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]);
-                    rsum[0] = device_fp32_contract::add(rsum[0], v0[0]);
-                    rsum[1] = device_fp32_contract::add(rsum[1], v0[1]);
-                    rsum[2] = device_fp32_contract::add(rsum[2], v0[2]);
-                    rsum[3] = device_fp32_contract::add(rsum[3], v0[3]);
                 }
                 if (rt4) __builtin_nontemporal_store(rsum, &rt4[i]);
                 const f32x4 sv = sh4[i];
@@ -5625,6 +5761,9 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
             invocation.router_weights.k != H)
             return hipErrorInvalidValue;
     }
+
+    if (invocation.route_partials_internal_fp16 && (H & 3) != 0)
+        return hipErrorInvalidValue;
 
     const ScratchLayout L = computeScratchLayout(
         invocation.row_capacity, H, R, invocation.num_experts,

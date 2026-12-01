@@ -73,6 +73,8 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         bool ffn_norm_subtract_one = false;
         ///< Internal optimization: pack hc_mixed_out as L2-cached FP16 when router_weights is FP16 and no external stage reads hc_mixed_out.
         bool hc_mixed_internal_fp16 = false;
+        ///< Internal optimization: store unweighted FP16 route_partials between Phase 8 and Phase 9 (50% less HBM traffic, FP32 weighted fold in Phase 9).
+        bool route_partials_internal_fp16 = false;
 
         // Phase 1: Optional HC attention write + HC FFN BranchRMSNorm + HC FFN injection export
         bool has_previous_write = false;
