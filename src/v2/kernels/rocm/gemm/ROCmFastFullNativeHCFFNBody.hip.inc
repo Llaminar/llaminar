@@ -2377,14 +2377,6 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
         sum = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum);
         if (lane == 0u) asLds<float>(scratch.split_gate)[bank] = sum;
     }
-    // Overlap runtime-bank validation on wave 15 (idle during H=2560 hidden quantize!) for Q8_0 and Dynamic shared.
-    if constexpr (SharedCB == 19u || SharedCB == kFastDynamicCodebook) {
-        if (wave == 15u) {
-            auto* rt = reinterpret_cast<DeviceMoELayerRuntimeView*>(LLAMINAR_FAST_FFN_FIELD(runtime));
-            fastAcquireValidatedBank(
-                asLds<FastValidatedRuntimeBank>(&scratch.bank), rt, experts, routes, true, args.ffn.original, lane);
-        }
-    }
     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     if (overlap_sh_gate && wave == 15u) {
         const float seed = (lane < 4u) ? asLds<const float>(scratch.split_gate)[lane] : 0.0f;
@@ -2533,6 +2525,14 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
                     if (lane == 0u) asGlobal(LLAMINAR_FAST_FFN_FIELD(down_partials))[0] = value;
                 }
             }
+        }
+    }
+    // Overlap runtime-bank validation on wave 15 CONCURRENTLY with Router waves 0..8 (zero workgroupJoin stall!).
+    if constexpr (SharedCB == 19u || SharedCB == kFastDynamicCodebook) {
+        if (wave == 15u) {
+            auto* rt = reinterpret_cast<DeviceMoELayerRuntimeView*>(LLAMINAR_FAST_FFN_FIELD(runtime));
+            fastAcquireValidatedBank(
+                asLds<FastValidatedRuntimeBank>(&scratch.bank), rt, experts, routes, true, args.ffn.original, lane);
         }
     }
     if constexpr (SharedCB == 19u || SharedCB == kFastDynamicCodebook) {
@@ -3769,9 +3769,6 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
         grid.sync<3>(); // Barrier 4: router logits + shared gate + bank ready
 
         // Phase 2: Packed TopK Selection + Zero-FLAT Publish + Paired Routed Gate/Up (+ concurrent Shared!).
-        if (tid == 0u)
-            shared.ffn.shared_gate_value = 1.0f / (1.0f + expf(-globalWeight<float>(LLAMINAR_FAST_FFN_FIELD(down_partials))));
-
         const unsigned shared_first_bid = gdim - shared_tiles32;
         if (defer_shared_to_p2 && bid >= shared_first_bid) {
             if constexpr (SharedCB == 19u && GateCB == 5u && !AllowExpanded) {
@@ -3933,6 +3930,8 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
                 shared.ffn.route_weights[r] = v_rt->topk_weights[r];
             }
         }
+        if (tid == 1023u)
+            shared.ffn.shared_gate_value = 1.0f / (1.0f + expf(-globalWeight<float>(LLAMINAR_FAST_FFN_FIELD(down_partials))));
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
         fastDownPhase<DownCB, SharedCB, AllowExpanded>(
