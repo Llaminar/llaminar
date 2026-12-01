@@ -139,6 +139,58 @@ namespace llaminar2
         return ServingSubmissionOutcome::Queued;
     }
 
+    ServingFinishReason ServingSession::decideRow(Row &row, const float *logits, ServingBatchEvent &event)
+    {
+        if (row.request.record_logit_digests)
+        {
+            // Byte-exact identity of the decision's inputs: any change of
+            // arithmetic by batch composition changes the digest.
+            std::uint64_t digest = 1469598103934665603ull;
+            const auto *bytes = reinterpret_cast<const unsigned char *>(logits);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_) * sizeof(float); ++i)
+                digest = (digest ^ bytes[i]) * 1099511628211ull;
+            event.logit_digests.push_back(digest);
+        }
+        int32_t token = 0;
+        bool sampled = false;
+        if (!row.forced.empty())
+        {
+            token = row.forced.front();
+            row.forced.pop_front();
+        }
+        else
+        {
+            token = static_cast<int32_t>(sampleServingDecision(row.sampler, logits,
+                                                               static_cast<std::size_t>(vocab_),
+                                                               row.request.sampling, row.cached_tokens));
+            sampled = true;
+            if (row.request.paced)
+                --row.grant;
+        }
+        row.has_logits = false;
+        if (sampled && std::find(row.request.stop_tokens.begin(), row.request.stop_tokens.end(), token) !=
+                           row.request.stop_tokens.end())
+        {
+            // Like the scalar decodeStep(), the terminal stop token is
+            // returned (and counted) so consumers can tell a model EOS
+            // from a length boundary; it is never fed back.
+            ++row.completion_tokens;
+            event.tokens.push_back(token);
+            event.completion_tokens = row.completion_tokens;
+            return ServingFinishReason::Stop;
+        }
+        row.sampler.record_token(token);
+        row.sampler_decisions.push_back(token); // Exact RNG history for suspension.
+        row.last_token = token;
+        row.needs_feed = true;
+        ++row.completion_tokens;
+        event.tokens.push_back(token);
+        event.completion_tokens = row.completion_tokens;
+        if (row.completion_tokens >= row.request.max_new_tokens || row.cached_tokens + 1 >= context_)
+            return ServingFinishReason::Length;
+        return ServingFinishReason::None;
+    }
+
     void ServingSession::cancel(std::uint64_t id) { cancellations_.push_back(id); }
 
     void ServingSession::grant(std::uint64_t id, int tokens)
@@ -505,61 +557,12 @@ namespace llaminar2
 
         // 3. Decide the next token from retained logits when allowed: a forced
         //    token wins; otherwise sample when unpaced or granted.
-        auto may_decide = [](const Row &row) {
-            return !row.forced.empty() || !row.request.paced || row.grant > 0;
-        };
+        const auto may_decide = [](const Row &row) { return mayDecide(row); };
         auto decide = [&](std::size_t r) {
             Row &row = rows_[r];
-            if (row.request.record_logit_digests)
-            {
-                // Byte-exact identity of the decision's inputs: any change of
-                // arithmetic by batch composition changes the digest.
-                std::uint64_t digest = 1469598103934665603ull;
-                const auto *bytes = reinterpret_cast<const unsigned char *>(decisionLogits(row.slot));
-                for (std::size_t i = 0; i < static_cast<std::size_t>(vocab_) * sizeof(float); ++i)
-                    digest = (digest ^ bytes[i]) * 1099511628211ull;
-                event_of(row).logit_digests.push_back(digest);
-            }
-            int32_t token = 0;
-            bool sampled = false;
-            if (!row.forced.empty())
-            {
-                token = row.forced.front();
-                row.forced.pop_front();
-            }
-            else
-            {
-                token = static_cast<int32_t>(sampleServingDecision(row.sampler, decisionLogits(row.slot),
-                                                                   static_cast<std::size_t>(vocab_),
-                                                                   row.request.sampling, row.cached_tokens));
-                sampled = true;
-                if (row.request.paced)
-                    --row.grant;
-            }
-            row.has_logits = false;
-            if (sampled && std::find(row.request.stop_tokens.begin(), row.request.stop_tokens.end(), token) !=
-                               row.request.stop_tokens.end())
-            {
-                // Like the scalar decodeStep(), the terminal stop token is
-                // returned (and counted) so consumers can tell a model EOS
-                // from a length boundary; it is never fed back.
-                ++row.completion_tokens;
-                auto &event = event_of(row);
-                event.tokens.push_back(token);
-                event.completion_tokens = row.completion_tokens;
-                finish[r] = ServingFinishReason::Stop;
-                return;
-            }
-            row.sampler.record_token(token);
-            row.sampler_decisions.push_back(token); // Exact RNG history for suspension.
-            row.last_token = token;
-            row.needs_feed = true;
-            ++row.completion_tokens;
-            auto &event = event_of(row);
-            event.tokens.push_back(token);
-            event.completion_tokens = row.completion_tokens;
-            if (row.completion_tokens >= row.request.max_new_tokens || row.cached_tokens + 1 >= context_)
-                finish[r] = ServingFinishReason::Length;
+            const auto ended = decideRow(row, decisionLogits(row.slot), event_of(row));
+            if (ended != ServingFinishReason::None)
+                finish[r] = ended;
         };
         for (std::size_t r = 0; r < rows_.size(); ++r)
             if (finish[r] == ServingFinishReason::None && rows_[r].has_logits && may_decide(rows_[r]))

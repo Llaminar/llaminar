@@ -386,6 +386,27 @@ namespace llaminar2
             return decision_logits_.data() + static_cast<std::size_t>(slot) * static_cast<std::size_t>(vocab_);
         }
 
+        /** @return Whether @p row may decide its next token now: a forced token, unpaced, or a live grant. */
+        static bool mayDecide(const Row &row) noexcept
+        {
+            return !row.forced.empty() || !row.request.paced || row.grant > 0;
+        }
+
+        /**
+         * @brief The serial decision of one row from one row of logits.
+         *
+         * The single decision contract every path uses: a forced token wins;
+         * otherwise the row's sampler draws (consuming one grant when paced).
+         * A sampled stop token is returned and counted but never fed back; any
+         * other token becomes the row's next input. Length ends the request at
+         * its output budget or one row before the context. The caller decides
+         * only when mayDecide(row) holds.
+         * @param logits Vocabulary logits of the row's current position.
+         * @param event The row's event of this step; tokens and digests append.
+         * @return Stop or Length when this decision ends the request, otherwise None.
+         */
+        ServingFinishReason decideRow(Row &row, const float *logits, ServingBatchEvent &event);
+
         IServingRowExecutor &executor_;
         const int context_;
         const int vocab_;
