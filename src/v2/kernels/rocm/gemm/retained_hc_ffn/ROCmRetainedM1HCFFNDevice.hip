@@ -105,6 +105,10 @@ PreparedMoEFFNProgram prepareRetainedM1HCFFN(DeviceId device,FullNativeHCFFNArgs
     if((hardware.isa_target!="gfx906"&&!hardware.isa_target.starts_with("gfx906:"))||
        hardware.compute_units!=NB||reinterpret_cast<std::uintptr_t>(full.prefix.hc.mixed)%16)
         throw std::invalid_argument("Retained M1 HC/FFN requires exact gfx906/60CU and aligned mixed storage");
+    // The retained QFN body evaluates plain SwiGLU; no model using this
+    // low-rank HC mixer declares an operand limit.
+    if(full.suffix.ffn.routed_swiglu_limit>0.0f||full.suffix.ffn.shared_swiglu_limit>0.0f)
+        throw std::invalid_argument("Retained M1 HC/FFN implements no SwiGLU operand limit");
     resolvePersistentHCReadPolicy(full.prefix.hc,full.prefix.output_demand);
     const auto* function=retainedM1HCFFNKernelFunction(full.prefix.output_demand,full.prefix.selected_descriptor_demand,masks.execution,histogram);
     if(!function)throw std::invalid_argument("Retained M1 HC/FFN selected descriptor demand is invalid");
