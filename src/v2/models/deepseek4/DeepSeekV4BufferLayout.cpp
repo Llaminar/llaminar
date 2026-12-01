@@ -119,7 +119,7 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         {"dsv4_q_width", product(localHeads, g.head_dim)},
         // Split decode partials: per local head one (m, l) pair and one
         // headDim output accumulator per online-softmax chunk.
-        {"dsv4_attn_partial_width", product(localHeads, product(kDeepSeekV4SparseAttentionChunks, 2ull + g.head_dim))},
+        {"dsv4_attn_partial_width", product(localHeads, product(deepseek4::kDeepSeekV4SparseAttentionChunks, 2ull + g.head_dim))},
         {"dsv4_comp_width", 2ull * g.head_dim},
         {"dsv4_idx_q_width", product(g.index_heads, g.index_head_dim)},
         {"dsv4_idx_heads", g.index_heads},
