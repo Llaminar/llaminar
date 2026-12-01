@@ -54,5 +54,6 @@ the last commit that has them.
 | 36 | 2026-12-01 | If a request carries both TTL fields, the longer TTL applies. | Operator to the docs writer | §7.3 |
 | 37 | 2026-12-01 | "Nothing is lost" is measured against what is on develop. Models that are coming, DeepSeek-V4 first, are considered in the design now, so that they fit the pool when they arrive. | Operator to the docs writer | §6.6; plan, "Coming: DeepSeek-V4" |
 | 38 | 2026-12-01 | The CPU attention and codec kernels this PR rewrites fix their own arithmetic order, so bytes no longer depend on compiler choices. Develop's attention results change once in the last bits; against develop these kernels are judged by KLD and throughput, and byte equality is required inside the new system. No global contraction flag. | Operator to the docs writer, on a question from plan step 3.1 | §6.3; plan step 3.1b |
+| 39 | 2026-12-01 | Intended merge order: `feat/native-quantised-file-density-storage`, then `qfn-megakernels`, then `feat/deepseek-v4-flash-vision` redone on it, then this PR. This PR is rebased after each. The plan's steps do not change, only how they are worked through. | Operator to the docs writer | Plan, "Merge order and rebases". With line 23, DeepSeek-V4 has to run on the new system before this PR merges. |
 
 Points that are still open, if any, are in the design, §17.

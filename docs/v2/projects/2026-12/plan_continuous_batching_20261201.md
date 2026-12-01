@@ -352,10 +352,46 @@ gives the rules it has to meet on the new system. At that commit [source]:
   compressor state, compressed pools (one row per 4 and per 128 tokens) and an
   MXFP4 indexer pool. Only the pools grow with the context.
 
-Whichever of the two PRs merges second does the work: if #71 reaches develop
-first, DeepSeek-V4 becomes a case of §2 and a merge prerequisite here
-(decision 23); if this PR merges first, #71 lands on the new system. Owner
-and order are not set.
+This PR merges after #71 (decision 39). DeepSeek-V4 is then a case on
+develop, so it has to run on the new system before this PR merges (decision
+23), under design §6.6. It is not yet a row of §2 and has no owner. #71 is
+redone on `qfn-megakernels` first, so the facts above are re-read when that
+is done.
+
+### Merge order and rebases
+
+The operator's intended order (decision 39) is:
+
+1. `feat/native-quantised-file-density-storage` (PR #73)
+2. `qfn-megakernels` (no PR yet)
+3. `feat/deepseek-v4-flash-vision` (PR #71), redone on `qfn-megakernels`
+4. this PR
+
+This PR is rebased after each of them. The steps of §4 do not change; "works
+on develop" (decision 23) means develop as it is when this PR merges. What
+the first two bring, read from diffs against this branch at `31fe53c60` and
+`de3c12083`, with no trial rebase [source]:
+
+- **Two files are split.** `qfn-megakernels` splits
+  `DeviceGraphOrchestrator.cpp` into 19 files and `OrchestrationRunner.cpp`
+  into 7. This PR changes them by +749/−30 and +871/−230 lines, and those
+  edits are placed by hand in the new files. Until then, new serving code
+  goes into this PR's own files and edits in those two stay thin.
+- **The ring KV cache grows.** `qfn-megakernels` adds about 190 lines to
+  `CPURingKVCache.cpp`, `IKVCache.h` and the CUDA and ROCm ring caches. This
+  PR deletes the ring, so what those lines do is carried into the pool. They
+  have not been read yet; they are a ledger entry of §5 once they are.
+- **Qwen4exp sparse attention on CPU is reworked** (about 1,170 lines in
+  three files). Slice 3.5 and the Qwen4exp part of step 4 build on it and
+  wait for that rebase.
+- **`KVCacheAppendStage.cpp` and `ForwardExecutionEngine.cpp`** are rewritten
+  or cut on `qfn-megakernels` where this PR also edits them.
+- **PR #73** shares 27 changed files with this PR, among them the two large
+  files, `AttentionComputeStage.h` and the memory planning inputs. It raises
+  the prefix-cache version in `PrefixCacheFingerprint.cpp`; this PR takes
+  that version as its base and raises it again with decision 38.
+- **A size rule.** `qfn-megakernels` limits source files under `src/v2` to
+  7,000 lines. The largest file this PR adds has 1,190.
 
 ## 5. Deletion ledger
 
