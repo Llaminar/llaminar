@@ -651,6 +651,21 @@ std::shared_ptr<Qwen4ExpHCReadPhaseOwner> Qwen4ExpHyperconnectionBuilder::retain
         });
     }
 #endif
+#ifdef HAVE_ROCM
+    if(c.device.is_rocm()) {
+        // Symmetric with CUDA: retain only the named workspace planes that ROCm
+        // PersistentHCReadArgs dereferences, allowing serial-family planning to
+        // overlay unused hipBLAS/batched-FP32 pointer tables and alternative banks.
+        std::erase_if(requirements.buffers,[](const WorkspaceDescriptor& bank) {
+            const std::string_view name(bank.name);
+            return name!=GemmWorkspaceBuffers::QUANT_A && name!=GemmWorkspaceBuffers::SCALES_A_BLOCKWISE &&
+                name!=GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL &&
+                name!=GemmWorkspaceBuffers::ROCM_PERSISTENT_HC_BARRIER &&
+                name!=kGPUProjectionPrimaryQ8 && name!=kGPUProjectionResidualQ8 &&
+                name!=kGPUProjectionPrimaryQ8Scales && name!=kGPUProjectionResidualQ8Scales;
+        });
+    }
+#endif
     std::optional<Qwen4ExpFloatBinding> injection_binding;
     if(injection) {
         auto* output=dynamic_cast<TensorBase*>(injection->getParams().C);

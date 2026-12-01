@@ -279,9 +279,13 @@ public:
         std::vector<BankSeal> banks;
         for(const auto& requirement:requirements.buffers) {
             auto* pointer=workspace_->getBuffer(requirement.name);
-            const auto bytes=workspace_->getBufferSize(requirement.name);
-            check(pointer&&bytes>=requirement.size_bytes,"Persistent HC canonical workspace quote was not materialized");
-            banks.push_back({requirement.name,pointer,bytes,workspace_->retainBuffer(requirement.name,0,bytes)});
+            const auto capacity=workspace_->getBufferSize(requirement.name);
+            check(pointer&&capacity>=requirement.size_bytes,"Persistent HC canonical workspace quote was not materialized");
+            // Serial-family planning may overlay another name into the unused tail of a
+            // larger prefill buffer beyond this stage's declared live extent; retain and
+            // validate this stage's exact declared live span.
+            const auto live_bytes=requirement.size_bytes ? requirement.size_bytes : capacity;
+            banks.push_back({requirement.name,pointer,live_bytes,workspace_->retainBuffer(requirement.name,0,live_bytes)});
         }
         for(auto& root:roots_) {
             if(!requiresStorage(root.tensor)){root.pointer=nullptr;root.lease.reset();continue;}

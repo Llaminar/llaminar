@@ -1279,21 +1279,119 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue) {
         use_raw_logits = (!normalize_weights && num_experts > 256 && num_experts <= kDeviceMoEMaxExperts && top_k < kDeviceMoEMaxTopK);
         if (use_raw_logits) {
-            unsigned bad = 0u;
-            for (int expert = selector_thread; expert < num_experts && selector_thread < LogicalThreads;
-                 expert += LogicalThreads)
-            {
-                const float v = retained.maximumInput(logits, expert, selector_thread);
-                expert_probs[expert] = v;
-                const unsigned bits = __builtin_bit_cast(unsigned, v);
-                if ((bits & 0x7f800000u) == 0x7f800000u) bad = 1u;
-            }
-            if (selector_thread < LogicalThreads) {
+            // Direct wave-0 register raw-logit TopK: eliminates 512-float LDS staging,
+            // 4x L2 contention across follower CTAs, and Barrier #1 while remaining 0-ULP exact.
+            if (selector_thread < 64u) {
+                const unsigned lane0 = selector_thread;
+                const int sel_ext = (top_k + 1 < num_experts) ? (top_k + 1) : num_experts;
+                float raw_v[8];
+                unsigned bad = 0u;
+#pragma unroll
+                for (unsigned p = 0u; p < 8u; ++p) {
+                    const unsigned id = (p << 6) | lane0;
+                    if (id < static_cast<unsigned>(num_experts)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        const float v = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                            reinterpret_cast<std::uintptr_t>(logits))[id];
+#else
+                        const float v = logits[id];
+#endif
+                        raw_v[p] = v;
+                        const unsigned bits = __builtin_bit_cast(unsigned, v);
+                        if ((bits & 0x7f800000u) == 0x7f800000u) bad = 1u;
+                    } else {
+                        raw_v[p] = -INFINITY;
+                    }
+                }
                 const bool any_bad = (__ballot(bad != 0u) != 0ull);
-                if (lane == 0) shared_max[warp_id] = any_bad ? 1.0f : 0.0f;
+                bool ok = !any_bad;
+                if (__builtin_expect(ok, 1)) {
+                    unsigned k[8];
+#pragma unroll
+                    for (unsigned p = 0u; p < 8u; ++p) {
+                        const unsigned id = (p << 6) | lane0;
+                        k[p] = (id < static_cast<unsigned>(num_experts)) ? orderedRouteKey32(raw_v[p]) : 0u;
+                    }
+                    unsigned lane_top = 0u, lane_part = 0u;
+                    const auto updateLaneTop = [&]() {
+                        unsigned best_k = k[7], best_p = 7u;
+                        if (k[6] >= best_k) { best_k = k[6]; best_p = 6u; }
+                        if (k[5] >= best_k) { best_k = k[5]; best_p = 5u; }
+                        if (k[4] >= best_k) { best_k = k[4]; best_p = 4u; }
+                        if (k[3] >= best_k) { best_k = k[3]; best_p = 3u; }
+                        if (k[2] >= best_k) { best_k = k[2]; best_p = 2u; }
+                        if (k[1] >= best_k) { best_k = k[1]; best_p = 1u; }
+                        if (k[0] >= best_k) { best_k = k[0]; best_p = 0u; }
+                        lane_top = best_k;
+                        lane_part = best_p;
+                    };
+                    updateLaneTop();
+                    constexpr unsigned missing = kDeviceMoEMaxExperts;
+#pragma unroll 1
+                    for (int slot = 0; slot < sel_ext; ++slot) {
+                        const unsigned best_key = __builtin_amdgcn_readfirstlane(waveMaxU32(lane_top));
+                        unsigned winner = missing, win_lane = 0u, win_part = 0u;
+                        if (__builtin_expect(best_key != 0u, 1)) {
+                            const uint64_t mask = __ballot(lane_top == best_key);
+                            if (__builtin_expect((mask & (mask - 1ull)) == 0ull, 1)) {
+                                win_lane = static_cast<unsigned>(__ffsll(static_cast<long long>(mask)) - 1);
+                                win_part = static_cast<unsigned>(
+                                    __builtin_amdgcn_readlane(static_cast<int>(lane_part), static_cast<int>(win_lane)));
+                                winner = (win_part << 6) | win_lane;
+                            } else {
+                                for (unsigned p = 0u; p < 8u; ++p) {
+                                    const uint64_t mp = __ballot(k[p] == best_key);
+                                    if (mp != 0ull) {
+                                        win_lane = static_cast<unsigned>(__ffsll(static_cast<long long>(mp)) - 1);
+                                        win_part = p;
+                                        winner = (p << 6) | win_lane;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (lane0 == 0u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                            const float value = (winner < static_cast<unsigned>(num_experts))
+                                ? reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                                      reinterpret_cast<std::uintptr_t>(logits))[winner]
+                                : -INFINITY;
+#else
+                            const float value = (winner < static_cast<unsigned>(num_experts)) ? logits[winner] : -INFINITY;
+#endif
+                            scratch.selected_ids[slot] = static_cast<int>(winner);
+                            scratch.selected_weights[slot] = value;
+                        }
+                        if (slot + 1 < sel_ext && winner < static_cast<unsigned>(num_experts) && lane0 == win_lane) {
+                            if (win_part == 0u) k[0] = 0u;
+                            else if (win_part == 1u) k[1] = 0u;
+                            else if (win_part == 2u) k[2] = 0u;
+                            else if (win_part == 3u) k[3] = 0u;
+                            else if (win_part == 4u) k[4] = 0u;
+                            else if (win_part == 5u) k[5] = 0u;
+                            else if (win_part == 6u) k[6] = 0u;
+                            else k[7] = 0u;
+                            updateLaneTop();
+                        }
+                    }
+                    if (lane0 == 0u && top_k > 0) {
+                        const float top0 = scratch.selected_weights[0];
+                        const float last_k = scratch.selected_weights[top_k - 1];
+                        if (!(top0 - last_k < 70.0f)) ok = false;
+                        const int check_end = (top_k < num_experts) ? top_k : (top_k - 1);
+                        for (int s = 0; ok && s < check_end; ++s) {
+                            const float diff = scratch.selected_weights[s] - scratch.selected_weights[s + 1];
+                            if (diff != 0.0f && diff < 1e-5f) ok = false;
+                        }
+                    }
+                }
+                if (lane0 == 0u) shared_sum[0] = ok ? 1.0f : 0.0f;
             }
             workgroupJoin<JoinMemory>();
-            goto run_packed_selection;
+            if (__builtin_expect(shared_sum[0] != 0.0f, 1))
+                return;
+            use_raw_logits = false;
+            goto exact_softmax;
         }
     }
 exact_softmax:
@@ -1384,15 +1482,13 @@ exact_softmax:
     }
     }
 
-run_packed_selection:
     auto& selected_ids=scratch.selected_ids;
     auto& selected_weights=scratch.selected_weights;
     float fused_selected_sum=0.0f;
     if (num_experts > 256) {
         if constexpr (PackedQueue && SumAtSelection) {
-            const int sel_ext = use_raw_logits ? ((top_k + 1 < num_experts) ? (top_k + 1) : num_experts) : top_k;
-            const float sel_scale = use_raw_logits ? 1.0f : (fuse_inv_sum_into_packed ? inv_sum : 1.0f);
-            fused_selected_sum=packedQueue512(expert_probs, num_experts, sel_ext, selected_ids, selected_weights, sel_scale);
+            const float sel_scale = fuse_inv_sum_into_packed ? inv_sum : 1.0f;
+            fused_selected_sum=packedQueue512(expert_probs, num_experts, top_k, selected_ids, selected_weights, sel_scale);
         } else {
             fused_selected_sum=::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<8, SelectQueueSwaps, Transfer,SumAtSelection,PackedQueue>(
                 expert_probs, num_experts, top_k, selected_ids, selected_weights);
@@ -1400,31 +1496,6 @@ run_packed_selection:
     } else {
         fused_selected_sum=::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<4, SelectQueueSwaps, Transfer,SumAtSelection>(
             expert_probs, num_experts, top_k, selected_ids, selected_weights);
-    }
-
-    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue) {
-        if (use_raw_logits) {
-            if (selector_thread == 0u) {
-                bool ok = (shared_max[0] == 0.0f && shared_max[1] == 0.0f &&
-                           shared_max[2] == 0.0f && shared_max[3] == 0.0f);
-                if (ok && top_k > 0) {
-                    const float top0 = selected_weights[0];
-                    const float last_k = selected_weights[top_k - 1];
-                    if (!(top0 - last_k < 70.0f)) ok = false;
-                    const int check_end = (top_k < num_experts) ? top_k : (top_k - 1);
-                    for (int s = 0; ok && s < check_end; ++s) {
-                        const float diff = selected_weights[s] - selected_weights[s + 1];
-                        if (diff != 0.0f && diff < 1e-5f) ok = false;
-                    }
-                }
-                shared_sum[0] = ok ? 1.0f : 0.0f;
-            }
-            workgroupJoin<JoinMemory>();
-            if (__builtin_expect(shared_sum[0] != 0.0f, 1))
-                return;
-            use_raw_logits = false;
-            goto exact_softmax;
-        }
     }
 
     if constexpr(SumAtSelection) {
