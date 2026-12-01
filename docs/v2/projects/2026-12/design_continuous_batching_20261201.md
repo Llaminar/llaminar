@@ -1198,5 +1198,19 @@ hardware and context. No advantage over another engine is assumed.
 
 ## 17. Open decisions
 
-No design decision is open with the operator. Add new ones here as they come
-up, and move them to the decision log when they are settled.
+Add new ones here as they come up, and move them to the decision log when
+they are settled.
+
+- **What "identical bytes" is measured against (§6, §7.2).** Raised from plan
+  step 3.1. Develop sets no floating-point contraction flag for CPU kernels,
+  so GCC may fuse a multiply and an add where it likes, and the choice can
+  change with the compiler version or an unrelated edit in the same file.
+  Develop switches this off per function for kernels that must be exact
+  (`optimize("fp-contract=off", "no-associative-math")`, for example in
+  `CPUAttentionKeyQ8.h`). Recommended: identity is defined within one build.
+  Two paths that this design requires to write identical bytes do so by
+  sharing one function body or by carrying that attribute, each pinned by a
+  test. Bytes are not promised to be stable across compilers or builds; the
+  version of the numerical boundary in prefix identity (§7.1) covers stored
+  entries. No global flag change, because that would change develop's
+  results.
