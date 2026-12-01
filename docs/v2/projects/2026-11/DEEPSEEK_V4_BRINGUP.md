@@ -300,14 +300,16 @@ were on the pre-tiling binary; the tiled grouped projection and tensor-core
 attention together make the same forms about 2.4x faster, with the
 256→257 padding cost still about 3%.
 
-Full gate on `.79` with `b24abdc5d`: 3 of 4,764 failed. Two are harness
-issues (`V2_Unit_OneDNNBuildLifecycle` git-probe ownership under the root
-container; `V2_Integration_PlanningCPUScratchSingleOwner`, #73 itself).
-The third, `V2_Integration_HTTPPrefixArchiveCurrentNativeWriter`, was a
-real gap: the metadata-only archive audit pinned format 5 and now expects
-v6 (`2365f1c76`). Everything else passed, including all three lanes' new
-preflight registrations and the CUDA lane. A focused re-run on `2365f1c76`
-repeats the failed tests plus the new prefix-admission regressions.
+Full gate on `.79` with `600cc3c49` (the current head): 4,764 registered,
+1 failed — `V2_Integration_PlanningCPUScratchSingleOwner` only (the #73
+NEON defect; fails byte-identically on #73 `de3c12083`). Unit 1139/1139,
+preflight 3624/3625: CUDA-socket 272/272, host 2,848/2,849, exclusive
+336/336, ROCm-socket 4/4. Every DeepSeek-V4, vision, prefix-archive,
+indexer, dense-TP-admission and clamp registration passed, including all
+regressions added by the three merged lanes. The earlier `b24abdc5d` run
+failed 3 (the v6 audit fix and the harness oneDNN probe then; the #73
+defect always); the intermediate `132a6fe10` focused re-run left only the
+#73 defect.
 
 ### Open
 
