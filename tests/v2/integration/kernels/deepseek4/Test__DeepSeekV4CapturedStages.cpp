@@ -152,7 +152,7 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         stages.push_back(make(Stage::SparseAttention{kHeads, format, kWindow, kRatio, 0, kPoolRows,
             CompressedAccess::All, 1.0f / 16.0f, rope, pos, Float(q, BufferId::DSV4_Q), Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING), Int(pool, BufferId::DSV4_COMP_POOL), std::nullopt, Weight(sinks),
-            Float(out, BufferId::DSV4_ATTN), Qwen4ExpFloatBinding{}}));
+            Float(out, BufferId::DSV4_ATTN), std::nullopt}));
         stages.push_back(make(Stage::RawStore{format, kWindow, pos, Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING)}));
         stages.push_back(make(Stage::AdvanceSequenceFrontier{cache.get(), 0, pos}));

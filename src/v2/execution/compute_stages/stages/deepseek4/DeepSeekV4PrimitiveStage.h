@@ -139,7 +139,10 @@ public:
         std::optional<Qwen4ExpIntBinding> selected;
         Qwen4ExpImmutableWeightBinding sinks;
         Qwen4ExpFloatBinding output;
-        Qwen4ExpFloatBinding partial;             ///< Split-decode online-softmax partials [M, heads*chunks*(2+headDim)].
+        // Split-decode online-softmax partials. An unbound binding (tensor == nullptr)
+        // names no scratch: the dispatch passes nullptr and the CUDA path keeps the
+        // monolithic arithmetic (prefill and non-DSV4 callers).
+        std::optional<Qwen4ExpFloatBinding> partial; ///< [M, heads*chunks*(2+headDim)] when bound.
         std::optional<Qwen4ExpIntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
     };

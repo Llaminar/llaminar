@@ -358,7 +358,7 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                        intInput(a.positions), f(a.query), f(a.chunkKV), bytesIn(a.rawRing),
                                        a.pool ? bytesIn(*a.pool) : nullptr,
                                        a.selected ? pointer<const std::int32_t>(*a.selected, Access::Input) : nullptr,
-                                       w32(a.sinks), out(a.output), a.partial.tensor ? out(a.partial) : nullptr,
+                                       w32(a.sinks), out(a.output), a.partial ? out(*a.partial) : nullptr,
                                        1, a.tokens ? intInput(*a.tokens) : nullptr,
                                        a.imageIds}, stream);
         },
