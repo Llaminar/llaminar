@@ -31145,7 +31145,7 @@ target_link_libraries(v2_test_memory_planner llaminar2_core GTest::gtest GTest::
 target_include_directories(v2_test_memory_planner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 add_v2_test(V2_Integration_CUDAArrivalOwnerMemoryAdmission
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
-        --gtest_filter=MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionRequiresBuilderDeclaration:MoEOverlayMemoryPlanInputs.CUDAArrivalCensusRequiresBaseExecutableSlots:MoEOverlayMemoryPlanInputs.CUDAPrefixEnablementPreservesEpochOwnedArrivalBOM
+        --gtest_filter=MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionRequiresBuilderDeclaration:MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder:MoEOverlayMemoryPlanInputs.CUDAArrivalCensusRequiresBaseExecutableSlots:MoEOverlayMemoryPlanInputs.CUDAPrefixEnablementPreservesEpochOwnedArrivalBOM
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;ExpertOverlay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")

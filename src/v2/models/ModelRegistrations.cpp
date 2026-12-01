@@ -35,11 +35,13 @@ namespace llaminar2
         // =================================================================
         // DeepSeek-V4 (Sinkhorn hyper-connections + compressed sparse MQA + sqrt-softplus MoE)
         // =================================================================
+        // Routed MoE layers lower through the inherited Qwen35MoEGraph FFN
+        // builder, so CUDA admission prices the same arrival declaration.
         GraphBuilderRegistry::registerFactory("deepseek4",
                                               [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
                                               {
                                                   return std::make_shared<DeepSeekV4Graph>(cfg, std::move(mpi));
-                                              });
+                                              }, &DeviceMoEArrivalForwardDeclaration::declare);
         SchemaFactoryRegistry::registerFactory("deepseek4",
                                                []()
                                                { return std::make_unique<DeepSeekV4SchemaFactory>(); });
