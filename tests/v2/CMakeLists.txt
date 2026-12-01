@@ -10053,6 +10053,16 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PromptRo
 # cleared only up to the last staged request, so an image request that failed
 # before its request-admission H2D hid the longer published map from later
 # requests. Image -> text -> image sequences must expose only the current map.
+# DeepSeek-V4 prefix archives move only live bank extents. Restoring a
+# scrambled bank set from its block and endpoint archive must reproduce
+# uninterrupted inference byte for byte at every frontier class.
+add_executable(v2_test_deepseek4_prefix_archive unit/models/deepseek4/Test__DeepSeekV4PrefixArchive.cpp)
+target_link_libraries(v2_test_deepseek4_prefix_archive PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4PrefixArchive
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_prefix_archive>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;PrefixCache;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PrefixArchive)
 add_executable(v2_test_prompt_embedding_staging unit/execution/Test__PromptEmbeddingStaging.cpp)
 target_include_directories(v2_test_prompt_embedding_staging PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(v2_test_prompt_embedding_staging PRIVATE GTest::gtest GTest::gtest_main)

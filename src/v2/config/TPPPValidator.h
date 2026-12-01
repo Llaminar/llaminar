@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include "../models/AttentionStateOwner.h"
 
 #include "OrchestrationConfig.h"
 #include "TensorParallelConfig.h"
@@ -214,23 +213,16 @@ namespace llaminar2
         /**
          * @brief Reject runtime features the DeepSeek-V4 graph does not implement yet.
          *
-         * Model-owned attention banks (AttentionStateOwner::ModelBanks: the
-         * DeepSeek-V4 raw window, compressor state and compressed/indexer
-         * pools) are neither archived nor restored by the prefix cache, so a
-         * prefix hit would resume over another request's state. MTP/DSpark
-         * and dense TP/PP have no DeepSeek-V4 graph either. Multi-device
-         * placement uses ExpertOverlay (`--expert-tier`), which is supported.
+         * The prefix cache archives DeepSeek-V4's model-owned attention banks
+         * through DeepSeekV4AuxiliaryState and is supported. MTP/DSpark and
+         * dense TP/PP have no DeepSeek-V4 graph. Multi-device placement uses
+         * ExpertOverlay (`--expert-tier`), which is supported.
          */
         static void validateDeepSeekV4Capabilities(
             const OrchestrationConfig &config,
             const IModelContext &model,
             TPPPValidationResult &result)
         {
-            if (attentionStateOwnerOf(model.architecture()) == AttentionStateOwner::ModelBanks &&
-                config.prefix_cache.enabled &&
-                config.prefix_cache.storage_mode != PrefixCacheStorageMode::Disabled)
-                result.addError("DeepSeek V4: prefix cache unimplemented (model-owned attention banks are "
-                                "not archived); pass --no-prefix-cache");
             if (model.architecture() != "deepseek4")
                 return;
             if (config.mtp.enabled)

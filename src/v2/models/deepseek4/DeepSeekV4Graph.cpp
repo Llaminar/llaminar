@@ -25,6 +25,7 @@
  * so the next layer cannot reuse the chunk scratch they read.
  */
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -97,6 +98,7 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
         // until a request admits image rows.
         if (bank)
             std::memset(bank->map->raw_mutable_data(), 0, bank->map->size_bytes());
+        attachAuxiliaryState(cache, nullptr);
         return;
     }
     (void)ExplicitGPUStream(publicationStream);
@@ -118,6 +120,62 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
         kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), publicationStream);
         TransferEngine::publishDeviceWrite(bank, device, publicationStream);
     }
+    // Append-only pools need no zeroing (frontiers hide unwritten rows), but
+    // prefix restore writes them, so they must exist before attachment.
+    for (const BufferId role : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
+        if (auto *pool = buffers_.layer_buffers.get(role)) TransferEngine::allocateDeviceStorage(pool, device);
+    attachAuxiliaryState(cache, publicationStream);
+}
+
+void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStream) const
+{
+    const auto &m = *config_.deepseek_v4;
+    const auto layout = deepSeekV4StateLayout(m, 1, config_.max_seq_len);
+    const auto root = [&](BufferId role) -> TensorBase * {
+        auto *tensor = buffers_.layer_buffers.get(role);
+        if (!tensor)
+            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
+        return tensor;
+    };
+    using Owner = DeepSeekV4AuxiliaryState;
+    const auto bank = [&](BufferId role, std::size_t wordsOrElements) {
+        return Owner::Bank{root(role), role, wordsOrElements * sizeof(std::int32_t)};
+    };
+    deepseek4::DeepSeekV4ArchiveGeometry geometry;
+    geometry.window = layout.window;
+    geometry.contextTokens = config_.max_seq_len;
+    geometry.kvEntryBytes = static_cast<std::size_t>(layout.kv.entryBytes());
+    geometry.indexerEntryBytes = static_cast<std::size_t>(layout.indexer.entryBytes());
+    std::vector<Owner::Layer> layers;
+    for (int il = 0; il < m.layers(); ++il)
+    {
+        const int ratio = m.layer(il).ratio;
+        deepseek4::DeepSeekV4LayerArchive archive{ratio, 0, 0};
+        Owner::Layer entry;
+        entry.layer = config_.pp_layer_offset + il;
+        entry.ring = bank(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(il));
+        if (ratio != 0)
+        {
+            archive.compressorWidth = ratio == 4 ? 2 * m.headDim() : m.headDim();
+            const auto state = layout.compStateElementOffset(m, il);
+            entry.compKV = bank(BufferId::DSV4_COMP_RING_KV, state);
+            entry.compScore = bank(BufferId::DSV4_COMP_RING_SCORE, state);
+            entry.compPool = bank(BufferId::DSV4_COMP_POOL, layout.compPoolWordOffset(m, il));
+        }
+        if (ratio == 4)
+        {
+            archive.indexerWidth = 2 * m.indexerHeadDim();
+            const auto state = layout.indexerStateElementOffset(m, il);
+            entry.idxKV = bank(BufferId::DSV4_IDX_RING_KV, state);
+            entry.idxScore = bank(BufferId::DSV4_IDX_RING_SCORE, state);
+            entry.idxPool = bank(BufferId::DSV4_IDX_POOL, layout.indexerPoolWordOffset(m, il));
+        }
+        geometry.layers.push_back(archive);
+        layers.push_back(entry);
+    }
+    cache.attachAuxiliaryState(std::make_unique<Owner>(Owner::Params{
+        .cache = cache, .device = config_.default_device, .geometry = std::move(geometry),
+        .layers = std::move(layers)}), publicationStream);
 }
 
 std::optional<IGraphBuilder::PromptEmbeddingBank> DeepSeekV4Graph::promptEmbeddingBank() const

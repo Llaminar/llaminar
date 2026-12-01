@@ -391,12 +391,12 @@ namespace llaminar2
         void *deviceTerminalLogitsData();
         const void *deviceTerminalLogitsData() const;
 
-        /** @return Compact serialized main pool slice for one local FA ordinal; zero bytes returns nullptr. */
-        uint8_t *mainAuxiliaryBlockData(int local_fa);
-        const uint8_t *mainAuxiliaryBlockData(int local_fa) const;
-        /** @return Compact serialized predictor pool slice for one local FA ordinal. */
-        uint8_t *mtpAuxiliaryBlockData(int local_fa);
-        const uint8_t *mtpAuxiliaryBlockData(int local_fa) const;
+        /** @return Packed main pool rows of every archive layer; zero bytes returns nullptr. */
+        uint8_t *mainAuxiliaryBlockData();
+        const uint8_t *mainAuxiliaryBlockData() const;
+        /** @return Packed predictor pool rows of every archive layer. */
+        uint8_t *mtpAuxiliaryBlockData();
+        const uint8_t *mtpAuxiliaryBlockData() const;
         /** @return Main compact endpoint section; absent from sequence-only reads. */
         uint8_t *mainAuxiliaryEndpointData();
         const uint8_t *mainAuxiliaryEndpointData() const;
@@ -404,11 +404,11 @@ namespace llaminar2
         uint8_t *mtpAuxiliaryEndpointData();
         const uint8_t *mtpAuxiliaryEndpointData() const;
         /** @return Same compact main pool slice in device-hot storage. */
-        uint8_t *deviceMainAuxiliaryBlockData(int local_fa);
-        const uint8_t *deviceMainAuxiliaryBlockData(int local_fa) const;
+        uint8_t *deviceMainAuxiliaryBlockData();
+        const uint8_t *deviceMainAuxiliaryBlockData() const;
         /** @return Same compact predictor pool slice in device-hot storage. */
-        uint8_t *deviceMTPAuxiliaryBlockData(int local_fa);
-        const uint8_t *deviceMTPAuxiliaryBlockData(int local_fa) const;
+        uint8_t *deviceMTPAuxiliaryBlockData();
+        const uint8_t *deviceMTPAuxiliaryBlockData() const;
         /** @return Compact main endpoint section in device-hot storage. */
         uint8_t *deviceMainAuxiliaryEndpointData();
         const uint8_t *deviceMainAuxiliaryEndpointData() const;

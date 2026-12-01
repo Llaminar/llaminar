@@ -518,9 +518,9 @@ TEST_F(Test__TPPPValidator, QueryConsumerSourceStructuralAndResolvedContractsAre
     EXPECT_THROW(TPPPAssignmentMembership::resolved({}),std::invalid_argument);
 }
 /**
- * DeepSeek-V4 keeps compressor/indexer state in graph arenas the prefix cache
- * does not archive; a prefix hit would resume over another request's state.
- * Default prefix caching, MTP and dense TP must fail at admission.
+ * DeepSeek-V4 archives its model-owned attention banks through the prefix
+ * cache, so the production prefix default is admitted. MTP and dense TP still
+ * have no DeepSeek-V4 graph and must fail at admission.
  */
 TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
 {
@@ -529,10 +529,7 @@ TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
     config_.pp_degree = 1;
     config_.mtp.enabled = false;
     config_.prefix_cache.enabled = true; // production default
-    auto result = TPPPValidator::validate(config_, model_);
-    ASSERT_FALSE(result.valid);
-    ASSERT_EQ(result.errors.size(), 1u);
-    EXPECT_NE(result.errors[0].find("--no-prefix-cache"), std::string::npos);
+    EXPECT_TRUE(TPPPValidator::validate(config_, model_).valid);
 
     config_.prefix_cache.enabled = false;
     EXPECT_TRUE(TPPPValidator::validate(config_, model_).valid);
@@ -540,6 +537,10 @@ TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
     config_.mtp.enabled = true;
     EXPECT_FALSE(TPPPValidator::validate(config_, model_).valid);
     config_.mtp.enabled = false;
+
+    config_.tp_degree = 2;
+    EXPECT_FALSE(TPPPValidator::validate(config_, model_).valid);
+    config_.tp_degree = 1;
 
     // Other architectures keep their prefix-cache default.
     model_.architecture_ = "qwen2";

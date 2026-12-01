@@ -796,6 +796,14 @@ namespace llaminar2
             return gdn_state_arena_.bytes();
         }
 
+        /** @copydoc IKVCache::importModelStateFrontier */
+        bool importModelStateFrontier(int seq_idx, int tokens, void *stream) override
+        {
+            if (layer_map_.kvLayerCount() != 0 || layer_map_.gdnLayerCount() != 0)
+                return false;
+            return Base::importSequenceOnlyState(seq_idx, tokens, stream);
+        }
+
         HybridPrefixStateMetadata hybridPrefixStateMetadata() const override
         {
             return buildHybridPrefixStateMetadata();

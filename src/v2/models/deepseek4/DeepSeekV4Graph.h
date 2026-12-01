@@ -50,6 +50,16 @@ public:
      */
     void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
 
+private:
+    /**
+     * @brief Attach the prefix-archive owner of this graph's attention banks to its canonical cache.
+     * @param cache Frontier-only cache of model_state layers.
+     * @param publicationStream Exact stream that materialized the banks; null for CPU.
+     */
+    void attachAuxiliaryState(IKVCache &cache, void *publicationStream) const;
+
+public:
+
     /** @brief DeepSeek-V4 compressed sparse attention block (one participant). */
     ComputeGraph buildAttentionGraph(
         const LayerWeights &layer,

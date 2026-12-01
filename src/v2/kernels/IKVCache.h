@@ -685,6 +685,29 @@ namespace llaminar2
         }
 
         /**
+         * @brief Publish a restored prefix frontier for a cache of model-state layers only.
+         *
+         * Attention layers advance their frontier when their blocks import and
+         * GDN layers when their recurrent image imports. A cache whose every
+         * layer is model-owned has neither, so a prefix restore publishes the
+         * immutable archive frontier here after the model banks import. CPU
+         * frontiers are orchestrator positions; GPU frontiers are device rows
+         * written on @p stream without a host read.
+         *
+         * @param seq_idx Restored request slot.
+         * @param tokens Authenticated restored prefix length.
+         * @param stream Exact ordered restore stream (null on CPU).
+         * @return False when this cache owns attention or GDN payload, or rejects the frontier.
+         */
+        virtual bool importModelStateFrontier(int seq_idx, int tokens, void *stream)
+        {
+            (void)seq_idx;
+            (void)tokens;
+            (void)stream;
+            return false;
+        }
+
+        /**
          * @brief Capture one sequence's canonical metadata into device memory.
          *
          * Implementations enqueue device-to-device work on @p stream. They

@@ -36,11 +36,17 @@ namespace llaminar2
     struct PrefixAuxiliaryPayloadLayout
     {
         std::optional<CacheAuxiliaryStateKind> kind;
-        size_t bytes_per_attention_layer = 0; ///< Only pool rows completed in this logical block.
+        /**
+         * @brief Pool rows completed in this logical block, packed for every archive layer.
+         * @details Layers appear in prefixAuxiliaryArchiveLayer() order; each
+         * contributes the owner's blockArchiveBytes() for its own range, which
+         * may differ between layers (DeepSeek-V4 ratios) or be uniform (QFN).
+         */
+        size_t block_bytes = 0;
         size_t endpoint_bytes = 0; ///< Compact tails/histories at the immutable prefix frontier.
         bool includes_endpoint = false; ///< Endpoint sections are absent from earlier row-block reads.
         /** @return Checked block extent; zero is valid for PLE-only or incomplete pools. */
-        [[nodiscard]] size_t blockBytes(int attention_layers) const;
+        [[nodiscard]] size_t blockBytes() const;
         /** @return Exact endpoint read extent, independent of rollback capacity. */
         [[nodiscard]] size_t endpointBytes() const { return includes_endpoint ? endpoint_bytes : 0; }
         bool operator==(const PrefixAuxiliaryPayloadLayout &) const = default;
@@ -55,6 +61,7 @@ namespace llaminar2
         int total_layers = 0;
         int fa_layers = 0;
         int gdn_layers = 0;
+        int model_state_layers = 0; ///< Hybrid layers whose state is owned by the model auxiliary extension.
         int local_kv_heads = 0;
         int kv_head_start = 0;
         int head_dim = 0;
@@ -193,6 +200,17 @@ namespace llaminar2
      * namespace and must never be passed to a hybrid cache as model indices.
      */
     int prefixFALayerForIndex(const IKVCache &kv_cache, int fa_index);
+
+    /**
+     * @brief Count the layers whose model auxiliary state archives per-block pool rows.
+     * @details Attention layers and model-state layers, in global order. A
+     * QFN cache has only attention layers; a DeepSeek-V4 cache has only
+     * model-state layers. GDN layers own complete recurrent images instead.
+     */
+    int prefixAuxiliaryArchiveLayerCount(const IKVCache &kv_cache);
+
+    /** @return Global model layer of an auxiliary archive ordinal, or -1 when out of range. */
+    int prefixAuxiliaryArchiveLayer(const IKVCache &kv_cache, int ordinal);
 
     /** @return Global first attention layer, or the first layer for a GDN-only shard. */
     int firstRestorablePrefixLayer(const IKVCache &kv_cache);

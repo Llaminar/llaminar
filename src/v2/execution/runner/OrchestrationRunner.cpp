@@ -3734,6 +3734,10 @@ namespace llaminar2
         // Multimodal rows belong to exactly this request, even when it fails.
         auto prompt_rows = std::move(next_prompt_embedding_rows_);
         next_prompt_embedding_rows_.reset();
+        // Prefix keys authenticate token ids only. Image sentinel ids are the
+        // same for every image, so a multimodal prompt can neither reuse nor
+        // publish prefix state until keys bind the image rows themselves.
+        const bool multimodal_prompt = prompt_rows != nullptr;
         if (!initialization_lifecycle_.readyForInference())
         {
             setError("Runner not initialized");
@@ -3992,10 +3996,14 @@ namespace llaminar2
             active_mtp.enabled &&
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
-        const bool prefix_cache_enabled =
+        const bool prefix_cache_configured =
             (plan_prefix.enabled || config_prefix.enabled) &&
             plan_prefix.storage_mode != PrefixCacheStorageMode::Disabled &&
             config_prefix.storage_mode != PrefixCacheStorageMode::Disabled;
+        const bool prefix_cache_enabled = prefix_cache_configured && !multimodal_prompt;
+        if (prefix_cache_configured && multimodal_prompt)
+            PerfStatsCollector::addCounter("prefix_cache", "multimodal_prompt_bypasses", 1.0, "lookup",
+                runner_->primaryDeviceId().toString(), {{"reason", "token_keys_do_not_bind_image_rows"}});
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
             active_mtp.require_terminal_hidden_for_full_hit;

@@ -546,6 +546,17 @@ namespace llaminar2
                 desc.include_device_state);
         }
 
+        /**
+         * @copydoc IKVCache::importModelStateFrontier
+         * @details CPU model-state frontiers are the orchestrator's positions,
+         * which the restore publishes itself; the cache has no frontier rows.
+         */
+        bool importModelStateFrontier(int seq_idx, int tokens, void *stream) override
+        {
+            return layer_map_.kvLayerCount() == 0 && layer_map_.gdnLayerCount() == 0 && !stream &&
+                   seq_idx >= 0 && seq_idx < this->request_capacity() && tokens >= 0 && tokens <= this->max_seq_len();
+        }
+
         /** @copydoc IHybridKVCache::importHybridPrefixState */
         bool importHybridPrefixState(
             const HybridPrefixStateDescriptor &desc,
