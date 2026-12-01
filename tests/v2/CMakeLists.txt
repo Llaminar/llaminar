@@ -31057,6 +31057,7 @@ add_v2_test(V2_Unit_KVCacheMemoryEstimator
 add_executable(v2_test_activation_memory_estimator
     unit/planning/Test__ActivationMemoryEstimator.cpp
     unit/planning/Test__DeepSeekV4Admission.cpp
+    unit/models/deepseek4/Test__DeepSeekV4TensorParallelGeometry.cpp
     unit/planning/Test__CPUGraphArenaDeclarations.cpp
     unit/planning/Test__MoEProjectionArenaGeometry.cpp)
 target_link_libraries(v2_test_activation_memory_estimator llaminar2_core GTest::gtest GTest::gtest_main)
@@ -31079,6 +31080,16 @@ add_v2_test(V2_Integration_DeepSeekV4ArenaAdmission
     COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>
         --gtest_filter=DeepSeekV4Admission.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Memory;PhysicalMemoryAuthority;Regression"
+    MPI_PROCS 1
+    NO_MODELS
+)
+# DeepSeek-V4 dense TP geometry layer (not wired into the graph yet): group-
+# aligned partition for every width up to the wo_a group count, exact original
+# tensor intervals and the participant arena BOM for N = 1..4.
+add_v2_test(V2_Integration_DeepSeekV4TensorParallelGeometry
+    COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>
+        --gtest_filter=DeepSeekV4TensorParallelGeometry.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;TP;Memory;PhysicalMemoryAuthority"
     MPI_PROCS 1
     NO_MODELS
 )
@@ -34774,7 +34785,8 @@ endif()
 # DeepSeek-V4 compact persistent KV (registered beside V2_Unit_DeepSeekV4CPUKernels).
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_DeepSeekV4CompactKVContracts
-    V2_Integration_DeepSeekV4ArenaAdmission)
+    V2_Integration_DeepSeekV4ArenaAdmission
+    V2_Integration_DeepSeekV4TensorParallelGeometry)
 if(HAVE_CUDA)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CompactKV)
 endif()

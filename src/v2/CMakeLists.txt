@@ -2008,6 +2008,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4PromptImages.cpp
     models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
     models/deepseek4/DeepSeekV4BufferLayout.cpp
+    models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
     models/deepseek4/DeepSeekV4Graph.cpp
     models/deepseek4/DeepSeekV4AuxiliaryState.cpp
     kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp

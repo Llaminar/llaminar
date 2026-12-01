@@ -89,11 +89,16 @@ void requireGeometry(const DeepSeekV4MemoryGeometry &g, int rows, int contextTok
 /**
  * @brief The one formula table: every custom dimension of every declaration.
  * @details "seq_len" is the admitted row count and is resolved by the caller.
+ * @p localHeads / @p localGroups size the participant-local query/attention
+ * scratch and wo_a output; a single participant passes every head and group.
  */
 std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSeekV4MemoryGeometry &g, int rows,
-                                                                    int contextTokens)
+                                                                    int contextTokens, std::uint32_t localHeads,
+                                                                    std::uint32_t localGroups)
 {
     requireGeometry(g, rows, contextTokens);
+    if (!localHeads || localHeads > g.heads || !localGroups || localGroups > g.o_groups)
+        throw std::invalid_argument("DeepSeek-V4 participant must own a positive subset of the query heads and groups");
     const std::size_t context = static_cast<std::size_t>(contextTokens);
     const std::size_t csa_pool = ceilDivSize(context, 4), hca_pool = ceilDivSize(context, 128);
     const std::size_t kv_words = static_cast<std::size_t>(g.kvFormat().entryWords());
@@ -108,7 +113,9 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         {"dsv4_hc_square", std::size_t{g.hc} * g.hc},
         {"dsv4_mix_width", (2ull + g.hc) * g.hc},
         {"dsv4_q_rank", g.q_rank},
-        {"dsv4_q_width", product(g.heads, g.head_dim)},
+        // Only the per-head query/attention scratch and the wo_a output are
+        // participant-local; every bank and the indexer are replicated.
+        {"dsv4_q_width", product(localHeads, g.head_dim)},
         {"dsv4_comp_width", 2ull * g.head_dim},
         {"dsv4_idx_q_width", product(g.index_heads, g.index_head_dim)},
         {"dsv4_idx_heads", g.index_heads},
@@ -116,7 +123,7 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         {"dsv4_idx_topk", g.index_topk},
         {"dsv4_idx_score_rows", static_cast<std::size_t>(deepSeekV4IndexerScoreRows(rows, contextTokens))},
         {"dsv4_csa_pool_rows", csa_pool},
-        {"dsv4_oa_width", product(g.o_groups, g.o_rank)},
+        {"dsv4_oa_width", product(localGroups, g.o_rank)},
         {"dsv4_experts", g.experts},
         {"dsv4_experts_used", g.experts_used},
         {"dsv4_raw_ring_words", product(product(product(g.layers, per_seq), g.window), kv_words)},
@@ -224,7 +231,13 @@ DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::fromConfig(const DeepSeekV4Co
 
 std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, int rows, int contextTokens)
 {
-    const auto formulas = deepSeekV4Formulas(g, rows, contextTokens);
+    return deepSeekV4ParticipantArenaExtensionBytes(g, g.heads, g.o_groups, rows, contextTokens);
+}
+
+std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, std::uint32_t localHeads,
+                                                     std::uint32_t localGroups, int rows, int contextTokens)
+{
+    const auto formulas = deepSeekV4Formulas(g, rows, contextTokens, localHeads, localGroups);
     const auto dimension = [&](const std::string &name) -> std::size_t {
         if (name == "seq_len") return static_cast<std::size_t>(rows);
         if (name == "d_model") return g.hidden;
@@ -248,7 +261,7 @@ std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, int
 std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int contextTokens)
 {
     std::size_t bytes = 0;
-    for (const auto &[key, value] : deepSeekV4Formulas(g, 1, contextTokens))
+    for (const auto &[key, value] : deepSeekV4Formulas(g, 1, contextTokens, g.heads, g.o_groups))
         if (key == "dsv4_comp_pool_words" || key == "dsv4_idx_pool_words") bytes = sum(bytes, product(value, 4));
     return bytes;
 }
@@ -289,7 +302,8 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema)
 void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &g,
                                    int rows, int contextTokens)
 {
-    for (const auto &[key, value] : deepSeekV4Formulas(g, rows, contextTokens)) resolver.custom_formulas[key] = value;
+    for (const auto &[key, value] : deepSeekV4Formulas(g, rows, contextTokens, g.heads, g.o_groups))
+        resolver.custom_formulas[key] = value;
     for (const auto &entry : declarations)
     {
         const auto [found, inserted] = resolver.buffer_name_to_id.emplace(entry.spec.name, entry.id);

@@ -79,6 +79,22 @@ int deepSeekV4IndexerScoreRows(int rows, int contextTokens);
  */
 std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &geometry, int rows, int contextTokens);
 
+/**
+ * @brief Arena extension bytes of one dense tensor-parallel attention participant.
+ * @param localHeads Query heads whose query/attention scratch the participant owns.
+ * @param localGroups wo_a groups whose output the participant owns.
+ * @param rows Admitted flattened activation rows.
+ * @param contextTokens Admitted per-request context.
+ * @return The same declaration inventory as deepSeekV4ArenaExtensionBytes()
+ *         (which is this function with every head and group): only DSV4_Q,
+ *         DSV4_ATTN and DSV4_OA are participant-local; banks, indexer and
+ *         trunk are replicated. Used by DeepSeekV4TensorParallelGeometry; the
+ *         graph and admission do not consume a partial participant yet.
+ * @throws std::invalid_argument When the participant owns no head/group or more than the model.
+ */
+std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeometry &geometry, std::uint32_t localHeads,
+                                                     std::uint32_t localGroups, int rows, int contextTokens);
+
 /** @brief Bytes of the context-proportional packed pools alone (diagnostic BOM line). */
 std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &geometry, int contextTokens);
 
