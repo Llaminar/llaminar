@@ -115,13 +115,8 @@ Rules for every step:
 
 | Step | Delivers | Owner | State |
 |---|---|---|---|
-<<<<<<< HEAD
 | 0 | These documents | Docs writer | Done |
-| 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Done at `8306177b5`, except the defaults named in §1 [reported] |
-=======
-| 0 | These documents | Reviewer | Done |
 | 1 | The decided flag surface on case 1 | Serving implementer (Mac) | Flags landed at `8306177b5`; open: the defaults named in §1 and the pool consumer of `--prefix-cache-terminal-state` (moved to step 2) [reported] |
->>>>>>> 5ee219d9c (fix(serving): refuse a zero RAM budget and keep retained prefixes within the pool)
 | 2 | The pool correct on a real model, case 1 complete | Serving implementer (Mac) | Open |
 | 3 | Every CPU codec on the pool; case 2 moves to it | Kernel and codec implementer (PCAI) | 3.1 in progress [reported] |
 | 4 | MTP, hybrid, MoE and Qwen4exp state on the new system (CPU) | Unassigned | Open |
