@@ -168,7 +168,7 @@ A request has one of three outcomes when it arrives:
    The two reasons are reported differently.
 
 **Admission is first in, first out.** Requests take slots in arrival order.
-Cache hits, size and retention class never reorder the queue. The request at
+Cache hits, size and TTLs never reorder the queue. The request at
 the head of the queue waits for as long as it cannot start; no later request
 overtakes it. A free slot alone does not mean the head request can start: it
 also needs the pages of its first step and a valid completion plan.
@@ -539,57 +539,84 @@ Whether pages written during decode may back a later request's prefix is open.
 
 ### 7.3 What the client can ask for
 
-Clients express retention only through the standard fields of an API that
-Llaminar serves. For Chat Completions these are `prompt_cache_key` and
-`prompt_cache_retention`. No header, extension or private endpoint is added.
+Clients express retention only through standard fields of the OpenAI Chat
+Completions API, which Llaminar serves. No header, extension or private
+endpoint is added.
 
-- `prompt_cache_key` is a namespace for retention and accounting. It never
-  makes incompatible content shareable and never crosses a trust domain.
-- `prompt_cache_retention` selects a class. A class is a minimum lifetime,
-  measured from the start of the request that wrote or last used the entry. It
-  is not a pin: it adds no capacity, and running requests always come first.
-- A recognised field with an unsupported value fails the request with
-  `invalid_request_error`. It is never mapped to another class.
-- An operator cap on the accepted class, where a request above the cap is
-  refused and not demoted, exists in the code. Whether it stays is open.
+A client can give a cached prefix a TTL. A TTL is a priority that lasts that
+long. It is not an expiry.
+
+- Time never removes a cached prefix. A prefix leaves a tier only when the
+  tier is full (§7.4).
+- While its TTL runs, a prefix outranks prefixes with a shorter TTL or none,
+  so it stays in the faster tier longer. An agent session that waits on a long
+  tool call finds its cache still hot, and one-shot requests give way first.
+- Every use renews the TTL (§7.5). It is measured in wall-clock time from the
+  start of the request that wrote or last used the prefix.
+- When a TTL runs out unused, the prefix stays cached and ranks like one
+  without a TTL.
+- A TTL is not a lock. It adds no capacity, and running requests always come
+  first.
+
+| Field | Value | TTL |
+|---|---|---|
+| `prompt_cache_options.ttl` | `30m` | 30 minutes |
+| `prompt_cache_options.ttl` | `12h` | 12 hours |
+| `prompt_cache_retention` | `24h` | 24 hours |
+| `prompt_cache_retention` | `in_memory` | none |
+| neither field | | none |
+
+- `prompt_cache_options.ttl` is the main field. `prompt_cache_retention` is
+  the older one, which OpenAI marks as deprecated; clients still send it.
+- OpenAI's own endpoint accepts `12h` at request level only on its Responses
+  API. Llaminar accepts it here.
+- If a request carries both fields, the longer TTL applies.
+- Any other value of these fields fails the request with
+  `invalid_request_error`. It is never mapped to another TTL.
+- `prompt_cache_key` names a group of requests, typically one session, for
+  accounting. It never blocks reuse: requests in the same trust domain share
+  identical prefixes whatever their keys. It never makes incompatible content
+  shareable and never crosses a trust domain.
+- Not read: `prompt_cache_breakpoint` and `prompt_cache_options.mode`, which
+  say where a cache point ends and are later work, and Anthropic-style
+  `cache_control` markers, which are not part of the OpenAI API.
+- An operator cap on what a client may ask for, where a request above the cap
+  is refused, exists in the code. Whether it stays is open.
 - The engine reports reuse in `usage.prompt_tokens_details.cached_tokens`.
 - Writing a prefix without sampling (a prewarm) is offered only through an API
   that defines it. Chat Completions does not. A prewarm is an ordinary request
   with no priority.
 
-The classes, their lifetimes and the class of a request that sends no value
-are code-owned. Their exact map is open.
-
 ### 7.4 What leaves a tier first
 
 Within one tier, idle pages are ranked. Pressure takes the lowest-ranked first.
 
-1. A class that has not expired ranks above an expired one, and a longer
-   class above a shorter one.
+1. A prefix whose TTL is running ranks above one whose TTL has run out or
+   that has none, and a longer TTL above a shorter one.
 2. Then value decides: recency, frequency, likelihood of reuse, compute saved,
    size, and the measured cost of restoring. An unknown cost is reported as
    unknown, not assumed.
 3. Then the more recent use ranks above the older one, as a stable tie-break.
 
-- A page referenced by several entries has the highest unexpired class among
-  them and moves once.
+- A page referenced by several entries has the longest running TTL among them
+  and moves once.
 - A prefix leaves tail first: its leading pages stay in the faster tier.
 - Movement follows §4.4.
 - The KV of running requests and of suspended requests is never a candidate.
 
 Example with `--prefix-cache-storage tiered`. Units are tokens; GPU pool 1.1M,
-RAM 2M, disk 50M; the classes 1h > 30m > none are illustrative. Each prefix is
-idle once its request has finished.
+RAM 2M, disk 50M. Each prefix is idle once its request has finished, and all
+TTLs are still running.
 
 | Arrival | Needs on GPU | Moves | GPU | RAM | Disk |
 |---|---|---|---|---|---|
 | A, 30m | 1.0M | none | A 1.0 | — | — |
-| B, 1h | 1.0M | A tail 0.9 → RAM | A 0.1, B 1.0 | A 0.9 | — |
+| B, 12h | 1.0M | A tail 0.9 → RAM | A 0.1, B 1.0 | A 0.9 | — |
 | C, 30m | 1.0M | A head 0.1, then B tail 0.9 → RAM | B 0.1, C 1.0 | A 1.0, B 0.9 | — |
 | D, none | 1.0M | C → RAM; RAM is over by 0.9, so A tail 0.9 → disk | B 0.1, D 1.0 | A 0.1, B 0.9, C 1.0 | A 0.9 |
 
-B outlasts C on the GPU although it is older, because its class is longer. A
-and C have the same class, so value decides, and A was used less recently.
+B outlasts C on the GPU although it is older, because its TTL is longer. A
+and C have the same TTL, so value decides, and A was used less recently.
 Only 0.9 of A moves to disk because that is the RAM deficit.
 
 ### 7.5 What counts as use
@@ -597,7 +624,7 @@ Only 0.9 of A moves to disk because that is the RAM deficit.
 An entry is "used" when a request successfully attaches it, not when it is
 looked up. The use is bound to the exact content and copy, applied in order,
 and applied before the next eviction decision. A hit that copies nothing still
-refreshes the entry. Duplicate reports are harmless and a late report cannot
+refreshes the entry and renews its TTL (§7.3). Duplicate reports are harmless and a late report cannot
 refresh a different entry under the same key. Until a use is recorded, the
 entry is held against eviction; afterwards ordinary ranking applies. Nothing
 is pinned permanently.
@@ -963,7 +990,7 @@ tests change in the same commit as the code.
 | `--prefix-cache-block-size` | tokens | 64 | Kept; its meaning on the pool is open |
 | `--prefix-cache-terminal-state` | `off`, `auto`, `always` | `auto` | Kept; `auto` and `always` do the same today (open) |
 | `--prefix-cache-moe-policy` | `disabled`, `placement-fingerprint`, `invalidate-on-rebalance` | `placement-fingerprint` | Unchanged |
-| `--paged-kv-retention-ceiling` | a retention class | none | Open: keep, rename or drop |
+| `--paged-kv-retention-ceiling` | a limit on client TTLs | none | Open: keep, rename or drop |
 
 Removed, with their YAML keys and without aliases: `--paged-kv-pool-mode`,
 `--paged-kv-pool-cap-mb`, `--paged-kv-pool-cap-bytes`, `--paged-kv-host-tier`,
@@ -1032,7 +1059,7 @@ The old path of a case is deleted in the change that closes it (§16).
 | Continuation | Full state through suspend and restore, same-request restore against new-request attach, corrections exactly once, repeated moves without repeated output |
 | Tier order | Every route of §4.3 end to end, not its halves separately; reader → overwrite → reader edges with the edge removed as a negative control; cancelled and failed I/O; use ordering under forced eviction |
 | Disk | Directory and quota, rounding and replacement peaks, full or missing disk, partial and corrupt writes, restart, files of other owners |
-| Retention | The example in §7.4 through the real authority, expiry and refresh, shared pages under mixed classes, tail-first hits, unsupported values, keys across trust domains |
+| Retention | The example in §7.4 through the real authority; TTLs that run out and are renewed, by a hit in memory and by a restore; both TTL fields; shared pages under mixed TTLs; tail-first hits; unsupported values; different keys sharing a prefix inside a trust domain and never across |
 | Capture | Both vendors; large-to-small replay; exact grids and traffic; no recapture, no readback, no host copy of state |
 | Responses | Oversized event behind a slow reader, blocked last write after the producer exits, refill of R, rejected parses, a client that stops reading, non-streaming caps |
 | Topology | Incompatible but locally valid proposals; failure before and after commit; empty and expert-only participants; one, odd and larger counts; unequal widths; more than two stages; CPU and GPU together |
@@ -1069,40 +1096,34 @@ hardware and context. No advantage over another engine is assumed.
 
 For the operator:
 
-1. **Retention classes (§7.3).** Three points.
-   - The code has three classes, and a request that sends no value ranks
-     above an explicit `in_memory`. Recommended: one class for both.
-   - In the code a prefix is reused only between requests with the same
-     `prompt_cache_key`; requests without a key reuse each other's.
-     Recommended: the key never blocks reuse inside a trust domain.
-   - The code counts lifetimes in cache operations, not in time.
-     Recommended: wall-clock time, so that `24h` means 24 hours.
-2. **`--paged-kv-retention-ceiling` (§13).** Keep, rename or drop. If kept, it
-   should sit with the other `--prefix-cache-*` flags and take class names,
-   not ranks.
-3. **`--serving-response-leases` (§3).** Recommended: optional, default S + Q.
-4. **`--prefix-cache-terminal-state` (§13).** Recommended: on and off, or give
-   `auto` a meaning.
-5. **Page, chunk and block size (§5.1).** Recommended:
-   `--prefix-cache-block-size` is the granularity at which a hit can end and
-   equals the prefill chunk; the page size is a code-owned default that
-   divides it and gets a flag only if measurement calls for one.
-6. **`--batch-size` and `--mtp-max-request-batch`.** With every front end on
-   the session, S is the number of concurrent requests. Recommended: both go
-   at cutover.
-7. **RAM default on small hosts (§4.2).** The 4096 MB default now bounds the
-   CPU pool. Recommended: an authored value is exact or refused; a default
-   that does not fit becomes what can be admitted, reported at startup; and
-   startup refuses, naming the flag, when one full-context request cannot fit.
-8. **Serving boundary on GPU (§10.1).** The old plan records an adoption on
-   2026-11-19, but no primary record is in the tree and `AGENTS.md` is
-   unchanged. It needs the operator's confirmation and its text.
-9. **Decode-written pages as a prefix (§7.2).** Reusing the KV a request wrote
-   while generating gives multi-turn conversations a hit on the previous
-   answer. It is exact only if decode and prefill produce the same bytes at
-   that boundary. Recommended: allow it per case once that is proved.
+- **Client TTL cap (§7.3, §13).** `--paged-kv-retention-ceiling`: keep,
+  rename or drop. If kept, it should sit with the other `--prefix-cache-*`
+  flags and take a TTL, not a rank.
+- **Response leases (§3).** `--serving-response-leases`. Recommended:
+  optional, default S + Q.
+- **Terminal state (§13).** `--prefix-cache-terminal-state`. Recommended: on
+  and off, or give `auto` a meaning.
+- **Page, chunk and block size (§5.1).** Recommended:
+  `--prefix-cache-block-size` is the granularity at which a hit can end and
+  equals the prefill chunk; the page size is a code-owned default that
+  divides it and gets a flag only if measurement calls for one.
+- **Batch flags.** `--batch-size` and `--mtp-max-request-batch`. With every
+  front end on the session, S is the number of concurrent requests.
+  Recommended: both go at cutover.
+- **RAM default on small hosts (§4.2).** The 4096 MB default now bounds the
+  CPU pool. Recommended: an authored value is exact or refused; a default
+  that does not fit becomes what can be admitted, reported at startup; and
+  startup refuses, naming the flag, when one full-context request cannot fit.
+- **Serving boundary on GPU (§10.1).** The old plan records an adoption on
+  2026-11-19, but no primary record is in the tree and `AGENTS.md` is
+  unchanged. It needs the operator's confirmation and its text.
+- **Decode-written pages as a prefix (§7.2).** Reusing the KV a request wrote
+  while generating gives multi-turn conversations a hit on the previous
+  answer. It is exact only if decode and prefill produce the same bytes at
+  that boundary. Recommended: allow it per case once that is proved.
 
 Resolved by the writer while writing, to be confirmed:
 
+- If a request carries both TTL fields, the longer TTL applies (§7.3).
 - Formats of models that are not in this tree are not specified here. They
   come with their model, under §6.2.

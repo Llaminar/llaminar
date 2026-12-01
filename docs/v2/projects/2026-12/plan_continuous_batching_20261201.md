@@ -153,12 +153,18 @@ explicitly, and one device-free test covers the interim refusal.
    64-bit serials. The table source states that serials are 64-bit and no
    compatibility shim remains. [source] The rest is not checked.
 3. **Prefix index (design §7.1–7.5).** One index with block ancestry, reuse
-   between requests including a request still running, class and namespace
-   from the request, `cached_tokens` in the response. At the pin the HTTP lane
-   builds the session request without `prompt_cache_key` and
-   `prompt_cache_retention` (`ServingBatchDriver.h:595`), so the client's
-   intent never reaches the session, and no code reports `cached_tokens`.
-   [source]
+   between requests including a request still running, TTLs from the request,
+   `cached_tokens` in the response. At the pin [source]:
+   - the HTTP lane builds the session request without the cache fields
+     (`ServingBatchDriver.h:595`), so no client TTL reaches the session;
+   - nothing reads `prompt_cache_options`;
+   - retention is three ranked classes on a clock that counts cache
+     operations, so `24h` is 86,400 operations (`RetentionOwner.cpp`);
+   - a TTL is renewed only by a restore from disk
+     (`PooledKVPrefixFlow.cpp:1134`), not by a hit on a prefix in memory;
+   - a prefix is reused only between requests with the same
+     `prompt_cache_key` (`PooledServingSlotOwner.cpp`);
+   - no code reports `cached_tokens`.
 4. **Disk store (design §7.6).** §6 items D1–D5, one subdirectory per
    compatible combination that is shared under a lock, entries that survive a
    restart, and no disk I/O on the inference thread.
@@ -235,7 +241,7 @@ selected.
 - **5.1** Device-owned pool, tables and grants; paged append and attention for
   `fp32`, `fp16`, `q8_1`, `tq4` and `tq`; captured serving with output
   windows; the serving boundary written into `AGENTS.md`, the architecture
-  instruction and the source sanitizers (design §17 item 8).
+  instruction and the source sanitizers (design §17, serving boundary on GPU).
 - **5.2** Tiers under a GPU: GPU memory → RAM → disk through
   `TransferEngine`, and suspension.
 - **5.3** Hybrid, MTP and MoE on GPU.

@@ -17,7 +17,7 @@ the last commit that has them.
 | # | Date | Decision | Recorded in | Design |
 |---|---|---|---|---|
 | 1 | 2026-11-05 | For GPU serving, document a narrow host boundary: typed admission, cancel and window-grant ingress, and one result per bounded output window. The rules in `AGENTS.md` stay unchanged and runtime work waits for formal adoption. | Review record §7.1 | §10.1 |
-| 2 | 2026-11-19 | The boundary of line 1 is recorded as adopted. | Previous plan §2. No primary record is in the tree, and `AGENTS.md` is unchanged. | §10.1, open item 8 |
+| 2 | 2026-11-19 | The boundary of line 1 is recorded as adopted. | Previous plan §2. No primary record is in the tree, and `AGENTS.md` is unchanged. | §10.1; open in §17 |
 | 3 | 2026-11-25 | Direction: one KV page pool shared by running requests and idle prefixes; the largest pool memory admission allows; RAM and disk tiers; one budget on unified memory; retain and restore before recompute; suspension of running requests in the main path; admission by a completion plan instead of a full-context reservation per request. Approved as a direction, not as an implemented capability. | Previous design, header and §1; previous plan §2 | §1, §4, §8.6, §9 |
 | 4 | 2026-11-26 | Clients express retention only through standard request fields. A class is a minimum lifetime, not a pin. Within a tier an unexpired class outranks value. Demotion is tail first and moves only the deficit. | Previous design §8.4 | §7.3, §7.4 |
 | 5 | 2026-11-26 | Admission is strict first in, first out. Demotion happens only under real pressure. Page size and prefill chunk size are typed and configurable, with defaults from measurement. Complexity is not a reason to reject a design. | `pooled_slab_redesign_20261129.md` at `b10bf9693`, header | §3, §4.4, §5.1. Replaces the lookahead, aging and bypass of the previous design §13.1. |
@@ -42,5 +42,6 @@ the last commit that has them.
 | 24 | 2026-12-01 | The VRAM and RAM budgets apply to each participant, as on develop. The disk budget applies once, to the whole server. | Operator to the reviewer | §4.2 |
 | 25 | 2026-12-01 | A frame holds the attention layers that one participant owns, for one role. | Operator to the reviewer | §5.1. Makes line 6 precise. |
 | 26 | 2026-12-01 | The disk store keeps one subdirectory per combination of model, codec, page geometry and participant share, creates it itself, and shares it under a lock between servers that run the same combination. | Operator to the reviewer | §7.6 |
+| 27 | 2026-12-01 | Client TTLs. A TTL is a priority that lasts that long, not an expiry: time never removes a cached prefix, a longer TTL ranks hotter, every use renews it, and it runs in wall-clock time. It is read from `prompt_cache_options.ttl` (`30m`, `12h`) and from `prompt_cache_retention` (`24h`; `in_memory` counts as none). `prompt_cache_key` groups requests for accounting and never blocks reuse inside a trust domain. `cache_control` markers are not accepted, and `prompt_cache_breakpoint` is later work. | Operator to the reviewer | §7.3–7.5. Makes line 4 precise. |
 
 Points the operator has not decided are in the design, §17.
