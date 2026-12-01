@@ -318,6 +318,18 @@ namespace llaminar2::test
         class ScriptedRows final : public IServingRowExecutor
         {
         public:
+            PooledAdmission pooledAdmission(int, std::string &reason) override
+            {
+                reason.clear();
+                return PooledAdmission::Admit;
+            }
+            void pooledBindPeak(int, int) override {}
+            std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+                const std::vector<std::vector<int>> &) override
+            {
+                return everyRow(slots.size());
+            }
+            bool servingStepRefusedBeforeSubmission() const override { return false; }
             static constexpr int kVocab = 8;
             bool fail_forward = false;
             bool fail_reset = false;

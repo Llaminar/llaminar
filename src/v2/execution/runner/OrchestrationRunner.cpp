@@ -26965,7 +26965,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 const std::vector<std::vector<int>> &rows) override
             {
                 if (pooled_) return pooled_->planStep(slots, rows);
-                return IServingRowExecutor::pooledStepPlan(slots, rows);
+                return everyRow(slots.size());
             }
             bool servingStepRefusedBeforeSubmission() const override
             {

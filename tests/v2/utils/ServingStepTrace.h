@@ -619,6 +619,18 @@ namespace llaminar2::test
     class ServingStepTraceReplayer final : public IServingRowExecutor, public IServingTraceRecorder
     {
     public:
+        PooledAdmission pooledAdmission(int, std::string &reason) override
+        {
+            reason.clear();
+            return PooledAdmission::Admit;
+        }
+        void pooledBindPeak(int, int) override {}
+        std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+            const std::vector<std::vector<int>> &) override
+        {
+            return everyRow(slots.size());
+        }
+        bool servingStepRefusedBeforeSubmission() const override { return false; }
         explicit ServingStepTraceReplayer(const ServingStepTrace &trace) : trace_(trace) {}
 
         bool forwardServingRows(const std::vector<int> &slots, const std::vector<std::vector<int>> &rows) override

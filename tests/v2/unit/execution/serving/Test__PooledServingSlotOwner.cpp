@@ -943,6 +943,18 @@ namespace
 class PooledScriptedRows final : public IServingRowExecutor
 {
 public:
+    PooledAdmission pooledAdmission(int, std::string &reason) override
+    {
+        reason.clear();
+        return PooledAdmission::Admit;
+    }
+    void pooledBindPeak(int, int) override {}
+    std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+        const std::vector<std::vector<int>> &) override
+    {
+        return everyRow(slots.size());
+    }
+    bool servingStepRefusedBeforeSubmission() const override { return false; }
     static constexpr int kVocab = 8;
     int pooled_admit_calls = 0;
     int pooled_demote_calls = 0;
@@ -1204,6 +1216,12 @@ namespace
 class PooledPlanScriptedRows final : public IServingRowExecutor
 {
 public:
+    void pooledBindPeak(int, int) override {}
+    std::vector<std::size_t> pooledStepPlan(const std::vector<int> &slots,
+        const std::vector<std::vector<int>> &) override
+    {
+        return everyRow(slots.size());
+    }
     static constexpr int kVocab = 8;
     int wait_peak_above = 1 << 30;      ///< Admission waits for peaks above this.
     std::vector<std::uint64_t> admitted; ///< Request ids in pooled admission order.
