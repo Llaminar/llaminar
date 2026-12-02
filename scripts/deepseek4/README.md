@@ -31,6 +31,51 @@ divides by zero in its KV-cache rotation setup when they are equal.
 `vision_n_layers` must be at least 3 because the converter maps `aligner.w{bid}`
 only for `bid < vision_n_layers`.
 
+## Tiny DSpark draft and CPU oracle
+
+DSpark weights are part of Vision-Exp's `mtp.0..2` checkpoint namespace.
+Generate the tiny pair from the same directory with llama.cpp revision
+[`94be107ac2f2069d8751950487fa7c117242111f`](https://github.com/ggml-org/llama.cpp/tree/94be107ac2f2069d8751950487fa7c117242111f):
+
+```bash
+python scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref <hf-dir> --out <tiny-hf>
+python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --no-nextn --outfile target.gguf
+python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --dspark \
+    --target-model-dir <tiny-hf> --outfile draft.gguf
+python -m python.reference.deepseek4_dspark --main target.gguf --draft draft.gguf \
+    --out trace.json --tokens 11 23 42 97
+```
+
+The `--dspark` generator option preserves the text and vision tensor draws.
+The converter writes `general.architecture=dflash`, `dflash.block_count=3`,
+`dflash.block_size=5`, `dflash.target_layers=[4,5,6]` (one-based boundaries
+of zero-based target outputs `[3,4,5]`), and `tokenizer.ggml.mask_token_id=128799`.
+The pinned V4 exporter does not write `dflash.sample_from_anchor` or
+`dflash.has_confidence_head`: anchor sampling is the V4 runtime default and
+`conf_proj.weight` carries the confidence projection. The rank is 64 from
+`markov_w1.weight`, not a GGUF key. The draft uses the target embeddings and
+output weights; neither is written to the draft.
+
+The oracle emits versioned JSON with the greedy and seeded streams, draft and
+verifier rows, accept/consume counts, and raw confidence scores. `--dump` also
+exports intermediate arrays; vary `--tokens` to exercise the 16-row window
+before and after wrap. It recomputes from committed history for independence,
+not as an engine execution path. It checks exact serial **tokens**, not bitwise
+model logits from two different Torch GEMM shapes.
+
+**Later economy work.** In vLLM
+[`683e390ccc35`](https://github.com/vllm-project/vllm/tree/683e390ccc35d53b5b6f96f8ed7fd6bb394e4fe4),
+`vllm/v1/spec_decode/dynamic/utils.py` reads inclusive `(start, end, K)` ranges,
+rejects overlap, carries the previous K into gaps and the final K through the
+admitted tail, and caps K at the configured maximum. Thus `[[1,2,5],[3,4,3],[5,8,2]]`
+uses K=2 above 8; an explicit K=0 range is needed to turn drafting off. In that
+revision the GPU model runner passes K to `DFlashSpeculator.propose` (inherited
+by DSpark); positive K retains the configured-width proposal forward, while
+K=0 skips that query pass and still publishes context KV. The model runner
+limits published proposals to K. Recheck these semantics for the pinned
+integration revision before selecting Llaminar's own M2 policy; this fixture
+always proposes and verifies five rows and does not implement a schedule.
+
 ## Oracle dump
 
 ```bash

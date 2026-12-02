@@ -102,8 +102,9 @@ class DeepSeekV4Config:
     vocab_size: int
 
     @staticmethod
-    def from_metadata(md: Dict[str, object]) -> "DeepSeekV4Config":
-        a = "deepseek4."
+    def from_metadata(md: Dict[str, object], *, architecture: str = "deepseek4") -> "DeepSeekV4Config":
+        """Read V4 backbone geometry from a target or V4 DSpark GGUF."""
+        a = architecture + "."
         n_layer = int(md[a + "block_count"])
         return DeepSeekV4Config(
             n_layer=n_layer,
@@ -335,21 +336,30 @@ class DeepSeekV4Reference:
             comp = indexer_qat(comp) if prefix == "indexer_compressor" else kv_qat(comp, c.rope_dim)
         return comp
 
+    def attention_queries(self, x: torch.Tensor, il: int, pos: torch.Tensor,
+                          inv_freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project normalized, rotated query heads and the indexer's low-rank query input."""
+        c, p = self.cfg, f"blk.{il}."
+        qr = rms(x @ self._t(p + "attn_q_a.weight").T, c.norm_eps, self._t(p + "attn_q_a_norm.weight"))
+        q = (qr @ self._t(p + "attn_q_b.weight").T).view(x.shape[0], c.n_head, c.head_dim)
+        return apply_rope_tail(rms(q, c.norm_eps), pos[:, None], inv_freq, c.rope_dim), qr
+
+    def attention_latent(self, x: torch.Tensor, il: int, pos: torch.Tensor,
+                         inv_freq: torch.Tensor) -> torch.Tensor:
+        """Project the shared key/value latent at the supplied logical positions."""
+        c, p = self.cfg, f"blk.{il}."
+        kv = rms(x @ self._t(p + "attn_kv.weight").T, c.norm_eps, self._t(p + "attn_kv_a_norm.weight"))
+        kv = apply_rope_tail(kv, pos, inv_freq, c.rope_dim)
+        return kv_qat(kv, c.rope_dim) if self.qat else kv
+
     def attention(self, x: torch.Tensor, tokens: torch.Tensor, il: int, cap: Callable[[str, torch.Tensor], None]) -> torch.Tensor:
         c = self.cfg
-        S = x.shape[0]
-        H, hd, rd = c.n_head, c.head_dim, c.rope_dim
+        S, rd = x.shape[0], c.rope_dim
         p = f"blk.{il}."
         inv_freq = self._layer_rope(il)
         pos = torch.arange(S)
-        qr = rms(x @ self._t(p + "attn_q_a.weight").T, c.norm_eps, self._t(p + "attn_q_a_norm.weight"))
-        q = (qr @ self._t(p + "attn_q_b.weight").T).view(S, H, hd)
-        q = rms(q, c.norm_eps)
-        q = apply_rope_tail(q, pos[:, None], inv_freq, rd)
-        kv = rms(x @ self._t(p + "attn_kv.weight").T, c.norm_eps, self._t(p + "attn_kv_a_norm.weight"))
-        kv = apply_rope_tail(kv, pos, inv_freq, rd)
-        if self.qat:
-            kv = kv_qat(kv, rd)
+        q, qr = self.attention_queries(x, il, pos, inv_freq)
+        kv = self.attention_latent(x, il, pos, inv_freq)
         cap("q", q.reshape(S, -1))
         cap("kv", kv)
 
@@ -387,14 +397,22 @@ class DeepSeekV4Reference:
             keys = torch.cat([kv, comp], 0)
             vis = torch.cat([raw_vis, comp_vis], 1)
 
-        logits = torch.einsum("shd,td->sht", q, keys) * hd ** -0.5
-        logits = logits.masked_fill(~vis[:, None, :], float("-inf"))
+        return self.attention_output(q, keys, il, pos, inv_freq, cap, visibility=vis)
+
+    def attention_output(self, q: torch.Tensor, keys: torch.Tensor, il: int, pos: torch.Tensor,
+                         inv_freq: torch.Tensor, cap: Callable[[str, torch.Tensor], None], *,
+                         visibility: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Evaluate sink-normalized attention and the grouped output projection."""
+        c, p, S = self.cfg, f"blk.{il}.", q.shape[0]
+        logits = torch.einsum("shd,td->sht", q, keys) * c.head_dim ** -0.5
+        if visibility is not None:
+            logits = logits.masked_fill(~visibility[:, None, :], float("-inf"))
         sink = self._t(p + "attn_sinks.weight")  # [H]
         m = torch.maximum(logits.amax(-1), sink[None, :])
         e = torch.exp(logits - m[..., None])
         den = e.sum(-1) + torch.exp(sink[None, :] - m)
         o = torch.einsum("sht,td->shd", e / den[..., None], keys)
-        o = apply_rope_tail(o, pos[:, None], inv_freq, rd, inverse=True)
+        o = apply_rope_tail(o, pos[:, None], inv_freq, c.rope_dim, inverse=True)
         cap("attn_core", o.reshape(S, -1))
 
         G, R = c.o_groups, c.o_lora_rank
@@ -438,6 +456,38 @@ class DeepSeekV4Reference:
         cap("moe_shared", sh)
         return y + sh
 
+    def block(self, h: torch.Tensor, tokens: torch.Tensor, il: int, cap: Callable[[str, torch.Tensor], None],
+              attention: Callable[[torch.Tensor], torch.Tensor]) -> torch.Tensor:
+        """Run V4 HC attention and MoE with caller-supplied attention visibility and history."""
+        c, p = self.cfg, f"blk.{il}."
+        S = h.shape[0]
+        pre, post, comb = self.hc_mix(h, self._t(p + "hc_attn_fn.weight"), self._t(p + "hc_attn_scale.weight"), self._t(p + "hc_attn_base.weight"))
+        a = torch.einsum("sj,sjd->sd", pre, h)
+        cap("hc_attn_pre", a)
+        a = rms(a, c.norm_eps, self._t(p + "attn_norm.weight"))
+        cap("attn_norm", a)
+        a = attention(a)
+        cap("attn_out", a)
+        h = self.hc_post(a, h, post, comb)
+        cap("hc_attn_post", h.reshape(S, -1))
+        pre, post, comb = self.hc_mix(h, self._t(p + "hc_ffn_fn.weight"), self._t(p + "hc_ffn_scale.weight"), self._t(p + "hc_ffn_base.weight"))
+        f = torch.einsum("sj,sjd->sd", pre, h)
+        cap("hc_ffn_pre", f)
+        f = rms(f, c.norm_eps, self._t(p + "ffn_norm.weight"))
+        cap("ffn_norm", f)
+        f = self.moe(f, tokens, il, cap)
+        cap("ffn_out", f)
+        h = self.hc_post(f, h, post, comb)
+        cap("layer_out", h.reshape(S, -1))
+        return h
+
+    def head_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        """Collapse the HC stream; the confidence head reads this before RMS norm."""
+        c = self.cfg
+        mixes = rms(h.flatten(1), c.norm_eps) @ self._t("output_hc_fn.weight").T
+        pre = torch.sigmoid(mixes * self._t("output_hc_scale.weight") + self._t("output_hc_base.weight")) + c.hc_eps
+        return torch.einsum("sj,sjd->sd", pre, h)
+
     def forward(self, tokens: Sequence[int], capture: Optional[Callable[[str, torch.Tensor], None]] = None,
                 image_rows: Optional[torch.Tensor] = None, sentinel_table: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Run the full causal sequence; returns logits for every position [S, vocab].
@@ -448,7 +498,6 @@ class DeepSeekV4Reference:
         """
         c = self.cfg
         tokens = torch.as_tensor(list(tokens), dtype=torch.long)
-        S = tokens.numel()
 
         def cap_fn(il: int):
             def f(name: str, t: torch.Tensor) -> None:
@@ -464,31 +513,8 @@ class DeepSeekV4Reference:
         cap_fn(-1)("embedding", x)
         for il in range(c.n_layer):
             cap = cap_fn(il)
-            p = f"blk.{il}."
-            res = h
-            pre, post, comb = self.hc_mix(h, self._t(p + "hc_attn_fn.weight"), self._t(p + "hc_attn_scale.weight"), self._t(p + "hc_attn_base.weight"))
-            a = torch.einsum("sj,sjd->sd", pre, h)
-            cap("hc_attn_pre", a)
-            a = rms(a, c.norm_eps, self._t(p + "attn_norm.weight"))
-            cap("attn_norm", a)
-            a = self.attention(a, tokens, il, cap)
-            cap("attn_out", a)
-            h = self.hc_post(a, res, post, comb)
-            cap("hc_attn_post", h.reshape(S, -1))
-            res = h
-            pre, post, comb = self.hc_mix(h, self._t(p + "hc_ffn_fn.weight"), self._t(p + "hc_ffn_scale.weight"), self._t(p + "hc_ffn_base.weight"))
-            f = torch.einsum("sj,sjd->sd", pre, h)
-            cap("hc_ffn_pre", f)
-            f = rms(f, c.norm_eps, self._t(p + "ffn_norm.weight"))
-            cap("ffn_norm", f)
-            f = self.moe(f, tokens, il, cap)
-            cap("ffn_out", f)
-            h = self.hc_post(f, res, post, comb)
-            cap("layer_out", h.reshape(S, -1))
-        flat = h.reshape(S, -1)
-        mixes = rms(flat, c.norm_eps) @ self._t("output_hc_fn.weight").T
-        pre = torch.sigmoid(mixes * self._t("output_hc_scale.weight") + self._t("output_hc_base.weight")) + c.hc_eps
-        y = torch.einsum("sj,sjd->sd", pre, h)
+            h = self.block(h, tokens, il, cap, lambda a: self.attention(a, tokens, il, cap))
+        y = self.head_hidden(h)
         cap_fn(-1)("hc_head", y)
         y = rms(y, c.norm_eps, self._t("output_norm.weight"))
         cap_fn(-1)("final_norm", y)
