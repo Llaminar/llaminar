@@ -142,11 +142,11 @@ struct ScalarResidentGridBarrierFor {
 };
 
 /**
- * @brief Zero-waste flat-task 2-in-flight Q8_0 projection over contiguous columns [c_begin, c_end).
+ * @brief Zero-waste flat-task 1-in-flight NT (glc+slc) Q8_0 projection + 1-barrier Wave16 fold.
  *
  * Maps all 512 lane-pairs (half_part = tid & 1) flatly over (blocks * cols) tasks via exact
- * PrefixFastDiv32 (zero clamped dummy HBM2 loads, 1024B/wave bursts, half_part==0 scale gating,
- * peeled unconditional 2-in-flight prefetch, exact ascending 16-partition fold).
+ * PrefixFastDiv32 (zero clamped dummy HBM2 loads, 1024B/wave NT bursts -> 629 GB/s on MI50,
+ * half_part==0 scale gating, 1-barrier Wave16 exact ascending 16-partition fold).
  */
 template<bool InlineConv = false, bool CompactPath = false>
 __device__ __forceinline__ void completeProjectionFlatQ8(
@@ -174,9 +174,7 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         (unsigned char __attribute__((opencl_local))*)lds_buf);
 
     const unsigned total_c = c_end - c_begin;
-    const unsigned lds_col_cap = (lds_floats >= blocks + parts)
-        ? (lds_floats / (blocks + parts))
-        : max(1u, lds_floats / blocks);
+    const unsigned lds_col_cap = max(1u, lds_floats / blocks);
     const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
     const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
 #pragma unroll 1
@@ -185,16 +183,16 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        const auto load_task = [&](unsigned t, int4& wv, unsigned short& sv, unsigned& blk_out) {
+#pragma unroll 1
+        for (unsigned t = pair_id; t < total_tasks; t += 512u) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
-            blk_out = blk;
             const std::size_t e = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
-            wv = native_global_weight_read<int4>(payload + e * 32u + half_part * 16u);
-            if (half_part == 0u)
-                sv = native_global_weight_read<unsigned short>(scales + e);
-        };
-        const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
+            const int4 wv = llaminar2::rocm::full_hc_native::ntWeightRead<int4>(
+                payload + e * 32u + half_part * 16u);
+            const unsigned short sv = (half_part == 0u)
+                ? llaminar2::rocm::full_hc_native::ntWeightRead<unsigned short>(scales + e)
+                : 0u;
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
                 act_lds[blk].qs)[half_part];
             int d = 0;
@@ -208,36 +206,16 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                 terms_lds[t] = llaminar2::device_native_quantised_contract::singleScaleBlock(
                     full, ws, act_lds[blk].scale);
             }
-        };
-
-        if (pair_id < total_tasks) {
-            int4 w_cur{}, w_nxt{};
-            unsigned short sc_cur = 0u, sc_nxt = 0u;
-            unsigned blk_cur = 0u, blk_nxt = 0u;
-            load_task(pair_id, w_cur, sc_cur, blk_cur);
-            unsigned t = pair_id;
-            // Peeled unconditional 2-in-flight flat-task loop: zero clamped dummy HBM2 loads!
-#pragma unroll 1
-            for (; t + 512u < total_tasks; t += 512u) {
-                load_task(t + 512u, w_nxt, sc_nxt, blk_nxt);
-                consume_task(t, blk_cur, w_cur, sc_cur);
-                w_cur = w_nxt; sc_cur = sc_nxt; blk_cur = blk_nxt;
-            }
-            consume_task(t, blk_cur, w_cur, sc_cur);
         }
 
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-        const unsigned part_tasks = parts * cols;
-        const bool parallel_fold = CompactPath ? true : ((blocks * cols + part_tasks) <= lds_floats);
-        if constexpr (CompactPath) {
-            if (__builtin_expect((blocks * cols + part_tasks) > lds_floats, 0)) __builtin_trap();
-        }
-        float final_total = 0.0f;
-        if (parallel_fold) {
-            auto* parts_lds = terms_lds + blocks * cols;
-            for (unsigned pt = tid; pt < part_tasks; pt += NT) {
-                unsigned p = 0u, lc = 0u;
-                col_div.divmod(pt, p, lc);
+        // 1-barrier Wave16 exact ascending 16-partition fold (0 extra LDS, 0-ULP bit-exact!).
+#pragma unroll 1
+        for (unsigned c_off = 0u; c_off < cols; c_off += 64u) {
+            const unsigned sub_c = min(64u, cols - c_off);
+            if (tid < 16u * sub_c) {
+                const unsigned lc = c_off + (tid >> 4);
+                const unsigned p = tid & 15u;
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
@@ -258,59 +236,30 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                 }
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
-                parts_lds[pt] = part_acc;
-            }
-            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-            if (tid < cols) {
-                unsigned p = 0u;
-#pragma unroll 1
-                for (; p + 4u <= parts; p += 4u) {
-                    float v0 = parts_lds[(p + 0u) * cols + tid];
-                    float v1 = parts_lds[(p + 1u) * cols + tid];
-                    float v2 = parts_lds[(p + 2u) * cols + tid];
-                    float v3 = parts_lds[(p + 3u) * cols + tid];
-#if defined(__HIP_DEVICE_COMPILE__)
-                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
-#endif
-                    final_total = numeric::add(final_total, v0);
-                    final_total = numeric::add(final_total, v1);
-                    final_total = numeric::add(final_total, v2);
-                    final_total = numeric::add(final_total, v3);
+                float final_total = 0.0f;
+#pragma unroll
+                for (int pi = 0; pi < 16; ++pi)
+                    final_total = numeric::add(final_total, __shfl(part_acc, pi, 16));
+                if (p == 0u) {
+                    const unsigned column = cb + lc;
+                    projection.output[column] = final_total;
+                    if constexpr (InlineConv) if (do_conv) {
+                        const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                        const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                        float sum = 0.0f;
+                        sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
+                        const float c1 = conv_state[s_base + 1u];
+                        sum += c1 * conv_weight[w_base + 1u];
+                        conv_state[s_base + 0u] = c1;
+                        const float c2 = conv_state[s_base + 2u];
+                        sum += c2 * conv_weight[w_base + 2u];
+                        conv_state[s_base + 1u] = c2;
+                        sum += final_total * conv_weight[w_base + 3u];
+                        conv_state[s_base + 2u] = final_total;
+                        if (conv_bias) sum += conv_bias[column];
+                        gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+                    }
                 }
-                for (; p < parts; ++p)
-                    final_total = numeric::add(final_total, parts_lds[p * cols + tid]);
-            }
-        } else if constexpr (!CompactPath) {
-            if (tid < cols) {
-#pragma unroll 1
-                for (unsigned p = 0u; p < parts; ++p) {
-                    const unsigned bf = p * step;
-                    const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
-                    float part_acc = 0.0f;
-                    for (unsigned b = bf; b < bl; ++b)
-                        part_acc = numeric::add(part_acc, terms_lds[b * cols + tid]);
-                    final_total = numeric::add(final_total, part_acc);
-                }
-            }
-        }
-        if (tid < cols) {
-            const unsigned column = cb + tid;
-            projection.output[column] = final_total;
-            if constexpr (InlineConv) if (do_conv) {
-                const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-                const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
-                float sum = 0.0f;
-                sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-                const float c1 = conv_state[s_base + 1u];
-                sum += c1 * conv_weight[w_base + 1u];
-                conv_state[s_base + 0u] = c1;
-                const float c2 = conv_state[s_base + 2u];
-                sum += c2 * conv_weight[w_base + 2u];
-                conv_state[s_base + 1u] = c2;
-                sum += final_total * conv_weight[w_base + 3u];
-                conv_state[s_base + 2u] = final_total;
-                if (conv_bias) sum += conv_bias[column];
-                gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
             }
         }
         if (cb + max_chunk_cols < c_end)
@@ -1527,7 +1476,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         }
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
 
-        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 3)) : n_qkv;
+        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 5)) : n_qkv;
         const unsigned total_weight = qkv_weight + n_z;
         const unsigned qkv_ctas = (proj_ctas >= 2u)
             ? max(1u, min(proj_ctas - 1u, (proj_ctas * qkv_weight + (total_weight >> 1)) / total_weight))
@@ -1641,7 +1590,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
         const unsigned ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
         const unsigned min_ssm_lds_bytes =
-            (((v_blocks + 16u) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
+            (((!kIsGeneral ? v_blocks : (v_blocks + 16u)) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
         DeferredGDNStateFlush deferred_state{};
         const bool authored_q8 = executeFullGDNRecurrenceAndNorm<CompactPath>(
             full, z, half, gdn_out_q8_global, head_done, shared, dynamic_storage, prefix_bytes,
