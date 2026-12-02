@@ -814,6 +814,243 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
 __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentionArgs a)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    const int r = static_cast<int>(blockIdx.x) / groups;
+    const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
+    const int live = liveRows(a.extent);
+    if (r >= live) return;
+    const int dim = a.format.headDim;
+    const int nope = dim - a.rope.ropeDim;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int g = lane / 4, t = lane % 4;
+    const int start = contiguousStart(a.positions, r);
+    const int pos = start + r;
+    const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
+    const int slice0 = warp * kAttentionSliceDims;
+    const bool sliceActive = slice0 < dim; // warp-uniform
+    const int activeWarps = (dim + kAttentionSliceDims - 1) / kAttentionSliceDims;
+
+    __shared__ __align__(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
+    __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
+    __shared__ __align__(16) float probs[kAttentionHeadTile][kAttentionScoreStride];
+    __shared__ float rowScale[kAttentionHeadTile];
+
+    // Query A fragments of this warp's slice, split once into exact BF16 terms.
+    constexpr int kSteps = kAttentionSliceDims / 16;
+    std::uint32_t qf[kSteps][kAttentionSplitTerms][4];
+#pragma unroll
+    for (int ks = 0; ks < kSteps; ++ks)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int h = h0 + g + 8 * (i & 1);
+            const int d = slice0 + ks * 16 + 2 * t + 8 * (i >> 1);
+            float x0 = 0.0f, x1 = 0.0f;
+            if (h < a.heads && d < dim) // dim is even, so d + 1 < dim as well
+            {
+                const float *q = a.query + (static_cast<std::size_t>(r) * a.heads + h) * dim + d;
+                x0 = q[0];
+                x1 = q[1];
+            }
+            std::uint32_t terms[kAttentionSplitTerms];
+            splitBF16(x0, x1, terms);
+#pragma unroll
+            for (int k = 0; k < kAttentionSplitTerms; ++k) qf[ks][k][i] = terms[k];
+        }
+
+    // Image spans widen the raw window to the whole span (both directions).
+    const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
+    const int rawFirst = max(0, pos - max(a.window - 1, span.left));
+    const int rawCount = pos + span.right - rawFirst + 1;
+    int compCount = 0;
+    if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
+    else if (a.access == CompressedAccess::Selected) compCount = a.topK;
+    const int total = rawCount + compCount;
+
+    // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
+    const int si = static_cast<int>(threadIdx.x) / kAttentionKeyTile;
+    const int sj = static_cast<int>(threadIdx.x) % kAttentionKeyTile;
+    float m = h0 + si < a.heads ? a.sinks[h0 + si] : 0.0f;
+    float l = 1.0f;
+    float o[kAttentionSliceDims / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
+
+    for (int k0 = 0; k0 < total; k0 += kAttentionKeyTile)
+    {
+        // Key source of tile key (lane % 16): 0 none, 1 chunk FP32, 2 packed record.
+        int kind = 0;
+        const void *source = nullptr;
+        const int kt = k0 + (lane & (kAttentionKeyTile - 1));
+        if (kt < rawCount)
+        {
+            const int p = rawFirst + kt;
+            kind = p >= start ? 1 : 2;
+            source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
+                                : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
+        }
+        else if (kt < total)
+        {
+            int block = kt - rawCount;
+            if (a.access == CompressedAccess::Selected) block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
+            if (block >= 0)
+            {
+                kind = 2;
+                source = a.pool + static_cast<std::size_t>(block) * entryBytes;
+            }
+        }
+        // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
+        // P V never multiplies a stale value by a zero probability.
+        __syncwarp();
+        if (sliceActive)
+        {
+            for (int jj = 0; jj < kAttentionKeyTile; ++jj)
+            {
+                const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                    __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                const int d = slice0 + 2 * lane;
+                std::uint32_t pair = 0u;
+                if (keyKind != 0 && d < dim)
+                {
+                    float v0, v1;
+                    if (keyKind == 1)
+                    {
+                        const float *chunkKey = static_cast<const float *>(keySource);
+                        v0 = chunkKey[d];
+                        v1 = chunkKey[d + 1];
+                    }
+                    else
+                    {
+                        const auto *entry = static_cast<const std::uint8_t *>(keySource);
+                        v0 = qat::decodeKVChannel(a.format, entry, d);
+                        v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                    }
+                    pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
+                           (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
+                }
+                reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
+            }
+        }
+        __syncwarp();
+        // (2) Partial scores of this warp's slice: S_w[16 heads][16 keys].
+        float s[kAttentionKeyTile / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < kAttentionKeyTile / 8; ++nt)
+        {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[nt][i] = 0.0f;
+            if (sliceActive)
+            {
+                const auto *row = reinterpret_cast<const std::uint32_t *>(keys[warp][nt * 8 + g]);
+#pragma unroll
+                for (int ks = 0; ks < kSteps; ++ks)
+                {
+                    const std::uint32_t b0 = row[ks * 8 + t], b1 = row[ks * 8 + 4 + t];
+#pragma unroll
+                    for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(s[nt], qf[ks][k], b0, b1);
+                }
+            }
+            *reinterpret_cast<float2 *>(&partial[warp][g][nt * 8 + 2 * t]) = make_float2(s[nt][0], s[nt][1]);
+            *reinterpret_cast<float2 *>(&partial[warp][g + 8][nt * 8 + 2 * t]) = make_float2(s[nt][2], s[nt][3]);
+        }
+        __syncthreads();
+        // (3) Online softmax: one (head, key) score per thread; the 16 threads
+        // of a head are one half-warp, so XOR trees over 8, 4, 2, 1 stay inside it.
+        {
+            float sum = 0.0f;
+            for (int w = 0; w < activeWarps; ++w) sum += partial[w][si][sj];
+            const float logit = sum * a.scale;
+            const bool valid = kind != 0; // this lane's (lane % 16) is sj
+            float tileMax = valid ? logit : -FLT_MAX;
+#pragma unroll
+            for (int stride = kAttentionKeyTile / 2; stride > 0; stride /= 2)
+                tileMax = fmaxf(tileMax, DSV4_SHFL_XOR(tileMax, stride));
+            const float mNew = fmaxf(m, tileMax);
+            const float p = valid ? expf(logit - mNew) : 0.0f;
+            float rowSum = p;
+#pragma unroll
+            for (int stride = kAttentionKeyTile / 2; stride > 0; stride /= 2) rowSum += DSV4_SHFL_XOR(rowSum, stride);
+            const float correction = expf(m - mNew);
+            l = l * correction + rowSum;
+            m = mNew;
+            probs[si][sj] = p;
+            if (sj == 0) rowScale[si] = correction;
+        }
+        __syncthreads();
+        // (4) O = O * correction + P V over this warp's slice.
+        if (sliceActive)
+        {
+            const float c0 = rowScale[g], c1 = rowScale[g + 8];
+#pragma unroll
+            for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+            {
+                o[nt][0] *= c0;
+                o[nt][1] *= c0;
+                o[nt][2] *= c1;
+                o[nt][3] *= c1;
+            }
+            std::uint32_t pf[kAttentionSplitTerms][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                const float2 pv =
+                    *reinterpret_cast<const float2 *>(&probs[g + 8 * (i & 1)][2 * t + 8 * (i >> 1)]);
+                std::uint32_t terms[kAttentionSplitTerms];
+                splitBF16(pv.x, pv.y, terms);
+#pragma unroll
+                for (int k = 0; k < kAttentionSplitTerms; ++k) pf[k][i] = terms[k];
+            }
+#pragma unroll
+            for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+            {
+                const int c = nt * 8 + g;
+                const std::uint32_t b0 = static_cast<std::uint32_t>(keys[warp][2 * t][c]) |
+                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 1][c]) << 16);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(keys[warp][2 * t + 8][c]) |
+                                         (static_cast<std::uint32_t>(keys[warp][2 * t + 9][c]) << 16);
+#pragma unroll
+                for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(o[nt], pf[k], b0, b1);
+            }
+        }
+    }
+    __syncthreads();
+    if (sj == 0) rowScale[si] = l;
+    __syncthreads();
+    if (!sliceActive) return;
+    // Normalize, de-rotate the rope pairs (each thread holds both channels of
+    // a pair: columns 2t and 2t + 1 of a fragment) and store.
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
+    {
+        const int h = h0 + g + 8 * half;
+        if (h >= a.heads) continue;
+        const float denom = rowScale[g + 8 * half];
+        float *out = a.output + (static_cast<std::size_t>(r) * a.heads + h) * dim;
+#pragma unroll
+        for (int nt = 0; nt < kAttentionSliceDims / 8; ++nt)
+        {
+            const int d = slice0 + nt * 8 + 2 * t;
+            if (d >= dim) continue;
+            const float x0 = o[nt][2 * half] / denom, x1 = o[nt][2 * half + 1] / denom;
+            float2 y = make_float2(x0, x1);
+            if (d >= nope)
+            {
+                const float angle = static_cast<float>(pos) * math::ropeFrequency(a.rope, (d - nope) / 2);
+                const float c = cosf(angle), s = -sinf(angle);
+                y = make_float2(x0 * c - x1 * s, x0 * s + x1 * c);
+            }
+            *reinterpret_cast<float2 *>(out + d) = y;
+        }
+    }
+}
+
+
+__global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseAttentionArgs a)
+{
+    const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
     const int cg = static_cast<int>(blockIdx.x) / chunks;
     const int chunkIndex = static_cast<int>(blockIdx.x) % chunks;
@@ -1172,6 +1409,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     }
 }
 
+
 // --------------------------------------------------------------------------- grouped projection
 inline constexpr int kProjectionRowTile = 16;        ///< Token rows sharing one weight read.
 inline constexpr int kProjectionOutputsPerWarp = 4;  ///< Outputs one warp accumulates.
@@ -1456,14 +1694,13 @@ public:
         require(a.access == CompressedAccess::None || (a.pool && a.ratio > 0), "compressed access requires a pool");
         require(a.heads > 0 && a.format.headDim % 2 == 0, "sparseAttention head geometry");
         const std::size_t headGroups = static_cast<std::size_t>((a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile);
-        // keyChunks > 1 (production decode graphs) splits the row's keys
-        // across CTAs and merges the online-softmax partials; keyChunks == 1
-        // keeps the monolithic arithmetic exactly as validated (prefill and
-        // direct kernel users).
+        if (a.keyChunks > 1)
         {
+            require(a.partial, "sparseAttention split decode requires the admitted partial buffer");
             SparseAttentionArgs args = a;
-            sparseAttentionKernel<<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
-                                    explicitStream(stream)>>>(args);
+            args.keyChunks = kDeepSeekV4SparseAttentionChunks;
+            sparseAttentionChunkedKernel<<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
+                                            explicitStream(stream)>>>(args);
             checkLaunch("sparseAttention");
             sparseAttentionCombineKernel<<<grid(a.extent.rows * headGroups, 1), kThreads, 0,
                                           explicitStream(stream)>>>(args);
