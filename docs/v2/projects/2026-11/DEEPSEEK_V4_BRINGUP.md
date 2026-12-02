@@ -316,7 +316,7 @@ defect always); the intermediate `132a6fe10` focused re-run left only the
 
 ### Post-milestone validation (2026-12-02)
 
-- **Decode sparse attention split** (kubernetes): a decode row now launches
+- **Decode sparse attention split**: a decode row now launches
   head-groups x 4 key-chunk CTAs (16 on the 64-head model) plus one combine
   CTA per group; partial online-softmax states live in the newly admitted
   `DSV4_ATTN_PARTIAL` buffer (localHeads x chunks x (2+headDim), priced
@@ -335,9 +335,11 @@ defect always); the intermediate `132a6fe10` focused re-run left only the
 - **Vision tower validation**: ExpertOverlay C + mmproj works end to end (both
   towers admitted: `vision_device_tower` 890 MiB weights + 338 MiB workspace
   on CUDA:0, host request/load bound 1.3 GiB); image request 208 prompt /
-  96 completion ids. A server-side nsys trace was captured via `nsys attach`
-  (wrap-mode breaks the native CPU-placement guard: the collector's threads
-  pre-exist placement).
+  96 completion ids. Server-side attribution is not yet qualified. Spark's
+  Nsight Systems 2025.3.2 rejects `nsys attach`; the attempted launch wrapper
+  introduced threads before native CPU placement. Prove a profiling setup on
+  a short CUDA request, without weakening CPU placement, before spending another
+  long-context run on collection.
 - **Prefix-cache image flows — new defect #29**: image prompt (208 ids, GPU
   tower, prefix cache on): same-image re-ask is exact (cached=208,
   completion identical), a mirrored image misses (cached=0), cached replays
@@ -345,9 +347,9 @@ defect always); the intermediate `132a6fe10` focused re-run left only the
   image + answer + next question) diverges cold-vs-cached at token 9
   (24 vs 19 tokens), deterministically. Text-only controls at 141 and 261
   prompt ids: cold == cached exactly. The host-side archive test is byte
-  exact at nine frontier classes; the defect is therefore in the device
-  frontier import/publication path under image spans or the image-span chunk
-  schedule at the endpoint. Regression and root cause are tracked (#29).
+  exact at nine frontier classes. Device frontier import/publication and
+  image-span chunk scheduling are hypotheses, not established root causes.
+  Regression and root cause are tracked (#29).
 - **ROCm round 3 (josh)**: `bcfadfe90` joined setup publications before the
   static clamped expert capture; gfx906 + gfx1100 build clean (0 spills,
   production guard), 64/66 tests pass. The two failures
@@ -365,6 +367,39 @@ defect always); the intermediate `132a6fe10` focused re-run left only the
   nextn=0 + dspark_* keys removed). Reports at
   `~/repo/llaminar-cb-evidence/dsv4-dspark-scoping/`; the M0 tiny-fixture
   design note (generator extension + Python oracle + G0-G2 gates) is written.
+
+### Parallel milestone ownership (2026-12-02)
+
+| Owner | Spark | Milestone and acceptance evidence |
+|---|---|---|
+| `deepseek` | `.80` | PR #71 integration; cold-versus-cached multimodal extension regression and fix; matched decode A/B; short-request profiler proof before vision and 1M profiling. |
+| `deepseek-2` | `.79` | DSpark M0 in the `feat/deepseek-v4-dspark` lane: tiny fixture and export, oracle, and focused device-free preflight/replay. Push to the lane for integration into #71, not a separate PR. |
+| Josh | ROCm host | ROCm kernel follow-up; no Spark dependency. |
+
+Each Spark has one DeepSeek workload submitter. Serialize GPU-consuming jobs on
+that host while continuing implementation. Run builds and tests at coherent
+milestones with source-bound logs and read-only `monitor` observers for build,
+test, and exit results; do not block waiting or infer a pass from an exit marker
+alone. The integration milestone combines the accepted lane changes and reruns
+focused regressions and the canonical gates on the integrated SHA.
+
+1. On `.80`, fix the image-prefix extension and qualify split decode. Prove
+   profiler collection on a short request before rerunning long prefill; use
+   the resulting measurements to guide live-row grid work. Carry the CUDA
+   FFN-norm recheck into this qualification milestone.
+2. In parallel on `.79`, finish DSpark M0. Then implement the native drafter and
+   grouped verifier, prove byte-equivalence for greedy and seeded sampling,
+   and qualify dynamic depth, prefix lifecycle, and real-weight economy.
+3. Wire dense TP before PP and qualify on a host with multiple actual GPUs;
+   the one-GPU Sparks cannot certify that topology. Keep full ROCm model
+   execution separate from the shared clamp regressions Josh owns.
+4. Add per-sequence DeepSeek state and execution after #67, and qualify
+   multi-rank vision and the eight-image workspace. Track exact vLLM
+   deployment parity separately from functional support.
+
+All accepted work integrates into #71. Re-run the exact-head Unit, preflight
+and real-model checks after integration; the x86 PR gates and release
+qualification remain separate.
 
 ### Open
 
