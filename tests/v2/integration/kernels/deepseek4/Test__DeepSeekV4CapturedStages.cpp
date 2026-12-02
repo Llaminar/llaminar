@@ -13,6 +13,8 @@
  *  - publish packed pools, window ring and attention outputs identical to one
  *    eager whole-prompt execution (chunk invariance through the carried state);
  *  - reproduce the same bytes after a request reset (data reset, same topology).
+ * A separate image-span case compares equal chunk schedules with and without
+ * device archive import, then checks the unbroken prompt as a third control.
  */
 #include "backends/BackendManager.h"
 #include "backends/ExplicitGPUStream.h"
@@ -25,14 +27,18 @@
 #include "kernels/IKVCache.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -57,10 +63,22 @@ std::vector<float> randomVector(std::size_t n, unsigned seed, float scale = 1.0f
 
 constexpr int kCapacity = 6, kSeq = 13, kHeads = 2, kDim = 128, kRope = 64, kWindow = 4, kRatio = 4;
 constexpr int kWidth = 2 * kDim, kStates = 2 * kRatio, kPoolRows = 8;
-} // namespace
+constexpr int kContext = kRatio * kPoolRows, kPrefix = 6, kIndexerDim = 128;
+enum class PromptKind { Text, ImageSpan };
 
-TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFrontierOnce)
+/** @brief Exercise a retained bank-stage graph; restore at an image prompt's partial compressor block. */
+void verifyCapturedBankStages(PromptKind promptKind)
 {
+    const bool usesImageSpan = promptKind == PromptKind::ImageSpan;
+    const ImageSentinelIds imageIds = usesImageSpan ? ImageSentinelIds{100, 5} : ImageSentinelIds{};
+    // The span is longer than the raw window and ends before the archive cut.
+    std::vector<std::int32_t> allTokens(kSeq, 1);
+    if (usesImageSpan)
+    {
+        allTokens[1] = imageIds.base;
+        allTokens[2] = allTokens[3] = allTokens[4] = imageIds.base + 2;
+        allTokens[5] = imageIds.base + 4;
+    }
     const DeviceId device = DeviceId::cuda(0);
     auto *backend = getBackendFor(device);
     if (!backend || backend->deviceCount() <= device.ordinal) GTEST_FAIL() << "CUDA suite requires a CUDA device";
@@ -94,17 +112,20 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
             out({kCapacity, kHeads * kDim}, DeviceId::cpu()), stateKV({kStates, kWidth}, DeviceId::cpu()),
             stateScore({kStates, kWidth}, DeviceId::cpu()), ape({kRatio, kWidth}, DeviceId::cpu()),
             gain({kDim}, DeviceId::cpu()), sinks({kHeads}, DeviceId::cpu());
-        INT32Tensor pool({kPoolRows * words}), ring({kWindow * words}), positions({kCapacity}), live({1});
-        for (TensorBase *t : std::vector<TensorBase *>{&kv, &compKV, &compScore, &q, &out, &stateKV, &stateScore,
-                                                       &ape, &gain, &sinks, &pool, &ring, &positions, &live})
-            std::memset(t->raw_mutable_data(), 0, t->size_bytes());
+        const PackedIndexerKeyFormat indexerFormat{kIndexerDim};
+        FP32Tensor indexerKV({kStates, 2 * kIndexerDim}, DeviceId::cpu()),
+            indexerScore({kStates, 2 * kIndexerDim}, DeviceId::cpu());
+        INT32Tensor pool({kPoolRows * words}), ring({kWindow * words}), positions({kCapacity}), live({1}),
+            tokens({kCapacity}), indexerPool({kPoolRows * static_cast<std::size_t>(indexerFormat.entryWords())});
+        const std::vector<TensorBase *> tensors{&kv, &compKV, &compScore, &q, &out, &stateKV, &stateScore,
+            &ape, &gain, &sinks, &pool, &ring, &positions, &live, &tokens, &indexerKV, &indexerScore, &indexerPool};
+        for (auto *t : tensors) std::memset(t->raw_mutable_data(), 0, t->size_bytes());
         const auto apeValues = randomVector(static_cast<std::size_t>(kRatio) * kWidth, 5, 0.5f);
         std::memcpy(ape.mutable_data(), apeValues.data(), apeValues.size() * sizeof(float));
         for (int c = 0; c < kDim; ++c) gain.mutable_data()[c] = 1.0f + 0.01f * c;
         sinks.mutable_data()[0] = 0.3f;
         sinks.mutable_data()[1] = -0.4f;
-        for (TensorBase *t : std::vector<TensorBase *>{&kv, &compKV, &compScore, &q, &out, &stateKV, &stateScore,
-                                                       &ape, &gain, &sinks, &pool, &ring, &positions, &live})
+        for (auto *t : tensors)
         {
             TransferEngine::prepareDeviceInput(t, device, stream);
             TransferEngine::requireDeviceInput(t, device, stream);
@@ -118,7 +139,7 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         cacheConfig.device = device;
         cacheConfig.num_layers = 1;
         cacheConfig.batch_size = 1;
-        cacheConfig.max_seq_len = 64;
+        cacheConfig.max_seq_len = kContext;
         cacheConfig.n_kv_heads = 1;
         cacheConfig.head_dim = kDim;
         cacheConfig.hybrid_config = &hybrid;
@@ -128,6 +149,33 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         reset.execution_stream = stream;
         reset.reason = "deepseek4_captured_stage_replay";
         require(cache->resetRequestState(reset), "cache reset failed");
+        const auto devAlloc = [&](std::size_t bytes) {
+            auto owner = TransferEngine::instance().allocateDeviceTransferBuffer(bytes, device);
+            require(owner && owner->isBound(), "fixture allocation failed");
+            return owner;
+        };
+        std::unique_ptr<DeepSeekV4AuxiliaryState> archive;
+        if (usesImageSpan)
+        {
+            // CSA owns indexer storage even when the attention-only fixture uses All.
+            using Owner = DeepSeekV4AuxiliaryState;
+            archive = std::make_unique<Owner>(Owner::Params{
+                .cache = *cache,
+                .device = device,
+                .geometry = {.window = kWindow, .contextTokens = kContext,
+                    .kvEntryBytes = static_cast<std::size_t>(format.entryBytes()),
+                    .indexerEntryBytes = static_cast<std::size_t>(indexerFormat.entryBytes()),
+                    .layers = {{kRatio, kWidth, 2 * kIndexerDim}}},
+                .layers = {{.layer = 0, .ring = {&ring, BufferId::DSV4_RAW_RING},
+                    .compKV = {&stateKV, BufferId::DSV4_COMP_RING_KV},
+                    .compScore = {&stateScore, BufferId::DSV4_COMP_RING_SCORE},
+                    .compPool = {&pool, BufferId::DSV4_COMP_POOL},
+                    .idxKV = {&indexerKV, BufferId::DSV4_IDX_RING_KV},
+                    .idxScore = {&indexerScore, BufferId::DSV4_IDX_RING_SCORE},
+                    .idxPool = {&indexerPool, BufferId::DSV4_IDX_POOL}}}});
+            archive->initialize(stream);
+            archive->requireReady(stream);
+        }
 
         using Stage = DeepSeekV4PrimitiveStage;
         using Float = Qwen4ExpFloatBinding;
@@ -152,7 +200,9 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         stages.push_back(make(Stage::SparseAttention{kHeads, format, kWindow, kRatio, 0, kPoolRows,
             CompressedAccess::All, 1.0f / 16.0f, rope, pos, Float(q, BufferId::DSV4_Q), Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING), Int(pool, BufferId::DSV4_COMP_POOL), std::nullopt, Weight(sinks),
-            Float(out, BufferId::DSV4_ATTN), std::nullopt}));
+            Float(out, BufferId::DSV4_ATTN), std::nullopt,
+            usesImageSpan ? std::optional{Qwen4ExpIntInput{Int(tokens, BufferId::REQUEST_TOKEN_IDS)}} : std::nullopt,
+            imageIds}));
         stages.push_back(make(Stage::RawStore{format, kWindow, pos, Float(kv, BufferId::K_PROJ),
             Int(ring, BufferId::DSV4_RAW_RING)}));
         stages.push_back(make(Stage::AdvanceSequenceFrontier{cache.get(), 0, pos}));
@@ -175,15 +225,16 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         const float sentinel = -12345.0f;
         struct Result { std::vector<std::int32_t> pool, ring; std::vector<float> out; };
         // Schedule (start, live): full, partial (block straddles), zero, singles.
-        const std::vector<std::pair<int, int>> schedule{{0, 6}, {6, 5}, {11, 0}, {11, 1}, {12, 1}};
-        const auto runRequest = [&]() -> Result {
+        const std::vector<std::pair<int, int>> schedule{{0, kPrefix}, {kPrefix, 5}, {11, 0}, {11, 1}, {12, 1}};
+        const auto runSchedule = [&](std::span<const std::pair<int, int>> chunks) -> Result {
             Result result{std::vector<std::int32_t>(pool.numel()), std::vector<std::int32_t>(ring.numel()),
                           std::vector<float>(static_cast<std::size_t>(kSeq) * kHeads * kDim, sentinel)};
-            int advanced = 0;
-            for (const auto &[start, count] : schedule)
+            int advanced = chunks.front().first;
+            for (const auto &[start, count] : chunks)
             {
-                std::vector<std::int32_t> hostPos(kCapacity);
+                std::vector<std::int32_t> hostPos(kCapacity), hostTokens(kCapacity, 1);
                 for (int r = 0; r < kCapacity; ++r) hostPos[r] = start + r;
+                for (int r = 0; r < count; ++r) hostTokens[r] = allTokens[start + r];
                 std::vector<float> hostKV(kCapacity * kDim, 0.0f), hostCKV(kCapacity * kWidth, 0.0f),
                     hostCS(kCapacity * kWidth, 0.0f), hostQ(kCapacity * kHeads * kDim, 0.0f),
                     hostOut(kCapacity * kHeads * kDim, sentinel);
@@ -196,6 +247,7 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
                                 kHeads * kDim * sizeof(float));
                 }
                 upload(positions.gpu_data_ptr(), hostPos.data(), hostPos.size() * 4);
+                if (usesImageSpan) upload(tokens.gpu_data_ptr(), hostTokens.data(), hostTokens.size() * 4);
                 upload(live.gpu_data_ptr(), &count, 4);
                 upload(kv.gpu_data_ptr(), hostKV.data(), hostKV.size() * 4);
                 upload(compKV.gpu_data_ptr(), hostCKV.data(), hostCKV.size() * 4);
@@ -227,21 +279,54 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
             return result;
         };
 
-        const auto first = runRequest();
+        const auto first = runSchedule(schedule);
         require(cache->resetRequestState(reset), "request reset failed");
         EXPECT_EQ(frontier(), 0);
-        const auto second = runRequest();
+        const auto second = runSchedule(schedule);
         EXPECT_EQ(second.pool, first.pool) << "request reset must reproduce the same bytes";
         EXPECT_EQ(second.ring, first.ring);
         EXPECT_EQ(std::memcmp(second.out.data(), first.out.data(), first.out.size() * 4), 0);
 
+        if (archive)
+        {
+            require(cache->resetRequestState(reset), "prefix reset failed");
+            const std::span<const std::pair<int, int>> chunks{schedule};
+            (void)runSchedule(chunks.first(1));
+            const CacheAuxiliaryBlockRange range{0, 0, 0, kPrefix};
+            auto block = devAlloc(archive->blockArchiveBytes(range));
+            auto endpoint = devAlloc(archive->endpointArchiveBytes(0, kPrefix));
+            const CacheAuxiliaryMemory blockPayload{block->mutableDeviceData(), archive->blockArchiveBytes(range),
+                                                     CacheAuxiliaryMemoryDomain::Device};
+            const CacheAuxiliaryMemory endpointPayload{endpoint->mutableDeviceData(),
+                archive->endpointArchiveBytes(0, kPrefix), CacheAuxiliaryMemoryDomain::Device};
+            archive->exportBlock(range, blockPayload, stream);
+            archive->exportEndpoint(0, kPrefix, endpointPayload, stream);
+            require(cache->resetRequestState(reset), "restore reset failed");
+            // Destroy the still-live bank bytes so a no-op restore cannot pass.
+            for (auto *bank : std::vector<TensorBase *>{&ring, &stateKV, &stateScore, &pool})
+            {
+                const std::vector<std::byte> poison(bank->size_bytes(), std::byte{0xa5});
+                upload(bank->gpu_data_ptr(), poison.data(), poison.size());
+            }
+            archive->importBlock(range, blockPayload, stream);
+            archive->importEndpoint(0, kPrefix, endpointPayload, stream);
+            require(cache->importModelStateFrontier(0, kPrefix, stream), "prefix frontier import failed");
+            archive->requireReady(stream);
+            EXPECT_EQ(frontier(), kPrefix);
+            const auto restored = runSchedule(chunks.subspan(1));
+            constexpr std::size_t suffix = kPrefix * kHeads * kDim;
+            EXPECT_EQ(std::memcmp(first.out.data() + suffix, restored.out.data() + suffix,
+                                  (first.out.size() - suffix) * sizeof(float)), 0)
+                << "device archive restore changed the same captured suffix schedule";
+            EXPECT_EQ(restored.ring, first.ring);
+            EXPECT_EQ(std::memcmp(restored.pool.data(), first.pool.data(), (kSeq / kRatio) * format.entryBytes()), 0)
+                << "archive continuation changed the completed pool rows";
+        }
+
         // Oracle: one eager whole-prompt execution of the same kernels.
         auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
-        const auto devAlloc = [&](std::size_t bytes) {
-            auto owner = TransferEngine::instance().allocateDeviceTransferBuffer(bytes, device);
-            require(owner && owner->isBound(), "oracle allocation failed");
-            return owner;
-        };
+        const auto oTokens = usesImageSpan ? devAlloc(kSeq * sizeof(std::int32_t)) : nullptr;
+        if (oTokens) upload(oTokens->mutableDeviceData(), allTokens.data(), kSeq * sizeof(std::int32_t));
         auto oPos = devAlloc(kSeq * 4), oKV = devAlloc(kvAll.size() * 4), oCKV = devAlloc(compKVAll.size() * 4),
              oCS = devAlloc(compScoreAll.size() * 4), oQ = devAlloc(qAll.size() * 4), oOut = devAlloc(qAll.size() * 4),
              oSK = devAlloc(stateKV.size_bytes()), oSS = devAlloc(stateScore.size_bytes()),
@@ -265,7 +350,9 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
         kernels->compressorStore({{kSeq, nullptr}, geometry, p32, f(oCKV), f(oCS), apeDev, f(oSK), f(oSS)}, stream);
         kernels->sparseAttention({{kSeq, nullptr}, kHeads, format, kWindow, kRatio, 0, CompressedAccess::All,
                                   1.0f / 16.0f, rope, p32, f(oQ), f(oKV), u8(oRing), u8(oPool), nullptr,
-                                  static_cast<const float *>(sinks.gpu_data_ptr()), f(oOut)}, stream);
+                                  static_cast<const float *>(sinks.gpu_data_ptr()), f(oOut), nullptr, 1,
+                                  oTokens ? static_cast<const std::int32_t *>(oTokens->mutableDeviceData()) : nullptr,
+                                  imageIds}, stream);
         kernels->rawStore({{kSeq, nullptr}, format, kWindow, p32, f(oKV), u8(oRing)}, stream);
         std::vector<std::int32_t> wholePool(pool.numel()), wholeRing(ring.numel());
         std::vector<float> wholeOut(qAll.size());
@@ -278,4 +365,15 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
             << "chunked captured attention differs from the whole prompt";
         graph.reset(); // Retire captured pointers before their tensors.
     }).get();
+}
+} // namespace
+
+TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFrontierOnce)
+{
+    verifyCapturedBankStages(PromptKind::Text);
+}
+
+TEST(DeepSeekV4CapturedStages, ImageSpanArchiveRestoreMatchesSameChunkContinuation)
+{
+    verifyCapturedBankStages(PromptKind::ImageSpan);
 }

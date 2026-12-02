@@ -344,8 +344,9 @@ defect always); the intermediate `132a6fe10` focused re-run left only the
   tower, prefix cache on): same-image re-ask is exact (cached=208,
   completion identical), a mirrored image misses (cached=0), cached replays
   are exact (r2_again full hit at 318/372), but a follow-up extension (r2 =
-  image + answer + next question) diverges cold-vs-cached at token 9
-  (24 vs 19 tokens), deterministically. Text-only controls at 141 and 261
+  image + answer + next question) has identical 318-token prompts (208 tokens
+  restored) and diverges cold-vs-cached at generated index 9 (the tenth token;
+  24 vs 19 total), deterministically. Text-only controls at 141 and 261
   prompt ids: cold == cached exactly. The host-side archive test is byte
   exact at nine frontier classes. Device frontier import/publication and
   image-span chunk scheduling are hypotheses, not established root causes.
