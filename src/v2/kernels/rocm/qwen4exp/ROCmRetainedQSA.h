@@ -86,6 +86,8 @@ namespace llaminar2::rocm::retained_qsa
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
+        llaminar2::qwen4exp::QwenSparseIndexer indexer{};
+        bool has_no_ranking_indexer = false;
 
         void *scratch = nullptr;
         std::size_t scratch_bytes = 0;

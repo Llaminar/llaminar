@@ -64,6 +64,7 @@ namespace
 
     struct OutputLease
     {
+        const char *label = nullptr;
         TensorBase *tensor = nullptr;
         BufferId id{};
         std::size_t byte_offset = 0;
@@ -152,6 +153,7 @@ namespace
         KVCacheAppendStage::Params kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        std::optional<QwenSparseAttentionStage::Params> no_ranking_indexer;
         bool reserve_coresidency = true;
     };
 
@@ -203,26 +205,43 @@ namespace
             for (auto *w : hc_->phaseDeclaration().bufferContract().weight_tensors)
                 phase_weights_.push_back(w);
 
-            auto addOut = [&](ITensor *t, BufferId id, std::size_t off, std::size_t bytes) {
+            auto addOut = [&](const char *label, ITensor *t, BufferId id, std::size_t off, std::size_t bytes) {
                 auto *tb = dynamic_cast<TensorBase *>(t);
-                require(tb && bytes > 0, "Retained ROCm QSA Pre-Attention output tensor invalid");
-                outputs_.push_back({tb, id, off, bytes, {}});
+                require(label && label[0] != '\0' && tb && bytes > 0, "Retained ROCm QSA Pre-Attention output tensor invalid");
+                outputs_.push_back({label, tb, id, off, bytes, {}});
             };
-            addOut(sp.output_q, *sp.output_q_buffer_id, 0,
+            addOut("q", sp.output_q, *sp.output_q_buffer_id, 0,
                    static_cast<std::size_t>(sp.n_heads) * kHeadDim * sizeof(float));
-            addOut(sp.output_gate, *sp.output_gate_buffer_id, 0,
+            addOut("fa_gate", sp.output_gate, *sp.output_gate_buffer_id, 0,
                    static_cast<std::size_t>(sp.n_heads) * kHeadDim * sizeof(float));
-            addOut(qkv.output_k, *qkv.output_k_buffer_id, 0,
+            addOut("k", qkv.output_k, *qkv.output_k_buffer_id, 0,
                    static_cast<std::size_t>(qkv.n_k) * sizeof(float));
-            addOut(qkv.output_v, *qkv.output_v_buffer_id, 0,
+            addOut("v", qkv.output_v, *qkv.output_v_buffer_id, 0,
                    static_cast<std::size_t>(qkv.n_v) * sizeof(float));
-            addOut(decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
+            addOut("replay", decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
                    decl_.replay_stage.replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay));
-            addOut(prep.rowParameters->tensor, prep.rowParameters->buffer,
+            addOut("row_params", prep.rowParameters->tensor, prep.rowParameters->buffer,
                    prep.rowParameters->byteOffset, sizeof(attention::AttentionDeviceParams));
-            addOut(decl_.key_proj.C, *decl_.key_proj.c_buffer_id, 0, 128u * sizeof(float));
+            addOut("qsa_key", decl_.key_proj.C, *decl_.key_proj.c_buffer_id, 0, 128u * sizeof(float));
             if (decl_.query_proj)
-                addOut(decl_.query_proj->C, *decl_.query_proj->c_buffer_id, 0, 512u * sizeof(float));
+                addOut("qsa_query", decl_.query_proj->C, *decl_.query_proj->c_buffer_id, 0, 512u * sizeof(float));
+            if (decl_.no_ranking_indexer)
+            {
+                const auto &idx = std::get<QwenSparseAttentionStage::Indexer>(decl_.no_ranking_indexer->operation);
+                extra_inputs_.push_back({idx.priorPartial.tensor, idx.priorPartial.buffer});
+                extra_inputs_.push_back({idx.pooledKeys.tensor, idx.pooledKeys.buffer});
+                addOut("qsa_pooled_keys", idx.pooledKeys.tensor, idx.pooledKeys.buffer, idx.pooledKeys.byteOffset,
+                       static_cast<std::size_t>(idx.blockCapacity) * 128u * sizeof(float));
+                addOut("qsa_selected", idx.selected.tensor, idx.selected.buffer, idx.selected.byteOffset,
+                       static_cast<std::size_t>(llaminar2::qwen4exp::QwenSparseSelected) * sizeof(std::int32_t));
+                addOut("qsa_selected_count", idx.selectedCount.tensor, idx.selectedCount.buffer, idx.selectedCount.byteOffset,
+                       sizeof(std::int32_t));
+                raw_weights_.push_back(const_cast<TensorBase *>(idx.keyNorm.tensor));
+                if (idx.cosine)
+                    raw_weights_.push_back(const_cast<TensorBase *>(idx.cosine->tensor));
+                if (idx.sine)
+                    raw_weights_.push_back(const_cast<TensorBase *>(idx.sine->tensor));
+            }
 
             if (decl_.q_norm && decl_.q_norm->gamma)
                 raw_weights_.push_back(const_cast<ITensor *>(decl_.q_norm->gamma));
@@ -244,8 +263,26 @@ namespace
         StageBufferContract bufferContract() const override
         {
             auto result = hc_->phaseDeclaration().bufferContract();
+            auto hasOut = [&](BufferId id) {
+                return std::any_of(outputs_.begin(), outputs_.end(),
+                    [&](const auto &o) { return o.id == id; });
+            };
+            auto hasExtraIn = [&](BufferId id) {
+                return std::any_of(extra_inputs_.begin(), extra_inputs_.end(),
+                    [&](const auto &in) { return in.second == id; });
+            };
+            for (const auto &in : extra_inputs_)
+            {
+                if (hasOut(in.second))
+                    result.addPreallocatedInOut(in.second);
+                else
+                    result.addInput(in.second);
+            }
             for (const auto &o : outputs_)
-                result.addOutput(o.id);
+            {
+                if (!hasExtraIn(o.id))
+                    result.addOutput(o.id);
+            }
             for (auto *w : raw_weights_)
                 result.addWeight(w);
             const auto &qkv = decl_.qkv;
@@ -428,6 +465,44 @@ namespace
 
             inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(outputs_[4]));
             inv.row_params_out = static_cast<attention::AttentionDeviceParams *>(outPtr(outputs_[5]));
+            if (decl_.no_ranking_indexer)
+            {
+                const auto &idx = std::get<QwenSparseAttentionStage::Indexer>(decl_.no_ranking_indexer->operation);
+                auto bindPtr = [](TensorBase *t, std::size_t off) -> void * {
+                    return static_cast<std::byte *>(t->gpu_data_ptr()) + off;
+                };
+                inv.has_no_ranking_indexer = true;
+                inv.indexer = {
+                    .replay = inv.replay_out,
+                    .query = nullptr,
+                    .raw_keys = static_cast<const float *>(bindPtr(idx.rawKey.tensor, idx.rawKey.byteOffset)),
+                    .partial_keys = static_cast<const float *>(bindPtr(idx.priorPartial.tensor, idx.priorPartial.byteOffset)),
+                    .pooled_keys = static_cast<float *>(bindPtr(idx.pooledKeys.tensor, idx.pooledKeys.byteOffset)),
+                    .query_norm = nullptr,
+                    .key_norm = weightPtr(idx.keyNorm.tensor),
+                    .cosine = idx.cosine ? weightPtr(idx.cosine->tensor) : nullptr,
+                    .sine = idx.sine ? weightPtr(idx.sine->tensor) : nullptr,
+                    .prepared_query = nullptr,
+                    .scores = nullptr,
+                    .selected = static_cast<std::int32_t *>(bindPtr(idx.selected.tensor, idx.selected.byteOffset)),
+                    .selected_count = static_cast<std::int32_t *>(bindPtr(idx.selectedCount.tensor, idx.selectedCount.byteOffset)),
+                    .row_capacity = decl_.no_ranking_indexer->rowCapacity,
+                    .token_capacity = decl_.no_ranking_indexer->tokenCapacity,
+                    .block_capacity = idx.blockCapacity,
+                    .position_capacity = idx.positionCapacity,
+                    .rotary_dim = idx.rotaryDim,
+                    .norm_epsilon = idx.epsilon,
+                    .representation = idx.representation,
+                    .rotary_source = idx.rotarySource,
+                    .rope_theta = idx.ropeTheta,
+                    .inverse_frequencies = (idx.rotarySource == llaminar2::qwen4exp::QwenSparseRotarySource::AnalyticTheta)
+                        ? llaminar2::qwen4exp::makeQwenSparsePowerFrequencies(idx.ropeTheta, idx.rotaryDim)
+                        : llaminar2::qwen4exp::QwenSparsePowerFrequencies{},
+                    .transaction_prior = nullptr,
+                    .pool_selection = idx.poolSelection,
+                    .selection_observations = nullptr,
+                    .query_demand = idx.queryDemand};
+            }
             inv.scratch = scratch_->data();
             inv.scratch_bytes = native::retainedROCmQSAScratchBytes();
             inv.has_previous_write = hc_->trunkSource() == Qwen4ExpHCTrunkSource::PreviousWrite;
@@ -452,6 +527,8 @@ namespace
             validateStorage(execution.nativeStream());
             for (const auto &in : phase_inputs_)
                 execution.requirePreparedInput(in.tensor);
+            for (const auto &in : extra_inputs_)
+                execution.requirePreparedInput(in.first);
             for (auto *w : phase_weights_)
                 execution.requirePreparedInput(w);
             for (auto *w : raw_weights_)
@@ -491,6 +568,7 @@ namespace
             mix(decl_.query_proj ? 1ull : 0ull);
             if (decl_.query_proj)
                 mix(decl_.query_proj->projection_row_work ? 1ull : 0ull);
+            mix(decl_.no_ranking_indexer ? 1ull : 0ull);
             for (const auto &o : outputs_)
                 mix(reinterpret_cast<std::uintptr_t>(o.tensor) ^ o.byte_offset);
             return h ? h : 1ull;
@@ -521,13 +599,8 @@ namespace
                 const char *label = kHcLabels[std::min(label_idx, kHcLabels.size() - 1u)];
                 info.addOutput(label, phase_outputs_[i].tensor, 1, phase_outputs_[i].tensor->cols());
             }
-            static constexpr std::array<const char *, 8> kPreLabels{
-                "q", "fa_gate", "k", "v", "replay", "row_params", "qsa_key", "qsa_query"};
-            for (std::size_t i = 0; i < outputs_.size(); ++i)
-            {
-                const char *label = kPreLabels[std::min(i, kPreLabels.size() - 1u)];
-                info.addOutput(label, outputs_[i].tensor, 1, outputs_[i].byte_extent / sizeof(float));
-            }
+            for (const auto &o : outputs_)
+                info.addOutput(o.label, o.tensor, 1, o.byte_extent / sizeof(float));
             return info;
         }
 
@@ -548,6 +621,7 @@ namespace
         ROCmQSAPreDeclaration decl_;
         std::optional<std::array<Qwen4ExpFloatBinding, 2>> optional_;
         std::vector<Qwen4ExpFloatBinding> phase_inputs_;
+        std::vector<std::pair<TensorBase *, BufferId>> extra_inputs_;
         std::vector<Qwen4ExpFloatBinding> phase_outputs_;
         std::vector<ITensor *> phase_weights_;
         std::vector<ITensor *> raw_weights_;
@@ -618,24 +692,24 @@ namespace
 
             const std::size_t parts = static_cast<std::size_t>(
                 llaminar2::qwen4exp::qwenSparseAttentionPartialCount(attn_sel_.arithmetic));
-            outputs_.push_back({attn_sel_.gpuPartials->tensor, attn_sel_.gpuPartials->buffer,
+            outputs_.push_back({"gpu_partials", attn_sel_.gpuPartials->tensor, attn_sel_.gpuPartials->buffer,
                 attn_sel_.gpuPartials->byteOffset,
                 static_cast<std::size_t>(attn_sel_.queryHeads) * parts * sizeof(llaminar2::qwen4exp::QwenSparseAttentionPartial), {}});
-            outputs_.push_back({attn_sel_.output.tensor, attn_sel_.output.buffer,
+            outputs_.push_back({"attn_output", attn_sel_.output.tensor, attn_sel_.output.buffer,
                 attn_sel_.output.byteOffset,
                 static_cast<std::size_t>(attn_sel_.queryHeads) * kHeadDim * sizeof(float), {}});
-            outputs_.push_back({dynamic_cast<TensorBase *>(decl_.wo.C), *decl_.wo.c_buffer_id, 0,
+            outputs_.push_back({"attn_proj", dynamic_cast<TensorBase *>(decl_.wo.C), *decl_.wo.c_buffer_id, 0,
                 static_cast<std::size_t>(kHidden) * sizeof(float), {}});
             if (attn_sel_.observations)
             {
-                outputs_.push_back({attn_sel_.observations->tensor, attn_sel_.observations->buffer,
+                outputs_.push_back({"observations", attn_sel_.observations->tensor, attn_sel_.observations->buffer,
                     attn_sel_.observations->byteOffset,
                     static_cast<std::size_t>(attn_sel_.queryHeads) * sizeof(llaminar2::qwen4exp::QwenSparseAttentionObservation), {}});
             }
             if (decl_.commit_partial)
             {
                 const auto &cp = *decl_.commit_partial;
-                outputs_.push_back({cp.outputPartial.tensor, cp.outputPartial.buffer,
+                outputs_.push_back({"commit_partial", cp.outputPartial.tensor, cp.outputPartial.buffer,
                     cp.outputPartial.byteOffset, 4u * 128u * sizeof(float), {}});
             }
         }
@@ -905,15 +979,8 @@ namespace
         StageDumpInfo buildDumpInfoImpl() const override
         {
             StageDumpInfo info;
-            static constexpr std::array<const char *, 6> kPostLabels{
-                "gpu_partials", "attn_output", "attn_proj", "observations", "commit_partial", "post_extra"};
-            for (std::size_t i = 0; i < outputs_.size(); ++i)
-            {
-                const char *label = (i == 3 && !attn_sel_.observations)
-                    ? "commit_partial"
-                    : kPostLabels[std::min(i, kPostLabels.size() - 1u)];
-                info.addOutput(label, outputs_[i].tensor, 1, outputs_[i].byte_extent / sizeof(float));
-            }
+            for (const auto &o : outputs_)
+                info.addOutput(o.label, o.tensor, 1, o.byte_extent / sizeof(float));
             return info;
         }
 
@@ -1082,6 +1149,30 @@ void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
     if (region.injection == graph.terminalNode())
         region.injection.clear();
 
+    std::optional<QwenSparseAttentionStage::Params> absorbed_indexer;
+    const std::string indexer_name = layerPrefix + "qsa_indexer";
+    if (!query_stage)
+    {
+        if (const auto *idx_node = graph.getNode(indexer_name))
+        {
+            if (const auto *idx_stage = dynamic_cast<const QwenSparseAttentionStage *>(idx_node->stage.get()))
+            {
+                const auto &ip = idx_stage->getParams();
+                if (const auto *idx_op = std::get_if<QwenSparseAttentionStage::Indexer>(&ip.operation);
+                    idx_op &&
+                    ip.rowCapacity == 1 &&
+                    idx_op->queryDemand == llaminar2::qwen4exp::QwenSparseQueryDemand::ProvenNoRanking &&
+                    !idx_op->transactionPrior &&
+                    ip.replay.tensor == rprep_params.replay.tensor &&
+                    ip.replay.byteOffset == rprep_params.replay.byteOffset &&
+                    idx_op->rawKey.tensor == kp.C && idx_op->rawKey.byteOffset == 0)
+                {
+                    absorbed_indexer.emplace(ip);
+                }
+            }
+        }
+    }
+
     auto phase = Qwen4ExpHyperconnectionBuilder::retainFullNativeReadPhase(graph, region, source);
     ROCmQSAPreDeclaration pre_decl{
         .qkv = qkv,
@@ -1093,6 +1184,7 @@ void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
         .kv_append = kva,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .no_ranking_indexer = absorbed_indexer,
         .reserve_coresidency = reserve_coresidency};
     auto pre_stage = std::make_unique<RetainedROCmQSAPreAttentionStage>(std::move(phase), std::move(pre_decl));
 
@@ -1118,6 +1210,8 @@ void lowerRetainedROCmQSAAttention(ComputeGraph &graph,
         members.push_back(composer.ref(key_proj_name));
         if (query_stage)
             members.push_back(composer.ref(query_proj_name));
+        if (absorbed_indexer)
+            members.push_back(composer.ref(indexer_name));
         GraphNodeRef pre_terminal = composer.ref(kv_append_name);
         members.push_back(pre_terminal);
         (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
