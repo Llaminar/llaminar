@@ -258,11 +258,13 @@ The reference covers exact-runtime provenance, CPU queue/signal metadata,
 ROCgdb dispatch snapshots and fresh-lifetime validation.
 
 - **Prefer `rocprofv3 --attach` for live multi-rank / `llaminar2` profiling.**
-  Start `llaminar2` normally (with its native MPI/NUMA bootstrap and saved plan),
-  wait for steady-state decode/prefill, and attach to the target execution rank
-  PID so startup, weight prep, and warmup are excluded without altering MPI
-  binding:
+  Start `llaminar2` normally (with its native MPI/NUMA bootstrap, saved plan,
+  and `ROCP_TOOL_ATTACH=1` in the target's environment so `rocprofiler-register`
+  spawns the `rocp-bg-attach` listener thread), wait for steady-state
+  decode/prefill, and attach to the target execution rank PID so startup, weight
+  prep, and warmup are excluded without altering MPI binding:
   ```bash
+  # Launch target with ROCP_TOOL_ATTACH=1, then attach to the worker rank PID:
   env -u HSA_OVERRIDE_GFX_VERSION "${ROCM_PATH}/bin/rocprofv3" \
     --attach <rank-pid> --attach-duration-msec 2500 --attach-children=false \
     --attach-sync-output --kernel-trace --stats --output-format csv \
@@ -698,7 +700,7 @@ env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
       --gtest_filter="*WideTileVariantComparison*" && \
   column -t -s, < /tmp/rocm-prof/run_kernel_stats.csv
 
-# 2. Live-attach to a steady-state llaminar2 execution rank (preserves native MPI/NUMA)
+# 2. Live-attach to a steady-state llaminar2 rank (start target with ROCP_TOOL_ATTACH=1)
 env -u HSA_OVERRIDE_GFX_VERSION \
   "$ROCM/bin/rocprofv3" --attach <rank-pid> --attach-duration-msec 2500 \
     --attach-children=false --attach-sync-output \
