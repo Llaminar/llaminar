@@ -314,6 +314,58 @@ failed 3 (the v6 audit fix and the harness oneDNN probe then; the #73
 defect always); the intermediate `132a6fe10` focused re-run left only the
 #73 defect.
 
+### Post-milestone validation (2026-12-02)
+
+- **Decode sparse attention split** (kubernetes): a decode row now launches
+  head-groups x 4 key-chunk CTAs (16 on the 64-head model) plus one combine
+  CTA per group; partial online-softmax states live in the newly admitted
+  `DSV4_ATTN_PARTIAL` buffer (localHeads x chunks x (2+headDim), priced
+  through the shared declaration inventory). The monolithic kernel is kept
+  byte-identical (adding split logic to it perturbed nvcc fast-math codegen
+  by ~7e-5, beyond the validated 2e-5 CPU tolerance); the split path is
+  selected only when `SparseAttentionArgs::keyChunks > 1` (production decode
+  graphs). Only chunk 0 seeds the sink so the merged denominator counts it
+  once; chunk order is fixed. `V2_Integration_CUDA_DeepSeekV4CompactKV` adds
+  `SparseAttentionSplitDecodeMatchesCPU` (pos 64 / window 64 / top-7, 2 head
+  groups: monolith and split within CPU tolerance, captured launch = exactly
+  chunked 2x4 + combine 2 grids). Compile proof on .79: both new kernels
+  compile with 0 spills under `--warn-on-spills,--warning-as-error` on
+  sm_80/86/89/90/120/121; the full CUDA compact-KV suite is green. Perf A/B
+  and the real-model cells on this change are pending .80.
+- **Vision tower validation**: ExpertOverlay C + mmproj works end to end (both
+  towers admitted: `vision_device_tower` 890 MiB weights + 338 MiB workspace
+  on CUDA:0, host request/load bound 1.3 GiB); image request 208 prompt /
+  96 completion ids. A server-side nsys trace was captured via `nsys attach`
+  (wrap-mode breaks the native CPU-placement guard: the collector's threads
+  pre-exist placement).
+- **Prefix-cache image flows — new defect #29**: image prompt (208 ids, GPU
+  tower, prefix cache on): same-image re-ask is exact (cached=208,
+  completion identical), a mirrored image misses (cached=0), cached replays
+  are exact (r2_again full hit at 318/372), but a follow-up extension (r2 =
+  image + answer + next question) diverges cold-vs-cached at token 9
+  (24 vs 19 tokens), deterministically. Text-only controls at 141 and 261
+  prompt ids: cold == cached exactly. The host-side archive test is byte
+  exact at nine frontier classes; the defect is therefore in the device
+  frontier import/publication path under image spans or the image-span chunk
+  schedule at the endpoint. Regression and root cause are tracked (#29).
+- **ROCm round 3 (josh)**: `bcfadfe90` joined setup publications before the
+  static clamped expert capture; gfx906 + gfx1100 build clean (0 spills,
+  production guard), 64/66 tests pass. The two failures
+  (`V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit7Group2`,
+  `Limit10Group2`; Q8_1/Q8_K rows=1) are captured-graph-only: eager is
+  byte-exact (max_delta=0), the recorded graph output is wrong — a
+  kernel-owner follow-up (route-owned/tiled family selection for Q8_1/Q8_K
+  or serial-M1 k-partition capture in ROCmMoEGroupedPrefillKernels.hip).
+- **DSpark scoping (deepseek-2)**: the drafter is in the Vision-Exp
+  checkpoint (mtp.0..2, 4,708 tensors, 3-stage 256-expert MoE block drafter,
+  k=5, noise 128799, target layers [40,41,42], Markov rank 256, confidence
+  head; ~19.8 B params, shares embeddings/head). GGUF is not blocked:
+  llama.cpp `--dspark` exports a dflash-arch draft GGUF; the published UD
+  GGUFs merely drop mtp.* (our tiny generator suppresses it deliberately:
+  nextn=0 + dspark_* keys removed). Reports at
+  `~/repo/llaminar-cb-evidence/dsv4-dspark-scoping/`; the M0 tiny-fixture
+  design note (generator extension + Python oracle + G0-G2 gates) is written.
+
 ### Open
 
 - **`V2_Integration_PlanningCPUScratchSingleOwner` on NEON.** This defect
