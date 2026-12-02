@@ -1,6 +1,6 @@
 ---
 name: rocm-tuning
-description: Profile and tune Llaminar V2 ROCm/HIP kernels across native AMD GPU targets, including INT8 VNNI GEMM/GEMV, sampling, grouped verification, and graph-captured inference. Use rocprof per-dispatch timing/counters plus LLVM ISA analysis to diagnose occupancy, vectorization, VGPR pressure, spills, divergence, LDS conflicts, and throughput while retaining byte-exact production behavior.
+description: Profile and tune Llaminar V2 ROCm/HIP kernels across native AMD GPU targets, including persistent megakernels, INT8 VNNI GEMM/GEMV, sampling, grouped verification, and graph-captured inference. Use rocprofv3 per-dispatch tracing/counters plus LLVM ISA analysis to diagnose occupancy, vectorization, VGPR/SGPR pressure, spills, divergence, LDS conflicts, and throughput while retaining byte-exact production behavior.
 ---
 
 # ROCm / HIP Kernel Profiling & Tuning (Llaminar V2)
@@ -16,10 +16,10 @@ each candidate.
 It combines four evidence sources:
 
 1. **PerfStats GPU event timing** — production-graph replay timing and structured route/host counters.
-2. **`rocprof`** — diagnostic per-dispatch GPU timing and hardware counters.
-3. **LLVM ISA toolchain** (`llvm-objcopy` / `llvm-readelf` / `llvm-objdump`) — extract code
-   objects, read VGPR/SGPR/LDS metadata, disassemble, and census instructions.
-4. **The dispatch-comparison perf test + parity** — A/B variants and validate correctness.
+2. **`rocprofv3` (ROCProfiler-SDK)** — per-dispatch GPU timing, HIP graph/API/copy traces, live-attach profiling, and hardware counters.
+3. **LLVM ISA toolchain** (`llvm-objcopy` / `clang-offload-bundler` / `llvm-readelf` / `llvm-objdump`) — extract `.hip_fatbin` code
+   objects, read VGPR/SGPR/LDS/spill metadata, disassemble, and census instructions.
+4. **Focused replay harnesses & parity gates** — A/B variants and validate 0-ULP / KLD correctness.
 
 Keep canonical collection free of observed competing inference, profiler and
 compiler work. Process observers must recognize the actual executable names
@@ -31,7 +31,7 @@ installing a policy; do not relabel historical records as uncontested.
 
 Keep timing scopes explicit. Unprofiled production request times establish the
 user-visible result; captured native-event microbenchmarks isolate kernel
-economics; rocprof attributes work and resource use. Host launch-loop timing
+economics; `rocprofv3` attributes work and resource use. Host launch-loop timing
 cannot isolate an asynchronous kernel, while profiler overhead and overlapping
 kernel intervals cannot be substituted for end-to-end throughput. Measure
 communication and overlap instead of assuming a fixed fraction of either.
@@ -40,7 +40,7 @@ For isolated kernel work, follow the shared
 [production kernel replay procedure](../llaminar-testing/references/kernel-replay.md).
 It is the canonical correctness/timing method: retain the production graph and
 inputs, prove dirty reuse, then collect events and separate profiler evidence.
-Use the ROCm procedures below for exact-dispatch counters and ISA inspection.
+Use the ROCm procedures below for exact-dispatch tracing, counters, and ISA inspection.
 
 ## Native target and program admission
 
@@ -149,7 +149,7 @@ LLAMINAR_PERF_STATS_GPU_STAGE_TIMING=1 \
 
 The `stage_gpu` graph-replay rows are GPU-event measurements around the real
 captured graph. They do not fabricate per-stage attribution inside a monolithic
-graph; use rocprof for that dispatch-level view. `LLAMINAR_PROFILING=1` is
+graph; use `rocprofv3` for that dispatch-level view. `LLAMINAR_PROFILING=1` is
 deprecated and exists only as a warning compatibility alias to these PerfStats
 requests. It must never disable graph capture or select eager execution.
 
@@ -214,7 +214,7 @@ and the procedure below.
 
 The common NativeQuantised collector owns this scope for authenticated gfx1100
 requests. Use `--sudo-rocm-power-control` when only AMD SMI mutations require
-privilege; rocprof and the trainer keep their original user environment.
+privilege; `rocprofv3` and the trainer keep their original user environment.
 `--sudo-tool` separately elevates the profiler. PAM can inject variables from
 `/etc/environment` after an outer `env -u`, so elevated ROCm launches must clear
 `HSA_OVERRIDE_GFX_VERSION` after sudo as the common collector does. Authenticate
@@ -257,23 +257,44 @@ waiting in a collective is not evidence that the collective caused the stall.
 The reference covers exact-runtime provenance, CPU queue/signal metadata,
 ROCgdb dispatch snapshots and fresh-lifetime validation.
 
-- Pass `--no-mpi-bootstrap` only when profiling or debugging `llaminar2`
-  directly so the profiler attaches to the compute process rather than the
-  `mpirun` wrapper. Never use it for production or canonical benchmark timing;
-  it disables the ordinary placement bootstrap.
-- Do not pass `--no-mpi-bootstrap` to standalone test/performance binaries;
-  they do not auto-bootstrap MPI.
+- **Prefer `rocprofv3 --attach` for live multi-rank / `llaminar2` profiling.**
+  Start `llaminar2` normally (with its native MPI/NUMA bootstrap and saved plan),
+  wait for steady-state decode/prefill, and attach to the target execution rank
+  PID so startup, weight prep, and warmup are excluded without altering MPI
+  binding:
+  ```bash
+  env -u HSA_OVERRIDE_GFX_VERSION "${ROCM_PATH}/bin/rocprofv3" \
+    --attach <rank-pid> --attach-duration-msec 2500 --attach-children=false \
+    --attach-sync-output --kernel-trace --stats --output-format csv \
+    --output-directory /tmp/rocm-attach --output-file rank1
+  ```
+  `rocprofv3` emits `<prefix>_kernel_stats.csv` and `<prefix>_kernel_trace.csv`
+  (or a `rocpd` SQLite DB convertible via `rocpd2csv` / `rocpd2summary`). On
+  large captured graphs, profiler callback flushes introduce periodic inter-node
+  gaps in `kernel_trace.csv`; sum of kernel durations in `kernel_stats.csv`
+  attributes pure GPU kernel time, while unprofiled Release runs remain the sole
+  wall-clock throughput authority.
+- **Launch-time profiling (`rocprofv3 ... -- <cmd>`).** Resolve `rocprofv3`
+  from `${ROCM_PATH}/bin/rocprofv3` (never legacy `/usr/bin/rocprof`), always
+  include the `--` separator before the executable, clear
+  `HSA_OVERRIDE_GFX_VERSION`, and set `HSA_TOOLS_ROCPROFILER_V1_TOOLS=0`.
+  - For MPI jobs launched under `mpirun`, place `rocprofv3` inside `mpirun` and
+    filter ranks with `--profile-mpi-ranks <spec>` (e.g. `--profile-mpi-ranks 0`).
+  - Pass `--no-mpi-bootstrap` only when wrapping a single-rank `llaminar2`
+    process directly under `rocprofv3`; never use it for production or canonical
+    benchmark timing, and never pass it to standalone test/perf binaries.
+  - Set `LLAMINAR_PROFILER_NORMAL_EXIT=1` when launch-profiling the `llaminar2`
+    CLI so `_exit` does not discard profiler finalizers.
 - Preserve `LLAMINAR_*`, `HSA_*`, and `ROCR_*` variables with `sudo -E` only on
-  hosts that require privilege escalation. Ordinary `sudo` strips them.
-- Write rocprof CSVs, traces, extracted code objects, and disassembly under an
-  explicit result directory outside the repository.
+  hosts that require privilege escalation (ordinary `sudo` strips them, and PAM
+  can re-inject `HSA_OVERRIDE_GFX_VERSION` from `/etc/environment`, so clear it
+  *after* `sudo`).
+- Write `rocprofv3` databases, CSVs, traces, extracted code objects, and
+  disassembly under an explicit result directory outside the repository.
 - Use one exact kernel/ISA/shape/M candidate per profiler launch. Treat
-  rocprof timing and counters as diagnostic evidence beside the unprofiled
+  `rocprofv3` timing and counters as diagnostic evidence beside the unprofiled
   canonical timing corpus; never train dispatch on profiler overhead or replay
   duration.
-- Keep the profiler generation and metric groups required by the repository's
-  evidence collector. Do not silently substitute `rocprofv3` output for a
-  `rocprof`/rocprofiler schema expected by the trainer.
 
 For a planned MPI deployment, follow the shared
 [execution-rank attachment procedure](../cuda-tuning/SKILL.md#profiling-an-automatically-planned-mpi-topology):
@@ -291,31 +312,35 @@ as leaving the GPU timing switches off. A stage-family filter independently
 opts into timing; `LLAMINAR_PERF_STATS_GPU_STAGE_TIMING=0` does not negate it.
 Confirm the export has no GPU-stage timing rows. Otherwise profiling-event
 waits can change the apparent host submission and prefix-harvest critical path.
-Use `--hip-runtime-trace --memory-copy-trace` alongside the kernel trace to
+Use `--hip-runtime-trace --memory-copy-trace` alongside `--kernel-trace` to
 distinguish native submission, DMA, and compute intervals; never add their
 overlapping totals or substitute instrumented throughput for canonical timing.
 
-Use `LLAMINAR_PROFILER_NORMAL_EXIT=1` when profiling the CLI so `_exit` does not
-discard profiler finalizers. The validated whole-model command is
-`rocprofv3 --kernel-trace --stats --output-directory <result-dir> --
-llaminar2 benchmark --config <plan.json> --no-mpi-bootstrap <exact-workload>`
-inside the resolved rank. Check the resulting dispatch records for real MoE
-kernels on the intended agents during inference, not merely startup kernels.
-Current rocprofv3 can emit a ROCPD SQLite database rather than CSV; inspect the
-actual output/schema. Database/report generation after device shutdown is
-profiler overhead, not model loading or inference. Persistent waits and summed
-parallel-agent durations are not a critical-path measurement.
+For launch-time whole-model tracing inside a resolved rank:
 
-For launch-under-profiler diagnostics, set
-`HSA_TOOLS_ROCPROFILER_V1_TOOLS=0` before the profiled application starts. The
-selected rocprofiler SDK installs this same legacy-tool exclusion lazily when
-HSA registers its API table. Preconfiguring it keeps the original runtime
-environment immutable across metadata discovery; modern rocprofv3 tracing
-remains enabled. Do not weaken the runtime environment guard or refresh its
-original identity to accommodate a late profiler mutation. An existing
-`v2_perf_native_context_source_probe --device rocm:N --key-only` invocation
-under the same profiler checks this boundary without creating a context worker
-or loading model weights.
+```bash
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  LLAMINAR_PROFILER_NORMAL_EXIT=1 \
+  "${ROCM_PATH}/bin/rocprofv3" --kernel-trace --stats \
+    --output-format rocpd csv --output-directory <result-dir> \
+    -- ./build_v2_release/llaminar2 benchmark --config <plan.json> \
+      --no-mpi-bootstrap <exact-workload>
+```
+
+Check the resulting dispatch records for real inference kernels on the intended
+agents, not merely startup probes. Direct `csv` output is convenient for quick
+inspection while `rocpd` SQLite is the primary native format (convertible via
+`rocpd2csv` / `rocpd2summary` / `rocpd2pftrace`). Database/report generation
+after device shutdown is profiler overhead, not model loading or inference.
+Persistent waits and summed parallel-agent durations are not a critical-path
+measurement.
+
+Setting `HSA_TOOLS_ROCPROFILER_V1_TOOLS=0` before launch keeps the runtime
+environment immutable across metadata discovery (otherwise ROCProfiler-SDK sets
+it lazily on HSA table registration); modern `rocprofv3` tracing remains
+enabled. Do not weaken the runtime environment guard to accommodate a late
+profiler mutation. Run `v2_perf_native_context_source_probe --device rocm:N --key-only`
+under `rocprofv3` to verify this boundary without loading model weights.
 
 Captured auxiliary-stream kernels can be attributed to the parent replay's
 stream ID in the dispatch trace. A shared `stream_id` therefore does not prove
@@ -367,25 +392,32 @@ is exactly what makes comparative disassembly and A/B benchmarking fast.
 
 ---
 
-## Step 2: Get the truth with `rocprof` (NOT wallclock)
+## Step 2: Get the truth with `rocprofv3` (NOT wallclock)
 
 ```bash
-rocprof --stats --timestamp on \
-  ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
-  --gtest_filter="*WideTileVariantComparison*"
+RESULT=/tmp/rocm-dispatch-profile
+rm -rf "$RESULT"
 
-# Aggregate per-kernel GPU time
-cat results.stats.csv | column -t -s,
-# Per-dispatch rows are in results.csv
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  "${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" \
+    --kernel-trace --stats --output-format csv \
+    --output-directory "$RESULT" --output-file dispatch \
+    -- ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
+      --gtest_filter="*WideTileVariantComparison*"
+
+# Aggregate per-kernel GPU time (per-dispatch rows are in dispatch_kernel_trace.csv)
+column -t -s, < "$RESULT/dispatch_kernel_stats.csv"
 ```
 
-`results.stats.csv` gives the real GPU kernel time, excluding host overhead and PCIe.
-In the gfx906 reference, this exposed the "19% wallclock gap" as a **6.6% real kernel gap**
-vs CK. Rank kernels by per-dispatch GPU time; that is your optimization target list.
+`dispatch_kernel_stats.csv` gives the real GPU kernel time, excluding host
+overhead and PCIe. Rank kernels by per-dispatch GPU time; that is your
+optimization target list. To list supported counters for the current GPU and
+SDK, run `"${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" --list-avail` (or
+`rocprofv3-avail`).
 
-> ⚠️ If two variants have nearly identical wallclock but you suspect a kernel difference,
-> trust `rocprof`. Wallclock convergence (all V1-V6 hit ~8.72 ms) was pure PCIe transfer,
-> not kernel behavior.
+> ⚠️ If two variants have nearly identical wallclock but you suspect a kernel
+> difference, trust `rocprofv3`. Wallclock convergence on PCIe-bound harnesses
+> can mask real kernel deltas.
 
 Force a specific variant with env vars when isolating:
 
@@ -397,20 +429,20 @@ Force a specific variant with env vars when isolating:
 ### Isolate one production-shaped launch
 
 Whole-graph PerfStats identifies the expensive captured fragment. Attribute
-individual kernels with a standalone performance harness that invokes the same
-backend entrypoint, geometry, persistent scratch contract, and tensor format as
-production. Never disable graph capture or select eager inference merely to
-make a profiler attach: that measures a different engine. Some rocprofiler
-versions cannot trace retained HIP graphs reliably; retain the outer graph
-event measurement and profile the isolated real kernel instead.
+individual kernels with `rocprofv3 --attach` on a live production run or with a
+standalone performance harness that invokes the same backend entrypoint,
+geometry, persistent scratch contract, and tensor format as production. Never
+disable graph capture or select eager inference merely to make a profiler
+attach: that measures a different engine.
 
 Keep canonical timing unprofiled, then gather timing, counters, and ISA in a
-separate deterministic profiler invocation for that exact candidate. Read
+separate deterministic `rocprofv3` invocation for that exact candidate. Read
 [`references/rocprof-isolated-kernel.md`](references/rocprof-isolated-kernel.md)
-for the tested dispatch-range/counter commands, native v3 HIP-graph record
-association, metric interpretation, wave64 vectorization checks, and exact
-loaded code-object extraction. Authenticate each graph launch's dispatch count
-before excluding preparation or oracle work from attribution.
+for the tested counter passes, `--kernel-include-regex` /
+`--kernel-iteration-range` selection, `--hip-graph-trace` record association,
+metric interpretation, wave64 vectorization checks, and `.hip_fatbin`
+code-object extraction. Authenticate each graph launch's dispatch count before
+excluding preparation or oracle work from attribution.
 
 For ROCm FlashAttention2, build
 `v2_perf_rocm_flash_attention_prefill` and use its exact-candidate test so one
@@ -420,15 +452,18 @@ packed device-direct branch, `qwen27_tp4` exercises long-context partition
 publication/reduction, and `qwen35_tp8` exercises replicated GQA. For example:
 
 ```bash
-LLAMINAR_ROCM_FA2_PROFILE_GEOMETRY=qwen7_tp1 \
-LLAMINAR_ROCM_FA2_PROFILE_M=128 \
-LLAMINAR_ROCM_FA2_PROFILE_KV=8192 \
-LLAMINAR_ROCM_FA2_PROFILE_CAPACITY=131072 \
-LLAMINAR_ROCM_FA2_PROFILE_FORMAT=FP16 \
-LLAMINAR_ROCM_FA2_PROFILE_MODE=context \
-rocprofv3 --kernel-trace --stats --output-directory /tmp/rocm-fa2-qwen7 \
-  -- ./build_v2_release/tests/v2/v2_perf_rocm_flash_attention_prefill \
-  --gtest_filter=ROCmFlashAttentionContextParallelPerf.ExactCandidateProfilerLaunch
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  LLAMINAR_ROCM_FA2_PROFILE_GEOMETRY=qwen7_tp1 \
+  LLAMINAR_ROCM_FA2_PROFILE_M=128 \
+  LLAMINAR_ROCM_FA2_PROFILE_KV=8192 \
+  LLAMINAR_ROCM_FA2_PROFILE_CAPACITY=131072 \
+  LLAMINAR_ROCM_FA2_PROFILE_FORMAT=FP16 \
+  LLAMINAR_ROCM_FA2_PROFILE_MODE=context \
+  "${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" \
+    --kernel-trace --stats --output-format csv \
+    --output-directory /tmp/rocm-fa2-qwen7 \
+    -- ./build_v2_release/tests/v2/v2_perf_rocm_flash_attention_prefill \
+      --gtest_filter=ROCmFlashAttentionContextParallelPerf.ExactCandidateProfilerLaunch
 ```
 
 Use `LLAMINAR_ROCM_FA2_PROFILE_PHASE_BLOCKS`,
@@ -441,40 +476,43 @@ candidate. Leave them unset to profile the installed capture-time policy.
 
 ## Step 3: ISA deep-dive (occupancy + scheduling)
 
-`rocprof` tells you *which* kernel is slow; the LLVM toolchain tells you *why*. HIP
-executables can contain several target code objects. Extract the actual native
-agent's loaded object and verify its target, wave width and resource metadata.
-Pass a distinct positional host output to `llvm-objcopy --dump-section`, as
-shown below. With only an input path LLVM can rewrite the host ELF and replace
-a linker-name symlink. Use a read-only source mount or a private copy when
-inspecting a serving or comparison binary.
-
-The following extraction and resource examples are specifically gfx906.
+`rocprofv3` tells you *which* kernel is slow; the ROCm LLVM toolchain tells you
+*why*. HIP binaries and `.hip.o` objects store multi-arch device bundles in
+`.hip_fatbin`. Extract the actual native target's code object and verify its
+target, wave width, and resource/spill metadata. Pass a distinct positional host
+output (`/dev/null`) to `llvm-objcopy --dump-section` so LLVM never rewrites the
+input ELF or replaces a symlink.
 
 ```bash
+LLVM="${ROCM_PATH:-/opt/rocm-sdk}/llvm/bin"
 BINARY=build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison
+ARCH=gfx906   # replace with actual target from --list below (e.g. gfx1100)
 
-# 1. Extract the gfx906 code object
-llvm-objcopy \
-  --dump-section='__CLANG_OFFLOAD_BUNDLE__hipv4-amdgcn-amd-amdhsa--gfx906=/tmp/co.elf' \
-  "$BINARY" /dev/null
+# 1. Extract .hip_fatbin and list / unbundle the exact target code object
+"$LLVM/llvm-objcopy" --dump-section=.hip_fatbin=/tmp/fatbin.bin "$BINARY" /dev/null
+"$LLVM/clang-offload-bundler" --list --type=o --input=/tmp/fatbin.bin
+"$LLVM/clang-offload-bundler" --unbundle --type=o \
+  --targets="hipv4-amdgcn-amd-amdhsa--${ARCH}" \
+  --input=/tmp/fatbin.bin --output=/tmp/co.elf
 
-# 2. Read per-kernel resource metadata (VGPR / SGPR / LDS → occupancy)
-llvm-readelf --notes /tmp/co.elf 2>/dev/null | awk '
-  /\.name:/{name=$2} /\.vgpr_count:/{vgpr=$2} /\.sgpr_count:/{sgpr=$2}
-  /\.group_segment_fixed_size:/{lds=$2}
-  /\.wavefront_size:/{printf "%-60s VGPR=%-4s SGPR=%-4s LDS=%s\n",substr(name,1,60),vgpr,sgpr,lds}'
+# 2. Read per-kernel resource & spill metadata (VGPR / SGPR / spills / LDS)
+"$LLVM/llvm-readelf" --notes /tmp/co.elf 2>/dev/null | awk '
+  /\.name:/{name=$2} /\.vgpr_count:/{vgpr=$2} /\.vgpr_spill_count:/{vsp=$2}
+  /\.sgpr_count:/{sgpr=$2} /\.sgpr_spill_count:/{ssp=$2}
+  /\.group_segment_fixed_size:/{lds=$2} /\.private_segment_fixed_size:/{priv=$2}
+  /\.wavefront_size:/{printf "%-60s VGPR=%-3s(sp=%s) SGPR=%-3s(sp=%s) LDS=%-6s PRIV=%s\n",substr(name,1,60),vgpr,vsp,sgpr,ssp,lds,priv}'
 
-# 3. Full disassembly (~45k lines for the full binary)
-llvm-objdump -d --mcpu=gfx906 /tmp/co.elf > /tmp/disasm.txt
+# 3. Full disassembly (or pass --disassemble-symbols='<mangled-name>')
+"$LLVM/llvm-objdump" -d --mcpu="$ARCH" /tmp/co.elf > /tmp/disasm.txt
 
-# 4. Locate kernels (CK symbols are >1000 chars due to C++ templates)
+# 4. Locate kernels
 grep -n '<_Z' /tmp/disasm.txt | head -40
 ```
 
-For ROCm 7 objects that use `.hip_fatbin`, use the extraction workflow in the
-linked isolated-kernel reference. The unprofiled benchmark, rocprof evidence,
-and static ISA must always describe the same compiled candidate.
+The unprofiled benchmark, `rocprofv3` evidence, and static ISA must always
+describe the same compiled candidate. For RDC/multi-note DSO audits and
+`rocpd` code-object URI extraction, see
+[`references/rocprof-isolated-kernel.md`](references/rocprof-isolated-kernel.md#code-object-extraction-hip_fatbin).
 
 ### Read the metadata FIRST
 
@@ -552,18 +590,25 @@ bounds, buffering and occupancy independently on each new target.
 ## Step 5: Validate (correctness + the right benchmark)
 
 ```bash
-# Re-run the dispatch comparison and confirm rocprof GPU time improved
-rocprof --stats --timestamp on \
-  ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
-  --gtest_filter="*WideTileVariantComparison*"
-cat results.stats.csv | column -t -s,
+# Re-run the dispatch comparison and confirm rocprofv3 GPU time improved
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  "${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" \
+    --kernel-trace --stats --output-format csv \
+    --output-directory /tmp/rocm-dispatch-check --output-file dispatch \
+    -- ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
+      --gtest_filter="*WideTileVariantComparison*"
+column -t -s, < /tmp/rocm-dispatch-check/dispatch_kernel_stats.csv
 
-# Full-model ROCm parity must stay PASS
-ctest --test-dir build_v2_integration -R ".*Parity.*ROCM" --output-on-failure
+# Run ROCm replay regressions, ProductionTestPreflight, and static policies
+env -u HSA_OVERRIDE_GFX_VERSION ctest --test-dir build_v2_integration \
+  -L ProductionTestPreflight --output-on-failure
 ```
 
-Accept a change only if **`rocprof` per-dispatch GPU time** improves beyond noise AND
-parity stays PASS. A wallclock-only improvement on a PCIe-bound rig is not evidence.
+Accept a change only if **`rocprofv3` per-dispatch GPU time** and unprofiled
+Release end-to-end timing improve beyond noise AND all correctness gates pass
+(0-ULP replay tests, `ProductionTestPreflight`, and the frozen-history
+PyTorch/HF KLD accuracy panel — see `.agents/llaminar-testing/SKILL.md`). A
+wallclock-only improvement on a PCIe-bound rig is not evidence.
 
 Remember shape-dependence: V7/KT16 wins N-heavy shapes (FFN_Up, Gate, LM_Head), but
 K-heavy shapes (FFN_Down, AttnOut) still favor V1/V3's simpler/tall-K geometry. Tune and
@@ -623,40 +668,64 @@ arguments rather than the retired generic-training examples.
 
 ## gfx906 reference findings
 
-1. **Profile before optimizing.** `rocprof` revealed the real 6.6% gap hidden under a
-   misleading 19% wallclock gap — without it you optimize the wrong thing for days.
+1. **Profile before optimizing.** Per-dispatch `rocprofv3` attribution separates
+   real GPU kernel gaps from PCIe/host overhead — without it you optimize the
+   wrong phase.
 2. **Occupancy is table stakes, not a differentiator.** Below 2 waves nothing matters;
    above it, scheduling perfection bought nothing here.
-3. **The compiler is very good.** `unroll(disable)` got within 6.6% of hand-tuned CK;
-   forcing cross-iteration visibility (V6) added nothing.
-4. **CK's real edge is compile-time specialization** (`HasMainK`/`HasDoubleTail`/
-   `MNPadding` variants → zero boundary code in the hot path). V7 approximates this at
-   runtime with safe-tile splitting.
-5. **Wallclock on PCIe-bottlenecked systems is misleading** — always use `rocprof`.
+3. **The compiler is very good, but audit the ISA.** Check for LLVM hoisting
+   `v_cvt_f32_f16` / scale conversions before barriers (inserting pre-barrier
+   `s_waitcnt vmcnt(0)`), register-copy prefetch stalls (`w0 = w1` forcing
+   `vmcnt(0)` per iter), and `.text` bloat past L1 I-cache capacity.
+4. **Compile-time specialization wins hot loops.** Safe-tile splitting and
+   compact fast paths remove boundary branches and SGPR spills from the hot path.
+5. **Wallclock on PCIe-bottlenecked systems is misleading** — always attribute
+   kernels with `rocprofv3` and confirm end-to-end gains on unprofiled Release runs.
 
 ---
 
 ## Quick reference — one-liners
 
 ```bash
-# Build the all-variants benchmark
-cmake --build build_v2_release --target v2_perf_rocm_prefill_dispatch_comparison --parallel
+ROCM="${ROCM_PATH:-/opt/rocm-sdk}"
+LLVM="$ROCM/llvm/bin"
 
-# Truth: per-dispatch GPU kernel time
-rocprof --stats --timestamp on \
-  ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
-  --gtest_filter="*WideTileVariantComparison*" && cat results.stats.csv | column -t -s,
+# 1. Per-dispatch GPU kernel time on an isolated harness
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  "$ROCM/bin/rocprofv3" --kernel-trace --stats --output-format csv \
+    --output-directory /tmp/rocm-prof --output-file run \
+    -- ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison \
+      --gtest_filter="*WideTileVariantComparison*" && \
+  column -t -s, < /tmp/rocm-prof/run_kernel_stats.csv
 
-# gfx906-only ISA example; extract the actual loaded target for other cards
+# 2. Live-attach to a steady-state llaminar2 execution rank (preserves native MPI/NUMA)
+env -u HSA_OVERRIDE_GFX_VERSION \
+  "$ROCM/bin/rocprofv3" --attach <rank-pid> --attach-duration-msec 2500 \
+    --attach-children=false --attach-sync-output \
+    --kernel-trace --stats --output-format csv \
+    --output-directory /tmp/rocm-attach --output-file rank
+
+# 3. Hardware counters for one kernel family / iteration (separate memory groups on gfx906)
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  "$ROCM/bin/rocprofv3" --kernel-trace --output-format csv \
+    --kernel-include-regex '<demangled-kernel-regex>' --kernel-iteration-range 2 \
+    --pmc Wavefronts VALUUtilization VALUBusy SALUBusy LDSInsts LDSBankConflict \
+    --output-directory /tmp/rocm-pmc --output-file pmc \
+    -- ./build_v2_release/tests/v2/<isolated-perf-binary> --gtest_filter='<ExactTest>'
+
+# 4. Extract .hip_fatbin code object, resource/spill metadata, and ISA (replace gfx906 as needed)
 BINARY=build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison
-llvm-objcopy --dump-section='__CLANG_OFFLOAD_BUNDLE__hipv4-amdgcn-amd-amdhsa--gfx906=/tmp/co.elf' "$BINARY" /dev/null
-llvm-readelf --notes /tmp/co.elf 2>/dev/null | awk '/\.name:/{n=$2}/\.vgpr_count:/{v=$2}/\.sgpr_count:/{s=$2}/\.group_segment_fixed_size:/{l=$2}/\.wavefront_size:/{printf "%-60s VGPR=%-4s SGPR=%-4s LDS=%s\n",substr(n,1,60),v,s,l}'
-llvm-objdump -d --mcpu=gfx906 /tmp/co.elf > /tmp/disasm.txt
-grep -n '<_Z' /tmp/disasm.txt | head -40
+ARCH=gfx906
+"$LLVM/llvm-objcopy" --dump-section=.hip_fatbin=/tmp/fatbin.bin "$BINARY" /dev/null
+"$LLVM/clang-offload-bundler" --unbundle --type=o \
+  --targets="hipv4-amdgcn-amd-amdhsa--${ARCH}" --input=/tmp/fatbin.bin --output=/tmp/co.elf
+"$LLVM/llvm-readelf" --notes /tmp/co.elf 2>/dev/null | awk '
+  /\.name:/{n=$2}/\.vgpr_count:/{v=$2}/\.vgpr_spill_count:/{vs=$2}
+  /\.sgpr_count:/{s=$2}/\.sgpr_spill_count:/{ss=$2}/\.group_segment_fixed_size:/{l=$2}
+  /\.wavefront_size:/{printf "%-60s VGPR=%-3s(sp=%s) SGPR=%-3s(sp=%s) LDS=%s\n",substr(n,1,60),v,vs,s,ss,l}'
+"$LLVM/llvm-objdump" -d --mcpu="$ARCH" /tmp/co.elf > /tmp/disasm.txt
 
-# Force a variant
-LLAMINAR_ROCM_WIDE_TILE_V7=1 ./build_v2_release/tests/v2/v2_perf_rocm_prefill_dispatch_comparison --gtest_filter="*WideTileVariantComparison*"
-
-# Parity gate
-ctest --test-dir build_v2_integration -R ".*Parity.*ROCM" --output-on-failure
+# 5. Preflight & replay verification
+env -u HSA_OVERRIDE_GFX_VERSION ctest --test-dir build_v2_integration \
+  -L ProductionTestPreflight --output-on-failure
 ```

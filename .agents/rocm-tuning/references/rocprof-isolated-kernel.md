@@ -3,29 +3,31 @@
 Use this workflow after PerfStats has identified an expensive captured graph or
 fragment. Profile a standalone harness that invokes the exact production kernel
 entrypoint with the same geometry, tensor format, stream contract, and
-persistent workspace. Do not disable production graph capture to make rocprof
+persistent workspace. Do not disable production graph capture to make `rocprofv3`
 attach to whole-model inference.
 
 ## Timing trace
 
 Keep the canonical repeated timing run unprofiled. Use a separate one-iteration
-profiler run to identify dispatch indices and kernel symbols:
+`rocprofv3` run to identify dispatch indices and kernel symbols:
 
 ```bash
 RESULT=/tmp/llaminar-rocm-kernel-profile
-mkdir -p "$RESULT"
+rm -rf "$RESULT"
 
-HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
-rocprof --stats --timestamp on --basenames off \
-  -d "$RESULT" -o "$RESULT/dispatch.csv" \
-  ./build_v2_release/tests/v2/<isolated-perf-binary> \
-  --gtest_filter='Perf__ExactSuite.ExactProductionShape'
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
+  "${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" \
+    --kernel-trace --stats --output-format csv \
+    --output-directory "$RESULT" --output-file dispatch \
+    -- ./build_v2_release/tests/v2/<isolated-perf-binary> \
+      --gtest_filter='Perf__ExactSuite.ExactProductionShape'
 
-column -t -s, < "$RESULT/dispatch.stats.csv"
+column -t -s, < "$RESULT/dispatch_kernel_stats.csv"
 ```
 
 Repeat the unprofiled harness enough times to establish a stable median. Treat
-rocprof timing as attribution evidence, not as the canonical benchmark sample.
+`rocprofv3` timing as attribution evidence, not as the canonical benchmark sample.
 
 If a wrapper changes directory to collect native HIP graph DOT files, resolve
 the executable, saved plan and prompt to absolute paths **before** that change.
@@ -219,53 +221,65 @@ live-row work from retained allocation capacity. Summed durations are service
 attribution, not wall time or an overlap-aware critical path. Profiler timings
 never replace the unprofiled counterbalanced throughput certificate.
 
-## Candidate-only counters
+## Candidate-only counters (`rocprofv3`)
 
 Counter evidence belongs to one exact kernel/ISA/shape/M candidate. First read
-the timing CSV and identify the candidate's dispatch range. On the rocprof v1
-shipped with ROCm 7.1.1, `range: 1 : 3` selects dispatches 1 and 2. Confirm the
-semantics against the emitted CSV whenever the profiler version changes.
+`dispatch_kernel_trace.csv` to identify the candidate's demangled `Kernel_Name`
+and dispatch iteration index, and confirm counter availability for the target
+architecture with `"${ROCM_PATH:-/opt/rocm-sdk}/bin/rocprofv3" --list-avail`.
 
-Create a counter request such as `/tmp/rocm-counters.txt`:
-
-```text
-pmc : Wavefronts VALUUtilization VALUBusy SALUBusy LDSInsts LDSBankConflict ALUStalledByLDS
-range: 1 : 3
-pmc : FetchSize MemUnitBusy MemUnitStalled
-range: 1 : 3
-pmc : WriteSize
-range: 1 : 3
-pmc : L2CacheHit
-range: 1 : 3
-```
-
-Then run only the deterministic isolated harness under that request:
+Run separate `--pmc` passes for incompatible hardware counter groups on `gfx906`
+(combining `FetchSize`, `MemUnitBusy`, `MemUnitStalled`, and `WriteSize` in one
+pass can fail with counter-config error 38 and hang the profiler signal handler):
 
 ```bash
-COUNTERS=/tmp/rocm-counters.txt
+ROCM="${ROCM_PATH:-/opt/rocm-sdk}"
 RESULT=/tmp/llaminar-rocm-kernel-counters
-mkdir -p "$RESULT"
+rm -rf "$RESULT"
 
-HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
-rocprof -i "$COUNTERS" --timestamp on --basenames off \
-  -d "$RESULT" -o "$RESULT/counters.csv" \
-  ./build_v2_release/tests/v2/<isolated-perf-binary> \
-  --gtest_filter='Perf__ExactSuite.ExactProductionShape'
+# Pass 1: VALU / SALU / LDS metrics
+timeout --signal=TERM --kill-after=5s 120s \
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
+  "$ROCM/bin/rocprofv3" --kernel-trace --output-format csv \
+    --kernel-include-regex '<demangled-kernel-regex>' \
+    --kernel-iteration-range 2 \
+    --pmc Wavefronts VALUUtilization VALUBusy SALUBusy LDSInsts LDSBankConflict ALUStalledByLDS \
+    --output-directory "$RESULT/valu" --output-file valu \
+    -- ./build_v2_release/tests/v2/<isolated-perf-binary> \
+      --gtest_filter='Perf__ExactSuite.ExactProductionShape'
+
+# Pass 2: Read memory metrics (separate pass from WriteSize on gfx906)
+timeout --signal=TERM --kill-after=5s 120s \
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
+  "$ROCM/bin/rocprofv3" --kernel-trace --output-format csv \
+    --kernel-include-regex '<demangled-kernel-regex>' \
+    --kernel-iteration-range 2 \
+    --pmc FetchSize MemUnitBusy MemUnitStalled \
+    --output-directory "$RESULT/fetch" --output-file fetch \
+    -- ./build_v2_release/tests/v2/<isolated-perf-binary> \
+      --gtest_filter='Perf__ExactSuite.ExactProductionShape'
+
+# Pass 3: WriteSize / L2CacheHit (separate passes as required by HW limits)
+timeout --signal=TERM --kill-after=5s 120s \
+env -u HSA_OVERRIDE_GFX_VERSION HSA_TOOLS_ROCPROFILER_V1_TOOLS=0 \
+  HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 \
+  "$ROCM/bin/rocprofv3" --kernel-trace --output-format csv \
+    --kernel-include-regex '<demangled-kernel-regex>' \
+    --kernel-iteration-range 2 \
+    --pmc WriteSize --pmc L2CacheHit \
+    --output-directory "$RESULT/mem" --output-file mem \
+    -- ./build_v2_release/tests/v2/<isolated-perf-binary> \
+      --gtest_filter='Perf__ExactSuite.ExactProductionShape'
 ```
 
-MI50 cannot collect every derived memory metric in one hardware pass. If
-rocprof reports `Input metrics out of HW limit`, retain its valid grouping or
-split the metrics into separate `pmc` records. rocprof reruns the executable for
-each record, so inputs and dispatch ordering must remain deterministic.
-
-For `rocprofv3`, use separate invocations for these memory groups as well:
-`--pmc FetchSize MemUnitBusy MemUnitStalled`, then `--pmc WriteSize`.
-Combining all four on gfx906 can fail with counter-config error 38 and leave
-the profiler's signal handler waiting on its own queue. Put diagnostic launches
-under a bounded process timeout; confirm the owned MPI/profiler process tree
-has exited before any benchmark. Terminate only that diagnostic if necessary.
-This is failed instrumentation, not a successful zero-traffic sample. Never
-reuse an unprofiled timing sample that overlaps the lingering helper.
+Multiple `--pmc` arguments in one `rocprofv3` command default to
+`--replay-mode application` (rerunning the executable per group, so inputs and
+dispatch ordering must stay deterministic). Always bound diagnostic launches
+with `timeout` and confirm the profiler/MPI process tree has exited before any
+canonical benchmark. A failed or timed-out counter pass is invalid evidence,
+never a zero-traffic sample.
 
 Resolve the profiler from the SDK used to compile the binary, not an unrelated
 `rocprofv3` earlier on `PATH`. Check `${ROCM_PATH}/bin/rocprofv3 --version` and
@@ -490,28 +504,31 @@ comparator, broadcast the winning lane, and advance only its cursor. This
 changes comparison topology without changing floating-point arithmetic, but it
 must still pass the all-M grouped-versus-serial byte sweep.
 
-## ROCm 7 code-object extraction
+## Code-object extraction (`.hip_fatbin`)
 
-ROCm 7 HIP objects commonly store a bundle in `.hip_fatbin`. Extract the exact
-target from the compiled object with the installed ROCm LLVM tools:
+HIP objects and linked binaries store their multi-target device bundle in
+`.hip_fatbin`. Extract the exact target from the compiled object or binary with
+the selected SDK's ROCm LLVM tools:
 
 ```bash
+LLVM="${ROCM_PATH:-/opt/rocm-sdk}/llvm/bin"
 OBJ=build_v2_release/CMakeFiles/<target>.dir/path/Kernel.hip.o
+ARCH=gfx906   # use exact target from --list below
 
-/opt/rocm/llvm/bin/llvm-objcopy \
+"$LLVM/llvm-objcopy" \
   --dump-section .hip_fatbin=/tmp/kernel.hip_fatbin "$OBJ" /dev/null
-/opt/rocm/llvm/bin/clang-offload-bundler \
+"$LLVM/clang-offload-bundler" \
   --list --type=o --input=/tmp/kernel.hip_fatbin
-/opt/rocm/llvm/bin/clang-offload-bundler \
+"$LLVM/clang-offload-bundler" \
   --unbundle --type=o \
-  --targets=hipv4-amdgcn-amd-amdhsa--gfx906 \
+  --targets="hipv4-amdgcn-amd-amdhsa--${ARCH}" \
   --input=/tmp/kernel.hip_fatbin \
-  --output=/tmp/kernel.gfx906.co
+  --output="/tmp/kernel.${ARCH}.co"
 
-/opt/rocm/llvm/bin/llvm-readelf --notes /tmp/kernel.gfx906.co
-/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=gfx906 \
+"$LLVM/llvm-readelf" --notes "/tmp/kernel.${ARCH}.co"
+"$LLVM/llvm-objdump" -d --mcpu="$ARCH" \
   --disassemble-symbols='<mangled-kernel-symbol>' \
-  /tmp/kernel.gfx906.co
+  "/tmp/kernel.${ARCH}.co"
 ```
 
 Use the exact target printed by `clang-offload-bundler --list`; do not assume
