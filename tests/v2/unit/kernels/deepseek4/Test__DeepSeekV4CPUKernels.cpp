@@ -399,7 +399,8 @@ TEST(DeepSeekV4CPUKernels, SparseAttentionImageSpansAreBidirectionalAndChunkSafe
             SparseAttentionArgs a{{rows, nullptr}, heads, format, window, ratio, 0, CompressedAccess::All,
                                   1.0f / std::sqrt(float(dim)), rope, pos.data(), &q[start * heads * dim],
                                   &kv[start * dim], ring.data(), pool.data(), nullptr, sinks.data(),
-                                  &out[start * heads * dim], tok ? tok + start : nullptr, tok ? ids : ImageSentinelIds{}};
+                                  &out[start * heads * dim], nullptr, 1, tok ? tok + start : nullptr,
+                                  tok ? ids : ImageSentinelIds{}};
             k->sparseAttention(a, nullptr);
             RawStoreArgs s{{rows, nullptr}, format, window, pos.data(), &kv[start * dim], ring.data()};
             k->rawStore(s, nullptr);
