@@ -19,14 +19,23 @@ namespace llaminar2::rocm {
 /** @brief Lookup primary and mixed production codebook pairs in Shard 0. */
 const void* fastFullNativeHCFFNShard0Function(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
+/** @brief Lookup L1I-compact primary Q4_K/Q5_K/Q8_0 pairs in Shard 0. */
+const void* fastFullNativeHCFFNShard0CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
 /** @brief Lookup homogeneous standard K-quant and legacy codebook pairs in Shard 1a. */
 const void* fastFullNativeHCFFNShard1aFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
 /** @brief Lookup Q2_K/Q8_0 and mixed GGUF codebook pairs in Shard 1b. */
 const void* fastFullNativeHCFFNShard1bFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
+/** @brief Lookup L1I-compact homogeneous Q8_0 triple in Shard 1b. */
+const void* fastFullNativeHCFFNShard1bCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
 /** @brief Lookup IQ-grid codebook pairs in Shard 2. */
 const void* fastFullNativeHCFFNShard2Function(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup L1I-compact universal all-19-codebook entry in Shard 2. */
+const void* fastFullNativeHCFFNShard2CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
 /**
  * @brief Resolve the exact sharded fast full HC/FFN kernel for sealed execution masks.
@@ -114,8 +123,15 @@ inline std::size_t fastFullNativeHCFFNDynamicBytes(
     const std::size_t panel_bytes = 2u * slab_blocks * 64u * sizeof(std::uint32_t);
     const std::size_t norm_bytes = ((256u + 2u * H) * sizeof(float) + 15u) & ~std::size_t(15u);
     const std::size_t h2_bytes = ((H * 2u) + 15u) & ~std::size_t(15u);
+    const std::size_t pair_count = H >> 1;
+    const std::size_t part_pairs = (pair_count + 7u) >> 3;
+    const std::size_t part_q4 = part_pairs >> 2;
+    const std::size_t router_1b_bytes =
+        (part_q4 > 0u && ((part_pairs & 3u) == 0u) && (part_pairs * 8u == pair_count))
+            ? (hidden_bytes + (1u + 9u) * 8u * (part_q4 + 1u) * 16u)
+            : 0u;
     const std::size_t down_bytes = (((routes * F + S) / 32u) * 48u + (routes + 1u) * 64u * sizeof(float) + 15u) & ~std::size_t(15u);
-    const std::size_t desired = std::max({baseline_dynamic_bytes, hidden_bytes + panel_bytes, hidden_bytes + h2_bytes, norm_bytes, down_bytes});
+    const std::size_t desired = std::max({baseline_dynamic_bytes, hidden_bytes + panel_bytes, hidden_bytes + h2_bytes, router_1b_bytes, norm_bytes, down_bytes});
     const std::size_t capped = max_dynamic_bytes & ~std::size_t(15u);
     return std::min(desired, capped);
 }
@@ -138,6 +154,143 @@ inline const void* selectFullNativeHCFFNKernelFunction(
             return fast;
     }
     return fullNativeHCFFNKernelFunction(program);
+}
+
+/**
+ * @brief Verify that admitted grid and dynamic LDS satisfy every L1I-compact megakernel invariant.
+ * @param args Cold-resolved complete full HC/FFN arguments.
+ * @param grid Admitted resident cooperative CTA count.
+ * @param dynamic_bytes Admitted dynamic LDS extent in bytes.
+ * @return True iff every compact-path invariant is statically guaranteed across all CTAs.
+ */
+inline bool fastFullNativeHCFFNCompactEligible(
+    const FullNativeHCFFNArgs& args,
+    unsigned grid,
+    std::size_t dynamic_bytes) noexcept
+{
+    const auto& hc = args.prefix.hc;
+    const auto& ffn = args.suffix.ffn;
+    if (args.prefix.output_demand.bits() != 0u ||
+        args.prefix.selected_descriptor_demand != MoESelectedDescriptorDemand::AcquiredBankOnly)
+        return false;
+    if (grid <= 4u || dynamic_bytes == 0u || dynamic_bytes > 65536u || (dynamic_bytes & 15u) != 0u)
+        return false;
+
+    const unsigned H = static_cast<unsigned>(hc.norm.hidden);
+    const unsigned R = static_cast<unsigned>(hc.down_weights.n);
+    const unsigned K = static_cast<unsigned>(hc.down_weights.k);
+    const unsigned F = static_cast<unsigned>(ffn.routed_columns);
+    const unsigned S = static_cast<unsigned>(ffn.shared_columns);
+    const unsigned routes = static_cast<unsigned>(ffn.top_k);
+    const unsigned experts = static_cast<unsigned>(ffn.experts);
+    const unsigned total_parts = static_cast<unsigned>(hc.partitions);
+    const unsigned down_blocks = K >> 5;
+    const unsigned up_groups = static_cast<unsigned>(hc.up.weights.blocks_per_row);
+    const unsigned words = static_cast<unsigned>(dynamic_bytes >> 2);
+
+    if (H == 0u || H != static_cast<unsigned>(ffn.hidden_columns) || (H & 31u) != 0u || (H >> 2) > 640u)
+        return false;
+    if (experts != 512u || routes < 2u || routes >= 16u || F == 0u || F > 160u || S == 0u || (S & 31u) != 0u)
+        return false;
+    if (hc.down_weights.codebook_id != 19u || hc.down_weights.mins || hc.down_weights.emins ||
+        hc.up.weights.codebook_id != 19u || hc.up.weights.mins || hc.up.weights.emins)
+        return false;
+    if (R == 0u || total_parts == 0u || down_blocks == 0u || (down_blocks % total_parts) != 0u || up_groups == 0u)
+        return false;
+
+    // Prefix Phase 2 (M5d ColDown) single-panel <=2048-task guarantee across all bid >= 4 CTAs.
+    const unsigned dn_lds_rem = (words > down_blocks * 9u) ? (words - down_blocks * 9u) : 0u;
+    const unsigned dn_col_stride = down_blocks + total_parts;
+    const unsigned max_d_cols = (R + (grid - 4u) - 1u) / (grid - 4u);
+    if (dn_lds_rem < dn_col_stride * max_d_cols || down_blocks * max_d_cols > 2048u)
+        return false;
+
+    // Prefix Phase 3 (HC Up) single-panel <=2048-task guarantee across all CTAs.
+    const unsigned max_up_n = (H + grid - 1u) / grid;
+    const unsigned min_up_n = H / grid;
+    if (min_up_n == 0u || max_up_n > 256u || words < 8u * up_groups * max_up_n ||
+        4u * max_up_n * up_groups > 2048u)
+        return false;
+
+    // Suffix Phase 1 (1-Batch 4-SIMD Router + deferred Phase-2 Shared).
+    const unsigned hidden_bytes = (H >> 5) * 48u;
+    if (dynamic_bytes <= hidden_bytes)
+        return false;
+    const unsigned avail_after_hidden = static_cast<unsigned>(dynamic_bytes - hidden_bytes);
+    const unsigned pair_count = H >> 1;
+    const unsigned part_pairs = (pair_count + 7u) >> 3;
+    const unsigned part_q4 = part_pairs >> 2;
+    const unsigned part_stride = part_q4 + 1u;
+    const unsigned row_q4 = pair_count >> 2;
+    const unsigned min_nl = experts / grid;
+    const unsigned max_nl = (experts + grid - 1u) / grid;
+    const unsigned h2_bytes_pad = 8u * part_stride * 16u;
+    if (min_nl == 0u || max_nl > 12u || part_q4 == 0u || (part_pairs & 3u) != 0u ||
+        part_pairs * 8u != pair_count || max_nl * row_q4 > 3072u ||
+        (reinterpret_cast<std::uintptr_t>(args.suffix.router_weights) & 15u) != 0u ||
+        avail_after_hidden < h2_bytes_pad + max_nl * 8u * part_stride * 16u)
+        return false;
+
+    const unsigned shared_tiles32 = S >> 5;
+    if (shared_tiles32 == 0u || ffn.shared_gate_policy.maximum > 16u ||
+        grid < 1u + shared_tiles32 + routes * 5u ||
+        2u * 16u * 32u * sizeof(float) > avail_after_hidden)
+        return false;
+
+    // Suffix Phase 2 (Routed GateUp <=32 cols/CTA).
+    const unsigned rt_ctas = grid - shared_tiles32 - 1u;
+    const unsigned min_owners = rt_ctas / routes;
+    if (min_owners == 0u)
+        return false;
+    const unsigned max_bal_cols = (F + min_owners - 1u) / min_owners;
+    if (max_bal_cols > 32u)
+        return false;
+
+    // Suffix Phase 3 (Activated Q8 <=640 quads + preloaded 16-wave parallel-fold Down).
+    const unsigned values = routes * F + S;
+    if (((values >> 2) & 7u) != 0u || (values >> 2) > 640u)
+        return false;
+    const unsigned down_q8_bytes = (values >> 5) * 48u;
+    if (dynamic_bytes <= down_q8_bytes)
+        return false;
+    const unsigned avail_after_down_q8 = static_cast<unsigned>(dynamic_bytes - down_q8_bytes);
+    const unsigned min_count_all = H / grid;
+    const unsigned max_count_all = (H + grid - 1u) / grid;
+    const unsigned f_blocks = F >> 5;
+    const unsigned s_blocks = S >> 5;
+    const unsigned total_items = routes * f_blocks + s_blocks;
+    constexpr unsigned kFastPhaseProjectionBytes = 48u;
+    const unsigned descs_bytes = ((routes + 1u) * kFastPhaseProjectionBytes + 15u) & ~15u;
+    if (min_count_all == 0u || max_count_all > 64u || f_blocks == 0u || s_blocks == 0u ||
+        descs_bytes + (total_items + routes + 1u) * max_count_all * sizeof(float) > avail_after_down_q8)
+        return false;
+
+    return true;
+}
+
+/**
+ * @brief Select the L1I-compact fast full HC/FFN kernel when geometry and codebooks qualify.
+ * @return Compact kernel pointer, or nullptr to stay on the general fast megakernel.
+ */
+inline const void* selectFullNativeHCFFNCompactKernelFunction(
+    const FullNativeHCFFNArgs& args,
+    unsigned grid,
+    std::size_t dynamic_bytes) noexcept
+{
+    if (!fastFullNativeHCFFNCompactEligible(args, grid, dynamic_bytes))
+        return nullptr;
+    const auto& exec = args.suffix.ffn.execution;
+    if (const void* fn = fastFullNativeHCFFNShard0CompactFunction(exec))
+    {
+        const bool is_q4_gate = (exec.routed_gate == (std::uint32_t{1} << 5u));
+        if (!is_q4_gate || (args.suffix.ffn.hidden_columns == 2560 &&
+                            args.suffix.ffn.routed_gate_policy.maximum == 16u))
+            return fn;
+        return nullptr;
+    }
+    if (const void* fn = fastFullNativeHCFFNShard1bCompactFunction(exec))
+        return fn;
+    return fastFullNativeHCFFNShard2CompactFunction(exec);
 }
 
 } // namespace llaminar2::rocm

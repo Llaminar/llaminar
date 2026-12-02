@@ -39,6 +39,28 @@ const void* fastFullNativeHCFFNShard0Function(const ResidentMoEFFNExecutionMasks
     return nullptr;
 }
 
+const void* fastFullNativeHCFFNShard0CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
+{
+    using namespace fast_full_hc_ffn;
+    std::uint8_t g = 0u, d = 0u, s = 0u;
+    bool exp = false;
+    if (!decodeFastKey(execution, g, d, s, exp) || exp || s != 19u)
+        return nullptr;
+
+#define LLAMINAR_FAST_COMPACT_PAIR(G, D) \
+    if (g == (G) && d == (D)) \
+        return reinterpret_cast<const void*>(&fastFullNativeHCFFNKernel<(G), (D), 19u, false, true>);
+
+    LLAMINAR_FAST_COMPACT_PAIR(5u, 7u)
+    LLAMINAR_FAST_COMPACT_PAIR(5u, 19u)
+    LLAMINAR_FAST_COMPACT_PAIR(7u, 19u)
+    LLAMINAR_FAST_COMPACT_PAIR(5u, 5u)
+    LLAMINAR_FAST_COMPACT_PAIR(7u, 7u)
+
+#undef LLAMINAR_FAST_COMPACT_PAIR
+    return nullptr;
+}
+
 const void* fastMappedFFNSuffixShard0Function(const ResidentMoEFFNExecutionMasks& execution) noexcept
 {
     using namespace fast_full_hc_ffn;

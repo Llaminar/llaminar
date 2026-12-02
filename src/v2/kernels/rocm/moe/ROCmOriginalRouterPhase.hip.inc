@@ -1262,10 +1262,59 @@ struct SelectorIntermediateValues {
  * @details This is the single canonical arithmetic body. Selection-only callers
  * must defer public probability overwrite until every CTA finished reading logits.
  */
+template<int Stride>
+__device__ __forceinline__ unsigned routerSwizzleXorU32(unsigned v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (Stride == 1)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x041F));
+    if constexpr (Stride == 2)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x081F));
+    if constexpr (Stride == 4)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x101F));
+    if constexpr (Stride == 8)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x201F));
+    if constexpr (Stride == 16) return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x401F));
+    return __shfl_xor(v, Stride, 64);
+#else
+    return v;
+#endif
+}
+
+template<int Stride>
+__device__ __forceinline__ void routerCmpExchU32(unsigned& v, bool want_max) {
+    const unsigned o = routerSwizzleXorU32<Stride>(v);
+    v = want_max ? (v > o ? v : o) : (v < o ? v : o);
+}
+
+__device__ __forceinline__ void routerBitonic64DescU32(unsigned& v, unsigned lane) {
+    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) ^ ((lane & 2u) != 0u));
+    const bool d4 = ((lane & 4u) == 0u);
+    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d4);
+    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d4);
+    const bool d8 = ((lane & 8u) == 0u);
+    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d8);
+    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d8);
+    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d8);
+    const bool d16 = ((lane & 16u) == 0u);
+    routerCmpExchU32<8>(v, ((lane & 8u) == 0u) == d16);
+    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d16);
+    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d16);
+    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d16);
+    const bool d32 = ((lane & 32u) == 0u);
+    routerCmpExchU32<16>(v, ((lane & 16u) == 0u) == d32);
+    routerCmpExchU32<8>(v, ((lane & 8u) == 0u) == d32);
+    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d32);
+    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d32);
+    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d32);
+    routerCmpExchU32<32>(v, (lane & 32u) == 0u);
+    routerCmpExchU32<16>(v, (lane & 16u) == 0u);
+    routerCmpExchU32<8>(v, (lane & 8u) == 0u);
+    routerCmpExchU32<4>(v, (lane & 4u) == 0u);
+    routerCmpExchU32<2>(v, (lane & 2u) == 0u);
+    routerCmpExchU32<1>(v, (lane & 1u) == 0u);
+}
+
 template<bool SelectQueueSwaps=false,unsigned LogicalThreads=256,bool WriteProbabilities=true,
     WorkgroupJoinMemory JoinMemory=WorkgroupJoinMemory::GlobalAndLDS,
     TopKTransferPolicy Transfer=TopKTransferPolicy::Indexed,
-    SelectorIntermediateStorage Intermediate=SelectorIntermediateStorage::Shared,bool SumAtSelection=false,bool PackedQueue=false>
+    SelectorIntermediateStorage Intermediate=SelectorIntermediateStorage::Shared,bool SumAtSelection=false,bool PackedQueue=false,
+    bool ParallelBitonic512=false,bool CompactExact512=false>
 __device__ __forceinline__ void selectProbabilities(const float* logits,float* published_logits,
     int num_experts,int top_k,bool normalize_weights,RouterSelectionShared& scratch)
 {
@@ -1290,7 +1339,93 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     const bool fuse_inv_sum_into_packed = (!WriteProbabilities && SumAtSelection && PackedQueue && num_experts > 256);
     bool use_raw_logits = false;
     float inv_sum = 1.0f;
-    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue) {
+    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512) {
+        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 512u, 1)) {
+            // 8-wave pure-32-bit ds_swizzle bitonic TopK for 512 experts (!normalize_weights on routed CTAs;
+            // bid==0 normalize_weights goes directly to exact_softmax with ~4 us slack before Barrier 4,
+            // saving ~4 KB of L1I footprint while preserving 100% 0-ULP bit-exact IDs & weights!).
+            const unsigned u_tid = selector_thread;
+            const unsigned u_wave = u_tid >> 6;
+            const unsigned u_lane = u_tid & 63u;
+            const int sel_ext = (top_k + 1 < 512) ? (top_k + 1) : 512;
+            auto* lds_k = reinterpret_cast<unsigned*>(expert_probs); // [0..127] stage keys, [128..143] top keys, [144..151] per-wave bad flags
+            unsigned my_key = 0u;
+            if (u_wave < 8u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                const auto* g_logits = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                    reinterpret_cast<std::uintptr_t>(logits));
+#else
+                const float* g_logits = logits;
+#endif
+                const float my_val = g_logits[u_tid];
+                const unsigned bits = __builtin_bit_cast(unsigned, my_val);
+                const bool is_bad = ((bits & 0x7f800000u) == 0x7f800000u);
+                const unsigned wave_bad = (__ballot(is_bad) != 0ull) ? 1u : 0u;
+                if (u_lane == 0u) lds_k[144u + u_wave] = wave_bad;
+                my_key = orderedRouteKey32(my_val);
+                unsigned k = my_key;
+                routerBitonic64DescU32(k, u_lane);
+                if (u_lane < 16u) lds_k[u_wave * 16u + u_lane] = k;
+            }
+            workgroupJoin<JoinMemory>();
+            if (u_wave < 2u) {
+                const unsigned run = u_lane >> 4, pos = u_lane & 15u;
+                const unsigned src = (run & 1u) ? ((run << 4) + (15u - pos)) : u_lane;
+                unsigned k = lds_k[u_wave * 64u + src];
+                const bool d32 = ((u_lane & 32u) == 0u);
+                routerCmpExchU32<16>(k, ((u_lane & 16u) == 0u) == d32);
+                routerCmpExchU32<8>(k, ((u_lane & 8u) == 0u) == d32);
+                routerCmpExchU32<4>(k, ((u_lane & 4u) == 0u) == d32);
+                routerCmpExchU32<2>(k, ((u_lane & 2u) == 0u) == d32);
+                routerCmpExchU32<1>(k, ((u_lane & 1u) == 0u) == d32);
+                routerCmpExchU32<32>(k, (u_lane & 32u) == 0u);
+                routerCmpExchU32<16>(k, (u_lane & 16u) == 0u);
+                routerCmpExchU32<8>(k, (u_lane & 8u) == 0u);
+                routerCmpExchU32<4>(k, (u_lane & 4u) == 0u);
+                routerCmpExchU32<2>(k, (u_lane & 2u) == 0u);
+                routerCmpExchU32<1>(k, (u_lane & 1u) == 0u);
+                if (u_lane < 16u) lds_k[u_wave * 16u + u_lane] = k;
+            }
+            workgroupJoin<JoinMemory>();
+            if (u_wave == 0u) {
+                unsigned k = 0u;
+                if (u_lane < 16u) k = lds_k[u_lane];
+                else if (u_lane < 32u) k = lds_k[16u + (31u - u_lane)];
+                routerCmpExchU32<16>(k, (u_lane & 16u) == 0u);
+                routerCmpExchU32<8>(k, (u_lane & 8u) == 0u);
+                routerCmpExchU32<4>(k, (u_lane & 4u) == 0u);
+                routerCmpExchU32<2>(k, (u_lane & 2u) == 0u);
+                routerCmpExchU32<1>(k, (u_lane & 1u) == 0u);
+                const float val = orderedRouteKey32ToFloat(k);
+                const float top0_val = __shfl(val, 0, 64);
+                const float prev_val = __shfl_up(val, 1, 64);
+                bool lane_bad = false;
+                if (static_cast<int>(u_lane) == top_k - 1 && !(top0_val - val < 70.0f)) lane_bad = true;
+                if (u_lane > 0u && static_cast<int>(u_lane) < sel_ext) {
+                    const float diff = prev_val - val;
+                    if (diff <= 1e-5f) lane_bad = true; // exact ties or <1e-5f defer to exact_softmax!
+                }
+                const bool any_nonfinite = (__ballot(u_lane < 8u && lds_k[144u + u_lane] != 0u) != 0ull);
+                const bool ok = !any_nonfinite && (__ballot(lane_bad) == 0ull);
+                if (static_cast<int>(u_lane) < top_k) lds_k[128u + u_lane] = k;
+                if (u_lane == 0u) shared_sum[0] = ok ? 1.0f : 0.0f;
+            }
+            workgroupJoin<JoinMemory>();
+            if (__builtin_expect(shared_sum[0] != 0.0f, 1)) {
+                const unsigned kth_key = lds_k[128u + static_cast<unsigned>(top_k - 1)];
+                if (u_wave < 8u && my_key >= kth_key) {
+                    for (int s = 0; s < top_k; ++s) {
+                        if (my_key == lds_k[128u + static_cast<unsigned>(s)])
+                            scratch.selected_ids[s] = static_cast<int>(u_tid);
+                    }
+                }
+                workgroupJoin<JoinMemory>();
+                return;
+            }
+            goto exact_softmax;
+        }
+    }
+    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && !CompactExact512) {
         use_raw_logits = (!normalize_weights && num_experts > 256 && num_experts <= kDeviceMoEMaxExperts && top_k < kDeviceMoEMaxTopK);
         if (use_raw_logits) {
             // Direct wave-0 register raw-logit TopK: single-burst 8-load read, zero-ds_bpermute waveMaxU32,
@@ -1420,9 +1555,12 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     }
 exact_softmax:
     {
+    if constexpr (CompactExact512) {
+        if (__builtin_expect(num_experts != 512, 0)) __builtin_trap();
+    }
     float max_val = -FLT_MAX;
     if constexpr (Intermediate == SelectorIntermediateStorage::ThreadPair) {
-        if (__builtin_expect(num_experts == 512, 1)) {
+        if (CompactExact512 || __builtin_expect(num_experts == 512, 1)) {
             if (selector_thread < LogicalThreads) {
 #if defined(__HIP_DEVICE_COMPILE__)
                 const auto* gl = reinterpret_cast<const float __attribute__((address_space(1)))*>(
@@ -1437,7 +1575,7 @@ exact_softmax:
                 retained.second = v1;
                 max_val = fmaxf(fmaxf(-FLT_MAX, v0), v1);
             }
-        } else {
+        } else if constexpr (!CompactExact512) {
             for (int expert = selector_thread; expert < num_experts && selector_thread<LogicalThreads;
                  expert += LogicalThreads)
             {
@@ -1484,20 +1622,29 @@ exact_softmax:
     // and 512 LDS writes/reads while preserving 100% bit-exact probabilities and ties!
     float sum = 0.0f;
     if constexpr (Intermediate == SelectorIntermediateStorage::ThreadPair) {
-        if (__builtin_expect(num_experts == 512, 1)) {
+        if (CompactExact512 || __builtin_expect(num_experts == 512, 1)) {
             if (selector_thread < LogicalThreads) {
-                const float e0 = expf(retained.first - max_val);
-                const float e1 = expf(retained.second - max_val);
-                if (fuse_inv_sum_into_packed) {
-                    expert_probs[selector_thread] = e0;
-                    expert_probs[selector_thread + LogicalThreads] = e1;
+                if constexpr (CompactExact512 && !WriteProbabilities && SumAtSelection && PackedQueue) {
+#pragma unroll 1
+                    for (unsigned p = 0u; p < 2u; ++p) {
+                        const float ep = expf(((p == 0u) ? retained.first : retained.second) - max_val);
+                        expert_probs[selector_thread + p * LogicalThreads] = ep;
+                        sum += ep;
+                    }
                 } else {
-                    retained.first = e0;
-                    retained.second = e1;
+                    const float e0 = expf(retained.first - max_val);
+                    const float e1 = expf(retained.second - max_val);
+                    if (fuse_inv_sum_into_packed) {
+                        expert_probs[selector_thread] = e0;
+                        expert_probs[selector_thread + LogicalThreads] = e1;
+                    } else {
+                        retained.first = e0;
+                        retained.second = e1;
+                    }
+                    sum = (0.0f + e0) + e1;
                 }
-                sum = (0.0f + e0) + e1;
             }
-        } else {
+        } else if constexpr (!CompactExact512) {
             for (int expert = selector_thread; expert < num_experts && selector_thread<LogicalThreads;
                  expert += LogicalThreads)
             {
@@ -1547,30 +1694,32 @@ exact_softmax:
         sum=shared_sum[0];
     }
     inv_sum=sum>0.0f ? 1.0f/sum : 0.0f;
-    if (!fuse_inv_sum_into_packed) {
-        for (int expert = selector_thread; expert < num_experts && selector_thread<LogicalThreads;
-             expert += LogicalThreads)
-        {
-            const float probability = retained.normalizationInput(expert_probs,expert,selector_thread) * inv_sum;
-            expert_probs[expert] = probability;
-            if constexpr(WriteProbabilities)published_logits[expert] = probability;
+    if constexpr (!(CompactExact512 && !WriteProbabilities && SumAtSelection && PackedQueue)) {
+        if (!fuse_inv_sum_into_packed) {
+            for (int expert = selector_thread; expert < num_experts && selector_thread<LogicalThreads;
+                 expert += LogicalThreads)
+            {
+                const float probability = retained.normalizationInput(expert_probs,expert,selector_thread) * inv_sum;
+                expert_probs[expert] = probability;
+                if constexpr(WriteProbabilities)published_logits[expert] = probability;
+            }
+            workgroupJoin<JoinMemory>();
         }
-        workgroupJoin<JoinMemory>();
     }
     }
 
     auto& selected_ids=scratch.selected_ids;
     auto& selected_weights=scratch.selected_weights;
     float fused_selected_sum=0.0f;
-    if (num_experts > 256) {
+    if (CompactExact512 || num_experts > 256) {
         if constexpr (PackedQueue && SumAtSelection) {
-            const float sel_scale = fuse_inv_sum_into_packed ? inv_sum : 1.0f;
+            const float sel_scale = (CompactExact512 || fuse_inv_sum_into_packed) ? inv_sum : 1.0f;
             fused_selected_sum=packedQueue512(expert_probs, num_experts, top_k, selected_ids, selected_weights, sel_scale);
         } else {
             fused_selected_sum=::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<8, SelectQueueSwaps, Transfer,SumAtSelection,PackedQueue>(
                 expert_probs, num_experts, top_k, selected_ids, selected_weights);
         }
-    } else {
+    } else if constexpr (!CompactExact512) {
         fused_selected_sum=::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<4, SelectQueueSwaps, Transfer,SumAtSelection>(
             expert_probs, num_experts, top_k, selected_ids, selected_weights);
     }

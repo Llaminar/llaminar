@@ -115,7 +115,7 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
     NativeEmbeddingIQTables iq_tables{};
     if(uses_fast&&!rocmNativeEmbeddingIQTableView(device.ordinal,&iq_tables))
         throw std::runtime_error("Full native HC/FFN could not resolve cold IQ grid addresses");
-    const auto admission=NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
+    auto admission=NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
         device,function,1024,dynamic_bytes,generation,NativeResidentLaunchPolicy::Ordinary);
     const auto& hc=args.prefix.hc;
     using Geometry=PersistentHCReadGeometry<1024>;
@@ -132,6 +132,15 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
         throw std::invalid_argument("Full native HC/FFN requires a declared HC grid policy");
     const unsigned grid=static_cast<unsigned>(std::min(useful,std::uint64_t(bound)));
     if(!grid)throw std::invalid_argument("Full native HC/FFN has no admitted useful resident grid");
+    if(uses_fast) {
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+            auto compact_adm=NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
+                device,compact_fn,1024,dynamic_bytes,generation,NativeResidentLaunchPolicy::Ordinary);
+            if(compact_adm.maximumGrid()>=grid) {
+                admission=std::move(compact_adm);
+            }
+        }
+    }
     args.prefix.hc.resident_grid=grid;args.suffix.ffn.resident_grid=grid;
     ResidentMoEFFNProgramEvidence evidence{.kind=ResidentMoEFFNLaunchKind::OrdinaryResident,.device=device,.generation=generation};
     evidence.entries[0]={admission.function(),grid,admission.threads(),admission.dynamicSharedBytes(),admission.resources()};
@@ -159,6 +168,12 @@ void launchFullNativeHCFFN(const PreparedMoEFFNProgram& program,const FullNative
     const auto dynamic_bytes=program.uses_fast_full_entry_
         ? fastFullNativeHCFFNDynamicBytes(args,base_dynamic_bytes,hardware.lds_per_block-sizeof(FullNativeHCFFNShared))
         : base_dynamic_bytes;
+    if(program.uses_fast_full_entry_) {
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+            if(program.evidence_.entries[0].function==compact_fn)
+                expected_function=compact_fn;
+        }
+    }
     if(!prefix_bytes||prefix_bytes>32768||(prefix_bytes&15u)||!program.cooperative_||program.cooperative_->policy()!=NativeResidentLaunchPolicy::Ordinary||
         program.evidence_.kind!=ResidentMoEFFNLaunchKind::OrdinaryResident||
         program.evidence_.entries[0].function!=expected_function||

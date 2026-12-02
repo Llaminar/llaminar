@@ -49,6 +49,17 @@ const void* fastFullNativeHCFFNShard2Function(const ResidentMoEFFNExecutionMasks
     return nullptr;
 }
 
+const void* fastFullNativeHCFFNShard2CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
+{
+    using namespace fast_full_hc_ffn;
+    if (execution.routed_gate != 0u && execution.routed_down != 0u &&
+        execution.shared_gate != 0u && execution.shared_down != 0u) {
+        return reinterpret_cast<const void*>(
+            &fastFullNativeHCFFNKernel<kFastDynamicCodebook, kFastDynamicCodebook, kFastDynamicCodebook, true, true>);
+    }
+    return nullptr;
+}
+
 const void* fastMappedFFNSuffixShard2Function(const ResidentMoEFFNExecutionMasks& execution) noexcept
 {
     using namespace fast_full_hc_ffn;
