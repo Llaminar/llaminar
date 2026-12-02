@@ -418,7 +418,7 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
             require(arena.registerExternalBuffer(id, tensor), "fixture arena registration failed");
         for (auto *input : std::array<TensorBase *, 6>{&query, &kv, &sinks, &positions, &live, &ring})
             std::memset(input->raw_mutable_data(), 0, input->size_bytes());
-        live.mutable_data()[0] = 1;
+        live.mutable_typed_data()[0] = 1;
         auto key = randomVector(kDim, 70);
         qat::apply(ActivationQuant::FP8NopeBF16Rope, key.data(), kDim, kRope);
         std::memcpy(kv.mutable_data(), key.data(), kDim * sizeof(float));
