@@ -185,6 +185,113 @@ __global__ __launch_bounds__(256,2) void decodeRows(ImmutableLookupConsumeArgs a
     for(std::uint64_t i=static_cast<std::uint64_t>(blockIdx.x)*256+threadIdx.x;i<size;i+=static_cast<std::uint64_t>(gridDim.x)*256)
         a.output[i]=lookup_detail::decode<Format>(a.nativeScratch+(i/width)*a.channel.rowBytes,i%width,tables);
 }
+/** @brief Single-CTA fused publish for small live row envelopes (eliminates 2 extra launches). */
+__global__ __launch_bounds__(256,1) void publishFused(ImmutableLookupPublishArgs a)
+{
+    __shared__ std::uint64_t s_idCount;
+    __shared__ std::uint64_t s_sequence;
+    if(threadIdx.x==0)
+    {
+        const int rows=a.tokenRows.liveRows?*a.tokenRows.liveRows:a.tokenRows.rows;
+        const auto generation=*a.generation;auto &state=*a.state;
+        if(rows<0||rows>a.tokenRows.rows||generation==0||state.issuedSequence!=state.consumedSequence||
+           state.issuedSequence==~std::uint64_t{0}||static_cast<std::uint64_t>(rows)>a.channel.maximumIds/16)invalid();
+        const auto sequence=++state.issuedSequence;
+        state.generation=generation;state.idCount=static_cast<std::uint64_t>(rows)*16;
+        state.nativeBytes=state.idCount*a.channel.rowBytes;state.status=0;
+        auto &request=*a.channel.request;
+        request.sequenceComplement=~sequence;request.generation=generation;request.generationComplement=~generation;
+        request.table=a.channel.table;request.tableComplement=~a.channel.table;
+        request.idCount=state.idCount;request.idCountComplement=~state.idCount;
+        request.idBytes=state.idCount*8;request.idBytesComplement=~request.idBytes;
+        request.rowBytes=a.channel.rowBytes;request.rowBytesComplement=~a.channel.rowBytes;
+        request.protocol=kImmutableLookupProtocol;request.protocolComplement=~kImmutableLookupProtocol;
+        s_idCount=state.idCount;
+        s_sequence=sequence;
+    }
+    __syncthreads();
+    const std::uint64_t idCount=s_idCount;
+    for(std::uint64_t i=threadIdx.x;i<idCount;i+=256)
+        a.channel.ids[i]=a.ids[i];
+    __threadfence_system();
+    __syncthreads();
+    if(threadIdx.x==0)
+        release(&a.channel.request->publication,s_sequence);
+}
+/** @brief Single-CTA fused wait, native copy, ack and decode for small live decode envelopes. */
+template<TensorType Format>
+__global__ __launch_bounds__(256,1) void consumeFused(
+    ImmutableLookupConsumeArgs a,int width,NativeEmbeddingIQTables tables,std::uint64_t timeout)
+{
+    alignas(64) __shared__ std::uint64_t words[sizeof(ImmutableLookupCompletion)/8];
+    __shared__ std::uint64_t acquired;
+    __shared__ std::uint64_t s_issued;
+    __shared__ std::uint64_t s_ok;
+    __shared__ std::uint64_t s_nativeBytes;
+    __shared__ std::uint64_t s_idCount;
+    if(threadIdx.x==0)
+    {
+        const auto issued=a.state->issuedSequence;
+        const auto start=wallClock();std::uint64_t sequence;
+        while((sequence=acquire(&a.channel.completion->publication))<issued&&wallClock()-start<timeout)
+        {
+#if defined(QFN_LOOKUP_CUDA)
+            __nanosleep(256);
+#else
+            __builtin_amdgcn_s_sleep(1);
+#endif
+        }
+        acquired=sequence;
+        s_issued=issued;
+    }
+    __syncthreads();
+    if(threadIdx.x<kLookupCompletionLiveBytes/8)
+        words[threadIdx.x]=fresh(reinterpret_cast<const std::uint64_t *>(a.channel.completion)+threadIdx.x);
+    __syncthreads();
+    if(threadIdx.x==0)
+    {
+        const auto &body=*reinterpret_cast<const ImmutableLookupCompletion *>(words);
+        const auto issued=s_issued;
+        const auto status=acquired<issued?ImmutableLookupStatus::TimedOut:
+            ImmutableLookupProtocol::validateCompletion(body,acquired,issued,a.state->generation,
+                a.channel.table,a.state->idCount,a.channel.rowBytes);
+        a.state->status=static_cast<std::uint64_t>(status);
+        if(status!=ImmutableLookupStatus::Success)
+        {
+            *a.healthy=0;
+            *a.error=static_cast<int>(sampling_math::DeviceGenerationError::ImmutableStorageFailure);
+            a.state->consumedSequence=issued;
+            release(&a.channel.acknowledgement->consumedSequence,issued);
+            s_ok=0;
+        }
+        else
+        {
+            s_ok=1;
+            s_nativeBytes=a.state->nativeBytes;
+            s_idCount=a.state->idCount;
+        }
+    }
+    __syncthreads();
+    if(!s_ok)return;
+    const std::uint64_t bytes=s_nativeBytes;
+    for(std::uint64_t word=threadIdx.x;word<bytes/4;word+=256)
+        reinterpret_cast<std::uint32_t *>(a.nativeScratch)[word]=
+            fresh(reinterpret_cast<const std::uint32_t *>(a.channel.nativeRows)+word);
+    if(threadIdx.x<bytes%4)
+        reinterpret_cast<unsigned char *>(a.nativeScratch)[bytes/4*4+threadIdx.x]=
+            fresh(reinterpret_cast<const unsigned char *>(a.channel.nativeRows)+bytes/4*4+threadIdx.x);
+    __threadfence_block();
+    __syncthreads();
+    if(threadIdx.x==0)
+    {
+        a.state->consumedSequence=s_issued;
+        release(&a.channel.acknowledgement->consumedSequence,s_issued);
+    }
+    const std::uint64_t size=s_idCount*static_cast<std::uint64_t>(width);
+    for(std::uint64_t i=threadIdx.x;i<size;i+=256)
+        a.output[i]=lookup_detail::decode<Format>(
+            a.nativeScratch+(i/width)*a.channel.rowBytes,static_cast<int>(i%width),tables);
+}
 /** @brief Publish explicit complete-parent service close after all response acknowledgements. */
 __global__ void terminalClose(ImmutableLookupCloseArgs a)
 {
@@ -246,7 +353,13 @@ public:
         if(a.tokenRows.rows<=0||static_cast<std::uint64_t>(a.tokenRows.rows)>a.channel.maximumIds/16||!a.ids||!a.generation||!a.state||a.channel.rowBytes!=rowBytes_)
             throw std::invalid_argument("Immutable lookup ID publication exceeds admitted token geometry");
         auto native=static_cast<QFN_LOOKUP_STREAM>(stream);
-        begin<<<1,1,0,native>>>(a);copyIds<<<blocks(a.channel.maximumIds),256,0,native>>>(a);
+        const std::uint64_t maxLiveIds=static_cast<std::uint64_t>(a.tokenRows.rows)*16;
+        if(maxLiveIds<=1024)
+        {
+            publishFused<<<1,256,0,native>>>(a);check();
+            return;
+        }
+        begin<<<1,1,0,native>>>(a);copyIds<<<blocks(maxLiveIds),256,0,native>>>(a);
         publishRequest<<<1,1,0,native>>>(a);check();
     }
     /** @copydoc IImmutableLookupKernels::consume */
@@ -258,10 +371,18 @@ public:
            a.channel.maximumIds>std::numeric_limits<std::uint64_t>::max()/static_cast<unsigned>(width_))
             throw std::invalid_argument("Immutable lookup response requires persistent scratch, output and canonical error bindings");
         auto native=static_cast<QFN_LOOKUP_STREAM>(stream);
+        const std::uint64_t maxLiveIds=a.maxTokenRows>0
+            ?std::min<std::uint64_t>(a.channel.maximumIds,static_cast<std::uint64_t>(a.maxTokenRows)*16)
+            :a.channel.maximumIds;
+        if(maxLiveIds<=64)
+        {
+            consumeFused<Format><<<1,256,0,native>>>(a,width_,tables_,timeout_);check();
+            return;
+        }
         waitResponse<<<1,256,0,native>>>(a,timeout_);
-        copyNative<<<blocks(a.channel.maximumIds*a.channel.rowBytes/4),256,0,native>>>(a);
+        copyNative<<<blocks((maxLiveIds*a.channel.rowBytes+3)/4),256,0,native>>>(a);
         acknowledge<<<1,1,0,native>>>(a);
-        decodeRows<Format><<<blocks(a.channel.maximumIds*width_),256,0,native>>>(a,width_,tables_);check();
+        decodeRows<Format><<<blocks(maxLiveIds*static_cast<std::uint64_t>(width_)),256,0,native>>>(a,width_,tables_);check();
     }
     /** @copydoc IImmutableLookupKernels::close */
     void close(const ImmutableLookupCloseArgs &a,void *stream) const override

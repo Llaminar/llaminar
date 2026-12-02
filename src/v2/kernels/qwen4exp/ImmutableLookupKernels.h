@@ -59,6 +59,7 @@ struct ImmutableLookupConsumeArgs
     float *output = nullptr; ///< [maximumIds,rowElements] FP32 gathered embedding rows.
     int *healthy = nullptr; ///< Canonical generation-health word; cleared on a service failure.
     int *error = nullptr; ///< Canonical terminal-error word, storing the typed lookup status.
+    int maxTokenRows = 0; ///< Admitted graph row capacity (0 falls back to channel.maximumIds / 16).
 };
 /** @brief Explicit terminal close of the complete captured generation service interval. */
 struct ImmutableLookupCloseArgs

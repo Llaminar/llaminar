@@ -706,14 +706,56 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         return std::make_unique<ModelInvocationPrefix>();
     }
 
+    const bool explicitEarlyHosted = config_.ngram_lookup_schedule == GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate;
     if(selected==ImmutableLookupInvocationSchedule::ConsumerScheduled)
     {
         if(config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate)
+        {
             graph.setReadAheadPhasePolicy(input.execution_phase,selected);
-        return std::make_unique<ModelInvocationPrefix>();
+            return std::make_unique<ModelInvocationPrefix>();
+        }
+        // Participant-local GPU HostProvider graphs overlap ngram hash+publish at
+        // graph entry with embedding + Layer 0 compute before Layer 1 PLE consumes.
+        const bool eligibleRole =
+            (!config_.grouped_mtp_verifier && input.execution_role == ForwardExecutionRole::MainInference) ||
+            (!config_.grouped_mtp_verifier && config_.live_mtp_request_batch_condition &&
+             input.execution_role == ForwardExecutionRole::MTPCondition &&
+             input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1);
+        const bool eligiblePhase =
+            (input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1) ||
+            (input.execution_phase == ForwardExecutionPhase::Prefill && input.seq_len > 0);
+        if (shape != ModelInvocationShape::FullLocal || config_.pipeline_config || !device.is_gpu() ||
+            input.batch_size != 1 || !eligibleRole || !eligiblePhase ||
+            !config_.ngram_table_placement || config_.ngram_table_placement->isGPUAdaptive() ||
+            config_.ngram_replicated_ple_cohort ||
+            config_.ngram_table_placement->lookupForConsumer(
+                {config_.ngram_table_placement->worldRank(), device}) != ImmutableRowLookupExecution::HostProvider ||
+            !model_ctx_ || !memory_ || !arena_ ||
+            !input.device_state_publication_stream ||
+            reinterpret_cast<std::uintptr_t>(input.device_state_publication_stream) <= 2 ||
+            !input.token_ids_device || !input.getKVCacheForDevice(device))
+        {
+            return std::make_unique<ModelInvocationPrefix>();
+        }
+        const auto prefix = "layer" + std::to_string(config_.flash_next->ngrams().decoder_layer) + "_ple_";
+        const auto context = pleContext(input, device, prefix);
+        if (input.execution_phase == ForwardExecutionPhase::Decode && context.rows.liveRows)
+            return std::make_unique<ModelInvocationPrefix>();
+        auto *cache = input.getKVCacheForDevice(device);
+        auto &owner = state(*cache, input.device_state_publication_stream);
+        const auto storage = pleLookupStorage(input, device, context.rows, owner);
+        const auto *whole = std::get_if<ImmutableLookupStage::Storage>(&storage);
+        const auto *hosted = whole ? std::get_if<ImmutableLookupStage::GPUStorage>(whole) : nullptr;
+        if (!hosted)
+            return std::make_unique<ModelInvocationPrefix>();
+        const Qwen4ExpIntInput tokens = Qwen4ExpNativeIntInput{
+            device, static_cast<const std::int32_t *>(input.token_ids_device), static_cast<std::size_t>(input.seq_len)};
+        return std::make_unique<EarlyPrefix>(Qwen4ExpEarlyLookupFrame::publish(
+            graph, context, tokens, owner.ple(0).acceptedTokens,
+            integer(BufferId::QFN_NGRAM_ROW_IDS), fp32(BufferId::QFN_PLE_EMBEDDING), *hosted));
     }
     const bool residentCandidate=selected==ImmutableLookupInvocationSchedule::ResidentSideLane;
-    if(!residentCandidate && config_.ngram_lookup_schedule!=GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)
+    if(!residentCandidate && !explicitEarlyHosted)
         throw std::invalid_argument("Unknown typed ngram lookup construction policy");
     const bool verifier = resolveQwen4ExpEarlyCurrentHistory(config_, input) ==
         Qwen4ExpEarlyCurrentHistory::VerifierPrior;
@@ -726,12 +768,14 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         throw std::invalid_argument("MTP current read-ahead requires its original pooled retained transaction");
     if(!pooledCandidate && (config_.ngram_table_placement->isGPUAdaptive() || config_.ngram_replicated_ple_cohort))
         throw std::invalid_argument("Resident or whole-source read-ahead cannot adopt pooled/shared ownership");
+    const auto tier=config_.ngram_table_placement->lookupForConsumer({config_.ngram_table_placement->worldRank(),device});
+    const bool hostedParticipantLocal=!residentCandidate && !pooledCandidate && tier==ImmutableRowLookupExecution::HostProvider;
     if(pooledCandidate && config_.ngram_replicated_ple_cohort){
         const auto* local=dynamic_cast<const ILocalTPContext*>(config_.tp_ctx);
         if(!local || !local->isLocal() || local->degree()<2 || local->devices().size()!=static_cast<std::size_t>(local->degree()) ||
            &config_.ngram_replicated_ple_cohort->context()!=local)
             throw std::invalid_argument("Pooled read-ahead requires the same original addressed native shared reader communicator");
-    } else
+    } else if (!hostedParticipantLocal)
     {
         const ILocalTPContext* local=nullptr;
         if(config_.tp_ctx)
@@ -754,7 +798,6 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
            (config_.vocab_local>0 && config_.vocab_local!=config_.vocab_size))
             throw std::invalid_argument("Read-ahead continuation still owns a partial model assignment");
     }
-    const auto tier=config_.ngram_table_placement->lookupForConsumer({config_.ngram_table_placement->worldRank(),device});
     if(!residentCandidate && !pooledCandidate && immutableRowLookupUsesNativeDeviceStorage(tier))
         throw std::invalid_argument("Early current hosted lookup candidate does not implement resident/fixed-head GPU overlap");
     const auto prefix="layer"+std::to_string(config_.flash_next->ngrams().decoder_layer)+"_ple_";
@@ -820,8 +863,16 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
     if((executable && config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate &&
         input.execution_phase==ForwardExecutionPhase::Decode)!=(residentEarly!=nullptr))
         throw std::invalid_argument("PLE consumer lost or forged its selected graph-local resident read-ahead frame");
-    if((executable && config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)!=((early!=nullptr)||(pooledEarly!=nullptr)))
+    if(config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)
+    {
+        if(executable!=((early!=nullptr)||(pooledEarly!=nullptr)))
+            throw std::invalid_argument("PLE consumer lost or forged its selected graph-local early lookup frame");
+    }
+    else if(pooledEarly!=nullptr || (!executable && early!=nullptr) ||
+            (config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate && early!=nullptr))
+    {
         throw std::invalid_argument("PLE consumer lost or forged its selected graph-local early lookup frame");
+    }
     const std::string prefix="layer"+std::to_string(layer)+"_ple_";
     const auto context=pleContext(input,device,prefix);
     auto *cache=input.getKVCacheForDevice(device);

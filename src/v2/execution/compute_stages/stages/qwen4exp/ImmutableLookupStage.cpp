@@ -245,7 +245,7 @@ bool ImmutableLookupStage::execute(IDeviceContext *context)
     if(operation_!=Operation::Consume)gpu.boundary->kernels().publish({{params_.rows.capacity,liveCount()},pointer<const std::int64_t>(params_.ids),
         gpu.boundary->generation(),gpu.boundary->state(),gpu.boundary->channel()},gpuStream());
     if(operation_!=Operation::Publish)gpu.boundary->kernels().consume({gpu.boundary->state(),gpu.boundary->channel(),pointer<std::byte>(gpu.nativeRows),
-        pointer<float>(params_.output),control.healthy,control.error},gpuStream());
+        pointer<float>(params_.output),control.healthy,control.error,params_.rows.capacity},gpuStream());
     return true;
 }
 std::size_t ImmutableLookupStage::estimatedFlops() const
