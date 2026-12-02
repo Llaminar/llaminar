@@ -866,8 +866,8 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
         grids[static_cast<std::size_t>(i)] = params.gridDim.x;
     }
     std::sort(grids.begin(), grids.end());
-    EXPECT_EQ(grids[0], static_cast<unsigned>(groups * kDeepSeekV4SparseAttentionChunks));
-    EXPECT_EQ(grids[1], static_cast<unsigned>(groups));
+    EXPECT_EQ(grids[0], static_cast<unsigned>(groups));
+    EXPECT_EQ(grids[1], static_cast<unsigned>(groups * kDeepSeekV4SparseAttentionChunks));
     CUDA_OK(cudaGraphDestroy(graph));
 }
 
