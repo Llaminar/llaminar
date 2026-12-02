@@ -108,6 +108,24 @@ __device__ __forceinline__ T weightRead(const void* pointer) {
   reinterpret_cast<std::uintptr_t>(pointer));
  T value;__builtin_memcpy(&value,source,sizeof(T));return value;
 }
+/** @brief Streaming non-temporal global weight read (slc on GFX9/GFX11) to avoid evicting L2-hot activations. */
+template<class T>
+__device__ __forceinline__ T ntWeightRead(const void* pointer) {
+#if defined(__HIP_DEVICE_COMPILE__)
+ if constexpr (std::is_same_v<T, int4>) {
+  const auto* source=reinterpret_cast<const PrefixRawInt4 __attribute__((address_space(1)))*>(
+   reinterpret_cast<std::uintptr_t>(pointer));
+  const PrefixRawInt4 v=__builtin_nontemporal_load(source);
+  return make_int4(v[0],v[1],v[2],v[3]);
+ } else {
+  const auto* source=reinterpret_cast<const T __attribute__((address_space(1)))*>(
+   reinterpret_cast<std::uintptr_t>(pointer));
+  return __builtin_nontemporal_load(source);
+ }
+#else
+ return weightRead<T>(pointer);
+#endif
+}
 /** @brief Qualified global-address weight acquisition for the sole canonical up body. */
 struct GlobalWeightReader {
  /** @brief Load the existing operand without changing its numeric interpretation.
@@ -703,11 +721,14 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
  const unsigned gdim=gridDim.x;
  const unsigned H=prefixWaveUniform(unsigned(a.norm.hidden));
  const unsigned R=prefixWaveUniform(unsigned(a.down_weights.n));
- if(blockDim.x!=1024||!dynamic_bytes||dynamic_bytes>65536||(dynamic_bytes&15u)||!dynamic_storage)__builtin_trap();
+ if constexpr (!CompactFastPath) {
+  if(blockDim.x!=1024||!dynamic_bytes||dynamic_bytes>65536||(dynamic_bytes&15u)||!dynamic_storage)__builtin_trap();
+ }
  float* arena=reinterpret_cast<float*>(dynamic_storage);
  auto arena_lds=prefixAsLds<float>(dynamic_storage);
  const unsigned words=prefixWaveUniform(unsigned(dynamic_bytes>>2));
  const unsigned down_blocks=prefixWaveUniform(unsigned(a.down_weights.k)>>5);
+ bool compact_active_row=true;
 
  // Keep ONLY the minimal phase-1->phase-2 prefetch payload live across Bar1
  // (zero SGPR spills, zero premature activeRows/up-coordinate computation!).
@@ -718,6 +739,114 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   bool did_early_prefetch=false;
 
   if(bid<4u) {
+   if constexpr (CompactFastPath) {
+    // Unified M=1 row-authority fast path: issue gain/residual/block loads FIRST and overlap
+    // the optional liveRows scalar read so bid 0..3 never stall before issuing HBM2 loads!
+    auto post_lds=arena_lds+256u;
+    auto post_lds4=prefixAsLds<PrefixRawFloat4>(post_lds);
+    const bool has_res=prefixWaveUniform(prefix.write.residual!=nullptr);
+    const unsigned quads=H>>2;
+    const auto base=std::size_t(bid)*H;
+    const float* gain_p=a.norm.gain+base;
+    const float* src_p=(has_res?prefix.write.residual:a.norm.input)+base;
+    const float* blk_p=prefix.write.block;
+    float* out_p=prefix.write.output+base;
+    const float gate=has_res?qwen4exp::branch_norm_native::residualGate(
+     weightRead<float>(prefix.write.gateLogits+bid)):0.0f;
+    float4 my_g4{},my_p4{},my_b4{};
+    if(tid<quads) {
+     my_g4=weightRead<float4>(gain_p+4u*tid);
+     my_p4=weightRead<float4>(src_p+4u*tid);
+     if(has_res)my_b4=weightRead<float4>(blk_p+4u*tid);
+    }
+    if(a.norm.extent.liveRows)
+     compact_active_row=prefixWaveUniform(*prefixAsGlobal(a.norm.extent.liveRows)!=0);
+    if(__builtin_expect(compact_active_row,1)) {
+     if(tid<quads) {
+      if(has_res) {
+       my_p4.x=qwen4exp::branch_norm_native::residualValue(my_p4.x,gate,my_b4.x);
+       my_p4.y=qwen4exp::branch_norm_native::residualValue(my_p4.y,gate,my_b4.y);
+       my_p4.z=qwen4exp::branch_norm_native::residualValue(my_p4.z,gate,my_b4.z);
+       my_p4.w=qwen4exp::branch_norm_native::residualValue(my_p4.w,gate,my_b4.w);
+       PrefixRawFloat4 ro;
+       ro[0]=my_p4.x;ro[1]=my_p4.y;ro[2]=my_p4.z;ro[3]=my_p4.w;
+       reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(out_p))[tid]=ro;
+      }
+      prefixLdsStoreFloat4(post_lds4,tid,my_p4);
+     }
+     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+     if(__builtin_expect(H==2560u,1)) {
+      if(tid<256u) {
+       float v0=post_lds[tid],v1=post_lds[tid+256u],v2=post_lds[tid+512u],v3=post_lds[tid+768u];
+       float v4=post_lds[tid+1024u],v5=post_lds[tid+1280u],v6=post_lds[tid+1536u],v7=post_lds[tid+1792u];
+       float v8=post_lds[tid+2048u],v9=post_lds[tid+2304u];
+#if defined(__HIP_DEVICE_COMPILE__)
+       asm volatile("":"+v"(v0),"+v"(v1),"+v"(v2),"+v"(v3),"+v"(v4),"+v"(v5),"+v"(v6),"+v"(v7),"+v"(v8),"+v"(v9));
+#endif
+       float partial=0.0f;
+       partial=fmaf(v0,v0,partial);partial=fmaf(v1,v1,partial);
+       partial=fmaf(v2,v2,partial);partial=fmaf(v3,v3,partial);
+       partial=fmaf(v4,v4,partial);partial=fmaf(v5,v5,partial);
+       partial=fmaf(v6,v6,partial);partial=fmaf(v7,v7,partial);
+       partial=fmaf(v8,v8,partial);partial=fmaf(v9,v9,partial);
+       arena_lds[tid]=partial;
+      }
+      workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+      if(tid<64u) {
+       const float left=__fadd_rn(arena_lds[tid],arena_lds[tid+128u]);
+       const float right=__fadd_rn(arena_lds[tid+64u],arena_lds[tid+192u]);
+       float sum=__fadd_rn(left,right);
+#pragma unroll
+       for(unsigned stride=32u;stride>0u;stride>>=1) {
+        const float partner=__shfl_down(sum,stride,64);
+        if(tid<stride)sum=__fadd_rn(sum,partner);
+       }
+       if(tid==0u)arena_lds[0]=sum;
+      }
+      workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+     } else {
+      float partial=0.0f;
+      if(tid<256u) {
+       unsigned ch=tid;
+#pragma unroll 1
+       for(;ch+768u<H;ch+=1024u) {
+        float v0=post_lds[ch],v1=post_lds[ch+256u],v2=post_lds[ch+512u],v3=post_lds[ch+768u];
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("":"+v"(v0),"+v"(v1),"+v"(v2),"+v"(v3));
+#endif
+        partial=fmaf(v0,v0,partial);
+        partial=fmaf(v1,v1,partial);
+        partial=fmaf(v2,v2,partial);
+        partial=fmaf(v3,v3,partial);
+       }
+#pragma unroll 1
+       for(;ch<H;ch+=256u) {
+        const float v=post_lds[ch];
+        partial=fmaf(v,v,partial);
+       }
+      }
+      qwen4exp::branch_norm_native::squareSum<
+       qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
+       partial,arena,tid,tid<256u);
+     }
+     if(tid<quads) {
+      using namespace qwen4exp::branch_norm_native;
+      const float inverse=normalizationInverse(arena_lds[0],H,a.norm.epsilon);
+      float4 val;
+      val.x=normalizedElement(my_p4.x,inverse,my_g4.x,OriginalNormalizedProducts{});
+      val.y=normalizedElement(my_p4.y,inverse,my_g4.y,OriginalNormalizedProducts{});
+      val.z=normalizedElement(my_p4.z,inverse,my_g4.z,OriginalNormalizedProducts{});
+      val.w=normalizedElement(my_p4.w,inverse,my_g4.w,OriginalNormalizedProducts{});
+      PrefixRawFloat4 out4;
+      out4[0]=val.x;out4[1]=val.y;out4[2]=val.z;out4[3]=val.w;
+      reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=out4;
+      signed char* codes=a.input_codes+base;
+      float* scales=a.input_scales+std::size_t(bid)*(H>>5);
+      prefixNormQ8Four(val,reinterpret_cast<signed char*>(prefixAsGlobal(codes)+(tid>>3)*32u),
+                       reinterpret_cast<float*>(prefixAsGlobal(scales)+(tid>>3)),tid&7u);
+     }
+    }
+   } else {
    const int norm_rows=prefixWaveUniform(a.norm.extent.liveRows?*prefixAsGlobal(a.norm.extent.liveRows):1);
    if(norm_rows<0||norm_rows>1)__builtin_trap();
    const bool fast_norm=RequireFastNorm||prefixWaveUniform((H&3u)==0u&&words>=256u+2u*H);
@@ -733,106 +862,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     const auto run_norm_task=[&](unsigned task) {
      signed char* codes=a.input_codes+std::size_t(task)*H;
      float* scales=a.input_scales+std::size_t(task)*(H>>5);
-     if constexpr (CompactFastPath) {
-      if(__builtin_expect(!reg_norm,0))__builtin_trap();
-      const auto base=std::size_t(task)*H;
-      float4 val{};
-      if(__builtin_expect(norm_rows!=0,1)) {
-       const float* gain_p=a.norm.gain+base;
-       const float gate=has_res?qwen4exp::branch_norm_native::residualGate(
-        weightRead<float>(prefix.write.gateLogits+task)):0.0f;
-       const float* src_p=(has_res?prefix.write.residual:a.norm.input)+base;
-       const float* blk_p=prefix.write.block;
-       float* out_p=prefix.write.output+base;
-       float4 my_g4{},my_p4{};
-       if(tid<quads) {
-        my_g4=weightRead<float4>(gain_p+4u*tid);
-        my_p4=weightRead<float4>(src_p+4u*tid);
-        if(has_res) {
-         const float4 b4=weightRead<float4>(blk_p+4u*tid);
-         my_p4.x=qwen4exp::branch_norm_native::residualValue(my_p4.x,gate,b4.x);
-         my_p4.y=qwen4exp::branch_norm_native::residualValue(my_p4.y,gate,b4.y);
-         my_p4.z=qwen4exp::branch_norm_native::residualValue(my_p4.z,gate,b4.z);
-         my_p4.w=qwen4exp::branch_norm_native::residualValue(my_p4.w,gate,b4.w);
-         PrefixRawFloat4 ro;
-         ro[0]=my_p4.x;ro[1]=my_p4.y;ro[2]=my_p4.z;ro[3]=my_p4.w;
-         reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(out_p))[tid]=ro;
-        }
-        prefixLdsStoreFloat4(post_lds4,tid,my_p4);
-       }
-       workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-       if(__builtin_expect(H==2560u,1)) {
-        if(tid<256u) {
-         float v0=post_lds[tid],v1=post_lds[tid+256u],v2=post_lds[tid+512u],v3=post_lds[tid+768u];
-         float v4=post_lds[tid+1024u],v5=post_lds[tid+1280u],v6=post_lds[tid+1536u],v7=post_lds[tid+1792u];
-         float v8=post_lds[tid+2048u],v9=post_lds[tid+2304u];
-#if defined(__HIP_DEVICE_COMPILE__)
-         asm volatile("":"+v"(v0),"+v"(v1),"+v"(v2),"+v"(v3),"+v"(v4),"+v"(v5),"+v"(v6),"+v"(v7),"+v"(v8),"+v"(v9));
-#endif
-         float partial=0.0f;
-         partial=fmaf(v0,v0,partial);partial=fmaf(v1,v1,partial);
-         partial=fmaf(v2,v2,partial);partial=fmaf(v3,v3,partial);
-         partial=fmaf(v4,v4,partial);partial=fmaf(v5,v5,partial);
-         partial=fmaf(v6,v6,partial);partial=fmaf(v7,v7,partial);
-         partial=fmaf(v8,v8,partial);partial=fmaf(v9,v9,partial);
-         arena_lds[tid]=partial;
-        }
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-        if(tid<64u) {
-         const float left=__fadd_rn(arena_lds[tid],arena_lds[tid+128u]);
-         const float right=__fadd_rn(arena_lds[tid+64u],arena_lds[tid+192u]);
-         float sum=__fadd_rn(left,right);
-#pragma unroll
-         for(unsigned stride=32u;stride>0u;stride>>=1) {
-          const float partner=__shfl_down(sum,stride,64);
-          if(tid<stride)sum=__fadd_rn(sum,partner);
-         }
-         if(tid==0u)arena_lds[0]=sum;
-        }
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-       } else {
-        float partial=0.0f;
-        if(tid<256u) {
-         unsigned ch=tid;
-#pragma unroll 1
-         for(;ch+768u<H;ch+=1024u) {
-          float v0=post_lds[ch],v1=post_lds[ch+256u],v2=post_lds[ch+512u],v3=post_lds[ch+768u];
-#if defined(__HIP_DEVICE_COMPILE__)
-          asm volatile("":"+v"(v0),"+v"(v1),"+v"(v2),"+v"(v3));
-#endif
-          partial=fmaf(v0,v0,partial);
-          partial=fmaf(v1,v1,partial);
-          partial=fmaf(v2,v2,partial);
-          partial=fmaf(v3,v3,partial);
-         }
-         for(;ch<H;ch+=256u) {
-          const float v=post_lds[ch];
-          partial=fmaf(v,v,partial);
-         }
-        }
-        qwen4exp::branch_norm_native::squareSum<
-         qwen4exp::branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(
-         partial,arena,tid,tid<256u);
-       }
-       if(tid<quads) {
-        using namespace qwen4exp::branch_norm_native;
-        const float inverse=normalizationInverse(arena_lds[0],H,a.norm.epsilon);
-        val.x=normalizedElement(my_p4.x,inverse,my_g4.x,OriginalNormalizedProducts{});
-        val.y=normalizedElement(my_p4.y,inverse,my_g4.y,OriginalNormalizedProducts{});
-        val.z=normalizedElement(my_p4.z,inverse,my_g4.z,OriginalNormalizedProducts{});
-        val.w=normalizedElement(my_p4.w,inverse,my_g4.w,OriginalNormalizedProducts{});
-        PrefixRawFloat4 out4;
-        out4[0]=val.x;out4[1]=val.y;out4[2]=val.z;out4[3]=val.w;
-        reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=out4;
-       }
-      } else if(tid<quads) {
-       val=weightRead<float4>(a.norm.output+base+4u*tid);
-      }
-      if(tid<quads) {
-       prefixNormQ8Four(val,reinterpret_cast<signed char*>(prefixAsGlobal(codes)+(tid>>3)*32u),
-                        reinterpret_cast<float*>(prefixAsGlobal(scales)+(tid>>3)),tid&7u);
-      }
-     } else {
       if(__builtin_expect(norm_rows!=0,1)) {
        const auto base=std::size_t(task)*H;
        const float* gain_p=a.norm.gain+base;
@@ -873,6 +902,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
           partial=fmaf(v2,v2,partial);
           partial=fmaf(v3,v3,partial);
          }
+#pragma unroll 1
          for(;ch<H;ch+=256u) {
           const float v=post_lds[ch];
           partial=fmaf(v,v,partial);
@@ -927,17 +957,11 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
         prefixNormQ8Four(val,codes+(quad>>3)*32u,scales+(quad>>3),quad&7u);
        }
       }
-     }
     };
-    if constexpr (CompactFastPath) {
-     if(__builtin_expect(gdim<4u,0))__builtin_trap();
-     run_norm_task(bid);
-    } else {
 #pragma unroll 1
-     for(unsigned task=bid;task<4u;task+=gdim) {
-      run_norm_task(task);
-      if(task+gdim<4u)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-     }
+    for(unsigned task=bid;task<4u;task+=gdim) {
+     run_norm_task(task);
+     if(task+gdim<4u)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     }
    } else if constexpr (!RequireFastNorm) {
     for(unsigned task=bid;task<4u;task+=gdim) {
@@ -981,44 +1005,81 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      }
     }
    }
+   }
   } else {
-   // M5d Split ColDown early prefetch: bid 4..gdim-1 own complete contiguous columns and
-   // issue up to 2048 Q8 down packets (100% on 60 CUs) into registers while bid 0..3 run Norm!
-   const unsigned total_parts=prefixWaveUniform(unsigned(a.partitions));
-   const unsigned dn_lds_rem=(words>down_blocks*9u)?(words-down_blocks*9u):0u;
-   const unsigned dn_col_stride=down_blocks+total_parts;
-   const unsigned down_per=(total_parts==16u)?(down_blocks>>4):((total_parts==1u)?down_blocks:(down_blocks/total_parts));
-   const bool m5d_ok=FastQ8Only||prefixWaveUniform(
-    a.down_weights.codebook_id==19u&&!a.down_weights.mins&&!a.down_weights.emins&&
-    R>0u&&total_parts>=1u&&down_blocks>=1u&&(down_per*total_parts==down_blocks)&&dn_lds_rem>=dn_col_stride);
-   if(m5d_ok) {
+   if constexpr (CompactFastPath) {
+    // Split-P HC-Down early prefetch: bid 4..gdim-1 partition (16 * R) contiguous (part, col) pairs
+    // (~91-92 contiguous columns per CTA = 2,912B payload & 182B scale bursts -> 15x coalescing!)
+    // and stream ALL 4 passes with non-temporal (slc) loads while bid 0..3 execute BranchRMSNorm.
+    const unsigned down_per=down_blocks>>4;
     const unsigned dn_bid=bid-4u;
     const unsigned dn_gdim=gdim-4u;
-    d_c_begin=unsigned((std::uint64_t(dn_bid)*R)/dn_gdim);
-    const unsigned d_c_end=unsigned((std::uint64_t(dn_bid+1u)*R)/dn_gdim);
-    d_cols_all=d_c_end-d_c_begin;
-    const unsigned max_panel_dn_cols=(dn_lds_rem>=dn_col_stride*d_cols_all)?d_cols_all:(dn_lds_rem/dn_col_stride);
-    const unsigned d_first_cols=unsigned(fullHCMin(d_cols_all,max_panel_dn_cols));
-    const unsigned d_first_tasks=down_blocks*d_first_cols;
-    if(d_first_cols>0u) {
-     did_early_prefetch=true;
+    const unsigned total_pc=16u*R;
+    d_c_begin=unsigned((std::uint64_t(dn_bid)*total_pc)/dn_gdim);
+    const unsigned pc_end=unsigned((std::uint64_t(dn_bid+1u)*total_pc)/dn_gdim);
+    d_cols_all=pc_end-d_c_begin;
+    const unsigned d_tasks=down_per*d_cols_all;
+    if(d_cols_all>0u) {
      const unsigned pair=tid>>1,hp=tid&1u;
      const std::uint8_t* wp=prefixWaveUniform(a.down_weights.payload);
      const unsigned short* ws=prefixWaveUniform(static_cast<const unsigned short*>(a.down_weights.scales));
-     const PrefixFastDiv32 col_div=PrefixFastDiv32::make(d_first_cols);
+     const PrefixFastDiv32 pc_div=PrefixFastDiv32::make(d_cols_all);
+     const PrefixFastDiv32 r_div=PrefixFastDiv32::make(R);
      const auto ld=[&](unsigned t,int4& wv,unsigned short& sv) {
-      if(t<d_first_tasks) {
-       unsigned blk,lc;
-       col_div.divmod(t,blk,lc);
-       const std::size_t lin=std::size_t(blk)*R+d_c_begin+lc;
-       wv=weightRead<int4>(wp+lin*32u+hp*16u);
-       if(hp==0u)sv=weightRead<unsigned short>(ws+lin);
+      if(t<d_tasks) {
+       unsigned k_off,lpc,p,col;
+       pc_div.divmod(t,k_off,lpc);
+       r_div.divmod(d_c_begin+lpc,p,col);
+       const unsigned blk=p*down_per+k_off;
+       const std::size_t lin=std::size_t(blk)*R+col;
+       wv=ntWeightRead<int4>(wp+lin*32u+hp*16u);
+       if(hp==0u)sv=ntWeightRead<unsigned short>(ws+lin);
       }
      };
      ld(pair,d_w0,d_s0);
      ld(pair+512u,d_w1,d_s1);
      ld(pair+1024u,d_w2,d_s2);
-     if constexpr (!CompactFastPath) {
+     ld(pair+1536u,d_w3,d_s3);
+    }
+    if(a.norm.extent.liveRows)
+     compact_active_row=prefixWaveUniform(*prefixAsGlobal(a.norm.extent.liveRows)!=0);
+   } else {
+    // M5d Split ColDown early prefetch: bid 4..gdim-1 own complete contiguous columns and
+    // issue up to 2048 Q8 down packets (100% on 60 CUs) into registers while bid 0..3 run Norm!
+    const unsigned total_parts=prefixWaveUniform(unsigned(a.partitions));
+    const unsigned dn_lds_rem=(words>down_blocks*9u)?(words-down_blocks*9u):0u;
+    const unsigned dn_col_stride=down_blocks+total_parts;
+    const unsigned down_per=(total_parts==16u)?(down_blocks>>4):((total_parts==1u)?down_blocks:(down_blocks/total_parts));
+    const bool m5d_ok=FastQ8Only||prefixWaveUniform(
+     a.down_weights.codebook_id==19u&&!a.down_weights.mins&&!a.down_weights.emins&&
+     R>0u&&total_parts>=1u&&down_blocks>=1u&&(down_per*total_parts==down_blocks)&&dn_lds_rem>=dn_col_stride);
+    if(m5d_ok) {
+     const unsigned dn_bid=bid-4u;
+     const unsigned dn_gdim=gdim-4u;
+     d_c_begin=unsigned((std::uint64_t(dn_bid)*R)/dn_gdim);
+     const unsigned d_c_end=unsigned((std::uint64_t(dn_bid+1u)*R)/dn_gdim);
+     d_cols_all=d_c_end-d_c_begin;
+     const unsigned max_panel_dn_cols=(dn_lds_rem>=dn_col_stride*d_cols_all)?d_cols_all:(dn_lds_rem/dn_col_stride);
+     const unsigned d_first_cols=unsigned(fullHCMin(d_cols_all,max_panel_dn_cols));
+     const unsigned d_first_tasks=down_blocks*d_first_cols;
+     if(d_first_cols>0u) {
+      did_early_prefetch=true;
+      const unsigned pair=tid>>1,hp=tid&1u;
+      const std::uint8_t* wp=prefixWaveUniform(a.down_weights.payload);
+      const unsigned short* ws=prefixWaveUniform(static_cast<const unsigned short*>(a.down_weights.scales));
+      const PrefixFastDiv32 col_div=PrefixFastDiv32::make(d_first_cols);
+      const auto ld=[&](unsigned t,int4& wv,unsigned short& sv) {
+       if(t<d_first_tasks) {
+        unsigned blk,lc;
+        col_div.divmod(t,blk,lc);
+        const std::size_t lin=std::size_t(blk)*R+d_c_begin+lc;
+        wv=weightRead<int4>(wp+lin*32u+hp*16u);
+        if(hp==0u)sv=weightRead<unsigned short>(ws+lin);
+       }
+      };
+      ld(pair,d_w0,d_s0);
+      ld(pair+512u,d_w1,d_s1);
+      ld(pair+1024u,d_w2,d_s2);
       ld(pair+1536u,d_w3,d_s3);
      }
     }
@@ -1029,37 +1090,126 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   const bool drain_b0=CompactFastPath?(bid<4u&&tid<(((H>>2)+63u)&~63u)):(bid<4u);
   grid.syncEx(drain_b0);
 
-  // Phase 2: Injection on bid < 4; M5d Split ColDown on bid >= 4 (or all CTAs if gdim <= 4).
+  // Phase 2: Injection on bid < 4; Split-P (CompactFastPath) or M5d ColDown on bid >= 4.
   const unsigned total_parts=prefixWaveUniform(unsigned(a.partitions));
-  const unsigned dn_lds_rem=(words>down_blocks*9u)?(words-down_blocks*9u):0u;
-  const unsigned dn_col_stride=down_blocks+total_parts;
-  const unsigned down_per=(total_parts==16u)?(down_blocks>>4):((total_parts==1u)?down_blocks:(down_blocks/total_parts));
-  const bool m5d_down=FastQ8Only||prefixWaveUniform(
-   a.down_weights.codebook_id==19u&&!a.down_weights.mins&&!a.down_weights.emins&&
-   R>0u&&total_parts>=1u&&down_blocks>=1u&&(down_per*total_parts==down_blocks)&&dn_lds_rem>=dn_col_stride);
-  if constexpr (FastQ8Only) {
-   const bool ok=prefixWaveUniform(
+  bool selective_b1=false;
+  if constexpr (CompactFastPath) {
+   const unsigned down_per=down_blocks>>4;
+   if(bid<4u) {
+    if(__builtin_expect(compact_active_row,1)&&a.injection.weights&&a.injection.rows.activeRows()!=0)
+     injection<true>(a,arena);
+    selective_b1=true;
+   } else if(__builtin_expect(compact_active_row,1)&&d_cols_all>0u) {
+    const unsigned pc_begin=d_c_begin;
+    const unsigned pc_count=d_cols_all;
+    const unsigned d_tasks=down_per*pc_count;
+    const unsigned p_min=pc_begin/R;
+    const unsigned p_max=(pc_begin+pc_count-1u)/R;
+    const unsigned blk_base=p_min*down_per;
+    const unsigned blk_cnt=(p_max-p_min+1u)*down_per;
+    auto lds_codes4=prefixAsLds<PrefixRawInt4>(dynamic_storage);
+    auto lds_scales=arena_lds+blk_cnt*8u;
+    auto lds_terms=lds_scales+blk_cnt;
+    const auto* g_codes4=reinterpret_cast<const int4*>(prefixWaveUniform(a.input_codes))+blk_base*2u;
+    const float* g_scales=prefixWaveUniform(a.input_scales)+blk_base;
+    const unsigned num_int4=blk_cnt*2u;
+    if(__builtin_expect(num_int4+blk_cnt<=1024u,1)) {
+     if(tid<num_int4) {
+      const int4 v=weightRead<int4>(g_codes4+tid);
+      PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
+      lds_codes4[tid]=raw;
+     } else if(tid<num_int4+blk_cnt) {
+      lds_scales[tid-num_int4]=weightRead<float>(g_scales+(tid-num_int4));
+     }
+    } else {
+#pragma unroll 1
+     for(unsigned i=tid;i<num_int4;i+=1024u) {
+      const int4 v=weightRead<int4>(g_codes4+i);
+      PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
+      lds_codes4[i]=raw;
+     }
+#pragma unroll 1
+     for(unsigned i=tid;i<blk_cnt;i+=1024u)
+      lds_scales[i]=weightRead<float>(g_scales+i);
+    }
+    const unsigned pair=tid>>1,hp=tid&1u;
+    const PrefixFastDiv32 pc_div=PrefixFastDiv32::make(pc_count);
+    const PrefixFastDiv32 r_div=PrefixFastDiv32::make(R);
+    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+    auto lds_codes4_ro=reinterpret_cast<PrefixLdsPtr<const PrefixRawInt4>>(lds_codes4);
+    auto lds_scales_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_scales);
+    auto lds_terms_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_terms);
+    const auto cons=[&](unsigned t,int4 wv,unsigned short sv) {
+     if(t<d_tasks) {
+      unsigned k_off,lpc,p,col;
+      pc_div.divmod(t,k_off,lpc);
+      r_div.divmod(pc_begin+lpc,p,col);
+      const unsigned lblk=(p-p_min)*down_per+k_off;
+      const int4 av=prefixLdsLoadInt4(lds_codes4_ro,lblk*2u+hp);
+      int d=0;
+      d=rocm_integer_contract::signedDot4(av.x,wv.x,d);
+      d=rocm_integer_contract::signedDot4(av.y,wv.y,d);
+      d=rocm_integer_contract::signedDot4(av.z,wv.z,d);
+      d=rocm_integer_contract::signedDot4(av.w,wv.w,d);
+      const int full=d+__shfl_xor(d,1,64);
+      if(hp==0u) {
+       unsigned sv_u=sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+       // Anchor v_cvt_f32_f16 after Bar0/workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
+       asm volatile("":"+v"(sv_u));
+#endif
+       const float wf=__half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
+       lds_terms[t]=device_native_quantised_contract::singleScaleBlock(full,wf,lds_scales_ro[lblk]);
+      }
+     }
+    };
+    cons(pair,d_w0,d_s0);
+    cons(pair+512u,d_w1,d_s1);
+    cons(pair+1024u,d_w2,d_s2);
+    cons(pair+1536u,d_w3,d_s3);
+    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+    if(tid<pc_count) {
+     float sum=0.0f;
+     unsigned k=0u;
+#pragma unroll 1
+     for(;k+4u<=down_per;k+=4u) {
+      float f0=lds_terms_ro[(k+0u)*pc_count+tid],f1=lds_terms_ro[(k+1u)*pc_count+tid];
+      float f2=lds_terms_ro[(k+2u)*pc_count+tid],f3=lds_terms_ro[(k+3u)*pc_count+tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+      asm volatile("":"+v"(f0),"+v"(f1),"+v"(f2),"+v"(f3));
+#endif
+      sum=device_fp32_contract::add(sum,f0);sum=device_fp32_contract::add(sum,f1);
+      sum=device_fp32_contract::add(sum,f2);sum=device_fp32_contract::add(sum,f3);
+     }
+#pragma unroll 1
+     for(;k<down_per;++k)sum=device_fp32_contract::add(sum,lds_terms_ro[k*pc_count+tid]);
+     prefixAsGlobal(a.down_partials)[pc_begin+tid]=__fmul_rn(sum,1.0f);
+    }
+    selective_b1=(pc_count<=128u);
+   }
+  } else {
+   const unsigned dn_lds_rem=(words>down_blocks*9u)?(words-down_blocks*9u):0u;
+   const unsigned dn_col_stride=down_blocks+total_parts;
+   const unsigned down_per=(total_parts==16u)?(down_blocks>>4):((total_parts==1u)?down_blocks:(down_blocks/total_parts));
+   const bool m5d_down=FastQ8Only||prefixWaveUniform(
     a.down_weights.codebook_id==19u&&!a.down_weights.mins&&!a.down_weights.emins&&
     R>0u&&total_parts>=1u&&down_blocks>=1u&&(down_per*total_parts==down_blocks)&&dn_lds_rem>=dn_col_stride);
-   if(__builtin_expect(!ok,0))__builtin_trap();
-  }
-  bool selective_b1=false;
-  if(m5d_down) {
+   if constexpr (FastQ8Only) {
+    const bool ok=prefixWaveUniform(
+     a.down_weights.codebook_id==19u&&!a.down_weights.mins&&!a.down_weights.emins&&
+     R>0u&&total_parts>=1u&&down_blocks>=1u&&(down_per*total_parts==down_blocks)&&dn_lds_rem>=dn_col_stride);
+    if(__builtin_expect(!ok,0))__builtin_trap();
+   }
+   if(m5d_down) {
    if(bid<4u) {
-    if(a.injection.weights&&a.injection.rows.activeRows()!=0)injection<CompactFastPath>(a,arena);
-    if constexpr (CompactFastPath) selective_b1=true;
+    if(a.injection.weights&&a.injection.rows.activeRows()!=0)injection<false>(a,arena);
    }
-   const bool split_down=CompactFastPath?true:prefixWaveUniform(gdim>4u);
-   if constexpr (CompactFastPath) {
-    if(__builtin_expect(gdim<=4u,0))__builtin_trap();
-   }
+   const bool split_down=prefixWaveUniform(gdim>4u);
    if(!split_down||bid>=4u) {
-    if constexpr (!CompactFastPath) {
-     if(!split_down) {
-      d_c_begin=unsigned((std::uint64_t(bid)*R)/gdim);
-      const unsigned d_c_end=unsigned((std::uint64_t(bid+1u)*R)/gdim);
-      d_cols_all=d_c_end-d_c_begin;
-     }
+    if(!split_down) {
+     d_c_begin=unsigned((std::uint64_t(bid)*R)/gdim);
+     const unsigned d_c_end=unsigned((std::uint64_t(bid+1u)*R)/gdim);
+     d_cols_all=d_c_end-d_c_begin;
     }
     if(d_cols_all>0u) {
      auto lds_codes4=prefixAsLds<PrefixRawInt4>(dynamic_storage);
@@ -1068,49 +1218,13 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      const auto* g_codes4=reinterpret_cast<const int4*>(prefixWaveUniform(a.input_codes));
      const float* g_scales=prefixWaveUniform(a.input_scales);
      const unsigned num_int4=down_blocks*2u;
-     if constexpr (CompactFastPath) {
-      // Split across 960 threads in parallel when num_int4 + down_blocks <= 1024 (QFN: 640 + 320 = 960).
-      if(__builtin_expect(num_int4+down_blocks<=1024u,1)) {
-       if(tid<num_int4) {
-        const int4 v=weightRead<int4>(g_codes4+tid);
-        PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
-        lds_codes4[tid]=raw;
-       } else if(tid<num_int4+down_blocks) {
-        lds_scales[tid-num_int4]=weightRead<float>(g_scales+(tid-num_int4));
-       }
-      } else {
-       for(unsigned i=tid;i<num_int4;i+=1024u) {
-        const int4 v=weightRead<int4>(g_codes4+i);
-        PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
-        lds_codes4[i]=raw;
-       }
-       for(unsigned i=tid;i<down_blocks;i+=1024u)
-        lds_scales[i]=weightRead<float>(g_scales+i);
-      }
-      // Overlap 4th HC-Down prefetch pass with DnLds (keeps B0 HBM2 contention low!).
-      {
-       const unsigned pair=tid>>1,hp=tid&1u;
-       const unsigned d_tasks=down_blocks*d_cols_all;
-       const unsigned t3=pair+1536u;
-       if(t3<d_tasks) {
-        const PrefixFastDiv32 col_div=PrefixFastDiv32::make(d_cols_all);
-        unsigned blk,lc;
-        col_div.divmod(t3,blk,lc);
-        const std::size_t lin=std::size_t(blk)*R+d_c_begin+lc;
-        d_w3=weightRead<int4>(prefixWaveUniform(a.down_weights.payload)+lin*32u+hp*16u);
-        if(hp==0u)d_s3=weightRead<unsigned short>(
-         prefixWaveUniform(static_cast<const unsigned short*>(a.down_weights.scales))+lin);
-       }
-      }
-     } else {
-      for(unsigned i=tid;i<num_int4;i+=1024u) {
-       const int4 v=weightRead<int4>(g_codes4+i);
-       PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
-       lds_codes4[i]=raw;
-      }
-      for(unsigned i=tid;i<down_blocks;i+=1024u)
-       lds_scales[i]=weightRead<float>(g_scales+i);
+     for(unsigned i=tid;i<num_int4;i+=1024u) {
+      const int4 v=weightRead<int4>(g_codes4+i);
+      PrefixRawInt4 raw;raw[0]=v.x;raw[1]=v.y;raw[2]=v.z;raw[3]=v.w;
+      lds_codes4[i]=raw;
      }
+     for(unsigned i=tid;i<down_blocks;i+=1024u)
+      lds_scales[i]=weightRead<float>(g_scales+i);
      workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
      auto lds_codes4_ro=reinterpret_cast<PrefixLdsPtr<const PrefixRawInt4>>(lds_codes4);
      auto lds_scales_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_scales);
@@ -1120,12 +1234,9 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      const std::uint8_t* wp=prefixWaveUniform(a.down_weights.payload);
      const unsigned short* ws=prefixWaveUniform(static_cast<const unsigned short*>(a.down_weights.scales));
      const auto run_down_panel=[&](unsigned c_off) {
-      const unsigned d_cols=CompactFastPath?d_cols_all:unsigned(fullHCMin(max_panel_dn_cols,d_cols_all-c_off));
+      const unsigned d_cols=unsigned(fullHCMin(max_panel_dn_cols,d_cols_all-c_off));
       const unsigned d_tasks=down_blocks*d_cols;
       const unsigned c_base=d_c_begin+c_off;
-      if constexpr (CompactFastPath) {
-       if(__builtin_expect(d_cols_all>max_panel_dn_cols||d_tasks>2048u||!did_early_prefetch,0))__builtin_trap();
-      }
       const PrefixFastDiv32 col_div=PrefixFastDiv32::make(d_cols);
       const auto cons=[&](unsigned t,int4 wv,unsigned short sv) {
        if(t<d_tasks) {
@@ -1145,30 +1256,26 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        }
       };
       unsigned tail_start=0u;
-      if(__builtin_expect(CompactFastPath||(did_early_prefetch&&c_off==0u),1)) {
+      if(__builtin_expect(did_early_prefetch&&c_off==0u,1)) {
        cons(pair,d_w0,d_s0);
        cons(pair+512u,d_w1,d_s1);
        cons(pair+1024u,d_w2,d_s2);
        cons(pair+1536u,d_w3,d_s3);
        tail_start=2048u;
       }
-      if constexpr (!CompactFastPath) {
-       if(__builtin_expect(tail_start<d_tasks,0)) {
+      if(__builtin_expect(tail_start<d_tasks,0)) {
 #pragma unroll 1
-        for(unsigned t=pair+tail_start;t<d_tasks;t+=512u) {
-         unsigned blk,lc;
-         col_div.divmod(t,blk,lc);
-         const std::size_t lin=std::size_t(blk)*R+c_base+lc;
-         const int4 wv=weightRead<int4>(wp+lin*32u+hp*16u);
-         const unsigned short sv=(hp==0u)?weightRead<unsigned short>(ws+lin):0u;
-         cons(t,wv,sv);
-        }
+       for(unsigned t=pair+tail_start;t<d_tasks;t+=512u) {
+        unsigned blk,lc;
+        col_div.divmod(t,blk,lc);
+        const std::size_t lin=std::size_t(blk)*R+c_base+lc;
+        const int4 wv=weightRead<int4>(wp+lin*32u+hp*16u);
+        const unsigned short sv=(hp==0u)?weightRead<unsigned short>(ws+lin):0u;
+        cons(t,wv,sv);
        }
       }
       workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
       if(__builtin_expect(total_parts==16u&&d_cols<=64u,1)) {
-       // 1-barrier Wave16 DnFld: 16 contiguous lanes fold all 16 partitions of 1 column via exact
-       // ascending __shfl(pval, 0..15, 16), eliminating lds_parts and the 2nd LDS barrier!
        if(tid<16u*d_cols) {
         const unsigned lc=tid>>4;
         const unsigned part=tid&15u;
@@ -1194,7 +1301,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
         for(int p=0;p<16;++p)raw=device_fp32_contract::add(raw,__shfl(pval,p,16));
         if(part==0u)prefixAsGlobal(a.raw_down)[c_base+lc]=raw;
        }
-       if constexpr (CompactFastPath) selective_b1=(d_cols<=8u);
       } else {
        auto lds_parts=lds_terms+d_tasks;
        const unsigned total_part_cols=total_parts*d_cols;
@@ -1243,33 +1349,224 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        }
       }
      };
-     if constexpr (CompactFastPath) {
-      run_down_panel(0u);
-     } else {
 #pragma unroll 1
-      for(unsigned c_off=0u;c_off<d_cols_all;c_off+=max_panel_dn_cols) {
-       run_down_panel(c_off);
-       if(c_off+max_panel_dn_cols<d_cols_all)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-      }
+     for(unsigned c_off=0u;c_off<d_cols_all;c_off+=max_panel_dn_cols) {
+      run_down_panel(c_off);
+      if(c_off+max_panel_dn_cols<d_cols_all)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
      }
     }
    }
-  } else if constexpr (!FastQ8Only) {
-   if(bid<4u&&a.injection.weights&&a.injection.rows.activeRows()!=0)injection<false>(a,arena);
-   const auto slow_owner=fullHCDownOwnership(bid,gdim,R);
-   DownPanel slow_panel{};
-   if(slow_owner.columns)slow_panel=downPanel(a,slow_owner.columns,words);
-   down(a,slow_owner,slow_panel,Packet{},Packet{},false,arena,words);
+   } else if constexpr (!FastQ8Only) {
+    if(bid<4u&&a.injection.weights&&a.injection.rows.activeRows()!=0)injection<false>(a,arena);
+    const auto slow_owner=fullHCDownOwnership(bid,gdim,R);
+    DownPanel slow_panel{};
+    if(slow_owner.columns)slow_panel=downPanel(a,slow_owner.columns,words);
+    down(a,slow_owner,slow_panel,Packet{},Packet{},false,arena,words);
+   }
   }
   const bool drain_b1=selective_b1?((bid<4u)?(tid<64u):(tid<128u)):true;
-  grid.syncEx(drain_b1); // All raw_down outputs ready; input_codes/scales may now become the shorter up banks.
+  grid.syncEx(drain_b1); // All down_partials/raw_down ready; input_codes/scales may now become the shorter up banks.
  }
 
- // Phase 3: Publication + Up2P + Mix (all Up variables strictly local to Phase 3 -> ZERO SGPR spills!).
- const bool publish=prefixWaveUniform(a.publication.rows.activeRows()!=0);
- const bool up_active=prefixWaveUniform(
-  (a.up.rows.countOwner()==a.publication.rows.countOwner())?publish:(a.up.rows.activeRows()!=0));
- {
+ // Phase 3: Publication + Coalesced PairUp + CoalNV Mix (CompactFastPath) / General Up2P (!CompactFastPath).
+ if constexpr (CompactFastPath) {
+  const unsigned up_groups=prefixWaveUniform(unsigned(a.up.weights.blocks_per_row));
+  const unsigned up_first=unsigned((std::uint64_t(bid)*H)/gdim);
+  const unsigned up_end=unsigned((std::uint64_t(bid+1u)*H)/gdim);
+  const unsigned up_n=up_end-up_first;
+  const unsigned up_cols=4u*up_n;
+  const unsigned up_tasks=up_groups*up_cols;
+
+  if(__builtin_expect(compact_active_row,1)) {
+   // Issue L2-hot down_partials[0..15] + nv_load first, then IMMEDIATELY stream coalesced
+   // PairUp weights w0..w3 (NT slc) on ALL 16 waves so waves 0..4 fold + publish completely
+   // overlapped with w0..w3 HBM2 latency!
+   float dp0=0.0f,dp1=0.0f,dp2=0.0f,dp3=0.0f,dp4=0.0f,dp5=0.0f,dp6=0.0f,dp7=0.0f;
+   float dp8=0.0f,dp9=0.0f,dpa=0.0f,dpb=0.0f,dpc=0.0f,dpd=0.0f,dpe=0.0f,dpf=0.0f;
+   if(tid<R) {
+    const float* dp=prefixWaveUniform(a.down_partials)+tid;
+    dp0=weightRead<float>(dp+0u*R);dp1=weightRead<float>(dp+1u*R);
+    dp2=weightRead<float>(dp+2u*R);dp3=weightRead<float>(dp+3u*R);
+    dp4=weightRead<float>(dp+4u*R);dp5=weightRead<float>(dp+5u*R);
+    dp6=weightRead<float>(dp+6u*R);dp7=weightRead<float>(dp+7u*R);
+    dp8=weightRead<float>(dp+8u*R);dp9=weightRead<float>(dp+9u*R);
+    dpa=weightRead<float>(dp+10u*R);dpb=weightRead<float>(dp+11u*R);
+    dpc=weightRead<float>(dp+12u*R);dpd=weightRead<float>(dp+13u*R);
+    dpe=weightRead<float>(dp+14u*R);dpf=weightRead<float>(dp+15u*R);
+   }
+
+   int4 up_w0{},up_w1{},up_w2{},up_w3{};
+   unsigned short up_s0=0u,up_s1=0u,up_s2=0u,up_s3=0u;
+   unsigned up_b0123=0u;
+   float nv_load=0.0f;
+   auto lds_p=arena_lds;
+   auto lds_q=lds_p+up_tasks;
+   auto lds_nv=lds_q+up_tasks;
+   const unsigned pair=tid>>1,hp=tid&1u;
+   const unsigned up_n_tot=4u*H;
+   const PrefixFastDiv32 div_n=PrefixFastDiv32::make(up_n);
+   if(tid<up_cols) {
+    unsigned br_c=0u,ch_c=0u;
+    div_n.divmod(tid,br_c,ch_c);
+    nv_load=weightRead<float>(a.norm.output+std::size_t(br_c)*H+up_first+ch_c);
+   }
+   const std::uint8_t* w_pay=prefixWaveUniform(a.up.weights.payload);
+   const unsigned short* w_sc=prefixWaveUniform(static_cast<const unsigned short*>(a.up.weights.scales));
+   unsigned b0=0u,b1=0u,b2=0u,b3=0u;
+   const auto ld_pair=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
+    if(t<up_tasks) {
+     unsigned q=0u,ch=0u;
+     div_n.divmod(t,q,ch);
+     blk_out=q>>2;
+     const std::size_t lin=std::size_t(blk_out)*up_n_tot+std::size_t(q&3u)*H+up_first+ch;
+     wv=ntWeightRead<int4>(w_pay+lin*32u+hp*16u);
+     if(hp==0u)sv=ntWeightRead<unsigned short>(w_sc+lin);
+    }
+   };
+   ld_pair(pair,up_w0,up_s0,b0);
+   ld_pair(pair+512u,up_w1,up_s1,b1);
+   ld_pair(pair+1024u,up_w2,up_s2,b2);
+   ld_pair(pair+1536u,up_w3,up_s3,b3);
+   up_b0123=(b0&0xFFu)|((b1&0xFFu)<<8)|((b2&0xFFu)<<16)|((b3&0xFFu)<<24);
+   if(tid<up_cols)lds_nv[tid]=nv_load;
+   if(tid<R) {
+    float raw_val=0.0f;
+    raw_val=device_fp32_contract::add(raw_val,dp0);raw_val=device_fp32_contract::add(raw_val,dp1);
+    raw_val=device_fp32_contract::add(raw_val,dp2);raw_val=device_fp32_contract::add(raw_val,dp3);
+    raw_val=device_fp32_contract::add(raw_val,dp4);raw_val=device_fp32_contract::add(raw_val,dp5);
+    raw_val=device_fp32_contract::add(raw_val,dp6);raw_val=device_fp32_contract::add(raw_val,dp7);
+    raw_val=device_fp32_contract::add(raw_val,dp8);raw_val=device_fp32_contract::add(raw_val,dp9);
+    raw_val=device_fp32_contract::add(raw_val,dpa);raw_val=device_fp32_contract::add(raw_val,dpb);
+    raw_val=device_fp32_contract::add(raw_val,dpc);raw_val=device_fp32_contract::add(raw_val,dpd);
+    raw_val=device_fp32_contract::add(raw_val,dpe);raw_val=device_fp32_contract::add(raw_val,dpf);
+    if(bid==0u)prefixAsGlobal(a.raw_down)[tid]=raw_val;
+    auto output=a.publication;
+    output.activated=local.activated;output.primary=local.primary;output.residual=local.residual;
+    output.primaryScales=local.primary_scales;output.residualScales=local.residual_scales;
+    hc_down_publication::publish(raw_val,output,tid,
+     hc_down_publication::NativePositiveHalfScalePublication{});
+   }
+   workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+   if(__builtin_expect(bid==0u,0)) {
+    if(tid<R) {
+     prefixAsGlobal(a.publication.primary)[tid]=local.primary[tid];
+     prefixAsGlobal(a.publication.residual)[tid]=local.residual[tid];
+    }
+    if(tid<(R>>5)) {
+     prefixAsGlobal(a.publication.primaryScales)[tid]=local.primary_scales[tid];
+     prefixAsGlobal(a.publication.residualScales)[tid]=local.residual_scales[tid];
+    }
+   }
+   auto p_codes4=prefixAsLds<const PrefixRawInt4>(local.primary);
+   auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
+   auto p_scales=prefixAsLds<const float>(local.primary_scales);
+   auto r_scales=prefixAsLds<const float>(local.residual_scales);
+   const auto cons_pair=[&](unsigned t,unsigned blk,int4 wv,unsigned short sb) {
+    if(t<up_tasks) {
+     const int4 pa=prefixLdsLoadInt4(p_codes4,blk*2u+hp);
+     const int4 ra=prefixLdsLoadInt4(r_codes4,blk*2u+hp);
+     int dp=0,dq=0;
+     dp=rocm_integer_contract::signedDot4(pa.x,wv.x,dp);
+     dq=rocm_integer_contract::signedDot4(ra.x,wv.x,dq);
+     dp=rocm_integer_contract::signedDot4(pa.y,wv.y,dp);
+     dq=rocm_integer_contract::signedDot4(ra.y,wv.y,dq);
+     dp=rocm_integer_contract::signedDot4(pa.z,wv.z,dp);
+     dq=rocm_integer_contract::signedDot4(ra.z,wv.z,dq);
+     dp=rocm_integer_contract::signedDot4(pa.w,wv.w,dp);
+     dq=rocm_integer_contract::signedDot4(ra.w,wv.w,dq);
+     const int dp_full=dp+__shfl_xor(dp,1,64);
+     const int dq_full=dq+__shfl_xor(dq,1,64);
+     if(hp==0u) {
+      unsigned sb_u=sb;
+#if defined(__HIP_DEVICE_COMPILE__)
+      // Anchor v_cvt_f32_f16 after workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
+      asm volatile("":"+v"(sb_u));
+#endif
+      const float ws=__half2float(__ushort_as_half(static_cast<unsigned short>(sb_u)));
+      lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp_full,ws,p_scales[blk]);
+      lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq_full,ws,r_scales[blk]);
+     }
+    }
+   };
+   cons_pair(pair,up_b0123&0xFFu,up_w0,up_s0);
+   cons_pair(pair+512u,(up_b0123>>8)&0xFFu,up_w1,up_s1);
+   cons_pair(pair+1024u,(up_b0123>>16)&0xFFu,up_w2,up_s2);
+   cons_pair(pair+1536u,(up_b0123>>24)&0xFFu,up_w3,up_s3);
+   workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+   auto lds_p_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_p);
+   auto lds_q_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_q);
+   auto lds_nv_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_nv);
+   const unsigned ch=tid>>2,br=tid&3u;
+   const bool live_col=(tid<up_cols);
+   float sig=0.0f,nv=0.0f;
+   if(live_col) {
+    const unsigned col_idx=br*up_n+ch;
+    nv=lds_nv_ro[col_idx];
+    float p=0.0f,q=0.0f;
+    if(__builtin_expect(up_groups==10u,1)) {
+     const float p0=lds_p_ro[0u*up_cols+col_idx],q0=lds_q_ro[0u*up_cols+col_idx];
+     const float p1=lds_p_ro[1u*up_cols+col_idx],q1=lds_q_ro[1u*up_cols+col_idx];
+     const float p2=lds_p_ro[2u*up_cols+col_idx],q2=lds_q_ro[2u*up_cols+col_idx];
+     const float p3=lds_p_ro[3u*up_cols+col_idx],q3=lds_q_ro[3u*up_cols+col_idx];
+     const float p4=lds_p_ro[4u*up_cols+col_idx],q4=lds_q_ro[4u*up_cols+col_idx];
+     const float p5=lds_p_ro[5u*up_cols+col_idx],q5=lds_q_ro[5u*up_cols+col_idx];
+     const float p6=lds_p_ro[6u*up_cols+col_idx],q6=lds_q_ro[6u*up_cols+col_idx];
+     const float p7=lds_p_ro[7u*up_cols+col_idx],q7=lds_q_ro[7u*up_cols+col_idx];
+     const float p8=lds_p_ro[8u*up_cols+col_idx],q8=lds_q_ro[8u*up_cols+col_idx];
+     const float p9=lds_p_ro[9u*up_cols+col_idx],q9=lds_q_ro[9u*up_cols+col_idx];
+     p=device_fp32_contract::add(p,p0);p=device_fp32_contract::add(p,p1);
+     p=device_fp32_contract::add(p,p2);p=device_fp32_contract::add(p,p3);
+     p=device_fp32_contract::add(p,p4);p=device_fp32_contract::add(p,p5);
+     p=device_fp32_contract::add(p,p6);p=device_fp32_contract::add(p,p7);
+     p=device_fp32_contract::add(p,p8);p=device_fp32_contract::add(p,p9);
+     q=device_fp32_contract::add(q,q0);q=device_fp32_contract::add(q,q1);
+     q=device_fp32_contract::add(q,q2);q=device_fp32_contract::add(q,q3);
+     q=device_fp32_contract::add(q,q4);q=device_fp32_contract::add(q,q5);
+     q=device_fp32_contract::add(q,q6);q=device_fp32_contract::add(q,q7);
+     q=device_fp32_contract::add(q,q8);q=device_fp32_contract::add(q,q9);
+    } else {
+     unsigned b=0u;
+#pragma unroll 1
+     for(;b+4u<=up_groups;b+=4u) {
+      float p0=lds_p_ro[(b+0u)*up_cols+col_idx],p1=lds_p_ro[(b+1u)*up_cols+col_idx];
+      float p2=lds_p_ro[(b+2u)*up_cols+col_idx],p3=lds_p_ro[(b+3u)*up_cols+col_idx];
+      float q0=lds_q_ro[(b+0u)*up_cols+col_idx],q1=lds_q_ro[(b+1u)*up_cols+col_idx];
+      float q2=lds_q_ro[(b+2u)*up_cols+col_idx],q3=lds_q_ro[(b+3u)*up_cols+col_idx];
+#if defined(__HIP_DEVICE_COMPILE__)
+      asm volatile("":"+v"(p0),"+v"(p1),"+v"(p2),"+v"(p3),"+v"(q0),"+v"(q1),"+v"(q2),"+v"(q3));
+#endif
+      p=device_fp32_contract::add(p,p0);p=device_fp32_contract::add(p,p1);
+      p=device_fp32_contract::add(p,p2);p=device_fp32_contract::add(p,p3);
+      q=device_fp32_contract::add(q,q0);q=device_fp32_contract::add(q,q1);
+      q=device_fp32_contract::add(q,q2);q=device_fp32_contract::add(q,q3);
+     }
+#pragma unroll 1
+     for(;b<up_groups;++b) {
+      const unsigned idx=b*up_cols+col_idx;
+      p=device_fp32_contract::add(p,lds_p_ro[idx]);
+      q=device_fp32_contract::add(q,lds_q_ro[idx]);
+     }
+    }
+    sig=1.0f/(1.0f+expf(-device_fp32_contract::add(p,q)));
+   }
+   const float sg1=__shfl_down(sig,1,4),n1=__shfl_down(nv,1,4);
+   const float sg2=__shfl_down(sig,2,4),n2=__shfl_down(nv,2,4);
+   const float sg3=__shfl_down(sig,3,4),n3=__shfl_down(nv,3,4);
+   if(live_col&&br==0u) {
+    float mixed=0.0f;
+    mixed=fmaf(sig,nv,mixed);
+    mixed=fmaf(sg1,n1,mixed);
+    mixed=fmaf(sg2,n2,mixed);
+    mixed=fmaf(sg3,n3,mixed);
+    prefixAsGlobal(a.mixed)[up_first+ch]=mixed*0.25f;
+   }
+  }
+  const bool drain_b2=(up_cols<=320u&&R<=320u)?(tid<320u):true;
+  grid.syncEx(drain_b2);
+ } else {
+  const bool publish=prefixWaveUniform(a.publication.rows.activeRows()!=0);
+  const bool up_active=prefixWaveUniform(
+   (a.up.rows.countOwner()==a.publication.rows.countOwner())?publish:(a.up.rows.activeRows()!=0));
   const unsigned up_groups=prefixWaveUniform(unsigned(a.up.weights.blocks_per_row));
   const unsigned up_first=unsigned((std::uint64_t(bid)*H)/gdim);
   const unsigned up_end=unsigned((std::uint64_t(bid+1u)*H)/gdim);
@@ -1285,8 +1582,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   const unsigned up_first_cols=4u*up_first_n;
   const unsigned up_first_tasks=up_groups*up_first_cols;
 
-  // Run Pub on waves 0..4 (tid < R) FIRST so it executes immediately on L2-hot raw_down without
-  // stalling behind the 96-load VMEM queue, while waves 5..15 immediately stream HC-Up weights!
   float raw_val=0.0f;
   if(tid<R)raw_val=weightRead<float>(a.raw_down+tid);
 
@@ -1348,8 +1643,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
     auto p_scales=prefixAsLds<const float>(local.primary_scales);
     auto r_scales=prefixAsLds<const float>(local.residual_scales);
-    // Drain the 2 prefetched ch_off==0 passes BEFORE the panel loop so up_lo0..hi1 / up_s0..s1
-    // (18 VGPRs) are 100% dead before loop-invariant pointers/divisors enter live ranges!
     {
      auto lds_p0=arena_lds;
      auto lds_q0=lds_p0+up_first_tasks;
@@ -1389,63 +1682,56 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      cons0(tid+1024u,up_b01>>16,up_lo1,up_hi1,up_s1);
     }
     const auto run_up_panel=[&](unsigned ch_off) {
-     const unsigned up_n=CompactFastPath?up_n_all:unsigned(fullHCMin(max_up_panel_ch,up_n_all-ch_off));
+     const unsigned up_n=unsigned(fullHCMin(max_up_panel_ch,up_n_all-ch_off));
      const unsigned ch_begin=up_first+ch_off;
      const unsigned up_cols=4u*up_n;
      const unsigned up_tasks=up_groups*up_cols;
-     if constexpr (CompactFastPath) {
-      if(__builtin_expect(up_n_all>max_up_panel_ch||up_tasks>2048u,0))__builtin_trap();
-     }
      auto lds_p=arena_lds;
      auto lds_q=lds_p+up_tasks;
      auto lds_p_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_p);
      auto lds_q_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_q);
-     if constexpr (!CompactFastPath) {
-      const unsigned tail_start=(ch_off==0u)?2048u:0u;
-      const PrefixFastDiv32 div_n=PrefixFastDiv32::make(up_n);
-      if(__builtin_expect(tail_start<up_tasks,0)) {
+     const unsigned tail_start=(ch_off==0u)?2048u:0u;
+     const PrefixFastDiv32 div_n=PrefixFastDiv32::make(up_n);
+     if(__builtin_expect(tail_start<up_tasks,0)) {
 #pragma unroll 1
-       for(unsigned t=tid+tail_start;t<up_tasks;t+=1024u) {
-        unsigned q,ch;
-        div_n.divmod(t,q,ch);
-        const unsigned blk=q>>2;
-        const std::size_t lin=std::size_t(blk)*up_n_tot+std::size_t(q&3u)*H+ch_begin+ch;
-        const int4 lo=weightRead<int4>(w_pay+lin*32u);
-        const int4 hi=weightRead<int4>(w_pay+lin*32u+16u);
-        const unsigned short sb=weightRead<unsigned short>(w_sc+lin);
-        int dp=0,dq=0;
-        {
-         const int4 pa0=prefixLdsLoadInt4(p_codes4,blk*2u);
-         dp=rocm_integer_contract::signedDot4(pa0.x,lo.x,dp);
-         dp=rocm_integer_contract::signedDot4(pa0.y,lo.y,dp);
-         dp=rocm_integer_contract::signedDot4(pa0.z,lo.z,dp);
-         dp=rocm_integer_contract::signedDot4(pa0.w,lo.w,dp);
-         const int4 pa1=prefixLdsLoadInt4(p_codes4,blk*2u+1u);
-         dp=rocm_integer_contract::signedDot4(pa1.x,hi.x,dp);
-         dp=rocm_integer_contract::signedDot4(pa1.y,hi.y,dp);
-         dp=rocm_integer_contract::signedDot4(pa1.z,hi.z,dp);
-         dp=rocm_integer_contract::signedDot4(pa1.w,hi.w,dp);
-        }
-        {
-         const int4 ra0=prefixLdsLoadInt4(r_codes4,blk*2u);
-         dq=rocm_integer_contract::signedDot4(ra0.x,lo.x,dq);
-         dq=rocm_integer_contract::signedDot4(ra0.y,lo.y,dq);
-         dq=rocm_integer_contract::signedDot4(ra0.z,lo.z,dq);
-         dq=rocm_integer_contract::signedDot4(ra0.w,lo.w,dq);
-         const int4 ra1=prefixLdsLoadInt4(r_codes4,blk*2u+1u);
-         dq=rocm_integer_contract::signedDot4(ra1.x,hi.x,dq);
-         dq=rocm_integer_contract::signedDot4(ra1.y,hi.y,dq);
-         dq=rocm_integer_contract::signedDot4(ra1.z,hi.z,dq);
-         dq=rocm_integer_contract::signedDot4(ra1.w,hi.w,dq);
-        }
-        const float ws=__half2float(__ushort_as_half(sb));
-        lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp,ws,p_scales[blk]);
-        lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq,ws,r_scales[blk]);
+      for(unsigned t=tid+tail_start;t<up_tasks;t+=1024u) {
+       unsigned q,ch;
+       div_n.divmod(t,q,ch);
+       const unsigned blk=q>>2;
+       const std::size_t lin=std::size_t(blk)*up_n_tot+std::size_t(q&3u)*H+ch_begin+ch;
+       const int4 lo=weightRead<int4>(w_pay+lin*32u);
+       const int4 hi=weightRead<int4>(w_pay+lin*32u+16u);
+       const unsigned short sb=weightRead<unsigned short>(w_sc+lin);
+       int dp=0,dq=0;
+       {
+        const int4 pa0=prefixLdsLoadInt4(p_codes4,blk*2u);
+        dp=rocm_integer_contract::signedDot4(pa0.x,lo.x,dp);
+        dp=rocm_integer_contract::signedDot4(pa0.y,lo.y,dp);
+        dp=rocm_integer_contract::signedDot4(pa0.z,lo.z,dp);
+        dp=rocm_integer_contract::signedDot4(pa0.w,lo.w,dp);
+        const int4 pa1=prefixLdsLoadInt4(p_codes4,blk*2u+1u);
+        dp=rocm_integer_contract::signedDot4(pa1.x,hi.x,dp);
+        dp=rocm_integer_contract::signedDot4(pa1.y,hi.y,dp);
+        dp=rocm_integer_contract::signedDot4(pa1.z,hi.z,dp);
+        dp=rocm_integer_contract::signedDot4(pa1.w,hi.w,dp);
        }
+       {
+        const int4 ra0=prefixLdsLoadInt4(r_codes4,blk*2u);
+        dq=rocm_integer_contract::signedDot4(ra0.x,lo.x,dq);
+        dq=rocm_integer_contract::signedDot4(ra0.y,lo.y,dq);
+        dq=rocm_integer_contract::signedDot4(ra0.z,lo.z,dq);
+        dq=rocm_integer_contract::signedDot4(ra0.w,lo.w,dq);
+        const int4 ra1=prefixLdsLoadInt4(r_codes4,blk*2u+1u);
+        dq=rocm_integer_contract::signedDot4(ra1.x,hi.x,dq);
+        dq=rocm_integer_contract::signedDot4(ra1.y,hi.y,dq);
+        dq=rocm_integer_contract::signedDot4(ra1.z,hi.z,dq);
+        dq=rocm_integer_contract::signedDot4(ra1.w,hi.w,dq);
+       }
+       const float ws=__half2float(__ushort_as_half(sb));
+       lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp,ws,p_scales[blk]);
+       lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq,ws,r_scales[blk]);
       }
      }
-     // Fold+Mix in 1 wave-coalesced pass (4 contiguous lanes = 4 branches of channel ch = tid>>2):
-     // eliminates Barrier #3, PrefixFastDiv32 in Fold, and lds_p/lds_q Mix round-trip!
      const unsigned ch=tid>>2,br=tid&3u;
      const bool live_col=(tid<up_cols);
      const float nv=live_col?weightRead<float>(a.norm.output+std::size_t(br)*H+ch_begin+ch):0.0f;
@@ -1454,60 +1740,34 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      if(live_col) {
       const unsigned col_idx=br*up_n+ch;
       float p=0.0f,q=0.0f;
-      if(__builtin_expect(CompactFastPath&&up_groups==10u,1)) {
-       const float p0=lds_p_ro[0u*up_cols+col_idx],q0=lds_q_ro[0u*up_cols+col_idx];
-       const float p1=lds_p_ro[1u*up_cols+col_idx],q1=lds_q_ro[1u*up_cols+col_idx];
-       const float p2=lds_p_ro[2u*up_cols+col_idx],q2=lds_q_ro[2u*up_cols+col_idx];
-       const float p3=lds_p_ro[3u*up_cols+col_idx],q3=lds_q_ro[3u*up_cols+col_idx];
-       const float p4=lds_p_ro[4u*up_cols+col_idx],q4=lds_q_ro[4u*up_cols+col_idx];
-       const float p5=lds_p_ro[5u*up_cols+col_idx],q5=lds_q_ro[5u*up_cols+col_idx];
-       const float p6=lds_p_ro[6u*up_cols+col_idx],q6=lds_q_ro[6u*up_cols+col_idx];
-       const float p7=lds_p_ro[7u*up_cols+col_idx],q7=lds_q_ro[7u*up_cols+col_idx];
-       const float p8=lds_p_ro[8u*up_cols+col_idx],q8=lds_q_ro[8u*up_cols+col_idx];
-       const float p9=lds_p_ro[9u*up_cols+col_idx],q9=lds_q_ro[9u*up_cols+col_idx];
+      unsigned b=0u;
+#pragma unroll 1
+      for(;b+4u<=up_groups;b+=4u) {
+       float p0=lds_p_ro[(b+0u)*up_cols+col_idx],p1=lds_p_ro[(b+1u)*up_cols+col_idx];
+       float p2=lds_p_ro[(b+2u)*up_cols+col_idx],p3=lds_p_ro[(b+3u)*up_cols+col_idx];
+       float q0=lds_q_ro[(b+0u)*up_cols+col_idx],q1=lds_q_ro[(b+1u)*up_cols+col_idx];
+       float q2=lds_q_ro[(b+2u)*up_cols+col_idx],q3=lds_q_ro[(b+3u)*up_cols+col_idx];
+#if defined(__HIP_DEVICE_COMPILE__)
+       asm volatile("":"+v"(p0),"+v"(p1),"+v"(p2),"+v"(p3),"+v"(q0),"+v"(q1),"+v"(q2),"+v"(q3));
+#endif
        p=device_fp32_contract::add(p,p0);p=device_fp32_contract::add(p,p1);
        p=device_fp32_contract::add(p,p2);p=device_fp32_contract::add(p,p3);
-       p=device_fp32_contract::add(p,p4);p=device_fp32_contract::add(p,p5);
-       p=device_fp32_contract::add(p,p6);p=device_fp32_contract::add(p,p7);
-       p=device_fp32_contract::add(p,p8);p=device_fp32_contract::add(p,p9);
        q=device_fp32_contract::add(q,q0);q=device_fp32_contract::add(q,q1);
        q=device_fp32_contract::add(q,q2);q=device_fp32_contract::add(q,q3);
-       q=device_fp32_contract::add(q,q4);q=device_fp32_contract::add(q,q5);
-       q=device_fp32_contract::add(q,q6);q=device_fp32_contract::add(q,q7);
-       q=device_fp32_contract::add(q,q8);q=device_fp32_contract::add(q,q9);
-      } else {
-       unsigned b=0u;
-#pragma unroll 1
-       for(;b+4u<=up_groups;b+=4u) {
-        float p0=lds_p_ro[(b+0u)*up_cols+col_idx],p1=lds_p_ro[(b+1u)*up_cols+col_idx];
-        float p2=lds_p_ro[(b+2u)*up_cols+col_idx],p3=lds_p_ro[(b+3u)*up_cols+col_idx];
-        float q0=lds_q_ro[(b+0u)*up_cols+col_idx],q1=lds_q_ro[(b+1u)*up_cols+col_idx];
-        float q2=lds_q_ro[(b+2u)*up_cols+col_idx],q3=lds_q_ro[(b+3u)*up_cols+col_idx];
-#if defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("":"+v"(p0),"+v"(p1),"+v"(p2),"+v"(p3),"+v"(q0),"+v"(q1),"+v"(q2),"+v"(q3));
-#endif
-        p=device_fp32_contract::add(p,p0);p=device_fp32_contract::add(p,p1);
-        p=device_fp32_contract::add(p,p2);p=device_fp32_contract::add(p,p3);
-        q=device_fp32_contract::add(q,q0);q=device_fp32_contract::add(q,q1);
-        q=device_fp32_contract::add(q,q2);q=device_fp32_contract::add(q,q3);
-       }
-       for(;b<up_groups;++b) {
-        const unsigned idx=b*up_cols+col_idx;
-        p=device_fp32_contract::add(p,lds_p_ro[idx]);
-        q=device_fp32_contract::add(q,lds_q_ro[idx]);
-       }
+      }
+      for(;b<up_groups;++b) {
+       const unsigned idx=b*up_cols+col_idx;
+       p=device_fp32_contract::add(p,lds_p_ro[idx]);
+       q=device_fp32_contract::add(q,lds_q_ro[idx]);
       }
       const float value=device_fp32_contract::add(p,q);
-      if constexpr (!CompactFastPath) {
-       if(prefix.output_demand.contains(FullNativeHCFFNOutputRole::HCUp))
-        prefixAsGlobal(a.up.output)[std::size_t(br)*H+ch_begin+ch]=value;
-      }
+      if(prefix.output_demand.contains(FullNativeHCFFNOutputRole::HCUp))
+       prefixAsGlobal(a.up.output)[std::size_t(br)*H+ch_begin+ch]=value;
       sig=1.0f/(1.0f+expf(-value));
      }
-     // All 64 lanes in active waves execute __shfl_down (width=4); br==0 folds exact br=0..3 fmaf!
-     const float s1=__shfl_down(sig,1,4), n1=__shfl_down(nv,1,4);
-     const float s2=__shfl_down(sig,2,4), n2=__shfl_down(nv,2,4);
-     const float s3=__shfl_down(sig,3,4), n3=__shfl_down(nv,3,4);
+     const float s1=__shfl_down(sig,1,4),n1=__shfl_down(nv,1,4);
+     const float s2=__shfl_down(sig,2,4),n2=__shfl_down(nv,2,4);
+     const float s3=__shfl_down(sig,3,4),n3=__shfl_down(nv,3,4);
      if(live_col&&br==0u) {
       float mixed=0.0f;
       mixed=fmaf(sig,nv,mixed);
@@ -1517,23 +1777,16 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
       prefixAsGlobal(a.mixed)[ch_begin+ch]=mixed*0.25f;
      }
     };
-    if constexpr (CompactFastPath) {
-     run_up_panel(0u);
-    } else {
 #pragma unroll 1
-     for(unsigned ch_off=0u;ch_off<up_n_all;ch_off+=max_up_panel_ch) {
-      run_up_panel(ch_off);
-      if(ch_off+max_up_panel_ch<up_n_all)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-     }
+    for(unsigned ch_off=0u;ch_off<up_n_all;ch_off+=max_up_panel_ch) {
+     run_up_panel(ch_off);
+     if(ch_off+max_up_panel_ch<up_n_all)workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     }
    } else if constexpr (!FastQ8Only) {
     up(a,local,arena,words,prefix.output_demand);
    }
   }
-  const bool drain_b2=(CompactFastPath&&up_q8_ok&&4u*up_n_all<=320u&&R<=320u)?(tid<320u):true;
-  grid.syncEx(drain_b2); // Mixed/injection ready; all replicated raw readers and local up users retired.
- }
- if constexpr (!CompactFastPath) {
+  grid.syncEx(true);
   if(__builtin_expect(publish&&bid==0u&&prefix.output_demand.contains(FullNativeHCFFNOutputRole::HCActivated),0)) {
    if(tid<R)prefixAsGlobal(a.publication.activated)[tid]=local.activated[tid];
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();

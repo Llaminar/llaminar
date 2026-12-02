@@ -198,17 +198,32 @@ inline bool fastFullNativeHCFFNCompactEligible(
     if (R == 0u || total_parts == 0u || down_blocks == 0u || (down_blocks % total_parts) != 0u || up_groups == 0u)
         return false;
 
-    // Prefix Phase 2 (M5d ColDown) single-panel <=2048-task guarantee across all bid >= 4 CTAs.
-    const unsigned dn_lds_rem = (words > down_blocks * 9u) ? (words - down_blocks * 9u) : 0u;
-    const unsigned dn_col_stride = down_blocks + total_parts;
-    const unsigned max_d_cols = (R + (grid - 4u) - 1u) / (grid - 4u);
-    if (dn_lds_rem < dn_col_stride * max_d_cols || down_blocks * max_d_cols > 2048u)
+    // CompactFastPath unified M=1 row-authority contract: norm, publication, and up share one live-row extent.
+    const auto pub_id = hc.publication.rows.captureIdentity();
+    const auto up_id = hc.up.rows.captureIdentity();
+    if (hc.norm.extent.rows != 1 ||
+        pub_id.count != hc.norm.extent.liveRows ||
+        pub_id.count_capacity != 1 || pub_id.first_physical_row != 0 ||
+        pub_id.physical_rows != 1 || pub_id.repeats_per_row != 1 ||
+        !(up_id == pub_id))
         return false;
 
-    // Prefix Phase 3 (HC Up) single-panel <=2048-task guarantee across all CTAs.
+    // Prefix Phase 2 (Split-P HC-Down) single-panel <=2048-task guarantee across all bid >= 4 CTAs.
+    if (total_parts != 16u || !hc.down_partials)
+        return false;
+    const unsigned down_per = down_blocks >> 4;
+    const unsigned dn_gdim = grid - 4u;
+    const unsigned max_pc_count = (16u * R + dn_gdim - 1u) / dn_gdim;
+    const unsigned max_part_span = (max_pc_count / R) + 2u;
+    const unsigned max_blk_cnt = (max_part_span > 16u ? 16u : max_part_span) * down_per;
+    if (down_per * max_pc_count > 2048u || max_blk_cnt * 9u + down_per * max_pc_count > words)
+        return false;
+
+    // Prefix Phase 3 (Coalesced PairUp + CoalNV) single-panel <=2048-task guarantee across all CTAs.
     const unsigned max_up_n = (H + grid - 1u) / grid;
     const unsigned min_up_n = H / grid;
-    if (min_up_n == 0u || max_up_n > 256u || words < 8u * up_groups * max_up_n ||
+    if (min_up_n == 0u || max_up_n > 256u || up_groups >= 256u ||
+        words < 8u * up_groups * max_up_n + 4u * max_up_n ||
         4u * max_up_n * up_groups > 2048u)
         return false;
 

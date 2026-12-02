@@ -913,29 +913,41 @@ __device__ __forceinline__ unsigned waveMaxU32(unsigned top) {
     return top;
 #endif
 }
-__device__ __forceinline__ float packedQueue512(const float* probs,int experts,int extent,
-    int* ids,float* weights,float inv_sum_scale=1.0f){
+template<bool ProbsInLds=false>
+__device__ __forceinline__ bool tryPackedQueue512(const float* probs,int experts,int extent,
+    int* ids,float* weights,float inv_sum_scale,float& sum_out){
     const unsigned lane=unsigned(threadIdx.x)%64;
-    if(threadIdx.x>=64)return 0.0f;
+    if(threadIdx.x>=64){sum_out=0.0f;return true;}
     constexpr unsigned missing=kDeviceMoEMaxExperts;
     static_assert(kDeviceMoEMaxExperts==512);
+    const auto loadProb = [&](unsigned idx) -> float {
 #if defined(__HIP_DEVICE_COMPILE__)
-    const auto* probs_lds=(const float __attribute__((opencl_local))*)((const unsigned char __attribute__((opencl_local))*)probs);
+        if constexpr (ProbsInLds) {
+            const auto* probs_lds=(const float __attribute__((opencl_local))*)((const unsigned char __attribute__((opencl_local))*)probs);
+            return probs_lds[idx];
+        } else {
+            return probs[idx];
+        }
 #else
-    const float* probs_lds=probs;
+        return probs[idx];
 #endif
+    };
     const bool apply_scale = (inv_sum_scale != 1.0f);
     unsigned k[8];
+    bool lane_nan = false;
 #pragma unroll
     for(unsigned part=0;part<8;++part){
         const unsigned id=64*part+lane;
         if (id < unsigned(experts)) {
-            const float pval = apply_scale ? (probs_lds[id] * inv_sum_scale) : probs_lds[id];
+            const float pval = apply_scale ? (loadProb(id) * inv_sum_scale) : loadProb(id);
+            if (pval != pval) lane_nan = true;
             k[part] = orderedRouteKey32(pval);
         } else {
             k[part] = 0u;
         }
     }
+    if (__builtin_expect(__ballot(lane_nan) != 0ull, 0))
+        return false;
     unsigned lane_top = 0u;
     unsigned lane_part = 0u;
     const auto updateLaneTop = [&]() {
@@ -986,7 +998,7 @@ __device__ __forceinline__ float packedQueue512(const float* probs,int experts,i
         if(lane==0) {
             // One authoritative reload preserves exact -0.0f/+0.0f sign and full FP32 bits.
             const float value = (winner < unsigned(experts))
-                ? (apply_scale ? (probs_lds[winner] * inv_sum_scale) : probs_lds[winner])
+                ? (apply_scale ? (loadProb(winner) * inv_sum_scale) : loadProb(winner))
                 : -INFINITY;
             ids[slot]=int(winner);weights[slot]=value;sum+=value;
         }
@@ -1002,7 +1014,8 @@ __device__ __forceinline__ float packedQueue512(const float* probs,int experts,i
             updateLaneTop();
         }
     }
-    return sum;
+    sum_out = sum;
+    return true;
 }
 /** @brief Original `moe_select_topk_probabilities_wave64_register_queue` shared without changing comparisons or rounding. */
 template<int Candidates=4,bool SelectQueueSwaps=false,TopKTransferPolicy Transfer=TopKTransferPolicy::Indexed,bool SumAtSelection=false,bool PackedQueue=false>
@@ -1017,8 +1030,12 @@ __device__ __forceinline__ float
         static_assert(Candidates == 4 || Candidates == 8);
         static_assert(!PackedQueue || (Transfer==TopKTransferPolicy::RowNativeRoot&&SumAtSelection),
             "Packed selection requires the ordered native root and lane-zero sum");
-        if constexpr(PackedQueue&&Candidates==8)
-            return packedQueue512(expert_probs,num_experts,top_k,selected_ids,selected_weights);
+        if constexpr(PackedQueue&&Candidates==8) {
+            float packed_sum = 0.0f;
+            if (__builtin_expect(tryPackedQueue512<false>(
+                    expert_probs,num_experts,top_k,selected_ids,selected_weights,1.0f,packed_sum), 1))
+                return packed_sum;
+        }
         constexpr int kWaveWidth = 64;
         const int lane = threadIdx.x & (kWaveWidth - 1);
         if (threadIdx.x >= kWaveWidth)
@@ -1288,7 +1305,8 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
 
     const int lane = selector_thread % warpSize;
     const int warp_id = selector_thread / warpSize;
-    const bool fuse_inv_sum_into_packed = (!WriteProbabilities && SumAtSelection && PackedQueue && num_experts > 256);
+    const bool fuse_inv_sum_into_packed =
+        (CompactExact512 && !WriteProbabilities && SumAtSelection && PackedQueue && num_experts > 256);
     bool use_raw_logits = false;
     float inv_sum = 1.0f;
     if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512) {
@@ -1369,7 +1387,7 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
             goto exact_softmax;
         }
     }
-    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && !CompactExact512) {
+    if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512 && !CompactExact512) {
         use_raw_logits = (!normalize_weights && num_experts > 256 && num_experts <= kDeviceMoEMaxExperts && top_k < kDeviceMoEMaxTopK);
         if (use_raw_logits) {
             // Direct wave-0 register raw-logit TopK: single-burst 8-load read, zero-ds_bpermute waveMaxU32,
@@ -1658,7 +1676,16 @@ exact_softmax:
     if (CompactExact512 || num_experts > 256) {
         if constexpr (PackedQueue && SumAtSelection) {
             const float sel_scale = (CompactExact512 || fuse_inv_sum_into_packed) ? inv_sum : 1.0f;
-            fused_selected_sum=packedQueue512(expert_probs, num_experts, top_k, selected_ids, selected_weights, sel_scale);
+            if (__builtin_expect(!tryPackedQueue512<true>(
+                    expert_probs, num_experts, top_k, selected_ids, selected_weights, sel_scale, fused_selected_sum), 0)) {
+                if (sel_scale != 1.0f && threadIdx.x < 64u) {
+                    for (int e = int(threadIdx.x); e < num_experts; e += 64)
+                        expert_probs[e] *= sel_scale;
+                }
+                fused_selected_sum = ::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<
+                    8, SelectQueueSwaps, Transfer, SumAtSelection, false>(
+                    expert_probs, num_experts, top_k, selected_ids, selected_weights);
+            }
         } else {
             fused_selected_sum=::llaminar2::rocm::router_native::moe_select_topk_probabilities_wave64_register_queue<8, SelectQueueSwaps, Transfer,SumAtSelection,PackedQueue>(
                 expert_probs, num_experts, top_k, selected_ids, selected_weights);

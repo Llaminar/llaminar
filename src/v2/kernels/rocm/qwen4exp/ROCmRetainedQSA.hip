@@ -2204,14 +2204,24 @@ namespace
         const unsigned down_per = (total_parts == 16u)
             ? (down_blocks >> 4)
             : ((total_parts == 1u) ? down_blocks : (total_parts > 0u ? (down_blocks / total_parts) : 0u));
-        const unsigned dn_lds_rem = (words > down_blocks * 9u) ? (words - down_blocks * 9u) : 0u;
         const unsigned dn_gdim = grid - 4u;
-        const unsigned max_d_cols = (kLowRank + dn_gdim - 1u) / dn_gdim;
-        const bool down_ok = (total_parts >= 1u) && (down_per * total_parts == down_blocks) &&
-            (dn_lds_rem >= (down_blocks + total_parts) * max_d_cols) &&
-            (down_blocks * max_d_cols <= 2048u);
+        const unsigned max_pc_count = (16u * kLowRank + dn_gdim - 1u) / dn_gdim;
+        const unsigned max_part_span = (max_pc_count / kLowRank) + 2u;
+        const unsigned max_blk_cnt = (max_part_span > 16u ? 16u : max_part_span) * down_per;
+        const bool down_ok = (total_parts == 16u) && (hc.down_partials != nullptr) &&
+            (down_per * total_parts == down_blocks) &&
+            (down_per * max_pc_count <= 2048u) &&
+            (max_blk_cnt * 9u + down_per * max_pc_count <= words);
         const unsigned max_up_n = (kHidden + grid - 1u) / grid;
-        const bool up_ok = (max_up_n <= 256u) && (words >= 80u * max_up_n) && (40u * max_up_n <= 2048u);
+        const auto pub_id = hc.publication.rows.captureIdentity();
+        const auto up_id = hc.up.rows.captureIdentity();
+        const bool unified_m1_rows =
+            (hc.norm.extent.rows == 1) &&
+            (pub_id.count == hc.norm.extent.liveRows) &&
+            (pub_id.count_capacity == 1) && (pub_id.first_physical_row == 0) &&
+            (pub_id.physical_rows == 1) && (pub_id.repeats_per_row == 1) &&
+            (up_id == pub_id);
+        const bool up_ok = unified_m1_rows && (max_up_n <= 256u) && (words >= 84u * max_up_n) && (40u * max_up_n <= 2048u);
         const bool bf16_or_absent =
             (resolved.qsa_key.format == ROCmRetainedQSAIndexerFormat::BF16 ||
              resolved.qsa_key.format == ROCmRetainedQSAIndexerFormat::Absent) &&
