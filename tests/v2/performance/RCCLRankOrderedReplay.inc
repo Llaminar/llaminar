@@ -171,8 +171,6 @@ void Perf__RCCLAllreduceLatency::runRankOrderedReplay(RankOrderedReplayMode mode
     const int transactions = timing ? 97 : 1;
     const int arrivalTransactions = timing ? 1 : 0;
     const int capturedTransactions = transactions + arrivalTransactions;
-    bool any_push_mode_ran = false;
-    bool last_push_was_wave64 = false;
     for (const auto [capacity, width, counted] : shapes)
     {
         const size_t elements = size_t(capacity) * width;
@@ -439,10 +437,8 @@ void Perf__RCCLAllreduceLatency::runRankOrderedReplay(RankOrderedReplayMode mode
                         if (tinyPush && fused) {
                             unsigned long long metadata=0;
                             ASSERT_EQ(hipMemcpy(&metadata,pushStorage[rank].metadata,sizeof(metadata),hipMemcpyDeviceToHost),hipSuccess);
-                            const bool uses_w64 = llaminar2::rocmPeerPushUsesWave64(pushBindings[rank].layout, elements);
-                            const std::size_t expected_blocks = llaminar2::rocmPeerPushBlocksFor(pushBindings[rank].layout, elements);
-                            const std::size_t transition_barriers = (any_push_mode_ran && uses_w64 != last_push_was_wave64) ? 1u : 0u;
-                            ASSERT_EQ(metadata, (size_t(capturedTransactions)*operations + transition_barriers) *
+                            const std::size_t expected_blocks = llaminar2::PeerPushLayout::blocksFor(elements);
+                            ASSERT_EQ(metadata, size_t(capturedTransactions)*operations *
                                 expected_blocks * sizeof(std::uint64_t) * (ranks - 1));
                         }
                         if (mixedPrefill) {
@@ -483,11 +479,6 @@ void Perf__RCCLAllreduceLatency::runRankOrderedReplay(RankOrderedReplayMode mode
                                     (elements-liveElements)*sizeof(float)),0) << "Inactive scratch changed";
                             }
                         }
-                    }
-                    if (tinyPush && fused)
-                    {
-                        last_push_was_wave64 = llaminar2::rocmPeerPushUsesWave64(pushBindings[0].layout, elements);
-                        any_push_mode_ran = true;
                     }
                     if (timing && repeat>=5)
                     {

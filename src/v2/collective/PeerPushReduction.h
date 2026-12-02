@@ -92,33 +92,39 @@ namespace llaminar2
     bool rocmPeerPushResidentCapacity(std::size_t &capacity);
 
     /**
-     * @brief Exact ROCm peer-push launch grid size for a given admitted layout and element count.
+     * @brief Exact ROCm small-payload direct-push launch geometry for FP16/FP32ViaFP16 collectives.
      *
-     * Small allreduces (<= 16,384 elements, <= 64 participants) spread across
-     * single-wave 64-thread CTAs (256 elements/block) whenever the admitted
-     * layout holds enough flag lanes, exploiting multi-CU PCIe write parallelism;
-     * larger payloads use the 256-thread (1024 elements/block) grid.
+     * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 3-wave 192-thread
+     * Mode 2 CTAs (1,536 elements/block, 16B Half8 bursts), cutting PCIe atomic flag
+     * writes while keeping multi-wave uncached HBM2 latency hiding and exact ascending
+     * rank order. Because `ceil(elements / 1536) <= ceil(elements / 1024)`, every layout
+     * admitted for `elements` automatically owns sufficient flag lanes for Mode 2.
+     *
+     * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) and single-shot FP32 allgathers
+     * (`launchROCmPeerPushAllGatherFP32`) always stay in Mode 1 (`PeerPushLayout::blocksFor`,
+     * 256 threads x 4 floats = 1,024 elements/block): 1x16B Float4/thread avoids the
+     * two-phase read/reduce stall of 2xFloat4 while sharing Mode 1 epochs with AllGather
+     * so decode never pays a Mode 1 <-> Mode 2 transition barrier.
      */
-    inline constexpr std::size_t rocmPeerPushWave64Threads = 64u;
-    inline constexpr std::size_t rocmPeerPushWave64ElementsPerBlock = 4u * rocmPeerPushWave64Threads;
-    inline constexpr std::size_t rocmPeerPushWave64MaxElements = 16384u;
+    inline constexpr std::size_t rocmPeerPushSmallThreads = 192u;
+    inline constexpr std::size_t rocmPeerPushSmallElementsPerBlock = 8u * rocmPeerPushSmallThreads;
+    inline constexpr std::size_t rocmPeerPushSmallMaxElements = 32768u;
 
-    [[nodiscard]] constexpr bool rocmPeerPushUsesWave64(
+    [[nodiscard]] constexpr bool rocmPeerPushFP16UsesSmallDirect(
         const PeerPushLayout &layout, std::size_t elements) noexcept
     {
-        if (!elements || elements > rocmPeerPushWave64MaxElements ||
-            layout.participants < 2 || layout.participants > 64)
+        if (!elements || elements > rocmPeerPushSmallMaxElements || layout.participants < 2)
             return false;
-        const std::size_t w64_blocks = (elements - 1u) / rocmPeerPushWave64ElementsPerBlock + 1u;
-        return w64_blocks <= layout.blocks;
+        const std::size_t small_blocks = (elements - 1u) / rocmPeerPushSmallElementsPerBlock + 1u;
+        return small_blocks <= layout.blocks;
     }
 
-    [[nodiscard]] constexpr std::size_t rocmPeerPushBlocksFor(
+    [[nodiscard]] constexpr std::size_t rocmPeerPushFP16BlocksFor(
         const PeerPushLayout &layout, std::size_t elements) noexcept
     {
         if (!elements) return 0u;
-        if (rocmPeerPushUsesWave64(layout, elements))
-            return (elements - 1u) / rocmPeerPushWave64ElementsPerBlock + 1u;
+        if (rocmPeerPushFP16UsesSmallDirect(layout, elements))
+            return (elements - 1u) / rocmPeerPushSmallElementsPerBlock + 1u;
         return PeerPushLayout::blocksFor(elements);
     }
 

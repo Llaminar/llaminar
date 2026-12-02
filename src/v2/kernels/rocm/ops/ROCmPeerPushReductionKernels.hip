@@ -29,6 +29,23 @@ namespace llaminar2
         using Vector = float __attribute__((ext_vector_type(4)));
         constexpr int kCachedPeerLimit = 32;
 
+        /**
+         * @brief Load one vector from a receiver-local uncached peer inbox without serializing sibling loads.
+         *
+         * On `gfx906`, inboxes are allocated via `hipDeviceMallocUncached` and `__builtin_nontemporal_load`
+         * emits `global_load ... glc slc` without `volatile`'s per-load `s_waitcnt vmcnt(0)` barrier,
+         * allowing all remote peer inbox reads to overlap in flight simultaneously before rank-ordered fold.
+         */
+        template <typename T>
+        __device__ __forceinline__ T loadUncachedInbox(const T *ptr) noexcept
+        {
+#if defined(__gfx906__) && defined(__clang__)
+            return __builtin_nontemporal_load(ptr);
+#else
+            return *reinterpret_cast<const volatile T *>(ptr);
+#endif
+        }
+
         /** @brief Preserve all four original bits with a scalar tail for unaligned operands. */
         __device__ __forceinline__ Vector loadVector(const float *p)
         {
@@ -154,54 +171,84 @@ namespace llaminar2
                 for (int i = 0; i < 4; ++i) p[i] = value[i];
         }
 
+        /** @brief Shared block-local epoch resolution state (populated by thread 0 only). */
+        struct PeerPushEpochState
+        {
+            std::uint64_t epoch;
+            std::uint64_t cur_other;
+            int did_transition;
+        };
+
         /**
          * @brief Complete a Mode 1 (+0) entry barrier only when another mode ran since last call.
          *
-         * All Mode 1 operations satisfy the symmetric completion invariant (every rank waits
-         * for every peer's epoch before exiting), so consecutive Mode 1 calls never need an
-         * `epoch - 1` pre-wait. When a Mode 2 (Wave64, +5) or Mode 3 (Streaming, +1) call ran
-         * since this block's last Mode 1 execution, one entry barrier on +0 guarantees every
-         * peer's prior kernel has completely retired before any rank writes into inbox.
+         * Lanes 0..3 of wave 0 issue all four uncached epoch words in one parallel HBM2
+         * round-trip overlapped with populating the LDS peer pointer cache, then publish
+         * both at one shared block barrier.
          */
         __device__ __forceinline__ bool mode1ResolveEpoch(
             const PeerPushBinding &binding,
             const PeerPushEndpoint &own,
             std::size_t flag_index,
-            std::uint64_t *const (&cached_flags)[kCachedPeerLimit],
+            float *(&cached_inboxes)[kCachedPeerLimit],
+            std::uint64_t *(&cached_flags)[kCachedPeerLimit],
             int &shared_aborted,
             std::uint64_t &data_epoch,
             bool &did_transition_barrier) noexcept
         {
+            __shared__ PeerPushEpochState s_ep;
             const auto layout = binding.layout;
-            const std::size_t own_blk0_line =
-                std::size_t(binding.rank) * layout.blocks * layout.flag_stride;
-            const std::uint64_t prev_ep =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index);
-            const std::uint64_t last_other =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 7u);
-            const std::uint64_t cur_other =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + own_blk0_line + 1u) +
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + own_blk0_line + 5u);
-            if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
-                __builtin_trap();
-            __syncthreads(); // Publishes LDS peer cache populated by caller.
-            if (cur_other == last_other)
+            const int P = layout.participants;
+            // Issue uncached flag loads on lanes 0..3 BEFORE LDS writes so both HBM2/L2
+            // loads overlap in flight before the single shared __syncthreads().
+            std::uint64_t flag_word = 0u;
+            if (threadIdx.x < 4u)
+            {
+                const std::size_t own_blk0_line =
+                    std::size_t(binding.rank) * layout.blocks * layout.flag_stride;
+                const std::uint64_t *addr = (threadIdx.x == 0u) ? (own.flags + flag_index)
+                    : ((threadIdx.x == 1u) ? (own.flags + flag_index + 7u)
+                    : ((threadIdx.x == 2u) ? (own.flags + own_blk0_line + 1u)
+                                           : (own.flags + own_blk0_line + 5u)));
+                flag_word = *reinterpret_cast<const volatile std::uint64_t *>(addr);
+            }
+            populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
+            if (threadIdx.x < 4u)
+            {
+                const std::uint64_t prev_ep = __shfl(flag_word, 0, 4);
+                const std::uint64_t last_other = __shfl(flag_word, 1, 4);
+                const std::uint64_t cur_other = __shfl(flag_word, 2, 4) + __shfl(flag_word, 3, 4);
+                if (threadIdx.x == 0u)
+                {
+                    if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
+                        __builtin_trap();
+                    s_ep.epoch = prev_ep + 1u;
+                    s_ep.cur_other = cur_other;
+                    s_ep.did_transition = (cur_other != last_other) ? 1 : 0;
+                }
+            }
+            __syncthreads(); // Publishes LDS peer cache and s_ep together.
+            if (s_ep.did_transition == 0)
             {
                 did_transition_barrier = false;
-                data_epoch = prev_ep + 1u;
+                data_epoch = s_ep.epoch;
                 return false;
             }
-            const std::uint64_t enter_ep = prev_ep + 1u;
-            if (threadIdx.x == 0u)
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index) = enter_ep;
-            for (int peer = static_cast<int>(threadIdx.x); peer < layout.participants; peer += static_cast<int>(blockDim.x))
+            const std::uint64_t enter_ep = s_ep.epoch;
+            if (P <= kCachedPeerLimit)
             {
-                if (peer != binding.rank)
-                    __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index,
+                if (static_cast<int>(threadIdx.x) < P)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index,
+                        enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    __hip_atomic_store(binding.endpoints[peer].flags + flag_index,
                         enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             bool aborted = false;
-            for (int peer = static_cast<int>(threadIdx.x); peer < layout.participants; peer += static_cast<int>(blockDim.x))
+            for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
             {
                 if (peer != binding.rank)
                 {
@@ -213,69 +260,94 @@ namespace llaminar2
                     }
                 }
             }
-            if (blockJoinAbort(aborted, layout.participants, shared_aborted))
+            if (blockJoinAbort(aborted, P, shared_aborted))
                 return true;
             if (threadIdx.x == 0u)
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 7u) = cur_other;
+                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 7u) = s_ep.cur_other;
             did_transition_barrier = true;
             data_epoch = enter_ep + 1u;
             return false;
         }
 
         /**
-         * @brief Complete a Mode 2 (Wave64, +5) entry barrier only when Mode 1 or Mode 3 ran since last call.
+         * @brief Complete a Mode 2 (192-thread 1,536-elem/blk, +5) entry barrier only when Mode 1 or Mode 3 ran.
          *
-         * Requires `blockDim.x == 64` and `layout.participants <= 64`, so a single wave
-         * performs peer cache publication and ballot-based abort detection without LDS abort state.
+         * Lanes 0..3 of wave 0 fetch all four uncached flag words in one parallel HBM2 RTT.
+         * Supports arbitrary participant counts P >= 2 without flat-pointer serialization.
          */
         __device__ __forceinline__ bool mode2ResolveEpoch(
             const PeerPushBinding &binding,
             const PeerPushEndpoint &own,
             std::size_t flag_index,
             std::uint64_t *const (&cached_flags)[kCachedPeerLimit],
+            int &shared_aborted,
             std::uint64_t &data_epoch,
             bool &did_transition_barrier) noexcept
         {
+            __shared__ PeerPushEpochState s_ep;
             const auto layout = binding.layout;
-            const std::size_t own_blk0_line =
-                std::size_t(binding.rank) * layout.blocks * layout.flag_stride;
-            const std::uint64_t prev_ep =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 5u);
-            const std::uint64_t last_other =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 6u);
-            const std::uint64_t cur_other =
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + own_blk0_line) +
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + own_blk0_line + 1u);
-            if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
-                __builtin_trap();
+            const int P = layout.participants;
+            if (threadIdx.x < 4u)
+            {
+                const std::size_t own_blk0_line =
+                    std::size_t(binding.rank) * layout.blocks * layout.flag_stride;
+                const std::uint64_t *addr = (threadIdx.x == 0u) ? (own.flags + flag_index + 5u)
+                    : ((threadIdx.x == 1u) ? (own.flags + flag_index + 6u)
+                    : ((threadIdx.x == 2u) ? (own.flags + own_blk0_line)
+                                           : (own.flags + own_blk0_line + 1u)));
+                const std::uint64_t val = *reinterpret_cast<const volatile std::uint64_t *>(addr);
+                const std::uint64_t prev_ep = __shfl(val, 0, 4);
+                const std::uint64_t last_other = __shfl(val, 1, 4);
+                const std::uint64_t cur_other = __shfl(val, 2, 4) + __shfl(val, 3, 4);
+                if (threadIdx.x == 0u)
+                {
+                    if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
+                        __builtin_trap();
+                    s_ep.epoch = prev_ep + 1u;
+                    s_ep.cur_other = cur_other;
+                    s_ep.did_transition = (cur_other != last_other) ? 1 : 0;
+                }
+            }
             __syncthreads();
-            if (cur_other == last_other)
+            if (s_ep.did_transition == 0)
             {
                 did_transition_barrier = false;
-                data_epoch = prev_ep + 1u;
+                data_epoch = s_ep.epoch;
                 return false;
             }
-            const std::uint64_t enter_ep = prev_ep + 1u;
+            const std::uint64_t enter_ep = s_ep.epoch;
             if (threadIdx.x == 0u)
                 *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 5u) = enter_ep;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            if (P <= kCachedPeerLimit)
             {
-                __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, static_cast<int>(threadIdx.x)) + flag_index + 5u,
-                    enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != binding.rank)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index + 5u,
+                        enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    if (peer != binding.rank)
+                        __hip_atomic_store(binding.endpoints[peer].flags + flag_index + 5u,
+                            enter_ep, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             bool aborted = false;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
             {
-                const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                aborted = waitPeerEpochSystem(own.flags + index + 5u, enter_ep, binding.abort);
+                if (peer != binding.rank)
+                {
+                    const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    if (waitPeerEpochSystem(own.flags + index + 5u, enter_ep, binding.abort))
+                    {
+                        aborted = true;
+                        break;
+                    }
+                }
             }
-            if (__ballot(aborted) != 0ull)
+            if (blockJoinAbort(aborted, P, shared_aborted))
                 return true;
             if (threadIdx.x == 0u)
-                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 6u) = cur_other;
-            __syncthreads();
+                *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 6u) = s_ep.cur_other;
             did_transition_barrier = true;
             data_epoch = enter_ep + 1u;
             return false;
@@ -284,10 +356,11 @@ namespace llaminar2
         /**
          * @brief Push one fixed block range, join original peer publications and fold ranks.
          *
-         * Mode 1 (256 threads/block, +0 epoch). All Mode 1 operations complete a full
-         * symmetric peer barrier before exit, so consecutive Mode 1 calls never need
-         * an `epoch - 1` pre-wait; mode1ResolveEpoch inserts a transition barrier only
-         * when Mode 2 (Wave64) or Mode 3 (Streaming) ran since the last Mode 1 call.
+         * Mode 1 (256 threads/block, 1,024 floats/block, +0 epoch). Uses pure AS3 LDS peer
+         * caches (avoiding generic flat-pointer serialization on PCIe writes), parallel
+         * 4-lane epoch resolution, and overlapped non-temporal uncached inbox loads before
+         * exact ascending-rank `__fadd_rn` reduction. Shares Mode 1 directly with
+         * `peerPushAllGather1ShotFP32Kernel` so decode incurs zero mode-transition barriers.
          */
         __global__ __launch_bounds__(PeerPushLayout::threads)
         void peerPushFP32Kernel(PeerPushBinding binding, const float *input, float *output,
@@ -295,8 +368,10 @@ namespace llaminar2
             unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
         {
             const auto layout = binding.layout;
-            const auto own = binding.endpoints[binding.rank];
-            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const int P = layout.participants;
+            const int r = binding.rank;
+            const auto own = binding.endpoints[r];
+            const auto flag_index = (std::size_t(r) * layout.blocks + blockIdx.x) * layout.flag_stride;
             const int live = live_rows ? *live_rows : int(rows);
             if (live < 0 || std::size_t(live) > rows)
             {
@@ -310,15 +385,14 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
 
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
-            const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
-            const std::size_t send_offset = slot + std::size_t(binding.rank) * layout.bank_elements + first;
+            const std::size_t slot = (epoch & 1) * std::size_t(P) * layout.bank_elements;
+            const std::size_t send_offset = slot + std::size_t(r) * layout.bank_elements + first;
 
             Vector own_vec{0.0f, 0.0f, 0.0f, 0.0f};
             float own_scalar = 0.0f;
@@ -326,80 +400,163 @@ namespace llaminar2
             {
                 own_vec = loadVector(input + first + 4 * threadIdx.x);
                 const std::size_t vec_off = send_offset + 4 * threadIdx.x;
-                for (int s = 1; s < layout.participants; ++s)
+                if (P <= 4)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    *reinterpret_cast<Vector *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer) + vec_off) = own_vec;
+                    const int p1 = (r + 1 < P) ? (r + 1) : (r + 1 - P);
+                    const int p2 = (P > 2) ? ((r + 2 < P) ? (r + 2) : (r + 2 - P)) : 0;
+                    const int p3 = (P > 3) ? ((r + 3 < P) ? (r + 3) : (r + 3 - P)) : 0;
+                    float *d1 = cached_inboxes[p1] + vec_off;
+                    float *d2 = (P > 2) ? (cached_inboxes[p2] + vec_off) : nullptr;
+                    float *d3 = (P > 3) ? (cached_inboxes[p3] + vec_off) : nullptr;
+                    *reinterpret_cast<Vector *>(d1) = own_vec;
+                    if (P > 2) *reinterpret_cast<Vector *>(d2) = own_vec;
+                    if (P > 3) *reinterpret_cast<Vector *>(d3) = own_vec;
+                }
+                else if (P <= kCachedPeerLimit)
+                {
+                    #pragma clang loop unroll(disable)
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Vector *>(cached_inboxes[peer] + vec_off) = own_vec;
+                    }
+                }
+                else
+                {
+                    #pragma clang loop unroll(disable)
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Vector *>(binding.endpoints[peer].inbox + vec_off) = own_vec;
+                    }
                 }
             }
             if (4 * vectors + threadIdx.x < count)
             {
                 const auto i = 4 * vectors + threadIdx.x;
                 own_scalar = input[first + i];
-                for (int s = 1; s < layout.participants; ++s)
+                if (P <= kCachedPeerLimit)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    peerInboxPtr(binding.endpoints, cached_inboxes, peer)[send_offset + i] = own_scalar;
+                    #pragma clang loop unroll(disable)
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        cached_inboxes[peer][send_offset + i] = own_scalar;
+                    }
+                }
+                else
+                {
+                    #pragma clang loop unroll(disable)
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        binding.endpoints[peer].inbox[send_offset + i] = own_scalar;
+                    }
                 }
             }
             // __syncthreads() emits s_waitcnt vmcnt(0) lgkmcnt(0) before barrier;
-            // system-release flag stores then expose uncached inbox writes.
+            // all P lanes (including own rank r via cached_flags[r]) release their
+            // epoch simultaneously in one wavefront instruction without stalling peer release.
             __syncthreads();
-            if (threadIdx.x == 0) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index) = epoch;
-            for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
-                if (peer != binding.rank)
-                    __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index, epoch,
+            if (P <= kCachedPeerLimit)
+            {
+                if (static_cast<int>(threadIdx.x) < P)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index, epoch,
                         __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    __hip_atomic_store(binding.endpoints[peer].flags + flag_index, epoch,
+                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
             bool aborted = false;
-            for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
-                if (peer != binding.rank)
+            if (P <= kCachedPeerLimit)
+            {
+                if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
                 {
-                    const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                    if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
-                    {
-                        aborted = true;
-                        break;
-                    }
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    aborted = waitPeerEpochSystem(own.flags + index, epoch, binding.abort);
                 }
-            if (blockJoinAbort(aborted, layout.participants, shared_aborted)) return;
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    if (peer != r)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+            }
+            if (blockJoinAbort(aborted, P, shared_aborted)) return;
 
             if (threadIdx.x < vectors)
             {
                 const auto i = first + 4 * threadIdx.x;
                 const float *inbox_slot = own.inbox + slot + i;
-                const auto loadRemote = [inbox_slot, bank = layout.bank_elements](int p) -> Vector {
-                    return *reinterpret_cast<const volatile Vector *>(inbox_slot + std::size_t(p) * bank);
+                const std::size_t bank = layout.bank_elements;
+                auto loadPeer = [&](int p) -> Vector {
+                    return (p == r) ? own_vec
+                        : loadUncachedInbox(reinterpret_cast<const Vector *>(inbox_slot + std::size_t(p) * bank));
                 };
-                Vector sum = (0 == binding.rank) ? own_vec : loadRemote(0);
-                Vector cur = (1 == binding.rank) ? own_vec : loadRemote(1);
-                for (int peer = 1; peer < layout.participants; ++peer)
+                if (P <= 4)
                 {
-                    Vector next{};
-                    if (peer + 1 < layout.participants)
-                        next = ((peer + 1) == binding.rank) ? own_vec : loadRemote(peer + 1);
-                    sum[0] = __fadd_rn(sum[0], cur[0]);
-                    sum[1] = __fadd_rn(sum[1], cur[1]);
-                    sum[2] = __fadd_rn(sum[2], cur[2]);
-                    sum[3] = __fadd_rn(sum[3], cur[3]);
-                    cur = next;
+                    // Overlap all remote uncached HBM2 loads in flight before exact ascending-rank fold.
+                    Vector v0 = loadPeer(0);
+                    Vector v1 = loadPeer(1);
+                    Vector v2 = (P > 2) ? loadPeer(2) : Vector{};
+                    Vector v3 = (P > 3) ? loadPeer(3) : Vector{};
+                    Vector sum = v0;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) sum[c] = __fadd_rn(sum[c], v1[c]);
+                    if (P > 2)
+                    {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) sum[c] = __fadd_rn(sum[c], v2[c]);
+                    }
+                    if (P > 3)
+                    {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) sum[c] = __fadd_rn(sum[c], v3[c]);
+                    }
+                    storeVector(output + i, sum);
                 }
-                storeVector(output + i, sum);
+                else
+                {
+                    Vector sum = loadPeer(0);
+                    Vector cur = loadPeer(1);
+                    for (int peer = 1; peer < P; ++peer)
+                    {
+                        Vector next{};
+                        if (peer + 1 < P) next = loadPeer(peer + 1);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) sum[c] = __fadd_rn(sum[c], cur[c]);
+                        cur = next;
+                    }
+                    storeVector(output + i, sum);
+                }
             }
             if (4 * vectors + threadIdx.x < count)
             {
                 const auto i = first + 4 * vectors + threadIdx.x;
-                float sum = binding.rank == 0 ? own_scalar : own.inbox[slot + i];
-                for (int peer = 1; peer < layout.participants; ++peer)
-                    sum = __fadd_rn(sum, peer == binding.rank ? own_scalar :
-                        own.inbox[slot + std::size_t(peer) * layout.bank_elements + i]);
+                const float *inbox_slot = own.inbox + slot + i;
+                float sum = (r == 0) ? own_scalar : loadUncachedInbox(inbox_slot);
+                for (int peer = 1; peer < P; ++peer)
+                {
+                    const float val = (peer == r) ? own_scalar
+                        : loadUncachedInbox(inbox_slot + std::size_t(peer) * layout.bank_elements);
+                    sum = __fadd_rn(sum, val);
+                }
                 output[i] = sum;
             }
             if (blockIdx.x == 0 && threadIdx.x == 0)
             {
-                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * (layout.participants - 1)));
-                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (layout.participants - 1)));
+                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * (P - 1)));
+                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (P - 1)));
             }
         }
 
@@ -424,11 +581,9 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
-
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
@@ -537,11 +692,9 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
-
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
@@ -677,11 +830,9 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
-
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
@@ -802,11 +953,9 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
-
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1) * std::size_t(layout.participants) * layout.bank_elements;
@@ -1317,371 +1466,365 @@ namespace llaminar2
             }
         }
 
-        /**
-         * @brief Mode 2 (single-wave 64-thread, 256 elements/block) lossless FP32 allreduce.
-         *
-         * Spreads small decode payloads (e.g. 2560 floats across 10 CUs) over single-wave
-         * blocks with rotated peer push order and zero steady-state pre-wait, preserving
-         * exact ascending-rank `__fadd_rn` reduction order.
-         */
-        __global__ __launch_bounds__(rocmPeerPushWave64Threads)
-        void peerPushWave64FP32Kernel(PeerPushBinding binding, const float *input, float *output,
+        __device__ __forceinline__ Half8Pack loadHalf8(const __half *p) noexcept
+        {
+            Half8Pack out;
+            if ((reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u)
+                out.u = *reinterpret_cast<const Half8Bits *>(p);
+            else
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) out.h[c] = p[c];
+            return out;
+        }
+
+        __device__ __forceinline__ void storeHalf8(__half *p, const Half8Pack &v) noexcept
+        {
+            if ((reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u)
+                *reinterpret_cast<Half8Bits *>(p) = v.u;
+            else
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) p[c] = v.h[c];
+        }
+
+        /** @brief Mode 2 (192-thread, 1,536 elements/block) rank-ordered 16B Half8 FP16 allreduce. */
+        __global__ __launch_bounds__(rocmPeerPushSmallThreads)
+        void peerPushSmallFP16Kernel(PeerPushBinding binding, const __half *input, __half *output,
             const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
             unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
         {
             const auto layout = binding.layout;
-            const auto own = binding.endpoints[binding.rank];
-            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const int P = layout.participants;
+            const int r = binding.rank;
+            const auto own = binding.endpoints[r];
+            const auto flag_index = (std::size_t(r) * layout.blocks + blockIdx.x) * layout.flag_stride;
             const int live = live_rows ? *live_rows : int(rows);
             if (live < 0 || std::size_t(live) > rows)
             {
                 __builtin_trap();
             }
-            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushWave64ElementsPerBlock;
+            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushSmallElementsPerBlock;
             const std::size_t live_elements = std::size_t(live) * columns;
-            const std::size_t count = first < live_elements ? min(rocmPeerPushWave64ElementsPerBlock, live_elements - first) : 0u;
-            const std::size_t vectors = count / 4u;
+            const std::size_t elem_off = first + std::size_t(threadIdx.x) * 8u;
+            const bool full_vec = (elem_off + 7u < live_elements);
+            const bool has_tail = (!full_vec && elem_off < live_elements);
 
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
+            __shared__ int shared_aborted;
+            populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
 
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode2ResolveEpoch(binding, own, flag_index, cached_flags, epoch, did_transition))
+            if (mode2ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
-            const std::size_t slot = (epoch & 1u) * std::size_t(layout.participants) * layout.bank_elements;
-            const std::size_t send_offset = slot + std::size_t(binding.rank) * layout.bank_elements + first;
+            const std::size_t slot = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
+            const std::size_t send_off = slot + std::size_t(r) * layout.bank_elements + elem_off;
 
-            Vector own_vec{0.0f, 0.0f, 0.0f, 0.0f};
-            float own_scalar = 0.0f;
-            if (threadIdx.x < vectors)
+            Half8Pack own_vec{};
+            if (full_vec)
             {
-                own_vec = loadVector(input + first + 4u * threadIdx.x);
-                const std::size_t vec_off = send_offset + 4u * threadIdx.x;
-                for (int s = 1; s < layout.participants; ++s)
+                own_vec = loadHalf8(input + elem_off);
+                if (P <= kCachedPeerLimit)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    *reinterpret_cast<Vector *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer) + vec_off) = own_vec;
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Half8Bits *>(reinterpret_cast<__half *>(cached_inboxes[peer]) + send_off) = own_vec.u;
+                    }
+                }
+                else
+                {
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Half8Bits *>(reinterpret_cast<__half *>(binding.endpoints[peer].inbox) + send_off) = own_vec.u;
+                    }
                 }
             }
-            if (4u * vectors + threadIdx.x < count)
+            else if (has_tail)
             {
-                const auto i = 4u * vectors + threadIdx.x;
-                own_scalar = input[first + i];
-                for (int s = 1; s < layout.participants; ++s)
+                __half *own_dst = reinterpret_cast<__half *>(own.inbox) + send_off;
+                for (std::size_t c = 0u; c < 8u && elem_off + c < live_elements; ++c)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    peerInboxPtr(binding.endpoints, cached_inboxes, peer)[send_offset + i] = own_scalar;
+                    const __half val = input[elem_off + c];
+                    own_dst[c] = val;
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        reinterpret_cast<__half *>(binding.endpoints[peer].inbox)[send_off + c] = val;
+                    }
                 }
             }
             __syncthreads();
-            if (threadIdx.x == 0u) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 5u) = epoch;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            if (P <= kCachedPeerLimit)
             {
-                __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, static_cast<int>(threadIdx.x)) + flag_index + 5u,
-                    epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (static_cast<int>(threadIdx.x) < P)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index + 5u,
+                        epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    __hip_atomic_store(binding.endpoints[peer].flags + flag_index + 5u,
+                        epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             bool aborted = false;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            if (P <= kCachedPeerLimit)
             {
-                const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                aborted = waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort);
-            }
-            if (__ballot(aborted) != 0ull) return;
-            __syncthreads();
-
-            if (threadIdx.x < vectors)
-            {
-                const auto i = first + 4u * threadIdx.x;
-                const float *inbox_slot = own.inbox + slot + i;
-                const auto loadRemote = [inbox_slot, bank = layout.bank_elements](int p) -> Vector {
-                    return *reinterpret_cast<const volatile Vector *>(inbox_slot + std::size_t(p) * bank);
-                };
-                Vector sum = (0 == binding.rank) ? own_vec : loadRemote(0);
-                Vector cur = (1 == binding.rank) ? own_vec : loadRemote(1);
-                for (int peer = 1; peer < layout.participants; ++peer)
+                if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
                 {
-                    Vector next{};
-                    if (peer + 1 < layout.participants)
-                        next = ((peer + 1) == binding.rank) ? own_vec : loadRemote(peer + 1);
-                    sum[0] = __fadd_rn(sum[0], cur[0]);
-                    sum[1] = __fadd_rn(sum[1], cur[1]);
-                    sum[2] = __fadd_rn(sum[2], cur[2]);
-                    sum[3] = __fadd_rn(sum[3], cur[3]);
-                    cur = next;
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    aborted = waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort);
                 }
-                storeVector(output + i, sum);
             }
-            if (4u * vectors + threadIdx.x < count)
+            else
             {
-                const auto i = first + 4u * vectors + threadIdx.x;
-                float sum = binding.rank == 0 ? own_scalar : own.inbox[slot + i];
-                for (int peer = 1; peer < layout.participants; ++peer)
-                    sum = __fadd_rn(sum, peer == binding.rank ? own_scalar :
-                        own.inbox[slot + std::size_t(peer) * layout.bank_elements + i]);
-                output[i] = sum;
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    if (peer != r)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        if (waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+            }
+            if (blockJoinAbort(aborted, P, shared_aborted)) return;
+
+            if (full_vec)
+            {
+                const auto *own_h = reinterpret_cast<const __half *>(own.inbox) + slot + elem_off;
+                const std::size_t bank = layout.bank_elements;
+                auto loadPeer = [&](int p) -> Half8Pack {
+                    if (p == r) return own_vec;
+                    Half8Pack v;
+                    v.u = loadUncachedInbox(reinterpret_cast<const Half8Bits *>(own_h + std::size_t(p) * bank));
+                    return v;
+                };
+                if (P <= 4)
+                {
+                    Half8Pack v0 = loadPeer(0), v1 = loadPeer(1), v2{}, v3{};
+                    if (P > 2) v2 = loadPeer(2);
+                    if (P > 3) v3 = loadPeer(3);
+                    Half8Pack sum = v0;
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v1.h[c]);
+                    if (P > 2) {
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v2.h[c]);
+                    }
+                    if (P > 3) {
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v3.h[c]);
+                    }
+                    storeHalf8(output + elem_off, sum);
+                }
+                else
+                {
+                    Half8Pack sum = loadPeer(0), cur = loadPeer(1);
+                    for (int peer = 1; peer < P; ++peer)
+                    {
+                        Half8Pack next{};
+                        if (peer + 1 < P) next = loadPeer(peer + 1);
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], cur.h[c]);
+                        cur = next;
+                    }
+                    storeHalf8(output + elem_off, sum);
+                }
+            }
+            else if (has_tail)
+            {
+                const volatile __half *own_h = reinterpret_cast<const volatile __half *>(own.inbox) + slot + elem_off;
+                for (std::size_t c = 0u; c < 8u && elem_off + c < live_elements; ++c)
+                {
+                    __half sum = static_cast<__half>(own_h[c]);
+                    for (int peer = 1; peer < P; ++peer)
+                        sum = __hadd(sum, static_cast<__half>(own_h[std::size_t(peer) * layout.bank_elements + c]));
+                    output[elem_off + c] = sum;
+                }
             }
             if (blockIdx.x == 0u && threadIdx.x == 0u)
             {
-                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * (layout.participants - 1)));
-                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (layout.participants - 1)));
+                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (P - 1)));
+                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (P - 1)));
             }
         }
 
-        /** @brief Mode 2 (single-wave 64-thread, 256 elements/block) rank-ordered FP16 allreduce. */
-        __global__ __launch_bounds__(rocmPeerPushWave64Threads)
-        void peerPushWave64FP16Kernel(PeerPushBinding binding, const __half *input, __half *output,
+        /** @brief Mode 2 (192-thread, 1,536 elements/block) 16B Half8 fused FP32->FP16->FP32 allreduce. */
+        __global__ __launch_bounds__(rocmPeerPushSmallThreads)
+        void peerPushSmallFP32ViaFP16Kernel(PeerPushBinding binding, const float *input, float *output,
             const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
             unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
         {
             const auto layout = binding.layout;
-            const auto own = binding.endpoints[binding.rank];
-            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const int P = layout.participants;
+            const int r = binding.rank;
+            const auto own = binding.endpoints[r];
+            const auto flag_index = (std::size_t(r) * layout.blocks + blockIdx.x) * layout.flag_stride;
             const int live = live_rows ? *live_rows : int(rows);
             if (live < 0 || std::size_t(live) > rows)
             {
                 __builtin_trap();
             }
-            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushWave64ElementsPerBlock;
+            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushSmallElementsPerBlock;
             const std::size_t live_elements = std::size_t(live) * columns;
-            const std::size_t count = first < live_elements ? min(rocmPeerPushWave64ElementsPerBlock, live_elements - first) : 0u;
-            const std::size_t vectors = count / 4u;
+            const std::size_t elem_off = first + std::size_t(threadIdx.x) * 8u;
+            const bool full_vec = (elem_off + 7u < live_elements);
+            const bool has_tail = (!full_vec && elem_off < live_elements);
 
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
+            __shared__ int shared_aborted;
+            populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
 
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode2ResolveEpoch(binding, own, flag_index, cached_flags, epoch, did_transition))
+            if (mode2ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
-            const std::size_t slot = (epoch & 1u) * std::size_t(layout.participants) * layout.bank_elements;
-            const std::size_t send_offset = slot + std::size_t(binding.rank) * layout.bank_elements + first;
+            const std::size_t slot = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
+            const std::size_t send_off = slot + std::size_t(r) * layout.bank_elements + elem_off;
 
-            Half4Pack own_vec{};
-            __half own_scalar{};
-            if (threadIdx.x < vectors)
+            Half8Pack own_vec{};
+            if (full_vec)
             {
-                own_vec = loadHalf4(input + first + 4u * threadIdx.x);
-                const std::size_t vec_off = send_offset + 4u * threadIdx.x;
-                for (int s = 1; s < layout.participants; ++s)
+                own_vec = convertFloat8ToHalf8(input + elem_off);
+                if (P <= kCachedPeerLimit)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    *reinterpret_cast<Half4Bits *>(reinterpret_cast<__half *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + vec_off) = own_vec.u;
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Half8Bits *>(reinterpret_cast<__half *>(cached_inboxes[peer]) + send_off) = own_vec.u;
+                    }
+                }
+                else
+                {
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<Half8Bits *>(reinterpret_cast<__half *>(binding.endpoints[peer].inbox) + send_off) = own_vec.u;
+                    }
                 }
             }
-            if (4u * vectors + threadIdx.x < count)
+            else if (has_tail)
             {
-                const auto i = 4u * vectors + threadIdx.x;
-                own_scalar = input[first + i];
-                for (int s = 1; s < layout.participants; ++s)
+                __half *own_dst = reinterpret_cast<__half *>(own.inbox) + send_off;
+                for (std::size_t c = 0u; c < 8u && elem_off + c < live_elements; ++c)
                 {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    reinterpret_cast<__half *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer))[send_offset + i] = own_scalar;
+                    const __half val = __float2half(input[elem_off + c]);
+                    own_dst[c] = val;
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        reinterpret_cast<__half *>(binding.endpoints[peer].inbox)[send_off + c] = val;
+                    }
                 }
             }
             __syncthreads();
-            if (threadIdx.x == 0u) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 5u) = epoch;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            if (P <= kCachedPeerLimit)
             {
-                __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, static_cast<int>(threadIdx.x)) + flag_index + 5u,
-                    epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (static_cast<int>(threadIdx.x) < P)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index + 5u,
+                        epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    __hip_atomic_store(binding.endpoints[peer].flags + flag_index + 5u,
+                        epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
             bool aborted = false;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
+            if (P <= kCachedPeerLimit)
             {
-                const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                aborted = waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort);
+                if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
+                {
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    aborted = waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort);
+                }
             }
-            if (__ballot(aborted) != 0ull) return;
-            __syncthreads();
-
-            if (threadIdx.x < vectors)
+            else
             {
-                const auto i = first + 4u * threadIdx.x;
-                const auto *own_h = reinterpret_cast<const __half *>(own.inbox) + slot + i;
-                auto loadPeer = [&](int p) -> Half4Pack {
-                    if (p == binding.rank) return own_vec;
-                    Half4Pack v;
-                    v.u = *reinterpret_cast<const volatile Half4Bits *>(own_h + std::size_t(p) * layout.bank_elements);
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    if (peer != r)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        if (waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+            }
+            if (blockJoinAbort(aborted, P, shared_aborted)) return;
+
+            if (full_vec)
+            {
+                const auto *own_h = reinterpret_cast<const __half *>(own.inbox) + slot + elem_off;
+                const std::size_t bank = layout.bank_elements;
+                auto loadPeer = [&](int p) -> Half8Pack {
+                    if (p == r) return own_vec;
+                    Half8Pack v;
+                    v.u = loadUncachedInbox(reinterpret_cast<const Half8Bits *>(own_h + std::size_t(p) * bank));
                     return v;
                 };
-                Half4Pack sum = loadPeer(0);
-                Half4Pack cur = loadPeer(1);
-                for (int peer = 1; peer < layout.participants; ++peer)
+                if (P <= 4)
                 {
-                    Half4Pack next{};
-                    if (peer + 1 < layout.participants)
-                        next = loadPeer(peer + 1);
+                    Half8Pack v0 = loadPeer(0), v1 = loadPeer(1), v2{}, v3{};
+                    if (P > 2) v2 = loadPeer(2);
+                    if (P > 3) v3 = loadPeer(3);
+                    Half8Pack sum = v0;
                     #pragma unroll
-                    for (int component = 0; component < 4; ++component)
-                        sum.h[component] = __hadd(sum.h[component], cur.h[component]);
-                    cur = next;
+                    for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v1.h[c]);
+                    if (P > 2) {
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v2.h[c]);
+                    }
+                    if (P > 3) {
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], v3.h[c]);
+                    }
+                    storeHalf8AsFloat8(output + elem_off, sum);
                 }
-                storeHalf4(output + i, sum);
-            }
-            if (4u * vectors + threadIdx.x < count)
-            {
-                const auto i = first + 4u * vectors + threadIdx.x;
-                const volatile __half *own_h = reinterpret_cast<const volatile __half *>(own.inbox);
-                __half sum = binding.rank == 0 ? own_scalar : static_cast<__half>(own_h[slot + i]);
-                for (int peer = 1; peer < layout.participants; ++peer)
+                else
                 {
-                    const __half value = peer == binding.rank ? own_scalar
-                        : static_cast<__half>(own_h[slot + std::size_t(peer) * layout.bank_elements + i]);
-                    sum = __hadd(sum, value);
+                    Half8Pack sum = loadPeer(0), cur = loadPeer(1);
+                    for (int peer = 1; peer < P; ++peer)
+                    {
+                        Half8Pack next{};
+                        if (peer + 1 < P) next = loadPeer(peer + 1);
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) sum.h[c] = __hadd(sum.h[c], cur.h[c]);
+                        cur = next;
+                    }
+                    storeHalf8AsFloat8(output + elem_off, sum);
                 }
-                output[i] = sum;
+            }
+            else if (has_tail)
+            {
+                const volatile __half *own_h = reinterpret_cast<const volatile __half *>(own.inbox) + slot + elem_off;
+                for (std::size_t c = 0u; c < 8u && elem_off + c < live_elements; ++c)
+                {
+                    __half sum = static_cast<__half>(own_h[c]);
+                    for (int peer = 1; peer < P; ++peer)
+                        sum = __hadd(sum, static_cast<__half>(own_h[std::size_t(peer) * layout.bank_elements + c]));
+                    output[elem_off + c] = __half2float(sum);
+                }
             }
             if (blockIdx.x == 0u && threadIdx.x == 0u)
             {
-                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (layout.participants - 1)));
-                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (layout.participants - 1)));
-            }
-        }
-
-        /** @brief Mode 2 (single-wave 64-thread, 256 elements/block) fused FP32->FP16->FP32 allreduce. */
-        __global__ __launch_bounds__(rocmPeerPushWave64Threads)
-        void peerPushWave64FP32ViaFP16Kernel(PeerPushBinding binding, const float *input, float *output,
-            const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
-            unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
-        {
-            const auto layout = binding.layout;
-            const auto own = binding.endpoints[binding.rank];
-            const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
-            const int live = live_rows ? *live_rows : int(rows);
-            if (live < 0 || std::size_t(live) > rows)
-            {
-                __builtin_trap();
-            }
-            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushWave64ElementsPerBlock;
-            const std::size_t live_elements = std::size_t(live) * columns;
-            const std::size_t count = first < live_elements ? min(rocmPeerPushWave64ElementsPerBlock, live_elements - first) : 0u;
-            const std::size_t vectors = count / 4u;
-
-            __shared__ float *cached_inboxes[kCachedPeerLimit];
-            __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
-            populatePeerCache(binding.endpoints, layout.participants, cached_inboxes, cached_flags);
-
-            std::uint64_t epoch = 0u;
-            bool did_transition = false;
-            if (mode2ResolveEpoch(binding, own, flag_index, cached_flags, epoch, did_transition))
-                return;
-
-            const std::size_t slot = (epoch & 1u) * std::size_t(layout.participants) * layout.bank_elements;
-            const std::size_t send_offset = slot + std::size_t(binding.rank) * layout.bank_elements + first;
-
-            Half4Pack own_vec{};
-            __half own_scalar{};
-            if (threadIdx.x < vectors)
-            {
-                const Vector vf = loadVector(input + first + 4u * threadIdx.x);
-                #pragma unroll
-                for (int component = 0; component < 4; ++component)
-                    own_vec.h[component] = __float2half(vf[component]);
-                const std::size_t vec_off = send_offset + 4u * threadIdx.x;
-                for (int s = 1; s < layout.participants; ++s)
-                {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    *reinterpret_cast<Half4Bits *>(reinterpret_cast<__half *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + vec_off) = own_vec.u;
-                }
-            }
-            if (4u * vectors + threadIdx.x < count)
-            {
-                const auto i = 4u * vectors + threadIdx.x;
-                own_scalar = __float2half(input[first + i]);
-                for (int s = 1; s < layout.participants; ++s)
-                {
-                    const int peer = (binding.rank + s < layout.participants)
-                        ? (binding.rank + s) : (binding.rank + s - layout.participants);
-                    reinterpret_cast<__half *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer))[send_offset + i] = own_scalar;
-                }
-            }
-            __syncthreads();
-            if (threadIdx.x == 0u) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index + 5u) = epoch;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
-            {
-                __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, static_cast<int>(threadIdx.x)) + flag_index + 5u,
-                    epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-            bool aborted = false;
-            if (static_cast<int>(threadIdx.x) < layout.participants &&
-                static_cast<int>(threadIdx.x) != binding.rank)
-            {
-                const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                aborted = waitPeerEpochSystem(own.flags + index + 5u, epoch, binding.abort);
-            }
-            if (__ballot(aborted) != 0ull) return;
-            __syncthreads();
-
-            if (threadIdx.x < vectors)
-            {
-                const auto i = first + 4u * threadIdx.x;
-                const auto *own_h = reinterpret_cast<const __half *>(own.inbox) + slot + i;
-                auto loadPeer = [&](int p) -> Half4Pack {
-                    if (p == binding.rank) return own_vec;
-                    Half4Pack v;
-                    v.u = *reinterpret_cast<const volatile Half4Bits *>(own_h + std::size_t(p) * layout.bank_elements);
-                    return v;
-                };
-                Half4Pack sum = loadPeer(0);
-                Half4Pack cur = loadPeer(1);
-                for (int peer = 1; peer < layout.participants; ++peer)
-                {
-                    Half4Pack next{};
-                    if (peer + 1 < layout.participants)
-                        next = loadPeer(peer + 1);
-                    #pragma unroll
-                    for (int component = 0; component < 4; ++component)
-                        sum.h[component] = __hadd(sum.h[component], cur.h[component]);
-                    cur = next;
-                }
-                Vector out_f;
-                #pragma unroll
-                for (int component = 0; component < 4; ++component)
-                    out_f[component] = __half2float(sum.h[component]);
-                storeVector(output + i, out_f);
-            }
-            if (4u * vectors + threadIdx.x < count)
-            {
-                const auto i = first + 4u * vectors + threadIdx.x;
-                const volatile __half *own_h = reinterpret_cast<const volatile __half *>(own.inbox);
-                __half sum = binding.rank == 0 ? own_scalar : static_cast<__half>(own_h[slot + i]);
-                for (int peer = 1; peer < layout.participants; ++peer)
-                {
-                    const __half value = peer == binding.rank ? own_scalar
-                        : static_cast<__half>(own_h[slot + std::size_t(peer) * layout.bank_elements + i]);
-                    sum = __hadd(sum, value);
-                }
-                output[i] = __half2float(sum);
-            }
-            if (blockIdx.x == 0u && threadIdx.x == 0u)
-            {
-                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (layout.participants - 1)));
-                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (layout.participants - 1)));
+                if (payload_bytes) atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (P - 1)));
+                if (metadata_bytes) atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * (P - 1)));
             }
         }
 
         /**
-         * @brief Mode 1 single-pass bit-exact FP32 direct-push allgather (`rows * columns <= bank_elements`).
+         * @brief Mode 1 (256-thread, 1,024 floats/block) single-pass bit-exact FP32 direct-push allgather.
          *
-         * Copies raw 32-bit words via `UInt4` to preserve all bit patterns (including NaN
-         * payloads), keeps rank-major capacity bank stride `rows * columns`, writes only
-         * the live prefix `[0, live * columns)` per rank, and overlaps own-shard output store
-         * with remote arrival.
+         * Keeps full 60-CU saturation on large single-shot payloads (e.g. 62,080 vocabulary logits
+         * across 61 CTAs x 256t) with AS3 peer caches and overlapped non-temporal inbox loads.
          */
         __global__ __launch_bounds__(PeerPushLayout::threads)
         void peerPushAllGather1ShotFP32Kernel(PeerPushBinding binding,
@@ -1708,11 +1851,9 @@ namespace llaminar2
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
-            populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
-
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1ResolveEpoch(binding, own, flag_index, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode1ResolveEpoch(binding, own, flag_index, cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
@@ -1724,11 +1865,23 @@ namespace llaminar2
             {
                 own_vec = loadUInt4(input + first + 4u * threadIdx.x);
                 const std::size_t vec_off = send_offset + 4u * threadIdx.x;
-                for (int s = 1; s < P; ++s)
+                if (P <= kCachedPeerLimit)
                 {
-                    const int peer = (r + s < P) ? (r + s) : (r + s - P);
-                    *reinterpret_cast<UInt4 *>(
-                        reinterpret_cast<std::uint32_t *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer)) + vec_off) = own_vec;
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<UInt4 *>(
+                            reinterpret_cast<std::uint32_t *>(cached_inboxes[peer]) + vec_off) = own_vec;
+                    }
+                }
+                else
+                {
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int peer = (r + s < P) ? (r + s) : (r + s - P);
+                        *reinterpret_cast<UInt4 *>(
+                            reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox) + vec_off) = own_vec;
+                    }
                 }
             }
             if (4u * vectors + threadIdx.x < count)
@@ -1738,15 +1891,22 @@ namespace llaminar2
                 for (int s = 1; s < P; ++s)
                 {
                     const int peer = (r + s < P) ? (r + s) : (r + s - P);
-                    reinterpret_cast<std::uint32_t *>(peerInboxPtr(binding.endpoints, cached_inboxes, peer))[send_offset + i] = own_scalar;
+                    reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox)[send_offset + i] = own_scalar;
                 }
             }
             __syncthreads();
-            if (threadIdx.x == 0u) *reinterpret_cast<volatile std::uint64_t *>(own.flags + flag_index) = epoch;
-            for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
-                if (peer != r)
-                    __hip_atomic_store(peerFlagsPtr(binding.endpoints, cached_flags, peer) + flag_index,
+            if (P <= kCachedPeerLimit)
+            {
+                if (static_cast<int>(threadIdx.x) < P)
+                    __hip_atomic_store(cached_flags[threadIdx.x] + flag_index,
                         epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    __hip_atomic_store(binding.endpoints[peer].flags + flag_index,
+                        epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
 
             // Overlap own-shard write to rank-major output with peer flag arrival.
             const std::size_t own_out_base = std::size_t(r) * capacity_elements + first;
@@ -1759,28 +1919,57 @@ namespace llaminar2
             }
 
             bool aborted = false;
-            for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
-                if (peer != r)
+            if (P <= kCachedPeerLimit)
+            {
+                if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
                 {
-                    const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                    if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
-                    {
-                        aborted = true;
-                        break;
-                    }
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    aborted = waitPeerEpochSystem(own.flags + index, epoch, binding.abort);
                 }
+            }
+            else
+            {
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                    if (peer != r)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+            }
             if (blockJoinAbort(aborted, P, shared_aborted)) return;
 
             const auto *own_in = reinterpret_cast<const std::uint32_t *>(own.inbox) + slot + first;
             if (threadIdx.x < vectors)
             {
                 const std::size_t off4 = 4u * threadIdx.x;
-                for (int s = 1; s < P; ++s)
+                if (P <= 4)
                 {
-                    const int p = (r + s < P) ? (r + s) : (r + s - P);
-                    const UInt4 val = *reinterpret_cast<const volatile UInt4 *>(
-                        own_in + std::size_t(p) * layout.bank_elements + off4);
-                    storeUInt4(output + std::size_t(p) * capacity_elements + first + off4, val);
+                    const int p1 = (r + 1 < P) ? (r + 1) : (r + 1 - P);
+                    const int p2 = (P > 2) ? ((r + 2 < P) ? (r + 2) : (r + 2 - P)) : 0;
+                    const int p3 = (P > 3) ? ((r + 3 < P) ? (r + 3) : (r + 3 - P)) : 0;
+                    const UInt4 v1 = loadUncachedInbox(
+                        reinterpret_cast<const UInt4 *>(own_in + std::size_t(p1) * layout.bank_elements + off4));
+                    const UInt4 v2 = (P > 2) ? loadUncachedInbox(
+                        reinterpret_cast<const UInt4 *>(own_in + std::size_t(p2) * layout.bank_elements + off4)) : UInt4{};
+                    const UInt4 v3 = (P > 3) ? loadUncachedInbox(
+                        reinterpret_cast<const UInt4 *>(own_in + std::size_t(p3) * layout.bank_elements + off4)) : UInt4{};
+                    storeUInt4(output + std::size_t(p1) * capacity_elements + first + off4, v1);
+                    if (P > 2) storeUInt4(output + std::size_t(p2) * capacity_elements + first + off4, v2);
+                    if (P > 3) storeUInt4(output + std::size_t(p3) * capacity_elements + first + off4, v3);
+                }
+                else
+                {
+                    for (int s = 1; s < P; ++s)
+                    {
+                        const int p = (r + s < P) ? (r + s) : (r + s - P);
+                        const UInt4 val = loadUncachedInbox(
+                            reinterpret_cast<const UInt4 *>(own_in + std::size_t(p) * layout.bank_elements + off4));
+                        storeUInt4(output + std::size_t(p) * capacity_elements + first + off4, val);
+                    }
                 }
             }
             if (4u * vectors + threadIdx.x < count)
@@ -2081,7 +2270,7 @@ namespace llaminar2
         capacity = 0;
         int per_cu = 0, per_cu_fp16 = 0, per_cu_fused = 0, per_cu_stream = 0;
         int per_cu_ag1 = 0, per_cu_ag_stream = 0;
-        int per_cu_w64_fp32 = 0, per_cu_w64_fp16 = 0, per_cu_w64_fused = 0;
+        int per_cu_small_fp16 = 0, per_cu_small_fused = 0;
         int device = -1;
         if (hipGetDevice(&device) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, peerPushFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
@@ -2090,26 +2279,24 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_stream, peerPushStreamingRSAGFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag1, peerPushAllGather1ShotFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag_stream, peerPushStreamingAllGatherFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_w64_fp32, peerPushWave64FP32Kernel, rocmPeerPushWave64Threads, 0) != hipSuccess ||
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_w64_fp16, peerPushWave64FP16Kernel, rocmPeerPushWave64Threads, 0) != hipSuccess ||
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_w64_fused, peerPushWave64FP32ViaFP16Kernel, rocmPeerPushWave64Threads, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fp16, peerPushSmallFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fused, peerPushSmallFP32ViaFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             per_cu <= 0 || per_cu_fp16 <= 0 || per_cu_fused <= 0 || per_cu_stream <= 0 ||
             per_cu_ag1 <= 0 || per_cu_ag_stream <= 0 ||
-            per_cu_w64_fp32 <= 0 || per_cu_w64_fp16 <= 0 || per_cu_w64_fused <= 0) return false;
+            per_cu_small_fp16 <= 0 || per_cu_small_fused <= 0) return false;
         const std::size_t cus = rocmHardwareMetadata().at(device).compute_units;
-        // Verify full co-residency of bounded streaming and Wave64 grids.
+        // Verify full co-residency of bounded streaming and Mode 2 small FP16 grids.
         if (std::size_t(per_cu_stream) * cus < kStreamingMaxBlocks) return false;
         if (std::size_t(per_cu_ag_stream) * cus < kAGStreamingMaxBlocks) return false;
-        const int min_w64 = per_cu_w64_fp32 < per_cu_w64_fp16
-            ? (per_cu_w64_fp32 < per_cu_w64_fused ? per_cu_w64_fp32 : per_cu_w64_fused)
-            : (per_cu_w64_fp16 < per_cu_w64_fused ? per_cu_w64_fp16 : per_cu_w64_fused);
-        constexpr std::size_t kMaxWave64Blocks =
-            rocmPeerPushWave64MaxElements / rocmPeerPushWave64ElementsPerBlock;
-        if (std::size_t(min_w64) * cus < kMaxWave64Blocks) return false;
+        const int min_small = per_cu_small_fp16 < per_cu_small_fused ? per_cu_small_fp16 : per_cu_small_fused;
+        constexpr std::size_t kMaxSmallBlocks =
+            (rocmPeerPushSmallMaxElements + rocmPeerPushSmallElementsPerBlock - 1u) / rocmPeerPushSmallElementsPerBlock;
+        if (std::size_t(min_small) * cus < kMaxSmallBlocks) return false;
         int effective_per_cu = per_cu;
         if (per_cu_fp16 < effective_per_cu) effective_per_cu = per_cu_fp16;
         if (per_cu_fused < effective_per_cu) effective_per_cu = per_cu_fused;
         if (per_cu_ag1 < effective_per_cu) effective_per_cu = per_cu_ag1;
+        if (min_small < effective_per_cu) effective_per_cu = min_small;
         // Occupancy belongs to this code object. The processor count belongs to
         // the immutable device inventory captured before communicator admission.
         capacity = std::size_t(effective_per_cu) * cus;
@@ -2133,13 +2320,6 @@ namespace llaminar2
         const auto a = reinterpret_cast<std::uintptr_t>(input), b = reinterpret_cast<std::uintptr_t>(output);
         if (a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float))) return false;
-        if (rocmPeerPushUsesWave64(binding.layout, elements))
-        {
-            hipLaunchKernelGGL(peerPushWave64FP32Kernel, dim3(rocmPeerPushBlocksFor(binding.layout, elements)),
-                dim3(rocmPeerPushWave64Threads), 0, static_cast<hipStream_t>(stream),
-                binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
-            return hipGetLastError() == hipSuccess;
-        }
         hipLaunchKernelGGL(peerPushFP32Kernel, dim3(PeerPushLayout::blocksFor(elements)),
             dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
             binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
@@ -2197,10 +2377,10 @@ namespace llaminar2
         const auto a = reinterpret_cast<std::uintptr_t>(input), b = reinterpret_cast<std::uintptr_t>(output);
         if (a > UINTPTR_MAX - elements * sizeof(__half) || b > UINTPTR_MAX - elements * sizeof(__half) ||
             (a != b && a < b + elements * sizeof(__half) && b < a + elements * sizeof(__half))) return false;
-        if (rocmPeerPushUsesWave64(binding.layout, elements))
+        if (rocmPeerPushFP16UsesSmallDirect(binding.layout, elements))
         {
-            hipLaunchKernelGGL(peerPushWave64FP16Kernel, dim3(rocmPeerPushBlocksFor(binding.layout, elements)),
-                dim3(rocmPeerPushWave64Threads), 0, static_cast<hipStream_t>(stream),
+            hipLaunchKernelGGL(peerPushSmallFP16Kernel, dim3(rocmPeerPushFP16BlocksFor(binding.layout, elements)),
+                dim3(rocmPeerPushSmallThreads), 0, static_cast<hipStream_t>(stream),
                 binding, static_cast<const __half *>(input), static_cast<__half *>(output),
                 live_rows, rows, columns, payload_bytes, metadata_bytes);
             return hipGetLastError() == hipSuccess;
@@ -2237,10 +2417,10 @@ namespace llaminar2
         const bool can_stream = (max_blocks_by_inbox >= 1u) && (binding.layout.blocks >= 1u);
         if (elements <= binding.layout.bank_elements && (elements <= kStreamingMinElements || !can_stream))
         {
-            if (rocmPeerPushUsesWave64(binding.layout, elements))
+            if (rocmPeerPushFP16UsesSmallDirect(binding.layout, elements))
             {
-                hipLaunchKernelGGL(peerPushWave64FP32ViaFP16Kernel, dim3(rocmPeerPushBlocksFor(binding.layout, elements)),
-                    dim3(rocmPeerPushWave64Threads), 0, static_cast<hipStream_t>(stream),
+                hipLaunchKernelGGL(peerPushSmallFP32ViaFP16Kernel, dim3(rocmPeerPushFP16BlocksFor(binding.layout, elements)),
+                    dim3(rocmPeerPushSmallThreads), 0, static_cast<hipStream_t>(stream),
                     binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
                 return hipGetLastError() == hipSuccess;
             }
