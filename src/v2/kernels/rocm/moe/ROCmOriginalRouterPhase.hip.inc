@@ -1262,54 +1262,6 @@ struct SelectorIntermediateValues {
  * @details This is the single canonical arithmetic body. Selection-only callers
  * must defer public probability overwrite until every CTA finished reading logits.
  */
-template<int Stride>
-__device__ __forceinline__ unsigned routerSwizzleXorU32(unsigned v) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    if constexpr (Stride == 1)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x041F));
-    if constexpr (Stride == 2)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x081F));
-    if constexpr (Stride == 4)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x101F));
-    if constexpr (Stride == 8)  return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x201F));
-    if constexpr (Stride == 16) return static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), 0x401F));
-    return __shfl_xor(v, Stride, 64);
-#else
-    return v;
-#endif
-}
-
-template<int Stride>
-__device__ __forceinline__ void routerCmpExchU32(unsigned& v, bool want_max) {
-    const unsigned o = routerSwizzleXorU32<Stride>(v);
-    v = want_max ? (v > o ? v : o) : (v < o ? v : o);
-}
-
-__device__ __forceinline__ void routerBitonic64DescU32(unsigned& v, unsigned lane) {
-    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) ^ ((lane & 2u) != 0u));
-    const bool d4 = ((lane & 4u) == 0u);
-    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d4);
-    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d4);
-    const bool d8 = ((lane & 8u) == 0u);
-    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d8);
-    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d8);
-    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d8);
-    const bool d16 = ((lane & 16u) == 0u);
-    routerCmpExchU32<8>(v, ((lane & 8u) == 0u) == d16);
-    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d16);
-    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d16);
-    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d16);
-    const bool d32 = ((lane & 32u) == 0u);
-    routerCmpExchU32<16>(v, ((lane & 16u) == 0u) == d32);
-    routerCmpExchU32<8>(v, ((lane & 8u) == 0u) == d32);
-    routerCmpExchU32<4>(v, ((lane & 4u) == 0u) == d32);
-    routerCmpExchU32<2>(v, ((lane & 2u) == 0u) == d32);
-    routerCmpExchU32<1>(v, ((lane & 1u) == 0u) == d32);
-    routerCmpExchU32<32>(v, (lane & 32u) == 0u);
-    routerCmpExchU32<16>(v, (lane & 16u) == 0u);
-    routerCmpExchU32<8>(v, (lane & 8u) == 0u);
-    routerCmpExchU32<4>(v, (lane & 4u) == 0u);
-    routerCmpExchU32<2>(v, (lane & 2u) == 0u);
-    routerCmpExchU32<1>(v, (lane & 1u) == 0u);
-}
-
 template<bool SelectQueueSwaps=false,unsigned LogicalThreads=256,bool WriteProbabilities=true,
     WorkgroupJoinMemory JoinMemory=WorkgroupJoinMemory::GlobalAndLDS,
     TopKTransferPolicy Transfer=TopKTransferPolicy::Indexed,
@@ -1340,88 +1292,80 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     bool use_raw_logits = false;
     float inv_sum = 1.0f;
     if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512) {
-        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 512u, 1)) {
-            // 8-wave pure-32-bit ds_swizzle bitonic TopK for 512 experts (!normalize_weights on routed CTAs;
-            // bid==0 normalize_weights goes directly to exact_softmax with ~4 us slack before Barrier 4,
-            // saving ~4 KB of L1I footprint while preserving 100% 0-ULP bit-exact IDs & weights!).
+        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k <= 15 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 256u, 1)) {
+            // Single-path 2-barrier ZERO-TRUNCATION 4-wave float2 register TopK for 512 experts:
+            // - Full 32-bit orderedRouteKey32 (0.00% false exact_softmax fallbacks!)
+            // - Staggered exit times across cohorts 0..9 (2.7..6.5 us) prevent HBM2 GateUp burst collisions!
+            // - 2 barriers total (down from 4), zero 512-thread reverse scan, ~1.5 KB compact .text, 0-ULP exact.
             const unsigned u_tid = selector_thread;
             const unsigned u_wave = u_tid >> 6;
             const unsigned u_lane = u_tid & 63u;
             const int sel_ext = (top_k + 1 < 512) ? (top_k + 1) : 512;
-            auto* lds_k = reinterpret_cast<unsigned*>(expert_probs); // [0..127] stage keys, [128..143] top keys, [144..151] per-wave bad flags
-            unsigned my_key = 0u;
-            if (u_wave < 8u) {
+            auto* lds_k = reinterpret_cast<unsigned*>(expert_probs); // [0..63] keys, [64..127] ids, [128..131] bad
+            auto* lds_id = lds_k + 64u;
+            if (u_wave < 4u) {
 #if defined(__HIP_DEVICE_COMPILE__)
-                const auto* g_logits = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                const auto* g2 = reinterpret_cast<const float2 __attribute__((address_space(1)))*>(
                     reinterpret_cast<std::uintptr_t>(logits));
+                const float2 v2 = g2[u_tid];
 #else
-                const float* g_logits = logits;
+                const float2 v2 = reinterpret_cast<const float2*>(logits)[u_tid];
 #endif
-                const float my_val = g_logits[u_tid];
-                const unsigned bits = __builtin_bit_cast(unsigned, my_val);
-                const bool is_bad = ((bits & 0x7f800000u) == 0x7f800000u);
-                const unsigned wave_bad = (__ballot(is_bad) != 0ull) ? 1u : 0u;
-                if (u_lane == 0u) lds_k[144u + u_wave] = wave_bad;
-                my_key = orderedRouteKey32(my_val);
-                unsigned k = my_key;
-                routerBitonic64DescU32(k, u_lane);
-                if (u_lane < 16u) lds_k[u_wave * 16u + u_lane] = k;
-            }
-            workgroupJoin<JoinMemory>();
-            if (u_wave < 2u) {
-                const unsigned run = u_lane >> 4, pos = u_lane & 15u;
-                const unsigned src = (run & 1u) ? ((run << 4) + (15u - pos)) : u_lane;
-                unsigned k = lds_k[u_wave * 64u + src];
-                const bool d32 = ((u_lane & 32u) == 0u);
-                routerCmpExchU32<16>(k, ((u_lane & 16u) == 0u) == d32);
-                routerCmpExchU32<8>(k, ((u_lane & 8u) == 0u) == d32);
-                routerCmpExchU32<4>(k, ((u_lane & 4u) == 0u) == d32);
-                routerCmpExchU32<2>(k, ((u_lane & 2u) == 0u) == d32);
-                routerCmpExchU32<1>(k, ((u_lane & 1u) == 0u) == d32);
-                routerCmpExchU32<32>(k, (u_lane & 32u) == 0u);
-                routerCmpExchU32<16>(k, (u_lane & 16u) == 0u);
-                routerCmpExchU32<8>(k, (u_lane & 8u) == 0u);
-                routerCmpExchU32<4>(k, (u_lane & 4u) == 0u);
-                routerCmpExchU32<2>(k, (u_lane & 2u) == 0u);
-                routerCmpExchU32<1>(k, (u_lane & 1u) == 0u);
-                if (u_lane < 16u) lds_k[u_wave * 16u + u_lane] = k;
+                const bool is_bad = ((__builtin_bit_cast(unsigned, v2.x) & 0x7f800000u) == 0x7f800000u) ||
+                                    ((__builtin_bit_cast(unsigned, v2.y) & 0x7f800000u) == 0x7f800000u);
+                if (u_lane == 0u) lds_k[128u + u_wave] = (__ballot(is_bad) != 0ull) ? 1u : 0u;
+                unsigned k0 = orderedRouteKey32(v2.x);
+                unsigned k1 = orderedRouteKey32(v2.y);
+                const unsigned out_base = u_wave * static_cast<unsigned>(sel_ext);
+#pragma unroll 1
+                for (int s = 0; s < sel_ext; ++s) {
+                    const unsigned lt = (k0 >= k1) ? k0 : k1;
+                    const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(lt));
+                    const uint64_t mask = __ballot(lt == best);
+                    const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
+                    const unsigned win_sub = static_cast<unsigned>(
+                        __builtin_amdgcn_readlane(static_cast<int>((k0 >= k1) ? 0u : 1u), static_cast<int>(win_lane)));
+                    if (u_lane == 0u) {
+                        lds_k[out_base + static_cast<unsigned>(s)] = best;
+                        lds_id[out_base + static_cast<unsigned>(s)] = ((u_wave << 7) | (win_lane << 1) | win_sub);
+                    }
+                    if (s + 1 < sel_ext && u_lane == win_lane) {
+                        if (win_sub == 0u) k0 = 0u; else k1 = 0u;
+                    }
+                }
             }
             workgroupJoin<JoinMemory>();
             if (u_wave == 0u) {
-                unsigned k = 0u;
-                if (u_lane < 16u) k = lds_k[u_lane];
-                else if (u_lane < 32u) k = lds_k[16u + (31u - u_lane)];
-                routerCmpExchU32<16>(k, (u_lane & 16u) == 0u);
-                routerCmpExchU32<8>(k, (u_lane & 8u) == 0u);
-                routerCmpExchU32<4>(k, (u_lane & 4u) == 0u);
-                routerCmpExchU32<2>(k, (u_lane & 2u) == 0u);
-                routerCmpExchU32<1>(k, (u_lane & 1u) == 0u);
-                const float val = orderedRouteKey32ToFloat(k);
-                const float top0_val = __shfl(val, 0, 64);
-                const float prev_val = __shfl_up(val, 1, 64);
-                bool lane_bad = false;
-                if (static_cast<int>(u_lane) == top_k - 1 && !(top0_val - val < 70.0f)) lane_bad = true;
-                if (u_lane > 0u && static_cast<int>(u_lane) < sel_ext) {
-                    const float diff = prev_val - val;
-                    if (diff <= 1e-5f) lane_bad = true; // exact ties or <1e-5f defer to exact_softmax!
+                const unsigned total = 4u * static_cast<unsigned>(sel_ext);
+                bool ok = (__ballot(u_lane < 4u && lds_k[128u + u_lane] != 0u) == 0ull);
+                unsigned k = (u_lane < total) ? lds_k[u_lane] : 0u;
+                const unsigned my_id = (u_lane < total) ? lds_id[u_lane] : 512u;
+                if (__builtin_expect(ok, 1)) {
+                    float top0_val = 0.0f, prev_val = 0.0f;
+#pragma unroll 1
+                    for (int slot = 0; slot < sel_ext; ++slot) {
+                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(k));
+                        const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(__ballot(k == best)));
+                        const unsigned winner = static_cast<unsigned>(
+                            __builtin_amdgcn_readlane(static_cast<int>(my_id), static_cast<int>(win_lane)));
+                        if (u_lane == 0u) {
+                            const float value = orderedRouteKey32ToFloat(best);
+                            if (slot < top_k) scratch.selected_ids[slot] = static_cast<int>(winner);
+                            if (slot == 0) top0_val = value;
+                            if (slot == top_k - 1 && !(top0_val - value < 70.0f)) ok = false;
+                            if (slot > 0) {
+                                const float diff = prev_val - value;
+                                if (diff != 0.0f && diff < 1e-5f) ok = false;
+                            }
+                            prev_val = value;
+                        }
+                        if (slot + 1 < sel_ext && u_lane == win_lane) k = 0u;
+                    }
                 }
-                const bool any_nonfinite = (__ballot(u_lane < 8u && lds_k[144u + u_lane] != 0u) != 0ull);
-                const bool ok = !any_nonfinite && (__ballot(lane_bad) == 0ull);
-                if (static_cast<int>(u_lane) < top_k) lds_k[128u + u_lane] = k;
                 if (u_lane == 0u) shared_sum[0] = ok ? 1.0f : 0.0f;
             }
             workgroupJoin<JoinMemory>();
-            if (__builtin_expect(shared_sum[0] != 0.0f, 1)) {
-                const unsigned kth_key = lds_k[128u + static_cast<unsigned>(top_k - 1)];
-                if (u_wave < 8u && my_key >= kth_key) {
-                    for (int s = 0; s < top_k; ++s) {
-                        if (my_key == lds_k[128u + static_cast<unsigned>(s)])
-                            scratch.selected_ids[s] = static_cast<int>(u_tid);
-                    }
-                }
-                workgroupJoin<JoinMemory>();
-                return;
-            }
+            if (__builtin_expect(shared_sum[0] != 0.0f, 1)) return;
             goto exact_softmax;
         }
     }

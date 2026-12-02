@@ -225,7 +225,7 @@ inline bool fastFullNativeHCFFNCompactEligible(
     const unsigned min_nl = experts / grid;
     const unsigned max_nl = (experts + grid - 1u) / grid;
     const unsigned h2_bytes_pad = 8u * part_stride * 16u;
-    if (min_nl == 0u || max_nl > 12u || part_q4 == 0u || (part_pairs & 3u) != 0u ||
+    if (min_nl == 0u || max_nl > 12u || part_q4 != 40u || (part_pairs & 3u) != 0u ||
         part_pairs * 8u != pair_count || max_nl * row_q4 > 3072u ||
         (reinterpret_cast<std::uintptr_t>(args.suffix.router_weights) & 15u) != 0u ||
         avail_after_hidden < h2_bytes_pad + max_nl * 8u * part_stride * 16u)
