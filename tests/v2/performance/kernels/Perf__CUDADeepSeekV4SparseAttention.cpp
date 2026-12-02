@@ -39,7 +39,8 @@ constexpr int kHeads = 64, kDim = 512, kRope = 64, kWindow = 128, kTopK = 512, k
 struct AttentionFixture
 {
     int rows = 0, context = 0, poolRows = 0;
-    void *buffers[8] = {};
+    void *buffers[9] = {};
+    std::size_t partial_ = 0;
     SparseAttentionArgs args{};
 
     AttentionFixture(int rowCount, int contextTokens) : rows(rowCount), context(contextTokens), poolRows(contextTokens / kRatio)
@@ -77,11 +78,19 @@ struct AttentionFixture
         }
         std::vector<float> sinks(kHeads, 0.25f);
 
-        const std::size_t sizes[8] = {positions.size() * 4, query.size() * 4, kv.size() * 4, ring.size(), pool.size(),
-                                      selected.size() * 4, sinks.size() * 4, query.size() * 4};
+        // Split decode: the CUDA dispatcher splits when keyChunks > 1, so the
+        // fixture reserves the admitted partial buffer (groups x chunks x
+        // 16 heads x (2 + headDim)) when the environment requests it.
+        constexpr int kHeadTile = 16;
+        const int chunks = std::getenv("LLAMINAR_DSV4_ATTENTION_SPLIT") ? kDeepSeekV4SparseAttentionChunks : 1;
+        const int groups = (kHeads + kHeadTile - 1) / kHeadTile;
+        partial_ = static_cast<std::size_t>(rows) * groups * chunks * 16 * (2 + kDim);
+        const std::size_t sizes[9] = {positions.size() * 4, query.size() * 4, kv.size() * 4, ring.size(), pool.size(),
+                                      selected.size() * 4, sinks.size() * 4, query.size() * 4,
+                                      partial_ * 4};
         const void *sources[7] = {positions.data(), query.data(), kv.data(), ring.data(), pool.data(), selected.data(),
                                   sinks.data()};
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 9; ++i)
         {
             if (cudaMalloc(&buffers[i], sizes[i]) != cudaSuccess) return;
             if (i < 7 && cudaMemcpy(buffers[i], sources[i], sizes[i], cudaMemcpyHostToDevice) != cudaSuccess) return;
@@ -93,7 +102,7 @@ struct AttentionFixture
                                    static_cast<const float *>(buffers[2]), static_cast<const std::uint8_t *>(buffers[3]),
                                    static_cast<const std::uint8_t *>(buffers[4]),
                                    static_cast<const std::int32_t *>(buffers[5]), static_cast<const float *>(buffers[6]),
-                                   static_cast<float *>(buffers[7])};
+                                   static_cast<float *>(buffers[7]), static_cast<float *>(buffers[8]), chunks};
     }
     ~AttentionFixture()
     {
