@@ -15,6 +15,8 @@
  *  - reproduce the same bytes after a request reset (data reset, same topology).
  * A separate image-span case compares equal chunk schedules with and without
  * device archive import, then checks the unbroken prompt as a third control.
+ * Cold attention capture also proves allocation from the stage's arena
+ * contract, independently of any scratch another graph happened to prepare.
  */
 #include "backends/BackendManager.h"
 #include "backends/ExplicitGPUStream.h"
@@ -22,17 +24,22 @@
 #include "backends/IWorkerGPUContext.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "execution/local_execution/device/DeviceContext.h"
+#include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/HybridKVCacheConfig.h"
 #include "kernels/IKVCache.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
+#include "memory/BufferArena.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -376,4 +383,111 @@ TEST(DeepSeekV4CapturedStages, PaddedChunkReplayMatchesWholePromptAndAdvancesFro
 TEST(DeepSeekV4CapturedStages, ImageSpanArchiveRestoreMatchesSameChunkContinuation)
 {
     verifyCapturedBankStages(PromptKind::ImageSpan);
+}
+
+/** @test Cold arena preparation follows the selected attention program, not row capacity alone. */
+TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
+{
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    ASSERT_TRUE(backend && backend->deviceCount() > device.ordinal);
+    auto context = IDeviceContext::create(device, 1);
+    require(bool(context), "device context creation failed");
+    auto &worker = GPUDeviceContextPool::instance().getContext(device);
+    worker.submitAsync([&] {
+        constexpr int heads = 20; // A partial head tile must still have full scratch stride.
+        constexpr int groups = 2;
+        constexpr auto scratchWords = deepSeekV4SparseAttentionPartialElements(heads, kDim);
+        const PackedKVEntryFormat format{kDim, kRope};
+        const auto rope = RopePolicy::make(kRope, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+        void *stream = ExplicitGPUStream(worker.defaultStream()).get();
+        FP32Tensor query({kCapacity, heads * kDim}), kv({kCapacity, kDim}), sinks({heads}),
+            output({kCapacity, heads * kDim}), partial({scratchWords});
+        INT32Tensor positions({kCapacity}), live({1}), ring({kWindow * static_cast<std::size_t>(format.entryWords())});
+        using Stage = DeepSeekV4PrimitiveStage;
+        using Float = Qwen4ExpFloatBinding;
+        using Int = Qwen4ExpIntBinding;
+        using Weight = Qwen4ExpImmutableWeightBinding;
+        BufferArena arena;
+        const std::pair<BufferId, TensorBase *> roles[]{
+            {BufferId::DSV4_Q, &query}, {BufferId::K_PROJ, &kv},
+            {BufferId::REQUEST_TOKEN_IDS, &positions}, {BufferId::PREFILL_CHUNK_GEOMETRY, &live},
+            {BufferId::DSV4_RAW_RING, &ring}, {BufferId::DSV4_ATTN, &output},
+            {BufferId::DSV4_ATTN_PARTIAL, &partial}};
+        for (const auto &[id, tensor] : roles)
+            require(arena.registerExternalBuffer(id, tensor), "fixture arena registration failed");
+        for (auto *input : std::array<TensorBase *, 6>{&query, &kv, &sinks, &positions, &live, &ring})
+            std::memset(input->raw_mutable_data(), 0, input->size_bytes());
+        live.mutable_data()[0] = 1;
+        auto key = randomVector(kDim, 70);
+        qat::apply(ActivationQuant::FP8NopeBF16Rope, key.data(), kDim, kRope);
+        std::memcpy(kv.mutable_data(), key.data(), kDim * sizeof(float));
+        for (auto *input : std::array<TensorBase *, 6>{&query, &kv, &sinks, &positions, &live, &ring})
+            TransferEngine::prepareDeviceInput(input, device, stream);
+
+        DeviceGraphExecutor executor;
+        executor.setArena(&arena);
+        const auto make = [&](int capacity, bool split) {
+            return Stage::Params{.device_id = device,
+                .rows = {capacity, split ? std::nullopt :
+                    std::optional{Qwen4ExpIntInput{Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)}}},
+                .operation = Stage::SparseAttention{heads, format, kWindow, 0, 0, 1,
+                    CompressedAccess::None, 1.0f / std::sqrt(static_cast<float>(kDim)), rope,
+                    Qwen4ExpIntInput{Int(positions, BufferId::REQUEST_TOKEN_IDS)}, Float(query, BufferId::DSV4_Q),
+                    Float(kv, BufferId::K_PROJ), Int(ring, BufferId::DSV4_RAW_RING), std::nullopt, std::nullopt,
+                    Weight(sinks), Float(output, BufferId::DSV4_ATTN),
+                    split ? std::optional{Float(partial, BufferId::DSV4_ATTN_PARTIAL)} : std::nullopt}};
+        };
+        EXPECT_THROW((void)Stage(make(kCapacity, true)), std::invalid_argument);
+        const auto run = [&](int capacity, bool split) {
+            ComputeGraph graph;
+            graph.addNode("layer0_attention", std::make_unique<Stage>(make(capacity, split)), device);
+            auto &stage = *graph.getNode("layer0_attention")->stage;
+            EXPECT_EQ(partial.gpu_data_ptr(), nullptr);
+            require(executor.prepareGraphStorageForCapture(graph, context.get(), stream, "DeepSeek-V4 cold attention"),
+                    "cold graph storage preparation failed");
+            EXPECT_EQ(partial.gpu_data_ptr() != nullptr, split);
+            stage.setGPUStream(stream);
+            auto captured = worker.createGraphCapture(stream);
+            require(bool(captured), "graph owner missing");
+            {
+                ScopedBackendGraphCapture scope(worker, *captured, "DeepSeek-V4 cold attention");
+                require(scope.begin(), "attention capture begin failed");
+                require(stage.execute(context.get()), "attention capture failed");
+                scope.finish();
+            }
+            std::vector<GPUGraphKernelNodeInfo> nodes;
+            require(captured->inspectKernelNodes(nodes), "attention kernel inventory failed");
+            std::vector<unsigned> grids;
+            for (const auto &node : nodes)
+            {
+                EXPECT_EQ(node.grid_y, 1u);
+                EXPECT_EQ(node.grid_z, 1u);
+                grids.push_back(node.grid_x);
+            }
+            std::sort(grids.begin(), grids.end());
+            if (split) EXPECT_EQ(grids, (std::vector<unsigned>{groups, groups * kDeepSeekV4SparseAttentionChunks}));
+            else if (capacity == 1) EXPECT_EQ(grids, (std::vector<unsigned>{groups}));
+            else EXPECT_EQ(grids.size(), 1u);
+            require(captured->instantiate(), "attention instantiation failed");
+            std::vector<float> result(heads * kDim);
+            const auto replay = [&] {
+                require(captured->launch(), "attention replay failed");
+                require(backend->deviceToHostOnStream(result.data(), output.gpu_data_ptr(),
+                    result.size() * sizeof(float), device.ordinal, stream), "attention download failed");
+                require(backend->synchronizeStream(stream, device.ordinal), "attention replay join failed");
+            };
+            replay();
+            const auto first = result;
+            replay();
+            EXPECT_EQ(std::memcmp(first.data(), result.data(), result.size() * sizeof(float)), 0);
+            return result;
+        };
+        const auto paddedPrefill = run(kCapacity, false);
+        const auto scalarPrefill = run(1, false);
+        EXPECT_EQ(std::memcmp(paddedPrefill.data(), scalarPrefill.data(), scalarPrefill.size() * sizeof(float)), 0);
+        const auto decode = run(1, true);
+        for (std::size_t i = 0; i < decode.size(); ++i)
+            EXPECT_NEAR(decode[i], scalarPrefill[i], 2e-5f * (1.0f + std::abs(scalarPrefill[i])));
+    }).get();
 }

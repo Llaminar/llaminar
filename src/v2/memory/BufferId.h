@@ -249,7 +249,7 @@ namespace llaminar2
         DSV4_IDX_SCORES, ///< Bounded indexer score scratch [score_rows, csa_pool_rows] (<= 64 MiB).
         DSV4_IDX_SELECTED, ///< Selected compressed block ids [rows, index_topk].
         DSV4_ATTN, ///< De-rotated sparse attention output [rows, heads*head_dim].
-        DSV4_ATTN_PARTIAL, ///< Split decode online-softmax partials [rows, heads*chunks*(2+head_dim)].
+        DSV4_ATTN_PARTIAL, ///< One decode row of split softmax state in padded head tiles.
         DSV4_OA, ///< Grouped low-rank output [rows, groups*rank].
         DSV4_RAW_RING, ///< Persistent packed raw window rings [layer][sequence][window] of 584-byte records (INT32 words).
         DSV4_COMP_RING_KV, ///< Persistent FP32 compressor kv state [layer][sequence][2*ratio] of compressed layers.

@@ -220,6 +220,16 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             }
             addFP32Weight(a.sinks, sz(a.heads), "sinks");
             add(a.output, rows, w, Access::Output, "output");
+            if (a.splitDecodePartial)
+            {
+                const auto scratch = *a.splitDecodePartial;
+                require(device().is_cuda() && rows == 1 && !params_.rows.liveRows,
+                        "split sparse attention requires a fixed single CUDA decode row");
+                require(scratch.buffer == BufferId::DSV4_ATTN_PARTIAL && scratch.tensor != a.output.tensor,
+                        "split sparse attention requires its own admitted scratch root");
+                add(scratch, 1, deepseek4::deepSeekV4SparseAttentionPartialElements(sz(a.heads), sz(a.format.headDim)),
+                    Access::Output, "split_decode_partial");
+            }
             require(a.tokens.has_value() == (a.imageIds.count > 0), "image-span attention requires tokens and sentinel ids");
             if (a.tokens) addIntInput(*a.tokens, rows, "tokens");
         },
@@ -358,8 +368,8 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                        intInput(a.positions), f(a.query), f(a.chunkKV), bytesIn(a.rawRing),
                                        a.pool ? bytesIn(*a.pool) : nullptr,
                                        a.selected ? pointer<const std::int32_t>(*a.selected, Access::Input) : nullptr,
-                                       w32(a.sinks), out(a.output), a.partial ? out(*a.partial) : nullptr,
-                                       rows.rows == 1 ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
+                                       w32(a.sinks), out(a.output), a.splitDecodePartial ? out(*a.splitDecodePartial) : nullptr,
+                                       a.splitDecodePartial ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
                                        a.tokens ? intInput(*a.tokens) : nullptr,
                                        a.imageIds}, stream);
         },

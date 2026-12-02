@@ -390,12 +390,17 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                       : policy.ratio == 4 ? deepseek4::CompressedAccess::Selected
                                           : deepseek4::CompressedAccess::All;
     const auto raw_ring = i32at(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(layer_idx));
+    std::optional<Qwen4ExpFloatBinding> split_decode_partial;
+    if (device.is_cuda() && forward_input_construction_ &&
+        modelForwardInput().execution_phase == ForwardExecutionPhase::Decode &&
+        modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
+        split_decode_partial = f32(BufferId::DSV4_ATTN_PARTIAL);
     graph.addNode(prefix + "attention", std::make_unique<Stage>(Stage::Params{
         .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stage_rows,
         .operation = Stage::SparseAttention{m.heads(), layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            f32(BufferId::DSV4_ATTN_PARTIAL), imageTokens(rows, device), imageSentinelIds()}}),
+            split_decode_partial, imageTokens(rows, device), imageSentinelIds()}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.

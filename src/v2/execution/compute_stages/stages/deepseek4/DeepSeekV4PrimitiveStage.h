@@ -139,10 +139,8 @@ public:
         std::optional<Qwen4ExpIntBinding> selected;
         Qwen4ExpImmutableWeightBinding sinks;
         Qwen4ExpFloatBinding output;
-        // Split-decode online-softmax partials. An unbound binding (tensor == nullptr)
-        // names no scratch: the dispatch passes nullptr and the CUDA path keeps the
-        // monolithic arithmetic (prefill and non-DSV4 callers).
-        std::optional<Qwen4ExpFloatBinding> partial; ///< [M, heads*chunks*(2+headDim)] when bound.
+        /// Presence selects the fixed one-row CUDA split program and names its admitted output scratch.
+        std::optional<Qwen4ExpFloatBinding> splitDecodePartial;
         std::optional<Qwen4ExpIntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
     };

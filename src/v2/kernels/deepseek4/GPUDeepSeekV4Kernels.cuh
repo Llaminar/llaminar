@@ -721,7 +721,7 @@ __global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs 
 }
 
 // --------------------------------------------------------------------------- sparse attention
-inline constexpr int kAttentionHeadTile = 16;                                   ///< Query heads per CTA (MMA M).
+inline constexpr int kAttentionHeadTile = kDeepSeekV4SparseAttentionHeadTile;    ///< Query heads per CTA (MMA M).
 inline constexpr int kAttentionKeyTile = 16;                                    ///< Keys per online-softmax step.
 inline constexpr int kAttentionSliceDims = kMaxHeadDim / static_cast<int>(kWarps); ///< Head dims owned by one warp.
 inline constexpr int kAttentionKeyStride = kAttentionSliceDims + 8;             ///< BF16 row stride (conflict-free B loads).

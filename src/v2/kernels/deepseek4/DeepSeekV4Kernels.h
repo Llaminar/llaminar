@@ -441,10 +441,19 @@ struct SparseAttentionArgs
  * @details A decode row launches head-groups x chunks CTAs (4 groups x 4
  * chunks = 16 on a 64-head model) instead of 4, so the latency-bound key
  * loop runs on more SMs; chunk partials are merged by the combine kernel
- * in ascending chunk order. Prefill (rows > 1) keeps chunk count 1 and the
- * monolithic arithmetic. The value is admitted into the arena BOM.
+ * in ascending chunk order. Prefill keeps the monolithic arithmetic, even
+ * when its admitted shape is one row. The value is admitted into the arena BOM.
  */
 inline constexpr int kDeepSeekV4SparseAttentionChunks = 4;
+inline constexpr int kDeepSeekV4SparseAttentionHeadTile = 16; ///< Head lanes stored per native group.
+
+/** @return One decode row's partials, including lanes in the final head tile. */
+constexpr std::size_t deepSeekV4SparseAttentionPartialElements(std::size_t heads, std::size_t headDim) noexcept
+{
+    const auto tile = static_cast<std::size_t>(kDeepSeekV4SparseAttentionHeadTile);
+    const auto groups = heads / tile + (heads % tile != 0);
+    return groups * tile * kDeepSeekV4SparseAttentionChunks * (2 + headDim);
+}
 
 /** @brief Storage format of a grouped projection weight. */
 enum class WeightFormat : std::uint8_t

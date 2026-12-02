@@ -55,7 +55,7 @@ const std::vector<DeepSeekV4BufferDeclaration> declarations{
     {BufferId::DSV4_IDX_SCORES, {"dsv4_idx_scores", {"dsv4_idx_score_rows", "dsv4_csa_pool_rows"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_IDX_SELECTED, {"dsv4_idx_selected", {"seq_len", "dsv4_idx_topk"}, "int32", BufferSemantic::Scratch}},
     {BufferId::DSV4_ATTN, {"dsv4_attn", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ATTN_PARTIAL, {"dsv4_attn_partial", {"seq_len", "dsv4_attn_partial_width"}, "fp32", BufferSemantic::Scratch}},
+    {BufferId::DSV4_ATTN_PARTIAL, {"dsv4_attn_partial", {"dsv4_attn_partial_width"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_OA, {"dsv4_oa", {"seq_len", "dsv4_oa_width"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_ROUTER_LOGITS, {"dsv4_router_logits", {"seq_len", "dsv4_experts"}, "fp32", BufferSemantic::Scratch}},
     {BufferId::DSV4_ROUTE_IDS, {"dsv4_route_ids", {"seq_len", "dsv4_experts_used"}, "int32", BufferSemantic::Scratch}},
@@ -117,9 +117,8 @@ std::vector<std::pair<std::string, std::size_t>> deepSeekV4Formulas(const DeepSe
         // Only the per-head query/attention scratch and the wo_a output are
         // participant-local; every bank and the indexer are replicated.
         {"dsv4_q_width", product(localHeads, g.head_dim)},
-        // Split decode partials: per local head one (m, l) pair and one
-        // headDim output accumulator per online-softmax chunk.
-        {"dsv4_attn_partial_width", product(localHeads, product(deepseek4::kDeepSeekV4SparseAttentionChunks, 2ull + g.head_dim))},
+        // Only a single decode row uses these partials; CUDA addresses whole head tiles.
+        {"dsv4_attn_partial_width", deepseek4::deepSeekV4SparseAttentionPartialElements(localHeads, g.head_dim)},
         {"dsv4_comp_width", 2ull * g.head_dim},
         {"dsv4_idx_q_width", product(g.index_heads, g.index_head_dim)},
         {"dsv4_idx_heads", g.index_heads},
