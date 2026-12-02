@@ -10135,6 +10135,30 @@ add_v2_test(V2_Integration_DeepSeekV4UDVariantWeightDensity
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4UDVariantWeightDensity)
 
+set(DSV4_DSPARK_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek4/fixtures/deepseek_v4_dspark_sampler_replay.json")
+set(DSV4_DSPARK_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4DSparkSamplerReplay.generated.h")
+add_custom_command(OUTPUT "${DSV4_DSPARK_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${DSV4_DSPARK_TRACE}
+        -DHEADER_OUTPUT=${DSV4_DSPARK_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv4
+        -DSYMBOL=kDSparkSamplerReplay
+        -DSOURCE_URL=python/reference/deepseek4_dspark.py
+        -DLICENSE=AGPL-3.0
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS "${DSV4_DSPARK_TRACE}" ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek4_dspark_sampler_replay
+    unit/models/deepseek4/Test__DeepSeekV4DSparkSamplerReplay.cpp "${DSV4_DSPARK_HEADER}")
+target_include_directories(v2_test_deepseek4_dspark_sampler_replay PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures" ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek4_dspark_sampler_replay PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4DSparkSamplerReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_sampler_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkSamplerReplay)
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}

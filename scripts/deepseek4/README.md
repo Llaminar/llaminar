@@ -45,8 +45,6 @@ python scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref <hf-dir> --out <
 python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --no-nextn --outfile target.gguf
 python <llama.cpp>/convert_hf_to_gguf.py <tiny-hf> --dspark \
     --target-model-dir <tiny-hf> --outfile draft.gguf
-python -m python.reference.deepseek4_dspark --main target.gguf --draft draft.gguf \
-    --out trace.json --tokens 11 23 42 97
 ```
 
 The `--dspark` generator option preserves the text and vision tensor draws.
@@ -61,10 +59,25 @@ output weights; neither is written to the draft.
 
 The oracle emits versioned JSON with the greedy and seeded streams, draft and
 verifier rows, accept/consume counts, and raw confidence scores. `--dump` also
-exports intermediate arrays; vary `--tokens` to exercise the 16-row window
-before and after wrap. It recomputes from committed history for independence,
-not as an engine execution path. It checks exact serial **tokens**, not bitwise
-model logits from two different Torch GEMM shapes.
+exports intermediate arrays. The embedded preflight trace is the concatenation
+of the greedy/seeded reports from the commands below (generator seed 1234,
+request seed 42, three transactions, Torch 2.11.0+cpu). The two prompts are on
+opposite sides of the 16-row window boundary.
+
+```bash
+python -m python.reference.deepseek4_dspark --main target.gguf --draft draft.gguf \
+    --out trace-short.json --tokens 11 23 42 97
+python -m python.reference.deepseek4_dspark --main target.gguf --draft draft.gguf \
+    --out trace-wrapped.json --tokens 11 23 42 97 1 4 7 11 21 41 61 81 101 121 141 161 181
+```
+
+`V2_Integration_DeepSeekV4DSparkSamplerReplay` replays the embedded compact
+rows through the production CPU sampling and serial-equivalent verifier
+primitives. It checks token draws, accepted/consumed counts, commitment and the
+reported serial output. The oracle recomputes from committed history for
+independence; it is not an engine execution path. Neither the oracle nor the
+sampler replay qualifies native DSpark model forward, production grouped
+projection arithmetic, or bitwise logits across Torch GEMM shapes.
 
 **Later economy work.** In vLLM
 [`683e390ccc35`](https://github.com/vllm-project/vllm/tree/683e390ccc35d53b5b6f96f8ed7fd6bb394e4fe4),
