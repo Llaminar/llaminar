@@ -35,7 +35,10 @@ only for `bid < vision_n_layers`.
 
 DSpark weights are part of Vision-Exp's `mtp.0..2` checkpoint namespace.
 Generate the tiny pair from the same directory with llama.cpp revision
-[`94be107ac2f2069d8751950487fa7c117242111f`](https://github.com/ggml-org/llama.cpp/tree/94be107ac2f2069d8751950487fa7c117242111f):
+[`15fcfc7357f8de73671d39e7d8c594e1beb3052d`](https://github.com/ggml-org/llama.cpp/tree/15fcfc7357f8de73671d39e7d8c594e1beb3052d).
+This pin accepts the native `*.scale` FP8 layout: the generic FP8 admission
+added in llama.cpp #28898 rejects that spelling before V4 dequantization.
+Do not rename the source tensors or disable that validation to export this fixture.
 
 ```bash
 python scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref <hf-dir> --out <tiny-hf>

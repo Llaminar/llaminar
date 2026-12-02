@@ -354,7 +354,7 @@ class DeepSeekV4Reference:
 
     def attention(self, x: torch.Tensor, tokens: torch.Tensor, il: int, cap: Callable[[str, torch.Tensor], None]) -> torch.Tensor:
         c = self.cfg
-        S, rd = x.shape[0], c.rope_dim
+        S, hd, rd = x.shape[0], c.head_dim, c.rope_dim
         p = f"blk.{il}."
         inv_freq = self._layer_rope(il)
         pos = torch.arange(S)
