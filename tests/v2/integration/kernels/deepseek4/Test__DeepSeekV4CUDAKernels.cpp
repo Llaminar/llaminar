@@ -829,6 +829,20 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
     };
     const auto gpuOneVals = gpuOne();
     const auto gpuFourVals = gpuSplit();
+    // First-mismatch diagnostics before the strict loop.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const auto &vals = pass == 0 ? gpuOneVals : gpuFourVals;
+        float worst = 0.0f;
+        std::size_t worstI = 0;
+        for (std::size_t i = 0; i < cpu.size(); ++i)
+        {
+            const float err = std::fabs(vals[i] - cpu[i]) / (1.0f + std::fabs(cpu[i]));
+            if (err > worst) { worst = err; worstI = i; }
+        }
+        std::cerr << (pass == 0 ? "monolith" : "split") << ": rel_err " << worst
+                  << " cpu[" << worstI << "]=" << cpu[worstI] << " gpu=" << vals[worstI] << "\n";
+    }
     for (std::size_t i = 0; i < cpu.size(); ++i)
     {
         ASSERT_NEAR(gpuOneVals[i], cpu[i], 2e-5f * (1.0f + std::fabs(cpu[i]))) << "monolith element " << i;
