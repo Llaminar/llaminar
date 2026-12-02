@@ -156,7 +156,11 @@ void rocmQwenSparseFP16TilesOnly(const QwenSparseAttention& p, hipStream_t strea
         const dim3 grid(p.row_capacity, headGroups, Parts);
         if (p.kv.key_policy.transformsOnRead())
             rocm_sparse_detail::selectedAttentionFP16Tiles<true,Parts><<<grid,Threads,0,stream>>>(p);
-        else rocm_sparse_detail::selectedAttentionFP16Tiles<false,Parts><<<grid,Threads,0,stream>>>(p);
+        else
+        {
+            constexpr int PostThreads = (Parts == 33) ? 1024 : Threads;
+            rocm_sparse_detail::selectedAttentionFP16Tiles<false,Parts><<<grid,PostThreads,0,stream>>>(p);
+        }
         checkLaunch();
     };
     if(p.arithmetic==QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)

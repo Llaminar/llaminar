@@ -43,7 +43,7 @@ struct FP16Run33 final:FixedRun
         require(partials.size==std::size_t(args.row_capacity)*args.query_heads*33 && args.gpu_partials==partials.data,"Wrong diagnostic partial capacity or authority");
         capture.record([&]{rocmQwenSparseAttention(args,capture.stream);},
             transform?"selectedAttentionFP16TilesILb1ELi33EE":"selectedAttentionFP16TilesILb0ELi33EE",
-            "reduceAttentionPartitionsILNS_10TensorTypeE2ELi33EE",dim3(args.row_capacity,groups,33),dim3(args.row_capacity,args.query_heads,1),384,256,
+            "reduceAttentionPartitionsILNS_10TensorTypeE2ELi33EE",dim3(args.row_capacity,groups,33),dim3(args.row_capacity,args.query_heads,1),transform?384:1024,256,
             transform?"virtual33_pre_rotary":"virtual33_post_rotary");
     }
 };
