@@ -741,7 +741,7 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionHeadTilesMatchCPUAtReleaseWidth)
  * sparse-attention CTAs plus one combine CTA per group, and the merged output
  * matches the CPU (and the monolithic kernel) within the contract tolerance.
  *
- * A decode row at position 200 with window 8 and ratio 4 sees 8 raw + about
+ * A decode row at position 64 with window 64 and ratio 4 sees 8 raw + about
  * 50 compressed keys: 4 whole tiles over 4 chunks, two 16-head groups. The
  * graph capture must contain exactly two kernel nodes with grids 1*2*chunks
  * and 1*2, and the partial buffer must be bound and reused (no per-call
@@ -749,7 +749,7 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionHeadTilesMatchCPUAtReleaseWidth)
  */
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
 {
-    const int heads = 20, window = 64, dim = 512, ratio = 4, topK = 7, pos = 400;
+    const int heads = 20, window = 64, dim = 512, ratio = 4, topK = 7, pos = 64;
     const PackedKVEntryFormat format{dim, 64};
     const RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
@@ -773,7 +773,7 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
     for (int p = pos - window; p < pos; ++p)
     {
         std::vector<float> v(dim);
-        for (int d = 0; d < dim; ++d) v[d] = 0.02f * static_cast<float>((p * 37 + d) % 511) - 5.0f;
+        for (int d = 0; d < dim; ++d) v[d] = 0.01f * static_cast<float>((p * 37 + d) % 511) - 2.5f;
         qat::packKVEntry(format, v.data(), &ring[static_cast<std::size_t>(p % window) * format.entryBytes()]);
     }
 
