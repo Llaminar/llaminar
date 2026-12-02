@@ -145,11 +145,11 @@ struct ScalarResidentGridBarrierFor {
  * @brief Zero-waste flat-task 2-in-flight Q8_0 projection over contiguous columns [c_begin, c_end).
  *
  * Maps all 512 lane-pairs (half_part = tid & 1) flatly over (blocks * cols) tasks via exact
- * PrefixFastDiv32 (100% lane-pair utilization, zero idle stride gaps, 1024B/wave bursts,
+ * PrefixFastDiv32 (zero clamped dummy HBM2 loads, 1024B/wave bursts, half_part==0 scale gating,
  * peeled unconditional 2-in-flight prefetch, exact ascending 16-partition fold).
  */
-template<bool InlineConv = false>
-__device__ __forceinline__ void completeProjectionBlkStrideX2(
+template<bool InlineConv = false, bool CompactPath = false>
+__device__ __forceinline__ void completeProjectionFlatQ8(
     const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
     const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats,
     bool do_conv = false,
@@ -182,88 +182,67 @@ __device__ __forceinline__ void completeProjectionBlkStrideX2(
 #pragma unroll 1
     for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
         const unsigned cols = min(max_chunk_cols, c_end - cb);
-        const unsigned k_step = max(1u, 512u / cols);
-        const unsigned active_pairs = k_step * cols;
-        const bool active = pair_id < active_pairs;
-        const unsigned safe_pair = active ? pair_id : 0u;
-        const unsigned local_k = safe_pair / cols;
-        const unsigned local_c = safe_pair - local_k * cols;
-        const unsigned col = cb + local_c;
+        const unsigned total_tasks = blocks * cols;
+        const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        const auto load_step = [&](unsigned b_base, int4& wv, unsigned short& sv) {
-            const unsigned b = b_base + local_k;
-            const unsigned sb = (b < blocks) ? b : (blocks - 1u);
-            const std::size_t e = static_cast<std::size_t>(sb) * n_cols + col;
+        const auto load_task = [&](unsigned t, int4& wv, unsigned short& sv, unsigned& blk_out) {
+            unsigned blk = 0u, lc = 0u;
+            col_div.divmod(t, blk, lc);
+            blk_out = blk;
+            const std::size_t e = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
             wv = native_global_weight_read<int4>(payload + e * 32u + half_part * 16u);
-            sv = native_global_weight_read<unsigned short>(scales + e);
+            if (half_part == 0u)
+                sv = native_global_weight_read<unsigned short>(scales + e);
         };
-        const auto consume_step = [&](unsigned b_base, int4 wv, unsigned short sv) {
-            const unsigned b = b_base + local_k;
-            const unsigned sb = (b < blocks) ? b : (blocks - 1u);
+        const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
-                act_lds[sb].qs)[half_part];
+                act_lds[blk].qs)[half_part];
             int d = 0;
             d = llaminar2::rocm_integer_contract::signedDot4(aq[0], wv.x, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[1], wv.y, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[2], wv.z, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[3], wv.w, d);
             const int full = d + __shfl_xor(d, 1, 64);
-            float ws = __half2float(__ushort_as_half(sv));
-#if defined(__HIP_DEVICE_COMPILE__)
-            asm volatile("" : "+v"(ws));
-#endif
-            if (half_part == 0u && active && b < blocks) {
-                terms_lds[b * cols + local_c] =
-                    llaminar2::device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[sb].scale);
+            if (half_part == 0u) {
+                const float ws = __half2float(__ushort_as_half(sv));
+                terms_lds[t] = llaminar2::device_native_quantised_contract::singleScaleBlock(
+                    full, ws, act_lds[blk].scale);
             }
         };
 
-        int4 w_cur{}, w_nxt{};
-        unsigned short sc_cur = 0u, sc_nxt = 0u;
-        load_step(0u, w_cur, sc_cur);
-        unsigned b_base = 0u;
-        // Peeled unconditional cross-iteration 2-in-flight loop: SIInsertWaitcnts keeps w_nxt/sc_nxt in flight!
+        if (pair_id < total_tasks) {
+            int4 w_cur{}, w_nxt{};
+            unsigned short sc_cur = 0u, sc_nxt = 0u;
+            unsigned blk_cur = 0u, blk_nxt = 0u;
+            load_task(pair_id, w_cur, sc_cur, blk_cur);
+            unsigned t = pair_id;
+            // Peeled unconditional 2-in-flight flat-task loop: zero clamped dummy HBM2 loads!
 #pragma unroll 1
-        for (; b_base + k_step < blocks; b_base += k_step) {
-            load_step(b_base + k_step, w_nxt, sc_nxt);
-            consume_step(b_base, w_cur, sc_cur);
-            w_cur = w_nxt; sc_cur = sc_nxt;
+            for (; t + 512u < total_tasks; t += 512u) {
+                load_task(t + 512u, w_nxt, sc_nxt, blk_nxt);
+                consume_task(t, blk_cur, w_cur, sc_cur);
+                w_cur = w_nxt; sc_cur = sc_nxt; blk_cur = blk_nxt;
+            }
+            consume_task(t, blk_cur, w_cur, sc_cur);
         }
-        consume_step(b_base, w_cur, sc_cur);
 
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
-        const auto publish_column = [&](unsigned local_col, float total) {
-            const unsigned column = cb + local_col;
-            projection.output[column] = total;
-            if constexpr (InlineConv) if (do_conv) {
-                const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-                const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
-                float sum = 0.0f;
-                sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-                const float c1 = conv_state[s_base + 1u];
-                sum += c1 * conv_weight[w_base + 1u];
-                conv_state[s_base + 0u] = c1;
-                const float c2 = conv_state[s_base + 2u];
-                sum += c2 * conv_weight[w_base + 2u];
-                conv_state[s_base + 1u] = c2;
-                sum += total * conv_weight[w_base + 3u];
-                conv_state[s_base + 2u] = total;
-                if (conv_bias) sum += conv_bias[column];
-                gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
-            }
-        };
         const unsigned part_tasks = parts * cols;
-        const bool parallel_fold = (blocks * cols + part_tasks) <= lds_floats;
+        const bool parallel_fold = CompactPath ? true : ((blocks * cols + part_tasks) <= lds_floats);
+        if constexpr (CompactPath) {
+            if (__builtin_expect((blocks * cols + part_tasks) > lds_floats, 0)) __builtin_trap();
+        }
+        float final_total = 0.0f;
         if (parallel_fold) {
             auto* parts_lds = terms_lds + blocks * cols;
-            const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
             for (unsigned pt = tid; pt < part_tasks; pt += NT) {
-                unsigned p, lc;
+                unsigned p = 0u, lc = 0u;
                 col_div.divmod(pt, p, lc);
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
                 unsigned b = bf;
+#pragma unroll 1
                 for (; b + 4u <= bl; b += 4u) {
                     float f0 = terms_lds[(b + 0u) * cols + lc];
                     float f1 = terms_lds[(b + 1u) * cols + lc];
@@ -283,8 +262,8 @@ __device__ __forceinline__ void completeProjectionBlkStrideX2(
             }
             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
             if (tid < cols) {
-                float total = 0.0f;
                 unsigned p = 0u;
+#pragma unroll 1
                 for (; p + 4u <= parts; p += 4u) {
                     float v0 = parts_lds[(p + 0u) * cols + tid];
                     float v1 = parts_lds[(p + 1u) * cols + tid];
@@ -293,27 +272,174 @@ __device__ __forceinline__ void completeProjectionBlkStrideX2(
 #if defined(__HIP_DEVICE_COMPILE__)
                     asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
 #endif
-                    total = numeric::add(total, v0);
-                    total = numeric::add(total, v1);
-                    total = numeric::add(total, v2);
-                    total = numeric::add(total, v3);
+                    final_total = numeric::add(final_total, v0);
+                    final_total = numeric::add(final_total, v1);
+                    final_total = numeric::add(final_total, v2);
+                    final_total = numeric::add(final_total, v3);
                 }
                 for (; p < parts; ++p)
-                    total = numeric::add(total, parts_lds[p * cols + tid]);
-                publish_column(tid, total);
+                    final_total = numeric::add(final_total, parts_lds[p * cols + tid]);
             }
-        } else if (tid < cols) {
-            float total = 0.0f;
-            for (unsigned p = 0u; p < parts; ++p) {
+        } else if constexpr (!CompactPath) {
+            if (tid < cols) {
+#pragma unroll 1
+                for (unsigned p = 0u; p < parts; ++p) {
+                    const unsigned bf = p * step;
+                    const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
+                    float part_acc = 0.0f;
+                    for (unsigned b = bf; b < bl; ++b)
+                        part_acc = numeric::add(part_acc, terms_lds[b * cols + tid]);
+                    final_total = numeric::add(final_total, part_acc);
+                }
+            }
+        }
+        if (tid < cols) {
+            const unsigned column = cb + tid;
+            projection.output[column] = final_total;
+            if constexpr (InlineConv) if (do_conv) {
+                const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                float sum = 0.0f;
+                sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
+                const float c1 = conv_state[s_base + 1u];
+                sum += c1 * conv_weight[w_base + 1u];
+                conv_state[s_base + 0u] = c1;
+                const float c2 = conv_state[s_base + 2u];
+                sum += c2 * conv_weight[w_base + 2u];
+                conv_state[s_base + 1u] = c2;
+                sum += final_total * conv_weight[w_base + 3u];
+                conv_state[s_base + 2u] = final_total;
+                if (conv_bias) sum += conv_bias[column];
+                gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+            }
+        }
+        if (cb + max_chunk_cols < c_end)
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+    }
+}
+
+/**
+ * @brief Zero-waste 1024-thread flat-task 2-in-flight Q6_K projection over contiguous columns [c_begin, c_end).
+ *
+ * Balances all columns in ONE wave across all admitted CUs (concurrent with Alpha/Beta), eliminates
+ * 2-wave 64-col tile quantization stalls on UD-IQ4_XS, and preserves exact 0-ULP 16-partition fold.
+ */
+template<bool InlineConv = false, bool CompactPath = false>
+__device__ __forceinline__ void completeProjectionFlatQ6K(
+    const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
+    const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats,
+    bool do_conv = false,
+    const float* conv_weight = nullptr, const float* conv_bias = nullptr,
+    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
+{
+    namespace numeric = llaminar2::device_fp32_contract;
+    if (c_begin >= c_end) return;
+    const unsigned tid = threadIdx.x;
+    const unsigned blocks = width >> 5;
+    constexpr unsigned parts = 16u;
+    const unsigned step = (blocks + parts - 1u) / parts;
+    const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
+    const std::uint8_t* pay_base = projection.weights.payload;
+    const auto* sc_base = static_cast<const std::uint16_t*>(projection.weights.scales);
+    const auto* mn_base = static_cast<const std::uint16_t*>(projection.weights.mins);
+    using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+    const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
+        (const unsigned char __attribute__((opencl_local))*)activated);
+    auto* terms_lds = (float __attribute__((opencl_local))*)(
+        (unsigned char __attribute__((opencl_local))*)lds_buf);
+    llaminar2::NativeEmbeddingIQTables empty_iq{};
+    llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
+
+    const unsigned total_c = c_end - c_begin;
+    const unsigned lds_col_cap = (lds_floats >= blocks + parts)
+        ? (lds_floats / (blocks + parts))
+        : max(1u, lds_floats / blocks);
+    const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
+    const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+#pragma unroll 1
+    for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
+        const unsigned cols = min(max_chunk_cols, c_end - cb);
+        const unsigned total_tasks = blocks * cols;
+        const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
+
+        const auto load_q6k = [&](unsigned t, uint2& ql01, uint2& ql23, uint2& qh01,
+                                  std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
+            unsigned blk = 0u, lc = 0u;
+            col_div.divmod(t, blk, lc);
+            blk_out = blk;
+            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
+            const std::uint8_t* src = pay_base + elem * 24u;
+            ql01 = native_global_weight_read<uint2>(src);
+            ql23 = native_global_weight_read<uint2>(src + 8u);
+            qh01 = native_global_weight_read<uint2>(src + 16u);
+            primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
+            secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
+        };
+        const auto consume_q6k = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, uint2 qh01,
+                                     std::uint16_t primary, std::uint16_t secondary) {
+            const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[blk].qs);
+            const RawLdsInt4 a0 = a128[0];
+            const RawLdsInt4 a1 = a128[1];
+            const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+            const std::uint32_t qh_lo = qh01.x;
+            const std::uint32_t qh_hi = qh01.y;
+            std::int32_t dot_lo = 0, dot_hi = 0;
+#pragma unroll
+            for (unsigned g = 0u; g < 4u; ++g) {
+                const std::uint32_t raw = raws[g];
+                const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
+                const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
+                const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
+                    ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
+                const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
+                    ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+                const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
+                const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
+                dot_lo = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
+                dot_hi = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot_hi);
+            }
+            terms_lds[t] = decoder.template native_quantised_block_contribution_from_reduced_terms_rn<8u>(
+                dot_lo, dot_hi, act_lds[blk].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+        };
+
+        if (tid < total_tasks) {
+            uint2 cur_ql01{}, cur_ql23{}, cur_qh01{}, nxt_ql01{}, nxt_ql23{}, nxt_qh01{};
+            std::uint16_t cur_p = 0u, cur_s = 0u, nxt_p = 0u, nxt_s = 0u;
+            unsigned blk_cur = 0u, blk_nxt = 0u;
+            load_q6k(tid, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s, blk_cur);
+            unsigned t = tid;
+#pragma unroll 1
+            for (; t + NT < total_tasks; t += NT) {
+                load_q6k(t + NT, nxt_ql01, nxt_ql23, nxt_qh01, nxt_p, nxt_s, blk_nxt);
+                consume_q6k(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+                cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh01 = nxt_qh01;
+                cur_p = nxt_p; cur_s = nxt_s; blk_cur = blk_nxt;
+            }
+            consume_q6k(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+        }
+
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        const unsigned part_tasks = parts * cols;
+        const bool parallel_fold = CompactPath ? true : ((blocks * cols + part_tasks) <= lds_floats);
+        if constexpr (CompactPath) {
+            if (__builtin_expect((blocks * cols + part_tasks) > lds_floats, 0)) __builtin_trap();
+        }
+        float final_total = 0.0f;
+        if (parallel_fold) {
+            auto* parts_lds = terms_lds + blocks * cols;
+            for (unsigned pt = tid; pt < part_tasks; pt += NT) {
+                unsigned p = 0u, lc = 0u;
+                col_div.divmod(pt, p, lc);
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
                 unsigned b = bf;
+#pragma unroll 1
                 for (; b + 4u <= bl; b += 4u) {
-                    float f0 = terms_lds[(b + 0u) * cols + tid];
-                    float f1 = terms_lds[(b + 1u) * cols + tid];
-                    float f2 = terms_lds[(b + 2u) * cols + tid];
-                    float f3 = terms_lds[(b + 3u) * cols + tid];
+                    float f0 = terms_lds[(b + 0u) * cols + lc];
+                    float f1 = terms_lds[(b + 1u) * cols + lc];
+                    float f2 = terms_lds[(b + 2u) * cols + lc];
+                    float f3 = terms_lds[(b + 3u) * cols + lc];
 #if defined(__HIP_DEVICE_COMPILE__)
                     asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
 #endif
@@ -323,204 +449,95 @@ __device__ __forceinline__ void completeProjectionBlkStrideX2(
                     part_acc = numeric::add(part_acc, f3);
                 }
                 for (; b < bl; ++b)
-                    part_acc = numeric::add(part_acc, terms_lds[b * cols + tid]);
-                total = numeric::add(total, part_acc);
+                    part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
+                parts_lds[pt] = part_acc;
             }
-            publish_column(tid, total);
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            if (tid < cols) {
+                unsigned p = 0u;
+#pragma unroll 1
+                for (; p + 4u <= parts; p += 4u) {
+                    float v0 = parts_lds[(p + 0u) * cols + tid];
+                    float v1 = parts_lds[(p + 1u) * cols + tid];
+                    float v2 = parts_lds[(p + 2u) * cols + tid];
+                    float v3 = parts_lds[(p + 3u) * cols + tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+#endif
+                    final_total = numeric::add(final_total, v0);
+                    final_total = numeric::add(final_total, v1);
+                    final_total = numeric::add(final_total, v2);
+                    final_total = numeric::add(final_total, v3);
+                }
+                for (; p < parts; ++p)
+                    final_total = numeric::add(final_total, parts_lds[p * cols + tid]);
+            }
+        } else if constexpr (!CompactPath) {
+            if (tid < cols) {
+#pragma unroll 1
+                for (unsigned p = 0u; p < parts; ++p) {
+                    const unsigned bf = p * step;
+                    const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
+                    float part_acc = 0.0f;
+                    for (unsigned b = bf; b < bl; ++b)
+                        part_acc = numeric::add(part_acc, terms_lds[b * cols + tid]);
+                    final_total = numeric::add(final_total, part_acc);
+                }
+            }
+        }
+        if (tid < cols) {
+            const unsigned column = cb + tid;
+            projection.output[column] = final_total;
+            if constexpr (InlineConv) if (do_conv) {
+                const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                float sum = 0.0f;
+                sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
+                const float c1 = conv_state[s_base + 1u];
+                sum += c1 * conv_weight[w_base + 1u];
+                conv_state[s_base + 0u] = c1;
+                const float c2 = conv_state[s_base + 2u];
+                sum += c2 * conv_weight[w_base + 2u];
+                conv_state[s_base + 1u] = c2;
+                sum += final_total * conv_weight[w_base + 3u];
+                conv_state[s_base + 2u] = final_total;
+                if (conv_bias) sum += conv_bias[column];
+                gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+            }
         }
         if (cb + max_chunk_cols < c_end)
             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
     }
 }
 
-/**
- * @brief 1024-byte coalesced 32-column CTA tile Q8_0 projection (2-block pipelined, double-buffered LDS).
- *
- * All 16 waves own the 16 canonical K-partitions. Within each wave64, lanes 0..63 map to 32 contiguous
- * columns x 2 16-byte halves, issuing one 1024-byte coalesced HBM2 transaction per wave (~778 GB/s on MI50).
- * Reads 16-byte-aligned 48-byte Q8 activation blocks via bank-conflict-free 128-bit LDS loads.
- */
-template<bool InlineConv = false>
-__device__ __forceinline__ void completeProjectionTile32(
-    const ProbeProjection& projection, unsigned col_base,
-    const PreAttnQ8Block48* activated, unsigned width, float* lds_partials,
-    bool do_conv = false,
-    const float* conv_weight = nullptr, const float* conv_bias = nullptr,
-    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
+/** @brief 1-pass float4 exact 0-ULP original_single_q8 publisher into bank-conflict-free PreAttnQ8Block48 LDS. */
+__device__ __forceinline__ void publishSingleQ8FourLds(
+    float4 val, unsigned quad, PreAttnQ8Block48* act_lds)
 {
-    namespace numeric = llaminar2::device_fp32_contract;
-    const unsigned tid = threadIdx.x;
-    const unsigned part = tid >> 6;          // 0..15 == 16 canonical K-partitions
-    const unsigned lane = tid & 63u;
-    const unsigned col_in_wave = lane >> 1;  // 0..31 (32 contiguous columns = 1024B!)
-    const unsigned half_part = lane & 1u;    // 0: low 16B, 1: high 16B
-    const unsigned blocks = width >> 5;
-    constexpr unsigned parts = 16u;
-    const unsigned step = (blocks + parts - 1u) / parts;
-    const unsigned b_begin = part * step;
-    const unsigned b_end = (b_begin + step < blocks) ? (b_begin + step) : blocks;
-    const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
-    const unsigned col = col_base + col_in_wave;
-    const bool valid_col = col < n_cols;
-    const uint8_t* payload = projection.weights.payload;
-    const unsigned short* scales = static_cast<const unsigned short*>(projection.weights.scales);
-    using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
-    const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
-        (const unsigned char __attribute__((opencl_local))*)activated);
-    auto* partials_lds = (float __attribute__((opencl_local))*)(
-        (unsigned char __attribute__((opencl_local))*)lds_partials);
-
-    float result = 0.0f;
-    if (valid_col && b_begin < b_end) {
-        std::size_t elem = static_cast<std::size_t>(b_begin) * n_cols + col;
-        int4 w_cur = native_global_weight_read<int4>(payload + elem * 32u + half_part * 16u);
-        unsigned short sc_cur = (half_part == 0u)
-            ? native_global_weight_read<unsigned short>(scales + elem) : 0u;
-#pragma unroll 1
-        for (unsigned b = b_begin; b < b_end; ++b) {
-            int4 w_next{};
-            unsigned short sc_next = 0u;
-            if (b + 1u < b_end) {
-                const std::size_t next_elem = elem + n_cols;
-                w_next = native_global_weight_read<int4>(payload + next_elem * 32u + half_part * 16u);
-                sc_next = native_global_weight_read<unsigned short>(scales + next_elem);
-            }
-            const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
-                act_lds[b].qs)[half_part];
-            int d = 0;
-            d = llaminar2::rocm_integer_contract::signedDot4(aq[0], w_cur.x, d);
-            d = llaminar2::rocm_integer_contract::signedDot4(aq[1], w_cur.y, d);
-            d = llaminar2::rocm_integer_contract::signedDot4(aq[2], w_cur.z, d);
-            d = llaminar2::rocm_integer_contract::signedDot4(aq[3], w_cur.w, d);
-            const int full = d + __shfl_xor(d, 1, 64);
-            if (half_part == 0u) {
-                const float ws = __half2float(__ushort_as_half(sc_cur));
-                result = numeric::add(result,
-                    llaminar2::device_native_quantised_contract::singleScaleBlock(full, ws, act_lds[b].scale));
-            }
-            w_cur = w_next;
-            sc_cur = sc_next;
-            elem += n_cols;
-        }
-    }
-    if (half_part == 0u)
-        partials_lds[part * 32u + col_in_wave] = result;
-    __syncthreads();
-    if (tid < 32u && (col_base + tid) < n_cols) {
-        float total = 0.0f;
+    float maximum;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    maximum = llaminar2::rocm::full_hc_native::prefixQuietMax32(val);
+#else
+    float a = fabsf(val.x), b = fabsf(val.y), c = fabsf(val.z), d = fabsf(val.w);
 #pragma unroll
-        for (unsigned p = 0u; p < parts; ++p)
-            total = numeric::add(total, partials_lds[p * 32u + tid]);
-        const unsigned column = col_base + tid;
-        projection.output[column] = total;
-        if constexpr (InlineConv) if (do_conv) {
-            const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-            const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
-            float sum = 0.0f;
-            sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-            const float c1 = conv_state[s_base + 1u];
-            sum += c1 * conv_weight[w_base + 1u];
-            conv_state[s_base + 0u] = c1;
-            const float c2 = conv_state[s_base + 2u];
-            sum += c2 * conv_weight[w_base + 2u];
-            conv_state[s_base + 1u] = c2;
-            sum += total * conv_weight[w_base + 3u];
-            conv_state[s_base + 2u] = total;
-            if (conv_bias) sum += conv_bias[column];
-            gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
-        }
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        a = fmaxf(a, __shfl_down(a, offset, 8));
+        b = fmaxf(b, __shfl_down(b, offset, 8));
+        c = fmaxf(c, __shfl_down(c, offset, 8));
+        d = fmaxf(d, __shfl_down(d, offset, 8));
     }
-}
-
-/**
- * @brief 512-byte coalesced 16-column CTA tile Q8_0 projection (4 lanes/col, 2-block pipelined).
- *
- * Automatically selected over 32-column tiles whenever 16-column tiling strictly reduces the
- * worst-CTA column count for the admitted gridDim.x (e.g. 2560 cols on 56 CUs: 48 vs 64 cols/CTA).
- */
-template<bool InlineConv = false>
-__device__ __forceinline__ void completeProjectionTile16(
-    const ProbeProjection& projection, unsigned col_base,
-    const PreAttnQ8Block48* activated, unsigned width, float* lds_partials,
-    bool do_conv = false,
-    const float* conv_weight = nullptr, const float* conv_bias = nullptr,
-    float* conv_state = nullptr, float* gdn_recurrence_in = nullptr)
-{
-    namespace numeric = llaminar2::device_fp32_contract;
-    const unsigned tid = threadIdx.x;
-    const unsigned part = tid >> 6;           // 0..15 == 16 canonical K-partitions
-    const unsigned lane = tid & 63u;
-    const unsigned col_in_wave = lane >> 2;   // 0..15 (16 contiguous columns = 512B/wave!)
-    const unsigned quarter = lane & 3u;       // 0..3 (8B per lane -> 32B/col)
-    const unsigned blocks = width >> 5;
-    constexpr unsigned parts = 16u;
-    const unsigned step = (blocks + parts - 1u) / parts;
-    const unsigned b_begin = part * step;
-    const unsigned b_end = (b_begin + step < blocks) ? (b_begin + step) : blocks;
-    const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
-    const unsigned col = col_base + col_in_wave;
-    const bool valid_col = col < n_cols;
-    const uint8_t* payload = projection.weights.payload;
-    const unsigned short* scales = static_cast<const unsigned short*>(projection.weights.scales);
-
-    float result = 0.0f;
-    if (valid_col && b_begin < b_end) {
-        std::size_t elem = static_cast<std::size_t>(b_begin) * n_cols + col;
-        int2 w_cur = native_global_weight_read<int2>(payload + elem * 32u + quarter * 8u);
-        unsigned short sc_cur = (quarter == 0u)
-            ? native_global_weight_read<unsigned short>(scales + elem) : 0u;
-#pragma unroll 1
-        for (unsigned b = b_begin; b < b_end; ++b) {
-            int2 w_next{};
-            unsigned short sc_next = 0u;
-            if (b + 1u < b_end) {
-                const std::size_t next_elem = elem + n_cols;
-                w_next = native_global_weight_read<int2>(payload + next_elem * 32u + quarter * 8u);
-                if (quarter == 0u)
-                    sc_next = native_global_weight_read<unsigned short>(scales + next_elem);
-            }
-            const int2 aq = reinterpret_cast<const int2*>(activated[b].qs)[quarter];
-            int d = llaminar2::rocm_integer_contract::signedDot4(aq.x, w_cur.x, 0);
-            d = llaminar2::rocm_integer_contract::signedDot4(aq.y, w_cur.y, d);
-            d += __shfl_xor(d, 1, 64);
-            d += __shfl_xor(d, 2, 64);
-            if (quarter == 0u) {
-                const float ws = __half2float(__ushort_as_half(sc_cur));
-                result = numeric::add(result,
-                    llaminar2::device_native_quantised_contract::singleScaleBlock(d, ws, activated[b].scale));
-            }
-            w_cur = w_next;
-            sc_cur = sc_next;
-            elem += n_cols;
-        }
-    }
-    if (quarter == 0u)
-        lds_partials[part * 16u + col_in_wave] = result;
-    __syncthreads();
-    if (tid < 16u && (col_base + tid) < n_cols) {
-        float total = 0.0f;
-#pragma unroll
-        for (unsigned p = 0u; p < parts; ++p)
-            total = numeric::add(total, lds_partials[p * 16u + tid]);
-        const unsigned column = col_base + tid;
-        projection.output[column] = total;
-        if constexpr (InlineConv) if (do_conv) {
-            const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-            const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
-            float sum = 0.0f;
-            sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-            const float c1 = conv_state[s_base + 1u];
-            sum += c1 * conv_weight[w_base + 1u];
-            conv_state[s_base + 0u] = c1;
-            const float c2 = conv_state[s_base + 2u];
-            sum += c2 * conv_weight[w_base + 2u];
-            conv_state[s_base + 1u] = c2;
-            sum += total * conv_weight[w_base + 3u];
-            conv_state[s_base + 2u] = total;
-            if (conv_bias) sum += conv_bias[column];
-            gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
-        }
-    }
+    maximum = __shfl(fmaxf(fmaxf(a, c), fmaxf(b, d)), 0, 8);
+#endif
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(maximum);
+    const float inverse = 1.0f / scale;
+    const unsigned q0 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.x, inverse)) & 255u;
+    const unsigned q1 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.y, inverse)) & 255u;
+    const unsigned q2 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.z, inverse)) & 255u;
+    const unsigned q3 = static_cast<unsigned>(llaminar2::rocm::decode_equivalent::quantizeQ8(val.w, inverse)) & 255u;
+    const unsigned packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    auto& blk = act_lds[quad >> 3];
+    blk.qs[quad & 7u] = __builtin_bit_cast(std::int32_t, packed);
+    if ((quad & 7u) == 0u) blk.scale = scale;
 }
 
 /** @brief Exact ordered four-segment quarter dot matching rocm_gdn_value_major_scalar_kernel (2x ds_read_b128). */
@@ -612,7 +629,7 @@ __device__ __forceinline__ void completeHalfOutput(
     if (lane == 0u) *out = value;
 }
 
-/** @brief Phase-exclusive static LDS shared between HC prefix, early Q8 bank, recurrence Q/K, and GDN output Q8 bank. */
+/** @brief Phase-exclusive static LDS shared between HC prefix, early Q8 bank, recurrence Q/K/norm, and GDN output Q8 bank. */
 union PreAttentionShared
 {
     llaminar2::rocm::FullNativeHCFFNPrefixScratch hc;
@@ -620,11 +637,14 @@ union PreAttentionShared
     struct {
         float q_head[128];
         float k_head[128];
+        float gamma_eff[128];
+        float gate_act[128];
         float scalars[6]; // [0..1]=q_sq/sq_part, [2..3]=k_sq, [4]=decay, [5]=beta_h
         unsigned finished_chunks;
     } rec;
     PreAttnQ8Block48 out_q8[kMaxFullGDNOutBlocks];
 };
+static_assert(sizeof(PreAttentionShared) == kMaxFullGDNOutBlocks * sizeof(PreAttnQ8Block48));
 
 /** @brief Optional deferred recurrence_state LDS flush retained past Barrier B and ssm_out. */
 struct DeferredGDNStateFlush
@@ -637,6 +657,7 @@ struct DeferredGDNStateFlush
 };
 
 /** @brief Execute exact ValueMajor M1 GDN recurrence + last-CTA inline gated RMSNorm + Q8 pack (returns whether this CTA authored Q8 outputs). */
+template<bool CompactPath = false>
 __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
     const FullGDNChain& full,
     const ProbeProjection& z,
@@ -657,15 +678,16 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
     const unsigned chunks_per_head = __builtin_amdgcn_readfirstlane(
         (n_v > 0u && gridDim.x >= n_v) ? min(128u, gridDim.x / n_v) : 1u);
     const unsigned total_chunks = __builtin_amdgcn_readfirstlane(n_v * chunks_per_head);
-    const bool single_chunk_cta = __builtin_amdgcn_readfirstlane(total_chunks <= gridDim.x);
+    const bool single_chunk_cta = CompactPath ? true : __builtin_amdgcn_readfirstlane(total_chunks <= gridDim.x);
+    if constexpr (CompactPath) {
+        if (__builtin_expect(total_chunks > gridDim.x || chunks_per_head < 2u, 0)) __builtin_trap();
+    }
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 63u;
     const unsigned key_span = __builtin_amdgcn_readfirstlane(n_k * 128u);
     const float* raw = full.gdn_recurrence_in;
 
-#pragma unroll 1
-    for (unsigned chunk_id = __builtin_amdgcn_readfirstlane(blockIdx.x);
-         chunk_id < total_chunks; chunk_id += __builtin_amdgcn_readfirstlane(gridDim.x)) {
+    const auto run_chunk = [&](unsigned chunk_id) {
         const unsigned h = __builtin_amdgcn_readfirstlane(chunk_id / chunks_per_head);
         const unsigned c = __builtin_amdgcn_readfirstlane(chunk_id % chunks_per_head);
         const unsigned vi_begin = __builtin_amdgcn_readfirstlane((c * 128u) / chunks_per_head);
@@ -678,7 +700,10 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
 
         // Prefetch the chunk's recurrence_state float4s AT THE TOP of the loop BEFORE Q/K L2-norm
         // + softplus/expf so 768 KB of cold HBM2 state reads overlap completely with scalar norm math!
-        const bool single_pass = __builtin_amdgcn_readfirstlane(cols_per_chunk <= (NT >> 4));
+        const bool single_pass = CompactPath ? true : __builtin_amdgcn_readfirstlane(cols_per_chunk <= (NT >> 4));
+        if constexpr (CompactPath) {
+            if (__builtin_expect(cols_per_chunk > (NT >> 4), 0)) __builtin_trap();
+        }
         const unsigned pre_local_vi = tid >> 4;
         const unsigned pre_key_begin = (tid & 15u) * 8u;
         float4 pre_s0{}, pre_s1{};
@@ -800,7 +825,7 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                     col_out[1] = RawGlobalFloat4{state[4], state[5], state[6], state[7]};
                 }
             }
-        } else {
+        } else if constexpr (!CompactPath) {
 #pragma unroll 1
             for (unsigned local_vi = tid >> 4; local_vi < cols_per_chunk; local_vi += (NT >> 4)) {
                 const unsigned group_lane = tid & 15u;
@@ -842,17 +867,42 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
             }
         }
 
+        // Preload ssm_norm_gamma & gate_act (incl. expf/div) on otherwise-idle waves 14..15
+        // concurrently with waves 0..6's recurrence! Kept separate in LDS to preserve exact
+        // 0-ULP ((val * inv_rms) * gamma_eff) * gate_act evaluation order on the winning CTA.
+        if (tid >= 896u) {
+            const unsigned idx = tid - 896u;
+            const float gamma_raw = native_global_weight_read<float>(full.ssm_norm_gamma + idx);
+            const float gate_val = native_global_weight_read<float>(z.output + h * 128u + idx);
+            shared.rec.gamma_eff[idx] = full.ssm_norm_subtract_one ? (1.0f + gamma_raw) : gamma_raw;
+            float gate_act = gate_val;
+            if (full.ssm_norm_activation != llaminar2::GatedNormActivation::Identity) {
+                const float denom = 1.0f + expf(-gate_val);
+                const float num = (full.ssm_norm_activation == llaminar2::GatedNormActivation::SiLU)
+                    ? gate_val : 1.0f;
+                gate_act = num / denom;
+            }
+            shared.rec.gate_act[idx] = gate_act;
+        }
+
         // Release ONLY the tiny attn_output stores to L2 BEFORE tid==0 signals head_done[h];
-        // on the winning last chunk, waves 0..1 run RMSNorm+SiLU+Q8 CONCURRENTLY while waves 2..
-        // flush recurrence_state from LDS to HBM2 (eliminates BarB serialization stall!).
+        // waves 14..15's LDS stores of gamma_eff/gate_act retire at __syncthreads() below.
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #else
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 #endif
         __syncthreads();
-        if (chunks_per_head == 1u) {
-            if (tid == 0u) shared.rec.finished_chunks = 1u;
+        if constexpr (!CompactPath) {
+            if (chunks_per_head == 1u) {
+                if (tid == 0u) shared.rec.finished_chunks = 1u;
+            } else if (tid == 0u) {
+                const unsigned done = __hip_atomic_fetch_add(
+                    head_done + h, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                if (done == chunks_per_head)
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                shared.rec.finished_chunks = done;
+            }
         } else {
             if (tid == 0u) {
                 const unsigned done = __hip_atomic_fetch_add(
@@ -868,12 +918,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
             authored_q8 = true;
             const unsigned head_off = h * 128u;
             float val = 0.0f;
-            float gamma_raw = 0.0f;
-            float gate_val = 0.0f;
             if (tid < 128u) {
                 val = native_global_weight_read<float>(full.attn_output + head_off + tid);
-                gamma_raw = native_global_weight_read<float>(full.ssm_norm_gamma + tid);
-                gate_val = native_global_weight_read<float>(z.output + head_off + tid);
                 float sq = llaminar2::device_fp32_contract::multiply(val, val);
 #pragma unroll
                 for (int off = 32; off > 0; off >>= 1)
@@ -887,16 +933,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 // runtime division + eps add (no v_fma_f32 contraction).
                 const float inv_rms = rsqrtf(
                     llaminar2::device_fp32_contract::add(total * (1.0f / 128.0f), full.ssm_norm_eps));
-                const float gamma_eff = full.ssm_norm_subtract_one ? (1.0f + gamma_raw) : gamma_raw;
-                const float norm_val = (val * inv_rms) * gamma_eff;
-                float gate_act = gate_val;
-                if (full.ssm_norm_activation != llaminar2::GatedNormActivation::Identity) {
-                    const float denom = 1.0f + expf(-gate_val);
-                    const float num = (full.ssm_norm_activation == llaminar2::GatedNormActivation::SiLU)
-                        ? gate_val : 1.0f;
-                    gate_act = num / denom;
-                }
-                const float out_val = norm_val * gate_act;
+                const float norm_val = (val * inv_rms) * shared.rec.gamma_eff[tid];
+                const float out_val = norm_val * shared.rec.gate_act[tid];
                 full.attn_output[head_off + tid] = out_val;
 
                 // Exact width-32 Q8 quantization matching rocm_gdn_gated_norm_single_q8_kernel.
@@ -923,8 +961,10 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                     dst.scale = scale;
                 }
             }
-            if (!single_chunk_cta)
-                __syncthreads();
+            if constexpr (!CompactPath) {
+                if (!single_chunk_cta)
+                    __syncthreads();
+            }
         }
         // Defer 768 KB recurrence_state writeback past Barrier B and ssm_out when LDS fits both,
         // eliminating HBM2 write-port contention during Barrier B and ssm_out!
@@ -937,6 +977,17 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 reinterpret_cast<std::uintptr_t>(full.recurrence_state + ((h * 128u + vi_begin + pre_local_vi) * 128u + pre_key_begin)));
             col_out[0] = RawGlobalFloat4{s0[0], s0[1], s0[2], s0[3]};
             col_out[1] = RawGlobalFloat4{s1[0], s1[1], s1[2], s1[3]};
+        }
+    };
+
+    if constexpr (CompactPath) {
+        const unsigned chunk_id = __builtin_amdgcn_readfirstlane(blockIdx.x);
+        if (chunk_id < total_chunks) run_chunk(chunk_id);
+    } else {
+#pragma unroll 1
+        for (unsigned chunk_id = __builtin_amdgcn_readfirstlane(blockIdx.x);
+             chunk_id < total_chunks; chunk_id += __builtin_amdgcn_readfirstlane(gridDim.x)) {
+            run_chunk(chunk_id);
         }
     }
     return authored_q8;
@@ -955,7 +1006,6 @@ struct PreAttnIQTablesLds {
     const void* active_emins;
     float* active_output;
     unsigned active_n;
-    unsigned active_col_base;
     unsigned active_cb;
     unsigned active_is_qkv;
     const float* conv_weight;
@@ -1130,187 +1180,259 @@ __device__ __forceinline__ float generalGDNBlockContribution(
     }
 }
 
-/** @brief 2-in-flight vectorized Q6_K K-partition loop (3x uint2 loads + carry-free 6-bit sign-bias, 0-ULP exact). */
-__device__ __forceinline__ float generalGDNPartitionLoopQ6K(
-    const PreAttnIQTablesLds* iq_tables_lds,
-    const PreAttnQ8Block48 __attribute__((opencl_local))* act_lds,
-    unsigned b_begin, unsigned b_end, unsigned n_cols, unsigned col)
-{
-    namespace numeric = llaminar2::device_fp32_contract;
-    using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
-    const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload);
-    const auto* sc_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
-        static_cast<const std::uint16_t*>(iq_tables_lds->active_scales));
-    const auto* mn_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
-        static_cast<const std::uint16_t*>(iq_tables_lds->active_mins));
-    llaminar2::NativeEmbeddingIQTables empty_iq{};
-    llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
-
-    auto loadQ6K = [&](std::size_t elem, uint2& ql01, uint2& ql23, uint2& qh01,
-                       std::uint16_t& primary, std::uint16_t& secondary) {
-        const std::uint8_t* src = pay_base + elem * 24u;
-        ql01 = native_global_weight_read<uint2>(src);
-        ql23 = native_global_weight_read<uint2>(src + 8u);
-        qh01 = native_global_weight_read<uint2>(src + 16u);
-        primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
-        secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
-    };
-    auto consumeQ6K = [&](unsigned b, uint2 ql01, uint2 ql23, uint2 qh01,
-                          std::uint16_t primary, std::uint16_t secondary) -> float {
-        const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[b].qs);
-        const RawLdsInt4 a0 = a128[0];
-        const RawLdsInt4 a1 = a128[1];
-        const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
-        const std::uint32_t qh_lo = qh01.x;
-        const std::uint32_t qh_hi = qh01.y;
-        std::int32_t dot_lo = 0, dot_hi = 0;
-#pragma unroll
-        for (unsigned g = 0u; g < 4u; ++g) {
-            const std::uint32_t raw = raws[g];
-            const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
-            const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
-            const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
-                ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
-            const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
-                ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
-            const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
-            const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
-            dot_lo = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
-            dot_hi = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot_hi);
-        }
-        return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<8u>(
-            dot_lo, dot_hi, act_lds[b].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
-    };
-
-    float result = 0.0f;
-    std::size_t elem = static_cast<std::size_t>(b_begin) * n_cols + col;
-    uint2 cur_ql01{}, cur_ql23{}, cur_qh01{};
-    std::uint16_t cur_p = 0u, cur_s = 0u;
-    loadQ6K(elem, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
-#pragma unroll 1
-    for (unsigned b = b_begin; b + 1u < b_end; ++b) {
-        const std::size_t next_elem = elem + n_cols;
-        uint2 nxt_ql01{}, nxt_ql23{}, nxt_qh01{};
-        std::uint16_t nxt_p = 0u, nxt_s = 0u;
-        loadQ6K(next_elem, nxt_ql01, nxt_ql23, nxt_qh01, nxt_p, nxt_s);
-        result = numeric::add(result, consumeQ6K(b, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s));
-        cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh01 = nxt_qh01; cur_p = nxt_p; cur_s = nxt_s;
-        elem = next_elem;
-    }
-    result = numeric::add(result, consumeQ6K(b_end - 1u, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s));
-    return result;
-}
-
-/** @brief Per-codebook K-partition loop so LICM only hoists one codebook's constants at a time (0 VGPR spills). */
+/** @brief Per-codebook flat-task loop over (blocks * cols) so LICM only hoists one codebook's constants (0 spills). */
 template<std::uint8_t CB>
-__device__ __forceinline__ float generalGDNPartitionLoop(
+__device__ __forceinline__ void generalGDNFlatLoop(
     const PreAttnIQTablesLds* iq_tables_lds,
     const PreAttnQ8Block48 __attribute__((opencl_local))* act_lds,
-    unsigned b_begin, unsigned b_end, unsigned n_cols, unsigned col)
+    float __attribute__((opencl_local))* terms_lds,
+    unsigned cb_col, unsigned cols, unsigned total_tasks, unsigned n_cols)
 {
-    if constexpr (CB == 8u)
-        return generalGDNPartitionLoopQ6K(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
-    namespace numeric = llaminar2::device_fp32_contract;
-    float result = 0.0f;
+    const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
+    const unsigned tid = threadIdx.x;
+    if constexpr (CB == 8u) {
+        using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+        const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload);
+        const auto* sc_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
+            static_cast<const std::uint16_t*>(iq_tables_lds->active_scales));
+        const auto* mn_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
+            static_cast<const std::uint16_t*>(iq_tables_lds->active_mins));
+        llaminar2::NativeEmbeddingIQTables empty_iq{};
+        llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
+        auto loadQ6K = [&](unsigned t, uint2& ql01, uint2& ql23, uint2& qh01,
+                           std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
+            unsigned blk = 0u, lc = 0u;
+            col_div.divmod(t, blk, lc);
+            blk_out = blk;
+            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
+            const std::uint8_t* src = pay_base + elem * 24u;
+            ql01 = native_global_weight_read<uint2>(src);
+            ql23 = native_global_weight_read<uint2>(src + 8u);
+            qh01 = native_global_weight_read<uint2>(src + 16u);
+            primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
+            secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
+        };
+        auto consumeQ6K = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, uint2 qh01,
+                              std::uint16_t primary, std::uint16_t secondary) {
+            const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[blk].qs);
+            const RawLdsInt4 a0 = a128[0];
+            const RawLdsInt4 a1 = a128[1];
+            const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+            const std::uint32_t qh_lo = qh01.x;
+            const std::uint32_t qh_hi = qh01.y;
+            std::int32_t dot_lo = 0, dot_hi = 0;
+#pragma unroll
+            for (unsigned g = 0u; g < 4u; ++g) {
+                const std::uint32_t raw = raws[g];
+                const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
+                const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
+                const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
+                    ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
+                const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
+                    ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+                const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
+                const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
+                dot_lo = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
+                dot_hi = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot_hi);
+            }
+            terms_lds[t] = decoder.template native_quantised_block_contribution_from_reduced_terms_rn<8u>(
+                dot_lo, dot_hi, act_lds[blk].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+        };
+        if (tid < total_tasks) {
+            uint2 cur_ql01{}, cur_ql23{}, cur_qh01{}, nxt_ql01{}, nxt_ql23{}, nxt_qh01{};
+            std::uint16_t cur_p = 0u, cur_s = 0u, nxt_p = 0u, nxt_s = 0u;
+            unsigned blk_cur = 0u, blk_nxt = 0u;
+            loadQ6K(tid, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s, blk_cur);
+            unsigned t = tid;
 #pragma unroll 1
-    for (unsigned b = b_begin; b < b_end; ++b) {
-        const std::size_t elem = static_cast<std::size_t>(b) * n_cols + col;
-        const float contrib = generalGDNBlockContribution<CB>(iq_tables_lds, elem, act_lds + b);
-        result = numeric::add(result, contrib);
+            for (; t + NT < total_tasks; t += NT) {
+                loadQ6K(t + NT, nxt_ql01, nxt_ql23, nxt_qh01, nxt_p, nxt_s, blk_nxt);
+                consumeQ6K(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+                cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh01 = nxt_qh01;
+                cur_p = nxt_p; cur_s = nxt_s; blk_cur = blk_nxt;
+            }
+            consumeQ6K(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+        }
+        return;
     }
-    return result;
+#pragma unroll 1
+    for (unsigned t = tid; t < total_tasks; t += NT) {
+        unsigned blk = 0u, lc = 0u;
+        col_div.divmod(t, blk, lc);
+        const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
+        terms_lds[t] = generalGDNBlockContribution<CB>(iq_tables_lds, elem, act_lds + blk);
+    }
 }
 
-/** @brief Runtime-dispatched all-19-codebook 64-column projection tile (all 64 wave lanes active). */
-template<bool InlineConv = false>
-__device__ __forceinline__ void completeGeneralProjectionTile64(
-    const PreAttnIQTablesLds* iq_tables_lds,
-    const PreAttnQ8Block48* activated, unsigned width, float* lds_partials)
+/**
+ * @brief Runtime-dispatched all-19-codebook 1-wave flat-task projection over contiguous [c_begin, c_end).
+ *
+ * Eliminates 64-col tile quantization / 2-wave stalls across ALL 19 codebooks (including Q2_0 & IQ*)
+ * while preserving exact 0-ULP 16-partition fold and concurrent Alpha/Beta execution.
+ */
+template<bool InlineConv = false, bool CompactPath = false>
+__device__ __forceinline__ void completeGeneralProjectionFlat(
+    const PreAttnIQTablesLds* iq_tables_lds, unsigned c_begin, unsigned c_end,
+    const PreAttnQ8Block48* activated, unsigned width, float* lds_buf, unsigned lds_floats)
 {
     namespace numeric = llaminar2::device_fp32_contract;
+    if (c_begin >= c_end) return;
     const unsigned tid = threadIdx.x;
-    const unsigned part = __builtin_amdgcn_readfirstlane(tid >> 6);
-    const unsigned lane = tid & 63u;
     const unsigned blocks = __builtin_amdgcn_readfirstlane(width >> 5);
     constexpr unsigned parts = 16u;
     const unsigned step = __builtin_amdgcn_readfirstlane((blocks + parts - 1u) / parts);
-    const unsigned b_begin = __builtin_amdgcn_readfirstlane(part * step);
-    const unsigned b_end = __builtin_amdgcn_readfirstlane((b_begin + step < blocks) ? (b_begin + step) : blocks);
     const unsigned n_cols = __builtin_amdgcn_readfirstlane(iq_tables_lds->active_n);
-    const unsigned col_base = __builtin_amdgcn_readfirstlane(iq_tables_lds->active_col_base);
-    const unsigned col = col_base + lane;
-    const std::uint8_t cb = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(iq_tables_lds->active_cb));
+    const std::uint8_t cb_id = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(iq_tables_lds->active_cb));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)activated);
+    auto* terms_lds = (float __attribute__((opencl_local))*)(
+        (unsigned char __attribute__((opencl_local))*)lds_buf);
 
-    float result = 0.0f;
-    if (b_begin < b_end && col < n_cols) {
-        switch (cb) {
-        case 0u:  result = generalGDNPartitionLoop<0u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 4u:  result = generalGDNPartitionLoop<4u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 5u:  result = generalGDNPartitionLoop<5u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 6u:  result = generalGDNPartitionLoop<6u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 7u:  result = generalGDNPartitionLoop<7u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 8u:  result = generalGDNPartitionLoop<8u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 9u:  result = generalGDNPartitionLoop<9u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 10u: result = generalGDNPartitionLoop<10u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 11u: result = generalGDNPartitionLoop<11u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 12u: result = generalGDNPartitionLoop<12u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 13u: result = generalGDNPartitionLoop<13u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 14u: result = generalGDNPartitionLoop<14u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 15u: result = generalGDNPartitionLoop<15u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 16u: result = generalGDNPartitionLoop<16u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 17u: result = generalGDNPartitionLoop<17u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
-        case 19u: result = generalGDNPartitionLoop<19u>(iq_tables_lds, act_lds, b_begin, b_end, n_cols, col); break;
+    const unsigned total_c = c_end - c_begin;
+    const unsigned lds_col_cap = (lds_floats >= blocks + parts)
+        ? (lds_floats / (blocks + parts))
+        : max(1u, lds_floats / blocks);
+    const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
+    const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+#pragma unroll 1
+    for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols) {
+        const unsigned cols = min(max_chunk_cols, c_end - cb);
+        const unsigned total_tasks = blocks * cols;
+        switch (cb_id) {
+        case 0u:  generalGDNFlatLoop<0u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 4u:  generalGDNFlatLoop<4u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 5u:  generalGDNFlatLoop<5u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 6u:  generalGDNFlatLoop<6u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 7u:  generalGDNFlatLoop<7u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 8u:  generalGDNFlatLoop<8u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 9u:  generalGDNFlatLoop<9u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 10u: generalGDNFlatLoop<10u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 11u: generalGDNFlatLoop<11u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 12u: generalGDNFlatLoop<12u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 13u: generalGDNFlatLoop<13u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 14u: generalGDNFlatLoop<14u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 15u: generalGDNFlatLoop<15u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 16u: generalGDNFlatLoop<16u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 17u: generalGDNFlatLoop<17u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
+        case 19u: generalGDNFlatLoop<19u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
         case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            result = generalGDNPartitionLoop<llaminar2::kNativeQuantisedExpandedInt8MinCodebook>(
-                iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
+            generalGDNFlatLoop<llaminar2::kNativeQuantisedExpandedInt8MinCodebook>(
+                iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
             break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
-            result = generalGDNPartitionLoop<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
-                iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
+            generalGDNFlatLoop<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
+                iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
             break;
         case llaminar2::kNativeQuantisedQ2_0Codebook:
-            result = generalGDNPartitionLoop<llaminar2::kNativeQuantisedQ2_0Codebook>(
-                iq_tables_lds, act_lds, b_begin, b_end, n_cols, col);
+            generalGDNFlatLoop<llaminar2::kNativeQuantisedQ2_0Codebook>(
+                iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
             break;
         default: __builtin_trap();
         }
-    }
-    lds_partials[part * 64u + lane] = result;
-    __syncthreads();
-    if (tid < 64u && (col_base + tid) < n_cols) {
-        float total = 0.0f;
-#pragma unroll
-        for (unsigned p = 0u; p < parts; ++p)
-            total = numeric::add(total, lds_partials[p * 64u + tid]);
-        const unsigned column = col_base + tid;
-        iq_tables_lds->active_output[column] = total;
-        if constexpr (InlineConv) if (iq_tables_lds->active_is_qkv != 0u) {
-            const float* conv_weight = iq_tables_lds->conv_weight;
-            const float* conv_bias = iq_tables_lds->conv_bias;
-            float* conv_state = iq_tables_lds->conv_state;
-            float* gdn_recurrence_in = iq_tables_lds->gdn_recurrence_in;
-            const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-            const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
-            float sum = 0.0f;
-            sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-            const float c1 = conv_state[s_base + 1u];
-            sum += c1 * conv_weight[w_base + 1u];
-            conv_state[s_base + 0u] = c1;
-            const float c2 = conv_state[s_base + 2u];
-            sum += c2 * conv_weight[w_base + 2u];
-            conv_state[s_base + 1u] = c2;
-            sum += total * conv_weight[w_base + 3u];
-            conv_state[s_base + 2u] = total;
-            if (conv_bias) sum += conv_bias[column];
-            gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
+        const unsigned part_tasks = parts * cols;
+        const bool parallel_fold = CompactPath ? true : ((blocks * cols + part_tasks) <= lds_floats);
+        if constexpr (CompactPath) {
+            if (__builtin_expect((blocks * cols + part_tasks) > lds_floats, 0)) __builtin_trap();
         }
+        float final_total = 0.0f;
+        if (parallel_fold) {
+            auto* parts_lds = terms_lds + blocks * cols;
+            for (unsigned pt = tid; pt < part_tasks; pt += NT) {
+                unsigned p = 0u, lc = 0u;
+                col_div.divmod(pt, p, lc);
+                const unsigned bf = p * step;
+                const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
+                float part_acc = 0.0f;
+                unsigned b = bf;
+#pragma unroll 1
+                for (; b + 4u <= bl; b += 4u) {
+                    float f0 = terms_lds[(b + 0u) * cols + lc];
+                    float f1 = terms_lds[(b + 1u) * cols + lc];
+                    float f2 = terms_lds[(b + 2u) * cols + lc];
+                    float f3 = terms_lds[(b + 3u) * cols + lc];
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3));
+#endif
+                    part_acc = numeric::add(part_acc, f0);
+                    part_acc = numeric::add(part_acc, f1);
+                    part_acc = numeric::add(part_acc, f2);
+                    part_acc = numeric::add(part_acc, f3);
+                }
+                for (; b < bl; ++b)
+                    part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
+                parts_lds[pt] = part_acc;
+            }
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            if (tid < cols) {
+                unsigned p = 0u;
+#pragma unroll 1
+                for (; p + 4u <= parts; p += 4u) {
+                    float v0 = parts_lds[(p + 0u) * cols + tid];
+                    float v1 = parts_lds[(p + 1u) * cols + tid];
+                    float v2 = parts_lds[(p + 2u) * cols + tid];
+                    float v3 = parts_lds[(p + 3u) * cols + tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+                    asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+#endif
+                    final_total = numeric::add(final_total, v0);
+                    final_total = numeric::add(final_total, v1);
+                    final_total = numeric::add(final_total, v2);
+                    final_total = numeric::add(final_total, v3);
+                }
+                for (; p < parts; ++p)
+                    final_total = numeric::add(final_total, parts_lds[p * cols + tid]);
+            }
+        } else if constexpr (!CompactPath) {
+            if (tid < cols) {
+#pragma unroll 1
+                for (unsigned p = 0u; p < parts; ++p) {
+                    const unsigned bf = p * step;
+                    const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
+                    float part_acc = 0.0f;
+                    for (unsigned b = bf; b < bl; ++b)
+                        part_acc = numeric::add(part_acc, terms_lds[b * cols + tid]);
+                    final_total = numeric::add(final_total, part_acc);
+                }
+            }
+        }
+        if (tid < cols) {
+            const unsigned column = cb + tid;
+            iq_tables_lds->active_output[column] = final_total;
+            if constexpr (InlineConv) if (iq_tables_lds->active_is_qkv != 0u) {
+                const float* conv_weight = iq_tables_lds->conv_weight;
+                const float* conv_bias = iq_tables_lds->conv_bias;
+                float* conv_state = iq_tables_lds->conv_state;
+                float* gdn_recurrence_in = iq_tables_lds->gdn_recurrence_in;
+                const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                float sum = 0.0f;
+                sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
+                const float c1 = conv_state[s_base + 1u];
+                sum += c1 * conv_weight[w_base + 1u];
+                conv_state[s_base + 0u] = c1;
+                const float c2 = conv_state[s_base + 2u];
+                sum += c2 * conv_weight[w_base + 2u];
+                conv_state[s_base + 1u] = c2;
+                sum += final_total * conv_weight[w_base + 3u];
+                conv_state[s_base + 2u] = final_total;
+                if (conv_bias) sum += conv_bias[column];
+                gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+            }
+        }
+        if (cb + max_chunk_cols < c_end)
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
     }
 }
 
-/** @brief General CU-count resident POST/HC prefix and proven local Q8 + FP16 GDN megakernel. */
-template<bool FusedHalf, bool FullGDN = false, bool GeneralCodebooks = false>
+/** @brief Compile-time codebook specialization for resident GDN megakernels (backed by complete all-19 GeneralAll19). */
+enum class GDNCodebookMode : std::uint8_t { AllQ8, Q6K_Q8Out, GeneralAll19 };
+
+/** @brief General CU-count resident POST/HC prefix and proven local Q8/Q6_K/All19 + FP16 GDN megakernel. */
+template<bool FusedHalf, bool FullGDN = false,
+         GDNCodebookMode Mode = GDNCodebookMode::AllQ8, bool CompactPath = false>
 __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
     llaminar2::rocm::FullNativeHCFFNPrefixArgs prefix,
     unsigned prefix_bytes,
@@ -1321,10 +1443,11 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
     llaminar2::NativeEmbeddingIQTables iq_tables)
 {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX9__)
+    constexpr bool kIsGeneral = (Mode == GDNCodebookMode::GeneralAll19);
     __shared__ PreAttentionShared shared;
     __shared__ PreAttnIQTablesLds shared_iq;
     extern __shared__ __align__(16) unsigned char dynamic_storage[];
-    if constexpr (GeneralCodebooks) {
+    if constexpr (kIsGeneral) {
         if (threadIdx.x == 0u) {
             shared_iq.iq3s = iq_tables.iq3s;
             shared_iq.iq3xxs = iq_tables.iq3xxs;
@@ -1342,7 +1465,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
     }
     ScalarResidentGridBarrierFor<llaminar2::FullNativeHCFFNBarrierLayout::prefix_phases> grid{
         prefix.barrier_state};
-    llaminar2::rocm::fullNativeHCFFNPrefix<decltype(grid), true, true>(
+    llaminar2::rocm::fullNativeHCFFNPrefix<decltype(grid), true, true, CompactPath>(
         prefix, grid, shared.hc, dynamic_storage, prefix_bytes);
 
     ScalarResidentGridBarrierFor<2> gdn_grid{
@@ -1368,38 +1491,89 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
     {
         const float* mixed = prefix.hc.mixed;
         float* tile_lds = reinterpret_cast<float*>(dynamic_storage);
-        const unsigned half_lds_bytes = FusedHalf ? (E * sizeof(std::uint16_t)) : 0u;
-        const unsigned terms_lds_floats = (prefix_bytes > half_lds_bytes)
-            ? ((prefix_bytes - half_lds_bytes) >> 2) : 0u;
-        // Exact native v4 K32 quantization + pre-rounded FP16 mixed cache in LDS for Alpha/Beta.
-        {
-            auto* mixed_fp16_dst = reinterpret_cast<std::uint16_t*>(dynamic_storage + prefix_bytes - half_lds_bytes);
-            for (unsigned physical = threadIdx.x; physical < E; physical += NT) {
-                const unsigned block = physical / 32u, lane = physical % 32u;
-                const float mv = mixed[physical];
-                if constexpr (FusedHalf)
-                    mixed_fp16_dst[physical] = __half_as_ushort(__float2half_rn(mv));
-                auto& q = shared.activation[block];
-                llaminar2::original_single_q8::publish(mv, true,
-                    reinterpret_cast<std::int8_t*>(q.qs), &q.scale, nullptr, lane);
-            }
-        }
-        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         const unsigned n_qkv = static_cast<unsigned>(qkv.weights.n);
         const unsigned n_z = static_cast<unsigned>(z.weights.n);
         const unsigned total_cols = n_qkv + n_z;
-        if constexpr (!GeneralCodebooks) {
-            // Non-straddling CTA partition across QKV, Z, and (when FusedHalf) dedicated Alpha/Beta CTA(s).
-            // Use 2 CTAs when 2*heads > 16 (e.g. 12 heads = 24 rows -> 12 rows/CTA <= 16 waves = 1 pass!),
-            // eliminating the 2-pass Alpha/Beta tail stall at Barrier A!
-            const unsigned half_ctas = (FusedHalf && half.heads > 0u && gridDim.x >= 4u)
-                ? ((2u * half.heads > 16u && gridDim.x >= 16u) ? 2u : 1u)
-                : 0u;
-            const unsigned proj_ctas = gridDim.x - half_ctas;
-            const unsigned qkv_ctas = (proj_ctas >= 2u)
-                ? max(1u, min(proj_ctas - 1u, (proj_ctas * n_qkv + (total_cols >> 1)) / total_cols))
-                : 0u;
-            const unsigned z_ctas = proj_ctas - qkv_ctas;
+        // Non-straddling CTA partition across QKV, Z, and (when FusedHalf) dedicated Alpha/Beta CTA(s).
+        // Use 2 CTAs when 2*heads > 16 (24 rows -> 12 rows/CTA = 1 pass, zero 2-pass Alpha/Beta tail!)
+        // and weight QKV by 1.125x when FullGDN inlines ShortConv1d+SiLU so QKV and Z arrive together.
+        const unsigned half_ctas = (FusedHalf && half.heads > 0u && gridDim.x >= 4u)
+            ? ((2u * half.heads > 16u && gridDim.x >= 16u) ? 2u : 1u)
+            : 0u;
+        const unsigned proj_ctas = gridDim.x - half_ctas;
+        const bool run_half = FusedHalf && ((proj_ctas >= 2u)
+            ? (half_ctas > 0u && blockIdx.x >= proj_ctas)
+            : (blockIdx.x == 0u));
+        const unsigned half_lds_bytes = (FusedHalf && run_half) ? (E * sizeof(std::uint16_t)) : 0u;
+        const unsigned terms_lds_floats = (prefix_bytes > half_lds_bytes)
+            ? ((prefix_bytes - half_lds_bytes) >> 2) : 0u;
+        // 1-pass float4 exact 0-ULP K32 quantization (+ half-CTA-only FP16 mixed cache in LDS).
+        static_assert((E % 4) == 0 && (E / 4) <= NT, "1-pass float4 mixed quantization requires E/4 <= NT");
+        if (threadIdx.x < static_cast<unsigned>(E / 4)) {
+            const float4 mv4 = native_global_weight_read<float4>(mixed + 4u * threadIdx.x);
+            if constexpr (FusedHalf) {
+                if (run_half) {
+                    auto* mixed_fp16_dst = reinterpret_cast<std::uint16_t*>(
+                        dynamic_storage + prefix_bytes - half_lds_bytes);
+                    const unsigned base = 4u * threadIdx.x;
+                    mixed_fp16_dst[base + 0u] = __half_as_ushort(__float2half_rn(mv4.x));
+                    mixed_fp16_dst[base + 1u] = __half_as_ushort(__float2half_rn(mv4.y));
+                    mixed_fp16_dst[base + 2u] = __half_as_ushort(__float2half_rn(mv4.z));
+                    mixed_fp16_dst[base + 3u] = __half_as_ushort(__float2half_rn(mv4.w));
+                }
+            }
+            if (!run_half || proj_ctas < 2u)
+                publishSingleQ8FourLds(mv4, threadIdx.x, shared.activation);
+        }
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+
+        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 3)) : n_qkv;
+        const unsigned total_weight = qkv_weight + n_z;
+        const unsigned qkv_ctas = (proj_ctas >= 2u)
+            ? max(1u, min(proj_ctas - 1u, (proj_ctas * qkv_weight + (total_weight >> 1)) / total_weight))
+            : 0u;
+        const unsigned z_ctas = proj_ctas - qkv_ctas;
+        const auto run_proj = [&](bool is_qkv, unsigned cb, unsigned ce) {
+            const ProbeProjection& proj = is_qkv ? qkv : z;
+            if constexpr (Mode == GDNCodebookMode::AllQ8) {
+                completeProjectionFlatQ8<FullGDN, CompactPath>(
+                    proj, cb, ce, shared.activation, E,
+                    tile_lds, terms_lds_floats, is_qkv,
+                    full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+            } else if constexpr (Mode == GDNCodebookMode::Q6K_Q8Out) {
+                completeProjectionFlatQ6K<FullGDN, CompactPath>(
+                    proj, cb, ce, shared.activation, E,
+                    tile_lds, terms_lds_floats, is_qkv,
+                    full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+            } else {
+                if (threadIdx.x == 0u) {
+                    shared_iq.active_payload = proj.weights.payload;
+                    shared_iq.active_scales = proj.weights.scales;
+                    shared_iq.active_mins = proj.weights.mins;
+                    shared_iq.active_emins = proj.weights.emins;
+                    shared_iq.active_output = proj.output;
+                    shared_iq.active_n = static_cast<unsigned>(proj.weights.n);
+                    shared_iq.active_cb = static_cast<unsigned>(proj.weights.codebook_id);
+                    shared_iq.active_is_qkv = is_qkv ? 1u : 0u;
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                completeGeneralProjectionFlat<FullGDN, CompactPath>(
+                    &shared_iq, cb, ce, shared.activation, E, tile_lds, terms_lds_floats);
+            }
+        };
+
+        if constexpr (CompactPath) {
+            if (__builtin_expect(proj_ctas < 2u, 0)) __builtin_trap();
+            if (blockIdx.x < proj_ctas) {
+                const bool is_qkv = (blockIdx.x < qkv_ctas);
+                const unsigned sb = is_qkv ? blockIdx.x : (blockIdx.x - qkv_ctas);
+                const unsigned sc = is_qkv ? qkv_ctas : z_ctas;
+                const unsigned sn = is_qkv ? n_qkv : n_z;
+                const unsigned cb = static_cast<unsigned>((std::uint64_t(sb) * sn) / sc);
+                const unsigned ce = static_cast<unsigned>((std::uint64_t(sb + 1u) * sn) / sc);
+                if (cb < ce) run_proj(is_qkv, cb, ce);
+            }
+        } else {
             const unsigned first_stage = (proj_ctas >= 2u)
                 ? ((blockIdx.x < qkv_ctas) ? 0u : ((blockIdx.x < proj_ctas) ? 1u : 2u))
                 : 0u;
@@ -1427,100 +1601,29 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                         }
                     }
                     if (cb < ce) {
-                        completeProjectionBlkStrideX2<FullGDN>(
-                            is_qkv ? qkv : z, cb, ce, shared.activation, E,
-                            tile_lds, terms_lds_floats, is_qkv,
-                            full.conv_weight, full.conv_bias, full.conv_state, full.gdn_recurrence_in);
+                        run_proj(is_qkv, cb, ce);
                         if (stage < last_stage) __syncthreads();
                     }
                 }
             }
-            if constexpr (FusedHalf) {
-                const bool run_half = (proj_ctas >= 2u)
-                    ? (half_ctas > 0u && blockIdx.x >= proj_ctas)
-                    : (blockIdx.x == 0u);
-                if (run_half) {
-                    const auto* mixed_fp16_lds = reinterpret_cast<const std::uint16_t*>(
-                        dynamic_storage + prefix_bytes - half_lds_bytes);
-                    const unsigned half_tasks = 2u * half.heads;
-                    const unsigned h_cta = (proj_ctas >= 2u) ? (blockIdx.x - proj_ctas) : 0u;
-                    const unsigned h_stride = (proj_ctas >= 2u) ? half_ctas : 1u;
-                    const unsigned h_begin = (h_cta * half_tasks) / h_stride;
-                    const unsigned h_end = ((h_cta + 1u) * half_tasks) / h_stride;
-#pragma unroll 1
-                    for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
-                        const bool beta = h >= half.heads;
-                        const unsigned row = beta ? (h - half.heads) : h;
-                        const auto* matrix = beta ? half.beta : half.alpha;
-                        auto* output = beta ? half.raw_beta : half.raw_alpha;
-                        completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
-                    }
-                }
-            }
-        } else {
-            const unsigned qkv_tiles64 = __builtin_amdgcn_readfirstlane((n_qkv + 63u) >> 6);
-            const unsigned z_tiles64 = __builtin_amdgcn_readfirstlane((n_z + 63u) >> 6);
-            const unsigned total_tiles64 = __builtin_amdgcn_readfirstlane(qkv_tiles64 + z_tiles64);
-            const bool parallel_half = FusedHalf && (half.heads > 0u) && (total_tiles64 < __builtin_amdgcn_readfirstlane(gridDim.x));
-#pragma unroll 1
-            for (unsigned tile = __builtin_amdgcn_readfirstlane(blockIdx.x);
-                 tile < total_tiles64;
-                 tile += __builtin_amdgcn_readfirstlane(gridDim.x)) {
-                if (threadIdx.x == 0u) {
-                    const bool is_qkv = tile < qkv_tiles64;
-                    const ProbeProjection& p = is_qkv ? qkv : z;
-                    shared_iq.active_payload = p.weights.payload;
-                    shared_iq.active_scales = p.weights.scales;
-                    shared_iq.active_mins = p.weights.mins;
-                    shared_iq.active_emins = p.weights.emins;
-                    shared_iq.active_output = p.output;
-                    shared_iq.active_n = static_cast<unsigned>(p.weights.n);
-                    shared_iq.active_cb = static_cast<unsigned>(p.weights.codebook_id);
-                    shared_iq.active_col_base = (is_qkv ? tile : (tile - qkv_tiles64)) << 6;
-                    shared_iq.active_is_qkv = is_qkv ? 1u : 0u;
-                }
-                __syncthreads();
-                completeGeneralProjectionTile64<FullGDN>(
-                    &shared_iq, shared.activation, E, tile_lds);
-                __syncthreads();
-            }
-            if constexpr (FusedHalf) {
+        }
+
+        if constexpr (FusedHalf) {
+            if (run_half) {
                 const auto* mixed_fp16_lds = reinterpret_cast<const std::uint16_t*>(
                     dynamic_storage + prefix_bytes - half_lds_bytes);
-                const unsigned half_tasks = __builtin_amdgcn_readfirstlane(2u * half.heads);
-                if (parallel_half) {
-                    const unsigned bid0 = __builtin_amdgcn_readfirstlane(blockIdx.x);
-                    if (bid0 >= total_tiles64) {
-                        const unsigned h_ctas = __builtin_amdgcn_readfirstlane(gridDim.x) - total_tiles64;
-                        const unsigned h_rank = bid0 - total_tiles64;
-                        const unsigned h_begin = (h_rank * half_tasks) / h_ctas;
-                        const unsigned h_end = ((h_rank + 1u) * half_tasks) / h_ctas;
+                const unsigned half_tasks = 2u * half.heads;
+                const unsigned h_cta = (proj_ctas >= 2u) ? (blockIdx.x - proj_ctas) : 0u;
+                const unsigned h_stride = (proj_ctas >= 2u) ? half_ctas : 1u;
+                const unsigned h_begin = (h_cta * half_tasks) / h_stride;
+                const unsigned h_end = ((h_cta + 1u) * half_tasks) / h_stride;
 #pragma unroll 1
-                        for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
-                            const bool beta = h >= half.heads;
-                            const unsigned row = beta ? (h - half.heads) : h;
-                            const auto* matrix = beta ? half.beta : half.alpha;
-                            auto* output = beta ? half.raw_beta : half.raw_alpha;
-                            completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
-                        }
-                    }
-                } else {
-                    __syncthreads();
-                    const unsigned tail_shift = __builtin_amdgcn_readfirstlane(total_tiles64 % gridDim.x);
-                    const unsigned shifted_bid = __builtin_amdgcn_readfirstlane((blockIdx.x + gridDim.x - tail_shift) % gridDim.x);
-                    const unsigned tail_ctas = __builtin_amdgcn_readfirstlane((tail_shift > 0u) ? (gridDim.x - tail_shift) : gridDim.x);
-                    if (shifted_bid < tail_ctas) {
-                        const unsigned h_begin = __builtin_amdgcn_readfirstlane(shifted_bid * half_tasks / tail_ctas);
-                        const unsigned h_end = __builtin_amdgcn_readfirstlane((shifted_bid + 1u) * half_tasks / tail_ctas);
-#pragma unroll 1
-                        for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
-                            const bool beta = h >= half.heads;
-                            const unsigned row = beta ? (h - half.heads) : h;
-                            const auto* matrix = beta ? half.beta : half.alpha;
-                            auto* output = beta ? half.raw_beta : half.raw_alpha;
-                            completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
-                        }
-                    }
+                for (unsigned h = h_begin + (threadIdx.x >> 6); h < h_end; h += NT / 64u) {
+                    const bool beta = h >= half.heads;
+                    const unsigned row = beta ? (h - half.heads) : h;
+                    const auto* matrix = beta ? half.beta : half.alpha;
+                    auto* output = beta ? half.raw_beta : half.raw_alpha;
+                    completeHalfOutput(mixed_fp16_lds, matrix + static_cast<std::size_t>(row) * E, output + row);
                 }
             }
         }
@@ -1537,14 +1640,10 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned ssm_n = static_cast<unsigned>(full.ssm_out.weights.n);
         const unsigned ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
         const unsigned ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
-        const bool ssm_is_q8 = !GeneralCodebooks ||
-            __builtin_amdgcn_readfirstlane(full.ssm_out.weights.codebook_id == 19u &&
-                                           !full.ssm_out.weights.mins && !full.ssm_out.weights.emins);
-        const unsigned min_ssm_lds_bytes = ssm_is_q8
-            ? (((v_blocks + 16u) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u)
-            : (1024u * sizeof(float));
+        const unsigned min_ssm_lds_bytes =
+            (((v_blocks + 16u) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
         DeferredGDNStateFlush deferred_state{};
-        const bool authored_q8 = executeFullGDNRecurrenceAndNorm(
+        const bool authored_q8 = executeFullGDNRecurrenceAndNorm<CompactPath>(
             full, z, half, gdn_out_q8_global, head_done, shared, dynamic_storage, prefix_bytes,
             min_ssm_lds_bytes, deferred_state);
         // Barrier B: only the n_v winning CTAs authored gdn_out_q8_global; non-winners skip vmcnt(0)!
@@ -1559,16 +1658,19 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
 
         float* ssm_lds = reinterpret_cast<float*>(dynamic_storage);
         const unsigned ssm_lds_floats = (deferred_state.active ? deferred_state.lds_offset_bytes : prefix_bytes) >> 2;
-        if (ssm_is_q8) {
-            completeProjectionBlkStrideX2<false>(
+        if constexpr (!kIsGeneral) {
+            completeProjectionFlatQ8<false, CompactPath>(
                 full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
                 ssm_lds, ssm_lds_floats);
         } else {
-            const unsigned ssm_tiles64 = __builtin_amdgcn_readfirstlane((ssm_n + 63u) >> 6);
-#pragma unroll 1
-            for (unsigned tile = __builtin_amdgcn_readfirstlane(blockIdx.x);
-                 tile < ssm_tiles64;
-                 tile += __builtin_amdgcn_readfirstlane(gridDim.x)) {
+            const bool ssm_is_q8 = __builtin_amdgcn_readfirstlane(
+                full.ssm_out.weights.codebook_id == 19u &&
+                !full.ssm_out.weights.mins && !full.ssm_out.weights.emins);
+            if (ssm_is_q8) {
+                completeProjectionFlatQ8<false, CompactPath>(
+                    full.ssm_out, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim,
+                    ssm_lds, ssm_lds_floats);
+            } else {
                 if (threadIdx.x == 0u) {
                     shared_iq.active_payload = full.ssm_out.weights.payload;
                     shared_iq.active_scales = full.ssm_out.weights.scales;
@@ -1577,13 +1679,11 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     shared_iq.active_output = full.ssm_out.output;
                     shared_iq.active_n = ssm_n;
                     shared_iq.active_cb = static_cast<unsigned>(full.ssm_out.weights.codebook_id);
-                    shared_iq.active_col_base = tile << 6;
                     shared_iq.active_is_qkv = 0u;
                 }
-                __syncthreads();
-                completeGeneralProjectionTile64<false>(
-                    &shared_iq, shared.out_q8, value_dim, ssm_lds);
-                __syncthreads();
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                completeGeneralProjectionFlat<false, CompactPath>(
+                    &shared_iq, ssm_c_begin, ssm_c_end, shared.out_q8, value_dim, ssm_lds, ssm_lds_floats);
             }
         }
         // Flush deferred recurrence_state from disjoint upper dynamic_storage after ssm_out finishes!
@@ -1618,7 +1718,7 @@ std::size_t scratchBytes() noexcept
     return kFullGDNScratchBytes;
 }
 
-/** @brief Check whether codebook_id is one of the 18 compiled NativeQuantised decoders. */
+/** @brief Check whether codebook_id is one of the 19 compiled NativeQuantised decoders. */
 static bool supportedNativeCodebook(std::uint8_t cb) noexcept
 {
     switch (cb) {
@@ -1641,7 +1741,16 @@ static bool originalQ8(const DeviceNativeQuantisedMatrixDesc& weight,int n,int k
         !weight.source_is_superblock&&!weight.mins&&!weight.emins;
 }
 
-/** @brief Check any valid NativeQuantised descriptor across all 18 compiled codebooks. */
+/** @brief Check the native block-major Q6_K descriptor (codebook 8, scales + secondary mins, no emins). */
+static bool originalQ6K(const DeviceNativeQuantisedMatrixDesc& weight, int n, int k) noexcept
+{
+    return weight.valid() && weight.n == n && weight.k == k &&
+        weight.blocks_per_row == unsigned(k / 32) &&
+        weight.codebook_id == 8u && weight.source_identity_present &&
+        weight.scales && weight.mins && !weight.emins;
+}
+
+/** @brief Check any valid NativeQuantised descriptor across all 19 compiled codebooks. */
 static bool validNativeMatrix(const DeviceNativeQuantisedMatrixDesc& weight, int n, int k) noexcept
 {
     return weight.valid() && weight.n == n && weight.k == k &&
@@ -1650,24 +1759,39 @@ static bool validNativeMatrix(const DeviceNativeQuantisedMatrixDesc& weight, int
 }
 
 /** @brief Select one exact wave64 function from the validated immutable capture policy. */
-static const void* selectFunction(HalfGDNPolicy policy, bool full_gdn, bool general_codebooks) noexcept
+static const void* selectFunction(
+    HalfGDNPolicy policy, bool full_gdn, GDNCodebookMode mode, bool compact) noexcept
 {
     if (full_gdn) {
-        if (policy == HalfGDNPolicy::RetainedPreparedFP16RNE)
-            return general_codebooks
-                ? reinterpret_cast<const void*>(&preAttentionKernel<true, true, true>)
-                : reinterpret_cast<const void*>(&preAttentionKernel<true, true, false>);
+        if (policy != HalfGDNPolicy::RetainedPreparedFP16RNE)
+            return nullptr;
+        switch (mode) {
+        case GDNCodebookMode::AllQ8:
+            return compact
+                ? reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::AllQ8, true>)
+                : reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::AllQ8, false>);
+        case GDNCodebookMode::Q6K_Q8Out:
+            return compact
+                ? reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::Q6K_Q8Out, true>)
+                : reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::Q6K_Q8Out, false>);
+        case GDNCodebookMode::GeneralAll19:
+            return compact
+                ? reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::GeneralAll19, true>)
+                : reinterpret_cast<const void*>(&preAttentionKernel<true, true, GDNCodebookMode::GeneralAll19, false>);
+        }
         return nullptr;
     }
+    if (compact) return nullptr;
+    const bool general = (mode != GDNCodebookMode::AllQ8);
     switch(policy) {
     case HalfGDNPolicy::SeparateOriginalSubgroup:
-        return general_codebooks
-            ? reinterpret_cast<const void*>(&preAttentionKernel<false, false, true>)
-            : reinterpret_cast<const void*>(&preAttentionKernel<false, false, false>);
+        return general
+            ? reinterpret_cast<const void*>(&preAttentionKernel<false, false, GDNCodebookMode::GeneralAll19, false>)
+            : reinterpret_cast<const void*>(&preAttentionKernel<false, false, GDNCodebookMode::AllQ8, false>);
     case HalfGDNPolicy::RetainedPreparedFP16RNE:
-        return general_codebooks
-            ? reinterpret_cast<const void*>(&preAttentionKernel<true, false, true>)
-            : reinterpret_cast<const void*>(&preAttentionKernel<true, false, false>);
+        return general
+            ? reinterpret_cast<const void*>(&preAttentionKernel<true, false, GDNCodebookMode::GeneralAll19, false>)
+            : reinterpret_cast<const void*>(&preAttentionKernel<true, false, GDNCodebookMode::AllQ8, false>);
     }
     return nullptr;
 }
@@ -1678,6 +1802,40 @@ static bool validHalfMatrix(const PreparedHalfMatrix& descriptor, int heads) noe
     return heads > 0 && descriptor.words &&
         reinterpret_cast<std::uintptr_t>(descriptor.words)%alignof(std::uint16_t)==0 &&
         descriptor.bytes==std::size_t(heads)*E*sizeof(std::uint16_t);
+}
+
+/** @brief Check exact geometric invariants required by CompactPath specialization. */
+static bool qualifiesCompactFullGDN(
+    const Invocation& resolved, unsigned grid, std::size_t prefix_bytes) noexcept
+{
+    if (!resolved.full_gdn.enabled ||
+        resolved.half_policy != HalfGDNPolicy::RetainedPreparedFP16RNE ||
+        grid <= 4u)
+        return false;
+    const auto& hc = resolved.prefix.hc;
+    const unsigned words = static_cast<unsigned>(prefix_bytes >> 2);
+    const unsigned total_parts = static_cast<unsigned>(hc.partitions);
+    constexpr unsigned down_blocks = static_cast<unsigned>(K / 32); // 320
+    const unsigned down_per = (total_parts == 16u)
+        ? (down_blocks >> 4)
+        : ((total_parts == 1u) ? down_blocks : (total_parts > 0u ? (down_blocks / total_parts) : 0u));
+    const unsigned dn_lds_rem = (words > down_blocks * 9u) ? (words - down_blocks * 9u) : 0u;
+    const unsigned dn_gdim = grid - 4u;
+    const unsigned max_d_cols = (static_cast<unsigned>(LR) + dn_gdim - 1u) / dn_gdim;
+    const bool down_ok = (total_parts >= 1u) && (down_per * total_parts == down_blocks) &&
+        (dn_lds_rem >= (down_blocks + total_parts) * max_d_cols) &&
+        (down_blocks * max_d_cols <= 2048u);
+    const unsigned max_up_n = (static_cast<unsigned>(E) + grid - 1u) / grid;
+    const bool up_ok = (max_up_n <= 256u) && (words >= 80u * max_up_n) && (40u * max_up_n <= 2048u);
+    const unsigned n_v = static_cast<unsigned>(resolved.full_gdn.n_v_heads);
+    const bool rec_ok = (n_v > 0u) && (grid >= 2u * n_v);
+    const unsigned half_ctas = (resolved.half.heads > 0 && grid >= 4u)
+        ? ((2u * static_cast<unsigned>(resolved.half.heads) > 16u && grid >= 16u) ? 2u : 1u)
+        : 0u;
+    const bool proj_ok = (grid > half_ctas + 1u) &&
+        (words >= static_cast<unsigned>(E / 2) + 96u) &&
+        (words >= n_v * 4u + 16u);
+    return down_ok && up_ok && rec_ok && proj_ok;
 }
 
 hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
@@ -1752,8 +1910,15 @@ hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
                         originalQ8(resolved.projections[1].weights, n_z, E) &&
                         (!resolved.full_gdn.enabled ||
                          originalQ8(resolved.full_gdn.ssm_out.weights, resolved.full_gdn.ssm_out.weights.n, n_z));
-    const bool general_codebooks = !all_q8;
-    const void* function=selectFunction(resolved.half_policy, resolved.full_gdn.enabled, general_codebooks);
+    const bool q6k_q8out = !all_q8 && resolved.full_gdn.enabled &&
+                           originalQ6K(resolved.projections[0].weights, n_qkv, E) &&
+                           originalQ6K(resolved.projections[1].weights, n_z, E) &&
+                           originalQ8(resolved.full_gdn.ssm_out.weights, resolved.full_gdn.ssm_out.weights.n, n_z);
+    const GDNCodebookMode cb_mode = all_q8
+        ? GDNCodebookMode::AllQ8
+        : (q6k_q8out ? GDNCodebookMode::Q6K_Q8Out : GDNCodebookMode::GeneralAll19);
+    const bool general_codebooks = (cb_mode == GDNCodebookMode::GeneralAll19);
+    const void* function = selectFunction(resolved.half_policy, resolved.full_gdn.enabled, cb_mode, false);
     if(!function)return hipErrorInvalidValue;
     NativeEmbeddingIQTables iq_tables{};
     if (general_codebooks && !rocmNativeEmbeddingIQTableView(device, &iq_tables))
@@ -1773,7 +1938,7 @@ hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
         return hipErrorInvalidValue;
     }
     prefix.barrier_state = reinterpret_cast<std::uint32_t*>(resolved.scratch);
-    const std::size_t kMinBlkStrideDynBytes = 32768u; // 27648 B block+part terms (72 cols x 96) + 5120 B mixed_fp16_lds; also holds ssm_lds + deferred state!
+    const std::size_t kMinBlkStrideDynBytes = 32768u;
     const std::size_t max_dynamic_bytes = std::max(
         fullNativeHCFFNPrefixDynamicBytes(prefix, 1), kMinBlkStrideDynBytes);
     if(!max_dynamic_bytes || max_dynamic_bytes > 32768u || (max_dynamic_bytes & 15u) ||
@@ -1797,11 +1962,39 @@ hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
     error = hipFuncGetAttributes(&attributes, function);
     if (error != hipSuccess) return error;
 
-    const unsigned grid = std::max(1u, std::min(native->maximumGrid(), native->availableProcessors()));
-    const std::size_t prefix_bytes = std::max(
+    unsigned grid = std::max(1u, std::min(native->maximumGrid(), native->availableProcessors()));
+    std::size_t prefix_bytes = std::max(
         fullNativeHCFFNPrefixDynamicBytes(prefix, grid), kMinBlkStrideDynBytes);
     if(!prefix_bytes || prefix_bytes > max_dynamic_bytes || (prefix_bytes & 15u))
         return hipErrorInvalidConfiguration;
+
+    // Upgrade to geometry-qualified L1I-compact megakernel specialization when all
+    // single-panel / single-chunk invariants are proven for this admitted launch.
+    if (qualifiesCompactFullGDN(resolved, grid, prefix_bytes)) {
+        if (const void* compact_fn = selectFunction(resolved.half_policy, true, cb_mode, true)) {
+            try {
+                auto compact_native =
+                    llaminar2::NativeCooperativeKernelBoundary<llaminar2::NativeCooperativeBackend::ROCm>::prepare(
+                        llaminar2::DeviceId::rocm(device), compact_fn, NT, max_dynamic_bytes, 1u,
+                        llaminar2::NativeResidentLaunchPolicy::Ordinary, co_residency);
+                const unsigned compact_grid =
+                    std::max(1u, std::min(compact_native.maximumGrid(), compact_native.availableProcessors()));
+                const std::size_t compact_bytes = std::max(
+                    fullNativeHCFFNPrefixDynamicBytes(prefix, compact_grid), kMinBlkStrideDynBytes);
+                hipFuncAttributes compact_attrs{};
+                if (compact_bytes && compact_bytes <= max_dynamic_bytes && !(compact_bytes & 15u) &&
+                    qualifiesCompactFullGDN(resolved, compact_grid, compact_bytes) &&
+                    hipFuncGetAttributes(&compact_attrs, compact_fn) == hipSuccess) {
+                    function = compact_fn;
+                    attributes = compact_attrs;
+                    grid = compact_grid;
+                    prefix_bytes = compact_bytes;
+                }
+            } catch (...) {
+                // Keep general entry point if compact admission declines.
+            }
+        }
+    }
     prefix.hc.resident_grid = grid;
 
     admission={resolved,function,attributes,device,grid,static_cast<unsigned>(prefix_bytes),general_codebooks,iq_tables};
