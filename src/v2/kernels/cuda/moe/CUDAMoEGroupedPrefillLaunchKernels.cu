@@ -656,6 +656,22 @@ namespace
         CodebookId == native_formats::IQ2_XS.codebook_id;
 
     /**
+     * @brief CTA budget of the bounded QFN gate tile for the architecture being compiled.
+     *
+     * The 16-CTA (64-register) budget is spill-free for every bounded codebook
+     * on SM80, SM86, SM89 and SM90. On SM120 and SM121 the IQ2_S tile needs 72
+     * registers, so its largest spill-free budget is 14 CTAs. Runtime dispatch
+     * admits the bounded tile only on SM86, whose code is unchanged.
+     */
+    template <uint8_t CodebookId>
+    inline constexpr int kQFNBoundedGateMinBlocks =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
+        CodebookId == native_formats::IQ2_S.codebook_id ? 14 : 16;
+#else
+        16;
+#endif
+
+    /**
      * @brief Launch the ordered scatter with the general register budget.
      * @copydetails grouped_native_quantised_gate_up_ordered_kpart_scatter
      */
@@ -694,7 +710,7 @@ namespace
      */
     template <uint8_t CodebookId, int Pitch, int Packets, NativeMoEDotOrder PacketOrder,
               int ExactTile, unsigned RoutesPerToken, bool PlanValidated>
-    __global__ __launch_bounds__(64, 16)
+    __global__ __launch_bounds__(64, kQFNBoundedGateMinBlocks<CodebookId>)
     void grouped_native_quantised_gate_up_ordered_kpart_scatter_kernel_bounded(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A_blockwise,
