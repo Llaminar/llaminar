@@ -137,7 +137,13 @@
 #else
             int4 sA[kMoENumWaves][kMoEGUKB][kMoETM][2];
 #endif
-            float2 sMeta[kMoENumWaves][kMoEGUKB][kMoETM];
+            union {
+                float2 sMeta[kMoENumWaves][kMoEGUKB][kMoETM];
+                struct {
+                    float sScale[kMoENumWaves][kMoEGUKB][kMoETM]; // 2,048 B (symmetric GateUpCB needs no A_sum!)
+                    alignas(16) std::uint32_t sIq3Grid[256];      // 1,024 B (IQ3_XXS LUT in LDS -> zero L1 TEX / vmcnt stall!)
+                } sym;
+            };
             int sIdx[kMoENumWaves][kMoETM];
         } moe; // 21,248 B on gfx906 (KB=8, bank-conflict-free +16B stride), 20,992 B on gfx1100 <= 21,504 B
         struct

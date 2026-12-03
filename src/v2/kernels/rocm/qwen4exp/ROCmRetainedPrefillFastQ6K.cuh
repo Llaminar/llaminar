@@ -130,23 +130,23 @@ namespace llaminar2::rocm::prefill_fast_q6k
         return static_cast<std::int32_t>((u + 0x60606060u) ^ 0x80808080u);
     }
 
-    /** @brief GFX9 v_mul_u32_u24 + ubfe 4-way SWAR Q6_K int8 word decode (bit-exact with decodeQ6Word). */
-    __device__ __forceinline__ std::int32_t decodeQ6WordFromPacked(
+    /** @brief GFX9 v_mul_u32_u24 + v_mad_u32_u24 4-way SWAR Q6_K int8 word decode (bit-exact with decodeQ6Word). */
+    __device__ __forceinline__ std::int32_t decodeQ6WordFromByte(
         std::uint32_t raw_nibble_masked,
-        std::uint32_t qh_word,
-        int byte_idx) noexcept
+        std::uint32_t qh_byte) noexcept
     {
 #if defined(__GFX9__)
-        const std::uint32_t lo4 = __builtin_amdgcn_ubfe(qh_word, byte_idx * 8, 4);
-        const std::uint32_t hi4 = __builtin_amdgcn_ubfe(qh_word, byte_idx * 8 + 4, 4);
-        std::uint32_t m_lo, m_hi;
+        // lo4 in [0..15] -> lo4 * 0x0410 <= 0x3CF0 (bits [13:0] only);
+        // hi4_x16 in [0..240] -> hi4_x16 * 0x00410000 has bits [19:0] == 0 -> ZERO overlap with m_lo!
+        const std::uint32_t lo4 = qh_byte & 0x0Fu;
+        const std::uint32_t hi4_x16 = qh_byte & 0xF0u;
+        std::uint32_t m_lo, m_both;
         __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_lo) : "s"(0x00000410u), "v"(lo4));
-        __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_hi) : "s"(0x00000410u), "v"(hi4));
-        const std::uint32_t u =
-            raw_nibble_masked | (m_lo & 0x00003030u) | ((m_hi & 0x00003030u) << 16u);
+        __asm__("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(m_both) : "s"(0x00410000u), "v"(hi4_x16), "v"(m_lo));
+        const std::uint32_t u = raw_nibble_masked | (m_both & 0x30303030u);
         return static_cast<std::int32_t>((u + 0x60606060u) ^ 0x80808080u);
 #else
-        return decodeQ6Word(raw_nibble_masked, (qh_word >> (byte_idx * 8)) & 0xFFu);
+        return decodeQ6Word(raw_nibble_masked, qh_byte & 0xFFu);
 #endif
     }
 
@@ -240,13 +240,15 @@ namespace llaminar2::rocm::prefill_fast_q6k
             const bool nFull = (colBase + BN <= nCols);
 
             // In-flight prefetch regs (unconditionally written in both arms -> ZERO loop-carried PHIs, ZERO vmcnt(0) in issue()!):
-            //   t < 128 (A): v0, v1 = 32B Q8, sc_raw = FP32 scale bits.
-            //   t >= 128 (W): v0 = {ql0..3}, v1 = {qh_lo, qh_hi, ws_u16, 0}, sc_raw = wm_u16 (L1-hot across 8-blk superblock).
+            //   tf < 128 (A): v0, v1 = 32B Q8, sc_raw = FP32 scale bits.
+            //   tf >= 128 (W): v0 = {ql0..3}, v1 = {qh_lo, qh_hi, ws_u16, wm_u16}.
+            // XORing threadIdx.x with (blockIdx.x & 1) << 7 balances Q6_K stage(W) 50/50 across SIMDs 0..1 and 2..3!
+            const int aw_flip = (__builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x)) & 1) << 7;
             uint4 v0{}, v1{};
             std::uint32_t sc_raw = 0u;
 
             auto issue = [&](unsigned blkBase) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 const bool kFull = (blkBase + 1u < kEnd);
                 if (t < 128)
                 {
@@ -279,7 +281,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     if ((kFull && nFull) || (gb < kEnd && gn < nCols))
                     {
                         const std::uint32_t wb = gb * nCols + gn;
-                        const std::uint32_t woff = wb * 24u;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
                         const std::uint32_t m_idx = q6_coded
                             ? (((gb + q6_phase) >> 3u) * nCols + gn)
                             : wb;
@@ -300,7 +302,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
             };
 
             auto stage = [&](int buf) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 auto *sB32 = reinterpret_cast<std::int32_t (*)[16][68]>(q6.sB);
                 auto *sAsF = reinterpret_cast<float (*)[2][80]>(q6.sAs);
                 auto *sBsLoF = reinterpret_cast<float (*)[2][64]>(q6.sBsLo);
@@ -333,14 +335,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     for (int g = 0; g < 4; ++g)
                     {
                         const std::uint32_t raw = raws[g];
-                        sB32[buf][kg + g][idx64] = decodeQ6WordFromPacked(raw & 0x0F0F0F0Fu, qh_lo, g);
-                        sB32[buf][kg + g + 4][idx64] = decodeQ6WordFromPacked((raw >> 4u) & 0x0F0F0F0Fu, qh_hi, g);
+                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
+                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
+                        sB32[buf][kg + g][idx64] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
+                        sB32[buf][kg + g + 4][idx64] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
                     }
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
-                    sBsLoF[buf][bp][idx64] = base * static_cast<float>(native_quantised_q6_scale::low(c16));
-                    sBsHiF[buf][bp][idx64] = base * static_cast<float>(native_quantised_q6_scale::high(c16));
+                    sBsLoF[buf][bp][idx64] = base * static_cast<float>(static_cast<std::int8_t>(c16 & 0xFFu));
+                    sBsHiF[buf][bp][idx64] = base * static_cast<float>(static_cast<std::int8_t>(c16 >> 8u));
                 }
             };
 
@@ -363,7 +367,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     const int4 (*sAsel)[17] = (s == 0) ? q6.sA[cur].b0 : q6.sA[cur].b1;
 #if defined(__GFX9__)
                     // Full 4x4 outer product (16 v_dot4 per 2 ds_read_b128) with continuous g=0..7
-                    // software-pipelined LDS prefetch and direct half-block FMA (drops lo_f[4][4] -> -16 VGPRs!).
+                    // software-pipelined LDS prefetch and direct half-block FMA (0B spills!).
                     int4 av_cur = sAsel[0][mr4];
                     int4 bv_cur = q6.sB[cur][s * 8 + 0][nc4];
                     float4 as4{}, bs_lo4{}, bs_hi4{};
@@ -598,10 +602,11 @@ namespace llaminar2::rocm::prefill_fast_q6k
             const bool mFull = (rowBase + static_cast<unsigned>(BM) <= uM);
             const bool nFull = (colBase + static_cast<unsigned>(BN) <= nCols);
 
+            const int aw_flip = (__builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x)) & 1) << 7;
             uint4 v0{}, v1{};
             std::uint32_t sc = 0u;
             auto issue = [&](int blkBase) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 const bool kFull = (blkBase + 1 < b1);
                 if (t < 64)
                 {
@@ -634,7 +639,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     if ((kFull && nFull) || (gb < b1 && gn < nCols))
                     {
                         const std::uint32_t wb = static_cast<std::uint32_t>(gb) * nCols + gn;
-                        const std::uint32_t woff = wb * 24u;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
                         const std::uint32_t m_idx = q6_coded
                             ? (((static_cast<std::uint32_t>(gb) + q6_phase) >> 3u) * nCols + gn)
                             : wb;
@@ -654,7 +659,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                 }
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 if (t < 64)
                 {
                     const int bp_st = t & 1;
@@ -683,14 +688,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     for (int g = 0; g < 4; ++g)
                     {
                         const std::uint32_t raw = raws[g];
-                        sB32[g][idx64] = decodeQ6WordFromPacked(raw & 0x0F0F0F0Fu, qh_lo, g);
-                        sB32[g + 4][idx64] = decodeQ6WordFromPacked((raw >> 4u) & 0x0F0F0F0Fu, qh_hi, g);
+                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
+                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
+                        sB32[g][idx64] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
+                        sB32[g + 4][idx64] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
                     }
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
-                    q6.sBsLo[buf][bp_st][idx64] = base * static_cast<float>(native_quantised_q6_scale::low(c16));
-                    q6.sBsHi[buf][bp_st][idx64] = base * static_cast<float>(native_quantised_q6_scale::high(c16));
+                    q6.sBsLo[buf][bp_st][idx64] = base * static_cast<float>(static_cast<std::int8_t>(c16 & 0xFFu));
+                    q6.sBsHi[buf][bp_st][idx64] = base * static_cast<float>(static_cast<std::int8_t>(c16 >> 8u));
                 }
             };
 
@@ -884,10 +891,11 @@ namespace llaminar2::rocm::prefill_fast_q6k
             const bool mFull = (m0 + BM <= M);
             const bool nFull = (n0 + BN <= N);
 
+            const int aw_flip = (__builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x)) & 1) << 7;
             uint4 v0{}, v1{};
             std::uint32_t sc = 0u;
             auto issue = [&](int blkBase) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 const bool kFull = (blkBase + 3 < b1);
                 if (t < 128)
                 {
@@ -920,7 +928,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     if ((kFull && nFull) || (gb < b1 && gn < N))
                     {
                         const std::uint32_t wb = static_cast<std::uint32_t>(gb) * uN + static_cast<std::uint32_t>(gn);
-                        const std::uint32_t woff = wb * 24u;
+                        const std::uint32_t woff = (wb << 4u) + (wb << 3u);
                         const std::uint32_t m_idx = q6_coded
                             ? (((static_cast<std::uint32_t>(gb) + q6_phase) >> 3u) * uN + static_cast<std::uint32_t>(gn))
                             : wb;
@@ -940,7 +948,7 @@ namespace llaminar2::rocm::prefill_fast_q6k
                 }
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
-                const int t = freshTid();
+                const int t = freshTid() ^ aw_flip;
                 if (t < 128)
                 {
                     const int bp = t & 3;
@@ -969,14 +977,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     for (int g = 0; g < 4; ++g)
                     {
                         const std::uint32_t raw = raws[g];
-                        sB32[g][idx32] = decodeQ6WordFromPacked(raw & 0x0F0F0F0Fu, qh_lo, g);
-                        sB32[g + 4][idx32] = decodeQ6WordFromPacked((raw >> 4u) & 0x0F0F0F0Fu, qh_hi, g);
+                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
+                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
+                        sB32[g][idx32] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
+                        sB32[g + 4][idx32] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
                     }
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
-                    q6.sBsLo[buf][bp][idx32] = base * static_cast<float>(native_quantised_q6_scale::low(c16));
-                    q6.sBsHi[buf][bp][idx32] = base * static_cast<float>(native_quantised_q6_scale::high(c16));
+                    q6.sBsLo[buf][bp][idx32] = base * static_cast<float>(static_cast<std::int8_t>(c16 & 0xFFu));
+                    q6.sBsHi[buf][bp][idx32] = base * static_cast<float>(static_cast<std::int8_t>(c16 >> 8u));
                 }
             };
 

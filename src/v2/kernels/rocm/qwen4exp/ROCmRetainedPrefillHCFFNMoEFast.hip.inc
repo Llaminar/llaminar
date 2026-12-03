@@ -307,7 +307,7 @@
         }
     }
 
-    template <int CB, bool UniformLayout = true, bool CachedSB = false>
+    template <int CB, bool UniformLayout = true, bool CachedSB = false, bool Iq3GridInLDS = false>
     __device__ __forceinline__ void unpackFastWeightBlock(
         const FastWeightBlock<CB> &raw,
         int32_t w[8],
@@ -453,7 +453,7 @@
                 ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
             {
                 const std::uint32_t bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
-                const std::uint32_t shift = (bshift + lin * 6u) & 7u;
+                const std::uint32_t shift = (bshift + ((lin << 2u) + (lin << 1u))) & 7u;
                 const std::uint32_t ls = (raw.sc_mn >> shift) & 63u;
                 std::uint32_t sb_word = cached_sb_word;
                 if constexpr (!CachedSB)
@@ -552,11 +552,26 @@
             parity ^= parity >> 1u;
             const std::uint32_t signs32 = low | ((parity & 0x01010101u) << 7u);
             #pragma unroll
-            for (int g = 0; g < 8; ++g)
+            for (int g = 0; g < 4; ++g)
             {
-                const std::uint32_t word = (g < 4) ? idx_lo : idx_hi;
-                const std::uint32_t idx = (word >> ((g & 3) * 8)) & 0xFFu;
-                const std::uint32_t grid4 = loadSAddrU32(iq3xxs_grid, idx * 4u);
+                const std::uint32_t idx = (idx_lo >> (g * 8)) & 0xFFu;
+                const std::uint32_t grid4 = Iq3GridInLDS
+                    ? iq3xxs_grid[idx]
+                    : loadSAddrU32(iq3xxs_grid, idx * 4u);
+                const std::uint32_t nibble = (signs32 >> (g * 4)) & 0xFu;
+                w[g] = static_cast<int32_t>(fastIQApplySigns4(grid4, nibble));
+            }
+#if defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (Iq3GridInLDS)
+                __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]));
+#endif
+            #pragma unroll
+            for (int g = 4; g < 8; ++g)
+            {
+                const std::uint32_t idx = (idx_hi >> ((g - 4) * 8)) & 0xFFu;
+                const std::uint32_t grid4 = Iq3GridInLDS
+                    ? iq3xxs_grid[idx]
+                    : loadSAddrU32(iq3xxs_grid, idx * 4u);
                 const std::uint32_t nibble = (signs32 >> (g * 4)) & 0xFu;
                 w[g] = static_cast<int32_t>(fastIQApplySigns4(grid4, nibble));
             }
@@ -647,7 +662,7 @@
                 // 12-bit Q4_K/Q5_K superblock codes are always 4-bit aligned (code_bit_shift in {0, 4}),
                 // so a single 2-byte L1-cached saddr load covers all 12 bits with zero 64-bit math or branches.
                 const std::uint32_t bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
-                const std::uint32_t byte_off = (lin * 3u + (bshift >> 2u)) >> 1u;
+                const std::uint32_t byte_off = (((lin << 1u) + lin) + (bshift >> 2u)) >> 1u;
                 raw.sc_mn = MetaNT
                     ? static_cast<std::uint32_t>(loadSAddrU16UnalignedNT(scales, byte_off))
                     : static_cast<std::uint32_t>(loadSAddrU16Unaligned(scales, byte_off));
@@ -754,7 +769,7 @@
                 ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
             {
                 const std::uint32_t bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
-                const std::uint32_t byte_off = (bshift + lin * 6u) >> 3u;
+                const std::uint32_t byte_off = (bshift + ((lin << 2u) + (lin << 1u))) >> 3u;
                 raw.sc_mn = MetaNT
                     ? static_cast<std::uint32_t>(loadSAddrU16UnalignedNT(scales, byte_off))
                     : static_cast<std::uint32_t>(loadSAddrU16Unaligned(scales, byte_off));
@@ -926,8 +941,15 @@
         constexpr bool kUseTwoLoopDualGU = false;
 #endif
         if (num_tiles <= 0) return kFusedHalfWave;
-        const std::uint32_t *iq3xxs_grid = (GateUpCB == 12) ? readfirstlanePtr(inv.iq_tables.iq3xxs) : nullptr;
         const std::uint64_t *iq2s_grid = (GateUpCB == 13) ? readfirstlanePtr(inv.iq_tables.iq2s) : nullptr;
+        if constexpr (GateUpCB == 12)
+        {
+            // Stage 1,024 B iq3xxs_grid ONCE cooperatively into LDS (overlays unused second half of sMeta):
+            // eliminates 16 L1-TEX random gather loads per K-block and completely decouples LUT reads from vmcnt!
+            const int gt = freshTid();
+            smem.moe.sym.sIq3Grid[gt] = loadSAddrU32(readfirstlanePtr(inv.iq_tables.iq3xxs), static_cast<std::uint32_t>(gt) * 4u);
+            __syncthreads();
+        }
         const int N = __builtin_amdgcn_readfirstlane(inv.routed_intermediate);
         const int K = __builtin_amdgcn_readfirstlane(inv.hidden);
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
@@ -982,7 +1004,20 @@
                     reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
                 const int rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
                 if (lane < rows)
-                    smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
+                {
+                    const std::uint32_t orig_slot = static_cast<std::uint32_t>(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane]);
+                    std::uint32_t tk = static_cast<std::uint32_t>(top_k);
+                    if (__builtin_expect(tk == 10u, 1))
+                        smem.moe.sIdx[wave][lane] = static_cast<int>(orig_slot / 10u);
+                    else
+                    {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        __asm__("" : "+s"(tk));
+#endif
+                        smem.moe.sIdx[wave][lane] = static_cast<int>(orig_slot / tk);
+                    }
+                }
                 __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
                 const DeviceNativeQuantisedMatrixDesc gdesc = bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid];
@@ -1077,13 +1112,19 @@
                             {
                                 smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
                                 smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
-                                smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb0][r0i] = sc0;
+                                else
+                                    smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
                             }
                             if (v1)
                             {
                                 smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
                                 smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
-                                smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb1][r1i] = sc1;
+                                else
+                                    smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
                             }
                         }
                         __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1098,12 +1139,14 @@
                             const std::uint32_t next_b = static_cast<std::uint32_t>(has_next_b ? (b + 1) : b);
                             if constexpr (GateUpCB == 12 || GateUpCB == 13)
                             {
-                                // Separate Gate and Up decode/dot over shared LDS sA with 2-row interleaved v_dot4 + FMA:
-                                // eliminates simultaneous wg[8]+wu[8]+grid VGPR pressure while doubling ds_read_b128 overlap!
+                                // Separate Gate and Up decode/dot over shared LDS sA (with LDS-cached sIq3Grid for IQ3_XXS):
+                                // eliminates simultaneous wg[8]+wu[8] VGPR spills while keeping 2-row interleaved v_dot4!
                                 {
                                     int32_t wg[8];
                                     float g_sc = 0.0f, g_mn = 0.0f;
-                                    unpackFastWeightBlock<GateUpCB, true, true>(gcur, wg, g_sc, g_mn, wgm, wg_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, g_sb_word, iq3xxs_grid, iq2s_grid);
+                                    unpackFastWeightBlock<GateUpCB, true, true, (GateUpCB == 12)>(
+                                        gcur, wg, g_sc, g_mn, wgm, wg_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, g_sb_word,
+                                        smem.moe.sym.sIq3Grid, iq2s_grid);
                                     fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wgp, wgs, wgm, wg_lay, lin, next_b, uN, gcur);
                                     if (g_coded && (kb + 1 < kb_len) && (static_cast<std::uint32_t>(kb + 1) == g_sb_split))
                                         g_sb_word = loadFastSuperblockWord<GateUpCB, false>(wgm, (g_sb0 + 1u) * uN + static_cast<std::uint32_t>(ch * 64 + (freshTid() & 63)));
@@ -1121,12 +1164,12 @@
                                             d1 = rocm_integer_contract::signedDot4(a10.z, wg[2], d1);
                                             d0 = rocm_integer_contract::signedDot4(a00.w, wg[3], d0);
                                             d1 = rocm_integer_contract::signedDot4(a10.w, wg[3], d1);
-                                            const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                            const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
-                                            const float2 m0 = smem.moe.sMeta[wave][kb][r0];
-                                            const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                             if constexpr (kFastIsDualSym<GateUpCB>)
                                             {
+                                                const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                                const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                                const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                                const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                                 int32_t h0 = rocm_integer_contract::signedDot4(a01.x, wg[4], 0);
                                                 int32_t h1 = rocm_integer_contract::signedDot4(a11.x, wg[4], 0);
                                                 h0 = rocm_integer_contract::signedDot4(a01.y, wg[5], h0);
@@ -1142,16 +1185,20 @@
                                             }
                                             else
                                             {
+                                                const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
                                                 d0 = rocm_integer_contract::signedDot4(a01.x, wg[4], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.x, wg[4], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.y, wg[5], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.y, wg[5], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.z, wg[6], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.z, wg[6], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.w, wg[7], d0);
+                                                const float ms0 = (GateUpCB == 12) ? smem.moe.sym.sScale[wave][kb][r0] : smem.moe.sMeta[wave][kb][r0].x;
+                                                accG[r0] = fmaf(ms0 * g_sc, static_cast<float>(d0), accG[r0]);
+                                                const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                                d1 = rocm_integer_contract::signedDot4(a11.x, wg[4], d1);
+                                                d1 = rocm_integer_contract::signedDot4(a11.y, wg[5], d1);
+                                                d1 = rocm_integer_contract::signedDot4(a11.z, wg[6], d1);
                                                 d1 = rocm_integer_contract::signedDot4(a11.w, wg[7], d1);
-                                                accG[r0] = fmaf(m0.x * g_sc, static_cast<float>(d0), accG[r0]);
-                                                accG[r0 + 1] = fmaf(m1.x * g_sc, static_cast<float>(d1), accG[r0 + 1]);
+                                                const float ms1 = (GateUpCB == 12) ? smem.moe.sym.sScale[wave][kb][r0 + 1] : smem.moe.sMeta[wave][kb][r0 + 1].x;
+                                                accG[r0 + 1] = fmaf(ms1 * g_sc, static_cast<float>(d1), accG[r0 + 1]);
                                             }
                                         }
                                     });
@@ -1159,7 +1206,9 @@
                                 {
                                     int32_t wu[8];
                                     float u_sc = 0.0f, u_mn = 0.0f;
-                                    unpackFastWeightBlock<GateUpCB, true, true>(ucur, wu, u_sc, u_mn, wum, wu_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, u_sb_word, iq3xxs_grid, iq2s_grid);
+                                    unpackFastWeightBlock<GateUpCB, true, true, (GateUpCB == 12)>(
+                                        ucur, wu, u_sc, u_mn, wum, wu_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, u_sb_word,
+                                        smem.moe.sym.sIq3Grid, iq2s_grid);
                                     fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wup, wus, wum, wu_lay, lin, next_b, uN, ucur);
                                     if (u_coded && (kb + 1 < kb_len) && (static_cast<std::uint32_t>(kb + 1) == u_sb_split))
                                         u_sb_word = loadFastSuperblockWord<GateUpCB, false>(wum, (u_sb0 + 1u) * uN + static_cast<std::uint32_t>(ch * 64 + (freshTid() & 63)));
@@ -1177,12 +1226,12 @@
                                             d1 = rocm_integer_contract::signedDot4(a10.z, wu[2], d1);
                                             d0 = rocm_integer_contract::signedDot4(a00.w, wu[3], d0);
                                             d1 = rocm_integer_contract::signedDot4(a10.w, wu[3], d1);
-                                            const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                            const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
-                                            const float2 m0 = smem.moe.sMeta[wave][kb][r0];
-                                            const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                             if constexpr (kFastIsDualSym<GateUpCB>)
                                             {
+                                                const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                                const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                                const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                                const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                                 int32_t h0 = rocm_integer_contract::signedDot4(a01.x, wu[4], 0);
                                                 int32_t h1 = rocm_integer_contract::signedDot4(a11.x, wu[4], 0);
                                                 h0 = rocm_integer_contract::signedDot4(a01.y, wu[5], h0);
@@ -1198,16 +1247,20 @@
                                             }
                                             else
                                             {
+                                                const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
                                                 d0 = rocm_integer_contract::signedDot4(a01.x, wu[4], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.x, wu[4], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.y, wu[5], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.y, wu[5], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.z, wu[6], d0);
-                                                d1 = rocm_integer_contract::signedDot4(a11.z, wu[6], d1);
                                                 d0 = rocm_integer_contract::signedDot4(a01.w, wu[7], d0);
+                                                const float ms0 = (GateUpCB == 12) ? smem.moe.sym.sScale[wave][kb][r0] : smem.moe.sMeta[wave][kb][r0].x;
+                                                accU[r0] = fmaf(ms0 * u_sc, static_cast<float>(d0), accU[r0]);
+                                                const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                                d1 = rocm_integer_contract::signedDot4(a11.x, wu[4], d1);
+                                                d1 = rocm_integer_contract::signedDot4(a11.y, wu[5], d1);
+                                                d1 = rocm_integer_contract::signedDot4(a11.z, wu[6], d1);
                                                 d1 = rocm_integer_contract::signedDot4(a11.w, wu[7], d1);
-                                                accU[r0] = fmaf(m0.x * u_sc, static_cast<float>(d0), accU[r0]);
-                                                accU[r0 + 1] = fmaf(m1.x * u_sc, static_cast<float>(d1), accU[r0 + 1]);
+                                                const float ms1 = (GateUpCB == 12) ? smem.moe.sym.sScale[wave][kb][r0 + 1] : smem.moe.sMeta[wave][kb][r0 + 1].x;
+                                                accU[r0 + 1] = fmaf(ms1 * u_sc, static_cast<float>(d1), accU[r0 + 1]);
                                             }
                                         }
                                     });
@@ -1217,8 +1270,12 @@
                             {
                                 int32_t wg[8], wu[8];
                                 float g_sc = 0.0f, g_mn = 0.0f, u_sc = 0.0f, u_mn = 0.0f;
-                                unpackFastWeightBlock<GateUpCB, true, true>(gcur, wg, g_sc, g_mn, wgm, wg_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, g_sb_word, iq3xxs_grid);
-                                unpackFastWeightBlock<GateUpCB, true, true>(ucur, wu, u_sc, u_mn, wum, wu_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, u_sb_word, iq3xxs_grid);
+                                unpackFastWeightBlock<GateUpCB, true, true, (GateUpCB == 12)>(
+                                    gcur, wg, g_sc, g_mn, wgm, wg_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, g_sb_word,
+                                    smem.moe.sym.sIq3Grid);
+                                unpackFastWeightBlock<GateUpCB, true, true, (GateUpCB == 12)>(
+                                    ucur, wu, u_sc, u_mn, wum, wu_lay, cur_lin, static_cast<std::uint32_t>(b), uN, true, u_sb_word,
+                                    smem.moe.sym.sIq3Grid);
                                 fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wgp, wgs, wgm, wg_lay, lin, next_b, uN, gcur);
                                 fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wup, wus, wum, wu_lay, lin, next_b, uN, ucur);
                                 if (g_coded && (kb + 1 < kb_len) && (static_cast<std::uint32_t>(kb + 1) == g_sb_split))
@@ -1231,7 +1288,9 @@
                                     {
                                         const int4 a0 = smem.moe.sA[wave][kb].a[r][0];
                                         const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
-                                        const float2 mt = smem.moe.sMeta[wave][kb][r];
+                                        const float2 mt = (GateUpCB == 12)
+                                            ? make_float2(smem.moe.sym.sScale[wave][kb][r], 0.0f)
+                                            : smem.moe.sMeta[wave][kb][r];
                                         int32_t dg = rocm_integer_contract::signedDot4(a0.x, wg[0], 0);
                                         int32_t du = rocm_integer_contract::signedDot4(a0.x, wu[0], 0);
                                         dg = rocm_integer_contract::signedDot4(a0.y, wg[1], dg);
@@ -1428,13 +1487,19 @@
                             {
                                 smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
                                 smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
-                                smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb0][r0i] = sc0;
+                                else
+                                    smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
                             }
                             if (v1)
                             {
                                 smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
                                 smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
-                                smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb1][r1i] = sc1;
+                                else
+                                    smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
                             }
                         }
                         __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1449,9 +1514,11 @@
                             const uint16_t *ws_k = up_k ? u_ws : g_ws;
                             const uint16_t *wm_k = up_k ? u_wm : g_wm;
                             const std::uint8_t lay_k = up_k ? u_lay : g_lay;
-                            unpackFastWeightBlock<GateUpCB, false>(wcur, w, wf_sc, wf_mn, wm_k, lay_k, lin, static_cast<std::uint32_t>(b), uN, tail_same_phase, tail_sb_word, iq3xxs_grid, iq2s_grid);
+                            unpackFastWeightBlock<GateUpCB, false, false, (GateUpCB == 12)>(
+                                wcur, w, wf_sc, wf_mn, wm_k, lay_k, lin, static_cast<std::uint32_t>(b), uN, tail_same_phase, tail_sb_word,
+                                smem.moe.sym.sIq3Grid, iq2s_grid);
 #if defined(__HIP_DEVICE_COMPILE__)
-                            if constexpr (GateUpCB == 12 || GateUpCB == 13)
+                            if constexpr (GateUpCB == 13)
                                 __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]),
                                                       "+v"(w[4]), "+v"(w[5]), "+v"(w[6]), "+v"(w[7]));
 #endif
@@ -1474,10 +1541,14 @@
                                 {
                                     const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
                                     const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const float2 m0 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0];
                                     const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
                                     const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
-                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    const float2 m1 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0 + 1], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0 + 1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
@@ -1614,7 +1685,20 @@
                     reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[14])[eid]);
                 rows = __builtin_amdgcn_readfirstlane(min(kMoETM, cnt - frow));
                 if (lane < rows)
-                    smem.moe.sIdx[wave][lane] = reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane] / top_k;
+                {
+                    const std::uint32_t orig_slot = static_cast<std::uint32_t>(
+                        reinterpret_cast<const std::int32_t *>(sb_const + inv.scratch_off[17])[off + frow + lane]);
+                    std::uint32_t tk = static_cast<std::uint32_t>(top_k);
+                    if (__builtin_expect(tk == 10u, 1))
+                        smem.moe.sIdx[wave][lane] = static_cast<int>(orig_slot / 10u);
+                    else
+                    {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        __asm__("" : "+s"(tk));
+#endif
+                        smem.moe.sIdx[wave][lane] = static_cast<int>(orig_slot / tk);
+                    }
+                }
             }
 #if defined(__GFX9__)
             __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1747,13 +1831,19 @@
                             {
                                 smem.moe.sA[wave][kb0].a[r0i][0] = p0_0;
                                 smem.moe.sA[wave][kb0].a[r0i][1] = p1_0;
-                                smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb0][r0i] = sc0;
+                                else
+                                    smem.moe.sMeta[wave][kb0][r0i] = make_float2(sc0, static_cast<float>(sm0));
                             }
                             if (v1)
                             {
                                 smem.moe.sA[wave][kb1].a[r1i][0] = p0_1;
                                 smem.moe.sA[wave][kb1].a[r1i][1] = p1_1;
-                                smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb1][r1i] = sc1;
+                                else
+                                    smem.moe.sMeta[wave][kb1][r1i] = make_float2(sc1, static_cast<float>(sm1));
                             }
                         }
                         __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -1765,12 +1855,9 @@
                             int32_t w[8];
                             float wf_sc = 0.0f, wf_mn = 0.0f;
                             const std::uint32_t safe_lin = owns ? lin : (static_cast<std::uint32_t>(b) * uN);
-                            unpackFastWeightBlock<GateUpCB, false>(wcur, w, wf_sc, wf_mn, wm, w_lay, safe_lin, static_cast<std::uint32_t>(b), uN, hw_same_phase, hw_sb_word, iq3xxs_grid, iq2s_grid);
-#if defined(__HIP_DEVICE_COMPILE__)
-                            if constexpr (GateUpCB == 12 || GateUpCB == 13)
-                                __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]),
-                                                      "+v"(w[4]), "+v"(w[5]), "+v"(w[6]), "+v"(w[7]));
-#endif
+                            unpackFastWeightBlock<GateUpCB, false, false, (GateUpCB == 12)>(
+                                wcur, w, wf_sc, wf_mn, wm, w_lay, safe_lin, static_cast<std::uint32_t>(b), uN, hw_same_phase, hw_sb_word,
+                                smem.moe.sym.sIq3Grid, iq2s_grid);
                             lin += uN;
                             if constexpr (kFusedHalfWave)
                             {
@@ -1795,10 +1882,14 @@
                                 {
                                     const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
                                     const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const float2 m0 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0];
                                     const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
                                     const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
-                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    const float2 m1 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0 + 1], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0 + 1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
@@ -1874,7 +1965,10 @@
                                 const std::int32_t sm = msm[alin];
                                 smem.moe.sA[wave][kb][r][0] = a0;
                                 smem.moe.sA[wave][kb][r][1] = a1;
-                                smem.moe.sMeta[wave][kb][r] = make_float2(sc, static_cast<float>(sm));
+                                if constexpr (GateUpCB == 12)
+                                    smem.moe.sym.sScale[wave][kb][r] = sc;
+                                else
+                                    smem.moe.sMeta[wave][kb][r] = make_float2(sc, static_cast<float>(sm));
                             }
                         }
                         __syncwarp();
@@ -1886,7 +1980,9 @@
                             int32_t w[8];
                             float wf_sc = 0.0f, wf_mn = 0.0f;
                             const std::uint32_t safe_lin = owns ? static_cast<std::uint32_t>(lin) : (static_cast<std::uint32_t>(b) * uN);
-                            unpackFastWeightBlock<GateUpCB, false>(wcur, w, wf_sc, wf_mn, wm, w_lay, safe_lin, static_cast<std::uint32_t>(b), uN, false, 0u, iq3xxs_grid, iq2s_grid);
+                            unpackFastWeightBlock<GateUpCB, false, false, (GateUpCB == 12)>(
+                                wcur, w, wf_sc, wf_mn, wm, w_lay, safe_lin, static_cast<std::uint32_t>(b), uN, false, 0u,
+                                smem.moe.sym.sIq3Grid, iq2s_grid);
                             lin += N;
                             if (owns && b + 1 < bpr)
                                 fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, w_lay, static_cast<std::size_t>(lin), static_cast<std::uint32_t>(b + 1), static_cast<std::uint32_t>(col), uN, wcur);
@@ -1897,10 +1993,14 @@
                                 {
                                     const int4 a00 = smem.moe.sA[wave][kb][r0][0];
                                     const int4 a01 = smem.moe.sA[wave][kb][r0][1];
-                                    const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                    const float2 m0 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0];
                                     const int4 a10 = smem.moe.sA[wave][kb][r0 + 1][0];
                                     const int4 a11 = smem.moe.sA[wave][kb][r0 + 1][1];
-                                    const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
+                                    const float2 m1 = (GateUpCB == 12)
+                                        ? make_float2(smem.moe.sym.sScale[wave][kb][r0 + 1], 0.0f)
+                                        : smem.moe.sMeta[wave][kb][r0 + 1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0);
