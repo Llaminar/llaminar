@@ -820,8 +820,17 @@ if(HAVE_ROCM)
         kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip

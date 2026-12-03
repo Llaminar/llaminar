@@ -331,6 +331,38 @@ __device__ __forceinline__ T globalWeight(const void* pointer)
     return value;
 }
 
+/** @brief Single-instruction unaligned AS1 32-bit load (avoids 3-byte code-plane scalarization). */
+__device__ __forceinline__ std::uint32_t globalWeightUnalignedU32(const void* pointer)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u32_u = std::uint32_t __attribute__((aligned(1)));
+    return *reinterpret_cast<const u32_u __attribute__((address_space(1)))*>(
+        reinterpret_cast<std::uintptr_t>(pointer));
+#else
+    std::uint32_t value = 0u;
+    std::memcpy(&value, pointer, sizeof(value));
+    return value;
+#endif
+}
+
+/**
+ * @brief Branchless 0-ULP FP16-rounded Q4_K/Q5_K superblock decode directly to FP32.
+ *
+ * Matches `__half2float(decodeSuperblockMetadata<5|7>(code, sb_word).{primary,secondary})`
+ * bit-for-bit for all finite/infinite scales (including `-0.0h -> +0.0f` via `__fadd_rn(..., 0.0f)`)
+ * in 8 branchless VALU instructions without LLVM's NaN EXEC-mask diamond (0 extra VGPRs).
+ */
+__device__ __forceinline__ void decodeCodedQ4K5KToFloat(
+    std::uint32_t code12, std::uint32_t sb_word, float& sc_f, float& mn_f)
+{
+    const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sb_word & 0xFFFFu)));
+    const float dmin = __half2float(__ushort_as_half(static_cast<std::uint16_t>(sb_word >> 16)));
+    const float raw_sc = d * static_cast<float>(code12 & 63u);
+    const float raw_mn = (-dmin) * static_cast<float>((code12 >> 6) & 63u);
+    sc_f = __fadd_rn(__half2float(__float2half_rn(raw_sc)), 0.0f);
+    mn_f = __fadd_rn(__half2float(__float2half_rn(raw_mn)), 0.0f);
+}
+
 /** @brief Single-RMW weighted scalar resident grid barrier across arbitrary gridDim.x <= 65536. */
 struct FastWeightedGridBarrier {
     static constexpr unsigned kStride = 65536u;
@@ -2861,7 +2893,7 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             const std::size_t ek = e0 + std::size_t(k) * F;
             if (coded) {
                 const std::size_t bit = std::size_t(bit_shift) + ek * 12u;
-                return globalWeight<std::uint32_t>(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
+                return globalWeightUnalignedU32(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
             }
             const std::uint32_t sv = globalWeight<std::uint16_t>(sc + ek);
             const std::uint32_t mv = globalWeight<std::uint16_t>(mn + ek);
@@ -2892,20 +2924,19 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
             d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
             d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
-            std::uint16_t sv, mv;
+            float sc_f, mn_f;
             if (coded) {
                 const unsigned bit_off = (bit_shift + (static_cast<unsigned>((e0 + std::size_t(k) * F) & 1u) << 2u)) & 7u;
+                const std::uint32_t code12 = (cword >> bit_off) & 0xFFFu;
                 const std::uint32_t sb_w = (((b0 + k + sb_phase) >> 3) == sb_idx0) ? sb_w0 : sb_w1;
-                const auto dec = native_quantised_superblock::decodeSuperblockMetadata<5u>((cword >> bit_off) & 0xFFFu, sb_w);
-                sv = dec.primary;
-                mv = dec.secondary;
+                decodeCodedQ4K5KToFloat(code12, sb_w, sc_f, mn_f);
             } else {
-                sv = static_cast<std::uint16_t>(cword);
-                mv = static_cast<std::uint16_t>(cword >> 16u);
+                sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(cword)));
+                mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(cword >> 16u)));
             }
             acc = rocm_native_quantised_commit_corrected_single_scale_block(
-                acc, d, __half2float(__ushort_as_half(sv)), static_cast<std::int32_t>(act_meta.y),
-                __half2float(__ushort_as_half(mv)), __builtin_bit_cast(float, act_meta.x));
+                acc, d, sc_f, static_cast<std::int32_t>(act_meta.y),
+                mn_f, __builtin_bit_cast(float, act_meta.x));
         };
         q4_step(0u, w0, c0);
         w0 = globalWeight<int4>(pay + (e0 + 3u * F) * 16u);
@@ -3679,12 +3710,12 @@ __device__ __forceinline__ void fastDownPhase(
                         const std::uint8_t mlay = waveUniform(lds_descs[r].metadata_layout);
                         if (waveUniform(nativeQuantisedLayoutRepresentation(mlay) ==
                                         NativeQuantisedMetadataRepresentation::SuperblockCoded)) {
-                            const std::size_t bit =
-                                std::size_t(waveUniform(nativeQuantisedLayoutCodeBitShift(mlay))) + idx * 12u;
-                            m_lo = globalWeight<std::uint32_t>(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
                             const std::size_t sb =
                                 std::size_t((b + waveUniform(nativeQuantisedLayoutPhase(mlay))) >> 3) * H + safe_col;
                             m_hi = globalWeight<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(mn) + sb);
+                            const std::size_t bit =
+                                std::size_t(waveUniform(nativeQuantisedLayoutCodeBitShift(mlay))) + idx * 12u;
+                            m_lo = globalWeightUnalignedU32(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
                             m_sh = static_cast<std::uint8_t>(bit & 7u);
                             m_coded = 1u;
                         } else {
@@ -3753,18 +3784,13 @@ __device__ __forceinline__ void fastDownPhase(
                         }
                         const float act_scale = __builtin_bit_cast(float, act_meta.x);
                         const std::int32_t act_sum = static_cast<std::int32_t>(act_meta.y);
-                        std::uint16_t s_bits, m_bits;
+                        float sc_f, mn_f;
                         if (m_coded != 0u) {
-                            const auto dec = native_quantised_superblock::decodeSuperblockMetadata<DownCB>(
-                                (m_lo >> m_sh) & 0xFFFu, m_hi);
-                            s_bits = dec.primary;
-                            m_bits = dec.secondary;
+                            decodeCodedQ4K5KToFloat((m_lo >> m_sh) & 0xFFFu, m_hi, sc_f, mn_f);
                         } else {
-                            s_bits = static_cast<std::uint16_t>(m_lo);
-                            m_bits = static_cast<std::uint16_t>(m_hi);
+                            sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_lo)));
+                            mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_hi)));
                         }
-                        const float sc_f = __half2float(__ushort_as_half(s_bits));
-                        const float mn_f = __half2float(__ushort_as_half(m_bits));
                         contrib = rocm_native_quantised_commit_corrected_single_scale_block(0.0f, d, sc_f, act_sum, mn_f, act_scale);
                     }
                 }

@@ -1,0 +1,686 @@
+    // =========================================================================
+    // Phase 7a: Routed SwiGLU + SingleQ8 + A_sum over ONLY exact total_active_tokens
+    // =========================================================================
+    __device__ __forceinline__ void phase7aRoutedSwiGLUQ8Sum(
+        const PrefillHCFFNInvocation &inv,
+        int total_active_tokens,
+        const float *__restrict__ gate_out,
+        const float *__restrict__ up_out,
+        int8_t *__restrict__ act_q8,
+        float *__restrict__ act_scales,
+        std::int32_t *__restrict__ act_sums)
+    {
+        if (total_active_tokens <= 0) return;
+        const int tid = freshTid();
+        const int Fr = inv.routed_intermediate;
+        const int bpr = Fr >> 5;
+        const int total_blocks = total_active_tokens * bpr;
+        const int sg = tid >> 5;
+        const int lane = tid & 31;
+        const int total_ctas = (total_blocks + 7) / 8;
+
+        for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
+        {
+            const int blk = c * 8 + sg;
+            if (blk >= total_blocks) continue;
+            const int tok = blk / bpr;
+            const int b = blk - tok * bpr;
+            const int col = b * 32 + lane;
+            const std::size_t off = static_cast<std::size_t>(tok) * Fr + col;
+            const float g = gate_out[off];
+            const float u = up_out[off];
+            const float val = (g / (1.0f + __expf(-g))) * u;
+            quantizeSubgroup32(val, act_q8, act_scales, act_sums, off, static_cast<std::size_t>(tok) * bpr + b);
+        }
+    }
+
+
+    // =========================================================================
+    // Phase 9: Deterministic 1-CTA-per-Row RouteFold (0..top_k-1) + SharedGateAdd
+    //   2-way prefetched non-temporal loads preserving exact 0..top_k-1 add order!
+    // =========================================================================
+    __device__ __forceinline__ void phase9FoldAndSharedGateAdd(
+        const PrefillHCFFNInvocation &inv,
+        PrefillHCFFNShared &smem,
+        int live_rows,
+        const uint8_t *__restrict__ local_mask,
+        const float *__restrict__ shared_gate_sc)
+    {
+        using f32x4 = float __attribute__((ext_vector_type(4)));
+        const int tid = freshTid();
+        const int H = inv.hidden;
+        const int vh = H >> 2;
+        const int top_k = inv.top_k;
+        const int total_rows = inv.row_capacity;
+        const f32x4 zero_v{0.0f, 0.0f, 0.0f, 0.0f};
+        const auto *rp4 = reinterpret_cast<const f32x4 *>(inv.route_partials);
+        const std::size_t vh_sz = static_cast<std::size_t>(vh);
+
+        // Fast Wave64 10-wide burst NT fold when every (row, k) slot is locally owned (all_local):
+        // 64 float4s = 256 floats/chunk -> zero wasted threads on H=2560 (10 chunks/row), 760 GB/s on MI50!
+        const auto *ctrl_p9 = reinterpret_cast<const std::int32_t *>(
+            static_cast<const std::uint8_t *>(inv.scratch) + inv.scratch_off[0]);
+        const bool all_local = (!local_mask) || (__builtin_amdgcn_readfirstlane(ctrl_p9[3]) == live_rows * top_k);
+        if (top_k == 10 && all_local && (vh & 63) == 0)
+        {
+            const int chunks_per_row = vh >> 6;
+            const int live_tasks = live_rows * chunks_per_row;
+            const int total_tasks = total_rows * chunks_per_row;
+            const int wave = tid >> 6;
+            const int lane = tid & 63;
+            auto *sh4_all = reinterpret_cast<f32x4 *>(inv.shared_output);
+            auto *rt4_all = inv.routed_out ? reinterpret_cast<f32x4 *>(inv.routed_out) : nullptr;
+            auto *cb4_all = reinterpret_cast<f32x4 *>(inv.combined_out);
+
+            #pragma unroll 1
+            for (int task = static_cast<int>(blockIdx.x) * 4 + wave; task < total_tasks; task += static_cast<int>(gridDim.x) * 4)
+            {
+                const int row = task / chunks_per_row;
+                const int ch = task - row * chunks_per_row;
+                const std::size_t i = static_cast<std::size_t>(ch * 64 + lane);
+                const std::size_t row_off4 = static_cast<std::size_t>(row) * vh_sz + i;
+                if (task >= live_tasks)
+                {
+                    if (rt4_all)
+                    {
+                        __builtin_nontemporal_store(zero_v, &sh4_all[row_off4]);
+                        __builtin_nontemporal_store(zero_v, &rt4_all[row_off4]);
+                    }
+                    __builtin_nontemporal_store(zero_v, &cb4_all[row_off4]);
+                    continue;
+                }
+                const float gate = 1.0f / (1.0f + __expf(-shared_gate_sc[row]));
+                const std::size_t sb = static_cast<std::size_t>(row) * 10u;
+                auto add4 = [](f32x4 a, f32x4 b) __attribute__((always_inline)) -> f32x4 {
+                    return f32x4{
+                        device_fp32_contract::add(a[0], b[0]),
+                        device_fp32_contract::add(a[1], b[1]),
+                        device_fp32_contract::add(a[2], b[2]),
+                        device_fp32_contract::add(a[3], b[3])};
+                };
+                f32x4 rsum;
+                f32x4 sv;
+                if (inv.route_partials_internal_fp16)
+                {
+                    // Unweighted FP16 route_partials (50% less HBM reads + wave-uniform SGPR rw0..rw9 + exact 0..9 FP32 fold!)
+                    const auto *rp_h4 = reinterpret_cast<const std::uint64_t *>(inv.route_partials);
+                    const float *rw_row = inv.routing_weights_out + sb;
+                    auto readfirstlaneF32 = [](float v) __attribute__((always_inline)) -> float {
+                        return __uint_as_float(static_cast<std::uint32_t>(
+                            __builtin_amdgcn_readfirstlane(static_cast<int>(__float_as_uint(v)))));
+                    };
+                    const float rw0 = readfirstlaneF32(rw_row[0]);
+                    const float rw1 = readfirstlaneF32(rw_row[1]);
+                    const float rw2 = readfirstlaneF32(rw_row[2]);
+                    const float rw3 = readfirstlaneF32(rw_row[3]);
+                    const float rw4 = readfirstlaneF32(rw_row[4]);
+                    const float rw5 = readfirstlaneF32(rw_row[5]);
+                    const float rw6 = readfirstlaneF32(rw_row[6]);
+                    const float rw7 = readfirstlaneF32(rw_row[7]);
+                    const float rw8 = readfirstlaneF32(rw_row[8]);
+                    const float rw9 = readfirstlaneF32(rw_row[9]);
+                    const std::uint64_t h0 = __builtin_nontemporal_load(&rp_h4[(sb + 0u) * vh_sz + i]);
+                    const std::uint64_t h1 = __builtin_nontemporal_load(&rp_h4[(sb + 1u) * vh_sz + i]);
+                    const std::uint64_t h2 = __builtin_nontemporal_load(&rp_h4[(sb + 2u) * vh_sz + i]);
+                    const std::uint64_t h3 = __builtin_nontemporal_load(&rp_h4[(sb + 3u) * vh_sz + i]);
+                    const std::uint64_t h4 = __builtin_nontemporal_load(&rp_h4[(sb + 4u) * vh_sz + i]);
+                    const std::uint64_t h5 = __builtin_nontemporal_load(&rp_h4[(sb + 5u) * vh_sz + i]);
+                    const std::uint64_t h6 = __builtin_nontemporal_load(&rp_h4[(sb + 6u) * vh_sz + i]);
+                    const std::uint64_t h7 = __builtin_nontemporal_load(&rp_h4[(sb + 7u) * vh_sz + i]);
+                    const std::uint64_t h8 = __builtin_nontemporal_load(&rp_h4[(sb + 8u) * vh_sz + i]);
+                    const std::uint64_t h9 = __builtin_nontemporal_load(&rp_h4[(sb + 9u) * vh_sz + i]);
+                    sv = __builtin_nontemporal_load(&sh4_all[row_off4]);
+                    auto unpackMul4 = [](std::uint64_t h, float w) __attribute__((always_inline)) -> f32x4 {
+                        const std::uint32_t lo_u = static_cast<std::uint32_t>(h);
+                        const std::uint32_t hi_u = static_cast<std::uint32_t>(h >> 32);
+                        __half2 hlo, hhi;
+                        std::memcpy(&hlo, &lo_u, sizeof(hlo));
+                        std::memcpy(&hhi, &hi_u, sizeof(hhi));
+                        const float2 flo = __half22float2(hlo);
+                        const float2 fhi = __half22float2(hhi);
+                        return f32x4{
+                            device_fp32_contract::multiply(flo.x, w),
+                            device_fp32_contract::multiply(flo.y, w),
+                            device_fp32_contract::multiply(fhi.x, w),
+                            device_fp32_contract::multiply(fhi.y, w)};
+                    };
+                    rsum = unpackMul4(h0, rw0);
+                    rsum = add4(rsum, unpackMul4(h1, rw1));
+                    rsum = add4(rsum, unpackMul4(h2, rw2));
+                    rsum = add4(rsum, unpackMul4(h3, rw3));
+                    rsum = add4(rsum, unpackMul4(h4, rw4));
+                    rsum = add4(rsum, unpackMul4(h5, rw5));
+                    rsum = add4(rsum, unpackMul4(h6, rw6));
+                    rsum = add4(rsum, unpackMul4(h7, rw7));
+                    rsum = add4(rsum, unpackMul4(h8, rw8));
+                    rsum = add4(rsum, unpackMul4(h9, rw9));
+                }
+                else if (live_rows > 128)
+                {
+                    // C1 (M=512): Burst-issue all 10 route_partials + shared_output NT loads before deterministic 0..9 add chain (0-ULP!).
+                    const f32x4 v0 = __builtin_nontemporal_load(&rp4[(sb + 0u) * vh_sz + i]);
+                    const f32x4 v1 = __builtin_nontemporal_load(&rp4[(sb + 1u) * vh_sz + i]);
+                    const f32x4 v2 = __builtin_nontemporal_load(&rp4[(sb + 2u) * vh_sz + i]);
+                    const f32x4 v3 = __builtin_nontemporal_load(&rp4[(sb + 3u) * vh_sz + i]);
+                    const f32x4 v4 = __builtin_nontemporal_load(&rp4[(sb + 4u) * vh_sz + i]);
+                    const f32x4 v5 = __builtin_nontemporal_load(&rp4[(sb + 5u) * vh_sz + i]);
+                    const f32x4 v6 = __builtin_nontemporal_load(&rp4[(sb + 6u) * vh_sz + i]);
+                    const f32x4 v7 = __builtin_nontemporal_load(&rp4[(sb + 7u) * vh_sz + i]);
+                    const f32x4 v8 = __builtin_nontemporal_load(&rp4[(sb + 8u) * vh_sz + i]);
+                    const f32x4 v9 = __builtin_nontemporal_load(&rp4[(sb + 9u) * vh_sz + i]);
+                    sv = __builtin_nontemporal_load(&sh4_all[row_off4]);
+                    rsum = add4(add4(add4(add4(add4(add4(add4(add4(add4(v0, v1), v2), v3), v4), v5), v6), v7), v8), v9);
+                }
+                else
+                {
+                    {
+                        const f32x4 v0 = __builtin_nontemporal_load(&rp4[(sb + 0u) * vh_sz + i]);
+                        const f32x4 v1 = __builtin_nontemporal_load(&rp4[(sb + 1u) * vh_sz + i]);
+                        const f32x4 v2 = __builtin_nontemporal_load(&rp4[(sb + 2u) * vh_sz + i]);
+                        const f32x4 v3 = __builtin_nontemporal_load(&rp4[(sb + 3u) * vh_sz + i]);
+                        const f32x4 v4 = __builtin_nontemporal_load(&rp4[(sb + 4u) * vh_sz + i]);
+                        rsum = add4(add4(add4(add4(v0, v1), v2), v3), v4);
+                    }
+                    {
+                        const f32x4 v5 = __builtin_nontemporal_load(&rp4[(sb + 5u) * vh_sz + i]);
+                        const f32x4 v6 = __builtin_nontemporal_load(&rp4[(sb + 6u) * vh_sz + i]);
+                        const f32x4 v7 = __builtin_nontemporal_load(&rp4[(sb + 7u) * vh_sz + i]);
+                        const f32x4 v8 = __builtin_nontemporal_load(&rp4[(sb + 8u) * vh_sz + i]);
+                        const f32x4 v9 = __builtin_nontemporal_load(&rp4[(sb + 9u) * vh_sz + i]);
+                        rsum = add4(add4(add4(add4(add4(rsum, v5), v6), v7), v8), v9);
+                    }
+                    sv = __builtin_nontemporal_load(&sh4_all[row_off4]);
+                }
+                if (rt4_all) __builtin_nontemporal_store(rsum, &rt4_all[row_off4]);
+                const f32x4 gated{
+                    device_fp32_contract::multiply(gate, sv[0]),
+                    device_fp32_contract::multiply(gate, sv[1]),
+                    device_fp32_contract::multiply(gate, sv[2]),
+                    device_fp32_contract::multiply(gate, sv[3])};
+                if (rt4_all) __builtin_nontemporal_store(gated, &sh4_all[row_off4]);
+                __builtin_nontemporal_store(add4(rsum, gated), &cb4_all[row_off4]);
+            }
+            return;
+        }
+
+        #pragma unroll 1
+        for (int row = static_cast<int>(blockIdx.x); row < total_rows; row += static_cast<int>(gridDim.x))
+        {
+            const std::size_t row_off = static_cast<std::size_t>(row) * H;
+            auto *sh4 = reinterpret_cast<f32x4 *>(inv.shared_output + row_off);
+            auto *rt4 = inv.routed_out ? reinterpret_cast<f32x4 *>(inv.routed_out + row_off) : nullptr;
+            auto *cb4 = reinterpret_cast<f32x4 *>(inv.combined_out + row_off);
+
+            if (row >= live_rows)
+            {
+                for (int i = tid; i < vh; i += kThreads)
+                {
+                    if (rt4)
+                    {
+                        __builtin_nontemporal_store(zero_v, &sh4[i]);
+                        __builtin_nontemporal_store(zero_v, &rt4[i]);
+                    }
+                    __builtin_nontemporal_store(zero_v, &cb4[i]);
+                }
+                continue;
+            }
+
+            if (tid < top_k)
+            {
+                const int eid = static_cast<int>(inv.routing_indices_out[static_cast<std::size_t>(row) * top_k + tid]);
+                smem.fold.eid[tid] = eid;
+                smem.fold.rw[tid] = inv.routing_weights_out[static_cast<std::size_t>(row) * top_k + tid];
+                smem.fold.owned[tid] = (eid >= 0 && eid < inv.num_experts && (!local_mask || local_mask[eid] != 0u)) ? 1u : 0u;
+            }
+            __syncthreads();
+
+            const float gate = 1.0f / (1.0f + __expf(-shared_gate_sc[row]));
+            const std::size_t slot_base = static_cast<std::size_t>(row) * top_k;
+            const auto *rp_h4 = reinterpret_cast<const std::uint64_t *>(inv.route_partials);
+            auto unpackMul4Gen = [](std::uint64_t h, float w) __attribute__((always_inline)) -> f32x4 {
+                const std::uint32_t lo_u = static_cast<std::uint32_t>(h);
+                const std::uint32_t hi_u = static_cast<std::uint32_t>(h >> 32);
+                __half2 hlo, hhi;
+                std::memcpy(&hlo, &lo_u, sizeof(hlo));
+                std::memcpy(&hhi, &hi_u, sizeof(hhi));
+                const float2 flo = __half22float2(hlo);
+                const float2 fhi = __half22float2(hhi);
+                return f32x4{
+                    device_fp32_contract::multiply(flo.x, w),
+                    device_fp32_contract::multiply(flo.y, w),
+                    device_fp32_contract::multiply(fhi.x, w),
+                    device_fp32_contract::multiply(fhi.y, w)};
+            };
+
+            #pragma unroll 1
+            for (int i = tid; i < vh; i += kThreads)
+            {
+                f32x4 rsum = zero_v;
+                if (inv.route_partials_internal_fp16)
+                {
+                    #pragma unroll 1
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        if (smem.fold.owned[k] != 0u)
+                        {
+                            const std::uint64_t h = __builtin_nontemporal_load(&rp_h4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]);
+                            const f32x4 v = unpackMul4Gen(h, smem.fold.rw[k]);
+                            rsum[0] = device_fp32_contract::add(rsum[0], v[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v[3]);
+                        }
+                    }
+                }
+                else
+                {
+                    int k = 0;
+                    #pragma unroll 1
+                    for (; k + 1 < top_k; k += 2)
+                    {
+                        const bool o0 = (smem.fold.owned[k] != 0u);
+                        const bool o1 = (smem.fold.owned[k + 1] != 0u);
+                        const f32x4 v0 = o0 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
+                        const f32x4 v1 = o1 ? __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k + 1)) * vh_sz + static_cast<std::size_t>(i)]) : zero_v;
+                        if (o0)
+                        {
+                            rsum[0] = device_fp32_contract::add(rsum[0], v0[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v0[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v0[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v0[3]);
+                        }
+                        if (o1)
+                        {
+                            rsum[0] = device_fp32_contract::add(rsum[0], v1[0]);
+                            rsum[1] = device_fp32_contract::add(rsum[1], v1[1]);
+                            rsum[2] = device_fp32_contract::add(rsum[2], v1[2]);
+                            rsum[3] = device_fp32_contract::add(rsum[3], v1[3]);
+                        }
+                    }
+                    if (k < top_k && smem.fold.owned[k] != 0u)
+                    {
+                        const f32x4 v0 = __builtin_nontemporal_load(&rp4[(slot_base + static_cast<std::size_t>(k)) * vh_sz + static_cast<std::size_t>(i)]);
+                        rsum[0] = device_fp32_contract::add(rsum[0], v0[0]);
+                        rsum[1] = device_fp32_contract::add(rsum[1], v0[1]);
+                        rsum[2] = device_fp32_contract::add(rsum[2], v0[2]);
+                        rsum[3] = device_fp32_contract::add(rsum[3], v0[3]);
+                    }
+                }
+                if (rt4) __builtin_nontemporal_store(rsum, &rt4[i]);
+                const f32x4 sv = sh4[i];
+                const f32x4 gated{
+                    device_fp32_contract::multiply(gate, sv[0]),
+                    device_fp32_contract::multiply(gate, sv[1]),
+                    device_fp32_contract::multiply(gate, sv[2]),
+                    device_fp32_contract::multiply(gate, sv[3])};
+                if (rt4) __builtin_nontemporal_store(gated, &sh4[i]);
+                rsum[0] = device_fp32_contract::add(rsum[0], gated[0]);
+                rsum[1] = device_fp32_contract::add(rsum[1], gated[1]);
+                rsum[2] = device_fp32_contract::add(rsum[2], gated[2]);
+                rsum[3] = device_fp32_contract::add(rsum[3], gated[3]);
+                __builtin_nontemporal_store(rsum, &cb4[i]);
+            }
+            __syncthreads();
+        }
+    }
+
+    /** @brief Resolve the active placement bank from DeviceMoELayerRuntime (static or overlay epoch ticket). */
+    __device__ __forceinline__ const DeviceMoEPlacementBank *resolveRuntimePlacementBank(
+        const DeviceMoELayerRuntime *runtime) noexcept
+    {
+        if (!runtime) return nullptr;
+        if (!runtime->overlay_epoch_ticket)
+        {
+            const std::uint32_t b = runtime->active_bank;
+            return (b <= 1u) ? &runtime->banks[b] : nullptr;
+        }
+        const std::uint64_t selector = runtime->overlay_epoch_ticket->selector;
+        const std::uint32_t bank = static_cast<std::uint32_t>(selector & 1u);
+        if (runtime->current_batch_llep_transient_bank_active != 0u)
+        {
+            const std::uint32_t tb = runtime->active_bank;
+            return (tb <= 1u) ? &runtime->banks[tb] : nullptr;
+        }
+        const DeviceMoEPlacementBank *durable = runtime->overlay_placement_banks
+            ? runtime->overlay_placement_banks : runtime->banks;
+        return &durable[bank];
+    }
+
+    // =========================================================================
+    // Main Persistent Cooperative Megakernel Entry Point
+    // =========================================================================
+    template <bool GeneralCodebooks, bool ShortChunk, int GateUpCB, int DownCB>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
+#else
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 1 : 2)
+#endif
+    void rocmRetainedPrefillHCFFNKernel(PrefillHCFFNInvocation inv)
+    {
+        __shared__ PrefillHCFFNShared smem;
+        const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
+        const int live_rows = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
+        if (live_rows <= 0)
+            return;
+
+        auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
+            return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
+        };
+
+        // Phase 1: HC Write + BranchRMSNorm + SingleQ8 + FP32 Injection Partials
+        auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
+        auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
+        auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
+        auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
+        const bool use_fused_p3 = (!GeneralCodebooks || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
+        const bool need_norm_fp32 = !use_fused_p3 ||
+            (GeneralCodebooks && inv.hc_injection.encoding != WeightEncoding::Absent &&
+             inv.hc_injection.encoding != WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
+        phase1HCWriteNormQ8Inj<ShortChunk, !GeneralCodebooks>(
+            inv, smem, live_rows,
+            reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
+            reinterpret_cast<float *>(sp(kOffNormScales)),
+            inj_partials, inv_rms_buf, !need_norm_fp32);
+        prefillGridSync<0u>(inv.scratch);
+
+        // Phase 1b (zero extra barrier) + Phase 2a: HC Down Split-K GEMM
+        {
+            PrefillDecoder decoder(inv.iq_tables);
+            auto *norm_q8 = reinterpret_cast<int8_t *>(sp(kOffNormQ8));
+            auto *norm_scales = reinterpret_cast<float *>(sp(kOffNormScales));
+            phase1bInjectExport<GeneralCodebooks>(
+                inv, decoder, inj_partials, norm_q8, norm_scales, live_rows);
+            const int down_sk = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
+            phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                smem, decoder, norm_q8, norm_scales, inv.hc_down.quantised,
+                reinterpret_cast<float *>(sp(kOffDownPartials)),
+                live_rows, inv.low_rank, inv.hidden * 4, down_sk, live_rows);
+        }
+        prefillGridSync<1u>(inv.scratch);
+
+        // Phase 2b: HC Down Reduce + /4-SiLU + Two-Term Q8 Publication
+        {
+            const int down_sk = selectHCDownSplitK(live_rows, (inv.hidden * 4) >> 5);
+            phase2bDownReducePublish(
+                inv,
+                reinterpret_cast<const float *>(sp(kOffDownPartials)),
+                live_rows, down_sk,
+                reinterpret_cast<int8_t *>(sp(kOffDownP)),
+                reinterpret_cast<float *>(sp(kOffDownPs)),
+                reinterpret_cast<int8_t *>(sp(kOffDownR)),
+                reinterpret_cast<float *>(sp(kOffDownRs)));
+        }
+        prefillGridSync<2u>(inv.scratch);
+
+        // Phase 3: Fused HC Up (Two-Term Q8) + ResidualRead + SingleQ8 + A_sum + SharedGateDot partials
+        bool p3_fused = false;
+        {
+            PrefillDecoder decoder(inv.iq_tables);
+            p3_fused = phase3FusedHCUpReadQ8Sum<GeneralCodebooks, ShortChunk>(inv, smem, decoder, live_rows);
+        }
+        prefillGridSync<3u>(inv.scratch);
+
+        if (!p3_fused)
+        {
+            phase3bResidualReadQ8SumSharedGate(
+                inv, smem, live_rows,
+                reinterpret_cast<int8_t *>(sp(kOffMixedQ8)),
+                reinterpret_cast<float *>(sp(kOffMixedScales)),
+                reinterpret_cast<std::int32_t *>(sp(kOffMixedSums)),
+                shared_gate_sc,
+                reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
+                reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
+            prefillGridSync<4u>(inv.scratch);
+        }
+        else if (blockIdx.x == 0u)
+        {
+            // Zero Overlay-B expert_counts & ctrl[0..3] after Overlay-A Phase 3 finishes (before Phase 4b sync!)
+            const int ztid = freshTid();
+            auto *ec = reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts));
+            auto *ct = reinterpret_cast<std::int32_t *>(sp(kOffCtrl));
+            for (int e = ztid; e < inv.num_experts; e += kThreads)
+                ec[e] = 0;
+            if (ztid < 6)
+                ct[ztid] = 0;
+        }
+
+        // Phase 4a: Barrier-Free Packed Router + Shared Gate + Shared Up GEMMs
+        //   On C1 (M=512): 192 Router + 160 Shared(G+U) = 352 tiles -> 98% packed 2 waves (eliminates 3rd wave!)
+        //   On C2 (M=83):  112 Router +  48 Shared(G+U) = 160 tiles -> 1 SINGLE WAVE!
+        {
+            const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
+            const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
+                ? (inv.hidden / 32) : (inv.hidden / 16);
+            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
+            int router_tiles = 0;
+            if (rt_is_q8)
+            {
+#ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
+                if constexpr (GeneralCodebooks)
+                {
+                    if (inv.router_weights.quantised.codebook_id != 19)
+                    {
+                        router_tiles = __builtin_amdgcn_readfirstlane(
+                            prefill_universal::universalDenseTileCount(live_rows, inv.num_experts, router_sk));
+                        PrefillDecoder decoder(inv.iq_tables);
+                        phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                            smem, decoder,
+                            reinterpret_cast<const int8_t *>(sp(kOffMixedQ8)),
+                            reinterpret_cast<const float *>(sp(kOffMixedScales)),
+                            inv.router_weights.quantised,
+                            reinterpret_cast<float *>(sp(kOffRouterPartials)),
+                            live_rows, inv.num_experts, inv.hidden, router_sk, inv.row_capacity, 0);
+                    }
+                    else
+                    {
+                        const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
+                        const int nTiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.num_experts));
+                        router_tiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
+                        phaseQ8GemmDispatch<ShortChunk>(
+                            smem,
+                            reinterpret_cast<const int8_t *>(sp(kOffMixedQ8)),
+                            reinterpret_cast<const float *>(sp(kOffMixedScales)),
+                            inv.router_weights.quantised,
+                            reinterpret_cast<float *>(sp(kOffRouterPartials)),
+                            live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, inv.row_capacity);
+                    }
+                }
+                else
+#endif
+                {
+                    const int mTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
+                    const int nTiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.num_experts));
+                    router_tiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * router_sk);
+                    phaseQ8GemmDispatch<ShortChunk>(
+                        smem,
+                        reinterpret_cast<const int8_t *>(sp(kOffMixedQ8)),
+                        reinterpret_cast<const float *>(sp(kOffMixedScales)),
+                        inv.router_weights.quantised,
+                        reinterpret_cast<float *>(sp(kOffRouterPartials)),
+                        live_rows, inv.num_experts, inv.hidden, router_sk, 0, router_tiles, inv.row_capacity);
+                }
+            }
+            else
+            {
+                router_tiles = __builtin_amdgcn_readfirstlane(
+                    ((live_rows + 63) >> 6) * ((inv.num_experts + 63) >> 6) * router_sk);
+                phase4aRouterGemm(
+                    inv, smem, live_rows, router_sk,
+                    reinterpret_cast<float *>(sp(kOffRouterPartials)));
+            }
+
+            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
+            if constexpr (!GeneralCodebooks)
+            {
+                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(
+                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk);
+                #pragma unroll 1
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kOffMixedQ8));
+                    auto *mixed_scales = reinterpret_cast<const float *>(sp(kOffMixedScales));
+                    const auto &w = (pass == 0) ? inv.shared_gate.quantised : inv.shared_up.quantised;
+                    float *out_p = reinterpret_cast<float *>(sp(pass == 0 ? kOffSharedGatePartials : kOffSharedUpPartials));
+                    const int tb = router_tiles + pass * per_proj_tiles;
+                    const int te = tb + per_proj_tiles;
+                    phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
+                        live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                }
+            }
+#ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
+            else
+            {
+                PrefillDecoder decoder(inv.iq_tables);
+                auto *mixed_q8 = reinterpret_cast<const int8_t *>(sp(kOffMixedQ8));
+                auto *mixed_scales = reinterpret_cast<const float *>(sp(kOffMixedScales));
+                const int gate_tiles = __builtin_amdgcn_readfirstlane(
+                    (inv.shared_gate.quantised.codebook_id == 19)
+                        ? (q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk)
+                        : prefill_universal::universalDenseTileCount(live_rows, inv.shared_intermediate, sh_sk));
+                phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                    smem, decoder, mixed_q8, mixed_scales, inv.shared_gate.quantised,
+                    reinterpret_cast<float *>(sp(kOffSharedGatePartials)),
+                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, inv.row_capacity, router_tiles);
+                phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                    smem, decoder, mixed_q8, mixed_scales, inv.shared_up.quantised,
+                    reinterpret_cast<float *>(sp(kOffSharedUpPartials)),
+                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, inv.row_capacity,
+                    router_tiles + gate_tiles);
+            }
+#endif
+        }
+        prefillGridSync<5u>(inv.scratch);
+
+        // Phase 4b: Fused Router Top-K + SharedGateDot Reduce + Shared SwiGLU-Q8 (zero extra barrier!)
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            const bool rt_is_q8 = (inv.router_weights.encoding == WeightEncoding::NativeQuantised);
+            const int rt_k_tiles = (rt_is_q8 || inv.router_weights.encoding == WeightEncoding::FP16)
+                ? (inv.hidden / 32) : (inv.hidden / 16);
+            const int router_sk = selectRouterSplitK(live_rows, rt_k_tiles, rt_is_q8 && ShortChunk);
+            phase4bRouterTopKCount<ShortChunk>(
+                inv, smem, live_rows, router_sk,
+                reinterpret_cast<const float *>(sp(kOffRouterPartials)),
+                local_mask,
+                reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
+                shared_gate_sc, gdot_partials, p3_fused);
+
+            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
+            phase6aSharedSwiGLUQ8(
+                inv,
+                reinterpret_cast<const float *>(sp(kOffSharedGatePartials)),
+                reinterpret_cast<const float *>(sp(kOffSharedUpPartials)),
+                live_rows, sh_sk,
+                reinterpret_cast<int8_t *>(sp(kOffSharedActQ8)),
+                reinterpret_cast<float *>(sp(kOffSharedActScales)));
+        }
+        prefillGridSync<6u>(inv.scratch);
+
+        // Phase 4c + Shared Down in parallel: CTA 0 builds compact directory while CTAs 1..179 compute Shared Down!
+        //   Shifting Shared Down tile_begin=1 gives CTA 0 one fewer tile so phase4c is 100% hidden behind Shared Down!
+        phase4cBuildCompactDirectory(
+            inv, smem,
+            reinterpret_cast<const std::int32_t *>(sp(kOffExpertCounts)),
+            reinterpret_cast<std::int32_t *>(sp(kOffExpertOffsets)),
+            reinterpret_cast<std::int32_t *>(sp(kOffWriteHeads)),
+            reinterpret_cast<std::uint32_t *>(sp(kOffCompactTiles)),
+            reinterpret_cast<std::int32_t *>(sp(kOffCtrl)));
+        {
+            if constexpr (!GeneralCodebooks)
+            {
+                const int sh_dn_tiles = __builtin_amdgcn_readfirstlane(
+                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden));
+                phaseQ8GemmDispatch<ShortChunk>(
+                    smem,
+                    reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
+                    reinterpret_cast<const float *>(sp(kOffSharedActScales)),
+                    inv.shared_down.quantised,
+                    inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate,
+                    1, 1, 1 + sh_dn_tiles, inv.row_capacity);
+            }
+            else
+            {
+                PrefillDecoder decoder(inv.iq_tables);
+                phaseDenseGemm<GeneralCodebooks, ShortChunk>(
+                    smem, decoder,
+                    reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
+                    reinterpret_cast<const float *>(sp(kOffSharedActScales)),
+                    inv.shared_down.quantised,
+                    inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate, 1, inv.row_capacity, 1);
+            }
+        }
+        prefillGridSync<7u>(inv.scratch);
+
+        // Phase 5: Lightweight Slot-Index Scatter (only 20 KB!)
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            phase5aScatterSlotIds(inv, live_rows, local_mask);
+        }
+        prefillGridSync<8u>(inv.scratch);
+
+        // Phase 6: Dynamic-Claimed Wave-Contiguous Routed Gate+Up (fused SwiGLU+Q8 on GFX9!)
+        bool p6_fused_act = false;
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const DeviceMoEExpertDescriptor *bank_experts = bank ? bank->experts : nullptr;
+            const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
+#ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
+            PrefillDecoder decoder(inv.iq_tables);
+            p6_fused_act = phase6bRoutedGateUpGen<ShortChunk>(
+                inv, smem, decoder, bank_experts, ctrl[2]);
+#else
+            p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB>(
+                inv, smem, bank_experts, ctrl[2]);
+#endif
+        }
+        prefillGridSync<9u>(inv.scratch);
+
+        // Phase 7a: Unfused Routed SwiGLU+Q8 (only when p6_fused_act == false; skipped on GFX9 fast path!)
+        if (!p6_fused_act)
+        {
+            const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
+            const std::size_t max_slots = static_cast<std::size_t>(inv.row_capacity) * inv.top_k;
+            const std::size_t gu_bytes = align64(max_slots * inv.routed_intermediate * sizeof(float));
+            const std::size_t q8_bytes = align64(max_slots * inv.routed_intermediate);
+            const std::size_t sc_bytes = align64(max_slots * (inv.routed_intermediate >> 5) * sizeof(float));
+            auto *b2 = sp(kOffRoutedGateOut);
+            phase7aRoutedSwiGLUQ8Sum(
+                inv, ctrl[3],
+                reinterpret_cast<const float *>(b2),
+                reinterpret_cast<const float *>(b2 + gu_bytes),
+                reinterpret_cast<int8_t *>(b2 + 2u * gu_bytes),
+                reinterpret_cast<float *>(b2 + 2u * gu_bytes + q8_bytes),
+                reinterpret_cast<std::int32_t *>(b2 + 2u * gu_bytes + q8_bytes + sc_bytes));
+            prefillGridSync<10u>(inv.scratch);
+        }
+
+        // Phase 8: Dynamic-Claimed Wave-Contiguous Routed Down -> route_partials
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const DeviceMoEExpertDescriptor *bank_experts = bank ? bank->experts : nullptr;
+            const auto *ctrl = reinterpret_cast<const std::int32_t *>(sp(kOffCtrl));
+#ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
+            PrefillDecoder decoder(inv.iq_tables);
+            phase8RoutedDownGen<ShortChunk>(
+                inv, smem, decoder, bank_experts, ctrl[2], ctrl[4]);
+#else
+            phase8RoutedDownFast<ShortChunk, DownCB>(
+                inv, smem, bank_experts, ctrl[2], ctrl[4]);
+#endif
+        }
+        prefillGridSync<11u>(inv.scratch);
+
+        // Phase 9: Deterministic RouteFold (0..top_k-1) + SharedGateAdd -> routed_out & combined_out
+        {
+            const DeviceMoEPlacementBank *bank = resolveRuntimePlacementBank(inv.runtime_layer);
+            const uint8_t *local_mask = bank ? bank->local_compute_mask : nullptr;
+            phase9FoldAndSharedGateAdd(
+                inv, smem, live_rows, local_mask,
+                reinterpret_cast<const float *>(sp(kOffSharedGateSc)));
+        }
+    }
+
+
+} // namespace

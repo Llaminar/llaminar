@@ -1,0 +1,351 @@
+/**
+ * @file ROCmRetainedPrefillQSALayout.hip.inc
+ * @brief Shared scratch layouts, LDS unions, grid barrier, and shard dispatch declarations
+ *        for ROCm persistent prefill QSA Pre-Attention & Post-Attention megakernels.
+ *
+ * Strictly isolates heavy headers:
+ *   - Fast Q8_0 shard (ENABLE_Q6K=0, ENABLE_UNIVERSAL=0) parses neither FastQ6K nor UniversalCodebook.
+ *   - Fast Q6_K shard (ENABLE_Q6K=1, ENABLE_UNIVERSAL=0) parses FastQ6K only.
+ *   - Universal shard (ENABLE_Q6K=1, ENABLE_UNIVERSAL=1) parses all-19-codebook decoders.
+ */
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+#include "kernels/common/DeviceNativeQuantisedContributionContract.h"
+#include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
+#include "kernels/rocm/common/ROCmSignedDot4.h"
+
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastQ6K.cuh"
+#endif
+
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
+#include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
+#endif
+
+#include <cmath>
+#include <cstdint>
+
+namespace llaminar2::rocm::retained_prefill_qsa
+{
+namespace detail
+{
+    enum class QSAKernelMode : int
+    {
+        Q8Only = 0,
+        Q6Fast = 1,
+        General = 2,
+    };
+
+    const void *getQSAPreKernelFnQ8(bool short_chunk) noexcept;
+    const void *getQSAPreKernelFnQ6(bool short_chunk) noexcept;
+    const void *getQSAPreKernelFnGen(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnQ8(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnQ6(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnGen(bool short_chunk) noexcept;
+} // namespace detail
+
+namespace
+{
+    constexpr int kThreads = 256;
+    constexpr int kHeadDim = 256;
+    constexpr std::size_t kBarrierBytes = 512u;
+
+    __host__ __device__ __forceinline__ std::size_t align64(std::size_t v) noexcept
+    {
+        return (v + 63u) & ~std::size_t(63u);
+    }
+
+    __device__ __forceinline__ int freshTid() noexcept
+    {
+        int t = static_cast<int>(threadIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__("" : "+v"(t));
+#endif
+        return t;
+    }
+
+    __device__ __forceinline__ float shflXor32(float v, int mask) noexcept
+    {
+#if defined(__GFX9__)
+        return __shfl_xor(v, mask, 64);
+#else
+        return __shfl_xor(v, mask, 32);
+#endif
+    }
+
+    __host__ __device__ __forceinline__ int selectHCDownSplitK(int live_rows, int k_blocks) noexcept
+    {
+        int sk = (live_rows <= 128) ? 12 : 6;
+        if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
+        return sk;
+    }
+
+    template <bool ShortChunk>
+    __host__ __device__ __forceinline__ int q8MTiles(int live_rows) noexcept
+    {
+        if constexpr (ShortChunk)
+            return (live_rows + 31) >> 5;
+        else
+            return (live_rows + 63) >> 6;
+    }
+
+    __host__ __device__ __forceinline__ int selectIndexerSplitK(int live_rows, int n_cols, int k_tiles16) noexcept
+    {
+        const int mTiles = (live_rows + 63) >> 6;
+        const int nTiles = (n_cols + 63) >> 6;
+        const int base = (mTiles * nTiles > 0) ? (mTiles * nTiles) : 1;
+        int sk = 180 / base;
+        if (sk > 16) sk = 16;
+        if (sk < 1) sk = 1;
+        if (sk > k_tiles16) sk = (k_tiles16 > 0) ? k_tiles16 : 1;
+        return sk;
+    }
+
+    __host__ __device__ __forceinline__ int selectWoSplitK(int live_rows, int k_blocks) noexcept
+    {
+        int sk = (live_rows <= 64) ? 2 : 1;
+        if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
+        return sk;
+    }
+
+    // Pre-Attention scratch offset indices
+    constexpr int kPreOffMixedQ8      = 0;
+    constexpr int kPreOffMixedScales  = 1;
+    constexpr int kPreOffInjPartials  = 2;
+    constexpr int kPreOffNormQ8       = 3;
+    constexpr int kPreOffNormScales   = 4;
+    constexpr int kPreOffDownPartials = 5;
+    constexpr int kPreOffDownP        = 6;
+    constexpr int kPreOffDownR        = 7;
+    constexpr int kPreOffDownPs       = 8;
+    constexpr int kPreOffDownRs       = 9;
+    constexpr int kPreOffIdxPartials  = 10;
+
+    // Post-Attention scratch offset indices
+    constexpr int kPostOffAttnQ8      = 0;
+    constexpr int kPostOffAttnScales  = 1;
+    constexpr int kPostOffWoPartials  = 2;
+
+    struct PreScratchLayout
+    {
+        std::size_t mixed_q8_off = 0;
+        std::size_t mixed_scales_off = 0;
+        std::size_t inj_partials_off = 0;
+        std::size_t norm_q8_off = 0;
+        std::size_t norm_scales_off = 0;
+        std::size_t down_partials_off = 0;
+        std::size_t down_p_off = 0;
+        std::size_t down_r_off = 0;
+        std::size_t down_ps_off = 0;
+        std::size_t down_rs_off = 0;
+        std::size_t idx_partials_off = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    __host__ __device__ __forceinline__ PreScratchLayout computePreScratchLayout(
+        int row_cap, int hidden, int low_rank) noexcept
+    {
+        PreScratchLayout L{};
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t H = static_cast<std::size_t>(hidden > 0 ? hidden : 1);
+        const std::size_t R = static_cast<std::size_t>(low_rank > 0 ? low_rank : 1);
+
+        std::size_t off = kBarrierBytes;
+        L.mixed_q8_off = off; off += align64(M * H);
+        L.mixed_scales_off = off; off += align64(M * (H / 32u) * sizeof(float));
+        const std::size_t overlay_base = off;
+
+        // Overlay A: HC prefix (Phases 1..3; inj_partials holds 16 floats/row + 4 inv_rms floats/row = 20 floats/row)
+        std::size_t a = overlay_base;
+        L.inj_partials_off = a; a += align64(M * 20u * sizeof(float));
+        L.norm_q8_off = a; a += align64(M * 4u * H);
+        L.norm_scales_off = a; a += align64(M * ((4u * H) / 32u) * sizeof(float));
+        const std::size_t max_hc_sk_rows = (9u * M > 16u * (M < 128u ? M : 128u))
+            ? (9u * M) : (16u * (M < 128u ? M : 128u));
+        L.down_partials_off = a; a += align64(max_hc_sk_rows * R * sizeof(float));
+        L.down_p_off = a; a += align64(M * R);
+        L.down_r_off = a; a += align64(M * R);
+        L.down_ps_off = a; a += align64(M * (R / 32u) * sizeof(float));
+        L.down_rs_off = a; a += align64(M * (R / 32u) * sizeof(float));
+
+        // Overlay B: Floating indexer split-K partials (max 512 cols x 16 splits)
+        std::size_t b = overlay_base;
+        L.idx_partials_off = b; b += align64(16u * M * 512u * sizeof(float));
+
+        L.total_bytes = align64(a > b ? a : b);
+        return L;
+    }
+
+    struct PostScratchLayout
+    {
+        std::size_t attn_q8_off = 0;
+        std::size_t attn_scales_off = 0;
+        std::size_t wo_partials_off = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    __host__ __device__ __forceinline__ PostScratchLayout computePostScratchLayout(
+        int row_cap, int hidden, int feature_dim) noexcept
+    {
+        PostScratchLayout L{};
+        const std::size_t M = static_cast<std::size_t>(row_cap > 0 ? row_cap : 1);
+        const std::size_t H = static_cast<std::size_t>(hidden > 0 ? hidden : 1);
+        const std::size_t F = static_cast<std::size_t>(feature_dim > 0 ? feature_dim : 1);
+
+        std::size_t off = kBarrierBytes;
+        L.attn_q8_off = off; off += align64(M * F);
+        L.attn_scales_off = off; off += align64(M * (F / 32u) * sizeof(float));
+        // Only needed when SK > 1 (M <= 256 -> max 3 * M * H floats)
+        const std::size_t max_sk_rows = (M <= 256u) ? (3u * M) : (3u * 256u);
+        L.wo_partials_off = off; off += align64(max_sk_rows * H * sizeof(float));
+        L.total_bytes = align64(off);
+        return L;
+    }
+
+    template <unsigned Phase>
+    __device__ __forceinline__ void prefillGridSync(void *scratch_base)
+    {
+        static_assert(Phase < 8u, "Max 8 resident grid barrier phases");
+        constexpr unsigned kStride = 65536u;
+        constexpr unsigned kMask = kStride - 1u;
+        std::uint32_t *counter = reinterpret_cast<std::uint32_t *>(scratch_base) + Phase * 16u;
+#if defined(__GFX9__)
+        const unsigned members = __builtin_amdgcn_readfirstlane(gridDim.x);
+        const unsigned bid0 = __builtin_amdgcn_readfirstlane(blockIdx.x);
+        __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __asm__ volatile("s_barrier" ::: "memory");
+        if (threadIdx.x < 64u)
+        {
+            unsigned old = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "+s"(old) : "s"(counter) : "memory");
+            const unsigned before = old & ~kMask;
+            while (true)
+            {
+                unsigned cur = 0u;
+                __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                 : "=s"(cur) : "s"(counter) : "memory");
+                if ((cur & ~kMask) != before) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            __asm__ volatile("buffer_wbinvl1_vol" ::: "memory");
+        }
+        __asm__ volatile("s_barrier" ::: "memory");
+#else
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            const unsigned members = gridDim.x;
+            const unsigned add_v = (blockIdx.x == 0u) ? (kStride - members + 1u) : 1u;
+            const unsigned old = atomicAdd(counter, add_v);
+            const unsigned before = old & ~kMask;
+            while ((__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & ~kMask) == before)
+            {
+            }
+        }
+        __syncthreads();
+        __threadfence();
+#endif
+    }
+
+    /** @brief Phase-exclusive static LDS union (<= 21,504 B -> 3 CTAs/CU on gfx906!). */
+    union alignas(16) PrefillQSAShared
+    {
+        struct
+        {
+            union {
+                struct {
+                    float sums0[kThreads];         // 1,024 B (parallel Wave0+Wave1 0-ULP reduction!)
+                    float sums1[kThreads];         // 1,024 B
+                    float inj[8][8];               //   256 B (disjoint from sums -> zero union barrier!)
+                };
+                struct {
+                    float sums2w[2][2][128];       // 2,048 B (double-buffered 2-wave-per-row 0-ULP reduction!)
+                    float inj2w[2][2][4][8];       //   512 B (double-buffered 0-ULP 8-subgroup inj reduction!)
+                };
+            };
+        } norm_red; // 2,304 B (<< 21,504 B; both rows stay in VGPRs -> ZERO sV LDS traffic!)
+        struct
+        {
+            struct {
+                alignas(16) int4 b0[8][17];
+                alignas(16) int4 pad[4];
+                alignas(16) int4 b1[8][17];
+            } sA[2];
+            alignas(16) int4 sB[2][16][17];
+            alignas(16) float4 sAS[2][2][20];
+            alignas(16) float4 sBS[2][2][16];
+        } q8_gemm;
+        struct
+        {
+            alignas(16) int4 sA[2][2][8][9];   // 4,608 B
+            alignas(16) int4 sB[2][2][8][17];  // 8,704 B
+            alignas(16) float sAs[2][2][32];   // 512 B
+            alignas(16) float sBs[2][2][64];   // 1,024 B
+        } q8_32; // 14,848 B (32x64 K-parallel BPT=2 tile for M<=128)
+        struct
+        {
+            alignas(16) int4 sPR[2][8][16];    // 4,096 B: {p[2r], p[2r+1], r[2r], r[2r+1]}, 0 bank conflicts!
+            alignas(16) int4 sW[2][2][8][16];  // 8,192 B: 2 branches simultaneously, 0 bank conflicts!
+            alignas(16) float4 sPRS[2][16];    //   512 B
+            alignas(8)  uint2 sWS[2][2][16];   //   512 B: 4 packed FP16 weight scales per uint2
+            alignas(16) float4 sMix[2][256];   // 8,192 B: holds partial br0+br1 sum across bp_br=0 -> bp_br=2 (saves 8 VGPRs!)
+        } hc_up; // 21,504 B == 42 * 512 B (exact 3 CTAs/CU on gfx906, 0B spills!)
+        struct
+        {
+            alignas(16) int4 sPR[2][8][16];      // 4,096 B
+            alignas(8)  int2 sW[2][4][8][16];    // 8,192 B: all 4 branches simultaneously (32 cols)
+            alignas(16) float4 sPRS[2][16];      //   512 B
+            alignas(4)  uint32_t sWS[2][4][16];  //   512 B: 2 packed FP16 scales per uint32
+        } hc_up4; // 13,312 B (ShortChunk 32x32 4-branch: zero sMix, 2x tiles, 10 barriers!)
+        struct
+        {
+            alignas(16) float4 sA[2][16][17];
+            alignas(16) float4 sB[2][16][17];
+        } f_gemm;
+    };
+    static_assert(sizeof(PrefillQSAShared) <= 21504u, "PrefillQSAShared must stay <= 21,504 B for 3 CTAs/CU on gfx906");
+
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q6K) && LLAMINAR_PREFILL_QSA_ENABLE_Q6K
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_fast_q6k::Q6KGemm64x64Shared),
+                  "PrefillQSAShared must overlay Q6KGemm64x64Shared");
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
+                  "PrefillQSAShared must overlay Q6KGemm32x64K2Shared");
+#endif
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_universal::UniversalGemmShared),
+                  "PrefillQSAShared must overlay UniversalGemmShared");
+    using QSADecoder = rocm_q8_residual::NativeDecoder;
+    __device__ __forceinline__ QSADecoder makeQSADecoder(const llaminar2::NativeEmbeddingIQTables &t)
+    {
+        return QSADecoder{t};
+    }
+#else
+    struct QSADecoder {};
+    __device__ __forceinline__ QSADecoder makeQSADecoder(const llaminar2::NativeEmbeddingIQTables &)
+    {
+        return QSADecoder{};
+    }
+#endif
+    /** @brief Dedicated <=16 KB LDS for ShortChunk QSAPost -> unlocks 4 CTAs/CU (240 CTAs) on gfx906! */
+    struct alignas(16) PrefillQSAPostShortShared
+    {
+        struct
+        {
+            alignas(16) int4 sA[2][2][8][9];   // 4,608 B
+            alignas(16) int4 sB[2][2][8][17];  // 8,704 B
+            alignas(16) float sAs[2][2][32];   //   512 B
+            alignas(16) float sBs[2][2][64];   // 1,024 B
+        } q8_32; // 14,848 B <= 16,384 B (4 CTAs/CU on gfx906!)
+    };
+    static_assert(sizeof(PrefillQSAPostShortShared) <= 16384u, "ShortChunk QSAPost LDS must fit 4 CTAs/CU on gfx906");
+
+} // namespace
+} // namespace llaminar2::rocm::retained_prefill_qsa
