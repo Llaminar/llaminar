@@ -50,6 +50,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedScalarReference.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
@@ -353,8 +354,12 @@ namespace
             active_q8 = local_q8;
         }
         const ISALevel isa = activeISALevel();
-        if (isa >= ISALevel::AVX2)
+        // Every native ISA (AVX2/AVX-512, AArch64 NEON/DotProd/I8MM) executes the
+        // production in-team native entries; only the explicit scalar ISA runs the
+        // scalar reference below.
+        if (isa != ISALevel::Scalar)
         {
+#if defined(__AVX2__)
             // For 1..8 symmetric Q8_0 full-K projections where 64-column chunks leave tail
             // imbalance across workers (e.g. ssm_out/wo 40 chunks -> 80 32-col half-chunks,
             // gdn_2_qkvz 128 -> 512 sub-chunks, qsa_2_qkv_key 104 -> 416), flatten into one
@@ -464,6 +469,7 @@ namespace
                     return;
                 }
             }
+#endif
             if (num_descs == 1 && descs[0].bias == nullptr &&
                 (descs[0].policy_n == 0 || descs[0].policy_n == descs[0].N))
             {
@@ -1307,6 +1313,14 @@ namespace
             //      zero-barrier staggered thread-local partial reduce + ResidualDown + TwoTermQ8 ->
             //      noipa contiguous 64-col hc_up, followed by fused ResidualRead + post_quant).
             bool fused_middle_done = false;
+#if defined(__AVX2__)
+            // The fused middle reproduces the x86 serial K-tile tree of a
+            // backend-native hc_down (nativeQuantisedUsesKPartitions of its
+            // serial tile configuration). AArch64 serial decode gives every
+            // backend-native matrix one increasing-K accumulator
+            // (CPUNativeNEONMoEChunk::partitions() == 1), so this K-partitioned
+            // program has no AArch64 instance: the general middle below runs
+            // the native AArch64 tiles with the serial-decode bytes.
             constexpr int kMaxFusedLowRank = 512;
             if (fuse_norm_q8 && isa >= ISALevel::AVX2 &&
                 up_.isTwoTermQ8Native() && up_params_.hc_residual_down &&
@@ -1520,6 +1534,7 @@ namespace
                     }
                 }
             }
+#endif
 
             if (!fused_middle_done)
             {

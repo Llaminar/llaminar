@@ -48,6 +48,7 @@ namespace llaminar2::cpu::native_quantised
 #define LLAMINAR_NEON_PROJECTION_EXACT_UNSCHEDULED_UNTHREADED LLAMINAR_NEON_PROJECTION_CODED_UNSCHEDULED
 
     class CPUNativeNEONProjectionBatch;
+    struct CPUNativeNEONMoEChunk;
 
     /**
      * @brief Running-sum addition of one numerical policy.
@@ -271,6 +272,7 @@ namespace llaminar2::cpu::native_quantised
         // and run tiles without per-task checks.
         template <std::size_t> friend class CPUNativeNEONProjectionTile;
         friend struct CPUNativeNEONProjectionWideOracle;
+        friend struct CPUNativeNEONMoEChunk;
         friend class CPUNativeNEONProjectionBatch;
         friend class CPUNativeNEONPackedPrefill;
 
@@ -299,6 +301,36 @@ namespace llaminar2::cpu::native_quantised
         {
             return CPUNativeNEONProjectionTile(weights, activation, output, chunk,
                 std::min(64, weights.N - chunk * 64), partitionsFor(weights));
+        }
+
+        /**
+         * @brief Construct an admitted tile over a contiguous range of the canonical K tree.
+         * @param weights Executable sealed publication (requireExecutable passed).
+         * @param activation Complete Q8 rows of the bound invocation.
+         * @param output Exclusive live output spans of the bound invocation.
+         * @param chunk Physical chunk inside the matrix.
+         * @param first_partition First canonical partition of the range; the caller
+         *        passes its first K block (rangeFirstBlock()) to executeRangeAdmitted().
+         * @param count Consecutive canonical partitions, with first_partition + count <= partitionsFor().
+         * @return Tile whose partials visit exactly the canonical K intervals of the
+         * range, left-folded with the canonical fold; a one-partition range
+         * publishes that partition's partial.
+         * @pre The publication is not a shared compact multi-scale matrix (any
+         * CompactMultiScale codebook except 7 and 11): those ranges run through
+         * multi_scale::rows (CPUNativeNEONMoEChunk::range()).
+         * @details Split-K owners run disjoint ranges and fold them in partition
+         * order, reproducing the complete tile's bits. The complete tile is the
+         * range [0, partitionsFor()).
+         */
+        [[nodiscard, gnu::always_inline]] static inline CPUNativeNEONProjectionTile admittedPartitionRange(
+            CPUNativeQuantisedWeightView weights,
+            const std::array<std::span<const Q8_1Block>, Rows> &activation,
+            const std::array<std::span<float>, Rows> &output, int chunk, [[maybe_unused]] int first_partition,
+            int count) noexcept
+        {
+            auto tile = admitted(weights, activation, output, chunk);
+            tile.partitions_ = count;
+            return tile;
         }
 
         /** @return Canonical arithmetic partition count; zero for an invalid expert K tree. */
@@ -1300,7 +1332,7 @@ namespace llaminar2::cpu::native_quantised
          * padding columns are computed but never stored.
          */
         template <typename Ops, CPUProjectionNumericalPolicy Policy, int S>
-        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void runQ4K() const noexcept
+        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void runQ4K(int first_block = 0) const noexcept
         {
             static_assert(S == 1 || ((S == 2 || S == 4) && !multi_scale::usesRowPairs<Ops>));
             using I = typename Ops::I;
@@ -1329,7 +1361,7 @@ namespace llaminar2::cpu::native_quantised
                 for (int partition = 0; partition < (ordered ? partitions_ : 1); ++partition)
                 {
                     float32x4_t partial[Rows][S]{};
-                    const int first = ordered ? partition * blocks_per_partition_ : 0;
+                    const int first = ordered ? first_block + partition * blocks_per_partition_ : 0;
                     const int last = ordered ? std::min(first + blocks_per_partition_, weights_.blocks_per_row)
                                              : weights_.blocks_per_row;
                     for (int block = first; block < last;)
@@ -1726,6 +1758,156 @@ namespace llaminar2::cpu::native_quantised
             executeBlockProgram<Ops, Policy, Encoding::CompactMultiScale, NibbleMap::Centered, minimum, Strips, Codebook>();
         }
 
+        /** @return First K block of canonical partition @p first_partition of this publication. */
+        [[nodiscard]] int rangeFirstBlock(int first_partition) const noexcept
+        {
+            return first_partition * blocks_per_partition_;
+        }
+
+        /** @brief run() over a split-K partition range, with run()'s exact codegen profile. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
+                  NibbleMap Map = NibbleMap::Centered, bool WithMinimum = false>
+            requires(exactProfile<Ops, Policy, Physical, static_cast<int>(Map), WithMinimum>() == 0)
+        LLAMINAR_NEON_PROJECTION_EXACT void runRange(int first_block) const noexcept
+        {
+            executeBlockProgram<Ops, Policy, Physical, Map, WithMinimum, 0, 0>(first_block);
+        }
+
+        /** @brief runRange() of a program listed in kUnscheduledPrograms. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
+                  NibbleMap Map = NibbleMap::Centered, bool WithMinimum = false>
+            requires(exactProfile<Ops, Policy, Physical, static_cast<int>(Map), WithMinimum>() == 1)
+        LLAMINAR_NEON_PROJECTION_EXACT_UNSCHEDULED void runRange(int first_block) const noexcept
+        {
+            executeBlockProgram<Ops, Policy, Physical, Map, WithMinimum, 0, 0>(first_block);
+        }
+
+        /** @brief runRange() of a program listed in kUnthreadedPrograms. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
+                  NibbleMap Map = NibbleMap::Centered, bool WithMinimum = false>
+            requires(exactProfile<Ops, Policy, Physical, static_cast<int>(Map), WithMinimum>() == 2)
+        LLAMINAR_NEON_PROJECTION_EXACT_UNTHREADED void runRange(int first_block) const noexcept
+        {
+            executeBlockProgram<Ops, Policy, Physical, Map, WithMinimum, 0, 0>(first_block);
+        }
+
+        /** @brief runRange() of a program in both lists. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
+                  NibbleMap Map = NibbleMap::Centered, bool WithMinimum = false>
+            requires(exactProfile<Ops, Policy, Physical, static_cast<int>(Map), WithMinimum>() == 3)
+        LLAMINAR_NEON_PROJECTION_EXACT_UNSCHEDULED_UNTHREADED void runRange(int first_block) const noexcept
+        {
+            executeBlockProgram<Ops, Policy, Physical, Map, WithMinimum, 0, 0>(first_block);
+        }
+
+        /** @brief runCoded() over a split-K partition range, with runCoded()'s codegen profile. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, int Codebook>
+            requires(!unscheduledProgram<Ops, Policy, Encoding::CompactMultiScale, Codebook, Codebook == 7>())
+        LLAMINAR_NEON_PROJECTION_CODED void runCodedRange(int first_block) const noexcept
+        {
+            constexpr bool minimum = Codebook == 7;
+            executeBlockProgram<Ops, Policy, Encoding::CompactMultiScale, NibbleMap::Centered, minimum, 0, Codebook>(first_block);
+        }
+
+        /** @brief runCodedRange() of a program listed in kUnscheduledPrograms. */
+        template <typename Ops, CPUProjectionNumericalPolicy Policy, int Codebook>
+            requires(unscheduledProgram<Ops, Policy, Encoding::CompactMultiScale, Codebook, Codebook == 7>())
+        LLAMINAR_NEON_PROJECTION_CODED_UNSCHEDULED void runCodedRange(int first_block) const noexcept
+        {
+            constexpr bool minimum = Codebook == 7;
+            executeBlockProgram<Ops, Policy, Encoding::CompactMultiScale, NibbleMap::Centered, minimum, 0, Codebook>(first_block);
+        }
+
+        /**
+         * @brief Select the one-row range program exactly as dispatch() selects the complete program.
+         * @tparam Ops Admitted single-row leaf operation set.
+         * @pre Rows == 1, a GPU-aligned expert publication, not a shared compact
+         * multi-scale matrix (CPUNativeNEONMoEChunk runs those through multi_scale::rows).
+         */
+        template <typename Ops> [[gnu::always_inline]] inline void dispatchRange(int first_block) const noexcept
+        {
+            static_assert(Rows == 1, "split-K partition ranges are one-row tiles");
+            constexpr auto Policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+            switch (weights_.encoding)
+            {
+            case Encoding::SignedInt8SingleScale:
+                return dispatchRowsRange<Ops, Encoding::SignedInt8SingleScale, NibbleMap::Centered, false>(first_block);
+            case Encoding::Q5NativeSingleScale:
+                if (weights_.is_asymmetric)
+                    return dispatchRowsRange<Ops, Encoding::Q5NativeSingleScale, NibbleMap::Unsigned, true>(first_block);
+                return dispatchRowsRange<Ops, Encoding::Q5NativeSingleScale, NibbleMap::Centered, false>(first_block);
+            case Encoding::Q6KNativeDualScale:
+                return dispatchRowsRange<Ops, Encoding::Q6KNativeDualScale, NibbleMap::Centered, false>(first_block);
+            case Encoding::Q4KSuperblockCoded:
+                return dispatchRowsRange<Ops, Encoding::Q4KSuperblockCoded, NibbleMap::Unsigned, true>(first_block);
+            case Encoding::NibbleLUTSourceScale:
+                return dispatchRowsRange<Ops, Encoding::NibbleLUTSourceScale, NibbleMap::NonLinear, false>(first_block);
+            case Encoding::NibbleLUT:
+                switch (weights_.codebook_id)
+                {
+                case 0: return dispatchRowsRange<Ops, Encoding::NibbleLUT, NibbleMap::Centered, false>(first_block);
+                case 4: return dispatchRowsRange<Ops, Encoding::NibbleLUT, NibbleMap::NonLinear, false>(first_block);
+                case 5: return dispatchRowsRange<Ops, Encoding::NibbleLUT, NibbleMap::Unsigned, true>(first_block);
+                case kNativeQuantisedMXFP4Codebook:
+                    if (weights_.scaleEncoding() != ScaleWords::E8M0)
+                        break;
+                    return dispatchRowsRange<Ops, Encoding::NibbleLUT, NibbleMap::MXFP4, false>(first_block);
+                case kNativeQuantisedQ2_0Codebook:
+                    return dispatchRowsRange<Ops, Encoding::NibbleLUT, NibbleMap::Q2_0, false>(first_block);
+                }
+                break;
+            case Encoding::CompactMultiScale:
+                if (weights_.codebook_id == 7)
+                    return dispatchCodedRowsRange<Ops, 7>(first_block);
+                if (weights_.codebook_id == 11)
+                    return dispatchCodedRowsRange<Ops, 11>(first_block);
+                break;
+            }
+            (void)Policy;
+            __builtin_unreachable();
+        }
+
+        /** @brief dispatchRows() of a one-row range: the same row-family decomposition. */
+        template <typename Ops, Encoding Physical, NibbleMap Map, bool Minimum>
+        [[gnu::always_inline]] inline void dispatchRowsRange(int first_block) const noexcept
+        {
+            constexpr auto Policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+            if constexpr (decomposeNEONRows<Rows, Ops::instruction, Policy, Physical, int(Map), Minimum>())
+            {
+                constexpr auto family = decomposedNEONPairFamily<Rows, Ops::instruction, Policy,
+                    Physical, int(Map), Minimum>();
+                using PairOps = std::conditional_t<family == Ops::instruction, Ops,
+                    multi_scale::NEONMultiScaleOps<family>>;
+                return runRange<PairOps, Policy, Physical, Map, Minimum>(first_block);
+            }
+            else
+                runRange<Ops, Policy, Physical, Map, Minimum>(first_block);
+        }
+
+        /** @brief dispatchCodedRows() of a one-row range: the same coded family. */
+        template <typename Ops, int Codebook>
+        [[gnu::always_inline]] inline void dispatchCodedRowsRange(int first_block) const noexcept
+        {
+            constexpr auto Policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+            if constexpr (decomposeNEONRows<Rows, Ops::instruction, Policy,
+                          Encoding::CompactMultiScale, Codebook, Codebook == 7>())
+            {
+                constexpr auto family = decomposedNEONPairFamily<Rows, Ops::instruction, Policy,
+                    Encoding::CompactMultiScale, Codebook, Codebook == 7>();
+                using PairOps = std::conditional_t<family == Ops::instruction, Ops,
+                    multi_scale::NEONMultiScaleOps<family>>;
+                return runCodedRange<PairOps, Policy, Codebook>(first_block);
+            }
+            else
+                runCodedRange<Ops, Policy, Codebook>(first_block);
+        }
+
+        /** @brief Execute an admitted one-row partition range with the single-row leaf family. */
+        template <Dot Instruction> [[gnu::always_inline]] inline void executeRangeAdmitted(int first_block) const noexcept
+        {
+            dispatchRange<multi_scale::NEONMultiScaleOps<leafInstruction<Instruction>()>>(first_block);
+        }
+
         /**
          * @brief Whether a strip-walk program re-derives its column offsets in every K block.
          * @tparam Ops Admitted integer instruction family.
@@ -1783,20 +1965,20 @@ namespace llaminar2::cpu::native_quantised
          */
         template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
                   NibbleMap Map, bool WithMinimum, int Strips, int Coded>
-        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void executeBlockProgram() const noexcept
+        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void executeBlockProgram(int first_block = 0) const noexcept
         {
             // Native coded groups use the strip walk to bound register liveness.
             constexpr int S = Coded != 0 ? 1 : Strips > 0 ? Strips : panelStrips<Ops, Physical, WithMinimum>();
             // A panel never crosses its 64-column chunk: S strips must tile the chunk's 16.
             static_assert(S == 1 || S == 2 || S == 4);
             if constexpr (Physical == Encoding::Q4KSuperblockCoded)
-                return runQ4K<Ops, Policy, multi_scale::usesRowPairs<Ops> ? 1 : S>();
+                return runQ4K<Ops, Policy, multi_scale::usesRowPairs<Ops> ? 1 : S>(first_block);
             else if constexpr (S > 1 && !multi_scale::usesRowPairs<Ops>)
             {
                 // Panels cover the whole chunk: a final panel may extend into the
                 // chunk's sealed padding columns, which it computes but never stores.
                 for (int column = 0; column < columns_; column += 4 * S)
-                    panel<Ops, Policy, Physical, Map, WithMinimum, S>(column);
+                    panel<Ops, Policy, Physical, Map, WithMinimum, S>(column, first_block);
             }
             else
             {
@@ -1843,7 +2025,7 @@ namespace llaminar2::cpu::native_quantised
                             for (std::size_t row = 0; row < Rows; ++row)
                                 accumulator[row] = carried[row];
                         }
-                        const int first = ordered || Coded == 0 ? partition * blocks_per_partition_ : 0;
+                        const int first = ordered || Coded == 0 ? first_block + partition * blocks_per_partition_ : 0;
                         const int last = ordered || Coded == 0 ? std::min(first + blocks_per_partition_, weights_.blocks_per_row)
                             : weights_.blocks_per_row;
                         forPartitionBlocks<Physical, Coded, Ops, ordered>(first, last, column, [&](int block, const std::uint8_t *unit,
@@ -2166,7 +2348,7 @@ namespace llaminar2::cpu::native_quantised
          */
         template <typename Ops, CPUProjectionNumericalPolicy Policy, Encoding Physical,
                   NibbleMap Map, bool WithMinimum, int S>
-        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void panel(int column0) const noexcept
+        [[gnu::always_inline]] LLAMINAR_NEON_PROJECTION_EXACT inline void panel(int column0, int first_block = 0) const noexcept
         {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -2188,7 +2370,7 @@ namespace llaminar2::cpu::native_quantised
             for (int partition = 0; partition < partitions_; ++partition)
             {
                 float32x4_t accumulator[Rows][S]{};
-                const int first = partition * blocks_per_partition_;
+                const int first = first_block + partition * blocks_per_partition_;
                 const int last = std::min(first + blocks_per_partition_, weights_.blocks_per_row);
                 forPartitionBlocks<Physical, 0, Ops>(first, last, column0, [&](int block, const std::uint8_t *unit,
                     [[maybe_unused]] const auto &base) __attribute__((always_inline)) {

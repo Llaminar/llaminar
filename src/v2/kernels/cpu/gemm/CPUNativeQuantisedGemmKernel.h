@@ -22,6 +22,7 @@
 #include "tensors/TensorKernels.h"
 #include "utils/PerfStatsCollector.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "CPUNativeNEONMoEChunk.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -487,6 +488,10 @@ namespace llaminar2::cpu::native_quantised
                 void (*tile)(const RowEntry &, int) = nullptr;
                 void (*part_range)(const RowEntry &, int, int, int, float *, bool) = nullptr;
                 alignas(64) std::array<std::uint8_t, 64> lut{};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref weights.
+                multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+#endif
                 int blocks = 0;
                 int partitions = 0;
                 ISALevel isa = ISALevel::Scalar;

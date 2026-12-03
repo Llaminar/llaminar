@@ -12,6 +12,7 @@
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedScalarReference.h"
+#include "CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/primitives/GPUAlignedExpertQ8Primitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
 #include "utils/CPUFeatures.h"
@@ -31,6 +32,12 @@ namespace
 {
     constexpr int kStripMaxRows = 64;
     constexpr int kChunkCols = 64;
+
+    /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
+    [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
+    {
+        return isa == ISALevel::NEON || isa == ISALevel::NEONDotProd;
+    }
 
     struct Phase1StripTask
     {
@@ -95,6 +102,10 @@ namespace
 #if defined(__AVX2__)
         __m256i lut256 = _mm256_setzero_si256();
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref packed.
+        multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+#endif
     };
 
     inline PreparedMatrixInfo prepareMatrixInfoCached(
@@ -112,6 +123,18 @@ namespace
         info.is_nibble = packed.usesNibbleLUT();
         info.is_signed_int8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
         info.is_compact_ms = packed.usesCompactMultiScale();
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(activeISALevel()))
+        {
+            // The native tile owns the canonical K tree of native serial decode.
+            info.neon_view = CPUNativeNEONMoEChunk::admit(packed);
+            info.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+            info.k_tiles = CPUNativeNEONMoEChunk::partitions(info.neon_view.get());
+            info.k_blocks_per_tile = (info.k_blocks + info.k_tiles - 1) / info.k_tiles;
+            (void)n; (void)k; (void)workers; (void)cache; (void)tile_cache; (void)tile_cache_count;
+            return info;
+        }
+#endif
 
         const TileConfigCacheKey key{
             packed.codebook_id,
@@ -372,6 +395,14 @@ namespace
         int cols,
         ISALevel isa) noexcept
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            // Native four-row tiles plus one tail tile, each with the serial K tree.
+            CPUNativeNEONMoEChunk::strip(m.neon_dot, m.neon_view.get(), row_ptrs, out_buf, strip_rows, chunk);
+            return;
+        }
+#endif
         const auto &packed = *m.packed;
         const int k_blocks = m.k_blocks;
         const int k_tiles = m.k_tiles;

@@ -12,12 +12,19 @@
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedScalarReference.h"
+#include "CPUNativeQuantisedTileConfig.h"
 #include "execution/moe/MoERuntimeTable.h"
 
 namespace llaminar2::cpu::native_quantised
 {
 namespace
 {
+    /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
+    [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
+    {
+        return isa == ISALevel::NEON || isa == ISALevel::NEONDotProd;
+    }
+
     inline void computeSwiGLU64(const float *gate, const float *up, float *out, CPUProjectionNumericalPolicy policy) noexcept
     {
         if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
@@ -52,6 +59,13 @@ namespace
 
     inline void addOrdered64Floats(float *dst, const float *src, ISALevel isa) noexcept
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            CPUNativeNEONMoEChunk::foldOrdered64(dst, src);
+            return;
+        }
+#endif
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512)
         {
@@ -114,6 +128,10 @@ struct CPUNativeQuantisedGemmKernel::PreparedMoERow
 #if defined(__AVX2__)
     __m256i lut256; ///< Immutable AVX2 codebook lookup for entries that consume nibbles.
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    CPUNativeNEONMoEChunk::AdmittedView neon_view; ///< Admitted native view of the prepared matrix.
+    multi_scale::NEONByteDot neon_dot; ///< Admitted native integer family.
+#endif
     int blocks; ///< Exact 32-element Q8_1 K-block count (`K / 32`).
     int partitions; ///< Ordered K-partition count from MoEProjectionNumericalContract.
     ISALevel isa; ///< Active runtime ISA resolved on the invoking owner.
@@ -133,6 +151,14 @@ void CPUNativeQuantisedGemmKernel::preparedMoERowTile(const PreparedMoERow &row,
     const int partitions = row.partitions;
     const int bpt = (blocks + partitions - 1) / partitions;
     float *output = row.output + chunk * columns;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(row.isa))
+    {
+        // The native tile owns the canonical K tree of the prepared matrix.
+        CPUNativeNEONMoEChunk::rows<1>(row.neon_dot, row.neon_view.get(), {row.input}, {output}, chunk);
+        return;
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if (row.isa >= ISALevel::AVX512)
     {
@@ -185,6 +211,21 @@ template<bool Nibble>
 void CPUNativeQuantisedGemmKernel::preparedMoERowPartitionRange(const PreparedMoERow &row, int chunk,
     int p_start, int p_end, float *dst, bool fold_into_dst)
 {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(row.isa))
+    {
+        // A folded range is one native range tile; each materialized partition is
+        // a one-partition tile, folded later in partition order by the owner.
+        const auto view = row.neon_view.get();
+        if (fold_into_dst)
+            CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input, dst, chunk, p_start, p_end - p_start);
+        else
+            for (int p = p_start; p < p_end; ++p)
+                CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input,
+                    dst + static_cast<size_t>(p - p_start) * 64u, chunk, p, 1);
+        return;
+    }
+#endif
     const int bpt = (row.blocks + row.partitions - 1) / row.partitions;
     auto run_single_partition = [&](int kb_start, int kb_end, float *out)
     {
@@ -271,15 +312,26 @@ bool CPUNativeQuantisedGemmKernel::prepareMoERows(std::span<const BatchedPrequan
             weights.N != width || weights.K != k ||
             member.purpose != ProjectionRowsPurpose::Decode || member.verifier_schedule != VerifierRowsPolicy::Auto)
             return false;
-        const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-            weights.preparedFootprint(), weights.codebook_id,
-            weights.numerical_policy, width, k, workers, cache).k_tiles);
+        PreparedMoERow plan{};
+        int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            // The native tile's canonical tree is the serial decode tree on AArch64.
+            plan.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+            plan.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+            resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(plan.neon_view.get());
+        }
+        else
+#endif
+            resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+                weights.preparedFootprint(), weights.codebook_id,
+                weights.numerical_policy, width, k, workers, cache).k_tiles);
         if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
             resolved_k_tiles != gpu_aligned_partitions)
             return false;
         const bool nibble = weights.usesNibbleLUT();
         const bool needs_lut = nibble && nibbleDecodeKind(weights.codebook_id) == NibbleDecodeKind::LUT;
-        PreparedMoERow plan{};
         plan.weights = &weights;
         plan.input = member.input_q8;
         plan.output = member.output;
@@ -567,6 +619,13 @@ namespace
         const int partitions = row.partitions;
         const int bpt = (blocks + partitions - 1) / partitions;
         float *output = row.output + chunk * columns;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(row.isa))
+        {
+            CPUNativeNEONMoEChunk::rows<1>(row.neon_dot, row.neon_view.get(), {row.input}, {output}, chunk);
+            return;
+        }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         if (row.isa >= ISALevel::AVX512)
         {
@@ -617,6 +676,21 @@ namespace
     void planRowEntryPartitionRange(const PlanRowEntry &row, int chunk,
         int p_start, int p_end, float *dst, bool fold_into_dst)
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (nativeNEONISA(row.isa))
+        {
+            // A folded range is one native range tile; each materialized partition is
+            // a one-partition tile, folded later in partition order by the owner.
+            const auto view = row.neon_view.get();
+            if (fold_into_dst)
+                CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input, dst, chunk, p_start, p_end - p_start);
+            else
+                for (int p = p_start; p < p_end; ++p)
+                    CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input,
+                        dst + static_cast<size_t>(p - p_start) * 64u, chunk, p, 1);
+            return;
+        }
+#endif
         const int bpt = (row.blocks + row.partitions - 1) / row.partitions;
         auto run_single = [&](int kb_start, int kb_end, float *out)
         {
@@ -713,15 +787,25 @@ namespace
                 member.purpose != ProjectionRowsPurpose::Decode ||
                 member.verifier_schedule != VerifierRowsPolicy::Auto)
                 return false;
-            const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-                weights.preparedFootprint(), weights.codebook_id,
-                weights.numerical_policy, width, k, workers, cache).k_tiles);
+            PlanRowEntry entry{};
+            int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (nativeNEONISA(isa))
+            {
+                entry.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+                entry.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+                resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(entry.neon_view.get());
+            }
+            else
+#endif
+                resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+                    weights.preparedFootprint(), weights.codebook_id,
+                    weights.numerical_policy, width, k, workers, cache).k_tiles);
             if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
                 resolved_k_tiles != gpu_aligned_partitions)
                 return false;
             const bool nibble = weights.usesNibbleLUT();
             const bool needs_lut = nibble && nibbleDecodeKind(weights.codebook_id) == NibbleDecodeKind::LUT;
-            PlanRowEntry entry{};
             entry.weights = &weights;
             entry.input = member.input_q8;
             entry.output = member.output;
@@ -771,9 +855,19 @@ bool CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowEntry(
         return false;
     const auto &cache = CPUExecutionGeometry::local().cache;
     const int eff_workers = std::max(1, workers);
-    const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-        weights.preparedFootprint(), weights.codebook_id,
-        weights.numerical_policy, width, k, eff_workers, cache).k_tiles);
+    int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(isa))
+    {
+        out.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+        out.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+        resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(out.neon_view.get());
+    }
+    else
+#endif
+        resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+            weights.preparedFootprint(), weights.codebook_id,
+            weights.numerical_policy, width, k, eff_workers, cache).k_tiles);
     if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
         resolved_k_tiles != gpu_aligned_partitions)
         return false;
@@ -816,6 +910,17 @@ bool CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
     plan.valid = false;
     if (!supportsStandaloneMoEOneRowInTeam(hidden, intermediate, route_count))
         return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(isa))
+    {
+        // Cached entries outlive one invocation: re-admit each matrix's current
+        // sealed publication so a tile never reads a stale or replaced view.
+        for (size_t entry = 0; entry < 2u * route_count; ++entry)
+            plan.gate_plans[entry].neon_view = CPUNativeNEONMoEChunk::admit(*plan.gate_plans[entry].weights);
+        for (size_t entry = 0; entry < route_count; ++entry)
+            plan.down_plans[entry].neon_view = CPUNativeNEONMoEChunk::admit(*plan.down_plans[entry].weights);
+    }
+#endif
     const int eff_workers = std::max(1, workers);
     const int tasks_per_route = intermediate / 64;
     const int gate_tiles = static_cast<int>(2u * route_count) * tasks_per_route;

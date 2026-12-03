@@ -463,4 +463,36 @@ namespace llaminar2::cpu::native_quantised
         }
     }
 
+    enum class NibbleDecodeKind : uint8_t
+    {
+        LUT,
+        Q4_0_LINEAR,
+        Q4_1_IDENTITY,
+        Q2_0,
+    };
+
+    /**
+     * @brief Classify the nibble decode math of a NativeQuantised codebook.
+     *
+     * Q4_0 and Q4_1-family payloads are linear nibble mappings, so they can be
+     * decoded with byte arithmetic instead of `vpshufb`.  IQ4 formats keep the
+     * lookup-table path because their codebook is non-linear.  This is a
+     * format-semantic choice, not a dispatch fallback: every branch is still
+     * mathematically identical to the scalar NativeQuantised decode.
+     */
+    inline NibbleDecodeKind nibbleDecodeKind(uint8_t codebook_id)
+    {
+        switch (codebook_id)
+        {
+        case 0:
+            return NibbleDecodeKind::Q4_0_LINEAR;
+        case 5:
+            return NibbleDecodeKind::Q4_1_IDENTITY;
+        case kNativeQuantisedQ2_0Codebook:
+            return NibbleDecodeKind::Q2_0;
+        default:
+            return NibbleDecodeKind::LUT;
+        }
+    }
+
 } // namespace llaminar2::cpu::native_quantised

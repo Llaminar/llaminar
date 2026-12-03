@@ -2,13 +2,16 @@
  * @file Test__RetainedCPUMegakernelReplay.cpp
  * @brief Device-free replay and contract regressions for QFN CPU megakernels and kernels.
  *
- * Covers every new/modified CPU execution path across Scalar, AVX2, and AVX-512
- * runtime ISAs (`LLAMINAR_ISA_LEVEL`), all 18+ NativeQuantised codebooks,
+ * Covers every new/modified CPU execution path across Scalar, AVX2, AVX-512 and
+ * AArch64 NEON/DotProd/I8MM runtime ISAs (`LLAMINAR_ISA_LEVEL`), all 18+
+ * NativeQuantised codebooks,
  * arbitrary topology participant counts, and multi-thread scaling:
  *   - FloatingPointGemmKernel 4x4 AVX-512 prefill, M=1 one-row, and FP16-RNE helper
  *   - RMSNormPrimitives::rmsnorm_fused_vectorized_row and CPUQwen4Exp non-temporal residualRead
  *   - CPUMoEKernel::sharedExpertGateAddFromTensors and CPUQ8ResidualCorrection M=1 staging
  *   - StandaloneMoEOneRowInTeam across all codebooks, intermediate={256,320,640}, mixed policies
+ *   - Split-K standalone one-row MoE (two- and four-way gate/up K splits) on both standalone entries
+ *   - Grouped fused MoE FFN with 32-column tail chunks and three-row tail strips
  *   - GroupedMoE execute_moe_grouped_fused_ffn across all codebooks and shrinking replay
  *   - NativeCPUCollectiveProgram same-node AUTO -> UPI topology flexibility
  *   - CPUNativeQuantisedTileConfig floor-K-tiles across physical-core counts
@@ -607,6 +610,231 @@ TEST(RetainedCPUMegakernelReplay, GroupedMoEFusedFFNAllFormatsReplay)
     }
 }
 
+/**
+ * @test Split-K standalone one-row MoE matches native serial decode on every ISA.
+ *
+ * hidden=512 gives sixteen ordered expert K partitions; one route of
+ * intermediate=256 leaves eight gate tiles, so sixteen workers select a two-way
+ * and thirty-two workers a four-way gate/up K split. Both standalone entries
+ * (the invocation-owned prepared tiles and the in-team plan) must publish the
+ * serial projection bytes for every codebook, including the split ranges and
+ * their in-order fold.
+ */
+TEST(RetainedCPUMegakernelReplay, StandaloneMoESplitKAllCodebooksReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    using Plan = Kernel::StandaloneMoEOneRowPlan;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(formats.size(), 18u);
+    constexpr int hidden = 512;
+    constexpr int intermediate = 256;
+    constexpr size_t routes = 1;
+    const int hidden_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    const int inter_blocks = intermediate / Q8_1Block::BLOCK_SIZE;
+    const auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    const auto base_input = makeDeterministicFloats(static_cast<size_t>(hidden), 53);
+
+    for (size_t fi = 0; fi < formats.size(); ++fi)
+    {
+        const auto &fmt = formats[fi];
+        SCOPED_TRACE(::testing::Message() << "split-k format=" << fmt.label);
+        auto w_gate = fmt.create({static_cast<size_t>(intermediate), static_cast<size_t>(hidden)}, 900u + static_cast<uint32_t>(fi));
+        auto w_up = fmt.create({static_cast<size_t>(intermediate), static_cast<size_t>(hidden)}, 1000u + static_cast<uint32_t>(fi));
+        auto w_down = fmt.create({static_cast<size_t>(hidden), static_cast<size_t>(intermediate)}, 1100u + static_cast<uint32_t>(fi));
+        const float scale = composedMoEVerifierInputMultiplier(*w_gate, *w_up, 1.5f);
+        std::vector<float> input_fp32(static_cast<size_t>(hidden));
+        for (int i = 0; i < hidden; ++i)
+            input_fp32[static_cast<size_t>(i)] = base_input[static_cast<size_t>(i)] * scale;
+
+        Kernel k_gate(w_gate.get(), 0, -1, policy);
+        Kernel k_up(w_up.get(), 0, -1, policy);
+        Kernel k_down(w_down.get(), 0, -1, policy);
+        ASSERT_TRUE(k_gate.isValid() && k_up.isValid() && k_down.isValid());
+        std::vector<Q8_1Block> in_q8(static_cast<size_t>(hidden_blocks));
+        cpu::native_quantised::quantize_activations_to_q8_1(
+            input_fp32.data(), in_q8.data(), 1, hidden, hidden_blocks, policy);
+
+        // Serial oracle: each projection alone, then the canonical SwiGLU and Q8 publication.
+        NativeQuantisedTestPartialStorage p_gate(k_gate.packedWeights(), 1);
+        NativeQuantisedTestPartialStorage p_up(k_up.packedWeights(), 1);
+        NativeQuantisedTestPartialStorage p_down(k_down.packedWeights(), 1);
+        std::vector<float> ref_gate(static_cast<size_t>(intermediate)), ref_up(static_cast<size_t>(intermediate));
+        std::vector<float> ref_act(static_cast<size_t>(intermediate)), ref_down(static_cast<size_t>(hidden));
+        std::vector<Q8_1Block> ref_act_q8(static_cast<size_t>(inter_blocks));
+        runGemvOracle(k_gate.packedWeights(), in_q8.data(), ref_gate.data(), p_gate.span(), 1);
+        runGemvOracle(k_up.packedWeights(), in_q8.data(), ref_up.data(), p_up.span(), 1);
+        primitives::compute_swiglu_gpu_aligned_expert_serial(ref_gate.data(), ref_up.data(), ref_act.data(), intermediate);
+        cpu::native_quantised::quantize_activations_to_q8_1(
+            ref_act.data(), ref_act_q8.data(), 1, intermediate, inter_blocks, policy);
+        runGemvOracle(k_down.packedWeights(), ref_act_q8.data(), ref_down.data(), p_down.span(), 1);
+
+        std::vector<float> splitk_buf(Kernel::kStandaloneMoESplitKScratchFloats, 0.0f);
+        for (const auto [threads, expected_split] : {std::pair{16, 2}, std::pair{32, 4}})
+        {
+            SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<float> gate_out(routes * intermediate, -71.0f), up_out(routes * intermediate, -72.0f);
+            std::vector<float> down_out(routes * hidden, -73.0f);
+            std::vector<Q8_1Block> act_q8(routes * static_cast<size_t>(inter_blocks));
+            std::vector<Desc> gate_descs{
+                {.kernel = &k_gate, .input_q8 = in_q8.data(), .output = gate_out.data(),
+                 .rows = 1, .n = intermediate, .ldc = intermediate},
+                {.kernel = &k_up, .input_q8 = in_q8.data(), .output = up_out.data(),
+                 .rows = 1, .n = intermediate, .ldc = intermediate}};
+            std::vector<Desc> down_descs{
+                {.kernel = &k_down, .input_q8 = act_q8.data(), .output = down_out.data(),
+                 .rows = 1, .n = hidden, .ldc = hidden}};
+
+            Plan plan{};
+            ASSERT_TRUE(Kernel::prepareStandaloneMoEOneRowPlan(
+                plan, gate_descs, down_descs, hidden, intermediate, threads, activeISALevel(), splitk_buf.size()));
+            EXPECT_EQ(plan.k_split, expected_split);
+            std::atomic<bool> ok{true};
+            auto run = [&]() {
+                if (!Kernel::executePreparedStandaloneMoEOneRowInTeam(plan, act_q8, splitk_buf.data(), splitk_buf.size()))
+                    ok.store(false, std::memory_order_relaxed);
+            };
+            OMP_LAYER_PARALLEL(run(););
+            ASSERT_TRUE(ok.load());
+            EXPECT_EQ(std::memcmp(gate_out.data(), ref_gate.data(), intermediate * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(up_out.data(), ref_up.data(), intermediate * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(act_q8.data(), ref_act_q8.data(), inter_blocks * sizeof(Q8_1Block)), 0);
+            EXPECT_EQ(std::memcmp(down_out.data(), ref_down.data(), hidden * sizeof(float)), 0);
+
+            // The invocation-owned prepared tiles select the same split from the team width.
+            std::fill(gate_out.begin(), gate_out.end(), -81.0f);
+            std::fill(up_out.begin(), up_out.end(), -82.0f);
+            std::fill(down_out.begin(), down_out.end(), -83.0f);
+            const auto prepared = Kernel::tryExecuteStandaloneMoEOneRow(
+                std::span(gate_descs), std::span(down_descs), std::span(act_q8), hidden, intermediate);
+            ASSERT_TRUE(prepared.has_value());
+            ASSERT_TRUE(*prepared);
+            EXPECT_EQ(std::memcmp(gate_out.data(), ref_gate.data(), intermediate * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(up_out.data(), ref_up.data(), intermediate * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(down_out.data(), ref_down.data(), hidden * sizeof(float)), 0);
+        }
+    }
+}
+
+/**
+ * @test Grouped fused MoE FFN publishes serial bytes with column and row tails.
+ *
+ * hidden=288 and intermediate=352 leave a 32-column tail chunk in every
+ * projection; two experts own 4 and 3 route rows, so strips end in a native
+ * four-row tile and a three-row tail tile. Superblock sources need K % 256 and
+ * are covered by GroupedMoEFusedFFNAllFormatsReplay.
+ */
+TEST(RetainedCPUMegakernelReplay, GroupedMoEFusedFFNColumnAndRowTailsReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+
+    const auto &formats = quantizedMoEVerifierFormats();
+    constexpr int hidden = 288;
+    constexpr int intermediate = 352;
+    const int hidden_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    const int inter_blocks = intermediate / Q8_1Block::BLOCK_SIZE;
+    const auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    constexpr int unique_rows = 5;
+    constexpr std::array<int, 2> expert_rows{4, 3};
+    constexpr int route_rows = expert_rows[0] + expert_rows[1];
+    const auto base_hidden = makeDeterministicFloats(static_cast<size_t>(unique_rows * hidden), 91);
+
+    size_t covered = 0;
+    for (size_t fi = 0; fi < formats.size(); ++fi)
+    {
+        const auto &fmt = formats[fi];
+        if (fmt.source_is_superblock)
+            continue;
+        ++covered;
+        SCOPED_TRACE(::testing::Message() << "tails format=" << fmt.label);
+        std::array<std::unique_ptr<TensorBase>, 6> weights;
+        std::vector<std::unique_ptr<Kernel>> kernels;
+        for (int e = 0; e < 2; ++e)
+        {
+            weights[3 * e] = fmt.create({static_cast<size_t>(intermediate), static_cast<size_t>(hidden)}, 1200u + 10u * e + fi);
+            weights[3 * e + 1] = fmt.create({static_cast<size_t>(intermediate), static_cast<size_t>(hidden)}, 1300u + 10u * e + fi);
+            weights[3 * e + 2] = fmt.create({static_cast<size_t>(hidden), static_cast<size_t>(intermediate)}, 1400u + 10u * e + fi);
+            for (int m = 0; m < 3; ++m)
+            {
+                kernels.push_back(std::make_unique<Kernel>(weights[3 * e + m].get(), 0, -1, policy));
+                ASSERT_TRUE(kernels.back()->isValid());
+            }
+        }
+        const float scale = composedMoEVerifierInputMultiplier(*weights[0], *weights[1], 1.5f);
+        std::vector<float> hidden_fp32(static_cast<size_t>(unique_rows * hidden));
+        for (size_t i = 0; i < hidden_fp32.size(); ++i)
+            hidden_fp32[i] = base_hidden[i] * scale;
+        std::vector<Q8_1Block> unique_q8(static_cast<size_t>(unique_rows * hidden_blocks));
+        cpu::native_quantised::quantize_activations_to_q8_1(
+            hidden_fp32.data(), unique_q8.data(), unique_rows, hidden, hidden_blocks, policy);
+
+        std::array<int, route_rows> row_map{};
+        for (int i = 0; i < route_rows; ++i)
+            row_map[static_cast<size_t>(i)] = (i * 3) % unique_rows;
+
+        // Serial oracle per route row and owning expert.
+        std::vector<float> ref_down(static_cast<size_t>(route_rows * hidden));
+        std::vector<float> tmp_g(intermediate), tmp_u(intermediate), tmp_act(intermediate);
+        std::vector<Q8_1Block> tmp_q8(static_cast<size_t>(inter_blocks));
+        for (int i = 0; i < route_rows; ++i)
+        {
+            const int e = i < expert_rows[0] ? 0 : 1;
+            const Q8_1Block *rq = unique_q8.data() + static_cast<size_t>(row_map[static_cast<size_t>(i)] * hidden_blocks);
+            NativeQuantisedTestPartialStorage pg(kernels[3 * e]->packedWeights(), 1);
+            NativeQuantisedTestPartialStorage pu(kernels[3 * e + 1]->packedWeights(), 1);
+            NativeQuantisedTestPartialStorage pd(kernels[3 * e + 2]->packedWeights(), 1);
+            runGemvOracle(kernels[3 * e]->packedWeights(), rq, tmp_g.data(), pg.span(), 1);
+            runGemvOracle(kernels[3 * e + 1]->packedWeights(), rq, tmp_u.data(), pu.span(), 1);
+            primitives::compute_swiglu_gpu_aligned_expert_serial(tmp_g.data(), tmp_u.data(), tmp_act.data(), intermediate);
+            cpu::native_quantised::quantize_activations_to_q8_1(tmp_act.data(), tmp_q8.data(), 1, intermediate, inter_blocks, policy);
+            runGemvOracle(kernels[3 * e + 2]->packedWeights(), tmp_q8.data(),
+                          ref_down.data() + static_cast<size_t>(i * hidden), pd.span(), 1);
+        }
+
+        for (const int threads : {1, 3, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+            llaminar::v2::ThreadCountGuard team(threads);
+            std::vector<Q8_1Block> act_q8(static_cast<size_t>(route_rows * inter_blocks));
+            std::vector<float> down_out(static_cast<size_t>(route_rows * hidden), -91.0f);
+            std::vector<float> gate_buf(static_cast<size_t>(route_rows * intermediate));
+            std::vector<float> up_buf(static_cast<size_t>(route_rows * intermediate));
+            std::array<Desc, 4> gu_descs{};
+            std::array<Desc, 2> d_descs{};
+            int row_begin = 0;
+            for (int e = 0; e < 2; ++e)
+            {
+                const int rows = expert_rows[static_cast<size_t>(e)];
+                gu_descs[2 * e] = {.kernel = kernels[3 * e].get(), .input_q8 = unique_q8.data(),
+                    .output = gate_buf.data() + static_cast<size_t>(row_begin * intermediate),
+                    .rows = rows, .n = intermediate, .ldc = intermediate,
+                    .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                gu_descs[2 * e + 1] = {.kernel = kernels[3 * e + 1].get(), .input_q8 = unique_q8.data(),
+                    .output = up_buf.data() + static_cast<size_t>(row_begin * intermediate),
+                    .rows = rows, .n = intermediate, .ldc = intermediate,
+                    .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                d_descs[e] = {.kernel = kernels[3 * e + 2].get(),
+                    .input_q8 = act_q8.data() + static_cast<size_t>(row_begin * inter_blocks),
+                    .output = down_out.data() + static_cast<size_t>(row_begin * hidden),
+                    .rows = rows, .n = hidden, .ldc = hidden,
+                    .purpose = cpu::native_quantised::ProjectionRowsPurpose::Prefill};
+                row_begin += rows;
+            }
+            ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(
+                gu_descs, unique_q8.data(), unique_rows, hidden_blocks, row_map,
+                hidden, act_q8.data(), route_rows, intermediate, inter_blocks, d_descs));
+            for (int i = 0; i < route_rows; ++i)
+                EXPECT_EQ(std::memcmp(down_out.data() + static_cast<size_t>(i * hidden),
+                                      ref_down.data() + static_cast<size_t>(i * hidden),
+                                      static_cast<size_t>(hidden) * sizeof(float)), 0) << "route row " << i;
+        }
+    }
+    EXPECT_GE(covered, 9u);
+}
+
 /** @test NativeCPUCollectiveProgram AUTO selects UPI for arbitrary same-node counts and MPI cross-node. */
 TEST(RetainedCPUMegakernelReplay, NativeCPUCollectiveProgramAutoSelectsUPIOnSameNode)
 {
@@ -641,7 +869,11 @@ TEST(RetainedCPUMegakernelReplay, NativeCPUCollectiveProgramAutoSelectsUPIOnSame
 TEST(RetainedCPUMegakernelReplay, CPUNativeQuantisedTileConfigFloorKTilesContract)
 {
     using namespace cpu::native_quantised;
-    const auto &cache = CPUExecutionGeometry::local().cache;
+    // An explicit server-class geometry keeps this arithmetic contract
+    // independent of the host's cache observation (some VMs publish none).
+    const CPUCacheGeometry cache{.private_l2_bytes = 2u << 20, .shared_l3_bytes = 32u << 20,
+                                 .private_l2_ways = 16, .shared_l3_ways = 16};
+    ASSERT_TRUE(cache.isValid());
     const NativeQuantisedPreparedFootprint fp{
         .encoding = CPUNativeQuantisedEncoding::NibbleLUT,
         .is_asymmetric = false,

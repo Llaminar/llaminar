@@ -15,7 +15,15 @@ add_v2_test(V2_Unit_RetainedCPUMegakernelReplay
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
         "LLAMINAR_SKIP_ROCM_STARTUP=1")
 
-set(cpu_mk_isa_cells scalar)
+# The explicit scalar ISA is an admitted projection route only on x86: AArch64
+# native projections admit native instruction families exclusively
+# (neon_execution::instruction), so an ARM process never runs these
+# megakernels with scalar tiles. ARM qualifies every native cell instead.
+if(V2_CPU_TARGET_X86)
+    set(cpu_mk_isa_cells scalar)
+else()
+    set(cpu_mk_isa_cells)
+endif()
 foreach(cpu_mk_cell IN LISTS V2_CPU_NATIVE_ISA_CELLS)
     string(TOLOWER "${cpu_mk_cell}" cpu_mk_cell_name)
     list(APPEND cpu_mk_isa_cells "${cpu_mk_cell_name}")
