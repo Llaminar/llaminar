@@ -158,10 +158,12 @@ namespace llaminar2
             // nonterminal remainder must use its smaller existing graph too.
             // For example, 448 live rows under a 384-row cap require 384+64,
             // not 384+384. This changes neither row authority nor KV extent.
-            const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
                 buckets, runner_->get_position(), token_count,
                 plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()
                     ? PrefillChunkWidthPolicy::ExactRetained : PrefillChunkWidthPolicy::RetainedPadding);
+            // Model-declared atomic spans (image blocks) of this request.
+            policy.atomic_spans = prompt_atomic_spans_;
 
             PrefillChunkSchedule chunk_schedule = planPrefillChunkSchedule(policy);
             if (!chunk_schedule)
@@ -171,6 +173,13 @@ namespace llaminar2
                 return setError(failure_message + " (chunk planning failed: " +
                                 chunk_schedule.error + ")");
             }
+            LOG_DEBUG("[OrchestrationRunner] Prefill chunk schedule: " << [&] {
+                std::string text;
+                for (const auto &chunk : chunk_schedule.chunks)
+                    text += "[" + std::to_string(chunk.token_offset) + "+" + std::to_string(chunk.real_count) + "/" +
+                            std::to_string(chunk.bucket_seq_len) + "] ";
+                return text + "atomic_spans=" + std::to_string(policy.atomic_spans.size());
+            }());
 
             uint64_t local_padding_rows = 0;
             for (const auto &chunk : chunk_schedule.chunks)
@@ -384,8 +393,49 @@ namespace llaminar2
         }
     }
 
+    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
+        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows)
+    {
+        std::vector<int32_t> keyed = tokens;
+        for (std::size_t position = 0; position < rows.position_rows.size() && position < keyed.size(); ++position)
+        {
+            const int32_t row = rows.position_rows[position];
+            if (row <= 0)
+                continue;
+            // FNV-1a over the sentinel id and the row's content hash: exact
+            // FP32 bytes for host rows, the producing image inputs for rows a
+            // device tower writes at admission (no host copy exists).
+            std::uint64_t hash = 1469598103934665603ull;
+            const auto mix = [&hash](const void *data, std::size_t bytes) {
+                const auto *byte = static_cast<const unsigned char *>(data);
+                for (std::size_t i = 0; i < bytes; ++i) hash = (hash ^ byte[i]) * 1099511628211ull;
+            };
+            const std::uint64_t content = rows.rowContentHash(static_cast<std::size_t>(row - 1));
+            mix(&keyed[position], sizeof(int32_t));
+            mix(&content, sizeof(content));
+            // Negative ids never collide with a vocabulary token.
+            keyed[position] = -1 - static_cast<int32_t>(hash % 2147483646ull);
+        }
+        return keyed;
+    }
+
+    bool OrchestrationRunner::setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
+    {
+        if (rows && !rows->valid())
+            return setError("Prompt-embedding rows are malformed");
+        next_prompt_embedding_rows_ = std::move(rows);
+        return true;
+    }
+
     bool OrchestrationRunner::prefill(const std::vector<int32_t> &prompt_tokens)
     {
+        // Multimodal rows belong to exactly this request, even when it fails.
+        auto prompt_rows = std::move(next_prompt_embedding_rows_);
+        next_prompt_embedding_rows_.reset();
+        // Prefix keys hash token ids. Image sentinel ids are equal for every
+        // image, so positions that take a replacement row key on its content.
+        const std::vector<int32_t> prefix_key_tokens =
+            prompt_rows ? promptEmbeddingPrefixKeyTokens(prompt_tokens, *prompt_rows) : prompt_tokens;
         if (!initialization_lifecycle_.readyForInference())
         {
             setError("Runner not initialized");
@@ -449,6 +499,20 @@ namespace llaminar2
             return setError(
                 "Inference runner rejected request penalty policy at "
                 "request admission");
+        }
+        {
+            // A text request stages null, clearing the previous request's rows.
+            if (prompt_rows && prompt_rows->position_rows.size() > prompt_tokens.size())
+                return setError("Prompt-embedding rows name positions beyond the prompt");
+            // The bank map is indexed by absolute position: multimodal rows
+            // require a fresh sequence (no restored prefix or prior turn).
+            if (prompt_rows && runner_->get_position() != 0)
+                return setError("Multimodal prompt rows require a prefill from position 0");
+            prompt_atomic_spans_ = prompt_rows ? prompt_rows->atomic_spans : std::vector<std::pair<int, int>>{};
+            if (prompt_rows && mpi_coordinated_world)
+                return setError("Multimodal prompt rows are not implemented for multi-rank placements");
+            if (!runner_->stagePromptEmbeddingRows(std::move(prompt_rows)))
+                return setError("Inference runner rejected the request's prompt-embedding rows");
         }
 
         mtp_bypassed_ = false;
@@ -689,7 +753,7 @@ namespace llaminar2
                     return setError(
                         "Expert-only rank attempted to enter continuation prefix-cache admission");
                 }
-                PrefixLookupResult local_hit = runner_->lookupPrefix(prompt_tokens);
+                PrefixLookupResult local_hit = runner_->lookupPrefix(prefix_key_tokens);
                 PrefixParticipantLookup participant = makePrefixParticipantLookup(
                     mpi_ctx_ ? mpi_ctx_->rank() : 0,
                     runner_->primaryDeviceId(),
@@ -762,6 +826,12 @@ namespace llaminar2
                     return setError(error.str());
                 }
                 int matched_tokens = coordinated_hit.cached_tokens;
+                // An image span attends bidirectionally inside one chunk, and
+                // the raw window cannot reach its start from a later chunk.
+                // Archives end at a whole earlier prompt, never inside a span.
+                for (const auto &[begin, end] : prompt_atomic_spans_)
+                    if (matched_tokens > begin && matched_tokens < end)
+                        return setError("Prefix cache restore boundary lies inside a multimodal atomic span");
                 LOG_DEBUG("[OrchestrationRunner] Prefix cache lookup summary: local_tokens="
                           << local_hit.cached_tokens
                           << " coordinated_tokens=" << coordinated_hit.cached_tokens
@@ -1010,7 +1080,7 @@ namespace llaminar2
                 local_hit = local_hit.forHarvest(matched_tokens);
                 common_hit = common_hit.forHarvest(matched_tokens);
                 if (!runner_->preparePrefixHarvest(
-                        local_hit, prompt_tokens, harvest_schedule))
+                        local_hit, prefix_key_tokens, harvest_schedule))
                 {
                     return setError("Prefix cache prefill archive preparation failed");
                 }
@@ -1102,7 +1172,7 @@ namespace llaminar2
                     // here is essential: recurrent state cannot be rewound
                     // from the final prompt checkpoint on the next request.
                     const std::vector<int32_t> checkpoint_tokens(
-                        prompt_tokens.begin(), prompt_tokens.begin() + checkpoint);
+                        prefix_key_tokens.begin(), prefix_key_tokens.begin() + checkpoint);
                     if (!runner_->harvestPrefix(local_hit, checkpoint_tokens, checkpoint))
                         return setError("Prefix cache reusable-boundary harvest failed");
                 }
@@ -1152,7 +1222,7 @@ namespace llaminar2
                 }
                 if (!runner_->harvestPrefix(
                         local_hit,
-                        prompt_tokens,
+                        prefix_key_tokens,
                         static_cast<int>(prompt_tokens.size())))
                 {
                     return setError(

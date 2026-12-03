@@ -1,0 +1,138 @@
+/**
+ * @file PromptEmbeddingRows.h
+ * @brief Request-owned replacement embedding rows for prompt positions (multimodal input).
+ *
+ * A multimodal request carries rows produced outside the text graph (for
+ * DeepSeek-V4 vision: the learned image-sentinel vectors and the encoded image
+ * patches) together with a per-position map naming which row replaces the
+ * token embedding at that prompt position. The request layer builds this once;
+ * the participant admits it with the request's other inputs, and the model's
+ * embedding graph applies it. The value is immutable after construction and
+ * shared by the request pipeline, so admission never copies or mutates it.
+ *
+ * The rows have exactly one source (PromptEmbeddingRowSource):
+ *  - Host: @ref PromptEmbeddingRows::rows holds the FP32 rows; a GPU
+ *    participant uploads them in its request-admission H2D;
+ *  - Device: @ref PromptEmbeddingRows::device_rows carries host-prepared image
+ *    inputs and the producer that writes the rows directly into the
+ *    participant's bank on its request-admission stream (GPU vision tower);
+ *    no image row crosses the host boundary.
+ * valid() rejects a value that names both sources or neither consistently.
+ *
+ * Every bank row has a content hash (rowContentHash), which prefix-cache keys
+ * use instead of token ids at replaced positions: host rows hash their exact
+ * FP32 bytes, device rows carry the hash the producer's request layer derived
+ * from the image inputs.
+ */
+#pragma once
+
+#include "PromptEmbeddingDeviceEncoder.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace llaminar2
+{
+/** @brief Where a request's replacement rows are produced. */
+enum class PromptEmbeddingRowSource : std::uint8_t
+{
+    Host,   ///< FP32 rows in PromptEmbeddingRows::rows.
+    Device, ///< Rows produced in the bank by PromptEmbeddingRows::device_rows.
+};
+
+/** @brief Deferred device-produced rows: the producer and its host-prepared inputs. */
+struct PromptEmbeddingDeviceRows
+{
+    std::shared_ptr<const IPromptEmbeddingDeviceEncoder> encoder; ///< Producer on the participant's GPU.
+    std::vector<PromptImagePatches> images;                        ///< Inputs in bank-row order.
+    std::size_t row_count = 0;                                     ///< Learned rows + every image slot.
+    std::vector<std::uint64_t> row_hashes;                         ///< Content hash per bank row [row_count].
+
+    /** @return Whether the rows tile [0, row_count) exactly: learned rows, then each image in order. */
+    [[nodiscard]] bool valid(int width) const noexcept
+    {
+        if (!encoder || encoder->width() != width || row_hashes.size() != row_count) return false;
+        std::size_t next = encoder->learnedRowCount();
+        for (const auto &image : images)
+        {
+            if (image.bank_row != next || image.slotCount() == 0 || image.slotCount() > row_count - next ||
+                next > row_count)
+                return false;
+            next += image.slotCount();
+        }
+        return next == row_count;
+    }
+};
+
+/** @brief Immutable replacement rows and their prompt-position map. */
+struct PromptEmbeddingRows
+{
+    int width = 0;                          ///< Row width (the model's d_model).
+    std::vector<float> rows;                ///< Host source: [rowCount(), width] replacement rows (empty for Device).
+    /** Device source: deferred rows written into the bank at admission (null for Host). */
+    std::shared_ptr<const PromptEmbeddingDeviceRows> device_rows;
+    /**
+     * @brief Per prompt position: replacement row index + 1, or 0 to keep the token embedding.
+     * @details Covers the whole prompt (index = absolute position). Model graphs
+     * may restrict replacement further, e.g. to sentinel token ids.
+     */
+    std::vector<std::int32_t> position_rows;
+    /**
+     * @brief Prompt [begin, end) ranges one prefill chunk must hold whole.
+     * @details Model-declared (DeepSeek-V4: each image block START..END, which
+     * attends bidirectionally). Sorted and disjoint.
+     */
+    std::vector<std::pair<int, int>> atomic_spans;
+
+    /** @return The single source of the rows. */
+    PromptEmbeddingRowSource source() const noexcept
+    {
+        return device_rows ? PromptEmbeddingRowSource::Device : PromptEmbeddingRowSource::Host;
+    }
+
+    /** @return Number of replacement rows. */
+    std::size_t rowCount() const noexcept
+    {
+        if (device_rows) return device_rows->row_count;
+        return width > 0 ? rows.size() / static_cast<std::size_t>(width) : 0;
+    }
+
+    /**
+     * @brief Content hash of one bank row (row index, not map value).
+     * @details Host rows: FNV-1a over the exact FP32 bytes. Device rows: the
+     * request layer's hash of the producing inputs. Equal content yields equal
+     * hashes; the caller must pass row < rowCount() of a valid() value.
+     */
+    std::uint64_t rowContentHash(std::size_t row) const noexcept
+    {
+        if (device_rows) return device_rows->row_hashes[row];
+        std::uint64_t hash = 1469598103934665603ull;
+        const auto *byte = reinterpret_cast<const unsigned char *>(rows.data() + row * static_cast<std::size_t>(width));
+        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * sizeof(float); ++i)
+            hash = (hash ^ byte[i]) * 1099511628211ull;
+        return hash;
+    }
+
+    /** @return Whether the geometry is self-consistent (every map entry names a real row). */
+    bool valid() const noexcept
+    {
+        if (width <= 0) return false;
+        if (device_rows ? (!rows.empty() || !device_rows->valid(width))
+                        : rows.size() % static_cast<std::size_t>(width) != 0)
+            return false;
+        for (const auto v : position_rows)
+            if (v < 0 || static_cast<std::size_t>(v) > rowCount()) return false;
+        int previous_end = 0;
+        for (const auto &[begin, end] : atomic_spans)
+        {
+            if (begin < previous_end || end <= begin || static_cast<std::size_t>(end) > position_rows.size())
+                return false;
+            previous_end = end;
+        }
+        return true;
+    }
+};
+} // namespace llaminar2

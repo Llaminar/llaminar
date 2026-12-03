@@ -1014,7 +1014,7 @@ __device__ __forceinline__ void moeGateUpOriginalFoldSwiGLUQ8Task(
     uint64_t policy_partitions_8_15,
     uint64_t policy_partitions_16_23,
     uint64_t policy_partitions_24_31,
-    unsigned logical_tile,unsigned logical_route,unsigned logical_lane)
+    unsigned logical_tile,unsigned logical_route,unsigned logical_lane, float swiglu_limit)
 {
     static_assert(Loads==MoEGateUpFoldLoads::Original||Loads==MoEGateUpFoldLoads::TwoPartialLookahead);
     constexpr int TILE_N = 64;
@@ -1110,7 +1110,7 @@ __device__ __forceinline__ void moeGateUpOriginalFoldSwiGLUQ8Task(
 
     const float swiglu = active_lane
                              ? llaminar2::rocm::decode_equivalent::swigluValue(
-                                   gate_sum, up_sum)
+                                   gate_sum, up_sum, swiglu_limit)
                              : 0.0f;
     float block_abs_max = fabsf(swiglu);
     #pragma unroll
@@ -1164,7 +1164,7 @@ __device__ __forceinline__ void moeGateUpLastProducerBody(
     uint64_t policy_partitions_16_23,
     uint64_t policy_partitions_24_31,
     int maximum_k_partitions,
-    int8_t* swiglu_int8,float* swiglu_scales,llaminar2::NativeTileCompletionView completion)
+    int8_t* swiglu_int8,float* swiglu_scales,llaminar2::NativeTileCompletionView completion, float swiglu_limit)
 {
     using llaminar2::NativeTileCompletionDecision;
     const unsigned tiles=(static_cast<unsigned>(N)+63u)/64u;
@@ -1194,7 +1194,7 @@ __device__ __forceinline__ void moeGateUpLastProducerBody(
         gate_partials,up_partials,gate_descs,up_descs,nullptr,expert_ids,
         swiglu_int8,swiglu_scales,num_active,N,num_experts,
         policy_partitions_0_7,policy_partitions_8_15,policy_partitions_16_23,policy_partitions_24_31,
-        blockIdx.x,blockIdx.y,threadIdx.x);
+        blockIdx.x,blockIdx.y,threadIdx.x, swiglu_limit);
     // Invalid routes still discharge and reset their protocol without reading
     // stale Q8 bytes. All valid publication writes finish before reset/reuse.
     __syncthreads();

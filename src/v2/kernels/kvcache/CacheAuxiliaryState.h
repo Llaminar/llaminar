@@ -16,7 +16,7 @@ namespace llaminar2
 {
 class IKVCache;
 /** @brief Versioned model state identity; wrong-state attachment is a setup error. */
-enum class CacheAuxiliaryStateKind : std::uint32_t { QwenFlashNext = 1 };
+enum class CacheAuxiliaryStateKind : std::uint32_t { QwenFlashNext = 1, DeepSeekV4 = 2 };
 /** @brief Exact source/destination authority for an explicit cache-state I/O boundary. */
 enum class CacheAuxiliaryMemoryDomain : std::uint8_t { Host, Device };
 /** @brief Caller-retained admitted native state payload, independent of live contents. */

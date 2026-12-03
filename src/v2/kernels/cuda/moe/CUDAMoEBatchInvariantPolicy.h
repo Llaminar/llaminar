@@ -196,6 +196,8 @@ namespace llaminar2
     {
         std::int8_t *codes = nullptr;
         float *scales = nullptr;
+        /// Positive DeepSeek-V4 SwiGLU operand clamp applied before publication, or 0 for none.
+        float swiglu_limit = 0.0f;
     };
 
     /** @brief Select the original FP32 input or the fused gate producer's Q8 output. */

@@ -90,6 +90,11 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
     if(!device.is_rocm()||!generation||isGraphCaptureActive())
         throw std::invalid_argument("Full native HC/FFN requires its original cold ROCm owner");
     validateFullNativeHCFFNBoundary(args);
+    // The fused suffix evaluates plain SwiGLU. Its prefix is the Qwen4Exp
+    // low-rank HC mixer, and no model using that mixer declares an operand
+    // limit; a clamped expert must run on an owner that applies it.
+    if(args.suffix.ffn.routed_swiglu_limit>0.0f||args.suffix.ffn.shared_swiglu_limit>0.0f)
+        throw std::invalid_argument("Full native HC/FFN implements no SwiGLU operand limit");
     resolvePersistentHCReadPolicy(args.prefix.hc,args.prefix.output_demand);
     const auto original_suffix=resolveNativeLayoutRouterFFNGeometry(device,args.suffix,masks,generation);
     validateFullPublishedProjectionPolicies(args.suffix.ffn,masks);

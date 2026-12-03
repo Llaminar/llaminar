@@ -4760,6 +4760,10 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
 
         if (routed_deps_ok && gate_deps_ok && all_experts_local_native && gate_ok)
         {
+            // The fused one-row plan evaluates plain SwiGLU after the Qwen4Exp
+            // low-rank HC mixer; no model using that mixer declares an operand limit.
+            if (rp.swiglu_activation.clampsOperands())
+                throw std::invalid_argument("Retained CPU FFN megakernel implements no SwiGLU operand limit");
             routed_params = rp;
             gate_params = gp;
             terminal_name = gate_name;

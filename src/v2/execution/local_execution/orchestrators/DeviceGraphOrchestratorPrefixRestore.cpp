@@ -813,9 +813,15 @@ namespace llaminar2
         }
 
         result = result.clampedTo(result.payload_plan->boundedTokenCount(result.blocks));
-        while (!result.blocks.empty() &&
-               prefix_layout_.includes_hybrid_state &&
-               !result.blocks.back().has_hybrid_state)
+        // A restore must end where the archive holds the complete frontier
+        // state: a recurrent image, or the model endpoint (window ring and
+        // carried compressor rows) for model-state layers.
+        const auto lacks_restore_endpoint = [&](const PrefixBlockHandle &block)
+        {
+            return (prefix_layout_.includes_hybrid_state && !block.has_hybrid_state) ||
+                   (prefix_layout_.model_state_layers > 0 && !block.layout.main_auxiliary.includes_endpoint);
+        };
+        while (!result.blocks.empty() && lacks_restore_endpoint(result.blocks.back()))
         {
             result.blocks.pop_back();
             result.cached_tokens = result.blocks.empty()
@@ -1312,6 +1318,15 @@ namespace llaminar2
                         {{"tokens", std::to_string(handle.key.token_count)}});
                 }
             }
+        }
+
+        // Model-state layers have no attention block or recurrent image that
+        // advances the cache frontier; publish the authenticated restored
+        // length after their banks imported, on the same ordered stream.
+        if (prefix_layout_.model_state_layers > 0 &&
+            !state_.kv_cache->importModelStateFrontier(seq_idx, hit.cached_tokens, stream))
+        {
+            return fail("model-state prefix frontier publication failed");
         }
 
         bool hybrid_imported = true;

@@ -14,7 +14,8 @@ namespace
         int8_t *__restrict__ A_int8,
         float *__restrict__ scales_A_blockwise,
         int num_active,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int slot = blockIdx.x;
         if (slot >= num_active)
@@ -36,7 +37,7 @@ namespace
         {
             const int block_start = block_idx * kBlockSize;
             publish_decode_swiglu_q8(gate[block_start + lane], up[block_start + lane],
-                row_int8 + block_start, row_scales + block_idx, lane);
+                row_int8 + block_start, row_scales + block_idx, lane, swiglu_limit);
         }
     }
 
@@ -226,7 +227,7 @@ namespace
             const int lane = threadIdx.x & 31;
             const auto index = static_cast<size_t>(slot) * N + n - lane;
             publish_decode_swiglu_q8(gate_sum, up_sum,
-                swiglu.codes + index, swiglu.scales + index / 32, lane);
+                swiglu.codes + index, swiglu.scales + index / 32, lane, swiglu.swiglu_limit);
         }
         else
         {
@@ -545,7 +546,8 @@ namespace
         int d_model,
         int intermediate,
         int num_experts,
-        llaminar2::DeviceMoEWeightFormat format)
+        llaminar2::DeviceMoEWeightFormat format,
+        float swiglu_limit)
     {
         __shared__ float sums[kThreads];
         const int n = static_cast<int>(blockIdx.x);
@@ -580,7 +582,7 @@ namespace
                     const float up = up_rows[route][k];
                     const float swiglu =
                         llaminar2::device_swiglu_contract::swigluValue(
-                            gate, up);
+                            gate, up, swiglu_limit);
                     sum = fmaf(
                         swiglu,
                         load_floating_moe_weight(
@@ -647,7 +649,8 @@ namespace
         int intermediate,
         int d_model,
         int num_experts,
-        llaminar2::DeviceMoEWeightFormat format)
+        llaminar2::DeviceMoEWeightFormat format,
+        float swiglu_limit)
     {
         namespace warp = llaminar2::device_moe_floating_warp;
         const int lane = threadIdx.x % warp::width;
@@ -695,7 +698,7 @@ namespace
         if (lane == 0)
         {
             const size_t index = static_cast<size_t>(grouped_slot) * intermediate + n;
-            grouped_swiglu[index] = ready ? llaminar2::device_swiglu_contract::swigluValue(gate_sum, up_sum) : 0.0f;
+            grouped_swiglu[index] = ready ? llaminar2::device_swiglu_contract::swigluValue(gate_sum, up_sum, swiglu_limit) : 0.0f;
         }
     }
 
@@ -1317,7 +1320,8 @@ extern "C"
         int num_experts,
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
-        void *stream)
+        void *stream,
+        float swiglu_limit)
     {
         if (!d_gate_rows || !d_up_rows || !d_down_descs || !d_expert_ids ||
             (!d_route_weights && (d_output || !d_canonical_routes)) ||
@@ -1348,7 +1352,8 @@ extern "C"
                 d_model,
                 intermediate,
                 num_experts,
-                format);
+                format,
+                swiglu_limit);
         return finishLaunch(
             "cudaMoE_grouped_swiglu_down_floating_decode_table");
     }
@@ -1381,7 +1386,8 @@ extern "C"
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
         void *stream,
-        const llaminar2::MoEPrefillProjectionExecution &execution)
+        const llaminar2::MoEPrefillProjectionExecution &execution,
+        float swiglu_limit)
     {
         const bool raw_cohort =
             execution.routeWeighting() == llaminar2::MoEExpertRouteWeighting::CompletedCohort;
@@ -1423,7 +1429,8 @@ extern "C"
                     intermediate,
                     d_model,
                     num_experts,
-                    format);
+                    format,
+                    swiglu_limit);
             if (!finishLaunch("cudaMoE_grouped_floating_prefill_gate_up"))
                 return false;
         }
@@ -1699,7 +1706,8 @@ extern "C"
         int k_partitions,
         int device_idx,
         void *stream,
-        llaminar2::CUDAMoEDecodeDownInput input)
+        llaminar2::CUDAMoEDecodeDownInput input,
+        float swiglu_limit)
     {
         const bool valid_k_partitions =
             k_partitions ==
@@ -1727,7 +1735,8 @@ extern "C"
         if (input == DownInput::FloatGateUp)
         {
             grouped_swiglu_quantize_blockwise_kernel<<<num_active, kThreads, 0, cuda_stream>>>(
-                d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate);
+                d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate,
+                swiglu_limit);
             if (!finishLaunch("cudaMoE_grouped_swiglu_quantize"))
                 return false;
         }
@@ -1848,7 +1857,8 @@ extern "C"
         uint8_t codebook_id,
         int k_partitions,
         int device_idx,
-        void *stream)
+        void *stream,
+        float swiglu_limit)
     {
         const bool valid_k_partitions =
             k_partitions ==
@@ -1865,7 +1875,8 @@ extern "C"
         cudaSetDevice(device_idx);
         cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
         grouped_swiglu_quantize_blockwise_kernel<<<num_active, kThreads, 0, cuda_stream>>>(
-            d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate);
+            d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate,
+            swiglu_limit);
         if (!finishLaunch("cudaMoE_grouped_swiglu_runtime_quantize"))
             return false;
 

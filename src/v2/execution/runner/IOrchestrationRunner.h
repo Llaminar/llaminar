@@ -20,6 +20,7 @@
  */
 
 #pragma once
+#include "../PromptEmbeddingRows.h"
 #include "snapshots/SnapshotInfo.h"
 
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
@@ -505,6 +506,18 @@ namespace llaminar2
         virtual bool prefill(const std::vector<int32_t> &tokens) = 0;
 
         /**
+         * @brief Attach prompt-embedding replacement rows (multimodal input) to the next prefill().
+         * @param rows Immutable rows indexed by prompt position; consumed by exactly one prefill().
+         * @return False when this runner cannot apply multimodal rows at all.
+         * @details A runner that accepts the rows must apply them or fail that
+         * prefill; it may never silently run the prompt as text.
+         */
+        virtual bool setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
+        {
+            return !rows;
+        }
+
+        /**
          * @brief Observe completion of the latest inference transaction for host timing.
          *
          * GPU implementations wait on the exact durable terminal event published
@@ -901,6 +914,15 @@ namespace llaminar2
          * runner's primary device.
          */
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
+
+        /**
+         * @brief Rank-bound physical-memory authority published at initialization.
+         * @return The same ledger that admitted this runner's plan, or null for
+         *         runners without an admitted plan (tests, adapters). Startup
+         *         owners outside the runner (the --mmproj device vision tower)
+         *         claim their admitted lines through it; never a second ledger.
+         */
+        virtual std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const { return nullptr; }
 
         // =====================================================================
         // Advanced

@@ -390,6 +390,10 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # One cold exact setup stream retires native frame initialization before
         # its addresses enter captured broadcasts. Replay/reset cannot enter create.
         ("src/v2/collective/DeviceCountedAllGather.cpp", "DeviceCountedAllGather::create", "worker_stream", 1),
+        # Startup-only weight upload of the DeepSeek-V4 device vision tower:
+        # each bounded host staging region retires before it is reused. Request
+        # encoding (encodeIntoBank) orders by events and never synchronizes.
+        ("src/v2/kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu", "DeepSeekV4DeviceVisionTower::create", "worker_stream", 1),
         # Sole cold metadata publication event, completed before raw sequence
         # pointers reach independent streams; never a reset/append/capture wait.
         ("src/v2/kernels/KVCacheMetadataInitialization.h", "completeColdKVMetadataInitialization", "backend_event", 1),

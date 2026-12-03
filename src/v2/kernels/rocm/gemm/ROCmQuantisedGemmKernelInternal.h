@@ -419,7 +419,8 @@ namespace llaminar2
                 int M, int N_single, int K,
                 uint8_t arithmetic_policy_codebook_id,
                 int device_id, void *stream,
-                const int *d_live_rows);
+                const int *d_live_rows,
+                float swiglu_limit);
 
             // NativeQuantised GEMV: lossless decode with FP16 per-block scales.
             // Supports all ≤6-bit quantized formats via codebook_id:

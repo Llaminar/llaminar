@@ -965,7 +965,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                         num_experts,
                         gateup_table.weight_format,
                         device_ordinal_,
-                        producer_stream, execution);
+                        producer_stream, execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -1233,7 +1233,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     device_ordinal_,
-                    producer_stream, execution);
+                    producer_stream, execution, CUDAMoERuntimeGateContract{}, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -1475,7 +1475,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                         num_experts,
                         gateup_table.weight_format,
                         device_ordinal_,
-                        producer_stream, execution);
+                        producer_stream, execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -1769,7 +1769,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     device_ordinal_,
-                    producer_stream, execution, gate_contract);
+                    producer_stream, execution, gate_contract, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -2421,7 +2421,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   table.num_experts,
                   table.weight_format,
                   device_ordinal_,
-                  stream)
+                  stream,
+                  swiglu_limit_)
             : cudaMoE_grouped_swiglu_down_native_quantised_decode_table_kpart(
                   d_gate_ptrs,
                   d_up_ptrs,
@@ -2440,7 +2441,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   table.codebook_id,
                   k_partitions,
                   device_ordinal_,
-                  stream);
+                  stream, CUDAMoEDecodeDownInput::FloatGateUp, swiglu_limit_);
         if (ok)
         {
             markDeviceWritten(output, device, stream);
@@ -2808,7 +2809,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             table.codebook_id,
             k_partitions,
             device_ordinal_,
-            stream);
+            stream, CUDAMoEDecodeDownInput::FloatGateUp, swiglu_limit_);
         if (ok)
         {
             markDeviceWritten(output, device, stream);
@@ -3624,7 +3625,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   gateup_k_partitions,
                   device_ordinal_,
                   stream,
-                  {d_decode_swiglu_int8_, d_decode_swiglu_scales_});
+                  {d_decode_swiglu_int8_, d_decode_swiglu_scales_, swiglu_limit_});
         if (!gateup_ok)
             return false;
 
@@ -3643,7 +3644,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   down_table.num_experts,
                   down_table.weight_format,
                   device_ordinal_,
-                  stream)
+                  stream,
+                  swiglu_limit_)
             : cudaMoE_grouped_swiglu_down_native_quantised_decode_table_kpart(
                   nullptr,
                   nullptr,
@@ -3663,7 +3665,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   down_k_partitions,
                   device_ordinal_,
                   stream,
-                  CUDAMoEDecodeDownInput::PublishedSwiGLU);
+                  CUDAMoEDecodeDownInput::PublishedSwiGLU,
+                  swiglu_limit_);
         if (!down_ok)
             return false;
 
@@ -3951,7 +3954,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             table.codebook_id,
             k_partitions,
             device_ordinal_,
-            stream);
+            stream,
+            swiglu_limit_);
 
         if (ok)
         {

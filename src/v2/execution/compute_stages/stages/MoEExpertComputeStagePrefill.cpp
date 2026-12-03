@@ -1089,7 +1089,8 @@ namespace llaminar2
                       "shared grouped verifier setup failed");
             return false;
         }
-        if (!kernel->executeGroupedPrefillPipeline(
+        kernel->setExpertSwiGLUActivationPolicy(params_.shared_swiglu_activation);
+        const bool shared_ok = kernel->executeGroupedPrefillPipeline(
                 params_.input,
                 combined_shared_output_.get(),
                 combined_shared_gateup_desc_table_id_,
@@ -1098,7 +1099,9 @@ namespace llaminar2
                 d_model,
                 intermediate,
                 /*num_experts=*/1,
-                /*top_k=*/1))
+                /*top_k=*/1);
+        kernel->setExpertSwiGLUActivationPolicy(params_.swiglu_activation);
+        if (!shared_ok)
         {
             LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
                       "shared grouped verifier failed");

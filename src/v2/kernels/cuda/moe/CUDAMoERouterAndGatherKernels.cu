@@ -1871,7 +1871,8 @@ __global__ void softmax_topk_decode_descriptors_kernel(
         }
     }
 
-    __global__ void swiglu_kernel(float *__restrict__ gate, const float *__restrict__ up, int count)
+    __global__ void swiglu_kernel(float *__restrict__ gate, const float *__restrict__ up, int count,
+                                  float swiglu_limit)
     {
         // Process four contiguous elements per thread via float4 to cut the load/store
         // instruction count 4×. count (= m*intermediate) is not guaranteed to be a
@@ -1881,7 +1882,11 @@ __global__ void softmax_topk_decode_descriptors_kernel(
         if (idx < n4)
         {
             float4 g = reinterpret_cast<float4 *>(gate)[idx];
-            const float4 u = reinterpret_cast<const float4 *>(up)[idx];
+            float4 u = reinterpret_cast<const float4 *>(up)[idx];
+            llaminar2::device_swiglu_contract::clampOperands(g.x, u.x, swiglu_limit);
+            llaminar2::device_swiglu_contract::clampOperands(g.y, u.y, swiglu_limit);
+            llaminar2::device_swiglu_contract::clampOperands(g.z, u.z, swiglu_limit);
+            llaminar2::device_swiglu_contract::clampOperands(g.w, u.w, swiglu_limit);
             g.x = silu(g.x) * u.x;
             g.y = silu(g.y) * u.y;
             g.z = silu(g.z) * u.z;
@@ -1892,7 +1897,26 @@ __global__ void softmax_topk_decode_descriptors_kernel(
         const int tail_base = n4 << 2;
         const int tail_idx = tail_base + idx;
         if (idx < (count & 3) && tail_idx < count)
-            gate[tail_idx] = silu(gate[tail_idx]) * up[tail_idx];
+        {
+            float g = gate[tail_idx];
+            float u = up[tail_idx];
+            llaminar2::device_swiglu_contract::clampOperands(g, u, swiglu_limit);
+            gate[tail_idx] = silu(g) * u;
+        }
+    }
+
+    /** @brief Clamp materialized DeepSeek-V4 SwiGLU operands in place (exact min/max). */
+    __global__ void swiglu_clamp_operands_kernel(
+        float *__restrict__ gate, float *__restrict__ up, int count, float swiglu_limit)
+    {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= count)
+            return;
+        float g = gate[idx];
+        float u = up[idx];
+        llaminar2::device_swiglu_contract::clampOperands(g, u, swiglu_limit);
+        gate[idx] = g;
+        up[idx] = u;
     }
 
     __global__ void weighted_add_kernel(float *__restrict__ output, const float *__restrict__ input, float weight, int count)
@@ -2406,10 +2430,203 @@ __global__ void softmax_topk_decode_descriptors_kernel(
         }
     }
 
+
+    /**
+     * @brief DeepSeek-V4 sqrt(softplus) selection expressed as router logits.
+     *
+     * Each row's raw logits are replaced by log(s) for the selected experts and
+     * -1e30 elsewhere, where s = sqrt(softplus(logit)) and the selection is the
+     * top-k of s + bias (ascending expert id on ties) or the token's hash row.
+     * The unchanged softmax/top-k kernels then select exactly that set with
+     * normalized weights s / sum(s); the route scale is applied afterwards.
+     */
+    template <bool Partitioned = false>
+    __global__ void scored_router_logit_transform_kernel(
+        float *__restrict__ logits, int seq_len, int num_experts, int top_k,
+        const float *__restrict__ bias, const int32_t *__restrict__ hash_table, int hash_vocab,
+        const int32_t *__restrict__ token_ids, const int *__restrict__ effective_seq_len,
+        llaminar2::DeviceRowPartition partition = {}, const float *__restrict__ image_bias = nullptr,
+        int32_t image_base = 0, int32_t image_count = 0)
+    {
+        // Partitioned (owned-row) routing keeps compact local logit rows while
+        // hash routing reads the token at the row's original coordinate.
+        const int row = blockIdx.x;
+        int token_row = row;
+        if constexpr (Partitioned)
+        {
+            const auto span = partition.resolve(seq_len, effective_seq_len);
+            if (row >= span.count)
+                return;
+            token_row = span.first + row;
+        }
+        else
+        {
+            int live = seq_len;
+            if (effective_seq_len)
+                live = min(max(*effective_seq_len, 0), seq_len);
+            if (row >= live)
+                return;
+        }
+        __shared__ float scores[kMaxExperts];
+        __shared__ float keys[kMaxExperts];
+        __shared__ int chosen[kMaxTopK];
+        __shared__ float best_value[kThreads];
+        __shared__ int best_index[kThreads];
+        float *row_logits = logits + static_cast<size_t>(row) * num_experts;
+        // DeepSeek-V4 vision: image sentinels select by s + exp_probs_b_vl on every layer.
+        bool image_row = false;
+        if (image_bias && token_ids)
+        {
+            const int32_t token = token_ids[token_row];
+            image_row = token >= image_base && token < image_base + image_count;
+        }
+        const bool hashed = hash_table && !image_row;
+        const float *select_bias = image_row ? image_bias : bias;
+        for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
+        {
+            const float x = row_logits[e];
+            const float s = sqrtf(x > 20.0f ? x : log1pf(expf(x)));
+            scores[e] = s;
+            keys[e] = hashed ? 0.0f : s + select_bias[e];
+        }
+        __syncthreads();
+        if (hashed)
+        {
+            if (threadIdx.x == 0)
+            {
+                const int token = token_ids[token_row];
+                if (token < 0 || token >= hash_vocab)
+                    __trap();
+                for (int k = 0; k < top_k; ++k)
+                    chosen[k] = hash_table[static_cast<size_t>(token) * top_k + k];
+            }
+        }
+        else
+        {
+            for (int k = 0; k < top_k; ++k)
+            {
+                float value = -INFINITY;
+                int index = num_experts;
+                for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
+                    if (keys[e] > value || (keys[e] == value && e < index))
+                    {
+                        value = keys[e];
+                        index = e;
+                    }
+                best_value[threadIdx.x] = value;
+                best_index[threadIdx.x] = index;
+                __syncthreads();
+                for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+                {
+                    if (threadIdx.x < stride)
+                    {
+                        const float other = best_value[threadIdx.x + stride];
+                        const int other_index = best_index[threadIdx.x + stride];
+                        if (other > best_value[threadIdx.x] ||
+                            (other == best_value[threadIdx.x] && other_index < best_index[threadIdx.x]))
+                        {
+                            best_value[threadIdx.x] = other;
+                            best_index[threadIdx.x] = other_index;
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (threadIdx.x == 0)
+                {
+                    chosen[k] = best_index[0];
+                    keys[best_index[0]] = -INFINITY;
+                }
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
+        {
+            bool selected = false;
+            for (int k = 0; k < top_k; ++k)
+                selected |= chosen[k] == e;
+            row_logits[e] = selected ? logf(scores[e]) : -1.0e30f;
+        }
+    }
+
+    /** @brief Multiply published prefill route weights by the route scale. */
+    __global__ void scale_route_weights_kernel(
+        float *__restrict__ weights, int seq_len, int top_k, float scale, const int *__restrict__ effective_seq_len)
+    {
+        int live = seq_len;
+        if (effective_seq_len)
+            live = min(max(*effective_seq_len, 0), seq_len);
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index < live * top_k)
+            weights[index] *= scale;
+    }
+
+    /** @brief Multiply this participant's compact owned-row route weights by the route scale. */
+    __global__ void scale_owned_route_weights_kernel(
+        llaminar2::MoERouterSelectedRoute *__restrict__ selected, int capacity, int top_k, float scale,
+        const int *__restrict__ live_rows, llaminar2::DeviceRowPartition partition)
+    {
+        const int count = partition.resolve(capacity, live_rows).count;
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index < count * top_k)
+            selected[index].weight *= scale;
+    }
+
+    /** @brief Multiply the published decode runtime route weights (and legacy copy) by the route scale. */
+    __global__ void scale_runtime_route_weights_kernel(
+        DeviceMoELayerRuntimeView *__restrict__ runtime, float *legacy_weights, int top_k, float scale)
+    {
+        const int k = threadIdx.x;
+        if (k >= top_k)
+            return;
+        runtime->topk_weights[k] *= scale;
+        if (legacy_weights)
+            legacy_weights[k] *= scale;
+    }
 } // namespace
 
 extern "C"
 {
+    bool cudaMoE_scored_router_logit_transform(
+        float *logits, int seq_len, int num_experts, int top_k,
+        const float *bias, const int32_t *hash_table, int hash_vocab, const int32_t *token_ids,
+        const int *effective_seq_len, int device_idx, void *stream,
+        const float *image_bias, int32_t image_base, int32_t image_count)
+    {
+        if (!logits || !stream || seq_len <= 0 || num_experts <= 0 || num_experts > kMaxExperts ||
+            top_k <= 0 || top_k > kMaxTopK || top_k > num_experts || (hash_table ? !token_ids : !bias) ||
+            (image_bias && !token_ids))
+            return false;
+        cudaSetDevice(device_idx);
+        scored_router_logit_transform_kernel<<<seq_len, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, seq_len, num_experts, top_k, bias, hash_table, hash_vocab, token_ids, effective_seq_len,
+            {}, image_bias, image_base, image_count);
+        return finishLaunch("cudaMoE_scored_router_logit_transform");
+    }
+
+    bool cudaMoE_scale_route_weights(float *weights, int seq_len, int top_k, float scale,
+                                     const int *effective_seq_len, int device_idx, void *stream)
+    {
+        if (!weights || !stream || seq_len <= 0 || top_k <= 0)
+            return false;
+        cudaSetDevice(device_idx);
+        const int total = seq_len * top_k;
+        scale_route_weights_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            weights, seq_len, top_k, scale, effective_seq_len);
+        return finishLaunch("cudaMoE_scale_route_weights");
+    }
+
+    bool cudaMoE_scale_runtime_route_weights(void *runtime_layer, float *legacy_weights, int top_k, float scale,
+                                             int device_idx, void *stream)
+    {
+        if (!runtime_layer || !stream || top_k <= 0 || top_k > kMaxTopK)
+            return false;
+        cudaSetDevice(device_idx);
+        scale_runtime_route_weights_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<DeviceMoELayerRuntimeView *>(runtime_layer), legacy_weights, top_k, scale);
+        return finishLaunch("cudaMoE_scale_runtime_route_weights");
+    }
+
 bool cudaMoE_internal_quantize_hidden_blockwise(
     const float *hidden, int8_t *hidden_q8, float *hidden_scales, int K, void *stream)
 {
@@ -3334,13 +3551,26 @@ __attribute__((visibility("default"))) bool cudaMoE_softmax_topk_decode_selected
         return finishLaunch("cudaMoE_shared_expert_column_gate_add");
     }
 
-    bool cudaMoE_swiglu(float *gate, const float *up, int count, int device_idx, void *stream)
+    bool cudaMoE_swiglu(float *gate, const float *up, int count, int device_idx, void *stream,
+        float swiglu_limit)
     {
         cudaSetDevice(device_idx);
         // One thread per float4 lane; ceil(count/4) threads cover both the vectorized
         // bulk and the (<4) scalar tail.
-        swiglu_kernel<<<blocksFor((count + 3) >> 2), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(gate, up, count);
+        swiglu_kernel<<<blocksFor((count + 3) >> 2), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(gate, up, count, swiglu_limit);
         return finishLaunch("cudaMoE_swiglu");
+    }
+
+    bool cudaMoE_swiglu_clamp_operands(float *gate, float *up, int count, float swiglu_limit,
+                                       int device_idx, void *stream)
+    {
+        if (!gate || !up || count <= 0 || !(swiglu_limit > 0.0f) || !stream)
+            return false;
+        if (cudaSetDevice(device_idx) != cudaSuccess)
+            return false;
+        swiglu_clamp_operands_kernel<<<blocksFor(count), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            gate, up, count, swiglu_limit);
+        return finishLaunch("cudaMoE_swiglu_clamp_operands");
     }
 
     bool cudaMoE_weighted_add(float *output, const float *input, float weight, int count, int device_idx, void *stream)
@@ -3428,11 +3658,31 @@ namespace llaminar2::cuda
                 launch.capacity, launch.width, launch.experts, launch.live_rows, launch.partition);
             if (!finishLaunch("cudaMoE_owned_bf16_logits")) return false;
         }
+        // sqrt(softplus) score/hash routing (DeepSeek-V4) rewrites the compact
+        // logits exactly as the complete-row router does: the chosen experts
+        // keep log(s), so the normalized softmax below yields s / sum(s).
+        const auto &scored = launch.scored;
+        if (scored.enabled && rows > 0)
+        {
+            scored_router_logit_transform_kernel<true><<<rows, kThreads, 0, native_stream>>>(
+                launch.logits, launch.capacity, launch.experts, launch.top_k, scored.bias,
+                scored.hash_table, scored.hash_vocab, scored.token_ids, launch.live_rows, launch.partition,
+                scored.image_bias, scored.image_sentinel_base, scored.image_sentinel_count);
+            if (!finishLaunch("cudaMoE_owned_scored_transform")) return false;
+        }
         softmax_topk_kernel<true><<<std::max(1, rows), kThreads, 0, native_stream>>>(
             launch.logits, nullptr, nullptr, launch.capacity, launch.experts,
-            launch.top_k, launch.normalize, launch.live_rows, nullptr, launch.partition,
+            launch.top_k, launch.normalize || scored.enabled, launch.live_rows, nullptr, launch.partition,
             launch.selected, launch.selected_bytes);
-        return finishLaunch("cudaMoE_owned_topk");
+        if (!finishLaunch("cudaMoE_owned_topk")) return false;
+        if (scored.enabled && scored.route_scale != 1.0f && rows > 0)
+        {
+            const int slots = rows * launch.top_k;
+            scale_owned_route_weights_kernel<<<(slots + kThreads - 1) / kThreads, kThreads, 0, native_stream>>>(
+                launch.selected, launch.capacity, launch.top_k, scored.route_scale, launch.live_rows, launch.partition);
+            if (!finishLaunch("cudaMoE_owned_route_scale")) return false;
+        }
+        return true;
     }
 
     bool publishRouterOwnedRows(const MoERouterRowPublication &publication, void *stream)

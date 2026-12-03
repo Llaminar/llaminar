@@ -1742,6 +1742,12 @@ namespace llaminar2
                     .add(
                         PhysicalMemoryOwner::ActivationTransportStaging,
                         activation_staging_bytes);
+                // The request vision tower: device weights/workspace on the
+                // continuation GPU, host request/load bytes on the rank's one
+                // host resource (cpu:0, like the other per-rank host owners).
+                if (input.vision_tower && (device == DeviceId::cpu() || device.is_gpu()))
+                    for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                        additions.add(owner, input.vision_tower->bytesFor(device, owner));
                 physical_plan_builder.add(additions.build());
             }
 

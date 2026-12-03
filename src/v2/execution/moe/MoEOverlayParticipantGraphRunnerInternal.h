@@ -37,6 +37,7 @@
 #include "MoECPUExpertWorkspaceSource.h"
 #include "execution/compute_stages/stages/MoECPUExpertShardRouteStage.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
 #include "MoEOverlayHostServiceContract.h"
 #include "MoEOverlayParticipantResidency.h"
 #include "MoEExpertOverlayPreparationPlan.h"

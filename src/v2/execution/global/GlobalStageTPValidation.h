@@ -37,6 +37,11 @@ namespace llaminar2
             result.addError("Global stage TP validation requires the exact original rank and sealed local stages");
             return result;
         }
+        // Stage configs are projected without the parent's pipeline stages, so
+        // the per-stage TPPPValidator below cannot see the split. DeepSeek-V4
+        // has no pipeline-stage graph (DeepSeekV4TopologySupport.h).
+        if (model.architecture() == "deepseek4" && resolved.globalPipeline()->stages.size() > 1)
+            result.addError(deepseek4::kPipelineParallelUnimplemented);
         const auto actions = GlobalPPRankPlanBuilder::build(*resolved.globalPipeline(), original_rank);
         const auto local = actions.executeStages();
         if (local.size() != resolved.pipelineStages().size())

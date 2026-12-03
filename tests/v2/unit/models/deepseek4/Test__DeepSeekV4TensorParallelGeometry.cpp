@@ -1,0 +1,159 @@
+/**
+ * @file Test__DeepSeekV4TensorParallelGeometry.cpp
+ * @brief Device-free contracts of the group-aligned DeepSeek-V4 dense TP partition and its arena BOM.
+ *
+ * DeepSeekV4TensorParallelGeometry is the geometry layer of the planned dense
+ * TP; it is not wired into the graph or admission yet. These tests pin:
+ *  - partition geometry: every width 1..G gives contiguous, complete,
+ *    group-aligned head ownership with the remainder on the earliest
+ *    participants (G = 8: 3,3,2 groups for three participants), and widths
+ *    outside [1, G] fail explicitly;
+ *  - tensor intervals: attn_q_b rows, attn_sinks, attn_output_a rows and
+ *    attn_output_b columns tile their original axes exactly once;
+ *  - the participant arena BOM for N = 1..4 at release geometry: N = 1 is the
+ *    existing single-device inventory byte for byte; each participant pays the
+ *    replicated banks, indexer and trunk in full plus only its own
+ *    query/attention scratch and wo_a output; context growth per participant
+ *    equals single-device growth (replicated pools, 3,514 B/token).
+ */
+#include <gtest/gtest.h>
+
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+using namespace llaminar2;
+
+namespace
+{
+/** @brief Release DeepSeek-V4-Flash geometry (64 heads x 512, 8 wo_a groups of rank 1024). */
+DeepSeekV4MemoryGeometry releaseGeometry()
+{
+    return {43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+}
+
+/** @brief Synthetic geometry with a different heads-per-group ratio (16 heads, 4 groups). */
+DeepSeekV4MemoryGeometry narrowGeometry()
+{
+    auto geometry = releaseGeometry();
+    geometry.heads = 16;
+    geometry.o_groups = 4;
+    geometry.o_rank = 256;
+    return geometry;
+}
+
+/** @brief Expect @p intervals to tile [0, total) in order without gaps or overlap. */
+void expectTiling(const std::vector<DeepSeekV4Interval> &intervals, std::size_t total)
+{
+    std::size_t next = 0;
+    for (const auto &interval : intervals)
+    {
+        EXPECT_EQ(interval.start, next);
+        EXPECT_GT(interval.count, 0u);
+        next = interval.end();
+    }
+    EXPECT_EQ(next, total);
+}
+} // namespace
+
+TEST(DeepSeekV4TensorParallelGeometry, PartitionIsGroupAlignedForEveryAdmissibleWidth)
+{
+    for (const auto &model : {releaseGeometry(), narrowGeometry()})
+    {
+        const int groups = static_cast<int>(model.o_groups);
+        const int per_group = static_cast<int>(model.heads / model.o_groups);
+        ASSERT_EQ(DeepSeekV4TensorParallelGeometry::maximumParticipants(model), groups);
+        for (int n = 1; n <= groups; ++n)
+        {
+            SCOPED_TRACE(::testing::Message() << "heads=" << model.heads << " N=" << n);
+            const auto tp = DeepSeekV4TensorParallelGeometry::partition(model, n);
+            ASSERT_EQ(tp.participants(), n);
+            std::vector<DeepSeekV4Interval> q, sinks, wo_a, wo_b;
+            int next_group = 0;
+            for (int p = 0; p < n; ++p)
+            {
+                const auto &s = tp.shard(p);
+                EXPECT_EQ(s.participant, p);
+                EXPECT_EQ(s.group_start, next_group);
+                EXPECT_EQ(s.group_count, groups / n + (p < groups % n ? 1 : 0)) << "earliest take the remainder";
+                EXPECT_EQ(s.head_start, s.group_start * per_group);
+                EXPECT_EQ(s.head_count, s.group_count * per_group);
+                next_group += s.group_count;
+                q.push_back(tp.queryProjectionRows(p));
+                sinks.push_back(tp.sinkElements(p));
+                wo_a.push_back(tp.groupedOutputRows(p));
+                wo_b.push_back(tp.outputProjectionColumns(p));
+                EXPECT_EQ(tp.outputProjectionColumns(p), tp.groupedOutputRows(p))
+                    << "wo_b consumes exactly the wo_a outputs of its participant";
+            }
+            expectTiling(q, std::size_t{model.heads} * model.head_dim);
+            expectTiling(sinks, model.heads);
+            expectTiling(wo_a, std::size_t{model.o_groups} * model.o_rank);
+            expectTiling(wo_b, std::size_t{model.o_groups} * model.o_rank);
+        }
+    }
+    // The uneven release case named in the design: 3 participants own 24/24/16 heads.
+    const auto three = DeepSeekV4TensorParallelGeometry::partition(releaseGeometry(), 3);
+    EXPECT_EQ(three.shard(0).head_count, 24);
+    EXPECT_EQ(three.shard(1).head_count, 24);
+    EXPECT_EQ(three.shard(2).head_count, 16);
+    EXPECT_EQ(three.queryProjectionRows(2), (DeepSeekV4Interval{48u * 512u, 16u * 512u}));
+    EXPECT_EQ(three.groupedOutputRows(1), (DeepSeekV4Interval{3u * 1024u, 3u * 1024u}));
+}
+
+TEST(DeepSeekV4TensorParallelGeometry, PartitionRejectsWidthsOutsideTheGroupCount)
+{
+    const auto model = releaseGeometry();
+    for (const int n : {0, -1, 9, 64})
+        EXPECT_THROW((void)DeepSeekV4TensorParallelGeometry::partition(model, n), std::invalid_argument) << n;
+    auto uneven = model;
+    uneven.heads = 60; // not divisible into 8 groups
+    EXPECT_THROW((void)DeepSeekV4TensorParallelGeometry::partition(uneven, 2), std::invalid_argument);
+    const auto two = DeepSeekV4TensorParallelGeometry::partition(model, 2);
+    EXPECT_THROW((void)two.shard(2), std::out_of_range);
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 0, 1, 64, 32768), std::invalid_argument);
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 65, 8, 64, 32768), std::invalid_argument);
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 64, 9, 64, 32768), std::invalid_argument);
+}
+
+TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourParticipants)
+{
+    const auto model = releaseGeometry();
+    const std::size_t hd = model.head_dim, rank = model.o_rank;
+    for (const int rows : {1, 64, 512})
+        for (const int context : {32768, 1 << 20})
+        {
+            const std::size_t whole = deepSeekV4ArenaExtensionBytes(model, rows, context);
+            // Participant-local scratch: DSV4_Q and DSV4_ATTN (rows x heads x hd) and DSV4_OA (rows x groups x R).
+            const auto local = [&](const DeepSeekV4AttentionShard &s) {
+                return std::size_t(rows) * sizeof(float) *
+                       (2 * std::size_t(s.head_count) * hd + std::size_t(s.group_count) * rank);
+            };
+            const std::size_t replicated = whole - local({0, 0, int(model.o_groups), 0, int(model.heads)});
+            for (int n = 1; n <= 4; ++n)
+            {
+                SCOPED_TRACE(::testing::Message() << "rows=" << rows << " context=" << context << " N=" << n);
+                const auto tp = DeepSeekV4TensorParallelGeometry::partition(model, n);
+                std::size_t total = 0;
+                for (int p = 0; p < n; ++p)
+                {
+                    const std::size_t bytes = tp.participantArenaExtensionBytes(p, rows, context);
+                    EXPECT_EQ(bytes, replicated + local(tp.shard(p)))
+                        << "banks, indexer and trunk in full; only own query/attention/wo_a scratch";
+                    total += bytes;
+                    // Replicated banks: context growth equals single-device growth.
+                    EXPECT_EQ(tp.participantArenaExtensionBytes(p, rows, 1 << 20) -
+                                  tp.participantArenaExtensionBytes(p, rows, 32768),
+                              deepSeekV4ArenaExtensionBytes(model, rows, 1 << 20) -
+                                  deepSeekV4ArenaExtensionBytes(model, rows, 32768));
+                }
+                if (n == 1) EXPECT_EQ(total, whole) << "one participant is the existing inventory";
+                EXPECT_EQ(total, std::size_t(n) * replicated + local({0, 0, int(model.o_groups), 0, int(model.heads)}));
+            }
+        }
+    // Replicated packed pools per participant: 21 * (584/4 + 68/4) + 20 * 584/128 bytes per token.
+    EXPECT_EQ(deepSeekV4PersistentPoolBytes(model, 1 << 20), 3684958208ull);
+}

@@ -2571,7 +2571,7 @@ namespace llaminar2
         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, owners, source, layer_idx, stream);
 
         ComputeGraph graph;
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
+        std::optional<ResidualBlockRead> residual_read;
         std::string norm;
         if (config_.flash_next)
         {
@@ -2630,6 +2630,8 @@ namespace llaminar2
         graph.addNode(router, ComputeStageFactory::createMoERouting(route), device);
         graph.addDependency(router, norm);
         MoEIntermediateShardPipelineParams local;
+        if (config_.deepseek_v4)
+            local.swiglu_activation = config_.deepseek_v4->layer(layer_idx).routedSwiGLU;
         local.family = declaration->family(); local.runtime = runtime; local.kernel_owner = owner;
         local.rows = rows; local.top_k = config_.moe.top_k; local.phase = phase;
         local.row_mode = grouped ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
@@ -2669,6 +2671,8 @@ namespace llaminar2
         const auto *shared_up = original_shared.optionalLayerForDevice(layer_idx, "ffn_up_shexp.weight", device);
         const auto *shared_down = original_shared.optionalLayerForDevice(layer_idx, "ffn_down_shexp.weight", device);
         SharedExpertFFNStage::Params shared;
+        if (config_.deepseek_v4)
+            shared.swiglu_activation = config_.deepseek_v4->layer(layer_idx).sharedSwiGLU;
         shared.device_id = device; shared.input = buffers.normalized;
         shared.gate_w = legacyTensor(shared_gate);
         shared.up_w = legacyTensor(shared_up);
@@ -2924,7 +2928,7 @@ namespace llaminar2
             predictor ? predictor->weights().fa_block : layerWeightBindingsForGraph(layer_idx);
 
         ComputeGraph graph;
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
+        std::optional<ResidualBlockRead> residual_read;
         std::string norm_node;
         if (config_.flash_next)
         {

@@ -592,6 +592,8 @@ namespace llaminar2
              * executes this kernel's NativeQuantised Down projection. Returns false without submitting
              * any work if the static shape/codebook/workspace contract does not admit this path;
              * sets @p executed to true when admitted (throwing/returning false only on launch error).
+             * A positive @p swiglu_limit applies the DeepSeek-V4 operand clamp inside the fused
+             * reduce/SwiGLU publication; 0 is the plain SwiGLU contract.
              */
             bool try_multiply_dual_q8_swiglu_down(
                 const TensorBase *input,
@@ -600,7 +602,8 @@ namespace llaminar2
                 TensorBase *output,
                 int m, int d_model, int intermediate,
                 DeviceWorkspaceManager *workspace,
-                bool &executed);
+                bool &executed,
+                float swiglu_limit);
 
             // =========================================================================
             // ITensorKernel interface

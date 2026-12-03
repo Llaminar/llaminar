@@ -24,6 +24,8 @@
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
+#include "../deepseek4/DeepSeekV4Config.h"
+#include "../deepseek4/DeepSeekV4ImagePreprocess.h"
 #include "execution/moe/MoEOverlayPreparedGraphBank.h"
 #include "execution/moe/MoEGraphOwnerProjection.h"
 #include "execution/moe/MoECPUExpertWorkspaceSource.h"
@@ -2517,7 +2519,7 @@ namespace llaminar2
         std::optional<MoEGPUCurrentBatchLLEPStage::Params> &current_batch_llep_plan_params;
         std::optional<MoEGPUCurrentBatchLLEPStage::Params> &current_batch_llep_apply_params;
         bool &current_batch_llep_payload_sideband_taken;
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> &residual_read;
+        std::optional<ResidualBlockRead> &residual_read;
         const std::shared_ptr<MoERoutedPipelineKernelOwner> &routed_pipeline_kernel_owner;
         TensorBase *routing_indices;
         TensorBase *routing_weights;

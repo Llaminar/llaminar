@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
@@ -2429,6 +2430,13 @@ namespace llaminar2
          */
         bool initializePromptRepetitionHistory(
             std::span<const int32_t> unique_tokens, int request_index = 0) override;
+
+        /**
+         * @brief Stage the next request's prompt-embedding rows (multimodal), or clear them.
+         * @details CPU writes the host bank now; GPU uploads at the next prefill
+         * request-input admission on its admission stream.
+         */
+        bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
 
         bool configureMTPRequestPenaltyPolicy(
             const MTPRequestPenaltyPolicy &policy) override;
@@ -6769,6 +6777,10 @@ namespace llaminar2
 
         /// Graph builder (declarative layer)
         std::shared_ptr<IGraphBuilder> graph_builder_;
+        /// Request-to-request prompt-embedding map and rows; the GPU H2D source until replaced.
+        PromptEmbeddingStaging prompt_embedding_staging_;
+        /** @brief Upload staged prompt-embedding rows and map on the request-admission stream. */
+        bool admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream);
 
         /// Graph executor
         DeviceGraphExecutor executor_;

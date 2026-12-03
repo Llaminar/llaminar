@@ -109,6 +109,8 @@
 #include "../../backends/ComputeBackend.h"
 #include "../../planning/ClusterInventoryGatherer.h"
 #include "../../planning/ModelMemoryProfile.h"
+#include "../../models/deepseek4/DeepSeekV4DeviceVisionTower.h"
+#include "../../models/deepseek4/DeepSeekV4VisionEncoder.h"
 #include "../../config/OrchestrationStartupPolicy.h"
 #include "../../planning/ActivationBufferSizing.h"
 #include "../../planning/RankMemoryPlanInputs.h"

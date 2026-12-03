@@ -24,6 +24,7 @@
 #include "fixtures/planning/RecordedNgramOrdering.h"
 #include <gtest/gtest.h>
 #include <limits>
+#include <set>
 
 namespace llaminar2
 {
@@ -417,6 +418,36 @@ namespace llaminar2
         {
             EXPECT_STREQ(error.what(), "CUDA ExpertOverlay graph builder 'overlay-arrival-declaration-negative-control' "
                 "has no native arrival-site declaration for physical-memory admission");
+        }
+    }
+
+    /**
+     * @test Every installed routed-MoE builder declares its CUDA arrival sites.
+     *
+     * A builder registered without the declaration admits single-device
+     * placements but rejects every CUDA ExpertOverlay plan at startup. The
+     * classification below names every built-in architecture, so a new
+     * registration must state whether it lowers routed MoE layers.
+     */
+    TEST(MoEOverlayMemoryPlanInputs, CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder)
+    {
+        const std::set<std::string> routed_moe{"deepseek4", "qwen35moe", "qwen4exp"};
+        const std::set<std::string> dense{"qwen2", "qwen3", "qwen35"};
+        for (const auto &architecture : GraphBuilderRegistry::supportedArchitectures())
+        {
+            if (architecture.rfind("overlay-arrival-declaration-", 0) == 0)
+                continue;
+            EXPECT_TRUE(routed_moe.count(architecture) || dense.count(architecture))
+                << "Unclassified graph builder '" << architecture << "'";
+        }
+        for (const auto &architecture : routed_moe)
+        {
+            SCOPED_TRACE(architecture);
+            EXPECT_EQ(GraphBuilderRegistry::requireArrivalDeclaration(architecture),
+                &DeviceMoEArrivalForwardDeclaration::declare);
+            MemoryInputsFixture fixture(DeviceType::CUDA);
+            fixture.model.architecture = architecture;
+            EXPECT_NO_THROW((void)buildMoEOverlayMemoryPlanInputs(fixture.request(), 64));
         }
     }
 

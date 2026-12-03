@@ -89,7 +89,8 @@ namespace
         int8_t *__restrict__ swiglu_int8,
         float *__restrict__ swiglu_scales,
         int N,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int n = blockIdx.x * kTileN + threadIdx.x;
         const int token_group = blockIdx.y;
@@ -193,7 +194,10 @@ namespace
 
             const int slot = first_slot + m;
             // Inactive lanes (n >= N) contribute 0 to the warp absmax and skip the write.
-            const float value = active ? (silu(gate_acc[m]) * up_acc[m]) : 0.0f;
+            float gate_value = gate_acc[m];
+            float up_value = up_acc[m];
+            llaminar2::device_swiglu_contract::clampOperands(gate_value, up_value, swiglu_limit);
+            const float value = active ? (silu(gate_value) * up_value) : 0.0f;
 
             float abs_value =
 
@@ -226,7 +230,8 @@ namespace
         int8_t *__restrict__ A_int8,
         float *__restrict__ scales_A_blockwise,
         int total_slots,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int block_idx = blockIdx.x;
         const int slot = logical_row_from_grid_yz();
@@ -236,8 +241,10 @@ namespace
             return;
 
         const size_t idx = static_cast<size_t>(slot) * K + col;
-        const float g = gate[idx];
-        const float value = silu(g) * up[idx];
+        float g = gate[idx];
+        float u = up[idx];
+        llaminar2::device_swiglu_contract::clampOperands(g, u, swiglu_limit);
+        const float value = silu(g) * u;
 
         float abs_value =
 
@@ -795,7 +802,8 @@ namespace
         float *__restrict__ swiglu_scales,
         int original_slot_base,
         int tile_route_slots,
-        int N)
+        int N,
+        float swiglu_limit)
     {
         static_assert(!ShareSigmoid || FixedColumns > 0);
         constexpr int kTileN = 32;
@@ -839,6 +847,8 @@ namespace
             }
         }
 
+        // DeepSeek-V4 operand clamp: exact min/max, a no-op for a non-positive limit.
+        llaminar2::device_swiglu_contract::clampOperands(gate_sum, up_sum, swiglu_limit);
         const float value = [&] {
             if constexpr (ShareSigmoid)
                 return qfn_shared_sigmoid_silu(gate_sum) * up_sum;
@@ -1624,6 +1634,7 @@ extern "C"
      * @param stream Exact non-null producer stream embedded by graph capture.
      * @param execution Phase and full-source/local-column arithmetic identity.
      * @param gate_contract Validation contract borrowed from the ordered runtime publisher.
+     * @param swiglu_limit Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
      * @return true after all launches have been enqueued without launch errors.
      */
     bool cudaMoE_grouped_prefill_pipeline(
@@ -1679,7 +1690,8 @@ extern "C"
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,
-        llaminar2::CUDAMoERuntimeGateContract gate_contract)
+        llaminar2::CUDAMoERuntimeGateContract gate_contract,
+        float swiglu_limit)
     {
         // One LUT family producer handles both factor programs; each actual
         // descriptor remains untouched and selects its own source scale.
@@ -1871,7 +1883,8 @@ extern "C"
                         imma_gateup_columns,
                         imma_gateup_schedule,
                         device_idx,
-                        stream))
+                        stream,
+                        swiglu_limit))
                 {
                     return false;
                 }
@@ -2041,7 +2054,7 @@ extern "C"
                             <<<reduce_grid, reduce_block, 0, cuda_stream>>>(
                                 d_gate_partials, d_up_partials, d_original_to_grouped,
                                 d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-                                original_slot_base, tile_route_slots, intermediate);
+                                original_slot_base, tile_route_slots, intermediate, swiglu_limit);
                     };
                     if (use_fixed_qfn && kTileN == 64 && gate_contract.enabled())
                         publish.template operator()<kQFNDecodeGateUpN, true>();
@@ -2086,7 +2099,7 @@ extern "C"
             <<<grid, block, 0, cuda_stream>>>(                                                         \
                 gateup_input, gateup_scales, source_rows, d_gate_desc_table, d_up_desc_table,          \
                 d_group_counts, d_group_offsets, d_active_expert_ids, active_expert_slots,             \
-                d_scratch_swiglu_int8, d_scratch_swiglu_scales, intermediate, d_model)
+                d_scratch_swiglu_int8, d_scratch_swiglu_scales, intermediate, d_model, swiglu_limit)
     #define LAUNCH_GROUPED_GATEUP_PREFILL(CB)                                                         \
         do {                                                                                          \
             if (fuse_swiglu) {                                                                        \
@@ -2164,7 +2177,7 @@ extern "C"
                 grouped_prefill_swiglu_quantize_blockwise_kernel<<<grid, block, 0, cuda_stream>>>(
                     d_scratch_gate, d_scratch_up,
                     d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-                    total_slots, intermediate);
+                    total_slots, intermediate, swiglu_limit);
                 if (!finishGroupedPrefillLaunch("cudaMoE_grouped_swiglu_quantize_prefill", cuda_stream))
                     return false;
             }

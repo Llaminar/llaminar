@@ -657,10 +657,11 @@ namespace llaminar2
         }
 
         /**
-         * @brief Publish progress after a GPU recurrent layer without KV appends.
+         * @brief Publish progress after a GPU recurrent or model-state layer without KV appends.
          *
-         * Hybrid caches advance once, at their last recurrent layer, only when
-         * no attention layer already owns the sequence frontier. Other layers
+         * Hybrid caches advance once, at their last layer, only when no
+         * attention layer already owns the sequence frontier (all-GDN slices
+         * and DeepSeek-V4's model_state layers, whose terminal layer calls this). Other layers
          * are explicit no-ops. GPU implementations consume resident real row
          * counts; this interface never observes or mirrors device values.
          *
@@ -679,6 +680,29 @@ namespace llaminar2
             (void)request_count;
             (void)rows_device;
             (void)captured_rows;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Publish a restored prefix frontier for a cache of model-state layers only.
+         *
+         * Attention layers advance their frontier when their blocks import and
+         * GDN layers when their recurrent image imports. A cache whose every
+         * layer is model-owned has neither, so a prefix restore publishes the
+         * immutable archive frontier here after the model banks import. CPU
+         * frontiers are orchestrator positions; GPU frontiers are device rows
+         * written on @p stream without a host read.
+         *
+         * @param seq_idx Restored request slot.
+         * @param tokens Authenticated restored prefix length.
+         * @param stream Exact ordered restore stream (null on CPU).
+         * @return False when this cache owns attention or GDN payload, or rejects the frontier.
+         */
+        virtual bool importModelStateFrontier(int seq_idx, int tokens, void *stream)
+        {
+            (void)seq_idx;
+            (void)tokens;
             (void)stream;
             return false;
         }

@@ -3001,6 +3001,67 @@ namespace llaminar2
             }
         }
 
+        // DeepSeek-V4 vision tower: admit the metadata-derived bytes of the
+        // tower selected for this rank's continuation before it is loaded, so
+        // the fit check and the admission certificate cover the complete load
+        // peak. A CPU continuation holds the host tower (VisionHostTower); a
+        // CUDA continuation holds the device tower (VisionDeviceTower on that
+        // GPU) plus the host request/load bound (VisionHostTower).
+        if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+        {
+            VisionTowerMemoryDemand demand;
+            try
+            {
+                demand = deepseek4::visionTowerMemoryDemand(config_.mmproj_path, *mpi_ctx_, profile.d_model,
+                                                            plan_.primary_device.toLocalDeviceId());
+            }
+            catch (const std::exception &error)
+            {
+                return setError(std::string("DeepSeek-V4 vision tower admission failed: ") + error.what());
+            }
+            PhysicalMemoryPlanBuilder builder(final_plan);
+            bool host_line = false, device_line = !demand.device_tower.is_gpu();
+            for (const auto &bom : final_plan.resources())
+            {
+                // Each rank loads its own tower: only this rank's allocators.
+                if (bom.resource().world_rank != plan_.rank) continue;
+                for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                {
+                    const std::size_t bytes = demand.bytesFor(bom.resource().device, owner);
+                    if (bytes == 0) continue;
+                    if (owner == PhysicalMemoryOwner::VisionHostTower)
+                    {
+                        if (host_line) continue; // one rank host allocator line
+                        host_line = true;
+                    }
+                    else device_line = true;
+                    builder.add(bom.resource(), owner, bytes);
+                }
+            }
+            if (!host_line)
+                return setError("DeepSeek-V4 vision tower has no admitted CPU allocator");
+            if (!device_line)
+                return setError("DeepSeek-V4 device vision tower has no admitted allocator for " +
+                                demand.device_tower.toString());
+            final_plan = builder.build();
+            if (!final_plan.fits())
+            {
+                // Name every exhausted member: on an integrated GPU the host
+                // and device lines share one pool with the model weights.
+                std::string deficits;
+                for (const auto &bom : final_plan.resources())
+                    if (bom.deficitBytes() > 0)
+                        deficits += " " + bom.resource().id() + " deficit_bytes=" + std::to_string(bom.deficitBytes());
+                if (deficits.empty())
+                    deficits = " the rank's shared host pool (CPU + integrated accelerator) is exhausted";
+                return setError("Memory plan validation failed — DeepSeek-V4 vision tower (host " +
+                                std::to_string(demand.host_bytes) + " bytes, device " +
+                                std::to_string(demand.device_bytes) + " bytes" +
+                                (demand.device_tower.is_gpu() ? " on " + demand.device_tower.toString() : "") +
+                                ") exceeds the admitted physical memory:" + deficits);
+            }
+        }
+
         if (imported_model_context_reuse_authority_)
         {
             if (!physical_memory_admission_ ||

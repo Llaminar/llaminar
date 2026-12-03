@@ -1180,6 +1180,16 @@ extern "C"
         const int *device_effective_seq_len,
         void *deferred_selected_route_ledger = nullptr);
 
+    bool cudaMoE_scored_router_logit_transform(
+        float *logits, int seq_len, int num_experts, int top_k,
+        const float *bias, const int32_t *hash_table, int hash_vocab, const int32_t *token_ids,
+        const int *effective_seq_len, int device_idx, void *stream,
+        const float *image_bias, int32_t image_base, int32_t image_count);
+    bool cudaMoE_scale_route_weights(float *weights, int seq_len, int top_k, float scale,
+                                     const int *effective_seq_len, int device_idx, void *stream);
+    bool cudaMoE_scale_runtime_route_weights(void *runtime_layer, float *legacy_weights, int top_k, float scale,
+                                             int device_idx, void *stream);
+
     bool cudaMoE_softmax_topk_decode_runtime(
         float *logits, void *runtime_layer,
         float *legacy_indices, float *legacy_weights,
@@ -1507,7 +1517,10 @@ extern "C"
         int seq_len, int d_model, const int *device_effective_seq_len,
         int device_idx, void *stream);
 
-    bool cudaMoE_swiglu(float *gate, const float *up, int count, int device_idx, void *stream);
+    bool cudaMoE_swiglu_clamp_operands(float *gate, float *up, int count, float swiglu_limit,
+                                       int device_idx, void *stream);
+    bool cudaMoE_swiglu(float *gate, const float *up, int count, int device_idx, void *stream,
+        float swiglu_limit);
     bool cudaMoE_weighted_add(float *output, const float *input, float weight, int count, int device_idx, void *stream);
 
     bool cudaMoE_count_per_expert(
@@ -1830,7 +1843,8 @@ extern "C"
         int k_partitions,
         int device_idx,
         void *stream,
-        llaminar2::CUDAMoEDecodeDownInput input = llaminar2::CUDAMoEDecodeDownInput::FloatGateUp);
+        llaminar2::CUDAMoEDecodeDownInput input,
+        float swiglu_limit);
 
     bool cudaMoE_grouped_swiglu_down_floating_decode_table(
         const float *const *d_gate_ptrs,
@@ -1846,7 +1860,8 @@ extern "C"
         int num_experts,
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
-        void *stream);
+        void *stream,
+        float swiglu_limit);
 
     bool cudaMoE_grouped_swiglu_down_native_quantised_decode_runtime_kpart(
         const float *const *d_gate_ptrs,
@@ -1865,7 +1880,8 @@ extern "C"
         uint8_t codebook_id,
         int k_partitions,
         int device_idx,
-        void *stream);
+        void *stream,
+        float swiglu_limit);
 
     bool cudaMoE_grouped_prefill_pipeline(
         const float *d_hidden,
@@ -1920,7 +1936,8 @@ extern "C"
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,
-        llaminar2::CUDAMoERuntimeGateContract gate_contract = {});
+        llaminar2::CUDAMoERuntimeGateContract gate_contract,
+        float swiglu_limit);
 
 
     bool cudaMoE_reduce_canonical_route_contributions(

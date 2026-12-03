@@ -547,6 +547,14 @@ namespace llaminar2
                 std::memcpy(fp16_data.data(), raw_data.data(), raw_data.size());
                 return std::make_unique<FP16Tensor>(shape, fp16_data);
             }
+            case TensorType::INT32:
+            {
+                // Exact integer tables (DeepSeek-V4 token-id hash routing).
+                AlignedVector<int32_t> values;
+                values.resize_uninitialized(raw_data.size() / sizeof(int32_t));
+                std::memcpy(values.data(), raw_data.data(), values.size() * sizeof(int32_t));
+                return std::make_unique<INT32Tensor>(shape, std::move(values));
+            }
             default:
                 throw std::runtime_error("[WeightManager] Unsupported tensor type for createTensorFromRawData: " +
                                          std::to_string(static_cast<int>(type)));

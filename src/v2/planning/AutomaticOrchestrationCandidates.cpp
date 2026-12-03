@@ -14,6 +14,9 @@
  * Pipeline width constraints select complete ordered stage groups with one
  * cardinal main-layer partition; routed stages use the shared typed authority
  * normalizer rather than excluding MoE models from automatic PP discovery.
+ * DeepSeek-V4 admits only single-participant dense owners and no pipeline
+ * split (DeepSeekV4TopologySupport.h); its proposals are single devices and
+ * ExpertOverlays whose continuation is one device.
  */
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "config/GDNHeadAssignment.h"
@@ -329,6 +332,9 @@ namespace llaminar2
          * @param single_domain Whether this is a complete local main-model domain.
          * @return True when every participant has positive Q/KV/FFN/vocabulary
          *         slices and every present GDN slice has integral key-head boundaries.
+         *         Always false for a multi-participant DeepSeek-V4 pool: its graph
+         *         has no dense tensor-parallel form (DeepSeekV4TopologySupport.h),
+         *         so such a pool can never own dense work.
          * @throws std::invalid_argument for incomplete or invalid GDN geometry.
          */
         bool preservesModelShardOwnership(const ModelMemoryProfile &profile, const Pool &pool,
@@ -337,6 +343,8 @@ namespace llaminar2
         {
             if (pool.size() <= 1)
                 return true;
+            if (profile.deepseek_v4)
+                return false;
             const bool has_gdn = profile.gdn_group_count != 0 || profile.gdn_time_step_rank != 0;
             if (has_gdn && (profile.gdn_group_count <= 0 || profile.gdn_time_step_rank <= 0))
             {
@@ -730,7 +738,10 @@ namespace llaminar2
         const bool routed_model = model.memoryProfile().expert_count > 0;
         // The installed resolver lowers each MoE PP stage into its own typed
         // expert authority. Parent PP remains declarative and owns no overlay.
-        const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel);
+        // DeepSeek-V4 has no pipeline-stage graph; validation rejects every
+        // stage split, so automatic search must never propose one.
+        const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel) &&
+            !model.memoryProfile().deepseek_v4;
         const bool overlays =
             routed_model &&
             policy->allows(OrchestrationStrategy::ExpertOverlay);

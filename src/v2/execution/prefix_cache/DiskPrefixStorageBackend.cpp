@@ -77,8 +77,10 @@ namespace llaminar2
         constexpr std::array<char, 8> kArchiveMagic = {'L', 'L', 'K', 'V', 'C', '0', '0', '1'};
         constexpr std::array<char, 8> kRecordMagic = {'L', 'L', 'K', 'V', 'R', '0', '0', '1'};
         constexpr std::array<char, 8> kCommitMagic = {'L', 'L', 'K', 'V', 'D', 'O', 'N', 'E'};
-        constexpr uint32_t kArchiveVersion = 5;
-        constexpr uint32_t kRecordVersion = 5;
+        // Version 6: model auxiliary blocks are one packed per-layer-variable
+        // extent (block_bytes), and layouts count model-state layers.
+        constexpr uint32_t kArchiveVersion = 6;
+        constexpr uint32_t kRecordVersion = 6;
         constexpr uint32_t kPutRecord = 1;
         constexpr uint32_t kDeleteRecord = 2;
         constexpr uint32_t kTouchRecord = 3;
@@ -327,7 +329,7 @@ namespace llaminar2
         json auxiliaryLayoutToJson(const PrefixAuxiliaryPayloadLayout &layout)
         {
             return {{"kind", layout.kind ? static_cast<uint32_t>(*layout.kind) : 0u},
-                {"bytes_per_attention_layer", layout.bytes_per_attention_layer},
+                {"block_bytes", layout.block_bytes},
                 {"endpoint_bytes", layout.endpoint_bytes}, {"includes_endpoint", layout.includes_endpoint}};
         }
         /** @brief Decode an explicit versioned auxiliary descriptor; missing fields are invalid. */
@@ -336,10 +338,10 @@ namespace llaminar2
             PrefixAuxiliaryPayloadLayout layout;
             const auto kind = value.at("kind").get<uint32_t>();
             if (kind != 0u) layout.kind = static_cast<CacheAuxiliaryStateKind>(kind);
-            layout.bytes_per_attention_layer = value.at("bytes_per_attention_layer").get<size_t>();
+            layout.block_bytes = value.at("block_bytes").get<size_t>();
             layout.endpoint_bytes = value.at("endpoint_bytes").get<size_t>();
             layout.includes_endpoint = value.at("includes_endpoint").get<bool>();
-            (void)layout.blockBytes(1);
+            (void)layout.blockBytes();
             return layout;
         }
 
@@ -353,6 +355,7 @@ namespace llaminar2
                 {"total_layers", layout.total_layers},
                 {"fa_layers", layout.fa_layers},
                 {"gdn_layers", layout.gdn_layers},
+                {"model_state_layers", layout.model_state_layers},
                 {"local_kv_heads", layout.local_kv_heads},
                 {"kv_head_start", layout.kv_head_start},
                 {"head_dim", layout.head_dim},
@@ -440,6 +443,7 @@ namespace llaminar2
                 layout->total_layers = value.at("total_layers").get<int>();
                 layout->fa_layers = value.at("fa_layers").get<int>();
                 layout->gdn_layers = value.at("gdn_layers").get<int>();
+                layout->model_state_layers = value.at("model_state_layers").get<int>();
                 cpu_generation = layout->device.is_cpu() && layout->gdn_layers > 0;
                 layout->local_kv_heads = value.at("local_kv_heads").get<int>();
                 layout->kv_head_start = value.at("kv_head_start").get<int>();
@@ -547,7 +551,8 @@ namespace llaminar2
                     value.at("includes_terminal_logits").get<bool>();
                 if (!layout->device.is_valid() || layout->block_size <= 0 ||
                     layout->total_layers < 0 || layout->gdn_layers < 0 ||
-                    layout->gdn_layers > layout->total_layers ||
+                    layout->gdn_layers > layout->total_layers || layout->model_state_layers < 0 ||
+                    layout->model_state_layers > layout->total_layers ||
                     (cpu_generation && (layout->hybrid_host_state_bytes > std::numeric_limits<size_t>::max() - layout->hybrid_device_state_bytes ||
                      layout->hybrid_state_bytes != layout->hybrid_host_state_bytes + layout->hybrid_device_state_bytes)))
                     throw std::invalid_argument("Malformed prefix section geometry");

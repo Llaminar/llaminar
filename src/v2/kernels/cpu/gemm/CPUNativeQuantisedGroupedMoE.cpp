@@ -13,6 +13,7 @@
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedScalarReference.h"
 #include "CPUNativeQuantisedTileConfig.h"
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/primitives/GPUAlignedExpertQ8Primitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
 #include "utils/CPUFeatures.h"
@@ -734,9 +735,26 @@ namespace
         Q8_1Block *dst_q8,
         int cols,
         CPUProjectionNumericalPolicy policy,
-        ISALevel isa) noexcept
+        ISALevel isa,
+        float swiglu_limit) noexcept
     {
         alignas(64) float swiglu_vals[kChunkCols];
+        alignas(64) float clamped_gate[kChunkCols];
+        alignas(64) float clamped_up[kChunkCols];
+        if (swiglu_limit > 0.0f)
+        {
+            // Exact min/max on chunk-local copies, identical to the serial
+            // swiglu_quantize_activations_to_q8_1 program; the fused strip's
+            // gate/up rows stay unmodified for any later reader.
+            for (int c = 0; c < cols; ++c)
+            {
+                clamped_gate[c] = gate_vals[c];
+                clamped_up[c] = up_vals[c];
+                device_swiglu_contract::clampOperands(clamped_gate[c], clamped_up[c], swiglu_limit);
+            }
+            gate_vals = clamped_gate;
+            up_vals = clamped_up;
+        }
         if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             primitives::compute_swiglu_gpu_aligned_expert_serial(gate_vals, up_vals, swiglu_vals, cols);
         else
@@ -773,7 +791,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     int intermediate,
     int activation_blocks_per_row,
     std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
-    std::optional<GroupedDownRouteOrder> down_route_order)
+    std::optional<GroupedDownRouteOrder> down_route_order,
+    float swiglu_limit)
 {
     const size_t num_experts = down_descriptors.size();
     if (num_experts == 0u || gate_up_descriptors.size() != 2u * num_experts ||
@@ -931,7 +950,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         Q8_1Block *dst_q8 = activation_q8 +
                             static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                             q8_chunk_offset;
-                        quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa);
+                        quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                     }
                 }
 
@@ -1059,7 +1078,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                         q8_chunk_offset;
                     quantizeSwiGLUChunkToQ8(
-                        gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, swiglu_policy, isa);
+                        gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                 }
             }
             // Implicit barrier publishes all activation_q8 rows.
@@ -1170,7 +1189,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     Q8_1Block *dst_q8 = activation_q8 +
                         static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                         q8_chunk_offset;
-                    quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa);
+                    quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                 }
             }
             // Implicit OpenMP barrier at the end of Phase 1 publishes all activation_q8 rows.

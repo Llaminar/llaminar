@@ -60,6 +60,7 @@
 #include "kernels/IMoEKernel.h"
 #include "kernels/KernelFactory.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
@@ -670,7 +671,8 @@ namespace llaminar2::test
         void expectCPUExpertPacketParity(
             const std::array<ITensorGemm *, 3> &engines,
             const float *hidden, const float *expected,
-            int rows, int d_model, int intermediate);
+            int rows, int d_model, int intermediate,
+            ExpertSwiGLUActivationPolicy activation = {});
 
         /**
          * @brief Extend the complete format inventory with numerical boundary operands.
@@ -721,7 +723,8 @@ namespace llaminar2::test
         const std::vector<QuantizedVerifierFormatCase> &formats =
             native_quantised_transfer_parity_detail::crossTierArithmeticFormats(),
         float input_scale = 1.0f,
-        std::optional<CrossTierArithmeticFormatRange> selected_formats = std::nullopt)
+        std::optional<CrossTierArithmeticFormatRange> selected_formats = std::nullopt,
+        ExpertSwiGLUActivationPolicy activation = {})
     {
         using namespace native_quantised_transfer_parity_detail;
         using CpuKernel =
@@ -783,6 +786,7 @@ namespace llaminar2::test
             llaminar::v2::kernels::KernelFactory::createMoEKernel(device);
         ASSERT_NE(gpu_kernel, nullptr);
         gpu_kernel->setGPUStream(stream);
+        gpu_kernel->setExpertSwiGLUActivationPolicy(activation);
         auto requirements = device.is_cuda()
                                 ? MoEWorkspaceBuffers::cudaMoE(
                                       kMaximumRows,
@@ -979,6 +983,9 @@ namespace llaminar2::test
             for (const auto &input : kInputs)
             {
                 const int rows = input.rows;
+                if (activation.clampsOperands() &&
+                    ((rows != 1 && rows != 3 && rows != 65) || input.amplitude != 1.0f))
+                    continue;
                 SCOPED_TRACE("rows=" + std::to_string(rows) +
                              " amplitude=" + std::to_string(input.amplitude) +
                              " pattern=" + std::to_string(static_cast<int>(input.pattern)));
@@ -1010,13 +1017,6 @@ namespace llaminar2::test
                     cpu_activation_q8.size());
                 std::vector<float> cpu_serial_output(cpu_output.size());
 
-                cpu::native_quantised::quantize_activations_to_q8_1(
-                    hidden->data(),
-                    hidden_q8.data(),
-                    rows,
-                    kDModel,
-                    hidden_blocks_per_row,
-                    CPUProjectionNumericalPolicy::GPUAlignedExpert);
                 const std::array<CpuDescriptor, 2> gate_up{{
                     {
                         .kernel = cpu_kernels[0].get(),
@@ -1047,20 +1047,53 @@ namespace llaminar2::test
                 PartialStorage grouped_partials(std::max(
                     PartialStorage::bundleFloats(gate_up.data(), gate_up.size(), rows),
                     PartialStorage::bundleFloats(down.data(), down.size(), rows)));
-                ASSERT_TRUE(
-                    CpuKernel::
-                        execute_moe_grouped_ffn_transaction_preq_decode_equivalent(
-                            gate_up.data(),
-                            static_cast<int>(gate_up.size()),
-                            kDModel,
-                            cpu_gate.data(),
-                            cpu_up.data(),
-                            cpu_activation_q8.data(),
-                            rows,
-                            kIntermediate,
-                            activation_blocks_per_row,
-                            down.data(),
-                            static_cast<int>(down.size()), grouped_partials.span()));
+                // Small-scale formats may require amplifying the authored hidden rows.
+                // Bound the search and require a clamp-sensitive activation in each cell.
+                bool clamped_value_exercised = false;
+                for (int attempt = 0; attempt != 17; ++attempt)
+                {
+                    cpu::native_quantised::quantize_activations_to_q8_1(
+                        hidden->data(),
+                        hidden_q8.data(),
+                        rows,
+                        kDModel,
+                        hidden_blocks_per_row,
+                        CPUProjectionNumericalPolicy::GPUAlignedExpert);
+                    ASSERT_TRUE(
+                        CpuKernel::
+                            execute_moe_grouped_ffn_transaction_preq_decode_equivalent(
+                                gate_up.data(),
+                                static_cast<int>(gate_up.size()),
+                                kDModel,
+                                cpu_gate.data(),
+                                cpu_up.data(),
+                                cpu_activation_q8.data(),
+                                rows,
+                                kIntermediate,
+                                activation_blocks_per_row,
+                                down.data(),
+                                static_cast<int>(down.size()), grouped_partials.span(),
+                                cpu::native_quantised::FusedOutputJobOwnership::Auto,
+                                cpu::native_quantised::FusedOutputJobOwnership::Auto,
+                                std::nullopt,
+                                activation.operandLimit()));
+                    if (!activation.clampsOperands())
+                        break;
+                    for (size_t i = 0; i < cpu_gate.size(); ++i)
+                    {
+                        const float clamped = device_swiglu_contract::swigluValue(
+                            cpu_gate[i], cpu_up[i], activation.operandLimit());
+                        const float plain = device_swiglu_contract::swigluValue(cpu_gate[i], cpu_up[i]);
+                        ASSERT_TRUE(std::isfinite(clamped));
+                        clamped_value_exercised |= clamped != plain;
+                    }
+                    if (clamped_value_exercised)
+                        break;
+                    for (size_t i = 0; i < hidden->numel(); ++i)
+                        hidden->mutable_data()[i] *= 2.0f;
+                }
+                if (activation.clampsOperands())
+                    ASSERT_TRUE(clamped_value_exercised) << "fixture never exceeded the clamp";
 
                 /*
                  * Keep an independent M=1 oracle beside the layer-global CPU
@@ -1088,11 +1121,20 @@ namespace llaminar2::test
                         cpu_kernels[1]->packedWeights(),
                         hidden_q8.data() + hidden_offset,
                         cpu_serial_up.data() + intermediate_offset, llaminar2::test::NativeQuantisedTestPartialStorage(cpu_kernels[1]->packedWeights(), 1).span());
-                    primitives::compute_swiglu_gpu_aligned_expert_serial(
-                        cpu_serial_gate.data() + intermediate_offset,
-                        cpu_serial_up.data() + intermediate_offset,
-                        cpu_serial_activation.data() + intermediate_offset,
-                        kIntermediate);
+                    if (activation.clampsOperands())
+                    {
+                        for (int col = 0; col < kIntermediate; ++col)
+                            cpu_serial_activation[intermediate_offset + col] =
+                                device_swiglu_contract::swigluValue(
+                                    cpu_serial_gate[intermediate_offset + col],
+                                    cpu_serial_up[intermediate_offset + col], activation.operandLimit());
+                    }
+                    else
+                        primitives::compute_swiglu_gpu_aligned_expert_serial(
+                            cpu_serial_gate.data() + intermediate_offset,
+                            cpu_serial_up.data() + intermediate_offset,
+                            cpu_serial_activation.data() + intermediate_offset,
+                            kIntermediate);
                     cpu::native_quantised::quantize_activations_to_q8_1(
                         cpu_serial_activation.data() + intermediate_offset,
                         cpu_serial_activation_q8.data() + activation_offset,
@@ -1139,7 +1181,10 @@ namespace llaminar2::test
                     demoted_gate_up.data(), static_cast<int>(demoted_gate_up.size()),
                     kDModel, cpu_gate.data(), cpu_up.data(), cpu_activation_q8.data(),
                     rows, kIntermediate, activation_blocks_per_row,
-                    demoted_down.data(), static_cast<int>(demoted_down.size()), grouped_partials.span()));
+                    demoted_down.data(), static_cast<int>(demoted_down.size()), grouped_partials.span(),
+                    cpu::native_quantised::FusedOutputJobOwnership::Auto,
+                    cpu::native_quantised::FusedOutputJobOwnership::Auto, std::nullopt,
+                    activation.operandLimit()));
                 expectByteEqual(
                     std::string(backend_label) + " " + format.label +
                         " GPU-demoted CPU gate vs initial CPU M=" + std::to_string(rows),
@@ -1161,7 +1206,7 @@ namespace llaminar2::test
                      demoted.projections[1].engine.get(),
                      demoted.projections[2].engine.get()},
                     hidden->data(), cpu_serial_output.data(),
-                    rows, kDModel, kIntermediate);
+                    rows, kDModel, kIntermediate, activation);
 
                 if (rows == 1)
                 {
@@ -1287,6 +1332,41 @@ namespace llaminar2::test
                     gpu_output,
                     cpu_preweighted_output,
                     kDModel);
+
+                if (activation.clampsOperands())
+                {
+                    // The homogeneous CUDA graph uses static descriptors and direct token output.
+                    auto static_output = TestTensorFactory::createFP32(
+                        {static_cast<size_t>(rows), kDModel});
+                    ASSERT_TRUE(static_output->ensureOnDevice(device, stream));
+                    // Join setup publications before recording, exactly as the
+                    // runtime-decode bank below does. The transaction's kernel
+                    // path requires that every external producer event was
+                    // joined to the exact capture stream before beginCapture.
+                    for (ITensor *tensor : std::array<ITensor *, 4>{
+                             hidden.get(), routing_indices.get(), routing_weights.get(),
+                             static_output.get()})
+                        TransferEngine::requireDeviceInput(tensor, device, stream);
+                    auto &context = GPUDeviceContextPool::instance().getContext(device);
+                    auto graph = context.createGraphCapture(stream);
+                    ASSERT_NE(graph, nullptr);
+                    ScopedBackendGraphCapture capture(context, *graph, "static clamped expert");
+                    ASSERT_TRUE(capture.begin());
+                    const bool submitted = gpu_kernel->executeStaticRoutedPrefillTransaction(
+                        {stream, &workspace}, routing_indices.get(), routing_weights.get(),
+                        hidden.get(), static_output.get(), original_gate_up_table, original_down_table,
+                        rows, kDModel, kIntermediate, kNumExperts, kTopK);
+                    capture.finish();
+                    ASSERT_TRUE(submitted);
+                    ASSERT_TRUE(graph->instantiate());
+                    ASSERT_TRUE(graph->launch());
+                    TransferEngine::publishDeviceWrite(static_output.get(), device, stream);
+                    ASSERT_TRUE(static_output->ensureOnHost(stream));
+                    ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                    expectByteEqual("static clamped GPU vs CPU", std::vector<float>(
+                        static_output->data(), static_output->data() + static_output->numel()),
+                        cpu_preweighted_output, kDModel);
+                }
 
                 if (rows == 1)
                 {

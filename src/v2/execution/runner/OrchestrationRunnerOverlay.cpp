@@ -241,6 +241,12 @@ namespace llaminar2
                         activation_max_mtp_draft_depth);
                 const std::size_t model_graph_topology_variant_count =
                     snapshot_capture_setup_.retainedModelGraphTopologyVariantCount();
+                // The --mmproj vision tower is priced before automatic expert
+                // capacity fills the remaining memory.
+                std::optional<VisionTowerMemoryDemand> vision_tower;
+                if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+                    vision_tower = deepseek4::visionTowerMemoryDemand(
+                        config_.mmproj_path, *mpi_ctx_, profile.d_model, plan_.primary_device.toLocalDeviceId());
                 const MoEOverlayMemoryPlanInputRequest memory_request{
                     .model = profile,
                     .rank_plan = plan_,
@@ -260,7 +266,8 @@ namespace llaminar2
                     .model_graph_topology_variant_count = model_graph_topology_variant_count,
                     .original_expert_manifest=layer_weight_manifest,
                     .weight_precision=WeightPrecision::NATIVE,
-                    .native_source_placement=model_ctx_->concreteLoader().nativeWeightSourcePlacement()};
+                    .native_source_placement=model_ctx_->concreteLoader().nativeWeightSourcePlacement(),
+                    .vision_tower=vision_tower};
 
                 /** A successful local admission retains the exact inputs it priced. */
                 struct LocalCapacityCandidate

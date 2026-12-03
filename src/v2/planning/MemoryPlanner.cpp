@@ -67,6 +67,7 @@
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "utils/Logger.h"
 
 #include "fort.hpp"
@@ -2027,10 +2028,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
              * An all-GDN pipeline slice archives a complete recurrent image,
              * even though it has no attention block to stage. Do not confuse
              * zero K/V layers with absence of restorable main-model state.
+             * Model-owned attention banks (DeepSeek-V4) are restorable state
+             * too: the runtime archives them, so admission must price the
+             * same tiers rather than admit zero bytes for them.
              */
             const bool has_prefix_main_state =
                 persistent_state.main_full_attention_layers > 0 ||
-                persistent_state.main_gdn_layers > 0;
+                persistent_state.main_gdn_layers > 0 ||
+                persistent_state.main_model_owned_layers > 0;
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
                 cfg.prefix_cache.enabled &&
@@ -2168,6 +2173,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         {.sparse_layers = static_cast<size_t>(persistent_state.main_sparse_attention_layers),
                          .ple_channels = owns_ple ? profile.flash_next->residual_width : 0u},
                         {.sparse_layers = static_cast<size_t>(persistent_state.mtp_sparse_attention_layers)}, max_seq);
+                }
+                if (profile.deepseek_v4)
+                {
+                    // Same authority as the live owner's prefixPayloadCapacityLayout().
+                    prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
+                    prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
+                        deepSeekV4ArchiveGeometry(*profile.deepseek_v4, max_seq));
                 }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 

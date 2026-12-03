@@ -20,9 +20,12 @@
 
 #pragma once
 
+
 #include "OrchestrationConfig.h"
 #include "TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
+#include "models/deepseek4/DeepSeekV4TopologySupport.h"
+#include <algorithm>
 #include <span>
 #include "../interfaces/IModelContext.h"
 #include <vector>
@@ -150,6 +153,7 @@ namespace llaminar2
             // =====================================================================
 
             validateCPULayers(config, model, result);
+            validateDeepSeekV4Capabilities(config, model, result);
 
             // Overlay normalization retires simple selectors after installing
             // its named domain. A scalar selector therefore does not mean the
@@ -208,6 +212,65 @@ namespace llaminar2
         }
 
     private:
+        /**
+         * @brief Reject runtime features the DeepSeek-V4 graph does not implement yet.
+         *
+         * The prefix cache archives DeepSeek-V4's model-owned attention banks
+         * through DeepSeekV4AuxiliaryState and is supported. MTP/DSpark, dense
+         * TP and PP have no DeepSeek-V4 graph. Multi-device placement uses
+         * ExpertOverlay (`--expert-tier`) with a single-participant
+         * continuation, which is supported.
+         *
+         * The scalar degrees alone are not sufficient: a MoE request's simple
+         * TP selectors are retired when its single-domain ExpertOverlay is
+         * installed (tp_degree becomes 1), before this validation runs. See
+         * DeepSeekV4TopologySupport.h for the contract.
+         */
+        static void validateDeepSeekV4Capabilities(
+            const OrchestrationConfig &config,
+            const IModelContext &model,
+            TPPPValidationResult &result)
+        {
+            if (model.architecture() != "deepseek4")
+                return;
+            if (config.mtp.enabled)
+                result.addError("DeepSeek V4: MTP/DSpark speculative decoding unimplemented; omit --mtp");
+            if (denseOwnerParticipantCount(config) > 1)
+                result.addError(deepseek4::kDenseTensorParallelUnimplemented);
+            if (config.pp_degree > 1 || config.pp_stage_definitions.size() > 1)
+                result.addError(deepseek4::kPipelineParallelUnimplemented);
+        }
+
+        /**
+         * @brief Largest participant count of any domain that owns dense (non-routed-expert) work.
+         * @param config Authored or canonical configuration.
+         * @return 1 for a single dense owner; otherwise the widest dense domain.
+         *
+         * Covers every representation a dense TP domain can take before graph
+         * construction: the simple selectors (scalar degrees and --tp-devices),
+         * the continuation, base-model and shared-expert roles of an
+         * ExpertOverlay plan (the canonical form of MoE simple TP and of
+         * compact tiers), and the domains named by pipeline stages. Routed
+         * expert tiers are deliberately excluded: they own no dense work.
+         */
+        static std::size_t denseOwnerParticipantCount(const OrchestrationConfig &config)
+        {
+            std::size_t widest = 1;
+            const auto widen = [&](std::size_t participants) { widest = std::max(widest, participants); };
+            for (const int degree : {config.tp_degree, config.tp_local_degree, config.tp_global_degree})
+                widen(static_cast<std::size_t>(std::max(degree, 1)));
+            widen(config.tp_devices.size());
+            if (const auto *plan = config.moe_routed_expert_plan.get(); plan && plan->usesExpertOverlayAuthority())
+                for (const auto &domain : plan->domains)
+                    if (isOverlayDenseRole(*plan, domain.name))
+                        widen(domain.participants.size());
+            for (const auto &stage : config.pp_stage_definitions)
+                for (const auto &domain : config.domain_definitions)
+                    if (domain.name == stage.domain_name)
+                        widen(domain.devices.size());
+            return widest;
+        }
+
         /**
          * @brief Validate the exact assignment production LocalTP will consume.
          *
@@ -653,6 +716,36 @@ namespace llaminar2
          * @param model Original complete model geometry.
          * @param result Receives precise assignment or divisibility failures.
          */
+        /**
+         * @brief Whether @p name holds a dense role of an ExpertOverlay plan.
+         * @return True for the continuation, base-model and shared-expert domains.
+         */
+        static bool isOverlayDenseRole(const MoERoutedExpertPlacementPlan &plan, const std::string &name)
+        {
+            return name == plan.continuation_domain || name == plan.effectiveBaseModelDomain() ||
+                   name == plan.shared_expert_domain;
+        }
+
+        /**
+         * @brief Whether a named domain owns only routed experts of the installed ExpertOverlay plan.
+         * @param config Canonical configuration; installation copies every overlay domain into
+         *        domain_definitions.
+         * @param name Domain identity.
+         * @return True when the plan declares @p name, no dense overlay role uses it and no
+         *         pipeline stage names it. Such a tier owns no attention heads or dense weights.
+         */
+        static bool isExpertOnlyOverlayDomain(const OrchestrationConfig &config, const std::string &name)
+        {
+            const auto *plan = config.moe_routed_expert_plan.get();
+            if (!plan || !plan->usesExpertOverlayAuthority() || isOverlayDenseRole(*plan, name))
+                return false;
+            if (std::any_of(config.pp_stage_definitions.begin(), config.pp_stage_definitions.end(),
+                            [&](const auto &stage) { return stage.domain_name == name; }))
+                return false;
+            return std::any_of(plan->domains.begin(), plan->domains.end(),
+                               [&](const auto &domain) { return domain.name == name; });
+        }
+
         static void validateNamedDomains(
             const OrchestrationConfig &config,
             const IModelContext &model,
@@ -669,6 +762,12 @@ namespace llaminar2
                     result.addError("Domain '" + domain.name + "' has no physical participants");
                     continue;
                 }
+                // Head/KV partition rules describe dense attention ownership.
+                // An expert-only overlay tier (for example a CPU tier over
+                // several NUMA ranks) owns no heads, so applying them rejected
+                // valid tiers whose width does not divide the KV heads.
+                if (isExpertOnlyOverlayDomain(config, domain.name))
+                    continue;
                 if (domain.scope == TPScope::RANK_LOCAL)
                 {
                     // Named rank-local TP uses the same uneven-query and

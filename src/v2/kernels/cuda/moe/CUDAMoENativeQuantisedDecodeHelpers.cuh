@@ -16,9 +16,10 @@ namespace
      * @param lane Lane owning one element of the complete packet.
      */
     __device__ __forceinline__ void publish_decode_swiglu_q8(
-        float gate, float up, int8_t *codes, float *scale_out, int lane)
+        float gate, float up, int8_t *codes, float *scale_out, int lane, float swiglu_limit = 0.0f)
     {
-        const float value = llaminar2::device_swiglu_contract::swigluValue(gate, up);
+        // A non-positive limit is the unclamped contract, byte-identical to swigluValue(gate, up).
+        const float value = llaminar2::device_swiglu_contract::swigluValue(gate, up, swiglu_limit);
         float maximum = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(value, 0.0f);
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1)

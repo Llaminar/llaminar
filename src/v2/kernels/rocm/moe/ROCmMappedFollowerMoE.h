@@ -116,6 +116,7 @@ namespace llaminar2::rocm
         std::uint32_t down_execution_mask = 0u;
         std::uint8_t has_admission_acquire = 0u;
         std::uint8_t observe_histogram = 1u;
+        float routed_swiglu_limit = 0.0f;                  ///< Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
     };
 
     /** @brief Cold-admitted resident launch state for one ROCm mapped follower layer. */

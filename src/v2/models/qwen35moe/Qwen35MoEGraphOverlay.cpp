@@ -301,6 +301,8 @@ namespace llaminar2
                         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, *owner_map_lifetime,
                             source, layer_idx, device_state_publication_stream);
                         MoEIntermediateShardPipelineParams local;
+                        if (config_.deepseek_v4)
+                            local.swiglu_activation = config_.deepseek_v4->layer(layer_idx).routedSwiGLU;
                         local.family = declaration->family();
                         local.runtime = runtime;
                         local.kernel_owner = routed_pipeline_kernel_owner;
@@ -1228,6 +1230,8 @@ namespace llaminar2
                     local_params.d_model = config_.d_model;
                     local_params.expert_intermediate = expert_intermediate;
                     local_params.layer_idx = layer_idx;
+                    local_params.swiglu_activation = config_.deepseek_v4
+                        ? config_.deepseek_v4->layer(layer_idx).routedSwiGLU : ExpertSwiGLUActivationPolicy{};
                     local_params.expert_mask = std::move(participant_mask);
                     local_params.prepared_store = prepared_weight_store_;
                     local_params.physical_memory_authority = prepared_weight_store_
@@ -2292,6 +2296,8 @@ namespace llaminar2
                             local_params.d_model = config_.d_model;
                             local_params.expert_intermediate = expert_intermediate;
                             local_params.layer_idx = layer_idx;
+                            local_params.swiglu_activation = config_.deepseek_v4
+                                ? config_.deepseek_v4->layer(layer_idx).routedSwiGLU : ExpertSwiGLUActivationPolicy{};
                             local_params.expert_mask = std::move(participant_mask);
                             local_params.prepared_store = prepared_weight_store_;
                             local_params.physical_memory_authority = prepared_weight_store_
@@ -4639,6 +4645,8 @@ namespace llaminar2
 
             SharedExpertFFNStage::Params shared_params;
             shared_params.device_id = shared_device;
+            shared_params.swiglu_activation = config_.deepseek_v4
+                ? config_.deepseek_v4->layer(layer_idx).sharedSwiGLU : ExpertSwiGLUActivationPolicy{};
             shared_params.input = buffers.normalized;
             shared_params.gate_w = layer.shared_expert_gate;
             shared_params.up_w = layer.shared_expert_up;
