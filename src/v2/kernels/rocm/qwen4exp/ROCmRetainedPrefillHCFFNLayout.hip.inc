@@ -36,6 +36,9 @@
 #include "kernels/rocm/common/ROCmSignedDot4.h"
 #include "tensors/NativeQuantisedScalePlane.h"
 #include "tensors/NativeQuantisedSuperblockMetadata.h"
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastQ6K.cuh"
+#endif
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"

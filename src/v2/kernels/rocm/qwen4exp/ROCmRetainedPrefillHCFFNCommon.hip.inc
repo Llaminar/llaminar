@@ -160,6 +160,12 @@
         } fold; // 144 B
     };
     static_assert(sizeof(PrefillHCFFNShared) <= 21504u, "PrefillHCFFNShared must fit 42*512B = 21,504B (3 CTAs/CU on gfx906)");
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
+    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm64x64Shared),
+                  "PrefillHCFFNShared must overlay Q6KGemm64x64Shared");
+    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x32K4Shared),
+                  "PrefillHCFFNShared must overlay Q6KGemm32x32K4Shared");
+#endif
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
     static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_universal::UniversalGemmShared),
                   "PrefillHCFFNShared must overlay UniversalGemmShared");

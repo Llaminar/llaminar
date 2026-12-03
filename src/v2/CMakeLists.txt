@@ -830,6 +830,8 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip

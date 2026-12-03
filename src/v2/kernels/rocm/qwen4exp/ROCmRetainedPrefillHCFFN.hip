@@ -10,6 +10,10 @@ const void *prefillHCFFNShardQ45aFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardQ45bFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQaFunction(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQbFunction(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardGenFunction(bool short_chunk) noexcept;
 
 namespace
@@ -169,30 +173,42 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     if (!rocmNativeEmbeddingIQTableView(device, &sealed.iq_tables))
         return hipErrorInvalidValue;
 
-    const bool dense_all_q8 =
+    const bool dense_core_q8 =
         sealed.hc_down.quantised.codebook_id == 19 &&
         sealed.hc_up.quantised.codebook_id == 19 &&
-        sealed.shared_gate.quantised.codebook_id == 19 &&
-        sealed.shared_up.quantised.codebook_id == 19 &&
         sealed.shared_down.quantised.codebook_id == 19 &&
         sealed.hc_injection.encoding != WeightEncoding::NativeQuantised &&
         (sealed.router_weights.encoding != WeightEncoding::NativeQuantised ||
          sealed.router_weights.quantised.codebook_id == 19);
+    const bool shared_gu_q8 =
+        sealed.shared_gate.quantised.codebook_id == 19 &&
+        sealed.shared_up.quantised.codebook_id == 19;
+    const bool shared_gu_q8_or_q6 =
+        (sealed.shared_gate.quantised.codebook_id == 19 || sealed.shared_gate.quantised.codebook_id == 8) &&
+        (sealed.shared_up.quantised.codebook_id == 19 || sealed.shared_up.quantised.codebook_id == 8);
 
     const bool short_chunk = (sealed.row_capacity <= 128);
     const std::uint64_t gu_mask = sealed.routed_gate_up_codebook_mask;
     const std::uint64_t dn_mask = sealed.routed_down_codebook_mask;
     const void *fn = nullptr;
     bool general = true;
-    if (dense_all_q8)
+    if (dense_core_q8 && shared_gu_q8)
     {
         fn = prefillHCFFNShardQ45aFunction(short_chunk, gu_mask, dn_mask);
         if (!fn)
             fn = prefillHCFFNShardQ45bFunction(short_chunk, gu_mask, dn_mask);
-        if (fn)
-            general = false;
     }
-    if (!fn)
+    if (!fn && dense_core_q8 && shared_gu_q8_or_q6)
+    {
+        fn = prefillHCFFNShardIQaFunction(short_chunk, gu_mask, dn_mask);
+        if (!fn)
+            fn = prefillHCFFNShardIQbFunction(short_chunk, gu_mask, dn_mask);
+    }
+    if (fn)
+    {
+        general = false;
+    }
+    else
     {
         fn = prefillHCFFNShardGenFunction(short_chunk);
         general = true;

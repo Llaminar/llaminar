@@ -523,8 +523,28 @@
                     float *out_p = reinterpret_cast<float *>(sp(pass == 0 ? kOffSharedGatePartials : kOffSharedUpPartials));
                     const int tb = router_tiles + pass * per_proj_tiles;
                     const int te = tb + per_proj_tiles;
-                    phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
-                        live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
+                    static_assert((offsetof(DeviceNativeQuantisedMatrixDesc, codebook_id) % 4u) == 0u);
+                    std::uint32_t cb_word = 0u;
+                    std::memcpy(&cb_word, &w.codebook_id, sizeof(cb_word));
+                    const std::uint32_t w_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(cb_word))) & 0xFFu;
+                    if (w_cb == 8u)
+                    {
+                        if constexpr (ShortChunk)
+                            prefill_fast_q6k::phaseQ6KGemm32x32K4(
+                                &smem, mixed_q8, mixed_scales, w, out_p,
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                        else
+                            prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                                &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                    }
+                    else
+#endif
+                    {
+                        phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
+                            live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                    }
                 }
             }
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
