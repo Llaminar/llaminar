@@ -63,6 +63,22 @@ namespace llaminar2::rocm::prefill_fast_q6k
 #endif
     }
 
+    /** @brief 4-byte-aligned global_load_dwordx4 for 24-byte-strided Q6_K ql payloads (single VMEM load instead of 2x U2). */
+    __device__ __forceinline__ uint4 loadSAddrU4Align4(const void *base, std::uint32_t off) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using u32x4_a4 = std::uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        const u32x4_a4 v = *reinterpret_cast<const u32x4_a4 __attribute__((address_space(1))) *>(p + off);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        uint4 v{};
+        std::memcpy(&v, static_cast<const std::uint8_t *>(base) + off, sizeof(v));
+        return v;
+#endif
+    }
+
     __device__ __forceinline__ uint2 loadSAddrU2(const void *base, std::uint32_t off) noexcept
     {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -130,23 +146,25 @@ namespace llaminar2::rocm::prefill_fast_q6k
         return static_cast<std::int32_t>((u + 0x60606060u) ^ 0x80808080u);
     }
 
-    /** @brief GFX9 v_mul_u32_u24 + v_mad_u32_u24 4-way SWAR Q6_K int8 word decode (bit-exact with decodeQ6Word). */
-    __device__ __forceinline__ std::int32_t decodeQ6WordFromByte(
-        std::uint32_t raw_nibble_masked,
-        std::uint32_t qh_byte) noexcept
+    /** @brief GFX9 7-cycle v_perm_b32(0, 0x1000F0E0) + v_and_or_b32 Q6_K word decode (bit-exact with decodeQ6Word). */
+    template <int ByteIdx>
+    __device__ __forceinline__ std::int32_t decodeQ6WordFromQh(
+        std::uint32_t raw_unmasked,
+        std::uint32_t qh_word) noexcept
     {
 #if defined(__GFX9__)
-        // lo4 in [0..15] -> lo4 * 0x0410 <= 0x3CF0 (bits [13:0] only);
-        // hi4_x16 in [0..240] -> hi4_x16 * 0x00410000 has bits [19:0] == 0 -> ZERO overlap with m_lo!
-        const std::uint32_t lo4 = qh_byte & 0x0Fu;
-        const std::uint32_t hi4_x16 = qh_byte & 0xF0u;
-        std::uint32_t m_lo, m_both;
-        __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_lo) : "s"(0x00000410u), "v"(lo4));
-        __asm__("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(m_both) : "s"(0x00410000u), "v"(hi4_x16), "v"(m_lo));
-        const std::uint32_t u = raw_nibble_masked | (m_both & 0x30303030u);
-        return static_cast<std::int32_t>((u + 0x60606060u) ^ 0x80808080u);
+        // Map 2-bit qh in {0,1,2,3} directly to high nibble {0xE0, 0xF0, 0x00, 0x10} via 1-cycle v_perm_b32:
+        // (raw & 0x0F) | {0xE0, 0xF0, 0x00, 0x10} == exact signed int8 [-32..+31] with zero add/xor!
+        const std::uint32_t lo4 = __builtin_amdgcn_ubfe(qh_word, ByteIdx * 8, 4);
+        const std::uint32_t hi4 = __builtin_amdgcn_ubfe(qh_word, ByteIdx * 8 + 4, 4);
+        std::uint32_t m_lo, sel, hi_bits;
+        __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_lo) : "s"(0x00000041u), "v"(lo4));
+        __asm__("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(sel) : "s"(0x00410000u), "v"(hi4), "v"(m_lo));
+        sel &= 0x03030303u;
+        __asm__("v_perm_b32 %0, 0, %1, %2" : "=v"(hi_bits) : "s"(0x1000F0E0u), "v"(sel));
+        return static_cast<std::int32_t>((raw_unmasked & 0x0F0F0F0Fu) | hi_bits);
 #else
-        return decodeQ6Word(raw_nibble_masked, qh_byte & 0xFFu);
+        return decodeQ6Word(raw_unmasked & 0x0F0F0F0Fu, (qh_word >> (ByteIdx * 8)) & 0xFFu);
 #endif
     }
 
@@ -285,12 +303,10 @@ namespace llaminar2::rocm::prefill_fast_q6k
                         const std::uint32_t m_idx = q6_coded
                             ? (((gb + q6_phase) >> 3u) * nCols + gn)
                             : wb;
-                        const uint2 ql01 = loadSAddrU2(wp_s, woff);
-                        const uint2 ql23 = loadSAddrU2(wp_s, woff + 8u);
+                        v0 = loadSAddrU4Align4(wp_s, woff);
                         const uint2 qh01 = loadSAddrU2(wp_s, woff + 16u);
                         const std::uint32_t ws_val = loadSAddrU16(ws_s, wb * 2u);
                         const std::uint32_t wm_val = loadSAddrU16(wm_s, m_idx * 2u);
-                        v0 = make_uint4(ql01.x, ql01.y, ql23.x, ql23.y);
                         v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
                     }
                     else
@@ -328,18 +344,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     const int bp = lw >> 6;
                     const int idx64 = lw & 63;
                     const int kg = bp * 8;
-                    const std::uint32_t raws[4] = {v0.x, v0.y, v0.z, v0.w};
                     const std::uint32_t qh_lo = v1.x;
                     const std::uint32_t qh_hi = v1.y;
-                    #pragma unroll
-                    for (int g = 0; g < 4; ++g)
-                    {
-                        const std::uint32_t raw = raws[g];
-                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
-                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
-                        sB32[buf][kg + g][idx64] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
-                        sB32[buf][kg + g + 4][idx64] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
-                    }
+                    sB32[buf][kg + 0][idx64] = decodeQ6WordFromQh<0>(v0.x, qh_lo);
+                    sB32[buf][kg + 4][idx64] = decodeQ6WordFromQh<0>(v0.x >> 4u, qh_hi);
+                    sB32[buf][kg + 1][idx64] = decodeQ6WordFromQh<1>(v0.y, qh_lo);
+                    sB32[buf][kg + 5][idx64] = decodeQ6WordFromQh<1>(v0.y >> 4u, qh_hi);
+                    sB32[buf][kg + 2][idx64] = decodeQ6WordFromQh<2>(v0.z, qh_lo);
+                    sB32[buf][kg + 6][idx64] = decodeQ6WordFromQh<2>(v0.z >> 4u, qh_hi);
+                    sB32[buf][kg + 3][idx64] = decodeQ6WordFromQh<3>(v0.w, qh_lo);
+                    sB32[buf][kg + 7][idx64] = decodeQ6WordFromQh<3>(v0.w >> 4u, qh_hi);
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
@@ -643,12 +657,10 @@ namespace llaminar2::rocm::prefill_fast_q6k
                         const std::uint32_t m_idx = q6_coded
                             ? (((static_cast<std::uint32_t>(gb) + q6_phase) >> 3u) * nCols + gn)
                             : wb;
-                        const uint2 ql01 = loadSAddrU2(wp_s, woff);
-                        const uint2 ql23 = loadSAddrU2(wp_s, woff + 8u);
+                        v0 = loadSAddrU4Align4(wp_s, woff);
                         const uint2 qh01 = loadSAddrU2(wp_s, woff + 16u);
                         const std::uint32_t ws_val = loadSAddrU16(ws_s, wb * 2u);
                         const std::uint32_t wm_val = loadSAddrU16(wm_s, m_idx * 2u);
-                        v0 = make_uint4(ql01.x, ql01.y, ql23.x, ql23.y);
                         v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
                     }
                     else
@@ -681,18 +693,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     const int bp_st = lw >> 6;
                     const int idx64 = lw & 63;
                     auto *sB32 = reinterpret_cast<std::int32_t (*)[68]>(q6.sB[buf][bp_st]);
-                    const std::uint32_t raws[4] = {v0.x, v0.y, v0.z, v0.w};
                     const std::uint32_t qh_lo = v1.x;
                     const std::uint32_t qh_hi = v1.y;
-                    #pragma unroll
-                    for (int g = 0; g < 4; ++g)
-                    {
-                        const std::uint32_t raw = raws[g];
-                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
-                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
-                        sB32[g][idx64] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
-                        sB32[g + 4][idx64] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
-                    }
+                    sB32[0][idx64] = decodeQ6WordFromQh<0>(v0.x, qh_lo);
+                    sB32[4][idx64] = decodeQ6WordFromQh<0>(v0.x >> 4u, qh_hi);
+                    sB32[1][idx64] = decodeQ6WordFromQh<1>(v0.y, qh_lo);
+                    sB32[5][idx64] = decodeQ6WordFromQh<1>(v0.y >> 4u, qh_hi);
+                    sB32[2][idx64] = decodeQ6WordFromQh<2>(v0.z, qh_lo);
+                    sB32[6][idx64] = decodeQ6WordFromQh<2>(v0.z >> 4u, qh_hi);
+                    sB32[3][idx64] = decodeQ6WordFromQh<3>(v0.w, qh_lo);
+                    sB32[7][idx64] = decodeQ6WordFromQh<3>(v0.w >> 4u, qh_hi);
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
@@ -932,12 +942,10 @@ namespace llaminar2::rocm::prefill_fast_q6k
                         const std::uint32_t m_idx = q6_coded
                             ? (((static_cast<std::uint32_t>(gb) + q6_phase) >> 3u) * uN + static_cast<std::uint32_t>(gn))
                             : wb;
-                        const uint2 ql01 = loadSAddrU2(wb_s, woff);
-                        const uint2 ql23 = loadSAddrU2(wb_s, woff + 8u);
+                        v0 = loadSAddrU4Align4(wb_s, woff);
                         const uint2 qh01 = loadSAddrU2(wb_s, woff + 16u);
                         const std::uint32_t ws_val = loadSAddrU16(ws_s, wb * 2u);
                         const std::uint32_t wm_val = loadSAddrU16(wm_s, m_idx * 2u);
-                        v0 = make_uint4(ql01.x, ql01.y, ql23.x, ql23.y);
                         v1 = make_uint4(qh01.x, qh01.y, ws_val, wm_val);
                     }
                     else
@@ -970,18 +978,16 @@ namespace llaminar2::rocm::prefill_fast_q6k
                     const int bp = lw >> 5;
                     const int idx32 = lw & 31;
                     auto *sB32 = reinterpret_cast<std::int32_t (*)[36]>(q6.sB[buf][bp]);
-                    const std::uint32_t raws[4] = {v0.x, v0.y, v0.z, v0.w};
                     const std::uint32_t qh_lo = v1.x;
                     const std::uint32_t qh_hi = v1.y;
-                    #pragma unroll
-                    for (int g = 0; g < 4; ++g)
-                    {
-                        const std::uint32_t raw = raws[g];
-                        const std::uint32_t qhb_lo = (g == 0) ? qh_lo : (qh_lo >> (g * 8));
-                        const std::uint32_t qhb_hi = (g == 0) ? qh_hi : (qh_hi >> (g * 8));
-                        sB32[g][idx32] = decodeQ6WordFromByte(raw & 0x0F0F0F0Fu, qhb_lo);
-                        sB32[g + 4][idx32] = decodeQ6WordFromByte((raw >> 4u) & 0x0F0F0F0Fu, qhb_hi);
-                    }
+                    sB32[0][idx32] = decodeQ6WordFromQh<0>(v0.x, qh_lo);
+                    sB32[4][idx32] = decodeQ6WordFromQh<0>(v0.x >> 4u, qh_hi);
+                    sB32[1][idx32] = decodeQ6WordFromQh<1>(v0.y, qh_lo);
+                    sB32[5][idx32] = decodeQ6WordFromQh<1>(v0.y >> 4u, qh_hi);
+                    sB32[2][idx32] = decodeQ6WordFromQh<2>(v0.z, qh_lo);
+                    sB32[6][idx32] = decodeQ6WordFromQh<2>(v0.z >> 4u, qh_hi);
+                    sB32[3][idx32] = decodeQ6WordFromQh<3>(v0.w, qh_lo);
+                    sB32[7][idx32] = decodeQ6WordFromQh<3>(v0.w >> 4u, qh_hi);
                     const std::uint16_t d16 = static_cast<std::uint16_t>(q6_coded ? v1.w : v1.z);
                     const std::uint16_t c16 = static_cast<std::uint16_t>(q6_coded ? v1.z : v1.w);
                     const float base = __half2float(__ushort_as_half(d16));
