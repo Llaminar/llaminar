@@ -6,6 +6,7 @@ committed compact role-map entry re-derived from its authenticated (worktree or 
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import importlib.util
 import json
@@ -543,24 +544,30 @@ def pinned_compact_sources(directory: Path = COMPACT_FIXTURES) -> dict[str, str]
     return sources
 
 
+@functools.lru_cache(maxsize=32)
+def _cached_compact_entry(digest: str, text: str) -> dict:
+    return TABLE.compact_entry(text)
+
+
 def verify_committed_compact_entries(roles: dict, worktree_text: str, pinned: dict[str, str]) -> dict[str, str]:
     """Re-derive every role-map tree's compact entry from its authenticated source and require it to be exactly
     the committed one (source, file hash, kernel function, every loop's role/variable/trip/header/definitions,
     Reduction values). The source named by an entry's file_sha256 is this worktree's compact header or a pinned
     historical version; any other hash is an unknown source and fails. The worktree's own source must be mapped,
     and every pinned source must be used by some entry. Returns {tree: authenticated source sha256}."""
-    sources = {**pinned, TABLE.digest(worktree_text.encode()): worktree_text}
+    worktree_digest = TABLE.digest(worktree_text.encode())
+    sources = {**pinned, worktree_digest: worktree_text}
     resolved = {}
     for tree, entry in sorted(roles.items()):
         digest = entry["compact"]["file_sha256"]
         text = sources.get(digest)
         if text is None:
             raise ValueError(f"{tree}: compact source {digest} is neither this worktree's nor a pinned version")
-        if TABLE.compact_entry(text) != entry["compact"]:
+        if _cached_compact_entry(digest, text) != entry["compact"]:
             raise ValueError(f"{tree}: the compact role map entry is not the mechanical entry of its source")
         resolved[tree] = digest
     named = set(resolved.values())
-    if TABLE.digest(worktree_text.encode()) not in named:
+    if worktree_digest not in named:
         raise ValueError("this worktree's compact source has no role map entry")
     if set(pinned) - named:
         raise ValueError(f"pinned compact sources no role map entry uses: {sorted(set(pinned) - named)}")
