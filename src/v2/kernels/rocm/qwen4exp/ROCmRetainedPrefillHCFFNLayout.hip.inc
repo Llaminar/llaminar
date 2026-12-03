@@ -276,6 +276,41 @@ namespace
 #endif
     }
 
+    __device__ __forceinline__ uint2 loadSAddrU2(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        using u32x2 = std::uint32_t __attribute__((ext_vector_type(2)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        const u32x2 v = *reinterpret_cast<const u32x2 __attribute__((address_space(1))) *>(p + off);
+        return make_uint2(v[0], v[1]);
+#else
+        return *reinterpret_cast<const uint2 *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    }
+
+    __device__ __forceinline__ std::uint8_t loadSAddrU8(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return p[off];
+#else
+        return static_cast<const std::uint8_t *>(base)[off];
+#endif
+    }
+
+    __device__ __forceinline__ std::uint8_t loadSAddrU8NT(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return __builtin_nontemporal_load(p + off);
+#else
+        return static_cast<const std::uint8_t *>(base)[off];
+#endif
+    }
+
     /** @brief Overlaid scratch bank layout inside one SerialGraphFamily workspace bank. */
     struct ScratchLayout
     {

@@ -14,6 +14,8 @@ const void *prefillHCFFNShardIQaFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardIQbFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQcFunction(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardGenFunction(bool short_chunk) noexcept;
 
 namespace
@@ -203,6 +205,8 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         fn = prefillHCFFNShardIQaFunction(short_chunk, gu_mask, dn_mask);
         if (!fn)
             fn = prefillHCFFNShardIQbFunction(short_chunk, gu_mask, dn_mask);
+        if (!fn)
+            fn = prefillHCFFNShardIQcFunction(short_chunk, gu_mask, dn_mask);
     }
     if (fn)
     {

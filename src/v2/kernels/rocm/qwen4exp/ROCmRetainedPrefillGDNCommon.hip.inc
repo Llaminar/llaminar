@@ -1902,8 +1902,9 @@ namespace
                         const float4 prs4 = smem.hc_up4.sPRS[cur][localRow2];
                         const float pf[2] = {prs4.x, prs4.y};
                         const float rf[2] = {prs4.z, prs4.w};
-                        // Process 1 branch at a time (8 VGPRs vs 16) -> 0B spills across all 3-CTA/CU shards!
-                        #pragma unroll
+#if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) && LLAMINAR_PREFILL_GDN_ENABLE_Q6K
+                        // Process 1 branch at a time (rolled) in Q6Fast shard -> 0B spills at 3 CTAs/CU!
+                        #pragma unroll 1
                         for (int bp = 0; bp < 4; ++bp)
                         {
                             int dp[2][2]{}, dr[2][2]{};
@@ -1934,6 +1935,47 @@ namespace
                                     sum[bp][r][c] = fmaf(w0f[c], fmaf(pf[r], static_cast<float>(dp[r][c]), rf[r] * static_cast<float>(dr[r][c])), sum[bp][r][c]);
                                 }
                         }
+#else
+                        // Process 2 branches at a time (2x fewer sPR ds_read_b128 loads in Q8Only shard!)
+                        #pragma unroll
+                        for (int bp = 0; bp < 4; bp += 2)
+                        {
+                            int dp0[2][2]{}, dr0[2][2]{}, dp1[2][2]{}, dr1[2][2]{};
+                            #pragma unroll 4
+                            for (int word = 0; word < Words; ++word)
+                            {
+                                const int4 prv = smem.hc_up4.sPR[cur][word][localRow2];
+                                const int2 w0 = smem.hc_up4.sW[cur][bp][word][localCol2];
+                                const int2 w1 = smem.hc_up4.sW[cur][bp + 1][word][localCol2];
+                                const int pa[2] = {prv.x, prv.y};
+                                const int ra[2] = {prv.z, prv.w};
+                                const int w0a[2] = {w0.x, w0.y};
+                                const int w1a[2] = {w1.x, w1.y};
+                                #pragma unroll
+                                for (int r = 0; r < 2; ++r)
+                                    #pragma unroll
+                                    for (int c = 0; c < 2; ++c)
+                                    {
+                                        dp0[r][c] = rocm_integer_contract::signedDot4(pa[r], w0a[c], dp0[r][c]);
+                                        dr0[r][c] = rocm_integer_contract::signedDot4(ra[r], w0a[c], dr0[r][c]);
+                                        dp1[r][c] = rocm_integer_contract::signedDot4(pa[r], w1a[c], dp1[r][c]);
+                                        dr1[r][c] = rocm_integer_contract::signedDot4(ra[r], w1a[c], dr1[r][c]);
+                                    }
+                            }
+                            const float2 wf0 = __half22float2(__builtin_bit_cast(half2, smem.hc_up4.sWS[cur][bp][localCol2]));
+                            const float2 wf1 = __half22float2(__builtin_bit_cast(half2, smem.hc_up4.sWS[cur][bp + 1][localCol2]));
+                            const float w0f[2] = {wf0.x, wf0.y};
+                            const float w1f[2] = {wf1.x, wf1.y};
+                            #pragma unroll
+                            for (int r = 0; r < 2; ++r)
+                                #pragma unroll
+                                for (int c = 0; c < 2; ++c)
+                                {
+                                    sum[bp][r][c] = fmaf(w0f[c], fmaf(pf[r], static_cast<float>(dp0[r][c]), rf[r] * static_cast<float>(dr0[r][c])), sum[bp][r][c]);
+                                    sum[bp + 1][r][c] = fmaf(w1f[c], fmaf(pf[r], static_cast<float>(dp1[r][c]), rf[r] * static_cast<float>(dr1[r][c])), sum[bp + 1][r][c]);
+                                }
+                        }
+#endif
                     }
                     if (blk + 1u < uBpr) { cur ^= 1; stage(cur); __syncthreads(); }
                 }
