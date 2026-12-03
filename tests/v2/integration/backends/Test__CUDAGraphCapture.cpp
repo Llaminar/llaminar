@@ -557,6 +557,7 @@ void proveArchiveControllerProgress(IWorkerGPUContext &context, bool conditional
             cudaGraphNode_t branch = nullptr;
             ASSERT_EQ(cudaGraphAddNode(&branch, graph, nullptr, nullptr,
                 0u, &params), cudaSuccess);
+            registerCUDAConditionalGraphNode(graph, branch, params.conditional);
             ASSERT_EQ(cudaStreamBeginCaptureToGraph(streams[3],
                 params.conditional.phGraph_out[0], nullptr, nullptr, 0u,
                 cudaStreamCaptureModeRelaxed), cudaSuccess);
@@ -847,6 +848,7 @@ TEST_F(Test__CUDAGraphCapture, OrderedTimelineOwnsConditionalFragments)
                 cudaGraphNode_t branch = nullptr;
                 ASSERT_EQ(cudaGraphAddNode(&branch, graph, dependencies,
                     nullptr, count, &params), cudaSuccess);
+                registerCUDAConditionalGraphNode(graph, branch, params.conditional);
                 cudaMemsetParams fill{};
                 fill.dst = bytes;
                 fill.value = value;

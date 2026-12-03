@@ -114,6 +114,22 @@ namespace llaminar2
 
 #if CUDART_VERSION >= 12030
     /**
+     * @brief Register a manually added CUDA conditional node with the graph's
+     *        compute-node budget verifier.
+     *
+     * CUDA exposes conditional body graphs (`phGraph_out`) only at node creation
+     * time (`cudaGraphAddNode`). Production code uses `CUDAActiveCaptureConditional`
+     * and `CUDAGraphCapture` builders which register automatically; raw
+     * `cudaGraphAddNode` callers (such as unit/integration graph fixtures) must
+     * register their conditional node here so the budget verifier inspects its
+     * bodies instead of failing closed.
+     */
+    void registerCUDAConditionalGraphNode(
+        cudaGraph_t owner_graph,
+        cudaGraphNode_t node,
+        const cudaConditionalNodeParams &params);
+
+    /**
      * @brief Bind the recording thread to a fragment of its final native timeline.
      *
      * CUDA conditional handles cannot be cloned into a parent graph. Kernel
@@ -530,6 +546,7 @@ namespace llaminar2
             return resident_memory_bytes_;
         }
         size_t nodeCount() const override;
+        [[nodiscard]] std::size_t computeNodeCount() const override { return compute_node_count_; }
         /** @copydoc IGPUGraphCapture::inspectFlatGraphStructure */
         bool inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,std::span<std::byte> scratch,
             GPUFlatGraphStructure& observed,std::string* error=nullptr)const override;
@@ -644,11 +661,17 @@ namespace llaminar2
         /** @brief Destroy every setup-owned timing event without touching graph work. */
         void destroyOrderedTimelineTimingEvents() noexcept;
 
+        /** @brief Enforce Layer-1 compute-node budget on `graph_`, resetting before rethrow. */
+        std::size_t enforceComputeNodeBudgetOrReset(
+            const char *operation,
+            std::span<const cudaGraphNode_t> selected_nodes = {});
+
         cudaStream_t stream_ = nullptr;       ///< Non-owned stream
         int device_ordinal_ = -1;             ///< Immutable owner of stream/graph
         cudaGraph_t graph_ = nullptr;         ///< Owned directly or by timeline_recording_.
         cudaGraphExec_t exec_ = nullptr;      ///< Instantiated executable (owned)
         size_t node_count_ = 0;               ///< Cached node count from last capture
+        std::size_t compute_node_count_ = 0u; ///< Cached compute (kernel) node count from last capture/composition
         std::size_t resident_memory_bytes_ = 0u; ///< Setup-observed opaque driver VRAM.
         std::vector<OrderedTimelineTimingEvents>
             ordered_timeline_timing_events_; ///< Empty on the uninstrumented path.

@@ -120,6 +120,7 @@ namespace llaminar2
             return resident_memory_bytes_;
         }
         size_t nodeCount() const override;
+        [[nodiscard]] std::size_t computeNodeCount() const override { return compute_node_count_; }
         /** @copydoc IGPUGraphCapture::inspectFlatGraphStructure */
         bool inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,std::span<std::byte> scratch,
             GPUFlatGraphStructure& observed,std::string* error=nullptr)const override;
@@ -175,6 +176,9 @@ namespace llaminar2
         /** @brief Destroy every setup-owned timing event without touching graph work. */
         void destroyOrderedTimelineTimingEvents() noexcept;
 
+        /** @brief Enforce Layer-1 compute-node budget on `graph_`, resetting before rethrow. */
+        std::size_t enforceComputeNodeBudgetOrReset(const char *operation);
+
         hipStream_t stream_ = nullptr;        ///< Non-owned stream
         int device_ordinal_ = -1;             ///< Immutable HIP resource owner.
         hipGraph_t graph_ = nullptr;          ///< Captured graph (owned)
@@ -184,6 +188,7 @@ namespace llaminar2
         std::optional<GPUProjectionSubmission> projection_submission_; ///< Whole native capture interval.
         bool native_capture_active_ = false; ///< Only native end may retire this interval.
         size_t node_count_ = 0;               ///< Cached node count from last capture
+        std::size_t compute_node_count_ = 0u; ///< Cached compute (kernel) node count from last capture/composition
         std::size_t resident_memory_bytes_ = 0u; ///< Setup-observed opaque driver VRAM.
         std::vector<OrderedTimelineTimingEvents>
             ordered_timeline_timing_events_; ///< Empty on the uninstrumented path.

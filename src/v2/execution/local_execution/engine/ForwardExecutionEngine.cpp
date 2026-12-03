@@ -3,6 +3,7 @@
  * @brief Prefill graph-cache state machine, cache-miss graph execution, and GPU timeline collection.
  */
 #include "ForwardExecutionEngineInternal.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 
 namespace llaminar2
 {
@@ -1067,7 +1068,9 @@ namespace llaminar2
                     },
                     dependency_ledger.get(),
                     std::move(captured_stage_timeline),
-                    native_arrival_sites))
+                    native_arrival_sites,
+                    countDistinctModelLayersInComputeGraph(
+                        forward_cache.graph->getExecutionOrder())))
             {
                 LOG_ERROR(
                     "[ForwardExecutionEngine] Mandatory prefill graph capture transaction failed for seq_len="

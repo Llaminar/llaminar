@@ -2559,6 +2559,7 @@ TEST(Test__LocalTPNCCLGraphCapture, NCCLRetainedParentFragmentReentry)
                 cudaGraphNode_t branch{};
                 EXPECT_EQ(cudaGraphAddNode(&branch, graph, dependencies, nullptr,
                     dependency_count, &params), cudaSuccess);
+                registerCUDAConditionalGraphNode(graph, branch, params.conditional);
                 cudaGraphNode_t body{};
                 EXPECT_EQ(cudaGraphAddEmptyNode(&body,
                     params.conditional.phGraph_out[0], nullptr, 0u), cudaSuccess);

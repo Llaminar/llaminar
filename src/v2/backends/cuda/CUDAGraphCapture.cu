@@ -33,6 +33,7 @@
 #include "CUDADriverApi.h"
 #include "CUDABackend.h"
 #include "../BackendManager.h"
+#include "../GPUGraphComputeNodeBudget.h"
 #include "../NativeParallelGraphBranch.h"
 #include "../NativeGraphDependencyReduction.h"
 #include "../../utils/Logger.h"
@@ -46,13 +47,180 @@
 #include <utility>
 #include <array>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace llaminar2
 {
+    namespace
+    {
+        /**
+         * @brief Tracks native CUDA conditional node bodies owned by a root graph.
+         *
+         * CUDA runtime APIs return conditional body graphs only at node creation
+         * (`cudaGraphAddNode`), without a later query getter. Every conditional
+         * creation site inside this translation unit registers its bodies under
+         * the owning root `cudaGraph_t` and unregisters them before `cudaGraphDestroy`.
+         */
+        class CudaConditionalNodeRegistry
+        {
+        public:
+            struct Entry
+            {
+                cudaGraph_t owner_graph = nullptr;
+                detail::GPUGraphNodeCategory category = detail::GPUGraphNodeCategory::NonCompute;
+                std::vector<cudaGraph_t> bodies;
+            };
+
+            static CudaConditionalNodeRegistry &instance()
+            {
+                static CudaConditionalNodeRegistry registry;
+                return registry;
+            }
+
+            void registerNode(
+                cudaGraph_t owner_graph,
+                cudaGraphNode_t node,
+                detail::GPUGraphNodeCategory category,
+                const cudaGraph_t *bodies,
+                std::size_t body_count)
+            {
+                if (!owner_graph || !node)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                Entry entry;
+                entry.owner_graph = owner_graph;
+                entry.category = category;
+                if (bodies && body_count > 0u)
+                    entry.bodies.assign(bodies, bodies + body_count);
+                entries_[node] = std::move(entry);
+                by_owner_[owner_graph].push_back(node);
+            }
+
+            void unregisterGraph(cudaGraph_t owner_graph)
+            {
+                if (!owner_graph)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto it = by_owner_.find(owner_graph);
+                if (it == by_owner_.end())
+                    return;
+                for (const cudaGraphNode_t node : it->second)
+                    entries_.erase(node);
+                by_owner_.erase(it);
+            }
+
+            bool lookup(
+                cudaGraphNode_t node,
+                detail::GPUGraphNodeCategory *category_out,
+                std::vector<cudaGraph_t> *bodies_out) const
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto it = entries_.find(node);
+                if (it == entries_.end())
+                    return false;
+                if (category_out)
+                    *category_out = it->second.category;
+                if (bodies_out)
+                    *bodies_out = it->second.bodies;
+                return true;
+            }
+
+        private:
+            mutable std::mutex mutex_;
+            std::unordered_map<cudaGraphNode_t, Entry> entries_;
+            std::unordered_map<cudaGraph_t, std::vector<cudaGraphNode_t>> by_owner_;
+        };
+
+        /** @brief CUDA native graph adapter for the hard compute-node ceiling. */
+        struct CUDAComputeNodeBudgetAPI
+        {
+            using Graph = cudaGraph_t;
+            using Node = cudaGraphNode_t;
+            using Error = cudaError_t;
+            static constexpr Error success = cudaSuccess;
+
+            static const char *errorString(Error status) { return cudaGetErrorString(status); }
+
+            static Error nodes(Graph graph, Node *out, std::size_t *count)
+            {
+                return cudaGraphGetNodes(graph, out, count);
+            }
+
+            static Error classify(Node node, detail::GPUGraphNodeCategory *out)
+            {
+                cudaGraphNodeType type{};
+                const cudaError_t status = cudaGraphNodeGetType(node, &type);
+                if (status != cudaSuccess)
+                    return status;
+                switch (type)
+                {
+                case cudaGraphNodeTypeKernel:
+                    *out = detail::GPUGraphNodeCategory::Compute;
+                    return cudaSuccess;
+                case cudaGraphNodeTypeGraph:
+                    *out = detail::GPUGraphNodeCategory::ChildGraph;
+                    return cudaSuccess;
+#if CUDART_VERSION >= 12030
+                case cudaGraphNodeTypeConditional:
+                    return CudaConditionalNodeRegistry::instance().lookup(node, out, nullptr)
+                               ? cudaSuccess
+                               : cudaErrorInvalidValue;
+#endif
+                default:
+                    *out = detail::GPUGraphNodeCategory::NonCompute;
+                    return cudaSuccess;
+                }
+            }
+
+            static Error childGraph(Node node, Graph *out)
+            {
+                return cudaGraphChildGraphNodeGetGraph(node, out);
+            }
+
+            static Error conditionalGraphs(Node node, std::vector<Graph> &out)
+            {
+#if CUDART_VERSION >= 12030
+                return CudaConditionalNodeRegistry::instance().lookup(node, nullptr, &out)
+                           ? cudaSuccess
+                           : cudaErrorInvalidValue;
+#else
+                (void)node;
+                out.clear();
+                return cudaSuccess;
+#endif
+            }
+        };
+    } // namespace
+
+#if CUDART_VERSION >= 12030
+    void registerCUDAConditionalGraphNode(
+        cudaGraph_t owner_graph,
+        cudaGraphNode_t node,
+        const cudaConditionalNodeParams &params)
+    {
+        detail::GPUGraphNodeCategory category = detail::GPUGraphNodeCategory::ConditionalIf;
+        switch (params.type)
+        {
+        case cudaGraphCondTypeIf:
+            category = detail::GPUGraphNodeCategory::ConditionalIf;
+            break;
+        case cudaGraphCondTypeWhile:
+            category = detail::GPUGraphNodeCategory::ConditionalWhile;
+            break;
+        case cudaGraphCondTypeSwitch:
+            category = detail::GPUGraphNodeCategory::ConditionalSwitch;
+            break;
+        }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            owner_graph, node, category, params.phGraph_out, params.size);
+    }
+#endif
+
     /**
      * @brief One native graph definition shared by its owner and recording views.
      *
@@ -75,6 +243,7 @@ namespace llaminar2
         {
             if (graph)
             {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(graph);
                 if (cudaSetDevice(device_ordinal) != cudaSuccess ||
                     cudaGraphDestroy(graph) != cudaSuccess)
                 {
@@ -878,6 +1047,12 @@ namespace llaminar2
                 CUDAActiveCaptureConditionalBranch::ElseZero)] =
                 conditional_params.conditional.phGraph_out[1];
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            parent_graph_,
+            conditional_node_,
+            detail::GPUGraphNodeCategory::ConditionalIf,
+            conditional_params.conditional.phGraph_out,
+            conditional_params.conditional.size);
         state_ = State::BuildingBranches;
         return true;
     }
@@ -1800,6 +1975,12 @@ namespace llaminar2
                 result.operation = "cudaGraphAddNode(fragment IF body)";
                 return result;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                owner.graph(),
+                result.tail,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                if_params.conditional.phGraph_out,
+                if_params.conditional.size);
 
             cudaGraphNode_t child_node = nullptr;
             result.error = owner.importKernelLaunchTemplate(
@@ -1888,6 +2069,12 @@ namespace llaminar2
                 result.operation = "cudaGraphAddNode(guarded initialization)";
                 return result;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                owner.graph(),
+                initialization_node,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                initialization_params.conditional.phGraph_out,
+                initialization_params.conditional.size);
             cudaGraphNode_t tail = nullptr;
             for (const auto &fragment : fragments)
             {
@@ -2428,6 +2615,7 @@ namespace llaminar2
     CUDAGraphCapture::CUDAGraphCapture(CUDAGraphCapture &&other) noexcept
         : stream_(other.stream_), device_ordinal_(other.device_ordinal_),
           graph_(other.graph_), exec_(other.exec_), node_count_(other.node_count_),
+          compute_node_count_(other.compute_node_count_),
           resident_memory_bytes_(other.resident_memory_bytes_),
           ordered_timeline_timing_events_(
               std::move(other.ordered_timeline_timing_events_)),
@@ -2460,6 +2648,7 @@ namespace llaminar2
         other.graph_ = nullptr;
         other.exec_ = nullptr;
         other.node_count_ = 0;
+        other.compute_node_count_ = 0u;
         other.resident_memory_bytes_ = 0u;
         other.ordered_timeline_timing_pending_ = false;
     }
@@ -2474,6 +2663,7 @@ namespace llaminar2
             graph_ = other.graph_;
             exec_ = other.exec_;
             node_count_ = other.node_count_;
+            compute_node_count_ = other.compute_node_count_;
             resident_memory_bytes_ = other.resident_memory_bytes_;
             ordered_timeline_timing_events_ =
                 std::move(other.ordered_timeline_timing_events_);
@@ -2505,10 +2695,32 @@ namespace llaminar2
             other.graph_ = nullptr;
             other.exec_ = nullptr;
             other.node_count_ = 0;
+            other.compute_node_count_ = 0u;
             other.resident_memory_bytes_ = 0u;
             other.ordered_timeline_timing_pending_ = false;
         }
         return *this;
+    }
+
+    std::size_t CUDAGraphCapture::enforceComputeNodeBudgetOrReset(
+        const char *operation,
+        std::span<const cudaGraphNode_t> selected_nodes)
+    {
+        try
+        {
+            const std::size_t compute_nodes =
+                detail::countAndEnforceRecordedGPUGraphComputeNodes<CUDAComputeNodeBudgetAPI>(
+                    graph_, "CUDA", operation, selected_nodes);
+            compute_node_count_ = compute_nodes;
+            return compute_nodes;
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            if (timeline_recording_ && recording_role_ == RecordingRole::Fragment)
+                timeline_recording_->state = OrderedTimelineRecording::State::Failed;
+            reset();
+            throw;
+        }
     }
 
     bool CUDAGraphCapture::activateOwner(const char *operation) const noexcept
@@ -2721,6 +2933,7 @@ namespace llaminar2
             node_count_ = fragment_nodes_.size();
             fragment_state_ = FragmentState::Recorded;
             timeline_recording_->state = OrderedTimelineRecording::State::Open;
+            (void)enforceComputeNodeBudgetOrReset("endCapture(fragment)", fragment_nodes_);
             return true;
         }
 
@@ -2738,14 +2951,16 @@ namespace llaminar2
             return false;
         }
 
-        // Cache node count
+        // Cache node count and enforce hard compute-node ceiling before exposing graph.
         size_t count = 0;
         err = cudaGraphGetNodes(graph_, nullptr, &count);
         if (err == cudaSuccess)
         {
             node_count_ = count;
         }
-        LOG_DEBUG("[CUDAGraphCapture] Captured graph with " << node_count_ << " nodes");
+        (void)enforceComputeNodeBudgetOrReset("endCapture");
+        LOG_DEBUG("[CUDAGraphCapture] Captured graph with " << node_count_ << " nodes ("
+                  << compute_node_count_ << " compute)");
         return true;
     }
 
@@ -2805,6 +3020,10 @@ namespace llaminar2
             lowered_live_launch_sites_ = 0u;
             resident_memory_bytes_ = 0u;
         }
+
+        // Enforce compute-node budget outside dependency-reduction try/catch so
+        // GPUGraphComputeNodeBudgetExceededError always propagates fatally.
+        (void)enforceComputeNodeBudgetOrReset("instantiate");
 
         try
         {
@@ -3080,6 +3299,7 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledTransaction");
         LOG_DEBUG("[CUDAGraphCapture] Built one-shot device-controlled transaction"
                   << " parent_nodes=" << node_count_
                   << " fragments=" << ordered_fragments.size()
@@ -3362,6 +3582,7 @@ namespace llaminar2
         if (runtime_error != cudaSuccess)
             return failRuntime("cudaGraphGetNodes", runtime_error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildOrderedTimelineTransaction");
         if (timeline_recording_)
         {
             timeline_recording_->state = OrderedTimelineRecording::State::Sealed;
@@ -3450,6 +3671,7 @@ namespace llaminar2
         std::size_t count = 0;
         if (cudaGraphGetNodes(graph_, nullptr, &count) != cudaSuccess) return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodyAfterCapturedFragment");
         return true;
     }
 
@@ -3478,7 +3700,9 @@ namespace llaminar2
             return false;
         }
         std::size_t count=0;if(cudaGraphGetNodes(graph_,nullptr,&count)!=cudaSuccess)return false;
-        node_count_=count;return true;
+        node_count_=count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodySiblings");
+        return true;
     }
 
     bool CUDAGraphCapture::appendParallelBranch(
@@ -3550,6 +3774,7 @@ namespace llaminar2
         if (cudaGraphGetNodes(graph_, nullptr, &count) != cudaSuccess)
             return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendParallelBranch");
         return true;
     }
 
@@ -3775,6 +4000,12 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            conditional_node,
+            detail::GPUGraphNodeCategory::ConditionalWhile,
+            conditional_params.conditional.phGraph_out,
+            conditional_params.conditional.size);
 
         cudaGraph_t loop_body = conditional_params.conditional.phGraph_out[0];
         cudaGraphNode_t transaction_tail = nullptr;
@@ -3817,6 +4048,7 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledWhileLoop");
         LOG_DEBUG("[CUDAGraphCapture] Built device-controlled WHILE graph"
                   << " parent_nodes=" << node_count_
                   << " initialization_fragments=" << program.initialization.size()
@@ -4052,6 +4284,12 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            while_node,
+            detail::GPUGraphNodeCategory::ConditionalWhile,
+            while_params.conditional.phGraph_out,
+            while_params.conditional.size);
 
         cudaGraph_t loop_body = while_params.conditional.phGraph_out[0];
         cudaGraphConditionalHandle transaction_condition = 0;
@@ -4140,6 +4378,12 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            transaction_if_node,
+            detail::GPUGraphNodeCategory::ConditionalIf,
+            transaction_if_params.conditional.phGraph_out,
+            transaction_if_params.conditional.size);
 
         cudaGraph_t transaction_graph =
             transaction_if_params.conditional.phGraph_out[0];
@@ -4254,6 +4498,12 @@ namespace llaminar2
                 reset();
                 return false;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                graph_,
+                group_if_node,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                group_if_params.conditional.phGraph_out,
+                group_if_params.conditional.size);
 
             cudaGraph_t group_graph =
                 group_if_params.conditional.phGraph_out[0];
@@ -4300,6 +4550,7 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledSelectorWhileLoop");
         LOG_DEBUG("[CUDAGraphCapture] Built device-controlled selector/WHILE graph"
                   << " parent_nodes=" << node_count_
                   << " fragments=" << ordered_body_fragments.size()
@@ -4327,6 +4578,9 @@ namespace llaminar2
         {
             return GraphUpdateResult::Failed;
         }
+
+        // Enforce Layer-1 compute-node budget before transplanting into executable.
+        (void)enforceComputeNodeBudgetOrReset("tryUpdate");
 
         // Use 4-arg version with cudaGraphExecUpdateResult for CUDA 10-12 compatibility
         cudaGraphExecUpdateResult update_result = cudaGraphExecUpdateError;
@@ -4493,9 +4747,21 @@ namespace llaminar2
         if (native_capture_active_)
         {
             // Invalidated capture still must leave native capture before its
-            // side streams may be used by a different submission owner.
-            (void)endCapture();
-            if (native_capture_active_) std::terminate();
+            // side streams may be used by a different submission owner. Abort
+            // directly instead of calling endCapture() so teardown never throws.
+            if (!activateOwner("abortCapture"))
+                std::terminate();
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(stream_, &abandoned);
+            releaseNativeCaptureSubmission();
+            if (abandoned && (!timeline_recording_ || abandoned != graph_))
+            {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(abandoned);
+                if (cudaGraphDestroy(abandoned) != cudaSuccess)
+                    std::terminate();
+            }
+            if (native_capture_active_)
+                std::terminate();
         }
         if ((exec_ || graph_) && device_ordinal_ >= 0)
         {
@@ -4515,9 +4781,13 @@ namespace llaminar2
         resident_memory_bytes_ = 0u;
         if (graph_)
         {
-            if (!timeline_recording_ && cudaGraphDestroy(graph_)!=cudaSuccess) {
-                LOG_ERROR("[CUDAGraphCapture] Native graph teardown failed before handle/accounting release");
-                std::terminate();
+            if (!timeline_recording_)
+            {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(graph_);
+                if (cudaGraphDestroy(graph_)!=cudaSuccess) {
+                    LOG_ERROR("[CUDAGraphCapture] Native graph teardown failed before handle/accounting release");
+                    std::terminate();
+                }
             }
             graph_ = nullptr;
         }
@@ -4535,6 +4805,7 @@ namespace llaminar2
         fragment_state_ = FragmentState::Unrecorded;
         destroyOrderedTimelineTimingEvents();
         node_count_ = 0;
+        compute_node_count_ = 0u;
     }
 
 } // namespace llaminar2

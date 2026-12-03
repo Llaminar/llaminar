@@ -25,6 +25,7 @@
 #include "backends/detail/GPUFlatGraphInspection.h"
 #include "HIPGraphCapture.h"
 #include "AMDDeviceContext.h"
+#include "../GPUGraphComputeNodeBudget.h"
 #include "../NativeParallelGraphBranch.h"
 #include "../NativeGraphDependencyReduction.h"
 #include "HIPGraphTimelineKernels.h"
@@ -47,6 +48,53 @@ namespace llaminar2
 {
     namespace
     {
+        /** @brief HIP native graph adapter for the hard compute-node ceiling. */
+        struct HIPComputeNodeBudgetAPI
+        {
+            using Graph = hipGraph_t;
+            using Node = hipGraphNode_t;
+            using Error = hipError_t;
+            static constexpr Error success = hipSuccess;
+
+            static const char *errorString(Error status) { return hipGetErrorString(status); }
+
+            static Error nodes(Graph graph, Node *out, std::size_t *count)
+            {
+                return hipGraphGetNodes(graph, out, count);
+            }
+
+            static Error classify(Node node, detail::GPUGraphNodeCategory *out)
+            {
+                hipGraphNodeType type{};
+                const hipError_t status = hipGraphNodeGetType(node, &type);
+                if (status != hipSuccess)
+                    return status;
+                switch (type)
+                {
+                case hipGraphNodeTypeKernel:
+                    *out = detail::GPUGraphNodeCategory::Compute;
+                    return hipSuccess;
+                case hipGraphNodeTypeGraph:
+                    *out = detail::GPUGraphNodeCategory::ChildGraph;
+                    return hipSuccess;
+                default:
+                    *out = detail::GPUGraphNodeCategory::NonCompute;
+                    return hipSuccess;
+                }
+            }
+
+            static Error childGraph(Node node, Graph *out)
+            {
+                return hipGraphChildGraphNodeGetGraph(node, out);
+            }
+
+            static Error conditionalGraphs(Node, std::vector<Graph> &out)
+            {
+                out.clear();
+                return hipSuccess;
+            }
+        };
+
         /** @brief HIP's ordinary completion-edge ABI for the shared setup pass. */
         struct HIPDependencyReductionAPI
         {
@@ -870,6 +918,7 @@ namespace llaminar2
           projection_submission_(std::move(other.projection_submission_)),
           native_capture_active_(std::exchange(other.native_capture_active_, false)),
           node_count_(other.node_count_),
+          compute_node_count_(other.compute_node_count_),
           resident_memory_bytes_(other.resident_memory_bytes_),
           ordered_timeline_timing_events_(
               std::move(other.ordered_timeline_timing_events_)),
@@ -883,6 +932,7 @@ namespace llaminar2
         other.graph_ = nullptr;
         other.exec_ = nullptr;
         other.node_count_ = 0;
+        other.compute_node_count_ = 0u;
         other.resident_memory_bytes_ = 0u;
         other.ordered_timeline_timing_pending_ = false;
         other.projection_submission_.reset();
@@ -904,6 +954,7 @@ namespace llaminar2
             other.projection_submission_.reset();
             native_capture_active_ = std::exchange(other.native_capture_active_, false);
             node_count_ = other.node_count_;
+            compute_node_count_ = other.compute_node_count_;
             resident_memory_bytes_ = other.resident_memory_bytes_;
             ordered_timeline_timing_events_ =
                 std::move(other.ordered_timeline_timing_events_);
@@ -916,10 +967,28 @@ namespace llaminar2
             other.graph_ = nullptr;
             other.exec_ = nullptr;
             other.node_count_ = 0;
+            other.compute_node_count_ = 0u;
             other.resident_memory_bytes_ = 0u;
             other.ordered_timeline_timing_pending_ = false;
         }
         return *this;
+    }
+
+    std::size_t HIPGraphCapture::enforceComputeNodeBudgetOrReset(const char *operation)
+    {
+        try
+        {
+            const std::size_t compute_nodes =
+                detail::countAndEnforceRecordedGPUGraphComputeNodes<HIPComputeNodeBudgetAPI>(
+                    graph_, "ROCm", operation);
+            compute_node_count_ = compute_nodes;
+            return compute_nodes;
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            reset();
+            throw;
+        }
     }
 
     bool HIPGraphCapture::activateOwner(const char *operation) const noexcept
@@ -1061,13 +1130,14 @@ namespace llaminar2
             return false;
         }
 
-        // Cache node count
+        // Cache node count and enforce hard compute-node ceiling before exposing graph.
         size_t count = 0;
         err = hipGraphGetNodes(graph_, nullptr, &count);
         if (err == hipSuccess)
         {
             node_count_ = count;
         }
+        (void)enforceComputeNodeBudgetOrReset("endCapture");
         const double end_capture_ms =
             static_cast<double>(end_capture_elapsed.count()) / 1000.0;
         if (end_capture_ms >= 1000.0)
@@ -1130,6 +1200,10 @@ namespace llaminar2
             exec_ = nullptr;
             resident_memory_bytes_ = 0u;
         }
+
+        // Enforce compute-node budget outside dependency-reduction try/catch so
+        // GPUGraphComputeNodeBudgetExceededError always propagates fatally.
+        (void)enforceComputeNodeBudgetOrReset("instantiate");
 
         try
         {
@@ -1493,6 +1567,7 @@ extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
         if (error != hipSuccess)
             return fail("hipGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildOrderedTimelineTransaction");
         return !frontier.empty() && node_count_ == expected_node_count;
     }
 
@@ -1570,6 +1645,7 @@ extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
         std::size_t count = 0;
         if (hipGraphGetNodes(graph_, nullptr, &count) != hipSuccess) return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodyAfterCapturedFragment");
         return true;
     }
 
@@ -1592,7 +1668,9 @@ extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
             return false;
         }
         std::size_t count=0;if(hipGraphGetNodes(graph_,nullptr,&count)!=hipSuccess)return false;
-        node_count_=count;return true;
+        node_count_=count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodySiblings");
+        return true;
     }
 
     bool HIPGraphCapture::appendParallelBranch(
@@ -1654,6 +1732,7 @@ extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
         if (hipGraphGetNodes(graph_, nullptr, &count) != hipSuccess)
             return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendParallelBranch");
         return true;
     }
 
@@ -1942,6 +2021,7 @@ extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
                     std::to_string(static_cast<int>(memory_after_status)));
         }
         node_count_ = 0;
+        compute_node_count_ = 0u;
     }
 
     namespace

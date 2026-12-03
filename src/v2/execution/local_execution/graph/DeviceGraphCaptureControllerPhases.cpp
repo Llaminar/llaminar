@@ -3,6 +3,7 @@
  * @brief Capture phase finalization, retained parent transactions, and replay phase orchestration.
  */
 #include "DeviceGraphCaptureControllerInternal.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 
 namespace llaminar2
 {
@@ -95,6 +96,16 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphCaptureController] Native executable memory contract: "
                       << memory_contract_error << " context=" << perf_context);
             return false;
+        }
+        if (!graph_only_child)
+        {
+            const std::size_t segment_layer_count =
+                countDistinctModelLayersInComputeGraph(segment.stage_names);
+            enforceRecordedModelGraphComputeNodeBudget(
+                segment.capture->computeNodeCount(),
+                segment_layer_count,
+                segment.capture->backendName(),
+                "DeviceGraphCaptureController::finalizeCapturePhaseCapturableSegment(" + perf_context + ")");
         }
         if (!graph_only_child && !segment.capture->instantiate())
         {
@@ -269,6 +280,10 @@ namespace llaminar2
             composition_ok = hooks.retained_parent_composer(
                 *parent, graph, *child_units);
         }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            throw;
+        }
         catch (const std::exception &ex)
         {
             LOG_ERROR(
@@ -300,6 +315,13 @@ namespace llaminar2
                       << memory_contract_error);
             return false;
         }
+        const std::size_t model_layer_count =
+            countDistinctModelLayersInComputeGraph(graph.getExecutionOrder());
+        enforceRecordedModelGraphComputeNodeBudget(
+            parent->computeNodeCount(),
+            model_layer_count,
+            parent->backendName(),
+            "DeviceGraphCaptureController::composeRetainedParent(" + segment_cache.perf_context + ")");
         if (!parent->instantiate())
         {
             LOG_ERROR(

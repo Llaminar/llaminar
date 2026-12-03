@@ -21,6 +21,7 @@
 #include "DeviceGraphExecutor.h"
 #include "../../compute_stages/stages/MoECPUExpertShardRouteStage.h"
 #include <array>
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "backends/NativeOrderingEventGroup.h"
 #include "../../../backends/ReadAheadNativeResourceFamily.h"
 #include "../../../backends/NativeContextPreparation.h"
@@ -4746,6 +4747,10 @@ namespace llaminar2
                         segment_cache.auxiliary_branch.get();
                     capture_hooks.auxiliary_branch =
                         segment_cache.auxiliary_branch.get();
+                }
+                catch (const GPUGraphComputeNodeBudgetExceededError &)
+                {
+                    throw;
                 }
                 catch (const std::exception &exception)
                 {

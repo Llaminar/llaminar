@@ -28000,6 +28000,21 @@ add_v2_test(V2_Integration_NativeGraphDependencyContract
     MPI_PROCS 1 NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeGraphDependencyContract)
 
+add_executable(v2_test_gpu_graph_compute_node_budget
+    unit/backends/Test__GPUGraphComputeNodeBudget.cpp)
+target_include_directories(v2_test_gpu_graph_compute_node_budget PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(v2_test_gpu_graph_compute_node_budget PRIVATE cxx_std_20)
+target_link_libraries(v2_test_gpu_graph_compute_node_budget PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_GPUGraphComputeNodeBudget
+    COMMAND $<TARGET_FILE:v2_test_gpu_graph_compute_node_budget>
+    LABELS "V2;Unit;Backends;GraphCapture;Regression"
+    MPI_PROCS 1 NO_MODELS)
+add_v2_test(V2_Integration_GPUGraphComputeNodeBudgetContract
+    COMMAND $<TARGET_FILE:v2_test_gpu_graph_compute_node_budget>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Backends;GraphCapture;Regression"
+    MPI_PROCS 1 NO_MODELS)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GPUGraphComputeNodeBudgetContract)
+
 if(HAVE_ROCM)
     add_executable(v2_integration_hip_graph_capture integration/backends/Test__HIPGraphCapture.cpp)
     if(LLAMINAR_SHARED_CORE)

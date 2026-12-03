@@ -959,6 +959,16 @@ namespace llaminar2
         virtual size_t nodeCount() const = 0;
 
         /**
+         * @brief Return the peak compute (kernel) node count across scopes in the
+         *        last captured/composed graph (0 if no capture done).
+         *
+         * Non-compute plumbing nodes (events, empty barriers, memcpy/memset) are
+         * excluded; unconditional child graphs and worst-case IF/SWITCH branches
+         * are accumulated, and independent WHILE bodies report their peak scope.
+         */
+        [[nodiscard]] virtual std::size_t computeNodeCount() const { return 0u; }
+
+        /**
          * @brief Enforce the admission class against immutable native metadata.
          * @param executable_class Shape class declared by the graph owner/BOM.
          * @param error Receives a precise mismatch diagnostic; cleared on success.

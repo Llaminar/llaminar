@@ -4,6 +4,7 @@
  */
 
 #include "PrefillGraphCache.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAGraphCapture.h"
 #endif
@@ -384,7 +385,8 @@ namespace llaminar2
         const std::function<bool()> &record_graph_body,
         GraphCaptureDependencyLedger *dependency_ledger,
         std::unique_ptr<StageTimeline> captured_stage_timeline,
-        std::size_t expected_cuda_arrival_sites)
+        std::size_t expected_cuda_arrival_sites,
+        std::size_t model_layer_count)
     {
         auto it = entries_.find(key);
         if (it == entries_.end() ||
@@ -463,8 +465,27 @@ namespace llaminar2
          * `finish()` is unconditional. Even a graph-body failure must leave
          * native stream capture before ordinary C++ control flow can inspect
          * the result. A failed backend endCapture is fatal inside the owner.
+         * Layer-1 compute-node budget violations throw here after exiting
+         * native stream capture; reset the entry cleanly and rethrow fatally.
          */
-        capture_transaction.finish();
+        const auto reset_entry_on_budget_violation = [&]() {
+            entry.phase = PrefillGraphPhase::Cold;
+            entry.capture.reset();
+            entry.captured_stage_timeline.reset();
+            entry.submission_state =
+                PrefillGraphExecutableSubmissionState::Empty;
+            entry.node_count = 0;
+            entry.replay_count = 0;
+        };
+        try
+        {
+            capture_transaction.finish();
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            reset_entry_on_budget_violation();
+            throw;
+        }
         if (entry.phase != PrefillGraphPhase::Capturing)
             terminatePrefillGraphLifecycle("capture body changed cache phase", key);
 
@@ -473,14 +494,26 @@ namespace llaminar2
             LOG_ERROR(
                 "[PrefillGraphCache] Graph body failed during mandatory prefill capture"
                 << " seq_len=" << key.seq_len);
-            entry.phase = PrefillGraphPhase::Cold;
-            entry.capture.reset();
-            entry.captured_stage_timeline.reset();
-            entry.submission_state =
-                PrefillGraphExecutableSubmissionState::Empty;
-            entry.node_count = 0;
-            entry.replay_count = 0;
+            reset_entry_on_budget_violation();
             return false;
+        }
+
+        const std::size_t effective_layer_count =
+            model_layer_count > 0u
+                ? model_layer_count
+                : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
+        try
+        {
+            enforceRecordedModelGraphComputeNodeBudget(
+                pending_capture->computeNodeCount(),
+                effective_layer_count,
+                pending_capture->backendName(),
+                "PrefillGraphCache::captureAndInstantiate");
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            reset_entry_on_budget_violation();
+            throw;
         }
 
         if (!pending_capture->instantiate())
