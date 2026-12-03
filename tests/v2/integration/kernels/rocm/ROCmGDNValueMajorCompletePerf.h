@@ -412,7 +412,7 @@ inline void Cell::inspect(bool trial)
             (value_major?(prepared_side||rows==1?"rocm_gdn_value_major_scalar_kernel<":"rocm_gdn_value_major_recurrent_step_kernel<")+
                 std::to_string(DK)+",":"rocm_gdn_merged_recurrent_step_kernel<"+std::to_string(DK)+">("):
             prepared_side?"rocm_gdn_scalar_prepared_qk_conv_kernel<"+std::to_string(DK)+">(":
-                rows==1?"rocm_short_conv1d_decode_kernel(":"rocm_short_conv1d_small_m_kernel(";
+                rows==1?"rocm_short_conv1d_decode_kernel(":"rocm_short_conv1d_small_m_kernel<";
         require(actual.find("(anonymous namespace)::"+family)!=std::string::npos,
             "Wrong complete conv native family");
         if(rec&&value_major)

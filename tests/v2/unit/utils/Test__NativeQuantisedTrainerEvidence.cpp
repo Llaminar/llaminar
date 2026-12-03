@@ -84,6 +84,7 @@ namespace
     TEST(Test__NativeQuantisedTrainerEvidence,
          PrefillProbePlanCollapsesKPartRequestsOntoSerialFullK)
     {
+        // Compact wide encodings on AVX-512 select FourRowGrid when wave occupancy suffices.
         EXPECT_EQ(
             expectedCPUPrefillPhysicalCandidateId(
                 "cpu.native_quantised.prefill.decode_equivalent_kpart.pairwise",
@@ -94,6 +95,18 @@ namespace
                 /*M=*/64,
                 /*N=*/256,
                 /*threads=*/28),
+            "cpu.native_quantised.prefill.four_row_grid.nbc1.full_k");
+        // Non-compact / pairwise-ISA shapes collapse onto RowChunkGrid, TwoRowPairGrid, or TwoRowNMajor.
+        EXPECT_EQ(
+            expectedCPUPrefillPhysicalCandidateId(
+                "cpu.native_quantised.prefill.decode_equivalent_kpart.pairwise",
+                /*serial_m1_uses_kpart=*/false,
+                /*candidate_uses_kpart=*/true,
+                /*candidate_requests_wide_rows=*/false,
+                /*effective_runtime_is_avx512=*/false,
+                /*M=*/64,
+                /*N=*/256,
+                /*threads=*/28),
             llaminar2::test::trainer::kCPUPrefillRowChunkCandidate);
         EXPECT_EQ(
             expectedCPUPrefillPhysicalCandidateId(
@@ -101,7 +114,7 @@ namespace
                 false,
                 true,
                 false,
-                true,
+                false,
                 64,
                 4096,
                 28),
@@ -112,7 +125,7 @@ namespace
                 false,
                 true,
                 false,
-                true,
+                false,
                 64,
                 64,
                 1),

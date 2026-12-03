@@ -1534,7 +1534,9 @@ namespace llaminar2
                     ? 2u
                     : 0u;
             return common_fragment_count + stochastic_fragment_count +
-                   (include_device_moe_maintenance ? 1u : 0u) +
+                   (include_device_moe_maintenance
+                       ? (hosted_execution ? 1u : DeviceMoERebalanceCadenceRecipe::fragment_count)
+                       : 0u) +
                    (include_overlay_epoch_boundaries
                         ? 2u
                         : 0u);
@@ -2084,7 +2086,16 @@ namespace llaminar2
              * before starting the next body; it does not reuse native body
              * ordering with a predicate sampled one transaction earlier.
              */
-            if (include_device_moe_maintenance)
+            if (include_device_moe_maintenance && !hosted_execution)
+            {
+                const auto cadence = nativeMoERebalanceCadenceRecipe(&fragment_error);
+                if (!cadence)
+                    return fail(fragment_error);
+                const auto &fragments = cadence->fragments();
+                mtp_device_generation_loop_fragment_scratch_.insert(
+                    mtp_device_generation_loop_fragment_scratch_.end(), fragments.begin(), fragments.end());
+            }
+            else if (include_device_moe_maintenance)
             {
                 const auto &maintenance =
                     device_moe_rebalance_maintenance_graph_;

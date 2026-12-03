@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "NativeQuantisedScalePlane.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -24,23 +25,38 @@
 
 namespace llaminar2
 {
-    /**
-     * @brief Execution codebook for a normalized signed-INT8 block with a
-     *        per-block asymmetric minimum.
-     *
-     * This is an accelerator execution format, not a GGUF source format. A
-     * CPU tier expands several compact asymmetric source codebooks to signed
-     * INT8. Promotion keeps those 32 payload bytes and the FP16 minimum as-is,
-     * so CUDA and ROCm consume this identifier to select direct INT8 decode
-     * plus the ordinary activation-sum correction.
-     */
-    inline constexpr std::uint8_t kNativeQuantisedExpandedInt8MinCodebook = 23;
-
     /** @brief IQ4_XS physical tuple: nibble payload, original half base, raw six-bit coefficient. */
     inline constexpr std::uint8_t kNativeQuantisedIQ4XSSourceScaleCodebook = 24;
 
+    /**
+     * @brief MXFP4 source and physical codebook.
+     *
+     * The sixteen E2M1 code bytes keep the IQ4_NL nibble order and payload
+     * width; only the 16-entry signed lookup differs (doubled E2M1 values,
+     * mxfp4::kValues). The E8M0 block exponent is stored as the exact FP16
+     * scale 2^(e-128), so integer dot products, scale and contribution
+     * arithmetic are identical to IQ4_NL. Kernel dispatch policies tuned for
+     * IQ4_NL apply unchanged (see nativeQuantisedPolicyCodebook()).
+     */
+    inline constexpr std::uint8_t kNativeQuantisedMXFP4Codebook = 25;
+
     /** @brief Q2_0 physical codebook: 8-byte packed 2-bit payload (q - 1 in {-1,0,+1,+2}) + FP16 scale. */
-    inline constexpr std::uint8_t kNativeQuantisedQ2_0Codebook = 25;
+    inline constexpr std::uint8_t kNativeQuantisedQ2_0Codebook = 26;
+
+    /**
+     * @brief Map a physical codebook to the codebook whose tuned dispatch policy it reuses.
+     * @param codebook Physical or source codebook.
+     * @return 4 for the IQ4-shaped nibble-LUT tuples (IQ4_XS source scale, MXFP4),
+     *         0 for Q2_0 (single-scale nibble-LUT policy), otherwise @p codebook unchanged.
+     */
+    [[nodiscard]] inline constexpr uint8_t nativeQuantisedPolicyCodebook(uint8_t codebook) noexcept
+    {
+        if (codebook == kNativeQuantisedIQ4XSSourceScaleCodebook || codebook == kNativeQuantisedMXFP4Codebook)
+            return uint8_t{4};
+        if (codebook == kNativeQuantisedQ2_0Codebook)
+            return uint8_t{0};
+        return codebook;
+    }
 
     /** @brief Test the common IQ4 lookup-table payload family.
      * @param codebook Physical accelerator codebook.
@@ -76,8 +92,9 @@ namespace llaminar2
     [[nodiscard]] inline constexpr bool hasCompactMultiScaleVnniPayload(
         uint8_t codebook) noexcept
     {
-        return codebook == 9 || codebook == 10 || codebook == 13 ||
-               codebook == 14 || codebook == 17;
+        return codebook == 9 || codebook == 10 || codebook == 12 ||
+               codebook == 13 || codebook == 14 || codebook == 15 ||
+               codebook == 16 || codebook == 17;
     }
 
     /**
@@ -106,7 +123,7 @@ namespace llaminar2
      * Accelerator execution canonicalizes several GGUF formats onto the same
      * codebook and byte layout.  Migration still needs the original codebook
      * plus superblock bit so a GPU-to-CPU stream can preserve format identity
-     * and a later promotion can authenticate all 21 supported source formats.
+     * and a later promotion can authenticate all 22 supported source formats.
      */
     struct NativeQuantisedSourceIdentity
     {
@@ -208,6 +225,8 @@ namespace llaminar2
             16, 6, true, true, false, 1.125f};
         inline constexpr NativeQuantisedFormatInfo IQ1_M{
             17, 6, true, true, false, 1.125f};
+        inline constexpr NativeQuantisedFormatInfo MXFP4{
+            kNativeQuantisedMXFP4Codebook, 16, false, false, false, 12.0f};
         inline constexpr NativeQuantisedFormatInfo Q2_0{
             kNativeQuantisedQ2_0Codebook, 8, false, false, false, 2.0f};
 
@@ -220,7 +239,7 @@ namespace llaminar2
          * adding it here therefore fails totality gates rather than silently
          * omitting it from cross-tier correctness coverage.
          */
-        inline constexpr std::array<NativeQuantisedSourceFormat, 22>
+        inline constexpr std::array<NativeQuantisedSourceFormat, 23>
             kAllSourceFormats{{
                 {"IQ4_NL", &IQ4_NL},
                 {"Q8_0", &Q8_0},
@@ -243,6 +262,7 @@ namespace llaminar2
                 {"IQ3_S", &IQ3_S},
                 {"IQ1_S", &IQ1_S},
                 {"IQ1_M", &IQ1_M},
+                {"MXFP4", &MXFP4},
                 {"Q2_0", &Q2_0},
             }};
 
@@ -323,22 +343,22 @@ namespace llaminar2
     [[nodiscard]] inline constexpr uint8_t canonicalDeviceVnniCodebookId(
         uint8_t source_codebook_id) noexcept
     {
+        // MXFP4 executes as its own physical tuple (25) but shares the IQ4_NL
+        // arithmetic policy: identical payload geometry, FP16 scale and
+        // contribution tree, so IQ4_NL's certified schedules apply verbatim.
         return source_codebook_id == 20 || source_codebook_id == 21
                    ? static_cast<uint8_t>(19)
-                   : source_codebook_id;
+                   : source_codebook_id == kNativeQuantisedMXFP4Codebook ? uint8_t{4}
+                                                                     : source_codebook_id;
     }
 
     /**
      * @brief GPU execution representation that survives a CPU-tier round trip.
      *
-     * CPU NativeQuantised preserves nibble and multi-scale native payloads, including
-     * Q6_K bitplanes, Q2_K effective minima, and IQ1_M signed deltas. Single-scale
-     * sources expand to one signed byte per value without changing quantization;
-     * asymmetric sources retain a separate FP16 minimum. Source provenance is
-     * deliberately not part of this structure because the prepared engine
-     * carries it independently for arithmetic-policy selection.
+     * Physical decoder and metadata describe the native stored bytes, not the
+     * source identity used to select arithmetic policy.
      */
-    struct NativeQuantisedMigrationStableDeviceFormat
+    struct NativeQuantisedDeviceFormat
     {
         std::uint8_t codebook_id = 0;
         std::uint8_t payload_bytes_per_block = 0;
@@ -351,13 +371,15 @@ namespace llaminar2
      * @return Device decoder and plane-presence metadata; is_asymmetric here names
      *         the historical secondary-plane storage flag, not additive-minimum math.
      */
-    [[nodiscard]] inline constexpr NativeQuantisedMigrationStableDeviceFormat
+    [[nodiscard]] inline constexpr NativeQuantisedDeviceFormat
     canonicalDeviceVnniFormat(const NativeQuantisedFormatInfo &source) noexcept
     {
         const bool iq4xs = source.codebook_id == 4 && source.is_superblock;
+        const bool mxfp4 = source.codebook_id == kNativeQuantisedMXFP4Codebook;
         return {
             .codebook_id = iq4xs ? kNativeQuantisedIQ4XSSourceScaleCodebook
-                                : canonicalDeviceVnniCodebookId(source.codebook_id),
+                         : mxfp4 ? kNativeQuantisedMXFP4Codebook
+                                 : canonicalDeviceVnniCodebookId(source.codebook_id),
             .payload_bytes_per_block = static_cast<uint8_t>(source.payload_bytes),
             .is_asymmetric = source.is_asymmetric || iq4xs || source.codebook_id == 11,
             .has_emins = source.has_emins,
@@ -389,10 +411,7 @@ namespace llaminar2
     /**
      * @brief Physical capacity required by a recyclable GPU expert slot.
      *
-     * A loader-owned slot initially contains the source's canonical compact
-     * representation, but a later CPU-to-GPU arrival may contain the normalized
-     * migration representation. The slot therefore owns the union of both
-     * layouts while its current descriptor names only the live encoding.
+     * Movement preserves the original physical decoder and exact payload extent.
      */
     struct NativeQuantisedReusableDeviceAllocationFormat
     {
@@ -415,95 +434,25 @@ namespace llaminar2
         return source.is_superblock ? 256u : 32u;
     }
 
-    /**
-     * @brief Derive the one accelerator format produced by CPU-tier promotion.
-     * @param source Exact GGUF source-format metadata.
-     * @return CUDA/ROCm execution metadata stable across repeated tier cycles.
-     */
-    [[nodiscard]] inline constexpr NativeQuantisedMigrationStableDeviceFormat
-    migrationStableDeviceVnniFormat(
-        const NativeQuantisedFormatInfo &source) noexcept
-    {
-        if (source.codebook_id == 0 || source.codebook_id == 4 ||
-            source.codebook_id == 5 || source.codebook_id == 6 ||
-            source.codebook_id == 7 || source.codebook_id == 11 ||
-            source.codebook_id == kNativeQuantisedQ2_0Codebook)
-        {
-            return canonicalDeviceVnniFormat(source);
-        }
-        if (source.codebook_id == 8 ||
-            hasCompactMultiScaleVnniPayload(source.codebook_id))
-        {
-            return {
-                .codebook_id = source.codebook_id,
-                .payload_bytes_per_block = static_cast<uint8_t>(source.payload_bytes),
-                .is_asymmetric = true,
-                .has_emins = source.has_emins,
-            };
-        }
-        return {
-            .codebook_id = source.is_asymmetric
-                               ? kNativeQuantisedExpandedInt8MinCodebook
-                               : static_cast<std::uint8_t>(19),
-            .payload_bytes_per_block = 32,
-            .is_asymmetric = source.is_asymmetric,
-            .has_emins = false,
-        };
-    }
-
-    /**
-     * @brief Derive the allocation union for initial and migrated GPU bytes.
-     * @param source Exact GGUF source-format metadata.
-     * @return Per-block capacities that make a loader slot recyclable.
-     */
+    /** @return Exact reusable payload and planes of native expert storage. */
     [[nodiscard]] inline constexpr NativeQuantisedReusableDeviceAllocationFormat
-    reusableDeviceVnniAllocationFormat(
-        const NativeQuantisedFormatInfo &source) noexcept
+    reusableDeviceVnniAllocationFormat(const NativeQuantisedFormatInfo &source) noexcept
     {
-        const auto migrated = migrationStableDeviceVnniFormat(source);
-        return {
-            .payload_bytes_per_block = static_cast<std::uint8_t>(
-                source.payload_bytes > migrated.payload_bytes_per_block
-                    ? source.payload_bytes
-                    : migrated.payload_bytes_per_block),
-            .has_mins = source.is_asymmetric || migrated.is_asymmetric,
-            .has_emins = source.has_emins || migrated.has_emins,
-        };
+        const auto physical = canonicalDeviceVnniFormat(source);
+        return {physical.payload_bytes_per_block, physical.is_asymmetric, physical.has_emins};
     }
 
     /**
-     * @brief Test whether an execution representation preserves one source's
-     *        value semantics.
-     * @param source Original GGUF NativeQuantised format descriptor.
-     * @param execution_codebook Codebook carried by prepared device bytes.
-     * @return Whether the source can be represented by that execution format.
-     *
-     * The canonical compact representation is always compatible. A fully
-     * expanded representation is also compatible when its correction kind
-     * matches the source: codebook 19 stores signed INT8 plus scale, while
-     * codebook 23 additionally stores one FP16 minimum. Source provenance is
-     * retained separately and is never inferred from these normalized IDs.
+     * @brief Authenticate decoder compatibility with the original GGUF format.
+     * @param source Original source format, not the prepared storage format.
+     * @param execution_codebook Decoder selected by the prepared bytes.
+     * @return Whether the decoder names native storage or explicitly expanded symmetric INT8.
      */
     [[nodiscard]] inline constexpr bool deviceVnniExecutionCompatibleWithSource(
-        const NativeQuantisedFormatInfo &source,
-        uint8_t execution_codebook) noexcept
+        const NativeQuantisedFormatInfo &source, uint8_t execution_codebook) noexcept
     {
-        // Retire only the lossy native alias. Explicit existing ExpandedInt8
-        // preparation remains representable by physical19 below; no loader or
-        // migration factory automatically selects it for native IQ4_XS.
-        if (source.codebook_id == 4 && source.is_superblock && execution_codebook == 4)
-            return false;
-        if (execution_codebook ==
-            canonicalDeviceVnniCodebookId(source))
-        {
-            return true;
-        }
-        if (execution_codebook == 19)
-            return !source.is_asymmetric;
-        return execution_codebook == kNativeQuantisedExpandedInt8MinCodebook &&
-               source.is_asymmetric &&
-               !hasCompactMultiScaleVnniPayload(source.codebook_id) &&
-               source.codebook_id != 8;
+        return execution_codebook == canonicalDeviceVnniCodebookId(source) ||
+               (execution_codebook == 19 && !source.is_asymmetric);
     }
 
     /**
@@ -511,8 +460,7 @@ namespace llaminar2
      *
      * Immutable grouped tables contain only the execution codebooks present at
      * graph setup. A runtime-placement table may later receive the canonical
-     * compact GPU representation or the migration-stable representation of the
-     * same source tensor. Both launch masks must therefore be certified before
+     * GPU representation of the same source tensor. Both launch masks must be certified before
      * capture; discovering a new codebook after publication would otherwise
      * leave a valid runtime descriptor with no owning grouped kernel.
      */
@@ -538,6 +486,14 @@ namespace llaminar2
                    : 0u;
     }
 
+    /** @brief Exact physical decoder inventory derived from the original source catalog. */
+    inline constexpr uint32_t kNativeQuantisedPhysicalCodebooks = [] {
+        uint32_t mask = 0;
+        for (const auto &entry : native_quantised_formats::kAllSourceFormats)
+            mask |= nativeQuantisedCodebookMaskBit(canonicalDeviceVnniCodebookId(*entry.metadata));
+        return mask;
+    }();
+
     /**
      * @brief Add one prepared projection to its capture-time format envelope.
      *
@@ -549,11 +505,8 @@ namespace llaminar2
      * @return True when the current representation and every reachable runtime
      *         representation have a complete, supported identity.
      *
-     * Runtime-mutability requires source provenance. The canonical compact GPU
-     * codebook and the CPU-round-trip migration codebook are both included even
-     * when the current bytes use only one of them. This makes promotion,
-     * demotion, and GPU-to-GPU movement format-total without widening immutable
-     * static tables or consulting mutable host state during inference.
+     * Mutable expert slots require source provenance and canonical physical
+     * format. A tier arrival keeps these same capture-time identities.
      */
     [[nodiscard]] inline constexpr bool addNativeQuantisedExecutionFormat(
         NativeQuantisedExecutionFormatEnvelope &envelope,
@@ -563,7 +516,7 @@ namespace llaminar2
     {
         const uint32_t execution_bit =
             nativeQuantisedCodebookMaskBit(execution_codebook);
-        if (execution_bit == 0u)
+        if ((execution_bit & kNativeQuantisedPhysicalCodebooks) == 0u)
             return false;
 
         if (!source.present)
@@ -579,34 +532,15 @@ namespace llaminar2
             native_quantised_formats::forSourceIdentity(
                 source.codebook_id,
                 source.is_superblock);
-        if (!source_format ||
-            !deviceVnniExecutionCompatibleWithSource(
-                *source_format,
-                execution_codebook))
+        if (!source_format || !deviceVnniExecutionCompatibleWithSource(*source_format, execution_codebook) ||
+            (runtime_mutable && execution_codebook != canonicalDeviceVnniCodebookId(*source_format)))
         {
             return false;
         }
 
-        const uint32_t canonical_bit = nativeQuantisedCodebookMaskBit(
-            canonicalDeviceVnniCodebookId(*source_format));
         const uint32_t policy_bit = nativeQuantisedCodebookMaskBit(
             canonicalDeviceVnniCodebookId(source.codebook_id));
-        if (canonical_bit == 0u)
-            return false;
-
-        uint32_t reachable_execution = execution_bit;
-        if (runtime_mutable)
-        {
-            const auto migration =
-                migrationStableDeviceVnniFormat(*source_format);
-            const uint32_t migration_bit =
-                nativeQuantisedCodebookMaskBit(migration.codebook_id);
-            if (migration_bit == 0u)
-                return false;
-            reachable_execution |= canonical_bit | migration_bit;
-        }
-
-        envelope.execution_codebook_mask |= reachable_execution;
+        envelope.execution_codebook_mask |= execution_bit;
         envelope.policy_codebook_mask |= policy_bit;
         return true;
     }
@@ -626,14 +560,14 @@ namespace llaminar2
     {
         const auto physical = canonicalDeviceVnniFormat(format);
         const size_t block_count = rows * (columns / 32);
+        const auto planes = NativeQuantisedMetadataPlaneBytes::of(
+            block_count, physical.codebook_id, physical.is_asymmetric, format.has_emins);
         return {
             .payload_bytes =
                 block_count * static_cast<size_t>(format.payload_bytes),
-            .scales_bytes = block_count * sizeof(uint16_t),
-            .mins_bytes =
-                physical.is_asymmetric ? block_count * sizeof(uint16_t) : 0,
-            .emins_bytes =
-                format.has_emins ? block_count * sizeof(uint32_t) : 0,
+            .scales_bytes = planes.scales,
+            .mins_bytes = planes.secondary,
+            .emins_bytes = planes.emins,
         };
     }
 

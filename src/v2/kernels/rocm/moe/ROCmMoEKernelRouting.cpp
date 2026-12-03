@@ -3639,8 +3639,9 @@ namespace llaminar2
                 down_descs[i].blocks_per_row != static_cast<uint32_t>(intermediate / 32) ||
                 !areNativeQuantisedGateUpCodebooksCompatible(
                     down_descs[i].codebook_id, codebook_id) ||
-                (groupedDecodeRequiresMins(down_descs[i].codebook_id) && !down_descs[i].mins) ||
-                (groupedDecodeRequiresEmins(down_descs[i].codebook_id) && !down_descs[i].emins))
+                !::llaminar2::rocm_native_metadata::descriptorMetadataComplete(down_descs[i],
+                    groupedDecodeRequiresMins(down_descs[i].codebook_id),
+                    groupedDecodeRequiresEmins(down_descs[i].codebook_id)))
             {
                 return false;
             }

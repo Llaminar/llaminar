@@ -483,7 +483,7 @@ namespace llaminar2
         if (!native_quantised_formats::forQuantType(tensorTypeName(params_.B->native_type())))
             return CPURetainedTeamMode::None;
         const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
-        if (!b_base || b_base->activationRotation() != nullptr)
+        if (!b_base)
             return CPURetainedTeamMode::None;
         if (params_.hc_residual_down &&
             params_.hc_residual_down->verifier_kernel_policy != LocalGPUExpertKernelPolicy::Generic)
@@ -572,7 +572,7 @@ namespace llaminar2
         result.weight_geometry={static_cast<uint64_t>(weights.n),static_cast<uint64_t>(weights.k),
             weights.blocks_per_row,weights.codebook_id,weights.allocation_payload_bytes_per_block,
             weights.allocation_has_mins,weights.allocation_has_emins,weights.source_codebook_id,
-            weights.source_is_superblock,weights.source_identity_present,weights.reserved,weights.reserved_tail};
+            weights.source_is_superblock,weights.source_identity_present,weights.metadata_layout,weights.reserved_tail};
         const std::array<const TensorBase*,5> tensors{dynamic_cast<const TensorBase*>(params_.A),
             hcActivatedOutput(),dynamic_cast<const TensorBase*>(params_.C),
             params_.hc_short_k_read?params_.hc_short_k_read->normalized:nullptr,
@@ -650,7 +650,7 @@ namespace llaminar2
         result.weight_geometry={static_cast<uint64_t>(weights.n),static_cast<uint64_t>(weights.k),
             weights.blocks_per_row,weights.codebook_id,weights.allocation_payload_bytes_per_block,
             weights.allocation_has_mins,weights.allocation_has_emins,weights.source_codebook_id,
-            weights.source_is_superblock,weights.source_identity_present,weights.reserved,weights.reserved_tail};
+            weights.source_is_superblock,weights.source_identity_present,weights.metadata_layout,weights.reserved_tail};
         const std::array<const TensorBase*,4> tensors{dynamic_cast<const TensorBase*>(params_.A),
             dynamic_cast<const TensorBase*>(params_.gated_norm->gate),
             dynamic_cast<const TensorBase*>(params_.gated_norm->gamma),dynamic_cast<const TensorBase*>(params_.C)};

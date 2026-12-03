@@ -459,25 +459,16 @@
         }
     }
 
-    /** @brief Runtime-parametric codebook + provenance check covering all 18 codebooks and dynamic promotion. */
+    /** @brief Runtime-parametric codebook + provenance check covering all 23 codebooks. */
     __device__ __forceinline__ bool retainedDescValidRuntime(
         const DeviceNativeQuantisedMatrixDesc& desc, int expected_n, int expected_k,
         uint8_t canonical_cb, uint8_t promoted_cb, uint8_t source_superblock, bool moved)
     {
+        (void)source_superblock;
         if (!native_quantised_desc_shape_ok_dynamic(desc, expected_n, expected_k))
             return false;
         if (moved)
-        {
-            if (desc.codebook_id != promoted_cb)
-                return false;
-            if (promoted_cb == llaminar2::kNativeQuantisedExpandedInt8MinCodebook)
-            {
-                return desc.source_identity_present &&
-                       desc.source_codebook_id == canonical_cb &&
-                       desc.source_is_superblock == source_superblock;
-            }
-            return true;
-        }
+            return desc.codebook_id == promoted_cb;
         const auto is_iq4_lut = [](std::uint8_t cb) noexcept {
             return cb == 4u || cb == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
         };
@@ -1043,10 +1034,6 @@
     {
         using namespace llaminar2::cuda::moe;
         constexpr auto SharedCodebook = native_formats::Q8_0.codebook_id;
-        constexpr auto Promoted = llaminar2::kNativeQuantisedExpandedInt8MinCodebook;
-        constexpr bool can_promote_gate = GateCodebook == native_formats::Q5_K.codebook_id;
-        constexpr bool can_promote_down = DownCodebook == native_formats::Q5_1.codebook_id;
-        static_assert(!(can_promote_gate && can_promote_down));
         auto grid = cooperative_groups::this_grid();
         __shared__ union
         {
@@ -1157,14 +1144,7 @@
                             __trap();
                         return &runtime_placement_banks(runtime)[bank].experts[expert];
                     }();
-                    unsigned promoted = 0;
-                    if constexpr (can_promote_gate)
-                        promoted = __ballot_sync(0xffffffffu,
-                            descriptor && descriptor->gate.codebook_id == Promoted);
-                    else if constexpr (can_promote_down)
-                        promoted = __ballot_sync(0xffffffffu,
-                            descriptor && descriptor->down.codebook_id == Promoted);
-                    const unsigned canonical = present & ~promoted;
+                    const unsigned canonical = present;
                     const int canonical_count = __popc(canonical);
                     const unsigned prefix = (1u << slot) - 1u;
                     if (slot == 0)
@@ -1189,23 +1169,13 @@
                     if (descriptor)
                     {
                         const auto& view = *descriptor;
-                        const bool moved = (promoted & (1u << slot)) != 0;
-                        const bool down_valid = can_promote_down && moved
-                            ? native_quantised_desc_shape_ok<Promoted>(view.down, hidden, args.routed_width) &&
-                                view.down.source_identity_present && view.down.source_codebook_id == DownCodebook &&
-                                !view.down.source_is_superblock
-                            : native_quantised_desc_shape_ok<DownCodebook>(view.down, hidden, args.routed_width);
-                        const bool gate_valid = can_promote_gate && moved
-                            ? native_quantised_pair_shape_ok<Promoted>(view.gate, view.up, args.routed_width, hidden) &&
-                                view.gate.source_identity_present && view.gate.source_codebook_id == GateCodebook &&
-                                view.gate.source_is_superblock && view.up.source_identity_present &&
-                                view.up.source_codebook_id == GateCodebook && view.up.source_is_superblock
-                            : native_quantised_pair_shape_ok<GateCodebook>(view.gate, view.up, args.routed_width, hidden);
+                        const bool down_valid = native_quantised_desc_shape_ok<DownCodebook>(view.down, hidden, args.routed_width);
+                        const bool gate_valid = native_quantised_pair_shape_ok<GateCodebook>(view.gate, view.up, args.routed_width, hidden);
                         if (!gate_valid || !down_valid)
                             __trap();
                         // Bind physical families before either arithmetic body starts.
                         // Publication still scatters to the original canonical slots.
-                        const int packed = moved ? canonical_count + __popc(promoted & prefix) : __popc(canonical & prefix);
+                        const int packed = __popc(canonical & prefix);
                         args.route_order[kRetainedRouteCounts + packed] = slot;
                         args.selected[packed] = {view.gate, view.up, view.down};
                     }
@@ -1267,14 +1237,7 @@
             }
         }
         const int local_count = args.route_order[0];
-        if constexpr (can_promote_gate)
-        {
-            const int canonical_count = args.route_order[1];
-            retainedRoutedGateUpRange<GateCodebook, width>(args, 0, canonical_count, workspace.gate_up);
-            retainedRoutedGateUpRange<Promoted, width>(args, canonical_count, local_count, workspace.gate_up);
-        }
-        else
-            retainedRoutedGateUpRange<GateCodebook, width>(args, 0, local_count, workspace.gate_up);
+        retainedRoutedGateUpRange<GateCodebook, width>(args, 0, local_count, workspace.gate_up);
         if constexpr (!IndependentLocalShard)
         {
             const unsigned routed_packets = local_count * output_packets;
@@ -1289,14 +1252,7 @@
         }
         grid.sync();
 
-        if constexpr (can_promote_down)
-        {
-            const int canonical_count = args.route_order[1];
-            retainedRoutedDownRange<DownCodebook>(args, runtime, 0, canonical_count);
-            retainedRoutedDownRange<Promoted>(args, runtime, canonical_count, local_count);
-        }
-        else
-            retainedRoutedDownRange<DownCodebook>(args, runtime, 0, local_count);
+        retainedRoutedDownRange<DownCodebook>(args, runtime, 0, local_count);
         for (unsigned task = first_thread; task < static_cast<unsigned>((router.top_k - local_count) * hidden);
              task += threads)
         {

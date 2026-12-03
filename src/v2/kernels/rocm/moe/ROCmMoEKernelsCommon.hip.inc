@@ -50,9 +50,12 @@
 #include "kernels/common/MoERuntimeDescriptorLaunch.h"
 #include "kernels/common/NativeTileCompletion.cuh"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "tensors/NativeQuantisedScalePlane.h"
+#include "tensors/NativeQuantisedSuperblockMetadata.h"
 #include "kernels/rocm/moe/ROCmMoEWaveReduction.h"
 #include "kernels/rocm/moe/ROCmRouterQ8Prefill.h"
 #include "backends/rocm/ROCmHardwareMetadata.h"
+#include "ROCmLiveArrivalGrid.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
@@ -246,7 +249,7 @@ namespace
         uint8_t source_codebook_id;
         uint8_t source_is_superblock;
         uint8_t source_identity_present;
-        uint8_t reserved;
+        uint8_t metadata_layout;
         uint32_t reserved_tail;
     };
 
@@ -709,11 +712,15 @@ namespace
         uint32_t transfer_slot_directory_capacity;
         uint32_t initial_maintenance_period_tokens;
         uint32_t maintenance_period_tokens;
+        llaminar2::moe_rebalance_abi::HistogramLayout histogram_layout;
+        const llaminar2::DeviceMoETransferSlotRange *transfer_slot_layer_ranges;
     };
     static_assert(
         sizeof(DeviceMoERebalanceConfigView) ==
             llaminar2::moe_rebalance_abi::kConfigBytes,
         "ROCm rebalance config ABI must match the shared host/device record");
+    static_assert(offsetof(DeviceMoERebalanceConfigView, histogram_layout) ==
+        llaminar2::moe_rebalance_abi::kConfigHistogramLayoutOffset);
 
     struct DeviceMoERebalanceStatusView
     {
@@ -1606,6 +1613,7 @@ namespace
                config.num_layers;
     }
 
+    /** @return Gathered expert evidence; participant strides can be odd INT32 words. */
     __device__ __forceinline__ unsigned long long rebalance_collected_state_word(
         const unsigned long long *histograms,
         const DeviceMoERebalanceConfigView &config,
@@ -1613,15 +1621,28 @@ namespace
         uint32_t wave_layer,
         uint32_t expert)
     {
-        const unsigned long long participant_stride =
-            static_cast<unsigned long long>(rebalance_layer_wave_count(config)) *
-            static_cast<unsigned long long>(config.num_experts);
-        const unsigned long long layer_stride =
-            static_cast<unsigned long long>(config.num_experts);
-        return histograms[
-            static_cast<unsigned long long>(participant) * participant_stride +
-            static_cast<unsigned long long>(wave_layer) * layer_stride +
-            static_cast<unsigned long long>(expert)];
+        namespace abi = llaminar2::moe_rebalance_abi;
+        const auto layout = config.histogram_layout;
+        const uint64_t expert_index = uint64_t{wave_layer} * config.num_experts + expert;
+        if (layout == abi::HistogramLayout::ResidentOnly)
+            return histograms[uint64_t{participant} * rebalance_layer_wave_count(config) * config.num_experts + expert_index];
+        const auto *words = reinterpret_cast<const uint32_t *>(histograms);
+        const uint64_t offset = participant * abi::histogramWords(layout,
+            rebalance_layer_wave_count(config), config.num_experts) + 2u * expert_index;
+        return uint64_t{words[offset]} | (uint64_t{words[offset + 1u]} << 32u);
+    }
+
+    /** @return Exact occupancy from the metadata tail of a live participant segment. */
+    __device__ __forceinline__ uint32_t rebalance_collected_family_occupancy(
+        const unsigned long long *histograms, const DeviceMoERebalanceConfigView &config,
+        uint32_t participant, uint32_t wave_layer)
+    {
+        namespace abi = llaminar2::moe_rebalance_abi;
+        const uint32_t layers = rebalance_layer_wave_count(config);
+        const auto *words = reinterpret_cast<const uint32_t *>(histograms);
+        const uint64_t offset = participant * abi::histogramWords(config.histogram_layout,
+            layers, config.num_experts) + 2u * uint64_t{layers} * config.num_experts + wave_layer;
+        return words[offset];
     }
 
     __device__ __forceinline__ unsigned long long rebalance_histogram_count(
@@ -1646,6 +1667,52 @@ namespace
             collectedStateActiveTransferSlots(
                 rebalance_collected_state_word(
                     histograms, config, participant, 0u, 0u));
+    }
+
+    /** @return Directory range usable by this runtime layer. */
+    __device__ __forceinline__ llaminar2::DeviceMoETransferSlotRange rebalance_layer_slot_range(
+        const DeviceMoERebalanceConfigView &config, uint32_t layer, uint32_t slot_count)
+    {
+        if (layer >= config.num_layers)
+            return {0u, 0u, 0u};
+        if (!config.transfer_slot_layer_ranges)
+            return {0u, slot_count, config.active_transfer_slot_capacity};
+        const auto range = config.transfer_slot_layer_ranges[layer];
+        return range.first < range.end && range.end <= slot_count
+            ? range : llaminar2::DeviceMoETransferSlotRange{0u, 0u, 0u};
+    }
+
+    /**
+     * @brief Reconstruct occupancy for this family before planning its next layer.
+     */
+    __device__ __noinline__ void rebalance_family_planned_occupancy(
+        uint32_t *counts, const unsigned long long *histograms,
+        const DeviceMoERebalanceConfigView &config, uint32_t layer, uint32_t wave_layer,
+        uint32_t window_start, uint32_t window_count, uint32_t start_offset,
+        const DeviceMoERebalancePlanEntryView *plans, const uint32_t *plan_count)
+    {
+        const auto *ranges = config.transfer_slot_layer_ranges;
+        if (!ranges || !histograms)
+            return;
+        for (uint32_t participant = 0; participant < config.participant_count; ++participant)
+            counts[participant] = rebalance_collected_family_occupancy(histograms, config, participant, wave_layer);
+        for (uint32_t index = 0; plans && plan_count && index < *plan_count; ++index)
+        {
+            const auto &plan = plans[index];
+            if (!rebalance_plan_requires_payload(plan.op) ||
+                ranges[plan.layer].first != ranges[layer].first)
+                continue;
+            ++counts[plan.destination_participant];
+            if (plan.op == kDeviceMoERebalancePlanOwnershipTransfer)
+            {
+                const uint32_t relative_layer = (plan.layer + config.num_layers - window_start) % config.num_layers;
+                const uint32_t previous_wave_layer = (relative_layer + window_count - start_offset) % window_count;
+                if (llaminar2::moe_rebalance_policy::collectedStateTransferBacked(
+                        rebalance_collected_state_word(histograms, config, plan.source_participant,
+                            previous_wave_layer, plan.expert)))
+                    --counts[plan.source_participant];
+            }
+        }
     }
 
     __device__ __forceinline__ uint32_t
@@ -2407,7 +2474,7 @@ namespace
     __device__ __forceinline__ uint32_t
     rebalance_active_transfer_slot_expert_count(
         const DeviceMoELayerRuntimeView *runtime_layers,
-        const DeviceMoERebalanceConfigView &config)
+        const DeviceMoERebalanceConfigView &config, uint32_t target_layer)
     {
         if (!runtime_layers || !rebalance_config_ok(config))
             return 0u;
@@ -2418,6 +2485,9 @@ namespace
         uint32_t active_claims = 0u;
         for (uint32_t layer = 0u; layer < config.num_layers; ++layer)
         {
+            const auto *ranges = config.transfer_slot_layer_ranges;
+            if (ranges && ranges[layer].first != ranges[target_layer].first)
+                continue;
             const auto &runtime = runtime_layers[layer];
             if (runtime.active_bank > 1u ||
                 runtime.active_epoch == 0u ||

@@ -186,18 +186,14 @@ struct Weight
     /** @brief Reconstruct one serial checkpoint operand and its original format identity. */
     Weight(cudaStream_t stream, int n, int k, NativeQuantisedFormatInfo source, uint32_t seed,
         bool moved, bool hc = false)
-        : bytes(std::size_t(n) * k / 32 * (moved ? 32u : source.payload_bytes)),
+        : bytes(std::size_t(n) * k / 32 * source.payload_bytes),
           scales(std::size_t(n) * k / 32), mins(source.is_asymmetric ? std::size_t(n) * k / 32 : 1)
     {
+        (void)moved;
         bytes.set(stream, [&](std::size_t i) {
             if (hc)
                 return static_cast<uint8_t>(seed == 73 ? int(bits(i, seed) % 91) - 45 : int(bits(i, seed) % 83) - 41);
-            if (!moved)
-                return static_cast<uint8_t>(bits(i, seed));
-            const auto offset = i / 32 * 20, lane = i % 32;
-            const auto low = uint8_t(bits(offset + lane % 16, seed));
-            const auto high = uint8_t(bits(offset + 16 + lane / 8, seed));
-            return uint8_t(((low >> (lane / 16 * 4)) & 15) | (((high >> (lane % 8)) & 1) << 4));
+            return static_cast<uint8_t>(bits(i, seed));
         });
         const auto scale_seed = hc ? (seed == 73 ? 17u : 39u) : seed + 1;
         scales.set(stream, [&](std::size_t i) { return uint16_t(0x1e00 + (bits(i, scale_seed) & 0x1ff)); });
@@ -205,8 +201,8 @@ struct Weight
         view = {.payload = bytes.data(), .scales = scales.data(),
             .mins = source.is_asymmetric ? mins.data() : nullptr, .n = n, .k = k,
             .blocks_per_row = unsigned(k / 32),
-            .codebook_id = moved ? kNativeQuantisedExpandedInt8MinCodebook : source.codebook_id,
-            .allocation_payload_bytes_per_block = uint8_t(moved ? 32 : source.payload_bytes),
+            .codebook_id = source.codebook_id,
+            .allocation_payload_bytes_per_block = uint8_t(source.payload_bytes),
             .allocation_has_mins = uint8_t(source.is_asymmetric),
             .source_codebook_id = source.codebook_id, .source_is_superblock = uint8_t(source.is_superblock),
             .source_identity_present = 1};

@@ -1337,8 +1337,9 @@ namespace
                     {
                         const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
                         const int4 *ap = reinterpret_cast<const int4 *>(A_q8 + alin * 32u);
-                        const std::size_t wlin = static_cast<std::size_t>(b) * op.n + col;
-                        const auto blk = prefill_universal::decodeUniversalWeightBlock(decoder, op.quantised, wlin);
+                        const auto blk = prefill_universal::decodeUniversalWeightBlock(
+                            decoder, op.quantised, static_cast<std::uint32_t>(b),
+                            static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(op.n));
                         sum = device_fp32_contract::add(
                             sum, prefill_universal::universalBlockContributionInlineSums(ap[0], ap[1], A_sc[alin], blk));
                     }
@@ -4013,7 +4014,7 @@ namespace
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
 #else
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 1 : 2)
 #endif
     void rocmRetainedPrefillGDNKernel(PrefillGDNInvocation inv)
     {
@@ -4297,7 +4298,10 @@ namespace
         if (op.encoding != WeightEncoding::NativeQuantised || !op.quantised.payload || !op.quantised.scales)
             return false;
         const int cb = op.quantised.codebook_id;
-        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24 || cb == 25;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 ||
+               cb == kNativeQuantisedIQ4XSSourceScaleCodebook ||
+               cb == kNativeQuantisedMXFP4Codebook ||
+               cb == kNativeQuantisedQ2_0Codebook;
     }
 } // namespace
 
@@ -4379,12 +4383,11 @@ hipError_t prepareROCmRetainedPrefillGDN(
     hipError_t err = hipSetDevice(device);
     if (err != hipSuccess) return err;
 
-    int cu_count = 0;
-    err = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
-    if (err != hipSuccess || cu_count <= 0)
+    const int cu_count = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+    if (cu_count <= 0)
     {
         if (prev_device >= 0) (void)hipSetDevice(prev_device);
-        return err != hipSuccess ? err : hipErrorInvalidDevice;
+        return hipErrorInvalidDevice;
     }
     int blocks_per_cu = 0;
     err = hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, fn, kThreads, 0);

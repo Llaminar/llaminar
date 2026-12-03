@@ -531,6 +531,8 @@ namespace llaminar2
                 return std::make_unique<IQ1_STensor>(shape, raw_data);
             case TensorType::IQ1_M:
                 return std::make_unique<IQ1_MTensor>(shape, raw_data);
+            case TensorType::MXFP4:
+                return std::make_unique<MXFP4Tensor>(shape, raw_data);
             case TensorType::Q2_0:
                 return std::make_unique<Q2_0Tensor>(shape, raw_data);
             case TensorType::BF16:

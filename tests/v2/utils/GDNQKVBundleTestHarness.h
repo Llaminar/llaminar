@@ -344,7 +344,8 @@ private:
             {
                 ++publishers;
                 EXPECT_EQ(node.block_x, 256u);
-                EXPECT_EQ(node.grid_x, (uint64_t(entry.m) * (k_ / 32) + 7) / 8);
+                const uint64_t blocks_per_cta = node.name.find("Vec4") != std::string::npos ? 32u : 8u;
+                EXPECT_EQ(node.grid_x, (uint64_t(entry.m) * (k_ / 32) + blocks_per_cta - 1u) / blocks_per_cta);
             }
             if (node.name.find("project") != std::string::npos)
             {

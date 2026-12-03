@@ -27,14 +27,18 @@ TEST(CPUNativeBlockDecode, EveryNibblePairMatchesIndependentIntegerOracle)
     {
         std::array<std::uint8_t, 16> payload;
         payload.fill(static_cast<std::uint8_t>(raw));
-        for (const auto codebook : {0, 4, 5})
+        for (const int codebook : {0, 4, 5, int(kNativeQuantisedMXFP4Codebook)})
         {
             std::array<std::int8_t, 32> actual;
             decode_native_block(static_cast<std::uint8_t>(codebook), payload.data(), actual.data());
             for (int lane = 0; lane < 32; ++lane)
             {
                 const int index = lane < 16 ? raw & 15 : raw >> 4;
-                const int expected = codebook == 4 ? static_cast<int>(kvalues_iq4nl[index])
+                // MXFP4: sign bit 3, doubled OCP E2M1 magnitude in bits 0..2.
+                static constexpr int kE2M1Doubled[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+                const int expected = codebook == kNativeQuantisedMXFP4Codebook
+                    ? ((index & 8) ? -kE2M1Doubled[index & 7] : kE2M1Doubled[index & 7])
+                    : codebook == 4 ? static_cast<int>(kvalues_iq4nl[index])
                     : codebook == 0 ? index - 8 : index;
                 ASSERT_EQ(int(actual[lane]), expected)
                     << "codebook=" << codebook << " raw=" << raw << " lane=" << lane;
@@ -77,7 +81,7 @@ TEST(CPUNativeBlockDecode, FiveBitExhaustiveBytesMatchIndependentIntegerOracle)
         }
 }
 
-/** @test The canonical registry remains total over six physical encodings and source tuples. */
+/** @test The canonical registry remains total over live physical encodings and source tuples. */
 TEST(CPUNativeBlockDecode, AllSourceFormatsRetainTheirPreparedEncodingIdentity)
 {
     std::set<CPUNativeQuantisedEncoding> encodings;
@@ -87,29 +91,35 @@ TEST(CPUNativeBlockDecode, AllSourceFormatsRetainTheirPreparedEncodingIdentity)
         const auto &format = *source.metadata;
         const auto encoding = preparedEncodingForSource(format);
         EXPECT_TRUE(isKnownPreparedEncoding(encoding));
-        EXPECT_GT(preparedDataStride(encoding), 0u);
-        EXPECT_GE(preparedInterleavedBlockStride(encoding, format.is_asymmetric),
-                  preparedDataStride(encoding) + 128u);
+        const auto data = preparedDataStride(encoding, format.codebook_id);
+        ASSERT_GT(data, 0u);
+        const auto geometry = preparedBlockGeometry(encoding, format.is_asymmetric, format.codebook_id, 8);
+        if (preparedSuperblockCoded(encoding))
+        {
+            const auto book = superblockMetadataCodebook(encoding, format.codebook_id);
+            EXPECT_EQ(geometry.block_stride - data, 8u * native_quantised_superblock::superblockCodePlaneBits(book));
+            EXPECT_EQ(geometry.header_bytes, 64u * native_quantised_superblock::superblockFieldBytes(book));
+            EXPECT_GT(geometry.header_bytes, 0u);
+        }
+        else
+        {
+            const unsigned scale = preparedScaleEncoding(format.codebook_id, encoding) ==
+                CPUNativeQuantisedScaleEncoding::E8M0 ? 1u : 2u;
+            EXPECT_EQ(geometry.block_stride - data, 64u * (scale + (format.is_asymmetric ? 2u : 0u)));
+            EXPECT_EQ(geometry.header_bytes, 0u);
+        }
         EXPECT_EQ(native_quantised_formats::forSourceIdentity(format.codebook_id, format.is_superblock),
                   source.metadata);
-        EXPECT_EQ(preparedEncodingForSource(format, true), CPUNativeQuantisedEncoding::ExpandedInt8);
         encodings.insert(encoding);
     }
-    EXPECT_EQ(encodings.size(), 7u);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q4_0), CPUNativeQuantisedEncoding::UnsignedNibble);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q4_1), CPUNativeQuantisedEncoding::UnsignedNibble);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q4_K), CPUNativeQuantisedEncoding::UnsignedNibble);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q5_0), CPUNativeQuantisedEncoding::CompactFiveBit);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q5_1), CPUNativeQuantisedEncoding::CompactFiveBit);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q5_K), CPUNativeQuantisedEncoding::CompactFiveBit);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_NL), CPUNativeQuantisedEncoding::NibbleLUT);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_XS), CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ3_S), CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ3_XXS), CPUNativeQuantisedEncoding::NibbleLUT);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ2_XXS), CPUNativeQuantisedEncoding::NibbleLUT);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ1_S), CPUNativeQuantisedEncoding::NibbleLUT);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q8_0), CPUNativeQuantisedEncoding::UnsignedInt8);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q8_1), CPUNativeQuantisedEncoding::UnsignedInt8);
-    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q8_K), CPUNativeQuantisedEncoding::UnsignedInt8);
+    using Encoding = CPUNativeQuantisedEncoding;
+    const std::set expected{Encoding::NibbleLUT, Encoding::SignedInt8SingleScale, Encoding::Q6KNativeDualScale,
+        Encoding::CompactMultiScale, Encoding::NibbleLUTSourceScale, Encoding::Q4KSuperblockCoded,
+        Encoding::Q5NativeSingleScale};
+    EXPECT_EQ(encodings, expected);
+    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_NL), Encoding::NibbleLUT);
+    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q2_0), Encoding::NibbleLUT);
+    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_XS), Encoding::NibbleLUTSourceScale);
+    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ3_S), Encoding::CompactMultiScale);
 }
 } // namespace llaminar2::test

@@ -107,8 +107,8 @@ __device__ __forceinline__ int32_t moe_decode_native_quantised_group(
         "Grouped MoE decode requires a supported native-quantised format");
     if constexpr(Traits::uses_lut)
     {
-        constexpr uint32_t CB_LO_A=0xBFAD9881u,CB_LO_B=0xF6EADDCFu;
-        constexpr uint32_t CB_HI_A=0x26190D01u,CB_HI_B=0x71594535u;
+        constexpr uint32_t CB_LO_A=Traits::lut.lo_a,CB_LO_B=Traits::lut.lo_b;
+        constexpr uint32_t CB_HI_A=Traits::lut.hi_a,CB_HI_B=Traits::lut.hi_b;
         constexpr uint32_t MUX_IDENTITY=0x03020100u,MUX_BIT3_MASK=0x04040404u;
         const uint32_t raw=moe_native_group_word<Ordered>(payload,(group%4)*4,previous_dot);
         const uint32_t nibbles=(group>=4?raw>>4:raw)&0x0F0F0F0Fu;
@@ -168,6 +168,8 @@ __device__ __forceinline__ int32_t moe_decode_native_quantised_group(
                 static_cast<uint8_t>(moe_native_group_byte<Ordered>(payload,12,previous_dot));
         }
         else sign_byte=static_cast<uint8_t>(signs>>((group/2)*8));
+        // Coded IQ3_XXS selectors keep their scale code in the parity bit.
+        sign_byte=::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(sign_byte);
         const uint8_t sign_nibble=group&1?sign_byte>>4:sign_byte&0xF;
         return static_cast<int32_t>(iq_apply_signs_4(table_view.template iq3<FMT>(idx),sign_nibble));
     }
@@ -186,6 +188,8 @@ __device__ __forceinline__ int32_t moe_decode_native_quantised_group(
                 static_cast<uint8_t>(moe_native_group_byte<Ordered>(payload,8,previous_dot));
         }
         else sign_byte=static_cast<uint8_t>(signs>>(lookup*8));
+        // Coded IQ2_XS/IQ2_XXS selectors keep their scale code in the parity bit.
+        sign_byte=::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(sign_byte);
         const uint64_t grid=table_view.template iq2<FMT>(idx);
         const uint32_t word=group&1?static_cast<uint32_t>(grid>>32):static_cast<uint32_t>(grid);
         const uint8_t sign_nibble=group&1?sign_byte>>4:sign_byte&0xF;
@@ -259,12 +263,14 @@ __device__ __forceinline__ void native_quantised_small_m_accumulate_decoded_bloc
     const int32_t* __restrict__ a4,
     const int32_t* __restrict__ packed_groups,
     const uint8_t* __restrict__ payload,
-    const uint16_t* __restrict__ scale_base,
-    const uint16_t* __restrict__ min_base,
-    const uint32_t* __restrict__ emin_base,
-    size_t linear,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes& meta,
+    ::llaminar2::rocm_native_metadata::BlockAddress address,
     float scale_ab,
     int32_t sum_a);
+
+template <NativeQuantisedFormat FMT>
+__device__ __forceinline__ ::llaminar2::rocm_native_metadata::StagedBlockMetadata native_quantised_block_words(
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes& meta, ::llaminar2::rocm_native_metadata::BlockAddress address);
 
 template <NativeQuantisedFormat FMT>
 __device__ __forceinline__ float moe_native_quantised_dot_desc_range(
@@ -290,9 +296,8 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range(
 
     const int blocks_per_row = K / 32;
     const uint8_t* payload_base = desc.payload;
-    const uint16_t* scale_base = static_cast<const uint16_t*>(desc.scales);
-    const uint16_t* min_base = static_cast<const uint16_t*>(desc.mins);
-    const uint32_t* emin_base = static_cast<const uint32_t*>(desc.emins);
+    // One metadata authority for per-block and superblock-coded descriptors.
+    const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
     float acc = 0.0f;
 
     if (b_start < 0) b_start = 0;
@@ -302,8 +307,9 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range(
     {
         const int32_t* a4 = reinterpret_cast<const int32_t*>(A_int8 + b * 32);
         int32_t packed_groups[8];
-        const size_t linear = static_cast<size_t>(b) * N + static_cast<size_t>(n);
-        const uint8_t* payload = payload_base + linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+        const auto address = ::llaminar2::rocm_native_metadata::blockAddress(meta, static_cast<uint32_t>(b), static_cast<uint32_t>(n),
+                                                  static_cast<uint32_t>(N));
+        const uint8_t* payload = payload_base + address.linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
         moe_decode_native_quantised_groups<FMT>(payload, packed_groups);
 
         const float scale_ab = scales_A_blockwise[b];
@@ -314,18 +320,15 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range(
         {
             if (desc.codebook_id == NATIVE_QUANTISED_IQ4_NL)
                 native_quantised_small_m_accumulate_decoded_block<NATIVE_QUANTISED_IQ4_NL>(
-                    acc, a4, packed_groups, payload, scale_base, min_base,
-                    emin_base, linear, scale_ab, sum_a);
+                    acc, a4, packed_groups, payload, meta, address, scale_ab, sum_a);
             else
                 native_quantised_small_m_accumulate_decoded_block<FMT>(
-                    acc, a4, packed_groups, payload, scale_base, min_base,
-                    emin_base, linear, scale_ab, sum_a);
+                    acc, a4, packed_groups, payload, meta, address, scale_ab, sum_a);
         }
         else
         {
             native_quantised_small_m_accumulate_decoded_block<FMT>(
-                acc, a4, packed_groups, payload, scale_base, min_base,
-                emin_base, linear, scale_ab, sum_a);
+                acc, a4, packed_groups, payload, meta, address, scale_ab, sum_a);
         }
     }
 
@@ -364,6 +367,10 @@ moe_native_quantised_descriptor_policy_codebook(
                          : desc->codebook_id;
     if (policy == 20 || policy == 21)
         policy = 19;
+    // MXFP4 executes its own decoder but shares IQ4_NL's certified policy,
+    // exactly as the host canonicalDeviceVnniCodebookId() masks describe it.
+    if (policy == llaminar2::kNativeQuantisedMXFP4Codebook)
+        policy = 4;
     return policy;
 }
 
@@ -443,6 +450,11 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
             return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_IQ4_XS_SOURCE>(
                 *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         break;
+    case NATIVE_QUANTISED_MXFP4:
+        if constexpr((DecoderMask&(1u<<NATIVE_QUANTISED_MXFP4))!=0)
+            return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_MXFP4>(
+                *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
+        break;
     case NATIVE_QUANTISED_Q4_1:
         if constexpr((DecoderMask&(1u<<NATIVE_QUANTISED_Q4_1))!=0)
             return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_Q4_1>(
@@ -513,11 +525,6 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
             return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_Q8_0>(
                 *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         break;
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
-        if constexpr((DecoderMask&(1u<<NATIVE_QUANTISED_EXPANDED_INT8_MIN))!=0)
-            return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_EXPANDED_INT8_MIN>(
-                *desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
-        break;
     case NATIVE_QUANTISED_Q2_0:
         if constexpr((DecoderMask&(1u<<NATIVE_QUANTISED_Q2_0))!=0)
             return moe_native_quantised_dot_desc_range<NATIVE_QUANTISED_Q2_0>(
@@ -542,6 +549,7 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
     Apply(NATIVE_QUANTISED_Q4_0,NATIVE_QUANTISED_Q4_0) \
     Apply(NATIVE_QUANTISED_IQ4_NL,NATIVE_QUANTISED_IQ4_NL) \
     Apply(NATIVE_QUANTISED_IQ4_XS_SOURCE,NATIVE_QUANTISED_IQ4_XS_SOURCE) \
+    Apply(NATIVE_QUANTISED_MXFP4,NATIVE_QUANTISED_MXFP4) \
     Apply(NATIVE_QUANTISED_Q4_1,NATIVE_QUANTISED_Q4_1) \
     Apply(NATIVE_QUANTISED_Q5_0,NATIVE_QUANTISED_Q5_0) \
     Apply(NATIVE_QUANTISED_Q5_1,NATIVE_QUANTISED_Q5_1) \
@@ -556,7 +564,6 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
     Apply(NATIVE_QUANTISED_IQ1_S,NATIVE_QUANTISED_IQ1_S) \
     Apply(NATIVE_QUANTISED_IQ1_M,NATIVE_QUANTISED_IQ1_M) \
     Apply(NATIVE_QUANTISED_Q8_0,NATIVE_QUANTISED_Q8_0) \
-    Apply(NATIVE_QUANTISED_EXPANDED_INT8_MIN,NATIVE_QUANTISED_EXPANDED_INT8_MIN) \
     Apply(NATIVE_QUANTISED_Q2_0,NATIVE_QUANTISED_Q2_0) \
     Apply(NATIVE_QUANTISED_IQ4_NL,NATIVE_QUANTISED_IQ4_XS_SOURCE) \
     Apply(NATIVE_QUANTISED_IQ4_XS_SOURCE,NATIVE_QUANTISED_IQ4_NL)
@@ -602,38 +609,29 @@ static_assert(moePairedK32RegistryMatchesCanonical(),
  * address escapes this force-inlined call, and no new scratch allocation exists.
  */
 template<NativeQuantisedFormat FMT>
-__device__ __forceinline__ void moePairedK32Commit(const DeviceNativeQuantisedMatrixDesc& desc,size_t linear,
-    const int32_t* a4,float scale,int32_t sum,float& accumulator)
+__device__ __forceinline__ void moePairedK32Commit(const DeviceNativeQuantisedMatrixDesc& desc,int block,int column,
+    int N,const int32_t* a4,float scale,int32_t sum,float& accumulator)
 {
-    const auto* payload=desc.payload+linear*NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+    // Each role addresses its own metadata representation and superblock phase.
+    const auto meta=::llaminar2::native_quantised_scale::metadataPlanes(desc);
+    const auto address=::llaminar2::rocm_native_metadata::blockAddress(meta,uint32_t(block),uint32_t(column),uint32_t(N));
+    const auto* payload=desc.payload+address.linear*NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
     int32_t groups[8];
     moe_decode_native_quantised_groups<FMT>(payload,groups);
     native_quantised_small_m_accumulate_decoded_block<FMT>(accumulator,a4,groups,payload,
-        static_cast<const uint16_t*>(desc.scales),static_cast<const uint16_t*>(desc.mins),
-        static_cast<const uint32_t*>(desc.emins),linear,scale,sum);
+        meta,address,scale,sum);
 }
-/**
- * @brief Commit the unchanged canonical block from immutable planes captured before the loop.
- * @tparam FMT Original independently admitted execution decoder.
- * @param payload_base Original prepared payload plane; no descriptor aggregate copy.
- * @param scales Original primary metadata plane. @param mins Original secondary metadata plane.
- * @param emins Original dual-minimum plane. @param linear Original [K32,N] coordinate.
- * @param a4 Shared once-loaded activation words. @param scale Original FP32 sidecar value.
- * @param sum Shared exact integer sum. @param accumulator Original role-owned ascending chain.
- * @note The caller reads these pointers once before any rounded commit. Keeping
- * scalar plane values separate avoids descriptor rereads across numerical
- * compiler barriers without introducing another live allocation or byte authority.
- */
+
 template<NativeQuantisedFormat FMT>
 __device__ __forceinline__ void moePairedK32CommitPlanes(const uint8_t* payload_base,
-    const uint16_t* scales,const uint16_t* mins,const uint32_t* emins,size_t linear,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes& meta,::llaminar2::rocm_native_metadata::BlockAddress address,
     const int32_t* a4,float scale,int32_t sum,float& accumulator)
 {
-    const auto* payload=payload_base+linear*NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+    const auto* payload=payload_base+address.linear*NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
     int32_t groups[8];
     moe_decode_native_quantised_groups<FMT>(payload,groups);
     native_quantised_small_m_accumulate_decoded_block<FMT>(accumulator,a4,groups,payload,
-        scales,mins,emins,linear,scale,sum);
+        meta,address,scale,sum);
 }
 /**
  * @brief Walk only the union of two original partition ranges, sharing identical activations.
@@ -668,13 +666,9 @@ __device__ __forceinline__ void moePairedK32RangeTyped(const DeviceNativeQuantis
         // Read immutable plane addresses before the loop, rather than requesting
         // descriptor fields again after a canonical rounded-operation barrier.
         const uint8_t* gate_payload=gate.payload;
-        const uint16_t* gate_scales=static_cast<const uint16_t*>(gate.scales);
-        const uint16_t* gate_mins=static_cast<const uint16_t*>(gate.mins);
-        const uint32_t* gate_emins=static_cast<const uint32_t*>(gate.emins);
+        const auto gate_meta=::llaminar2::native_quantised_scale::metadataPlanes(gate);
         const uint8_t* up_payload=up.payload;
-        const uint16_t* up_scales=static_cast<const uint16_t*>(up.scales);
-        const uint16_t* up_mins=static_cast<const uint16_t*>(up.mins);
-        const uint32_t* up_emins=static_cast<const uint32_t*>(up.emins);
+        const auto up_meta=::llaminar2::native_quantised_scale::metadataPlanes(up);
         #pragma unroll 1
         for(int b=gate_begin;b<gate_end;++b)
         {
@@ -690,11 +684,10 @@ __device__ __forceinline__ void moePairedK32RangeTyped(const DeviceNativeQuantis
                 for(int word=0;word<8;++word)
                     sum=::llaminar2::rocm_integer_contract::signedDot4(activation[word],0x01010101,sum);
             }
-            const size_t linear=size_t(b)*size_t(N)+size_t(n);
-            moePairedK32CommitPlanes<Gate>(gate_payload,gate_scales,gate_mins,gate_emins,
-                linear,activation,scale,sum,gate_acc);
-            moePairedK32CommitPlanes<Up>(up_payload,up_scales,up_mins,up_emins,
-                linear,activation,scale,sum,up_acc);
+            moePairedK32CommitPlanes<Gate>(gate_payload,gate_meta,
+                ::llaminar2::rocm_native_metadata::blockAddress(gate_meta,uint32_t(b),uint32_t(n),uint32_t(N)),activation,scale,sum,gate_acc);
+            moePairedK32CommitPlanes<Up>(up_payload,up_meta,
+                ::llaminar2::rocm_native_metadata::blockAddress(up_meta,uint32_t(b),uint32_t(n),uint32_t(N)),activation,scale,sum,up_acc);
         }
         return;
     }
@@ -721,9 +714,8 @@ __device__ __forceinline__ void moePairedK32RangeTyped(const DeviceNativeQuantis
             for(int word=0;word<8;++word)
                 sum=::llaminar2::rocm_integer_contract::signedDot4(activation[word],0x01010101,sum);
         }
-        const size_t linear=size_t(b)*size_t(N)+size_t(n);
-        if(active_gate)moePairedK32Commit<Gate>(gate,linear,activation,scale,sum,gate_acc);
-        if(active_up)moePairedK32Commit<Up>(up,linear,activation,scale,sum,up_acc);
+        if(active_gate)moePairedK32Commit<Gate>(gate,b,n,N,activation,scale,sum,gate_acc);
+        if(active_up)moePairedK32Commit<Up>(up,b,n,N,activation,scale,sum,up_acc);
     }
 }
 /**

@@ -218,9 +218,7 @@ struct NativeQuantisedSmallMProjection
     unsigned n; ///< Validated positive physical output width.
     unsigned column_base; ///< This lane's nonnegative output column, including tail lanes.
     const uint8_t* payload; ///< Borrowed packed weight blocks.
-    const uint16_t* scales; ///< Primary scale plane.
-    const uint16_t* mins; ///< Optional secondary/minimum plane.
-    const uint32_t* emins; ///< Optional extended minima.
+    ::llaminar2::rocm_native_metadata::MetadataPlanes meta; ///< Block metadata planes and representation.
     const float* bias; ///< Optional output bias.
     float* output; ///< This physical row tile's output.
     float* partial; ///< This CTA's split-K plane, or null for direct output.
@@ -254,8 +252,9 @@ __device__ __forceinline__ NativeQuantisedSmallMProjection native_quantised_reso
         bias = args.bias[projection];
     }
     return {n, local_tile * TILE_N + threadIdx.x * CPT,
-            args.payload[projection], args.scales[projection],
-            args.mins[projection], args.emins[projection],
+            args.payload[projection],
+            ::llaminar2::rocm_native_metadata::planesFromLayout(args.scales[projection], args.mins[projection], args.emins[projection],
+                              args.metadata_layout[projection]),
             bias, output, partial};
 }
 
@@ -272,10 +271,7 @@ __device__ __forceinline__ void native_quantised_small_m_accumulate_row(
     unsigned b,
     const int32_t* __restrict__ packed_groups,
     const uint8_t* __restrict__ payload,
-    const uint16_t* __restrict__ scale_base,
-    const uint16_t* __restrict__ min_base,
-    const uint32_t* __restrict__ emin_base,
-    size_t linear)
+    const ::llaminar2::rocm_native_metadata::StagedBlockMetadata& words)
 {
     const int32_t* a4 = reinterpret_cast<const int32_t*>(
         d_A_int8 + static_cast<size_t>(row) * K + static_cast<size_t>(b) * 32);
@@ -288,9 +284,8 @@ __device__ __forceinline__ void native_quantised_small_m_accumulate_row(
             ? d_sum_A_blockwise[static_cast<size_t>(row) * blocks_per_row + b]
             : native_quantised_activation_sum_a<FMT>(a4);
     }
-    native_quantised_small_m_accumulate_decoded_block<FMT>(
-        acc, a4, packed_groups, payload, scale_base, min_base, emin_base,
-        linear, scale_ab, sum_a);
+    native_quantised_small_m_accumulate_decoded_block_bits<FMT>(acc, a4, packed_groups, payload,
+        words.primary, words.secondary, words.emin, scale_ab, sum_a);
 }
 
 
@@ -351,9 +346,7 @@ __device__ __forceinline__ void gemv_native_quantised_small_m_batched_shared_til
     const unsigned b_end = min(b_start + b_per, blocks_per_row);
 
     const uint8_t* payload_base = projection.payload;
-    const uint16_t* scale_base = projection.scales;
-    const uint16_t* min_base = projection.mins;
-    const uint32_t* emin_base = projection.emins;
+    const auto meta = projection.meta;
     float* out_base = projection.output;
     float* partial_base = projection.partial;
 
@@ -377,10 +370,11 @@ __device__ __forceinline__ void gemv_native_quantised_small_m_batched_shared_til
         for (unsigned b = b_start; b < b_end; ++b)
         {
             int32_t packed_groups[8];
-            const size_t linear =
-                static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(n);
-            const uint8_t* payload = payload_base + linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+            const auto address = ::llaminar2::rocm_native_metadata::blockAddress(meta, b, n, N);
+            const uint8_t* payload = payload_base + address.linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
             moe_decode_native_quantised_groups<FMT>(payload, packed_groups);
+            // One metadata fetch per weight block, shared by every verifier row.
+            const auto words = native_quantised_block_words<FMT>(meta, address);
 
             #pragma unroll
             for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
@@ -390,8 +384,7 @@ __device__ __forceinline__ void gemv_native_quantised_small_m_batched_shared_til
                     continue;
                 native_quantised_small_m_accumulate_row<FMT>(
                     acc[tile_row][c], d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise,
-                    row, K, blocks_per_row, b, packed_groups, payload, scale_base,
-                    min_base, emin_base, linear);
+                    row, K, blocks_per_row, b, packed_groups, payload, words);
             }
         }
     }
@@ -523,6 +516,10 @@ __global__ __launch_bounds__(TILE_N / CPT) void gemv_native_quantised_small_m_ba
         gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_IQ4_XS_SOURCE, Publication>(
             d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
         break;
+    case NATIVE_QUANTISED_MXFP4:
+        gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_MXFP4, Publication>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
+        break;
     case NATIVE_QUANTISED_Q4_1:
         gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_Q4_1, Publication>(
             d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
@@ -577,10 +574,6 @@ __global__ __launch_bounds__(TILE_N / CPT) void gemv_native_quantised_small_m_ba
         break;
     case NATIVE_QUANTISED_Q8_0:
         gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_Q8_0, Publication>(
-            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
-        break;
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
-        gemv_native_quantised_small_m_batched_shared_body<TILE_N, CPT, ROWS_PER_TILE, NATIVE_QUANTISED_EXPANDED_INT8_MIN, Publication>(
             d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, K, partition_blocks, active_m,row_first);
         break;
     case NATIVE_QUANTISED_Q2_0:
@@ -658,9 +651,7 @@ template <int TILE_N, int CPT, int ROWS_PER_TILE, NativeQuantisedFormat FMT, boo
 __global__ void gemv_native_quantised_small_m_kernel_t(
     const int8_t*    __restrict__ d_A_int8,       // [M x K] quantized activations
     const uint8_t*   __restrict__ d_payload,      // [blocks_per_row x N x payload_bytes]
-    const uint16_t*  __restrict__ d_block_scales, // [blocks_per_row x N]
-    const uint16_t*  __restrict__ d_block_mins,   // [blocks_per_row x N], nullable when unused
-    const uint32_t*  __restrict__ d_block_emins,  // [blocks_per_row x N], Q2_K only
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded metadata
     float*           __restrict__ d_C_fp32,       // [M x N] output
     float*           __restrict__ d_partial_fp32, // [KB x M x N] partials
     const float*     __restrict__ d_scale_A_blockwise, // [M x blocks_per_row]
@@ -737,10 +728,12 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
             for (int b = b_start; b < b_end; ++b)
             {
                 int32_t packed_groups[8];
-                const size_t linear =
-                    static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(n);
-                const uint8_t* payload = d_payload + linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+                const auto address = ::llaminar2::rocm_native_metadata::blockAddress(d_meta, static_cast<uint32_t>(b),
+                                                          static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                const uint8_t* payload = d_payload + address.linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
                 moe_decode_native_quantised_groups<FMT>(payload, packed_groups);
+                // One metadata fetch per weight block, shared by every verifier row.
+                const auto words = native_quantised_block_words<FMT>(d_meta, address);
 
 #pragma unroll
                 for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
@@ -752,8 +745,7 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
                         if(!(authored_rows&(std::uint32_t(1)<<row)))continue;
                     native_quantised_small_m_accumulate_row<FMT>(
                         acc[tile_row][c], d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, row, K,
-                        blocks_per_row, b, packed_groups, payload, d_block_scales, d_block_mins,
-                        d_block_emins, linear);
+                        blocks_per_row, b, packed_groups, payload, words);
                 }
             }
         }
@@ -833,9 +825,7 @@ template <NativeQuantisedFormat FMT>
 bool rocmLaunch_native_quantised_small_m_fp32(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const uint16_t* d_block_scales,
-    const uint16_t* d_block_mins,
-    const uint32_t* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A_blockwise,
     const int32_t* d_sum_A_blockwise,
@@ -943,8 +933,9 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         .work=llaminar2::projectionWorkForLaunch(M,row_range)};
     original_packet.num_projections=1; original_packet.total_grid_n=grid_n;
     original_packet.N[0]=N; original_packet.grid_offsets[1]=grid_n;
-    original_packet.payload[0]=d_payload; original_packet.scales[0]=d_block_scales;
-    original_packet.mins[0]=d_block_mins; original_packet.emins[0]=d_block_emins;
+    original_packet.payload[0]=d_payload; original_packet.scales[0]=d_meta.primary;
+    original_packet.mins[0]=static_cast<const uint16_t*>(d_meta.secondary); original_packet.emins[0]=d_meta.emins;
+    original_packet.metadata_layout[0]=::llaminar2::rocm_native_metadata::packedLayout(d_meta);
     original_packet.output[0]=d_C_fp32; original_packet.partial[0]=d_partial_fp32;
     original_packet.codebook[0]=static_cast<uint8_t>(FMT);
     // Only the complete materialized head may authorize a new singleton call;
@@ -975,7 +966,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
             (!decode_equivalent || (generated_cfg.has_generated && generated_cfg.kb == kHCDownPartitions)) &&
             arithmetic_policy_codebook_id == static_cast<uint8_t>(NATIVE_QUANTISED_Q8_0) &&
             N == kHCDownColumns && K == kHCDownReduction && M >= 2 && M <= 8 &&
-            !d_block_mins && !d_block_emins &&
+            !d_meta.secondary && !d_meta.emins &&
             !llaminar2::currentProjectionRowWork(M))
         {
             const auto &hardware = llaminar2::rocmHardwareMetadata().at(device_id);
@@ -1047,7 +1038,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         {
             static_assert(llaminar2::kDefaultNativeQuantisedVerifierRowCapacity >= 8);
             constexpr int threads = kHCDownTileColumns * kHCDownWindow;
-            const HCDownLongKArgs hc_args{tile_a, d_payload, d_block_scales, tile_scales, d_partial_fp32, tile_rows};
+            const HCDownLongKArgs hc_args{tile_a, d_payload, d_meta.primary, tile_scales, d_partial_fp32, tile_rows};
             if (tile_m > kHCDownTileRows)
             {
                 const dim3 grid(N / kHCDownTileColumns, kb, (tile_m + 7) / 8);
@@ -1069,8 +1060,9 @@ bool rocmLaunch_native_quantised_small_m_fp32(
                 .work=llaminar2::projectionWorkForLaunch(M,row_range).slice(row_base,tile_m)};
             bundle.num_projections=1; bundle.total_grid_n=grid_n;
             bundle.N[0]=N; bundle.grid_offsets[1]=grid_n;
-            bundle.payload[0]=d_payload; bundle.scales[0]=d_block_scales;
-            bundle.mins[0]=d_block_mins; bundle.emins[0]=d_block_emins;
+            bundle.payload[0]=d_payload; bundle.scales[0]=d_meta.primary;
+            bundle.mins[0]=static_cast<const uint16_t*>(d_meta.secondary); bundle.emins[0]=d_meta.emins;
+            bundle.metadata_layout[0]=::llaminar2::rocm_native_metadata::packedLayout(d_meta);
             bundle.output[0]=tile_c; bundle.partial[0]=d_partial_fp32;
             bundle.codebook[0]=static_cast<uint8_t>(FMT);
             llaminar2::rocm::submitNativeQuantisedVerifierWmma({
@@ -1092,7 +1084,7 @@ bool rocmLaunch_native_quantised_small_m_fp32(
                             HIP_KERNEL_NAME(gemv_native_quantised_small_m_kernel_t<TN, CPT, RowTile, FMT, HasWork, Fold>),
                             dim3(grid_n, kb, tile_row_groups), dim3(THREADS, 1, 1), 0,
                             static_cast<hipStream_t>(stream),
-                            tile_a, d_payload, d_block_scales, d_block_mins, d_block_emins,
+                            tile_a, d_payload, d_meta,
                             tile_c, d_partial_fp32, tile_scales, tile_sums,
                             tile_m, N, K, kb, tile_rows, row_work, destination_fold);
                     };
@@ -1159,9 +1151,7 @@ template <NativeQuantisedFormat FMT>
 bool rocmLaunch_native_quantised_small_m_batched_fp32(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -1199,9 +1189,10 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
         args.grid_offsets[p] = args.total_grid_n;
         args.total_grid_n += grid_n;
         args.payload[p] = d_payloads[p];
-        args.scales[p] = d_block_scales[p];
-        args.mins[p] = d_block_mins ? d_block_mins[p] : nullptr;
-        args.emins[p] = d_block_emins ? d_block_emins[p] : nullptr;
+        args.scales[p] = d_metas[p].primary;
+        args.mins[p] = static_cast<const uint16_t*>(d_metas[p].secondary);
+        args.emins[p] = d_metas[p].emins;
+        args.metadata_layout[p] = ::llaminar2::rocm_native_metadata::packedLayout(d_metas[p]);
         args.bias[p] = d_biases ? d_biases[p] : nullptr;
         args.output[p] = d_outputs[p];
         args.partial[p] = d_partials ? d_partials[p] : nullptr;
@@ -1476,7 +1467,6 @@ static bool nativeQuantisedCodebookRequiresAux(uint8_t codebook_id)
     case NATIVE_QUANTISED_IQ2_XS:
     case NATIVE_QUANTISED_IQ1_S:
     case NATIVE_QUANTISED_IQ1_M:
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
         return true;
     default:
         return false;
@@ -1495,6 +1485,7 @@ static bool nativeQuantisedCodebookSupported(uint8_t codebook_id)
     case NATIVE_QUANTISED_Q4_0:
     case NATIVE_QUANTISED_IQ4_NL:
     case NATIVE_QUANTISED_IQ4_XS_SOURCE:
+    case NATIVE_QUANTISED_MXFP4:
     case NATIVE_QUANTISED_Q4_1:
     case NATIVE_QUANTISED_Q5_0:
     case NATIVE_QUANTISED_Q5_1:
@@ -1509,7 +1500,6 @@ static bool nativeQuantisedCodebookSupported(uint8_t codebook_id)
     case NATIVE_QUANTISED_IQ1_S:
     case NATIVE_QUANTISED_IQ1_M:
     case NATIVE_QUANTISED_Q8_0:
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
     case NATIVE_QUANTISED_Q2_0:
         return true;
     default:
@@ -1520,9 +1510,7 @@ static bool nativeQuantisedCodebookSupported(uint8_t codebook_id)
 bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -1561,9 +1549,10 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
         args.grid_offsets[p] = args.total_grid_n;
         args.total_grid_n += grid_n;
         args.payload[p] = d_payloads[p];
-        args.scales[p] = d_block_scales[p];
-        args.mins[p] = d_block_mins ? d_block_mins[p] : nullptr;
-        args.emins[p] = d_block_emins ? d_block_emins[p] : nullptr;
+        args.scales[p] = d_metas[p].primary;
+        args.mins[p] = static_cast<const uint16_t*>(d_metas[p].secondary);
+        args.emins[p] = d_metas[p].emins;
+        args.metadata_layout[p] = ::llaminar2::rocm_native_metadata::packedLayout(d_metas[p]);
         args.bias[p] = d_biases ? d_biases[p] : nullptr;
         args.output[p] = d_outputs[p];
         args.partial[p] = d_partials ? d_partials[p] : nullptr;
@@ -1838,7 +1827,9 @@ bool enqueueGroupedHCDownReducePublish(
         return false;
     HipDeviceGuard::setDevice(device);
     return rocmLaunch_native_quantised_small_m_fp32<NATIVE_QUANTISED_Q8_0>(
-        activation, weights, weight_scales, nullptr, nullptr, raw, activation_scales, activation_sums,
+        // Native Q8 has no superblock-coded representation: layout zero.
+        activation, weights, ::llaminar2::rocm_native_metadata::perBlockMetadataPlanes(weight_scales, nullptr, nullptr), raw,
+        activation_scales, activation_sums,
         partials, publication.rows.physicalRows(), kHCDownColumns, kHCDownReduction, device, stream,
         static_cast<uint8_t>(NATIVE_QUANTISED_Q8_0), &publication.rows, &publication);
 }
@@ -1857,9 +1848,7 @@ extern "C" {
 bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,
-    const void* d_block_mins,
-    const void* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A_blockwise,
     const int32_t* d_sum_A_blockwise,
@@ -1890,39 +1879,24 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] K must be multiple of 32 (M=%d N=%d K=%d)\n", M, N, K);
         return false;
     }
-    if (!d_A_int8 || !d_payload || !d_block_scales || !d_C_fp32 || !d_scale_A_blockwise)
+    if (!d_A_int8 || !d_payload || !d_meta.primary || !d_C_fp32 || !d_scale_A_blockwise)
     {
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] missing required pointer (M=%d N=%d K=%d)\n", M, N, K);
         return false;
     }
 
-    const uint16_t* d_scales_u16 = static_cast<const uint16_t*>(d_block_scales);
-    const uint16_t* d_mins_u16 = static_cast<const uint16_t*>(d_block_mins);
-    const uint32_t* d_emins_u32 = static_cast<const uint32_t*>(d_block_emins);
-
     #define LAUNCH_SMALL_M(FMT_TAG)                                                              \
         do {                                                                                      \
             using Traits = NATIVE_QUANTISEDTraits<FMT_TAG>;                                                  \
-            if constexpr (Traits::requires_secondary_metadata)                         \
+            if (!::llaminar2::rocm_native_metadata::metadataPlanesComplete(codebook_id, d_meta,              \
+                    Traits::requires_secondary_metadata, Traits::needs_emin_array))              \
             {                                                                                     \
-                if (!d_mins_u16)                                                                  \
-                {                                                                                 \
-                    fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] codebook_id=%u requires mins/aux buffer (M=%d N=%d K=%d)\n", \
-                            static_cast<unsigned>(codebook_id), M, N, K);                         \
-                    return false;                                                                 \
-                }                                                                                 \
-            }                                                                                     \
-            if constexpr (Traits::needs_emin_array)                                               \
-            {                                                                                     \
-                if (!d_emins_u32)                                                                 \
-                {                                                                                 \
-                    fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] codebook_id=%u requires emins buffer (M=%d N=%d K=%d)\n", \
-                            static_cast<unsigned>(codebook_id), M, N, K);                         \
-                    return false;                                                                 \
-                }                                                                                 \
+                fprintf(stderr, "[rocmGemv_native_quantised_small_m_fp32] codebook_id=%u requires complete admitted metadata planes (M=%d N=%d K=%d)\n", \
+                        static_cast<unsigned>(codebook_id), M, N, K);                             \
+                return false;                                                                     \
             }                                                                                     \
             return rocmLaunch_native_quantised_small_m_fp32<FMT_TAG>(                                 \
-                d_A_int8, d_payload, d_scales_u16, d_mins_u16, d_emins_u32, d_C_fp32,            \
+                d_A_int8, d_payload, d_meta, d_C_fp32,                                            \
                 d_scale_A_blockwise, d_sum_A_blockwise, d_partial_fp32,                           \
                 M, N, K, device_id, stream, arithmetic_policy_codebook_id, row_range, nullptr, destination_fold);                       \
         } while (0)
@@ -1932,6 +1906,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
     case NATIVE_QUANTISED_Q4_0:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q4_0);
     case NATIVE_QUANTISED_IQ4_NL:   LAUNCH_SMALL_M(NATIVE_QUANTISED_IQ4_NL);
     case NATIVE_QUANTISED_IQ4_XS_SOURCE:   LAUNCH_SMALL_M(NATIVE_QUANTISED_IQ4_XS_SOURCE);
+    case NATIVE_QUANTISED_MXFP4:    LAUNCH_SMALL_M(NATIVE_QUANTISED_MXFP4);
     case NATIVE_QUANTISED_Q4_1:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q4_1);
     case NATIVE_QUANTISED_Q5_0:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q5_0);
     case NATIVE_QUANTISED_Q5_1:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q5_1);
@@ -1946,8 +1921,6 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
     case NATIVE_QUANTISED_IQ1_S:    LAUNCH_SMALL_M(NATIVE_QUANTISED_IQ1_S);
     case NATIVE_QUANTISED_IQ1_M:    LAUNCH_SMALL_M(NATIVE_QUANTISED_IQ1_M);
     case NATIVE_QUANTISED_Q8_0:     LAUNCH_SMALL_M(NATIVE_QUANTISED_Q8_0);
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
-        LAUNCH_SMALL_M(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
     case NATIVE_QUANTISED_Q2_0:
         LAUNCH_SMALL_M(NATIVE_QUANTISED_Q2_0);
     default:
@@ -1964,9 +1937,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
 bool rocmGemv_native_quantised_small_m_fp32_with_sums(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,
-    const void* d_block_mins,
-    const void* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A_blockwise,
     const int32_t* d_sum_A_blockwise,
@@ -1978,9 +1949,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums(
     return rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
         d_A_int8,
         d_payload,
-        d_block_scales,
-        d_block_mins,
-        d_block_emins,
+        d_meta,
         d_C_fp32,
         d_scale_A_blockwise,
         d_sum_A_blockwise,
@@ -1998,9 +1967,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_sums(
 bool rocmGemv_native_quantised_small_m_fp32_with_policy(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,
-    const void* d_block_mins,
-    const void* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A_blockwise,
     float* d_partial_fp32,
@@ -2012,9 +1979,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_policy(
     return rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
         d_A_int8,
         d_payload,
-        d_block_scales,
-        d_block_mins,
-        d_block_emins,
+        d_meta,
         d_C_fp32,
         d_scale_A_blockwise,
         nullptr,
@@ -2031,9 +1996,7 @@ bool rocmGemv_native_quantised_small_m_fp32_with_policy(
 bool rocmGemv_native_quantised_small_m_fp32(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,
-    const void* d_block_mins,
-    const void* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A_blockwise,
     float* d_partial_fp32,
@@ -2042,7 +2005,7 @@ bool rocmGemv_native_quantised_small_m_fp32(
     int device_id, void* stream)
 {
     return rocmGemv_native_quantised_small_m_fp32_with_sums(
-        d_A_int8, d_payload, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payload, d_meta,
         d_C_fp32, d_scale_A_blockwise, nullptr, d_partial_fp32,
         M, N, K, codebook_id, device_id, stream);
 }
@@ -2050,9 +2013,7 @@ bool rocmGemv_native_quantised_small_m_fp32(
 static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2096,7 +2057,7 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
                 num_projections, NATIVE_QUANTISED_SMALL_M_MAX_BATCH);
         return false;
     }
-    if (!d_A_int8 || !d_payloads || !d_block_scales || !d_outputs ||
+    if (!d_A_int8 || !d_payloads || !d_metas || !d_outputs ||
         !d_scale_A_blockwise || !d_sum_A_blockwise || !d_partials || !Ns)
     {
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] missing required pointer (M=%d K=%d projections=%d)\n",
@@ -2105,11 +2066,11 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
     }
     for (int p = 0; p < num_projections; ++p)
     {
-        if (Ns[p] <= 0 || !d_payloads[p] || !d_block_scales[p] || !d_outputs[p] || !d_partials[p])
+        if (Ns[p] <= 0 || !d_payloads[p] || !d_metas[p].primary || !d_outputs[p] || !d_partials[p])
         {
             fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] invalid projection %d (N=%d payload=%p scales=%p output=%p partial=%p)\n",
                     p, Ns[p], static_cast<const void*>(d_payloads[p]),
-                    static_cast<const void*>(d_block_scales[p]),
+                    static_cast<const void*>(d_metas[p].primary),
                     static_cast<const void*>(d_outputs[p]),
                     static_cast<const void*>(d_partials[p]));
             return false;
@@ -2119,36 +2080,16 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
 #define DISPATCH_BATCHED_FMT(FMT_TAG)                                                                   \
     do {                                                                                                \
         using Traits = NATIVE_QUANTISEDTraits<FMT_TAG>;                                                            \
-        if constexpr (Traits::requires_secondary_metadata) {                                 \
-            if (!d_block_mins) {                                                                        \
-                fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] codebook_id=%u requires mins/aux array (M=%d K=%d projections=%d)\n", \
-                        codebook_id, M, K, num_projections);                                            \
-                return false;                                                                           \
-            }                                                                                           \
-            for (int p = 0; p < num_projections; ++p) {                                                  \
-                if (!d_block_mins[p]) {                                                                 \
-                    fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] projection %d codebook_id=%u requires mins/aux buffer (M=%d N=%d K=%d)\n", \
-                            p, codebook_id, M, Ns[p], K);                                               \
-                    return false;                                                                       \
-                }                                                                                       \
-            }                                                                                           \
-        }                                                                                               \
-        if constexpr (Traits::needs_emin_array) {                                                       \
-            if (!d_block_emins) {                                                                       \
-                fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] codebook_id=%u requires emins array (M=%d K=%d projections=%d)\n", \
-                        codebook_id, M, K, num_projections);                                            \
-                return false;                                                                           \
-            }                                                                                           \
-            for (int p = 0; p < num_projections; ++p) {                                                  \
-                if (!d_block_emins[p]) {                                                                \
-                    fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] projection %d codebook_id=%u requires emins buffer (M=%d N=%d K=%d)\n", \
-                            p, codebook_id, M, Ns[p], K);                                               \
-                    return false;                                                                       \
-                }                                                                                       \
-            }                                                                                           \
-        }                                                                                               \
+        for (int p = 0; p < num_projections; ++p) {                                                     \
+            if (!::llaminar2::rocm_native_metadata::metadataPlanesComplete(codebook_id, d_metas[p],                    \
+                    Traits::requires_secondary_metadata, Traits::needs_emin_array)) {                  \
+                fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_fp32] projection %d codebook_id=%u requires complete admitted metadata planes (M=%d N=%d K=%d)\n", \
+                        p, codebook_id, M, Ns[p], K);                                                  \
+                return false;                                                                          \
+            }                                                                                          \
+        }                                                                                              \
         return rocmLaunch_native_quantised_small_m_batched_fp32<FMT_TAG>(                                  \
-            d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins, d_biases, d_outputs,    \
+            d_A_int8, d_payloads, d_metas, d_biases, d_outputs,                                         \
             d_scale_A_blockwise, d_sum_A_blockwise, d_partials, Ns, num_projections, M, K,             \
             device_id, stream, policy_kb, policy_target_waves, row_range);                                        \
     } while (0)
@@ -2158,6 +2099,7 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
     case NATIVE_QUANTISED_Q4_0:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q4_0);
     case NATIVE_QUANTISED_IQ4_NL:   DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_IQ4_NL);
     case NATIVE_QUANTISED_IQ4_XS_SOURCE:   DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_IQ4_XS_SOURCE);
+    case NATIVE_QUANTISED_MXFP4:    DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_MXFP4);
     case NATIVE_QUANTISED_Q4_1:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q4_1);
     case NATIVE_QUANTISED_Q5_0:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q5_0);
     case NATIVE_QUANTISED_Q5_1:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q5_1);
@@ -2172,8 +2114,6 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
     case NATIVE_QUANTISED_IQ1_S:    DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_IQ1_S);
     case NATIVE_QUANTISED_IQ1_M:    DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_IQ1_M);
     case NATIVE_QUANTISED_Q8_0:     DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q8_0);
-    case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
-        DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
     case NATIVE_QUANTISED_Q2_0:
         DISPATCH_BATCHED_FMT(NATIVE_QUANTISED_Q2_0);
     default:
@@ -2188,9 +2128,7 @@ static bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl
 bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2207,7 +2145,7 @@ bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy(
     const llaminar2::DeviceRowRange *row_range)
 {
     return rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl(
-        d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payloads, d_metas,
         d_biases, d_outputs, d_scale_A_blockwise, d_sum_A_blockwise,
         d_partials, Ns, num_projections, M, K, codebook_id, device_id,
         stream, policy_kb, policy_target_waves, row_range);
@@ -2216,9 +2154,7 @@ bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy(
 bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2232,7 +2168,7 @@ bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums(
     void* stream)
 {
     return rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy_impl(
-        d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payloads, d_metas,
         d_biases, d_outputs, d_scale_A_blockwise, d_sum_A_blockwise,
         d_partials, Ns, num_projections, M, K, codebook_id, device_id,
         stream, -1, -1);
@@ -2242,9 +2178,7 @@ bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums(
 static bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy_impl(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2288,7 +2222,7 @@ static bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_polic
                 num_projections, NATIVE_QUANTISED_SMALL_M_MAX_BATCH);
         return false;
     }
-    if (!d_A_int8 || !d_payloads || !d_block_scales || !d_outputs ||
+    if (!d_A_int8 || !d_payloads || !d_metas || !d_outputs ||
         !d_scale_A_blockwise || !d_sum_A_blockwise || !d_partials || !Ns || !codebook_ids)
     {
         fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] missing required pointer (M=%d K=%d projections=%d)\n",
@@ -2304,34 +2238,27 @@ static bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_polic
                     p, static_cast<unsigned>(codebook), M, K, num_projections);
             return false;
         }
-        if (Ns[p] <= 0 || !d_payloads[p] || !d_block_scales[p] || !d_outputs[p] || !d_partials[p])
+        if (Ns[p] <= 0 || !d_payloads[p] || !d_metas[p].primary || !d_outputs[p] || !d_partials[p])
         {
             fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] invalid projection %d (N=%d payload=%p scales=%p output=%p partial=%p codebook=%u)\n",
                     p, Ns[p], static_cast<const void*>(d_payloads[p]),
-                    static_cast<const void*>(d_block_scales[p]),
+                    static_cast<const void*>(d_metas[p].primary),
                     static_cast<const void*>(d_outputs[p]),
                     static_cast<const void*>(d_partials[p]),
                     static_cast<unsigned>(codebook));
             return false;
         }
-        if (nativeQuantisedCodebookRequiresAux(codebook) &&
-            (!d_block_mins || !d_block_mins[p]))
+        if (!::llaminar2::rocm_native_metadata::metadataPlanesComplete(codebook, d_metas[p],
+                nativeQuantisedCodebookRequiresAux(codebook), nativeQuantisedCodebookRequiresEmins(codebook)))
         {
-            fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] projection %d codebook_id=%u requires mins/aux buffer (M=%d N=%d K=%d)\n",
-                    p, static_cast<unsigned>(codebook), M, Ns[p], K);
-            return false;
-        }
-        if (nativeQuantisedCodebookRequiresEmins(codebook) &&
-            (!d_block_emins || !d_block_emins[p]))
-        {
-            fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] projection %d codebook_id=%u requires emins buffer (M=%d N=%d K=%d)\n",
+            fprintf(stderr, "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] projection %d codebook_id=%u requires complete admitted metadata planes (M=%d N=%d K=%d)\n",
                     p, static_cast<unsigned>(codebook), M, Ns[p], K);
             return false;
         }
     }
 
     return rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
-        d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payloads, d_metas,
         d_biases, d_outputs, d_scale_A_blockwise, d_sum_A_blockwise,
         d_partials, Ns, codebook_ids, num_projections, M, K, device_id,
         stream, policy_kb, policy_target_waves, row_range);
@@ -2340,9 +2267,7 @@ static bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_polic
 bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2359,7 +2284,7 @@ bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy(
     const llaminar2::DeviceRowRange *row_range)
 {
     return rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy_impl(
-        d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payloads, d_metas,
         d_biases, d_outputs, d_scale_A_blockwise, d_sum_A_blockwise,
         d_partials, Ns, codebook_ids, num_projections, M, K, device_id,
         stream, policy_kb, policy_target_waves, row_range);
@@ -2368,9 +2293,7 @@ bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy(
 bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums(
     const int8_t* d_A_int8,
     const uint8_t* const* d_payloads,
-    const uint16_t* const* d_block_scales,
-    const uint16_t* const* d_block_mins,
-    const uint32_t* const* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes* d_metas,
     const float* const* d_biases,
     float* const* d_outputs,
     const float* d_scale_A_blockwise,
@@ -2384,7 +2307,7 @@ bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums(
     void* stream)
 {
     return rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy_impl(
-        d_A_int8, d_payloads, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payloads, d_metas,
         d_biases, d_outputs, d_scale_A_blockwise, d_sum_A_blockwise,
         d_partials, Ns, codebook_ids, num_projections, M, K, device_id,
         stream, -1, -1);

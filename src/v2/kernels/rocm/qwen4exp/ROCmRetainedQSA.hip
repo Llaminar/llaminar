@@ -29,6 +29,7 @@
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFNPrefixBody.hip.inc"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeEquivalentMath.h"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
 #include "kernels/rocm/moe/ROCmOriginalRouterPhase.hip.inc"
@@ -185,6 +186,7 @@ namespace
         unsigned n;
         unsigned k_partitions;
         unsigned cb;
+        unsigned metadata_layout;
         unsigned split_q_gate;
     };
 
@@ -210,11 +212,13 @@ namespace
         QSAQ8Block48 wo_act[kMaxOutBlocks];
     };
 
-    /** @brief Exact all-19-codebook K32 block dot contribution on ROCm (vectorized loads, AS3 act, 0 spills). */
+    /** @brief Exact all-codebook K32 block dot contribution on ROCm (vectorized loads, AS3 act, 0 spills). */
     template <std::uint8_t CB>
     __device__ __forceinline__ float qsaGeneralBlockContribution(
         const QsaGeneralLds &gen_lds,
-        std::size_t linear,
+        unsigned blk,
+        unsigned col,
+        unsigned n_cols,
         const QSAQ8Block48 __attribute__((opencl_local)) *act)
     {
         NativeEmbeddingIQTables single_iq{};
@@ -228,13 +232,14 @@ namespace
         using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<CB>;
         using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
         constexpr unsigned bytes = static_cast<unsigned>(Traits::payload_bytes);
+        const std::size_t linear = static_cast<std::size_t>(blk) * n_cols + col;
         const auto *a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(act->qs);
         constexpr std::int32_t ones = 0x01010101;
         const std::uint8_t *pay_src = full_hc_native::prefixWaveUniform(gen_lds.payload) + linear * bytes;
 
-        if constexpr (CB == 19u || CB == kNativeQuantisedExpandedInt8MinCodebook)
+        if constexpr (CB == 19u)
         {
-            std::int32_t dot = 0, sum_a = 0;
+            std::int32_t dot = 0;
             {
                 const int4 w0 = qsaNtWeightRead<int4>(pay_src);
                 const RawLdsInt4 a0 = a128[0];
@@ -242,13 +247,6 @@ namespace
                 dot = rocm_integer_contract::signedDot4(a0[1], w0.y, dot);
                 dot = rocm_integer_contract::signedDot4(a0[2], w0.z, dot);
                 dot = rocm_integer_contract::signedDot4(a0[3], w0.w, dot);
-                if constexpr (Traits::is_asymmetric)
-                {
-                    sum_a = rocm_integer_contract::signedDot4(a0[0], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a0[1], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a0[2], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a0[3], ones, sum_a);
-                }
             }
             {
                 const int4 w1 = qsaNtWeightRead<int4>(pay_src + 16u);
@@ -257,22 +255,11 @@ namespace
                 dot = rocm_integer_contract::signedDot4(a1[1], w1.y, dot);
                 dot = rocm_integer_contract::signedDot4(a1[2], w1.z, dot);
                 dot = rocm_integer_contract::signedDot4(a1[3], w1.w, dot);
-                if constexpr (Traits::is_asymmetric)
-                {
-                    sum_a = rocm_integer_contract::signedDot4(a1[0], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a1[1], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a1[2], ones, sum_a);
-                    sum_a = rocm_integer_contract::signedDot4(a1[3], ones, sum_a);
-                }
             }
             const std::uint16_t primary = qsaGlobalRead<std::uint16_t>(
                 full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.scales)) + linear);
-            const std::uint16_t secondary = Traits::requires_secondary_metadata
-                ? qsaGlobalRead<std::uint16_t>(
-                      full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.mins)) + linear)
-                : 0u;
             return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-                dot, 0, act->scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+                dot, 0, act->scale, primary, 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
         }
 
         std::int32_t w[8];
@@ -282,6 +269,14 @@ namespace
                   static_cast<std::uint16_t>(qsaGlobalRead<std::uint8_t>(pay_src + 4u)) |
                   (static_cast<std::uint16_t>(qsaGlobalRead<std::uint8_t>(pay_src + 5u)) << 8u))
             : 0u;
+        const auto load_meta = [&]() {
+            const auto meta_planes = rocm_native_metadata::planesFromLayout(
+                full_hc_native::prefixWaveUniform(gen_lds.scales),
+                full_hc_native::prefixWaveUniform(gen_lds.mins),
+                full_hc_native::prefixWaveUniform(gen_lds.emins),
+                static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gen_lds.metadata_layout)));
+            return rocm_native_metadata::blockMetadata<CB>(meta_planes, blk, col, n_cols);
+        };
         if constexpr (Traits::is_dual_scale)
         {
             std::int32_t dot_lo = 0, dot_hi = 0, sum_lo = 0, sum_hi = 0;
@@ -326,18 +321,9 @@ namespace
                     sum_hi = rocm_integer_contract::signedDot4(a1[3], ones, sum_hi);
                 }
             }
-            const std::uint16_t primary = qsaGlobalRead<std::uint16_t>(
-                full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.scales)) + linear);
-            const std::uint16_t secondary = Traits::requires_secondary_metadata
-                ? qsaGlobalRead<std::uint16_t>(
-                      full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.mins)) + linear)
-                : 0u;
-            const std::uint32_t emin = Traits::is_dual_scale_asym
-                ? qsaGlobalRead<std::uint32_t>(
-                      full_hc_native::prefixWaveUniform(static_cast<const std::uint32_t *>(gen_lds.emins)) + linear)
-                : 0u;
+            const auto meta = load_meta();
             return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-                dot_lo, dot_hi, act->scale, primary, secondary, emin,
+                dot_lo, dot_hi, act->scale, meta.primary, meta.secondary, meta.emin,
                 sum_lo + sum_hi, sum_lo, sum_hi, iq1m_qh, sg0, sg1, sg2, sg3);
         }
         else
@@ -371,14 +357,9 @@ namespace
                     sum_a = rocm_integer_contract::signedDot4(a1[3], ones, sum_a);
                 }
             }
-            const std::uint16_t primary = qsaGlobalRead<std::uint16_t>(
-                full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.scales)) + linear);
-            const std::uint16_t secondary = Traits::requires_secondary_metadata
-                ? qsaGlobalRead<std::uint16_t>(
-                      full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.mins)) + linear)
-                : 0u;
+            const auto meta = load_meta();
             return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-                dot, 0, act->scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+                dot, 0, act->scale, meta.primary, meta.secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
         }
     }
 
@@ -776,8 +757,7 @@ namespace
         const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(proj.k_partitions));
         const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
         const std::uint8_t *pay_base = proj.weights.payload;
-        const auto *sc_base = static_cast<const std::uint16_t *>(proj.weights.scales);
-        const auto *mn_base = static_cast<const std::uint16_t *>(proj.weights.mins);
+        const auto meta_planes = native_quantised_scale::metadataPlanes(proj.weights);
         const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
             (const unsigned char __attribute__((opencl_local)) *)activated);
         auto *terms_lds = (float __attribute__((opencl_local)) *)(
@@ -803,13 +783,15 @@ namespace
                 unsigned blk = 0u, lc = 0u;
                 col_div.divmod(t, blk, lc);
                 blk_out = blk;
-                const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
+                const unsigned col = cb + lc;
+                const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
                 const std::uint8_t *src = pay_base + elem * 24u;
                 ql01 = qsaGlobalRead<uint2>(src);
                 ql23 = qsaGlobalRead<uint2>(src + 8u);
                 qh01 = qsaGlobalRead<uint2>(src + 16u);
-                p = qsaGlobalRead<std::uint16_t>(sc_base + elem);
-                s = qsaGlobalRead<std::uint16_t>(mn_base + elem);
+                const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+                p = meta.primary;
+                s = meta.secondary;
             };
             if (tid < total_tasks)
             {
@@ -871,40 +853,24 @@ namespace
         if constexpr (CB == 8u)
         {
             const std::uint8_t *pay_base = full_hc_native::prefixWaveUniform(gen_lds.payload);
-            const auto *sc_base = full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.scales));
-            const auto *mn_base = full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t *>(gen_lds.mins));
-            const auto load_q6k = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01,
-                                      std::uint16_t &p, std::uint16_t &s, unsigned &blk_out)
+            const auto meta_planes = rocm_native_metadata::planesFromLayout(
+                full_hc_native::prefixWaveUniform(gen_lds.scales),
+                full_hc_native::prefixWaveUniform(gen_lds.mins),
+                nullptr,
+                static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gen_lds.metadata_layout)));
+#pragma unroll 1
+            for (unsigned t = tid; t < total_tasks; t += NT)
             {
                 unsigned blk = 0u, lc = 0u;
                 col_div.divmod(t, blk, lc);
-                blk_out = blk;
-                const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
+                const unsigned col = cb_col + lc;
+                const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
                 const std::uint8_t *src = pay_base + elem * 24u;
-                ql01 = qsaGlobalRead<uint2>(src);
-                ql23 = qsaGlobalRead<uint2>(src + 8u);
-                qh01 = qsaGlobalRead<uint2>(src + 16u);
-                p = qsaGlobalRead<std::uint16_t>(sc_base + elem);
-                s = qsaGlobalRead<std::uint16_t>(mn_base + elem);
-            };
-            if (tid < total_tasks)
-            {
-                uint2 ql01_0{}, ql23_0{}, qh01_0{}, ql01_1{}, ql23_1{}, qh01_1{};
-                std::uint16_t p0 = 0u, s0 = 0u, p1 = 0u, s1 = 0u;
-                unsigned blk0 = 0u, blk1 = 0u;
-                load_q6k(tid, ql01_0, ql23_0, qh01_0, p0, s0, blk0);
-#pragma unroll 1
-                for (unsigned t = tid; t < total_tasks; t += 2u * NT)
-                {
-                    const bool has1 = (t + NT < total_tasks);
-                    if (has1)
-                        load_q6k(t + NT, ql01_1, ql23_1, qh01_1, p1, s1, blk1);
-                    terms_lds[t] = qsaConsumeQ6KBlock(act_lds, blk0, ql01_0, ql23_0, qh01_0, p0, s0);
-                    if (t + 2u * NT < total_tasks)
-                        load_q6k(t + 2u * NT, ql01_0, ql23_0, qh01_0, p0, s0, blk0);
-                    if (has1)
-                        terms_lds[t + NT] = qsaConsumeQ6KBlock(act_lds, blk1, ql01_1, ql23_1, qh01_1, p1, s1);
-                }
+                const uint2 ql01 = qsaGlobalRead<uint2>(src);
+                const uint2 ql23 = qsaGlobalRead<uint2>(src + 8u);
+                const uint2 qh01 = qsaGlobalRead<uint2>(src + 16u);
+                const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+                terms_lds[t] = qsaConsumeQ6KBlock(act_lds, blk, ql01, ql23, qh01, meta.primary, meta.secondary);
             }
             return;
         }
@@ -913,8 +879,7 @@ namespace
         {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
-            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
-            terms_lds[t] = qsaGeneralBlockContribution<CB>(gen_lds, elem, act_lds + blk);
+            terms_lds[t] = qsaGeneralBlockContribution<CB>(gen_lds, blk, cb_col + lc, n_cols, act_lds + blk);
         }
     }
 
@@ -974,12 +939,12 @@ namespace
             case 16u: qsaGeneralFlatLoop<16u, NT>(gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
             case 17u: qsaGeneralFlatLoop<17u, NT>(gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
             case 19u: qsaGeneralFlatLoop<19u, NT>(gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
-            case kNativeQuantisedExpandedInt8MinCodebook:
-                qsaGeneralFlatLoop<kNativeQuantisedExpandedInt8MinCodebook, NT>(
-                    gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
-                break;
             case kNativeQuantisedIQ4XSSourceScaleCodebook:
                 qsaGeneralFlatLoop<kNativeQuantisedIQ4XSSourceScaleCodebook, NT>(
+                    gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
+                break;
+            case kNativeQuantisedMXFP4Codebook:
+                qsaGeneralFlatLoop<kNativeQuantisedMXFP4Codebook, NT>(
                     gen_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
                 break;
             case kNativeQuantisedQ2_0Codebook:
@@ -1592,6 +1557,7 @@ namespace
                     gen_lds.n = static_cast<unsigned>(p.weights.n);
                     gen_lds.k_partitions = static_cast<unsigned>(p.k_partitions);
                     gen_lds.cb = static_cast<unsigned>(p.weights.codebook_id);
+                    gen_lds.metadata_layout = static_cast<unsigned>(p.weights.metadata_layout);
                     gen_lds.split_q_gate = split_q ? 1u : 0u;
                 }
                 llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -1927,8 +1893,7 @@ namespace
             else if constexpr (kIsQ6K)
             {
                 const std::uint8_t *w_pay = inv.wo.weights.payload;
-                const auto *w_sc = static_cast<const std::uint16_t *>(inv.wo.weights.scales);
-                const auto *w_mn = static_cast<const std::uint16_t *>(inv.wo.weights.mins);
+                const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
                 const auto ld_q6 = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01, std::uint32_t &ps)
                 {
@@ -1936,14 +1901,14 @@ namespace
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
-                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
+                        const unsigned col = wo_c_begin + lc;
+                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
                         const std::uint8_t *src = w_pay + e * 24u;
                         ql01 = qsaGlobalRead<uint2>(src);
                         ql23 = qsaGlobalRead<uint2>(src + 8u);
                         qh01 = qsaGlobalRead<uint2>(src + 16u);
-                        const std::uint32_t p = qsaGlobalRead<std::uint16_t>(w_sc + e);
-                        const std::uint32_t s = qsaGlobalRead<std::uint16_t>(w_mn + e);
-                        ps = p | (s << 16);
+                        const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, wo_n);
+                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
                     }
                 };
                 ld_q6(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
@@ -2191,20 +2156,19 @@ namespace
                 if (wo_tasks > kQ6Bursts * kThreads)
                 {
                     const std::uint8_t *w_pay = inv.wo.weights.payload;
-                    const auto *w_sc = static_cast<const std::uint16_t *>(inv.wo.weights.scales);
-                    const auto *w_mn = static_cast<const std::uint16_t *>(inv.wo.weights.mins);
+                    const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
                     const auto ld_q6_tail = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01, std::uint32_t &ps)
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
-                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
+                        const unsigned col = wo_c_begin + lc;
+                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
                         const std::uint8_t *src = w_pay + e * 24u;
                         ql01 = qsaGlobalRead<uint2>(src);
                         ql23 = qsaGlobalRead<uint2>(src + 8u);
                         qh01 = qsaGlobalRead<uint2>(src + 16u);
-                        const std::uint32_t p = qsaGlobalRead<std::uint16_t>(w_sc + e);
-                        const std::uint32_t s = qsaGlobalRead<std::uint16_t>(w_mn + e);
-                        ps = p | (s << 16);
+                        const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, wo_n);
+                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
                     };
 #pragma unroll 1
                     for (unsigned t = tid + kQ6Bursts * kThreads; t < wo_tasks; t += kThreads)
@@ -2244,6 +2208,7 @@ namespace
                 gen_lds.n = wo_n;
                 gen_lds.k_partitions = static_cast<unsigned>(inv.wo.k_partitions);
                 gen_lds.cb = static_cast<unsigned>(inv.wo.weights.codebook_id);
+                gen_lds.metadata_layout = static_cast<unsigned>(inv.wo.weights.metadata_layout);
                 gen_lds.split_q_gate = 0u;
             }
             llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -2262,8 +2227,8 @@ namespace
         {
         case 0u: case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u:
         case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 19u:
-        case kNativeQuantisedExpandedInt8MinCodebook:
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case kNativeQuantisedMXFP4Codebook:
         case kNativeQuantisedQ2_0Codebook:
             return true;
         default:

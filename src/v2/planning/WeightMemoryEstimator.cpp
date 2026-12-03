@@ -7,6 +7,7 @@
  * not a second live allocation ledger. Tied lookup and LM-head representations
  * remain distinct physical consumers of one logical source tensor.
  */
+#include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -18,6 +19,7 @@
 #include "memory/CPUStorageRoot.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "kernels/common/NativeEmbeddingLayout.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
 #include "utils/DebugEnv.h"
 #include "tensors/BlockStructures.h"
@@ -83,6 +85,7 @@ namespace llaminar2
             {"IQ3_S", sizeof(IQ3_SBlock), IQ3_SBlock::BLOCK_SIZE},
             {"IQ1_S", sizeof(IQ1_SBlock), IQ1_SBlock::BLOCK_SIZE},
             {"IQ1_M", sizeof(IQ1_MBlock), IQ1_MBlock::BLOCK_SIZE},
+            {"MXFP4", sizeof(MXFP4Block), MXFP4Block::BLOCK_SIZE},
             {"Q2_0", sizeof(Q2_0Block), Q2_0Block::BLOCK_SIZE},
         };
 
@@ -157,13 +160,31 @@ namespace llaminar2
                        : bytes;
         }
 
+        /**
+         * @param coded Whether the prepared matrix stores superblock-coded
+         *        metadata (gpuPreparedSuperblockCoded for its device/layout).
+         * @param complete_columns Whether the matrix spans the source's full K;
+         *        a column shard's superblock phase is unknown here, so its
+         *        superblock plane is priced at the worst phase (conservative).
+         */
         size_t exactGpuPackedMatrixBytes(
             size_t rows,
             size_t columns,
-            const NativeQuantisedFormatInfo &format)
+            const NativeQuantisedFormatInfo &format,
+            bool coded = false,
+            bool complete_columns = true)
         {
-            const NativeQuantisedPackedRegionSizes regions =
+            NativeQuantisedPackedRegionSizes regions =
                 nativeQuantisedPackedRegionSizes(rows, columns, format);
+            if (coded)
+            {
+                const auto planes = NativeQuantisedMetadataPlaneBytes::coded(
+                    canonicalDeviceVnniCodebookId(format), rows, static_cast<uint32_t>(columns / 32),
+                    complete_columns ? 0u : 7u);
+                regions.scales_bytes = planes.scales;
+                regions.mins_bytes = planes.secondary;
+                regions.emins_bytes = 0;
+            }
 
             /*
              * WeightVRAMPool starts every independently-addressable region at
@@ -350,10 +371,10 @@ namespace llaminar2
         if (const auto *format =
                 native_quantised_formats::forQuantType(quant_type))
         {
-            const size_t metadata_bytes =
-                sizeof(uint16_t) +
-                (canonicalDeviceVnniFormat(*format).is_asymmetric ? sizeof(uint16_t) : 0) +
-                (format->has_emins ? sizeof(uint32_t) : 0);
+            const auto physical = canonicalDeviceVnniFormat(*format);
+            const auto planes = NativeQuantisedMetadataPlaneBytes::of(
+                1u, physical.codebook_id, physical.is_asymmetric, format->has_emins);
+            const size_t metadata_bytes = planes.scales + planes.secondary + planes.emins;
             return static_cast<float>(
                        static_cast<size_t>(format->payload_bytes) +
                        metadata_bytes) /
@@ -644,7 +665,17 @@ namespace llaminar2
                         const size_t rows = matrix
                             ? matrix->rows * matrix->instances : selected_elements / t.K;
                         const size_t columns = matrix ? matrix->columns : t.K;
-                        device_size = exactGpuPackedMatrixBytes(rows, columns, *format);
+                        // Immutable source-native weights on a codable device
+                        // store superblock-coded metadata (same predicate as the pool).
+                        const bool coded = gpuPreparedSuperblockCoded(
+                            *format, GPUPreparedWeightPoolLayout::SourceNative, device);
+                        // The shard geometry carries no source column origin:
+                        // unequal TP assignments are only 32-aligned, so a
+                        // superblock-wide slice may still start mid-superblock.
+                        // Any column subset is therefore priced at the worst
+                        // superblock phase (at most one extra word per row).
+                        device_size = exactGpuPackedMatrixBytes(rows, columns, *format, coded,
+                                                                columns == static_cast<size_t>(t.K));
                     }
                     else
                     {

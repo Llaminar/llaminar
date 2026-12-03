@@ -8,6 +8,7 @@
 #include "../../execution/moe/DeviceMoECommittedMaintenanceScope.h"
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "execution/moe/MoELocalTPMaintenanceDomain.h"
+#include "execution/moe/DeviceMoEArrivalForwardDeclaration.h"
 #include "Qwen35MoEGraph.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #ifdef HAVE_CUDA
@@ -2081,8 +2082,10 @@ namespace llaminar2
                 spec.is_asymmetric = has_mins != 0;
                 spec.has_emins = has_emins != 0;
                 spec.codebook_id = descriptor.codebook_id;
+                spec.scale_plane = nativeQuantisedScalePlaneWidth(descriptor.codebook_id);
                 spec.format =
                     ExpertWeightFormat::nativeQuantised(source_identity);
+                spec.gpu_superblock_phase = nativeQuantisedLayoutPhase(descriptor.metadata_layout);
                 return spec;
             };
 

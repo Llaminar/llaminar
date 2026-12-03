@@ -14,6 +14,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedWeightView.h"
 #include "tensors/IQQuantTables.h"
+#include "tensors/MXFP4Format.h"
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -44,11 +45,15 @@ public:
     {
         if (n <= 0 || k <= 0)
             throw std::invalid_argument("Native CPU byte fixture requires positive geometry");
-        const std::uint64_t units = ((std::uint64_t(n) + 63) / 64) * ((std::uint64_t(k) + 31) / 32);
-        const auto stride = cpu::native_quantised::preparedInterleavedBlockStride(descriptor.encoding, descriptor.is_asymmetric);
-        if (units > max_bytes / stride)
+        const std::size_t chunks = (std::size_t(n) + 63) / 64;
+        const std::size_t blocks = (std::size_t(k) + 31) / 32;
+        const auto geometry = cpu::native_quantised::preparedBlockGeometry(
+            descriptor.encoding, descriptor.is_asymmetric, descriptor.source.codebook_id, blocks);
+        const auto row_bytes = geometry.rowBytes();
+        if (row_bytes == 0 || chunks > max_bytes / row_bytes ||
+            chunks > (storage_.max_size() - 127) / row_bytes)
             throw std::overflow_error("Native CPU byte fixture exceeds its declared byte bound");
-        const auto extent = static_cast<std::size_t>(units) * stride;
+        const auto extent = geometry.matrixBytes(chunks);
         storage_.resize(extent + 127);
         const auto offset = (64 - reinterpret_cast<std::uintptr_t>(storage_.data()) % 64) % 64;
         bytes = std::span(storage_).subspan(offset, extent);
@@ -78,78 +83,50 @@ public:
             for (int block = 0; block < layout.blocks_per_row; ++block)
             {
                 const int local = column % 64;
-                const auto unit = (std::size_t(column / 64) * layout.blocks_per_row + block) *
-                    layout.interleaved_block_stride;
+                const int chunk = column / 64;
+                using namespace cpu::native_quantised;
+                const auto unit = layout.geometry().blockOffset(chunk, block);
                 const std::uint32_t seed = 0x9e3779b9u * (column + 1u) ^ 0x85ebca6bu * (block + 3u);
-                if (layout.usesCompactFiveBit())
+                const int words = layout.usesCompactMultiScale() ? preparedCompactPayloadWords(layout.codebook_id) : layout.payload_bytes / 4;
+                const int tail = layout.usesCompactMultiScale() ? preparedCompactPayloadTailBytes(layout.codebook_id) : 0;
+                const bool q5k = layout.usesCompactMultiScale() && layout.codebook_id == 7;
+                const int payload_bytes = layout.usesCompactMultiScale() ? preparedCompactPayloadBytes(layout.codebook_id) : layout.payload_bytes;
+                for (int byte = 0; byte < (q5k ? 16 : payload_bytes); ++byte)
                 {
-                    for (int byte = 0; byte < 16; ++byte)
-                    {
-                        const auto offset = unit + (byte / 4) * 256 + local * 4 + byte % 4;
-                        bytes[offset] = static_cast<std::uint8_t>((seed >> ((byte % 4) * 8)) + byte * 29u);
-                    }
-                    const int z = local / 16;
-                    const unsigned shift = static_cast<unsigned>(local % 16) * 4u;
-                    for (unsigned g = 0; g < 8u; ++g)
-                    {
-                        std::uint64_t mask = 0;
-                        const auto offset = unit + 1024u + g * 32u + z * 8u;
-                        std::memcpy(&mask, bytes.data() + offset, sizeof(mask));
-                        mask |= static_cast<std::uint64_t>((seed >> (g * 4u)) & 0xFu) << shift;
-                        std::memcpy(bytes.data() + offset, &mask, sizeof(mask));
-                    }
+                    const auto offset = unit + (byte < 4 * words ? (byte / 4) * 256 + local * 4 + byte % 4
+                        : words * 256 + local * tail + byte - 4 * words);
+                    bytes[offset] = static_cast<std::uint8_t>((seed >> ((byte % 4) * 8)) + byte * 29u);
                 }
-                else
+                if (q5k)
                 {
-                    for (int byte = 0; byte < layout.payload_bytes; ++byte)
-                    {
-                        const auto offset = unit + (byte / 4) * 256 + local * 4 + byte % 4;
-                        bytes[offset] = static_cast<std::uint8_t>((seed >> ((byte % 4) * 8)) + byte * 29u);
-                    }
+                    const std::uint8_t qh[]{static_cast<std::uint8_t>(seed), static_cast<std::uint8_t>(seed >> 8),
+                        static_cast<std::uint8_t>(seed >> 16), static_cast<std::uint8_t>(seed >> 24)};
+                    coded_metadata::storeQ5HighBits(bytes.data() + unit + 1024, local, qh);
                 }
-                if (layout.usesInlineCompensation())
+                if (layout.superblockCoded())
                 {
-                    int sum = 0;
-                    for (int byte = 0; byte < layout.payload_bytes; ++byte)
+                    const auto codebook = superblockMetadataCodebook(layout.encoding, layout.codebook_id);
+                    if (native_quantised_superblock::superblockCodePlaneBits(codebook))
+                        coded_metadata::storeCode(bytes.data() + unit + preparedCodedPlaneOffset(layout.encoding, layout.data_stride),
+                            codebook, local, seed);
+                    if (block % 8 == 0)
                     {
-                        const auto value = bytes[unit + (byte / 4) * 256 + local * 4 + byte % 4];
-                        if (layout.usesExpandedInt8())
-                            sum += value < 128 ? value : int(value) - 256;
-                        else if (layout.codebook_id == 4)
-                            sum += kvalues_iq4nl_i8[value & 15] + kvalues_iq4nl_i8[value >> 4];
-                        else if (layout.codebook_id == 11)
-                            sum += cpu::native_quantised::kIQ3SDecodeLUT[value & 15] + cpu::native_quantised::kIQ3SDecodeLUT[value >> 4];
-                        else if (layout.codebook_id == 12)
-                            sum += cpu::native_quantised::kIQ3XXSDecodeLUT[value & 15] + cpu::native_quantised::kIQ3XXSDecodeLUT[value >> 4];
-                        else if (layout.codebook_id == 15)
-                            sum += cpu::native_quantised::kIQ2XXSDecodeLUT[value & 15] + cpu::native_quantised::kIQ2XXSDecodeLUT[value >> 4];
-                        else if (layout.codebook_id == 16)
-                            sum += cpu::native_quantised::kIQ1SDecodeLUT[value & 15] + cpu::native_quantised::kIQ1SDecodeLUT[value >> 4];
-                        else
-                            sum += (value & 15) + (value >> 4) - (layout.codebook_id == 0 ? 16 : 0);
+                        const std::uint32_t d = 0x2401u + (seed & 0x1fffu);
+                        const std::uint32_t word = d | (native_quantised_superblock::superblockHasDmin(codebook) ? d << 16 : 0u);
+                        coded_metadata::storeSuperblockWord(bytes.data() + layout.geometry().headerOffset(chunk, block),
+                            codebook, local, word);
                     }
-                    const auto compensation = static_cast<std::int16_t>(sum);
-                    std::memcpy(bytes.data() + unit + layout.data_stride + local * 2,
-                        &compensation, sizeof(compensation));
+                    continue;
                 }
-                const auto primary = unit + layout.data_stride + (layout.usesInlineCompensation() ? 128 : 0) + local * 2;
+                const auto primary = unit + layout.data_stride + local * 2;
+                if (layout.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
+                {
+                    bytes[unit + layout.data_stride + local] = seed % 29u == 7u ? 0u : 2u + (seed >> 8) % 199u;
+                    continue;
+                }
                 writeWord(primary, static_cast<std::uint16_t>(0x2401u + (seed & 0x1fffu)));
-                if (layout.is_asymmetric || layout.usesNibbleLUTSourceScale() ||
-                    layout.usesQ6KNativeDualScale() || layout.usesCompactMultiScale())
-                {
-                    const std::uint16_t secondary = layout.usesQ6KNativeDualScale() ? static_cast<std::uint16_t>(seed)
-                        : layout.usesNibbleLUTSourceScale() && layout.codebook_id == 11 ? static_cast<std::uint16_t>(seed & 15u)
-                        : layout.usesNibbleLUTSourceScale() ? static_cast<std::uint16_t>(seed & 63u)
-                        : layout.usesCompactMultiScale() && layout.codebook_id == 13 ? static_cast<std::uint16_t>(seed & 255u)
-                        : static_cast<std::uint16_t>(0xa301u + (seed & 0x0fffu));
-                    writeWord(primary + 128, secondary);
-                }
-                if (layout.usesCompactMultiScale())
-                {
-                    const std::uint32_t minima = 0x94019c03u + (seed & 0x003f003fu);
-                    std::memcpy(bytes.data() + unit + layout.data_stride + 256 + local * 4,
-                        &minima, sizeof(minima));
-                }
+                if (layout.is_asymmetric)
+                    writeWord(primary + 128, static_cast<std::uint16_t>(0xa301u + (seed & 0x0fffu)));
             }
     }
 

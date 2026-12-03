@@ -1063,7 +1063,13 @@ namespace llaminar2
 #if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
         return false;
 #else
-        if (!params_.device_id.is_gpu())
+        // A GPU identity whose backend family is not compiled into this build
+        // has no executable route to capture. Reject it before the route
+        // branches: the plain seq_len==1 branch below only checks scratch, so
+        // an uncompiled backend would otherwise be advertised as capturable
+        // while the capture preflight correctly reports it unsupported.
+        if (!params_.device_id.is_gpu() ||
+            !supportsGroupedPrefillExecutionBackend(params_.device_id))
             return false;
 
         /*
@@ -1346,7 +1352,9 @@ namespace llaminar2
                     params_.d_model,
                     params_.intermediate,
                     /*num_experts=*/1,
-                    /*top_k=*/1));
+                    /*top_k=*/1,
+                    // The routing stage alone owns the router gate cache.
+                    MoEWorkspaceBuffers::CUDARouterGateCache::None));
             }
             else if (params_.device_id.is_rocm())
             {

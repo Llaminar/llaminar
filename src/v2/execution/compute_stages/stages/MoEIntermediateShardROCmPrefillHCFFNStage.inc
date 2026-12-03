@@ -50,7 +50,7 @@ namespace
             qdesc.valid() && qdesc.n == n && qdesc.k == k)
         {
             const int cb = qdesc.codebook_id;
-            if (cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24)
+            if (cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 24 || cb == 25 || cb == 26)
             {
                 out.encoding = prefill_hc_ffn::WeightEncoding::NativeQuantised;
                 out.quantised = qdesc;

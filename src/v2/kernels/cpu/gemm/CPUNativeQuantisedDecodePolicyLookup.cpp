@@ -6,6 +6,7 @@
  * compiles once in parallel with the verifier-row policy lookup TU.
  */
 #include "kernels/cpu/gemm/CPUNativeQuantisedPolicyLookup.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -30,7 +31,7 @@ bool selectCPUNativeQuantisedDecodeGeneratedPolicy(
             static_cast<gen::CPUNativeQuantisedDecodeRuntimeISA>(runtime_isa),
             threads, codebook, n, k, serial_kpart, k_tiles, raw))
     {
-        if (codebook != 25u ||
+        if (codebook != llaminar2::kNativeQuantisedQ2_0Codebook ||
             !gen::selectCPUNativeQuantisedDecodeGeneratedPolicy(
                 static_cast<gen::CPUNativeQuantisedDecodeBuildISA>(build_isa),
                 static_cast<gen::CPUNativeQuantisedDecodeRuntimeISA>(runtime_isa),

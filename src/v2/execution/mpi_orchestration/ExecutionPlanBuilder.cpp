@@ -220,7 +220,8 @@ namespace llaminar2
             // VocabularySharded LM_HEAD + NativeVocabularyAllGather on both ordinary and MTP decode.
             if (ordinary_qfn && distinct_local_gpu_domain &&
                 profile == MTPDepthDefaultsProfile::ROCmMI50 &&
-                (ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow ||
+                ((!mtp.enabled && !retainsMTPGraphCapacity(mtp) &&
+                  ordinary_domain == OrdinaryHeadDomain::EqualLocalFullModelSingleRow) ||
                  (mtp.enabled && mtp.max_request_batch == 1)))
                 return MTPTerminalHeadPolicy::VocabularySharded;
             if (measured_model && mtp.enabled && mtp.max_request_batch == 1 &&

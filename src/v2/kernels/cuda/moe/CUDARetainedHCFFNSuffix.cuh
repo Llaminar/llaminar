@@ -58,12 +58,12 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
             case 16: native_quantised_gate_up_fixed_partition<16, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
             case 17: native_quantised_gate_up_fixed_partition<17, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
             case 19: native_quantised_gate_up_fixed_partition<19, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedExpandedInt8MinCodebook, 0, Packets, order>(
-                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
-                return;
             case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
                 native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook, 0, Packets, order>(
+                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
+                return;
+            case llaminar2::kNativeQuantisedMXFP4Codebook:
+                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedMXFP4Codebook, 0, Packets, order>(
                     gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
                 return;
             case llaminar2::kNativeQuantisedQ2_0Codebook:
@@ -108,18 +108,13 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
     template<uint8_t GateCodebook>
     __global__ __launch_bounds__(
         llaminar2::cuda::moe::retained_suffix_gate_up_threads,
-        GateCodebook == kRetainedSuffixDynamicCodebook ? 2 : 3)
+        (GateCodebook == kRetainedSuffixDynamicCodebook || GateCodebook == 12u) ? 2 : 3)
     void retainedQFNM1SuffixGateUp(const __grid_constant__ RetainedM1HCFFN args)
     {
         using namespace llaminar2::cuda::moe;
         constexpr bool kDynamic = (GateCodebook == kRetainedSuffixDynamicCodebook);
         constexpr auto SharedCodebook = native_formats::Q8_0.codebook_id;
-        constexpr auto Promoted = llaminar2::kNativeQuantisedExpandedInt8MinCodebook;
         constexpr auto IQ4XS = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
-        constexpr bool can_promote_expanded =
-            !kDynamic &&
-            (GateCodebook == native_formats::Q4_1.codebook_id ||
-             GateCodebook == native_formats::Q5_1.codebook_id);
         constexpr bool is_iq4_family =
             !kDynamic &&
             (GateCodebook == native_formats::IQ4_NL.codebook_id ||
@@ -199,19 +194,6 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                         static_cast<int>(column), k_packet, g1, u1);
                 }
             }
-            else if constexpr (can_promote_expanded)
-            {
-                const auto& g_desc = args.selected[expert_idx].gate;
-                const auto& u_desc = args.selected[expert_idx].up;
-                if (g_desc.codebook_id == Promoted)
-                    native_quantised_gate_up_fixed_partition<Promoted, 0, 1, order>(
-                        g_desc, u_desc, args.hidden_codes, args.hidden_scales,
-                        static_cast<int>(column), k_packet, g1, u1);
-                else
-                    native_quantised_gate_up_fixed_partition<GateCodebook, 0, 1, order>(
-                        g_desc, u_desc, args.hidden_codes, args.hidden_scales,
-                        static_cast<int>(column), k_packet, g1, u1);
-            }
             else
             {
                 native_quantised_gate_up_fixed_partition<GateCodebook, 0, 1, order>(
@@ -286,12 +268,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
         using namespace llaminar2::cuda::moe;
         constexpr bool kDynamic = (DownCodebook == kRetainedSuffixDynamicCodebook);
         constexpr auto SharedCodebook = native_formats::Q8_0.codebook_id;
-        constexpr auto Promoted = llaminar2::kNativeQuantisedExpandedInt8MinCodebook;
         constexpr auto IQ4XS = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
-        constexpr bool can_promote_expanded =
-            !kDynamic &&
-            (DownCodebook == native_formats::Q4_1.codebook_id ||
-             DownCodebook == native_formats::Q5_1.codebook_id);
         constexpr bool is_iq4_family =
             !kDynamic &&
             (DownCodebook == native_formats::IQ4_NL.codebook_id ||
@@ -365,31 +342,6 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                                   down_desc, column, codes, scales, hidden, b_start, b_end)
                             : native_quantised_dot_admitted_range<OtherIQ4, NativeMoEDotOrder::PartitionPartial, 0, 1>(
                                   down_desc, column, codes, scales, hidden, b_start, b_end);
-                    }
-                }
-                else if constexpr (can_promote_expanded)
-                {
-                    if (down_desc.codebook_id == Promoted)
-                    {
-                        for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
-                        {
-                            const int b_start = p * blocks_per_part;
-                            const int b_end = min(blocks, b_start + blocks_per_part);
-                            block_vals[p][half_lane] = native_quantised_dot_admitted_range<Promoted,
-                                NativeMoEDotOrder::DecodeK32, 0, 1>(down_desc, column,
-                                codes, scales, hidden, b_start, b_end);
-                        }
-                    }
-                    else
-                    {
-                        for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
-                        {
-                            const int b_start = p * blocks_per_part;
-                            const int b_end = min(blocks, b_start + blocks_per_part);
-                            block_vals[p][half_lane] = native_quantised_dot_admitted_range<DownCodebook,
-                                NativeMoEDotOrder::DecodeK32, 0, 1>(down_desc, column,
-                                codes, scales, hidden, b_start, b_end);
-                        }
                     }
                 }
                 else

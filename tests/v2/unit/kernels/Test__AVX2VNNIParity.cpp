@@ -1296,6 +1296,7 @@ CHUNK_PARITY_TEST(IQ4_NL, createIQ4_NLRandom, 64, 512)
 // Additional nibble-LUT formats
 CHUNK_PARITY_TEST(Q4_1, createQ4_1Random, 64, 256)
 CHUNK_PARITY_TEST(IQ4_XS, createIQ4_XSRandom, 64, 256)
+CHUNK_PARITY_TEST(MXFP4, createMXFP4Random, 64, 256)
 
 // INT8 pre-decoded formats (per-block)
 CHUNK_PARITY_TEST(Q5_0, createQ5_0Random, 64, 256)
@@ -1365,6 +1366,8 @@ FULL_GEMV_PARITY_TEST(Q5_0, createQ5_0Random, 4096, 896, 50)
 FULL_GEMV_PARITY_TEST(Q4_0, createQ4_0Random, 100, 256, 51)
 FULL_GEMV_PARITY_TEST(Q4_0, createQ4_0Random, 200, 512, 52)
 FULL_GEMV_PARITY_TEST(IQ4_NL, createIQ4_NLRandom, 200, 512, 53)
+FULL_GEMV_PARITY_TEST(MXFP4, createMXFP4Random, 512, 512, 54)
+FULL_GEMV_PARITY_TEST(MXFP4, createMXFP4Random, 200, 512, 55)
 
 // Additional nibble-LUT formats
 FULL_GEMV_PARITY_TEST(Q4_1, createQ4_1Random, 512, 512, 80)
@@ -1464,6 +1467,8 @@ FULL_GEMM_PARITY_TEST(IQ4_NL, createIQ4_NLRandom, 16, 4096, 896, 71)
 // Non-64-aligned N
 FULL_GEMM_PARITY_TEST(Q4_0, createQ4_0Random, 4, 200, 256, 72)
 FULL_GEMM_PARITY_TEST(IQ4_NL, createIQ4_NLRandom, 4, 200, 256, 73)
+FULL_GEMM_PARITY_TEST(MXFP4, createMXFP4Random, 3, 512, 512, 74)
+FULL_GEMM_PARITY_TEST(MXFP4, createMXFP4Random, 4, 200, 256, 75)
 
 // M=1 via GEMM path (should match GEMV)
 FULL_GEMM_PARITY_TEST(Q4_0, createQ4_0Random, 1, 512, 512, 74)
@@ -1524,8 +1529,6 @@ TEST_F(AVX2VNNIParity, Q6KNativeDualScaleEncodingIsByteExactForAllRuntimeRows)
 {
     constexpr int N = 256;
     constexpr int K = 512;
-    constexpr int native_data_stride = 1536;
-    constexpr int native_block_stride = 1792;
     constexpr std::array<int, 17> runtime_rows = {
         2, 3, 4, 5, 6, 7, 8, 9,
         10, 11, 12, 13, 14, 15, 16, 17, 31};
@@ -1539,16 +1542,16 @@ TEST_F(AVX2VNNIParity, Q6KNativeDualScaleEncodingIsByteExactForAllRuntimeRows)
 
     ASSERT_TRUE(packed.usesQ6KNativeDualScale());
     EXPECT_FALSE(packed.usesNibbleLUT());
-    EXPECT_FALSE(packed.usesExpandedInt8());
-    EXPECT_FALSE(packed.usesInlineCompensation());
-    EXPECT_EQ(packed.data_stride, native_data_stride);
-    EXPECT_EQ(packed.interleaved_block_stride, native_block_stride);
+    EXPECT_FALSE(packed.usesSignedInt8SingleScale());
+    ASSERT_TRUE(packed.superblockCoded());
+    const auto geometry = packed.readView().geometry();
+    EXPECT_EQ(packed.data_stride, 64u * native_quantised_formats::Q6_K.payload_bytes);
+    EXPECT_EQ(packed.interleaved_block_stride, geometry.block_stride);
     EXPECT_TRUE(packed.payload.empty());
     EXPECT_TRUE(packed.int8_flat.empty());
-    EXPECT_EQ(
-        packed.native_interleaved.size(),
-        static_cast<size_t>(packed.N_padded / 64) *
-            static_cast<size_t>(packed.blocks_per_row) * native_block_stride);
+    EXPECT_EQ(packed.native_interleaved.size(), packed.preparedBytes());
+    EXPECT_EQ(packed.preparedBytes(), geometry.matrixBytes(packed.N_padded / 64));
+    EXPECT_EQ(packed.preparedBytes(), static_cast<size_t>(N) * (K / Q6_KBlock::BLOCK_SIZE) * sizeof(Q6_KBlock));
 
     std::vector<Q8_1Block> activations(
         static_cast<size_t>(maximum_rows) * packed.blocks_per_row);

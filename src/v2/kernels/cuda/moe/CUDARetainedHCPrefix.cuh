@@ -135,11 +135,12 @@ namespace llaminar2::cuda::moe
         return device_native_quantised_contract::singleScaleBlock(lo + hi, weight_scale, activation_scale);
     }
 
-    /** @brief Exact all-18-codebook K32 block dot contribution for one CUDA NativeQuantised matrix. */
+    /** @brief Exact all-23-codebook K32 block dot contribution for one CUDA NativeQuantised matrix. */
     template<uint8_t CodebookId>
     __device__ __forceinline__ float retainedNativeQuantisedBlockContribution(
         const DeviceNativeQuantisedMatrixDesc& desc,
-        unsigned linear,
+        unsigned block_idx,
+        unsigned column,
         const int8_t* codes,
         float act_scale)
     {
@@ -147,14 +148,16 @@ namespace llaminar2::cuda::moe
         const auto* a4 = reinterpret_cast<const int4*>(codes);
         const int4 lo = a4[0], hi = a4[1];
         const int32_t a[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-        const uint8_t* payload = desc.payload + static_cast<std::size_t>(linear) * Traits::payload_bytes;
+        const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
+        const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(
+            meta, block_idx, column, static_cast<unsigned>(desc.n));
+        const uint8_t* payload = desc.payload + addr.linear * Traits::payload_bytes;
         int32_t w[8];
         ::llaminar2::cuda_native_quantised::decode_groups_vec<CodebookId>(payload, w);
-        const uint16_t primary = static_cast<const uint16_t*>(desc.scales)[linear];
-        const uint16_t secondary = Traits::requires_secondary_metadata
-            ? static_cast<const uint16_t*>(desc.mins)[linear] : 0u;
-        const uint32_t emin = Traits::is_dual_scale_asym
-            ? static_cast<const uint32_t*>(desc.emins)[linear] : 0u;
+        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, addr);
+        const uint16_t primary = words.primary;
+        const uint16_t secondary = Traits::requires_secondary_metadata ? words.secondary : 0u;
+        const uint32_t emin = Traits::is_dual_scale_asym ? words.emin : 0u;
 
         if constexpr (Traits::is_dual_scale)
         {
@@ -196,47 +199,48 @@ namespace llaminar2::cuda::moe
         }
     }
 
-    /** @brief Runtime-dispatched all-18-codebook K32 block dot contribution. */
+    /** @brief Runtime-dispatched all-23-codebook K32 block dot contribution. */
     static __device__ __forceinline__ float retainedNativeQuantisedBlockDynamic(
         const DeviceNativeQuantisedMatrixDesc& desc,
-        unsigned linear,
+        unsigned block_idx,
+        unsigned column,
         const int8_t* codes,
         float act_scale)
     {
         switch (desc.codebook_id)
         {
-        case 0:  return retainedNativeQuantisedBlockContribution<0>(desc, linear, codes, act_scale);
-        case 4:  return retainedNativeQuantisedBlockContribution<4>(desc, linear, codes, act_scale);
-        case 5:  return retainedNativeQuantisedBlockContribution<5>(desc, linear, codes, act_scale);
-        case 6:  return retainedNativeQuantisedBlockContribution<6>(desc, linear, codes, act_scale);
-        case 7:  return retainedNativeQuantisedBlockContribution<7>(desc, linear, codes, act_scale);
-        case 8:  return retainedNativeQuantisedBlockContribution<8>(desc, linear, codes, act_scale);
-        case 9:  return retainedNativeQuantisedBlockContribution<9>(desc, linear, codes, act_scale);
-        case 10: return retainedNativeQuantisedBlockContribution<10>(desc, linear, codes, act_scale);
-        case 11: return retainedNativeQuantisedBlockContribution<11>(desc, linear, codes, act_scale);
-        case 12: return retainedNativeQuantisedBlockContribution<12>(desc, linear, codes, act_scale);
-        case 13: return retainedNativeQuantisedBlockContribution<13>(desc, linear, codes, act_scale);
-        case 14: return retainedNativeQuantisedBlockContribution<14>(desc, linear, codes, act_scale);
-        case 15: return retainedNativeQuantisedBlockContribution<15>(desc, linear, codes, act_scale);
-        case 16: return retainedNativeQuantisedBlockContribution<16>(desc, linear, codes, act_scale);
-        case 17: return retainedNativeQuantisedBlockContribution<17>(desc, linear, codes, act_scale);
-        case 19: return retainedNativeQuantisedBlockContribution<19>(desc, linear, codes, act_scale);
-        case ::llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedExpandedInt8MinCodebook>(
-                desc, linear, codes, act_scale);
+        case 0:  return retainedNativeQuantisedBlockContribution<0>(desc, block_idx, column, codes, act_scale);
+        case 4:  return retainedNativeQuantisedBlockContribution<4>(desc, block_idx, column, codes, act_scale);
+        case 5:  return retainedNativeQuantisedBlockContribution<5>(desc, block_idx, column, codes, act_scale);
+        case 6:  return retainedNativeQuantisedBlockContribution<6>(desc, block_idx, column, codes, act_scale);
+        case 7:  return retainedNativeQuantisedBlockContribution<7>(desc, block_idx, column, codes, act_scale);
+        case 8:  return retainedNativeQuantisedBlockContribution<8>(desc, block_idx, column, codes, act_scale);
+        case 9:  return retainedNativeQuantisedBlockContribution<9>(desc, block_idx, column, codes, act_scale);
+        case 10: return retainedNativeQuantisedBlockContribution<10>(desc, block_idx, column, codes, act_scale);
+        case 11: return retainedNativeQuantisedBlockContribution<11>(desc, block_idx, column, codes, act_scale);
+        case 12: return retainedNativeQuantisedBlockContribution<12>(desc, block_idx, column, codes, act_scale);
+        case 13: return retainedNativeQuantisedBlockContribution<13>(desc, block_idx, column, codes, act_scale);
+        case 14: return retainedNativeQuantisedBlockContribution<14>(desc, block_idx, column, codes, act_scale);
+        case 15: return retainedNativeQuantisedBlockContribution<15>(desc, block_idx, column, codes, act_scale);
+        case 16: return retainedNativeQuantisedBlockContribution<16>(desc, block_idx, column, codes, act_scale);
+        case 17: return retainedNativeQuantisedBlockContribution<17>(desc, block_idx, column, codes, act_scale);
+        case 19: return retainedNativeQuantisedBlockContribution<19>(desc, block_idx, column, codes, act_scale);
         case ::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
             return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
-                desc, linear, codes, act_scale);
+                desc, block_idx, column, codes, act_scale);
+        case ::llaminar2::kNativeQuantisedMXFP4Codebook:
+            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedMXFP4Codebook>(
+                desc, block_idx, column, codes, act_scale);
         case ::llaminar2::kNativeQuantisedQ2_0Codebook:
             return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedQ2_0Codebook>(
-                desc, linear, codes, act_scale);
+                desc, block_idx, column, codes, act_scale);
         default:
             __trap();
             return 0.0f;
         }
     }
 
-    /** @brief General all-18-codebook HC Down partition fold. */
+    /** @brief General all-23-codebook HC Down partition fold. */
     __device__ __forceinline__ float retainedHCDownPartialGeneral(
         const RetainedHCPrefix& prefix, int column, int partition)
     {
@@ -248,15 +252,15 @@ namespace llaminar2::cuda::moe
 #pragma unroll 1
         for (int group = first; group < last; ++group)
         {
-            const unsigned linear = static_cast<unsigned>(group * down.n + column);
             const float value = retainedNativeQuantisedBlockDynamic(
-                down, linear, prefix.norm_codes + group * 32, prefix.norm_scales[group]);
+                down, static_cast<unsigned>(group), static_cast<unsigned>(column),
+                prefix.norm_codes + group * 32, prefix.norm_scales[group]);
             sum = __fadd_rn(sum, value);
         }
         return sum;
     }
 
-    /** @brief General all-18-codebook HC Up dual-term column fold. */
+    /** @brief General all-23-codebook HC Up dual-term column fold. */
     __device__ __forceinline__ float retainedHCUpColumnGeneral(
         const GPUQ8ResidualCorrectionArgs& up, int column)
     {
@@ -266,11 +270,12 @@ namespace llaminar2::cuda::moe
 #pragma unroll 1
         for (unsigned group = 0; group < weight.blocks_per_row; ++group)
         {
-            const unsigned linear = group * static_cast<unsigned>(weight.n) + static_cast<unsigned>(column);
             primary = __fadd_rn(primary, retainedNativeQuantisedBlockDynamic(
-                weight, linear, up.primary + group * 32, up.primaryScales[group]));
+                weight, group, static_cast<unsigned>(column),
+                up.primary + group * 32, up.primaryScales[group]));
             residual = __fadd_rn(residual, retainedNativeQuantisedBlockDynamic(
-                weight, linear, up.residual + group * 32, up.residualScales[group]));
+                weight, group, static_cast<unsigned>(column),
+                up.residual + group * 32, up.residualScales[group]));
         }
         return __fadd_rn(primary, residual);
     }

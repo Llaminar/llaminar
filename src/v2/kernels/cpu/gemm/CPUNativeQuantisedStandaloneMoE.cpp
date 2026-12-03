@@ -267,7 +267,7 @@ bool CPUNativeQuantisedGemmKernel::prepareMoERows(std::span<const BatchedPrequan
         if (!member.kernel || !member.kernel->valid_ || !member.input_q8 || !member.output)
             throw std::invalid_argument("Prepared standalone CPU MoE projection lacks its complete native operands");
         const auto &weights = member.kernel->packed_;
-        if (member.rows != 1 || member.n != width || member.ldc < width || member.bias || member.kernel->activation_rotation_ ||
+        if (member.rows != 1 || member.n != width || member.ldc < width || member.bias ||
             weights.N != width || weights.K != k ||
             member.purpose != ProjectionRowsPurpose::Decode || member.verifier_schedule != VerifierRowsPolicy::Auto)
             return false;

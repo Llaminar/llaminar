@@ -571,7 +571,8 @@ void proveHostedReset(DeviceId device,bool foreignCurrentDevice=false)
                 boundary->kernels().consume({state,boundary->channel(),scratch,output,
                     control+kDeviceGenerationControlOk,control+kDeviceGenerationControlErrorCode},storage.stream);
                 recording.finish();}
-            ASSERT_TRUE(storage.graph->instantiate());ASSERT_EQ(storage.graph->nodeCount(),7u);
+            // Fused publishFused + consumeFused kernels cover idCapacity <= 64 in 2 nodes.
+            ASSERT_TRUE(storage.graph->instantiate());ASSERT_EQ(storage.graph->nodeCount(),2u);
             const auto allocations=storage.owners.size();
             const std::vector<float> poison(outputElements,-12345.0f);
             // Real capture, capacity-poisoned IDs and exact live outputs. No

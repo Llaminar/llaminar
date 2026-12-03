@@ -82,8 +82,26 @@ void inspect(Captured &graph,std::vector<unsigned> expectedZ,int expectedPublica
    ++publications;EXPECT_EQ(params.blockDim.x,8u);EXPECT_EQ(params.gridDim.x,1u);
    EXPECT_EQ(params.gridDim.y,1u);EXPECT_EQ(params.gridDim.z,1u);
   } else {
-   ASSERT_NE(name.find(type==0?"fp32_small_n_batched_projection_kernel":"fp32x16_batched_projection_kernel"),std::string::npos)<<name;
-   EXPECT_EQ(params.blockDim.x,256u);EXPECT_EQ(params.gridDim.x,unsigned(n));EXPECT_EQ(params.gridDim.y,unsigned(m));
+   const bool is_tiled_fp32 = type == 0 && name.find("fp32_small_n_tiled_batched_projection_kernel") != std::string::npos;
+   const bool is_n1_multirow_fp32 = type == 0 && name.find("fp32_small_n_n1_multirow_kernel") != std::string::npos;
+   const bool is_tiled_fp16 = type != 0 && name.find("fp32x16_tiled_batched_projection_kernel") != std::string::npos;
+   if (!is_tiled_fp32 && !is_n1_multirow_fp32 && !is_tiled_fp16)
+    ASSERT_NE(name.find(type==0?"fp32_small_n_batched_projection_kernel":"fp32x16_batched_projection_kernel"),std::string::npos)<<name;
+   EXPECT_EQ(params.blockDim.x,256u);
+   if (is_tiled_fp32) {
+    const unsigned expected_rm = (m >= 256 || (m >= 16 && n >= 8)) ? 4u : 1u;
+    EXPECT_EQ(params.gridDim.x,unsigned((n + 3) / 4));
+    EXPECT_EQ(params.gridDim.y,unsigned((m + int(expected_rm) - 1) / int(expected_rm)));
+   } else if (is_n1_multirow_fp32) {
+    EXPECT_EQ(params.gridDim.x,1u);
+    EXPECT_EQ(params.gridDim.y,unsigned((m + 7) / 8));
+   } else if (is_tiled_fp16) {
+    const unsigned expected_tn = (m >= 16 && n >= 64) ? 8u : 4u;
+    EXPECT_EQ(params.gridDim.x,unsigned((n + int(expected_tn) - 1) / int(expected_tn)));
+    EXPECT_EQ(params.gridDim.y,unsigned((m + 3) / 4));
+   } else {
+    EXPECT_EQ(params.gridDim.x,unsigned(n));EXPECT_EQ(params.gridDim.y,unsigned(m));
+   }
    if(!original) {
     // Graph topology is proof: validate the actual mode of this native chunk,
     // including partial final chunks, without inspecting mutable live counts.
@@ -99,12 +117,20 @@ void inspect(Captured &graph,std::vector<unsigned> expectedZ,int expectedPublica
     // Authenticate the complete final row argument, not merely a family name.
     // A full interval descriptor or opposite compact policy cannot pass these
     // unchanged ordinary prefix/request fixtures after the template ABI grows.
-    const std::string rowSuffix=", "+rowType+">";
-    ASSERT_NE(readable.find(rowSuffix),std::string::npos)<<readable<<" expected "<<rowSuffix;
-    if(type==0) {
-     const int mode=static_cast<int>(rocm::selectFP32ProjectionLoadPairs(m,n,int(params.gridDim.z),k));
-     const std::string expected="fp32_small_n_batched_projection_kernel<"+std::to_string(mode)+rowSuffix;
-     ASSERT_NE(readable.find(expected),std::string::npos)<<readable<<" expected "<<expected;
+    if (is_tiled_fp32) {
+     const std::string tiledRowArg=", "+rowType+", false>";
+     ASSERT_NE(readable.find(tiledRowArg),std::string::npos)<<readable<<" expected "<<tiledRowArg;
+    } else if (is_n1_multirow_fp32) {
+     const std::string rowSuffix=", "+rowType+">";
+     ASSERT_NE(readable.find(rowSuffix),std::string::npos)<<readable<<" expected "<<rowSuffix;
+    } else {
+     const std::string rowSuffix=", "+rowType+">";
+     ASSERT_NE(readable.find(rowSuffix),std::string::npos)<<readable<<" expected "<<rowSuffix;
+     if(type==0) {
+      const int mode=static_cast<int>(rocm::selectFP32ProjectionLoadPairs(m,n,int(params.gridDim.z),k));
+      const std::string expected="fp32_small_n_batched_projection_kernel<"+std::to_string(mode)+rowSuffix;
+      ASSERT_NE(readable.find(expected),std::string::npos)<<readable<<" expected "<<expected;
+     }
     }
    }
    actualZ.push_back(params.gridDim.z);

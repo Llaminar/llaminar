@@ -65,6 +65,8 @@
  */
 
 #include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
+#include "kernels/rocm/gemm/ROCmNativeM1CaptureABI.h"
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include "kernels/common/NativeQuantisedPackedBits.h"
 #include "kernels/common/NativeTileCompletion.cuh"
@@ -104,6 +106,7 @@
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "ROCmNativeQuantisedDecodeEquivalentMath.h"
+#include "ROCmNativeQuantisedNibbleLUT.h"
 #include "ROCmNativeQuantisedSerialGeometry.h"
 #include "ROCmResidentMoEFFN.h"
 #include "kernels/common/GPUHCDownPublication.cuh"
@@ -152,6 +155,7 @@ enum NativeQuantisedFormat : uint8_t {
     NATIVE_QUANTISED_Q4_0   = 0,   // 4-bit symmetric, linear decode (q - 8)
     NATIVE_QUANTISED_IQ4_NL = 4,   // IQ4_NL original half scale
     NATIVE_QUANTISED_IQ4_XS_SOURCE = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook, // Original IQ4_XS tuple
+    NATIVE_QUANTISED_MXFP4  = llaminar2::kNativeQuantisedMXFP4Codebook, // OCP MXFP4: IQ4_NL geometry, doubled-E2M1 lookup
     NATIVE_QUANTISED_Q4_1   = 5,   // 4-bit asymmetric (q as-is, has min)
     NATIVE_QUANTISED_Q5_0   = 6,   // 5-bit symmetric, linear decode (q - 16)
     NATIVE_QUANTISED_Q5_1   = 7,   // 5-bit asymmetric (q as-is, has min)
@@ -166,8 +170,6 @@ enum NativeQuantisedFormat : uint8_t {
     NATIVE_QUANTISED_IQ1_S  = 16,  // IQ1 grid (8 elem/lookup), 11-bit index, signed values {-1,0,+1}, delta correction
     NATIVE_QUANTISED_IQ1_M  = 17,  // IQ1 grid (8 elem/lookup), 11-bit index, signed values {-1,0,+1}, dual-scale + delta
     NATIVE_QUANTISED_Q8_0   = 19,  // 8-bit symmetric, direct INT8 payload (32 bytes)
-    NATIVE_QUANTISED_EXPANDED_INT8_MIN =
-        llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
     NATIVE_QUANTISED_Q2_0   = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
@@ -177,7 +179,7 @@ struct NATIVE_QUANTISEDTraits {
     // Asymmetric formats have a min correction term: f_acc += sum_a * block_m
     static constexpr bool is_asymmetric =
         FMT == NATIVE_QUANTISED_Q4_1 || FMT == NATIVE_QUANTISED_Q5_1 ||
-        FMT == NATIVE_QUANTISED_IQ1_S || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_IQ1_S;
     // --- IQ grid format traits ---
     static constexpr bool is_iq3_grid = (FMT == NATIVE_QUANTISED_IQ3_S || FMT == NATIVE_QUANTISED_IQ3_XXS);
     static constexpr bool is_iq2_grid = (FMT == NATIVE_QUANTISED_IQ2_S || FMT == NATIVE_QUANTISED_IQ2_XS || FMT == NATIVE_QUANTISED_IQ2_XXS);
@@ -207,10 +209,14 @@ struct NATIVE_QUANTISEDTraits {
     static constexpr bool is_2bit       = (FMT == NATIVE_QUANTISED_Q2_K);
     static constexpr bool is_q2_0       = (FMT == NATIVE_QUANTISED_Q2_0);
     static constexpr bool is_8bit =
-        FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_Q8_0;
     static constexpr bool requires_secondary_metadata =
         is_asymmetric || is_dual_scale || FMT == NATIVE_QUANTISED_IQ3_S || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE;
-    static constexpr bool uses_lut      = (FMT == NATIVE_QUANTISED_IQ4_NL || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE);
+    static constexpr bool uses_lut      = (FMT == NATIVE_QUANTISED_IQ4_NL || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE || FMT == NATIVE_QUANTISED_MXFP4);
+    /// Packed signed lookup words of a uses_lut format (kvalues_iq4nl or doubled E2M1).
+    static constexpr llaminar2::rocm::nibble_lut::Words lut =
+        uses_lut ? llaminar2::rocm::nibble_lut::words<uses_lut ? static_cast<int>(FMT) : 4>()
+                 : llaminar2::rocm::nibble_lut::Words{};
     static constexpr int  payload_bytes =
         is_8bit ? 32 :                                // Q8_0: 32 raw INT8 values
         is_iq1_grid ? 6 :                            // IQ1_S(6), IQ1_M(6): qs[4]+qh[2] only
@@ -310,12 +316,12 @@ __device__ __forceinline__ uint32_t rocm_native_quantised_expand_q6_high_fields(
 template <NativeQuantisedFormat FMT>
 struct NATIVE_QUANTISEDGroupedMoESupported {
     static constexpr bool value =
-        FMT == NATIVE_QUANTISED_Q4_0 || FMT == NATIVE_QUANTISED_IQ4_NL || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE || FMT == NATIVE_QUANTISED_Q4_1 ||
+        FMT == NATIVE_QUANTISED_Q4_0 || FMT == NATIVE_QUANTISED_IQ4_NL || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE || FMT == NATIVE_QUANTISED_MXFP4 || FMT == NATIVE_QUANTISED_Q4_1 ||
         FMT == NATIVE_QUANTISED_Q5_0 || FMT == NATIVE_QUANTISED_Q5_1 || FMT == NATIVE_QUANTISED_Q6_K ||
         FMT == NATIVE_QUANTISED_Q3_K || FMT == NATIVE_QUANTISED_Q2_K || FMT == NATIVE_QUANTISED_IQ3_S ||
         FMT == NATIVE_QUANTISED_IQ3_XXS || FMT == NATIVE_QUANTISED_IQ2_S || FMT == NATIVE_QUANTISED_IQ2_XS ||
         FMT == NATIVE_QUANTISED_IQ2_XXS || FMT == NATIVE_QUANTISED_IQ1_S || FMT == NATIVE_QUANTISED_IQ1_M ||
-        FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_EXPANDED_INT8_MIN ||
+        FMT == NATIVE_QUANTISED_Q8_0 ||
         FMT == NATIVE_QUANTISED_Q2_0;
 };
 
@@ -405,10 +411,9 @@ namespace llaminar2::rocm::native_quantised_internal
  */
 static constexpr uint8_t defaultNativeQuantisedArithmeticPolicyCodebook(uint8_t execution_codebook_id)
 {
-    return execution_codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook
+    return execution_codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook ||
+                   execution_codebook_id == llaminar2::kNativeQuantisedMXFP4Codebook
                ? static_cast<uint8_t>(4)
-               : execution_codebook_id == llaminar2::kNativeQuantisedExpandedInt8MinCodebook
-               ? static_cast<uint8_t>(19)
                : execution_codebook_id;
 }
 
@@ -591,9 +596,8 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
     const int32_t* __restrict__ a4,
     [[maybe_unused]] int32_t sum_a,
     const uint8_t*  __restrict__ d_payload,
-    const uint16_t* __restrict__ d_block_scales,
-    const uint16_t* __restrict__ d_block_mins,
-    int n_base, int N, size_t b_offset_N,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes& d_meta, // block metadata (per-block or superblock-coded)
+    int n_base, int N, size_t b_offset_N, int block,
     float* f_acc,
     [[maybe_unused]] const uint32_t* lds32 = nullptr,
     [[maybe_unused]] const uint64_t* lds64 = nullptr,
@@ -613,7 +617,8 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
             const uint8_t* payload = d_payload + linear * Traits::payload_bytes;
 
             // Scale always from global array
-            uint16_t scale_bits = d_block_scales[linear];
+            const auto block_meta = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(d_meta, static_cast<uint32_t>(block), static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+            uint16_t scale_bits = block_meta.primary;
 
             int32_t packed_groups[8];
 
@@ -643,7 +648,8 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
                     const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
                     const uint32_t w0 = pw[0];  // qs[0..3]
                     const uint32_t w1 = pw[1];  // qs[4..7]
-                    const uint32_t w2 = pw[2];  // signs[0..3]
+                    // Coded IQ3_XXS payloads keep their scale code in sign parity bits.
+                    const uint32_t w2 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[2]);  // signs[0..3]
 
                     #pragma unroll
                     for (int g = 0; g < 8; ++g)
@@ -701,7 +707,8 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
                     // payload_bytes=8 is 4-byte aligned → dword loads are safe.
                     const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
                     const uint32_t w_qs    = pw[0];  // qs[0..3]
-                    const uint32_t w_signs = pw[1];  // signs[0..3]
+                    // Coded IQ2_XXS payloads keep their scale code in sign parity bits.
+                    const uint32_t w_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[1]);  // signs[0..3]
 
                     #pragma unroll
                     for (int l = 0; l < 4; ++l)
@@ -728,8 +735,9 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
                     // Payload layout: [qs0..qs3][qh][signs0..signs3] = 9 bytes
                     const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
                     const uint32_t w_qs       = pw[0];  // qs[0..3]
-                    const uint32_t w_qh_signs = pw[1];  // {qh, signs[0], signs[1], signs[2]}
-                    const uint8_t signs3 = payload[8];   // signs[3]
+                    // Coded IQ2_XS payloads keep their scale code in sign parity bits (qh lane untouched).
+                    const uint32_t w_qh_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT), 0xFFFFFF00u>(pw[1]);  // {qh, signs[0], signs[1], signs[2]}
+                    const uint8_t signs3 = ::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(payload[8]);   // signs[3]
 
                     #pragma unroll
                     for (int l = 0; l < 4; ++l)
@@ -803,7 +811,7 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
                     acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], acc_hi);
 
                 const auto weight_scales = rocm_native_quantised_load_dual_weight_scales<FMT>(
-                    scale_bits, d_block_mins[linear]);
+                    scale_bits, block_meta.secondary);
                 const float scale_lo = weight_scales.low;
                 const float scale_hi = weight_scales.high;
                 if constexpr (Traits::is_dual_scale_asym)
@@ -896,10 +904,10 @@ __device__ __forceinline__ void iq_decode_accumulate_block(
                     block_acc = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], block_acc);
 
                 const float block_d = rocm_native_quantised_load_single_weight_scale<FMT>(
-                    scale_bits, (FMT == NATIVE_QUANTISED_IQ3_S || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE) ? d_block_mins[linear] : uint16_t{0});
+                    scale_bits, (FMT == NATIVE_QUANTISED_IQ3_S || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE) ? block_meta.secondary : uint16_t{0});
                 if constexpr (Traits::is_asymmetric)
                 {
-                    const uint16_t min_bits = d_block_mins[linear];
+                    const uint16_t min_bits = block_meta.secondary;
                     const float block_m = __half2float(*reinterpret_cast<const __half*>(&min_bits));
                     f_acc[c] =
                         rocm_native_quantised_commit_corrected_single_scale_block(
@@ -949,9 +957,7 @@ template <int TILE_N, int CPT, NativeQuantisedFormat FMT, bool HasWork = false>
 __device__ __forceinline__ void nativeM1ColumnsBody(
     const int8_t*    __restrict__ d_A_int8,       // [K] quantized activations (INT8)
     const uint8_t*   __restrict__ d_payload,      // [blocks_per_row × N × payload_bytes] payload
-    const uint16_t*  __restrict__ d_block_scales,  // [blocks_per_row × N] FP16 scale (d)
-    const uint16_t*  __restrict__ d_block_mins,    // [blocks_per_row × N] FP16 min (m), NULL for symmetric
-    const uint32_t*  __restrict__ d_block_emins,   // [blocks_per_row × N] packed {lo,hi} emins (Q2_K only, else nullptr)
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded metadata
     float*           __restrict__ d_C_fp32,        // [N] output (FP32), used when kblocks=1
     float*           __restrict__ d_partial_fp32,  // [KB × N] partials, used when kblocks>1
     const float*     __restrict__ d_scale_A,       // [1] per-row activation scale (CK fallback, used when d_scale_A_blockwise==nullptr)
@@ -1023,12 +1029,12 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                 const float scale_ab_0 = d_scale_A_blockwise ? d_scale_A_blockwise[b] : 1.0f;
                 const float scale_ab_1 = d_scale_A_blockwise ? d_scale_A_blockwise[b + 1] : 1.0f;
                 iq_decode_accumulate_block<CPT, FMT, false>(
-                    a4_0, sum_a_0, d_payload, d_block_scales, d_block_mins,
-                    n_base, N, static_cast<size_t>(b) * static_cast<size_t>(N), f_acc,
+                    a4_0, sum_a_0, d_payload, d_meta,
+                    n_base, N, static_cast<size_t>(b) * static_cast<size_t>(N), b, f_acc,
                     nullptr, nullptr, scale_ab_0);
                 iq_decode_accumulate_block<CPT, FMT, false>(
-                    a4_1, sum_a_1, d_payload, d_block_scales, d_block_mins,
-                    n_base, N, static_cast<size_t>(b + 1) * static_cast<size_t>(N), f_acc,
+                    a4_1, sum_a_1, d_payload, d_meta,
+                    n_base, N, static_cast<size_t>(b + 1) * static_cast<size_t>(N), b + 1, f_acc,
                     nullptr, nullptr, scale_ab_1);
             }
             // Handle odd remainder block
@@ -1044,8 +1050,8 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         sum_a = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], ones, sum_a);
                 }
                 iq_decode_accumulate_block<CPT, FMT, false>(
-                    a4, sum_a, d_payload, d_block_scales, d_block_mins,
-                    n_base, N, static_cast<size_t>(b) * static_cast<size_t>(N), f_acc,
+                    a4, sum_a, d_payload, d_meta,
+                    n_base, N, static_cast<size_t>(b) * static_cast<size_t>(N), b, f_acc,
                     nullptr, nullptr, d_scale_A_blockwise ? d_scale_A_blockwise[b] : 1.0f);
             }
         }
@@ -1080,7 +1086,8 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                 {
                     const size_t linear = static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(n);
                     const uint8_t* payload = d_payload + linear * Traits::payload_bytes;
-                    const uint16_t scale_bits = d_block_scales[linear];
+                    const auto block_meta = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(d_meta, static_cast<uint32_t>(b), static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                    const uint16_t scale_bits = block_meta.primary;
 
                     // Decode 32 quantized values to 8 packed INT32 words (4 INT8 each)
                     // Nibble layout: qs[j] = lo_nibble(elem_j) | hi_nibble(elem_{j+16})
@@ -1108,10 +1115,10 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         //   4-7:  {0xCF, 0xDD, 0xEA, 0xF6}  = {-49, -35, -22, -10}
                         //   8-11: {0x01, 0x0D, 0x19, 0x26}  = {1, 13, 25, 38}
                         //   12-15:{0x35, 0x45, 0x59, 0x71}  = {53, 69, 89, 113}
-                        constexpr uint32_t CB_LO_A = 0xBFAD9881u;  // cb[0..3] (src0 for nibbles 0-7)
-                        constexpr uint32_t CB_LO_B = 0xF6EADDCFu;  // cb[4..7] (src1 for nibbles 0-7)
-                        constexpr uint32_t CB_HI_A = 0x26190D01u;  // cb[8..11] (src0 for nibbles 8-15)
-                        constexpr uint32_t CB_HI_B = 0x71594535u;  // cb[12..15] (src1 for nibbles 8-15)
+                        constexpr uint32_t CB_LO_A = Traits::lut.lo_a;  // cb[0..3] (src0 for nibbles 0-7)
+                        constexpr uint32_t CB_LO_B = Traits::lut.lo_b;  // cb[4..7] (src1 for nibbles 0-7)
+                        constexpr uint32_t CB_HI_A = Traits::lut.hi_a;  // cb[8..11] (src0 for nibbles 8-15)
+                        constexpr uint32_t CB_HI_B = Traits::lut.hi_b;  // cb[12..15] (src1 for nibbles 8-15)
                         constexpr uint32_t MUX_IDENTITY = 0x03020100u;  // byte-identity permutation
                         constexpr uint32_t MUX_BIT3_MASK = 0x04040404u; // bit3 → +4 offset per byte
 
@@ -1325,7 +1332,9 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         {
                             // IQ3_XXS: wide dword loads (see O5 in iq_decode_accumulate_block)
                             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-                            const uint32_t w0 = pw[0], w1 = pw[1], w2 = pw[2];
+                            const uint32_t w0 = pw[0], w1 = pw[1];
+                            // Coded IQ3_XXS sign parity restore (identity for IQ3_S).
+                            const uint32_t w2 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[2]);
                             #pragma unroll
                             for (int g = 0; g < 8; ++g)
                             {
@@ -1341,7 +1350,9 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         {
                             // O6: IQ3_S wide dword loads (see iq_decode_accumulate_block)
                             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-                            const uint32_t w0 = pw[0], w1 = pw[1], w2 = pw[2];
+                            const uint32_t w0 = pw[0], w1 = pw[1];
+                            // Coded IQ3_XXS sign parity restore (identity for IQ3_S).
+                            const uint32_t w2 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[2]);
                             const uint8_t signs3 = payload[12];
                             #pragma unroll
                             for (int g = 0; g < 8; ++g)
@@ -1361,7 +1372,8 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         {
                             // IQ2_XXS: wide dword loads (see O5 in iq_decode_accumulate_block)
                             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-                            const uint32_t w_qs = pw[0], w_signs = pw[1];
+                            const uint32_t w_qs = pw[0];
+                            const uint32_t w_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[1]);
                             #pragma unroll
                             for (int l = 0; l < 4; ++l)
                             {
@@ -1380,8 +1392,9 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                         {
                             // O6: IQ2_XS/IQ2_S wide dword loads (see iq_decode_accumulate_block)
                             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-                            const uint32_t w_qs = pw[0], w_qh_signs = pw[1];
-                            const uint8_t signs3 = payload[8];
+                            const uint32_t w_qs = pw[0];
+                            const uint32_t w_qh_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT), 0xFFFFFF00u>(pw[1]);
+                            const uint8_t signs3 = ::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(payload[8]);
                             #pragma unroll
                             for (int l = 0; l < 4; ++l)
                             {
@@ -1522,7 +1535,7 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
                             acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], acc_hi);
 
                         const auto weight_scales = rocm_native_quantised_load_dual_weight_scales<FMT>(
-                            scale_bits, d_block_mins[linear]);
+                            scale_bits, block_meta.secondary);
                         const float scale_lo = weight_scales.low;
                         const float scale_hi = weight_scales.high;
                         // Q2_K/IQ1_M: dual-scale + emin/delta correction
@@ -1541,7 +1554,7 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
 
                             float min_lo, min_hi;
                             if constexpr (Traits::needs_emin_array) {
-                                const uint32_t emin_packed = d_block_emins[linear];
+                                const uint32_t emin_packed = block_meta.emin;
                                 const uint16_t emin_lo_bits = static_cast<uint16_t>(emin_packed);
                                 const uint16_t emin_hi_bits = static_cast<uint16_t>(emin_packed >> 16);
                                 min_lo = __half2float(*reinterpret_cast<const __half*>(&emin_lo_bits));
@@ -1625,12 +1638,12 @@ __device__ __forceinline__ void nativeM1ColumnsBody(
 
                         const float block_d = rocm_native_quantised_load_single_weight_scale<FMT>(
                             scale_bits, (FMT == NATIVE_QUANTISED_IQ3_S || FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE) ?
-                                d_block_mins[linear] : uint16_t{0});
+                                block_meta.secondary : uint16_t{0});
                         // Asymmetric min correction: f_acc += sum_a * block_m
                         // Derives from: value = d*q + m  →  Σ a_i*value_i = d*Σ(a_i*q_i) + m*Σ(a_i)
                         if constexpr (Traits::is_asymmetric)
                         {
-                            const uint16_t min_bits = d_block_mins[linear];
+                            const uint16_t min_bits = block_meta.secondary;
                             const float block_m = __half2float(*reinterpret_cast<const __half*>(&min_bits));
                             f_acc[c] =
                                 rocm_native_quantised_commit_corrected_single_scale_block(
@@ -1741,7 +1754,7 @@ static_assert(offsetof(DeviceNativeQuantisedMatrixDesc,payload)==0 &&
     offsetof(DeviceNativeQuantisedMatrixDesc,source_codebook_id)==48 &&
     offsetof(DeviceNativeQuantisedMatrixDesc,source_is_superblock)==49 &&
     offsetof(DeviceNativeQuantisedMatrixDesc,source_identity_present)==50 &&
-    offsetof(DeviceNativeQuantisedMatrixDesc,reserved)==51 &&
+    offsetof(DeviceNativeQuantisedMatrixDesc,metadata_layout)==51 &&
     offsetof(DeviceNativeQuantisedMatrixDesc,reserved_tail)==52,
     "Canonical NativeQuantised descriptor must retain every original ROCm ABI field");
 
@@ -1981,9 +1994,10 @@ __device__ __forceinline__ bool moe_runtime_native_descriptor_selected(
         if (selection.disposition != llaminar2::MoEIntermediateShardRowDisposition::Invalid)
             return selection.disposition == llaminar2::MoEIntermediateShardRowDisposition::Local;
     }
-    printf("native_quantised_runtime_fragment_invalid participant=%u expert=%d\n", runtime->participant_id, expert);
-    __builtin_trap();
-    return false;
+    // A device printf would bind a hostcall buffer to every kernel that
+    // inlines this check, and the launch fails outright on hosts without
+    // native PCIe atomics. The reason travels in the trap's debug record.
+    __builtin_verbose_trap("Llaminar MoE", "runtime descriptor names an invalid intermediate-shard fragment");
 }
 
 template <NativeQuantisedFormat FMT>
@@ -1993,15 +2007,21 @@ __device__ __forceinline__ bool native_quantised_desc_shape_ok(
     int K)
 {
     using Traits = NATIVE_QUANTISEDTraits<FMT>;
+    // Per-block descriptors own their secondary/emin planes; a superblock-coded
+    // descriptor owns a code plane plus a superblock plane and reconstructs both.
+    const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
     return desc.payload &&
            desc.scales &&
+           ::llaminar2::nativeQuantisedLayoutValid(desc.codebook_id, desc.metadata_layout) &&
            desc.n == N &&
            desc.k == K &&
            desc.blocks_per_row == static_cast<uint32_t>(K / 32) &&
            (desc.codebook_id == static_cast<uint8_t>(FMT) ||
             (FMT == NATIVE_QUANTISED_IQ4_XS_SOURCE && desc.codebook_id == NATIVE_QUANTISED_IQ4_NL)) &&
-           (!(Traits::requires_secondary_metadata && desc.codebook_id != NATIVE_QUANTISED_IQ4_NL) || desc.mins) &&
-           (!Traits::is_dual_scale_asym || desc.emins);
+           (meta.coded()
+                ? desc.mins != nullptr
+                : ((!(Traits::requires_secondary_metadata && desc.codebook_id != NATIVE_QUANTISED_IQ4_NL) || desc.mins) &&
+                   (!Traits::is_dual_scale_asym || desc.emins)));
 }
 
 
@@ -2273,18 +2293,27 @@ __device__ __forceinline__ void native_quantised_small_m_accumulate_decoded_bloc
  * @param scale_ab Original activation scale. @param sum_a Exact original activation sum.
  */
 template<NativeQuantisedFormat FMT>
-__device__ __forceinline__ void native_quantised_small_m_accumulate_decoded_block(
-    float& f_acc,const int32_t* __restrict__ a4,const int32_t* __restrict__ packed_groups,
-    const uint8_t* __restrict__ payload,const uint16_t* __restrict__ scale_base,
-    const uint16_t* __restrict__ min_base,const uint32_t* __restrict__ emin_base,
-    size_t linear,float scale_ab,int32_t sum_a)
+__device__ __forceinline__ ::llaminar2::rocm_native_metadata::StagedBlockMetadata native_quantised_block_words(
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes& meta, ::llaminar2::rocm_native_metadata::BlockAddress address)
 {
     using Traits=NATIVE_QUANTISEDTraits<FMT>;
-    const uint16_t primary=scale_base[linear];
-    const uint16_t secondary=Traits::requires_secondary_metadata?min_base[linear]:uint16_t{0};
-    const uint32_t extended=Traits::needs_emin_array?emin_base[linear]:uint32_t{0};
+    // Keep each decoder's original metadata consumption: unused words are zero,
+    // exactly as the former conditional plane reads produced.
+    auto words=::llaminar2::rocm_native_metadata::blockMetadataAt<static_cast<uint8_t>(FMT)>(meta,address);
+    if constexpr(!Traits::requires_secondary_metadata) words.secondary=0;
+    if constexpr(!Traits::needs_emin_array) words.emin=0;
+    return words;
+}
+
+template<NativeQuantisedFormat FMT>
+__device__ __forceinline__ void native_quantised_small_m_accumulate_decoded_block(
+    float& f_acc,const int32_t* __restrict__ a4,const int32_t* __restrict__ packed_groups,
+    const uint8_t* __restrict__ payload,const ::llaminar2::rocm_native_metadata::MetadataPlanes& meta,
+    ::llaminar2::rocm_native_metadata::BlockAddress address,float scale_ab,int32_t sum_a)
+{
+    const auto words=native_quantised_block_words<FMT>(meta,address);
     native_quantised_small_m_accumulate_decoded_block_bits<FMT>(f_acc,a4,packed_groups,payload,
-        primary,secondary,extended,scale_ab,sum_a);
+        words.primary,words.secondary,words.emin,scale_ab,sum_a);
 }
 
 /**

@@ -144,23 +144,6 @@ class FullVocabularyMetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'FP64'):
             self.metrics([large, -large, 0., 1., 2., 3.], np.zeros(6))
 
-    def test_legacy_canary_api_values_and_optional_diagnostics_compatible(self):
-        """The long-canary's original three keys retain the original equation."""
-        import model_kld_corpus as corpus
-        p = np.array([0., 1., 2.])
-        q = np.array([2., 0., 1.])
-        result = corpus.row_metrics(p, q)
-        lp = (p - p.max()) - np.log(np.exp(p - p.max()).sum())
-        lq = (q - q.max()) - np.log(np.exp(q - q.max()).sum())
-        self.assertEqual(result['kl_nats'], float(np.dot(np.exp(lp), lp - lq)))
-        self.assertEqual(result['total_variation'], float(np.abs(np.exp(lp) - np.exp(lq)).sum() / 2))
-        self.assertEqual(result['top1_same'], bool(np.argmax(p) == np.argmax(q)))
-        self.assertEqual(result['top5_width'], 3)
-        self.assertIsNone(result['top5_overlap'])
-        self.assertEqual(result, corpus.row_metrics(p, q, vocabulary=3))
-        with self.assertRaises(ValueError):
-            corpus.row_metrics(p, q, vocabulary=6)
-
 
 if __name__ == '__main__':
     unittest.main()

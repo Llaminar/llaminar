@@ -182,6 +182,20 @@ namespace
 #endif
     }
 
+    __device__ __forceinline__ std::uint32_t loadSAddrU32Unaligned(const void *base, std::uint32_t off) noexcept
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        using u32_u = std::uint32_t __attribute__((aligned(1)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return *reinterpret_cast<const u32_u __attribute__((address_space(1))) *>(p + off);
+#else
+        std::uint32_t v = 0u;
+        std::memcpy(&v, static_cast<const std::uint8_t *>(base) + off, sizeof(v));
+        return v;
+#endif
+    }
+
     __device__ __forceinline__ std::uint16_t loadSAddrU16(const void *base, std::uint32_t off) noexcept
     {
 #ifdef __HIP_DEVICE_COMPILE__
@@ -1937,9 +1951,9 @@ namespace
                     {
                         const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
                         const int4 *ap = reinterpret_cast<const int4 *>(norm_q8 + alin * 32u);
-                        const std::size_t wlin = static_cast<std::size_t>(b) * 4u + col;
                         const auto blk = prefill_universal::decodeUniversalWeightBlock(
-                            decoder, inv.hc_injection.quantised, wlin);
+                            decoder, inv.hc_injection.quantised, static_cast<std::uint32_t>(b),
+                            static_cast<std::uint32_t>(col), 4u);
                         sum = device_fp32_contract::add(
                             sum, prefill_universal::universalBlockContributionInlineSums(
                                      ap[0], ap[1], norm_scales[alin], blk));
@@ -3680,8 +3694,7 @@ namespace
         uint4 p0{};
         uint4 p1{};
         uint32_t qh = 0u;
-        uint16_t sc = 0u;
-        uint16_t mn = 0u;
+        uint32_t sc_mn = 0u; ///< Packed (primary | (secondary << 16)) to stay in 1 VGPR.
     };
 
     __device__ __forceinline__ uint4 loadGlobalU4(const void *p)
@@ -3703,6 +3716,19 @@ namespace
             reinterpret_cast<std::uintptr_t>(p));
 #else
         return *reinterpret_cast<const uint32_t *>(p);
+#endif
+    }
+
+    __device__ __forceinline__ uint32_t loadGlobalU32Unaligned(const void *p)
+    {
+#ifdef __HIP_DEVICE_COMPILE__
+        using u32_u = std::uint32_t __attribute__((aligned(1)));
+        return *reinterpret_cast<const u32_u __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(p));
+#else
+        std::uint32_t v = 0u;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
 #endif
     }
 
@@ -3754,31 +3780,56 @@ namespace
     template <int CB>
     __device__ __forceinline__ void fetchFastWeightBlock(
         const DeviceNativeQuantisedMatrixDesc &desc,
-        std::size_t lin,
+        std::uint32_t blk,
+        std::uint32_t col,
+        std::uint32_t n,
         FastWeightBlock<CB> &raw)
     {
+        const std::size_t lin = static_cast<std::size_t>(blk) * static_cast<std::size_t>(n) + col;
         // Explicit addrspace(1) emits global_load_* instead of flat_load_* on gfx906:
         // flat_load increments lgkmcnt, which would serialize HBM weight prefetch against ds_read!
-        if constexpr (CB == 5)
+        if constexpr (CB == 5 || CB == 7)
         {
-            raw.p0 = loadGlobalU4(desc.payload + lin * 16u);
-            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
-            raw.mn = loadGlobalU16(static_cast<const uint16_t *>(desc.mins) + lin);
-        }
-        else if constexpr (CB == 7)
-        {
-            const uint8_t *p = desc.payload + lin * 20u;
-            raw.p0 = loadGlobalU4(p);
-            raw.qh = loadGlobalU32(p + 16u);
-            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
-            raw.mn = loadGlobalU16(static_cast<const uint16_t *>(desc.mins) + lin);
+            if constexpr (CB == 5)
+            {
+                raw.p0 = loadGlobalU4(desc.payload + lin * 16u);
+            }
+            else
+            {
+                const uint8_t *p = desc.payload + lin * 20u;
+                raw.p0 = loadGlobalU4(p);
+                raw.qh = loadGlobalU32(p + 16u);
+            }
+            if (::llaminar2::nativeQuantisedLayoutRepresentation(desc.metadata_layout) ==
+                ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
+            {
+                const std::size_t bit =
+                    static_cast<std::size_t>(::llaminar2::nativeQuantisedLayoutCodeBitShift(desc.metadata_layout)) +
+                    lin * 12u;
+                const std::uint32_t code = (loadGlobalU32Unaligned(
+                    static_cast<const std::uint8_t *>(desc.scales) + (bit >> 3)) >> (bit & 7u)) & 0xFFFu;
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + ::llaminar2::nativeQuantisedLayoutPhase(desc.metadata_layout)) >> 3) *
+                    static_cast<std::size_t>(n) + col;
+                const auto m = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<CB>(
+                    code, loadGlobalU32(static_cast<const std::uint32_t *>(desc.mins) + sb));
+                raw.sc_mn = static_cast<std::uint32_t>(m.primary) |
+                            (static_cast<std::uint32_t>(m.secondary) << 16u);
+            }
+            else
+            {
+                const std::uint16_t sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
+                const std::uint16_t mn = loadGlobalU16(static_cast<const uint16_t *>(desc.mins) + lin);
+                raw.sc_mn = static_cast<std::uint32_t>(sc) | (static_cast<std::uint32_t>(mn) << 16u);
+            }
         }
         else if constexpr (CB == 19)
         {
             const uint8_t *p = desc.payload + lin * 32u;
             raw.p0 = loadGlobalU4(p);
             raw.p1 = loadGlobalU4(p + 16u);
-            raw.sc = loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin);
+            raw.sc_mn = static_cast<std::uint32_t>(
+                loadGlobalU16(static_cast<const uint16_t *>(desc.scales) + lin));
         }
     }
 
@@ -3786,7 +3837,9 @@ namespace
     __device__ __forceinline__ void unpackFastWeightBlock(
         const FastWeightBlock<CB> &raw, int32_t w[8], float &wf_sc, float &wf_mn)
     {
-        wf_sc = __half2float(__ushort_as_half(raw.sc));
+        wf_sc = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_mn & 0xFFFFu)));
+        if constexpr (CB == 5 || CB == 7)
+            wf_mn = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_mn >> 16u)));
         if constexpr (CB == 5)
         {
             w[0] = static_cast<int32_t>(raw.p0.x & 0x0F0F0F0Fu);
@@ -3797,7 +3850,6 @@ namespace
             w[5] = static_cast<int32_t>((raw.p0.y >> 4) & 0x0F0F0F0Fu);
             w[6] = static_cast<int32_t>((raw.p0.z >> 4) & 0x0F0F0F0Fu);
             w[7] = static_cast<int32_t>((raw.p0.w >> 4) & 0x0F0F0F0Fu);
-            wf_mn = __half2float(__ushort_as_half(raw.mn));
         }
         else if constexpr (CB == 7)
         {
@@ -3822,7 +3874,6 @@ namespace
                 w[g + 4] = static_cast<int32_t>(hi | ((h_hi * 0x02040810u) & 0x10101010u));
 #endif
             }
-            wf_mn = __half2float(__ushort_as_half(raw.mn));
         }
         else if constexpr (CB == 19)
         {
@@ -3834,36 +3885,62 @@ namespace
         }
     }
 
-    template <int CB, bool NT = false>
+    template <int CB, bool NT = false, bool UniformLayout = true>
     __device__ __forceinline__ void fetchFastWeightBlockPtrsU32(
         const uint8_t *payload,
         const uint16_t *scales,
         const uint16_t *mins,
+        std::uint8_t metadata_layout,
         std::uint32_t lin,
+        std::uint32_t blk,
+        std::uint32_t uN,
         FastWeightBlock<CB> &raw)
     {
-        const std::uint32_t off_s = lin * 2u;
-        if constexpr (CB == 5)
+        if constexpr (CB == 5 || CB == 7)
         {
-            const std::uint32_t off_p = lin * 16u;
-            raw.p0 = NT ? loadSAddrU4NT(payload, off_p) : loadSAddrU4(payload, off_p);
-            raw.sc = loadSAddrU16(scales, off_s);
-            raw.mn = loadSAddrU16(mins, off_s);
-        }
-        else if constexpr (CB == 7)
-        {
-            const std::uint32_t off_p = lin * 20u;
-            raw.p0 = loadSAddrU4(payload, off_p);
-            raw.qh = loadSAddrU32(payload, off_p + 16u);
-            raw.sc = loadSAddrU16(scales, off_s);
-            raw.mn = loadSAddrU16(mins, off_s);
+            if constexpr (CB == 5)
+            {
+                const std::uint32_t off_p = lin * 16u;
+                raw.p0 = NT ? loadSAddrU4NT(payload, off_p) : loadSAddrU4(payload, off_p);
+            }
+            else
+            {
+                const std::uint32_t off_p = lin * 20u;
+                raw.p0 = loadSAddrU4(payload, off_p);
+                raw.qh = loadSAddrU32(payload, off_p + 16u);
+            }
+            const std::uint8_t layout = UniformLayout
+                ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(metadata_layout))
+                : metadata_layout;
+            if (::llaminar2::nativeQuantisedLayoutRepresentation(layout) ==
+                ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
+            {
+                const std::uint32_t bit =
+                    ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout) + lin * 12u;
+                const std::uint32_t code = (loadSAddrU32Unaligned(scales, bit >> 3) >> (bit & 7u)) & 0xFFFu;
+                const std::uint32_t ublk = __builtin_amdgcn_readfirstlane(blk);
+                const std::uint32_t sb_blk = (ublk + ::llaminar2::nativeQuantisedLayoutPhase(layout)) >> 3;
+                const std::uint32_t sb = (sb_blk - ublk) * uN + lin;
+                const auto m = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<CB>(
+                    code, loadSAddrU32(mins, sb * 4u));
+                raw.sc_mn = static_cast<std::uint32_t>(m.primary) |
+                            (static_cast<std::uint32_t>(m.secondary) << 16u);
+            }
+            else
+            {
+                const std::uint32_t off_s = lin * 2u;
+                const std::uint16_t sc = loadSAddrU16(scales, off_s);
+                const std::uint16_t mn = loadSAddrU16(mins, off_s);
+                raw.sc_mn = static_cast<std::uint32_t>(sc) | (static_cast<std::uint32_t>(mn) << 16u);
+            }
         }
         else if constexpr (CB == 19)
         {
+            (void)mins; (void)metadata_layout; (void)blk; (void)uN;
             const std::uint32_t off_p = lin * 32u;
             raw.p0 = loadSAddrU4(payload, off_p);
             raw.p1 = loadSAddrU4(payload, off_p + 16u);
-            raw.sc = loadSAddrU16(scales, off_s);
+            raw.sc_mn = static_cast<std::uint32_t>(loadSAddrU16(scales, lin * 2u));
         }
     }
 
@@ -3872,34 +3949,64 @@ namespace
         const uint8_t *payload,
         const uint16_t *scales,
         const uint16_t *mins,
+        std::uint8_t metadata_layout,
         std::size_t lin,
+        std::uint32_t blk,
+        std::uint32_t col,
+        std::uint32_t uN,
         FastWeightBlock<CB> &raw)
     {
-        if constexpr (CB == 5)
+        if constexpr (CB == 5 || CB == 7)
         {
-            // Keep 16B payload streaming NT so weights do not evict mq8 from L2, while keeping 2B scales/mins
-            // L1/L2 cached so adjacent DualGU chunks and multi-tile experts reuse hot metadata cache lines.
-            raw.p0 = NT ? loadGlobalU4NT(payload + lin * 16u) : loadGlobalU4(payload + lin * 16u);
-            raw.sc = loadGlobalU16(scales + lin);
-            raw.mn = loadGlobalU16(mins + lin);
-        }
-        else if constexpr (CB == 7)
-        {
-            // Keep p0 (bytes 0..15) and qh (bytes 16..19) L1-cached: they share the same 64B cache line,
-            // so slc (NT) on p0 evicts the line before qh reads the final 4 bytes (doubling HBM/L2 payload fetches!).
-            const uint8_t *p = payload + lin * 20u;
-            raw.p0 = loadGlobalU4(p);
-            raw.qh = loadGlobalU32(p + 16u);
-            raw.sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
-            raw.mn = NT ? loadGlobalU16NT(mins + lin) : loadGlobalU16(mins + lin);
+            if constexpr (CB == 5)
+            {
+                raw.p0 = NT ? loadGlobalU4NT(payload + lin * 16u) : loadGlobalU4(payload + lin * 16u);
+            }
+            else
+            {
+                const uint8_t *p = payload + lin * 20u;
+                raw.p0 = loadGlobalU4(p);
+                raw.qh = loadGlobalU32(p + 16u);
+            }
+            const std::uint8_t layout = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(metadata_layout));
+            if (::llaminar2::nativeQuantisedLayoutRepresentation(layout) ==
+                ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
+            {
+                const std::size_t bit =
+                    static_cast<std::size_t>(::llaminar2::nativeQuantisedLayoutCodeBitShift(layout)) +
+                    lin * 12u;
+                const std::uint32_t code = (loadGlobalU32Unaligned(
+                    reinterpret_cast<const std::uint8_t *>(scales) + (bit >> 3)) >> (bit & 7u)) & 0xFFFu;
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + ::llaminar2::nativeQuantisedLayoutPhase(layout)) >> 3) *
+                    static_cast<std::size_t>(uN) + col;
+                const auto m = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<CB>(
+                    code, loadGlobalU32(reinterpret_cast<const std::uint32_t *>(mins) + sb));
+                raw.sc_mn = static_cast<std::uint32_t>(m.primary) |
+                            (static_cast<std::uint32_t>(m.secondary) << 16u);
+            }
+            else if constexpr (CB == 5)
+            {
+                const std::uint16_t sc = loadGlobalU16(scales + lin);
+                const std::uint16_t mn = loadGlobalU16(mins + lin);
+                raw.sc_mn = static_cast<std::uint32_t>(sc) | (static_cast<std::uint32_t>(mn) << 16u);
+            }
+            else
+            {
+                const std::uint16_t sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
+                const std::uint16_t mn = NT ? loadGlobalU16NT(mins + lin) : loadGlobalU16(mins + lin);
+                raw.sc_mn = static_cast<std::uint32_t>(sc) | (static_cast<std::uint32_t>(mn) << 16u);
+            }
         }
         else if constexpr (CB == 19)
         {
+            (void)mins; (void)metadata_layout; (void)blk; (void)col; (void)uN;
             // Keep p0 (bytes 0..15) and p1 (bytes 16..31) L1-cached so p1 hits L1 from p0's 64B cache line.
             const uint8_t *p = payload + lin * 32u;
             raw.p0 = loadGlobalU4(p);
             raw.p1 = loadGlobalU4(p + 16u);
-            raw.sc = NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin);
+            raw.sc_mn = static_cast<std::uint32_t>(
+                NT ? loadGlobalU16NT(scales + lin) : loadGlobalU16(scales + lin));
         }
     }
 
@@ -3996,9 +4103,11 @@ namespace
                     const uint8_t *wgp = readfirstlanePtr(gdesc.payload);
                     const uint16_t *wgs = readfirstlanePtr(static_cast<const uint16_t *>(gdesc.scales));
                     const uint16_t *wgm = readfirstlanePtr(static_cast<const uint16_t *>(gdesc.mins));
+                    const std::uint8_t wg_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(gdesc.metadata_layout));
                     const uint8_t *wup = readfirstlanePtr(udesc.payload);
                     const uint16_t *wus = readfirstlanePtr(static_cast<const uint16_t *>(udesc.scales));
                     const uint16_t *wum = readfirstlanePtr(static_cast<const uint16_t *>(udesc.mins));
+                    const std::uint8_t wu_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(udesc.metadata_layout));
 
                     float accG[kMoETM], accU[kMoETM];
                     staticFor<kMoETM>([&](auto R) { accG[R.value] = 0.0f; accU[R.value] = 0.0f; });
@@ -4008,8 +4117,8 @@ namespace
                     const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
                     if (bpr > 0)
                     {
-                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wgp, wgs, wgm, lin, gcur);
-                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wup, wus, wum, lin, ucur);
+                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wgp, wgs, wgm, wg_lay, lin, 0u, uN, gcur);
+                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wup, wus, wum, wu_lay, lin, 0u, uN, ucur);
                     }
 
                     #pragma unroll 1
@@ -4074,9 +4183,11 @@ namespace
                             float g_sc = 0.0f, g_mn = 0.0f, u_sc = 0.0f, u_mn = 0.0f;
                             unpackFastWeightBlock<GateUpCB>(gcur, wg, g_sc, g_mn);
                             unpackFastWeightBlock<GateUpCB>(ucur, wu, u_sc, u_mn);
-                            lin += (b + 1 < bpr) ? uN : 0u;
-                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wgp, wgs, wgm, lin, gcur);
-                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wup, wus, wum, lin, ucur);
+                            const bool has_next_b = (b + 1 < bpr);
+                            lin += has_next_b ? uN : 0u;
+                            const std::uint32_t next_b = static_cast<std::uint32_t>(has_next_b ? (b + 1) : b);
+                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wgp, wgs, wgm, wg_lay, lin, next_b, uN, gcur);
+                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wup, wus, wum, wu_lay, lin, next_b, uN, ucur);
                             staticFor<kMoETM>([&](auto R) {
                                 constexpr int r = R.value;
                                 if (r < rows)
@@ -4191,6 +4302,7 @@ namespace
                     const uint8_t *wp = sel_desc.payload;
                     const uint16_t *ws = static_cast<const uint16_t *>(sel_desc.scales);
                     const uint16_t *wm = static_cast<const uint16_t *>(sel_desc.mins);
+                    const std::uint8_t w_lay = sel_desc.metadata_layout;
 
                     float acc[kMoETM];
                     staticFor<kMoETM>([&](auto R) { acc[R.value] = 0.0f; });
@@ -4199,7 +4311,7 @@ namespace
                     std::uint32_t lin = static_cast<std::uint32_t>(col);
                     const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
                     if (bpr > 0)
-                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin, wcur);
+                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, w_lay, lin, 0u, uN, wcur);
 
                     #pragma unroll 1
                     for (int b0 = 0; b0 < bpr; b0 += 8)
@@ -4262,8 +4374,10 @@ namespace
                             int32_t w[8];
                             float wf_sc = 0.0f, wf_mn = 0.0f;
                             unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
-                            lin += (b + 1 < bpr) ? uN : 0u;
-                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin, wcur);
+                            const bool has_next_b = (b + 1 < bpr);
+                            lin += has_next_b ? uN : 0u;
+                            const std::uint32_t next_b = static_cast<std::uint32_t>(has_next_b ? (b + 1) : b);
+                            fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, w_lay, lin, next_b, uN, wcur);
 
                             staticFor<kMoETM / 2>([&](auto P) {
                                 constexpr int r0 = P.value * 2;
@@ -4404,6 +4518,7 @@ namespace
                 const uint8_t *wp = nullptr;
                 const uint16_t *ws = nullptr;
                 const uint16_t *wm = nullptr;
+                std::uint8_t w_lay = 0u;
                 if constexpr (kFusedHalfWave)
                 {
                     is_up = (lane >= 32);
@@ -4414,6 +4529,7 @@ namespace
                     wp = sel_desc.payload;
                     ws = static_cast<const uint16_t *>(sel_desc.scales);
                     wm = static_cast<const uint16_t *>(sel_desc.mins);
+                    w_lay = sel_desc.metadata_layout;
                 }
                 else
                 {
@@ -4428,6 +4544,9 @@ namespace
                     wp = (uniform_gate || uniform_up) ? readfirstlanePtr(sel_desc.payload) : sel_desc.payload;
                     ws = (uniform_gate || uniform_up) ? readfirstlanePtr(static_cast<const uint16_t *>(sel_desc.scales)) : static_cast<const uint16_t *>(sel_desc.scales);
                     wm = (uniform_gate || uniform_up) ? readfirstlanePtr(static_cast<const uint16_t *>(sel_desc.mins)) : static_cast<const uint16_t *>(sel_desc.mins);
+                    w_lay = (uniform_gate || uniform_up)
+                        ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(sel_desc.metadata_layout))
+                        : sel_desc.metadata_layout;
                 }
 
                 float acc[kMoETM];
@@ -4438,11 +4557,11 @@ namespace
                 std::uint32_t lin = static_cast<std::uint32_t>(col);
                 const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
                 if (owns && bpr > 0)
-                    fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin, wcur);
+                    fetchFastWeightBlockPtrsU32<GateUpCB, true, false>(wp, ws, wm, w_lay, lin, 0u, uN, wcur);
                 if constexpr (kFusedHalfWave)
                 {
                     if (owns && bpr > 1)
-                        fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin + uN, wnxt);
+                        fetchFastWeightBlockPtrsU32<GateUpCB, true, false>(wp, ws, wm, w_lay, lin + uN, 1u, uN, wnxt);
                 }
 
                 if constexpr (kMoEGUKB == 8 && kMoEWave == 64)
@@ -4517,12 +4636,12 @@ namespace
                             {
                                 wcur = wnxt;
                                 if (owns && b + 2 < bpr)
-                                    fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin + uN, wnxt);
+                                    fetchFastWeightBlockPtrsU32<GateUpCB, true, false>(wp, ws, wm, w_lay, lin + uN, static_cast<std::uint32_t>(b + 2), uN, wnxt);
                             }
                             else
                             {
                                 if (owns && b + 1 < bpr)
-                                    fetchFastWeightBlockPtrsU32<GateUpCB, true>(wp, ws, wm, lin, wcur);
+                                    fetchFastWeightBlockPtrsU32<GateUpCB, true, false>(wp, ws, wm, w_lay, lin, static_cast<std::uint32_t>(b + 1), uN, wcur);
                             }
 
                             staticFor<kMoETM / 2>([&](auto P) {
@@ -4606,7 +4725,7 @@ namespace
                             unpackFastWeightBlock<GateUpCB>(wcur, w, wf_sc, wf_mn);
                             lin += N;
                             if (owns && b + 1 < bpr)
-                                fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, static_cast<std::size_t>(lin), wcur);
+                                fetchFastWeightBlockPtrs<GateUpCB>(wp, ws, wm, w_lay, static_cast<std::size_t>(lin), static_cast<std::uint32_t>(b + 1), static_cast<std::uint32_t>(col), uN, wcur);
 
                             staticFor<kMoETM / 2>([&](auto P) {
                                 constexpr int r0 = P.value * 2;
@@ -4835,11 +4954,10 @@ namespace
                         #pragma unroll 1
                         for (int kb = 0; kb < kb_len; ++kb)
                         {
-                            const std::size_t wlin =
-                                static_cast<std::size_t>(b0 + kb) * static_cast<std::size_t>(N) +
-                                static_cast<std::size_t>(col);
                             const prefill_universal::UniversalDecodedBlock blk =
-                                prefill_universal::decodeUniversalWeightBlock<true>(decoder, desc, wlin);
+                                prefill_universal::decodeUniversalWeightBlock<true, false>(
+                                    decoder, desc, static_cast<std::uint32_t>(b0 + kb),
+                                    static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(N));
                             prefill_universal::universalAccumulateRows<kMoETM>(
                                 acc, rows, blk, kind,
                                 [&](int r) __attribute__((always_inline)) -> int4 {
@@ -5061,11 +5179,13 @@ namespace
                     const uint8_t *wp = readfirstlanePtr(desc.payload);
                     const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(desc.scales));
                     const uint16_t *wm = readfirstlanePtr(static_cast<const uint16_t *>(desc.mins));
+                    const std::uint8_t w_lay = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(desc.metadata_layout));
+                    const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
                     FastWeightBlock<DownCB> wcur{};
                     {
                         const int col_init = col_start + freshTid();
                         if (col_init < col_end)
-                            fetchFastWeightBlockPtrsU32<DownCB, true>(wp, ws, wm, static_cast<std::uint32_t>(col_init), wcur);
+                            fetchFastWeightBlockPtrsU32<DownCB, true>(wp, ws, wm, w_lay, static_cast<std::uint32_t>(col_init), 0u, uN, wcur);
                     }
                     // Exact K=160 (bpr=5=KB): single burst-staged pass for ALL 5 K-blocks (1 vmcnt instead of 3!)
                     const int total_m = rows * kMoEKB;
@@ -5119,10 +5239,10 @@ namespace
                             const bool pf_uniform = has_nk ? (col0 + kThreads <= col_end) : (col0 + 2 * kThreads <= col_end);
                             if (pf_uniform || (has_nk ? owns : (col + kThreads < col_end)))
                             {
-                                const std::uint32_t pf_lin = has_nk
-                                    ? (static_cast<std::uint32_t>(kb + 1) * static_cast<std::uint32_t>(N) + static_cast<std::uint32_t>(col))
-                                    : static_cast<std::uint32_t>(col + kThreads);
-                                fetchFastWeightBlockPtrsU32<DownCB, true>(wp, ws, wm, pf_lin, wnext);
+                                const std::uint32_t pf_blk = has_nk ? static_cast<std::uint32_t>(kb + 1) : 0u;
+                                const std::uint32_t pf_col = has_nk ? static_cast<std::uint32_t>(col) : static_cast<std::uint32_t>(col + kThreads);
+                                const std::uint32_t pf_lin = pf_blk * uN + pf_col;
+                                fetchFastWeightBlockPtrsU32<DownCB, true>(wp, ws, wm, w_lay, pf_lin, pf_blk, uN, wnext);
                             }
 
                             staticFor<kFastTM / 2>([&](auto P) {
@@ -5239,7 +5359,7 @@ namespace
                             for (int kb = 0; kb < kb_len; ++kb)
                             {
                                 FastWeightBlock<DownCB> wcur{};
-                                if (owns) fetchFastWeightBlock<DownCB>(desc, static_cast<std::size_t>(b0 + kb) * N + col, wcur);
+                                if (owns) fetchFastWeightBlock<DownCB>(desc, static_cast<std::uint32_t>(b0 + kb), static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(N), wcur);
                                 int32_t w[8]; float wf_sc = 0.0f, wf_mn = 0.0f;
                                 unpackFastWeightBlock<DownCB>(wcur, w, wf_sc, wf_mn);
                                 staticFor<kMoETM>([&](auto R) {
@@ -5353,8 +5473,8 @@ namespace
                             {
                                 const prefill_universal::UniversalDecodedBlock blk =
                                     prefill_universal::decodeUniversalWeightBlock<true>(
-                                        decoder, desc, static_cast<std::size_t>(kb) * static_cast<std::size_t>(N) +
-                                                       static_cast<std::size_t>(col));
+                                        decoder, desc, static_cast<std::uint32_t>(kb),
+                                        static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(N));
                                 prefill_universal::universalAccumulateRows<kMoETM>(
                                     acc, rows, blk, kind,
                                     [&](int r) __attribute__((always_inline)) -> int4 { return smem.moe_dn.sA[kb].a[r][0]; },
@@ -5391,7 +5511,8 @@ namespace
                                 {
                                     const prefill_universal::UniversalDecodedBlock blk =
                                         prefill_universal::decodeUniversalWeightBlock(
-                                            decoder, desc, static_cast<std::size_t>(b0 + kb) * N + col);
+                                            decoder, desc, static_cast<std::uint32_t>(b0 + kb),
+                                            static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(N));
                                     prefill_universal::universalAccumulateRows<kMoETM>(
                                         acc, rows, blk, kind,
                                         [&](int r) __attribute__((always_inline)) -> int4 { return smem.moe_dn.sA[kb].a[r][0]; },
@@ -5758,7 +5879,7 @@ namespace
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
 #else
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 1 : 2)
 #endif
     void rocmRetainedPrefillHCFFNKernel(PrefillHCFFNInvocation inv)
     {
@@ -6075,7 +6196,10 @@ namespace
 
     bool isSupportedQuantisedCodebook(int cb) noexcept
     {
-        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24 || cb == 25;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 ||
+               cb == kNativeQuantisedIQ4XSSourceScaleCodebook ||
+               cb == kNativeQuantisedMXFP4Codebook ||
+               cb == kNativeQuantisedQ2_0Codebook;
     }
 
     bool isQuantisedOperandValid(const MatrixOperand &op, int n, int k) noexcept
@@ -6298,11 +6422,10 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks_per_cu, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        hipDeviceProp_t prop{};
-        st = hipGetDeviceProperties(&prop, device);
-        if (st == hipSuccess && active_blocks_per_cu > 0 && prop.multiProcessorCount > 0)
+        const int cu_count = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        if (active_blocks_per_cu > 0 && cu_count > 0)
         {
-            const int max_grid = active_blocks_per_cu * prop.multiProcessorCount;
+            const int max_grid = active_blocks_per_cu * cu_count;
             admission.invocation = sealed;
             admission.function = fn;
             admission.device = device;

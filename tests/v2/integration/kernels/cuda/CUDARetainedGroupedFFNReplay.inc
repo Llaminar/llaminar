@@ -46,30 +46,22 @@ constexpr GroupedTrace grouped_traces[]{
         {0xb8f224453b9f8225, 0xeef8fbf310208d31, 0xf4fe85e4afc0964c, 0x34160b5164c036d3, 0x3b96550b351865f3}},
     {320, 5, 19, RetainedGroupedFFNRole::Routed,
         {0xb8f224453b9f8225, 0xbf557f8b04f86960, 0xda9b2654f43f47be, 0x412a127abac3729e, 0x45205589d21569fa}},
-    {320, 5, 23, RetainedGroupedFFNRole::Routed,
-        {0xb8f224453b9f8225, 0xeef8fbf310208d31, 0xf4fe85e4afc0964c, 0x34160b5164c036d3, 0x3b96550b351865f3}},
     {320, 7, 19, RetainedGroupedFFNRole::Routed,
         {0xb8f224453b9f8225, 0x2d82a07d3bc126c9, 0x0b7e84d8fb1167ff, 0xe799bbb473a3bf3e, 0x35e3f8a8a5b60553}},
     {320, 19, 19, RetainedGroupedFFNRole::Routed,
         {0xb8f224453b9f8225, 0xd430edfaba17e3f8, 0xf2ab45308ae22458, 0xbb661c0e4f7308de, 0x108015c316489368}},
     {320, 19, 19, RetainedGroupedFFNRole::Shared,
         {0xb8f224453b9f8225, 0xd430edfaba17e3f8, 0xf2ab45308ae22458, 0xbb661c0e4f7308de, 0x108015c316489368}},
-    {320, 23, 19, RetainedGroupedFFNRole::Routed,
-        {0xb8f224453b9f8225, 0x2d82a07d3bc126c9, 0x0b7e84d8fb1167ff, 0xe799bbb473a3bf3e, 0x35e3f8a8a5b60553}},
     {640, 5, 7, RetainedGroupedFFNRole::Routed,
         {0x078c56d975841125, 0x356eb43ee2b19339, 0xdd5b9628258efb27, 0x3aac42018bc8975c, 0xf8cf6e8c4dd88976}},
     {640, 5, 19, RetainedGroupedFFNRole::Routed,
         {0x078c56d975841125, 0x589afcc72a12992c, 0x8f58be7a49d809d2, 0xad76ce603a5c7d91, 0x290df7a0a314cc83}},
-    {640, 5, 23, RetainedGroupedFFNRole::Routed,
-        {0x078c56d975841125, 0x356eb43ee2b19339, 0xdd5b9628258efb27, 0x3aac42018bc8975c, 0xf8cf6e8c4dd88976}},
     {640, 7, 19, RetainedGroupedFFNRole::Routed,
         {0x078c56d975841125, 0x417fea5cdbd89144, 0x5c6543c49275cfe8, 0x38923366f4a2222d, 0x9242f0f650e16e3b}},
     {640, 19, 19, RetainedGroupedFFNRole::Routed,
         {0x078c56d975841125, 0xce0f45196e463cd5, 0x779a5772c6acb182, 0x98b9ac6cdd3dd7ae, 0x011546f12b9d2c99}},
     {640, 19, 19, RetainedGroupedFFNRole::Shared,
         {0x078c56d975841125, 0xce0f45196e463cd5, 0x779a5772c6acb182, 0x98b9ac6cdd3dd7ae, 0x011546f12b9d2c99}},
-    {640, 23, 19, RetainedGroupedFFNRole::Routed,
-        {0x078c56d975841125, 0x417fea5cdbd89144, 0x5c6543c49275cfe8, 0x38923366f4a2222d, 0x9242f0f650e16e3b}},
 };
 
 /** @brief Replay one recorded grouped operand range using its actual retained kernels. */
@@ -95,11 +87,9 @@ void replayGroupedPackets(const GroupedTrace& trace, int ordinal)
     Array<RetainedGroupedFFNRow> work{capacity};
     work.set(native, [&](std::size_t i) {
         const auto seed = 51u + 3u * unsigned(i);
-        const auto moved_gate = trace.gate == kNativeQuantisedExpandedInt8MinCodebook;
-        const auto moved_down = trace.down == kNativeQuantisedExpandedInt8MinCodebook;
-        return RetainedGroupedFFNRow{{weight(trace.width, hidden, gate_source, seed, moved_gate),
-                weight(trace.width, hidden, gate_source, seed + 1, moved_gate),
-                weight(hidden, trace.width, down_source, seed + 2, moved_down)},
+        return RetainedGroupedFFNRow{{weight(trace.width, hidden, gate_source, seed, false),
+                weight(trace.width, hidden, gate_source, seed + 1, false),
+                weight(hidden, trace.width, down_source, seed + 2, false)},
             input_codes.data() + i * hidden, input_scales.data() + i * hidden_packets,
             down_codes.data() + i * trace.width, down_scales.data() + i * packets,
             output.data() + i * hidden};

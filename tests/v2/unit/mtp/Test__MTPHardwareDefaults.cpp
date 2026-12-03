@@ -313,8 +313,14 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectBatchAndRetainedMTP)
     auto config = original;
     config.batch_size = 2;
     expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    // Single-request MTP on homogeneous rank-local MI50 domains shares the
+    // VocabularySharded LM_HEAD + NativeVocabularyAllGather policy.
     config = original;
     config.mtp.enabled = true;
+    expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    config = original;
+    config.mtp.enabled = true;
+    config.mtp.max_request_batch = 2;
     expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
     config = original;
     config.mtp.graph_capacity_draft_tokens = 1;
@@ -330,10 +336,14 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherTopologyAndOwnership
 {
     const auto model = ordinaryQFN();
     const auto expected = MTPTerminalHeadPolicy::MirroredFullVocabulary;
-    for (const int count : {1, 2, 3, 8})
+    {
+        const auto [config, cluster] = ordinaryQFNLocalTP(1);
+        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+    }
+    for (const int count : {2, 3, 8})
     {
         const auto [config, cluster] = ordinaryQFNLocalTP(count);
-        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+        expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
     }
     const auto [original, observed] = ordinaryQFNLocalTP();
     auto cluster = observed;

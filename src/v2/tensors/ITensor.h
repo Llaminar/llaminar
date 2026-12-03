@@ -495,7 +495,8 @@ namespace llaminar2
         constexpr int TQ4 = 27;
         constexpr int TQ8 = 28;
         constexpr int AQ8 = 29;
-        constexpr int Q2_0 = 30;
+        constexpr int MXFP4 = 30;
+        constexpr int Q2_0 = 31;
     }
 
 } // namespace llaminar2

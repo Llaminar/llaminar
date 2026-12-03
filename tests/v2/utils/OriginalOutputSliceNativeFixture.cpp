@@ -345,7 +345,9 @@ struct State
                 const bool producer=device.is_cuda()
                     ? node.name.find("nativeQuantisedTC_BK64")!=std::string::npos ||
                       node.name.find("nativeQuantisedTC_BK256")!=std::string::npos
-                    : node.name.find("native_quantised_gemm_kernel")!=std::string::npos;
+                    : node.name.find("native_quantised_gemm_kernel")!=std::string::npos ||
+                      node.name.find("native_quantised_gemm_skinny_splitk_kernel")!=std::string::npos ||
+                      node.name.find("native_quantised_q8_")!=std::string::npos;
                 require(node.name.find("gemv_native_quantised")==std::string::npos,
                     "ordinary bulk graph contains a native GEMV/verifier producer");
                 if (!producer) continue;

@@ -2097,17 +2097,20 @@ __global__ void softmax_topk_decode_descriptors_kernel(
 
         auto compute_16 = [&](int base_blk) -> float {
             const int blk = base_blk + blk_in_16;
-            if (blk >= blocks_per_row)
-                return 0.0f;
-            const int idx = (blk << 1) + half;
-            const int4 w = w4_row[idx];
-            const int4 h = sh_h4[idx];
-            int dot = __dp4a(h.x, w.x, 0);
-            dot = __dp4a(h.y, w.y, dot);
-            dot = __dp4a(h.z, w.z, dot);
-            dot = __dp4a(h.w, w.w, dot);
+            const bool valid = blk < blocks_per_row;
+            int dot = 0;
+            if (valid)
+            {
+                const int idx = (blk << 1) + half;
+                const int4 w = w4_row[idx];
+                const int4 h = sh_h4[idx];
+                dot = __dp4a(h.x, w.x, 0);
+                dot = __dp4a(h.y, w.y, dot);
+                dot = __dp4a(h.z, w.z, dot);
+                dot = __dp4a(h.w, w.w, dot);
+            }
             const int full = dot + __shfl_xor_sync(0xffffffffu, dot, 1);
-            return static_cast<float>(full) * sh_hscales[blk] * gate_scales[scale_base + blk];
+            return valid ? (static_cast<float>(full) * sh_hscales[blk] * gate_scales[scale_base + blk]) : 0.0f;
         };
 
         const int src_lane = (lane & 15) << 1;

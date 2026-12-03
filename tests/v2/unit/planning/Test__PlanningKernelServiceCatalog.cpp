@@ -30,6 +30,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include "fixtures/backends/NativeGraphObjectGeometryRecordedAccess.h"
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -847,7 +848,8 @@ namespace
             if (found || candidate.membership.discoveryRanks() != std::vector<int>{0}) return;
             found = AdmittedOrchestrationCandidate::admit(std::move(candidate), source,
                 {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
-                 .maximum_cached_prefill_buckets = 8, .retained_host_services = host_services});
+                 .maximum_cached_prefill_buckets = 8, .retained_host_services = host_services,
+                 .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
         });
         if (!found) throw std::logic_error("No request-cost fixture candidate");
         return std::move(*found);
@@ -1104,7 +1106,8 @@ namespace {
         visitAutomaticOrchestrationCandidates(request,source.metadata(),cluster,[&](auto proposal){
             if(selected || proposal.membership.discoveryRanks()!=std::vector<int>{discovery_rank})return;
             auto admitted=AdmittedOrchestrationCandidate::admit(std::move(proposal),source,
-                {.prefill_bucket_rows={32,64},.minimum_prefill_sequence_rows=1,.maximum_cached_prefill_buckets=8});
+                {.prefill_bucket_rows={32,64},.minimum_prefill_sequence_rows=1,.maximum_cached_prefill_buckets=8,
+                 .native_graph_objects=test::NativeGraphObjectGeometryRecordedAccess::uniform()});
             if(admitted.devicePlans().size()==1 && admitted.devicePlans()[0].device.ordinal==ordinal)selected.emplace(std::move(admitted));});
         if(!selected)throw std::logic_error("No exact median compute fixture candidate");return std::move(*selected);
     }
@@ -1256,7 +1259,8 @@ TEST(PlanningRequestCostModel, MappedOverlayDoesNotSubstituteNativePeerMeasureme
             selected.emplace(AdmittedOrchestrationCandidate::admit(std::move(proposal), source,
                 {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
                  .maximum_cached_prefill_buckets = 8,
-                 .retained_host_services = planningHostServiceBudgets(cluster.world_size)}));
+                 .retained_host_services = planningHostServiceBudgets(cluster.world_size),
+                 .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()}));
         });
         ASSERT_TRUE(selected) << "Expected one GPU continuation plus a host-owned CPU expert tier; proposals=" << proposals;
         const auto &candidate = *selected;
@@ -1376,7 +1380,8 @@ TEST_P(PipelineRequestCost, HybridMoEUsesStageScopedEvidence)
         config.routed_expert_compute_policy = RoutedExpertComputePolicy::GateUpOwnedDownColumns;
         const auto admitted = AdmittedOrchestrationCandidate::admit(
             {OrchestrationStrategy::PipelineParallel, ExecutionRankMembership(cluster, {0}), std::move(config)}, source,
-            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8});
+            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1, .maximum_cached_prefill_buckets = 8,
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
         const auto estimate = costs.evaluate(admitted, {64, 16});
         EXPECT_GT(estimate.requestSeconds(), 0);
         EXPECT_NE(estimate.evidence().find("all-expert down slices"), std::string::npos);
@@ -1432,7 +1437,7 @@ TEST(PlanningWeightServiceModel, ExpertGroupingAndReplicationPreserveAllNativeFo
     using T = GGUFTensorType;
     const std::vector formats{T::F32, T::F16, T::BF16, T::Q4_0, T::Q4_1, T::Q5_0, T::Q5_1, T::Q8_0,
         T::Q2_K, T::Q3_K, T::Q4_K, T::Q5_K, T::Q6_K, T::Q8_K, T::IQ1_S, T::IQ1_M,
-        T::IQ2_XXS, T::IQ2_XS, T::IQ2_S, T::IQ3_XXS, T::IQ3_S, T::IQ4_NL, T::IQ4_XS};
+        T::IQ2_XXS, T::IQ2_XS, T::IQ2_S, T::IQ3_XXS, T::IQ3_S, T::IQ4_NL, T::IQ4_XS, T::MXFP4};
     const auto cluster = inventory();
     for (auto format : formats)
     {
@@ -1492,7 +1497,7 @@ TEST(PlanningWeightServiceModel, ProjectionWorkChargesDownAtZeroOwnersAllNativeF
     using T = GGUFTensorType;
     const std::vector formats{T::F32, T::F16, T::BF16, T::Q4_0, T::Q4_1, T::Q5_0, T::Q5_1, T::Q8_0,
         T::Q2_K, T::Q3_K, T::Q4_K, T::Q5_K, T::Q6_K, T::Q8_K, T::IQ1_S, T::IQ1_M,
-        T::IQ2_XXS, T::IQ2_XS, T::IQ2_S, T::IQ3_XXS, T::IQ3_S, T::IQ4_NL, T::IQ4_XS};
+        T::IQ2_XXS, T::IQ2_XS, T::IQ2_S, T::IQ3_XXS, T::IQ3_S, T::IQ4_NL, T::IQ4_XS, T::MXFP4};
     const auto cluster = inventory();
     for (const auto format : formats)
     {
@@ -1709,7 +1714,8 @@ TEST(PlanningRequestCostModel, MovableTensorShardedGpuCpuCohortsUseOriginalQuota
         admitted.emplace(AdmittedOrchestrationCandidate::admit(std::move(proposal), source,
             {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
              .maximum_cached_prefill_buckets = 8,
-             .retained_host_services = planningHostServiceBudgets(cluster.world_size)}));
+             .retained_host_services = planningHostServiceBudgets(cluster.world_size),
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()}));
     });
     ASSERT_TRUE(admitted) << "Automatic search omitted the original GPU TP2 + CPU TP2 topology";
     EXPECT_EQ(admitted->config().moe_rebalance.mode, MoERebalanceRuntimeMode::Dynamic);
@@ -2307,6 +2313,43 @@ TEST(PlanningKernelServiceCatalog, RankLocalGPUOwnershipFiltersNativeAndHostDevi
     EXPECT_TRUE(no_native.native().empty());
     EXPECT_TRUE(no_native.hostDevice().empty());
     EXPECT_EQ(no_native.mpi().size(), 18u);
+}
+
+/** @test Duplicate NUMA-local visibility assigns each physical GPU exactly one arithmetic reporter. */
+TEST(PlanningKernelServiceCatalog, RankLocalGPUOwnershipDeduplicatesPreparedArithmeticReporters)
+{
+    auto cluster = inventory();
+    cluster.ranks[0].cpu.numa_node = 0;
+    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    {
+        const AutomaticOrchestrationRequest selection({.only_backends = std::vector{backend}});
+        const auto observers = PlanningKernelServiceCatalog::observers(cluster, selection);
+        ASSERT_EQ(observers.size(), 2u);
+        std::set<std::pair<int, std::string>> physical;
+        std::set<int> reporters;
+        for (const auto &observer : observers)
+        {
+            EXPECT_EQ(observer.device().type, backend);
+            EXPECT_TRUE(physical.emplace(observer.physicalNode(), observer.uuid()).second);
+            EXPECT_NO_THROW(requireRankLocalGPUOwnership(cluster.ranks.at(observer.discoveryRank()),
+                observer.device(), "prepared arithmetic reporter"));
+            reporters.insert(observer.discoveryRank());
+        }
+        EXPECT_EQ(reporters, (std::set<int>{0, 2}));
+        EXPECT_EQ(observers.front().device().ordinal, 4);
+        EXPECT_EQ(std::count_if(observers.begin(), observers.end(),
+            [](const auto &observer) { return observer.physicalNode() == 0; }), 1);
+        auto distinct = cluster;
+        auto &peer = distinct.ranks[1].gpus;
+        const auto gpu = std::find_if(peer.begin(), peer.end(), [&](const auto &value) { return value.type == backend; });
+        ASSERT_NE(gpu, peer.end());
+        gpu->uuid = "distinct-owned-peer";
+        const auto distinct_observers = PlanningKernelServiceCatalog::observers(distinct, selection);
+        ASSERT_EQ(distinct_observers.size(), 3u);
+        EXPECT_EQ(std::count_if(distinct_observers.begin(), distinct_observers.end(),
+            [](const auto &observer) { return observer.physicalNode() == 0; }), 2);
+
+    }
 }
 
 /** @test Locality filtering cannot turn corrupt visible inventory into an empty valid roster. */

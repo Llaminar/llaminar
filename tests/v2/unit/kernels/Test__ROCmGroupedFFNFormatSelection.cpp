@@ -52,24 +52,23 @@ TEST(ROCmGroupedFFNFormatSelection, AllSourceAndMigrationFormatsRetainIndependen
         const auto& source=*entry.metadata;
         const auto routed=reachable(source);
         const auto policy=nativeQuantisedCodebookMaskBit(canonicalDeviceVnniCodebookId(source.codebook_id));
-        for(auto physical:{canonicalDeviceVnniCodebookId(source),migrationStableDeviceVnniFormat(source).codebook_id}) {
-            for(unsigned role=0;role<3;++role) {
-                std::array weights{matrix(formats::Q8_0,19,false),matrix(formats::Q8_0,19,false),
-                                   matrix(formats::Q8_0,19,true)};
-                weights[role]=matrix(source,physical,role==2);
-                const auto program=ffn::declareSourceFormats(160,shared,routed,q8,sources(source,source,formats::Q8_0),weights);
-                EXPECT_EQ(program.routedColumns(),160);
-                EXPECT_EQ(program.sharedColumns(),shared);
-                EXPECT_EQ(program.formats().routedGateUp.policy_codebook_mask,policy);
-                EXPECT_EQ(program.formats().routedDown.execution_codebook_mask,q8.execution_codebook_mask);
-                for(unsigned index=0;index<3;++index) {
-                    EXPECT_EQ(program.formats().shared[index].execution_codebook_mask,
-                        index==role?nativeQuantisedCodebookMaskBit(physical):q8.execution_codebook_mask);
-                    EXPECT_EQ(program.formats().shared[index].policy_codebook_mask,index==role?policy:q8.policy_codebook_mask);
-                }
-                EXPECT_EQ(program.family(),rocm::ResidentMoEFFNDecoderProgram::fromExecutionMask(
-                    routed.execution_codebook_mask|q8.execution_codebook_mask|nativeQuantisedCodebookMaskBit(physical)).groups());
+        const auto physical=canonicalDeviceVnniCodebookId(source);
+        for(unsigned role=0;role<3;++role) {
+            std::array weights{matrix(formats::Q8_0,19,false),matrix(formats::Q8_0,19,false),
+                               matrix(formats::Q8_0,19,true)};
+            weights[role]=matrix(source,physical,role==2);
+            const auto program=ffn::declareSourceFormats(160,shared,routed,q8,sources(source,source,formats::Q8_0),weights);
+            EXPECT_EQ(program.routedColumns(),160);
+            EXPECT_EQ(program.sharedColumns(),shared);
+            EXPECT_EQ(program.formats().routedGateUp.policy_codebook_mask,policy);
+            EXPECT_EQ(program.formats().routedDown.execution_codebook_mask,q8.execution_codebook_mask);
+            for(unsigned index=0;index<3;++index) {
+                EXPECT_EQ(program.formats().shared[index].execution_codebook_mask,
+                    index==role?nativeQuantisedCodebookMaskBit(physical):q8.execution_codebook_mask);
+                EXPECT_EQ(program.formats().shared[index].policy_codebook_mask,index==role?policy:q8.policy_codebook_mask);
             }
+            EXPECT_EQ(program.family(),rocm::ResidentMoEFFNDecoderProgram::fromExecutionMask(
+                routed.execution_codebook_mask|q8.execution_codebook_mask|nativeQuantisedCodebookMaskBit(physical)).groups());
         }
     }
 }
@@ -77,10 +76,11 @@ TEST(ROCmGroupedFFNFormatSelection, AllSourceAndMigrationFormatsRetainIndependen
 /** @test An indexed gate schedule depends on its gate/up readers, including every encoding reachable by movement. */
 TEST(ROCmGroupedFFNFormatSelection, IndexedGateReadersAreIndependentOfDownAndRejectMixedEncodings)
 {
-    const auto& gate=formats::IQ3_XXS;
     const auto& sharedGate=formats::IQ2_S;
+    for(const auto* gate_format:{&formats::IQ3_XXS,&formats::Q5_K})
     for(const auto* down:{&formats::Q5_1,&formats::Q6_K}) {
-        SCOPED_TRACE(down->codebook_id);
+        const auto& gate=*gate_format;
+        SCOPED_TRACE(::testing::Message()<<int(gate.codebook_id)<<' '<<int(down->codebook_id));
         const std::array weights{matrix(sharedGate,sharedGate.codebook_id,false),
             matrix(sharedGate,sharedGate.codebook_id,false),matrix(*down,down->codebook_id,true)};
         const auto declare=[&](bool movable) {
@@ -89,7 +89,7 @@ TEST(ROCmGroupedFFNFormatSelection, IndexedGateReadersAreIndependentOfDownAndRej
         };
         const auto compact=declare(false);
         EXPECT_TRUE(compact.hasOriginalGateReaders(gate,sharedGate,weights));
-        EXPECT_FALSE(declare(true).hasOriginalGateReaders(gate,sharedGate,weights));
+        EXPECT_TRUE(declare(true).hasOriginalGateReaders(gate,sharedGate,weights));
         EXPECT_FALSE(compact.hasOriginalGateReaders(formats::IQ3_S,sharedGate,weights));
         for(unsigned role=0;role<2;++role) {
             auto changed=weights;
@@ -190,8 +190,11 @@ TEST(ROCmGroupedFFNFormatSelection, FixedQ5PitchRequiresMeasuredWidthsAndExactGa
         EXPECT_FALSE(classify(160,width,q5,q5k,sharedWeights(width,formats::Q8_0)));
     EXPECT_FALSE(classify(160,160,q5,sources(formats::Q5_K,formats::Q5_1,formats::Q8_0),exact));
     EXPECT_FALSE(classify(160,160,q5,q5k,sharedWeights(160,formats::Q8_K)));
-    // CompactFiveBit keeps Q5_K on single physical reader cb=7 across CPU<->GPU migration.
-    EXPECT_EQ(classify(160,160,reachable(formats::Q5_K,true),q5k,exact),ffn::FixedQ5GatePitch::F160);
+    const auto movable_q5 = reachable(formats::Q5_K);
+    EXPECT_EQ(movable_q5.execution_codebook_mask,q5.execution_codebook_mask);
+    EXPECT_EQ(movable_q5.policy_codebook_mask,q5.policy_codebook_mask);
+    for(int width:{128,160,256})
+        EXPECT_EQ(classify(width,160,movable_q5,q5k,exact),static_cast<ffn::FixedQ5GatePitch>(width));
 }
 
 /** @test A fixed down reader must remain correct for every descriptor reachable after a move. */
@@ -219,9 +222,13 @@ TEST(ROCmGroupedFFNFormatSelection, PairedDownRequiresOriginalSourcePitchAndSing
                         q4,reachable(formats::Q5_K,false),formats::Q8_0));
     EXPECT_EQ(select(256,160,original,reachable(formats::Q4_K,true),q51,formats::Q8_0),
               ffn::FixedQ51DownPitch::F256);
-    // CompactFiveBit keeps Q5_1 on single physical reader cb=7 across CPU<->GPU migration.
-    EXPECT_EQ(select(256,160,original,q4,reachable(formats::Q5_1,true),formats::Q8_0),
-              ffn::FixedQ51DownPitch::F256);
+    // CPU migration preserves the plain Q5_1 physical reader and K32 policy.
+    const auto movable_q51 = reachable(formats::Q5_1,true);
+    EXPECT_EQ(movable_q51.execution_codebook_mask,q51.execution_codebook_mask);
+    EXPECT_EQ(movable_q51.policy_codebook_mask,q51.policy_codebook_mask);
+    for(int width:{128,256})
+        EXPECT_EQ(select(width,160,original,q4,movable_q51,formats::Q8_0),
+                  static_cast<ffn::FixedQ51DownPitch>(width));
 }
 
 #endif
@@ -270,3 +277,34 @@ TEST(ROCmGroupedFFNFormatSelection, MeasuredSumAdmissionDistinguishesSourceAlias
 /** Raw runtime pointers cannot issue the receipt accepted by the numerical launcher. */
 static_assert(!std::is_constructible_v<ffn::BoundSourceFormatProgram,const ffn::Program&,
     llaminar2::DeviceMoELayerRuntime*,int>);
+
+/**
+ * @test Every compiled family covers the envelope that selects it. The
+ * linear | iq3/iq4 | iq1/iq2 family omits MXFP4 (gfx906 register budget), so
+ * MXFP4 with exactly those groups selects the complete union; MXFP4 elsewhere
+ * keeps its smallest group union.
+ */
+TEST(ROCmGroupedFFNFormatSelection, ResidentFamiliesCoverTheirEnvelopeIncludingMXFP4)
+{
+    using Program=llaminar2::rocm::ResidentMoEFFNDecoderProgram;
+    const std::uint32_t mxfp4=1u<<llaminar2::kNativeQuantisedMXFP4Codebook;
+    EXPECT_EQ(Program::familyMask<14>()&mxfp4,0u);
+    EXPECT_NE(Program::familyMask<4>()&mxfp4,0u);
+    EXPECT_NE(Program::familyMask<15>()&mxfp4,0u);
+    const std::uint32_t linear=1u<<0,iq1=1u<<13,affine=1u<<5;
+    EXPECT_EQ(Program::fromExecutionMask(mxfp4).groups(),4u);
+    EXPECT_EQ(Program::fromExecutionMask(mxfp4|iq1).groups(),12u);
+    EXPECT_EQ(Program::fromExecutionMask(mxfp4|linear|iq1).groups(),15u);
+    EXPECT_EQ(Program::fromExecutionMask(mxfp4|linear|iq1|affine).groups(),15u);
+    EXPECT_EQ(Program::fromExecutionMask((1u<<4)|linear|iq1).groups(),14u);
+    // Exhaustive over every supported decoder combination of up to three.
+    std::vector<std::uint32_t> bits;
+    for(unsigned b=0;b<32;++b)if(Program::all_decoders&(1u<<b))bits.push_back(1u<<b);
+    for(std::size_t i=0;i<bits.size();++i)for(std::size_t j=i;j<bits.size();++j)for(std::size_t k=j;k<bits.size();++k)
+    {
+        const auto required=bits[i]|bits[j]|bits[k];
+        const auto program=Program::fromExecutionMask(required);
+        EXPECT_EQ(required&~program.executionMask(),0u) << required;
+        EXPECT_EQ(program.executionMask(),Program::familyMaskFor(program.groups()));
+    }
+}

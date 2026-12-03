@@ -92,20 +92,15 @@ namespace llaminar2::test
          * @return The native plane layout shared by the fixture and its reader.
          */
         template <uint8_t CodebookId>
-        consteval NativeQuantisedMigrationStableDeviceFormat weightLayout()
+        consteval NativeQuantisedDeviceFormat weightLayout()
         {
-            if constexpr (CodebookId == kNativeQuantisedExpandedInt8MinCodebook)
-                return {CodebookId, 32, true, false};
-            else
+            for (const auto &source : native_quantised_formats::kAllSourceFormats)
             {
-                for (const auto &source : native_quantised_formats::kAllSourceFormats)
-                {
-                    const auto layout = canonicalDeviceVnniFormat(*source.metadata);
-                    if (layout.codebook_id == CodebookId)
-                        return layout;
-                }
-                return {};
+                const auto layout = canonicalDeviceVnniFormat(*source.metadata);
+                if (layout.codebook_id == CodebookId)
+                    return layout;
             }
+            return {};
         }
 
         /**
@@ -403,10 +398,12 @@ namespace llaminar2::test
         case 16: return weightPacketReader<16>(phase, access);
         case 17: return weightPacketReader<17>(phase, access);
         case 19: return weightPacketReader<19>(phase, access);
-        case kNativeQuantisedExpandedInt8MinCodebook:
-            return weightPacketReader<kNativeQuantisedExpandedInt8MinCodebook>(phase, access);
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
             return weightPacketReader<kNativeQuantisedIQ4XSSourceScaleCodebook>(phase, access);
+        case kNativeQuantisedMXFP4Codebook:
+            return weightPacketReader<kNativeQuantisedMXFP4Codebook>(phase, access);
+        case kNativeQuantisedQ2_0Codebook:
+            return weightPacketReader<kNativeQuantisedQ2_0Codebook>(phase, access);
         default: return nullptr;
         }
     }

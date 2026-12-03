@@ -11,6 +11,7 @@
 #include "ROCmQuantisedEpilogues.h"
 #include "kernels/common/ProjectionRowWork.h"
 #include "kernels/common/CapturedVerifierExtent.h"
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include <cstdint>
 #include <optional>
@@ -41,6 +42,10 @@ struct NativeQuantisedSmallMBatchedArgs
     float* output[NATIVE_QUANTISED_SMALL_M_MAX_BATCH] = {};
     float* partial[NATIVE_QUANTISED_SMALL_M_MAX_BATCH] = {};
     uint8_t codebook[NATIVE_QUANTISED_SMALL_M_MAX_BATCH] = {};
+    /// Packed metadata layout per projection (nativeQuantisedMetadataLayout): zero
+    /// for per-block planes; a superblock-coded matrix carries its codes in
+    /// `scales` and its per-superblock d/dmin words in `mins` (no emins).
+    uint8_t metadata_layout[NATIVE_QUANTISED_SMALL_M_MAX_BATCH] = {};
     // Preserve the aligned projection planes at the front of the launch ABI.
     // Row admission dies before decoder dispatch, unlike those live operands.
     llaminar2::DeviceRowRange rows; ///< Original prefix/grid geometry.
@@ -116,9 +121,31 @@ struct NativeQuantisedVerifierBundleMember {
     const uint8_t *weights = nullptr;
     const uint16_t *scales = nullptr, *mins = nullptr;
     const uint32_t *emins = nullptr;
+    /// Packed metadata layout of these planes (nativeQuantisedMetadataLayout);
+    /// zero is the per-block representation.
+    uint8_t metadata_layout = 0;
     float *output = nullptr;
     int n = 0;
     NativeQuantisedSourceIdentity source{};
+
+    /**
+     * @brief Record the complete prepared plane binding for bundle and GDN authentication.
+     * @param matrix Admitted original matrix, before policy subgrouping.
+     * @param output Original destination for this projection.
+     * @return Exact member identity, including coded phase and code-bit offset.
+     */
+    [[nodiscard]] static constexpr NativeQuantisedVerifierBundleMember bind(
+        const DeviceNativeQuantisedMatrixDesc &matrix, float *output) noexcept
+    {
+        return {.weights = matrix.payload,
+                .scales = static_cast<const uint16_t *>(matrix.scales),
+                .mins = static_cast<const uint16_t *>(matrix.mins),
+                .emins = static_cast<const uint32_t *>(matrix.emins),
+                .metadata_layout = matrix.metadata_layout,
+                .output = output, .n = matrix.n,
+                .source = {matrix.source_codebook_id, bool(matrix.source_is_superblock),
+                           bool(matrix.source_identity_present)}};
+    }
 };
 /** @brief Fixed-size source and activation provenance for one complete stage operation. */
 struct NativeQuantisedVerifierBundleOperation {
@@ -162,6 +189,16 @@ private:
 [[nodiscard]] bool hasNativeQuantisedMaterializedHead() noexcept;
 /** @brief First-class grouped implementations; Automatic retains qualified selection. */
 enum class NativeQuantisedVerifierCandidate { Automatic, Dot4, WmmaM16N64 };
+/**
+ * @brief Whether automatic verifier selection may qualify WMMA for a decoder.
+ * @param physical_codebook Actual execution decoder identity.
+ * @return False for MXFP4, which has no gfx1100 verifier measurement; its rows
+ *         stay on the ordered dot4 producer unless explicitly selected.
+ */
+[[nodiscard]] constexpr bool nativeQuantisedVerifierWmmaQualified(std::uint8_t physical_codebook) noexcept
+{
+    return physical_codebook != kNativeQuantisedMXFP4Codebook;
+}
 /** @brief Construction-only selection bound to one authenticated device. */
 struct NativeQuantisedVerifierSelection {
     NativeQuantisedVerifierCandidate candidate; ///< Exact implementation identity.

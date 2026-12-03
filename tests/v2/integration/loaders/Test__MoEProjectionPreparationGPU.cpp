@@ -36,6 +36,7 @@
 #include "mocks/MockModelLoader.h"
 #include "mocks/MockMPIContext.h"
 #include "tensors/TensorFactory.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "utils/GpuPreparedGemmHarness.h"
 #include "utils/QuantizedVerifierFormats.h"
 #include "utils/PlanningGGUFFixture.h"
@@ -149,6 +150,58 @@ void expectPlane(DeviceId device, void *stream, const void *candidate, const voi
         ASSERT_EQ(std::memcmp(actual.data() + block * projection.rows * bytes_per_block,
             expected.data() + (block * projection.source_rows + projection.first_row) * bytes_per_block,
             projection.rows * bytes_per_block), 0) << "K block=" << block;
+}
+
+/** @brief Compare prepared metadata planes across PerBlock and SuperblockCoded layouts. */
+void expectMetadataPlanes(DeviceId device, void *stream,
+    const DeviceNativeQuantisedMatrixDesc &actual, const DeviceNativeQuantisedMatrixDesc &expected,
+    const NativeQuantisedFormatInfo &metadata,
+    const MoEExpertProjectionOwnership::Projection &projection)
+{
+    ASSERT_EQ(actual.metadata_layout, expected.metadata_layout);
+    const size_t k_blocks = static_cast<size_t>(projection.source_columns) / 32;
+    if (nativeQuantisedLayoutRepresentation(actual.metadata_layout) ==
+        NativeQuantisedMetadataRepresentation::SuperblockCoded)
+    {
+        EXPECT_EQ(actual.emins, nullptr);
+        EXPECT_EQ(expected.emins, nullptr);
+        const uint32_t phase = nativeQuantisedLayoutPhase(actual.metadata_layout);
+        const auto actual_bytes = NativeQuantisedMetadataPlaneBytes::coded(
+            actual.codebook_id, static_cast<size_t>(projection.rows), static_cast<uint32_t>(k_blocks), phase);
+        const auto expected_bytes = NativeQuantisedMetadataPlaneBytes::coded(
+            expected.codebook_id, static_cast<size_t>(projection.source_rows), static_cast<uint32_t>(k_blocks), phase);
+        const uint32_t code_bits = native_quantised_superblock::superblockCodePlaneBits(actual.codebook_id);
+        if (code_bits > 0u)
+        {
+            const auto actual_codes = download(device, stream, actual.scales, actual_bytes.scales);
+            const auto expected_codes = download(device, stream, expected.scales, expected_bytes.scales);
+            for (size_t block = 0; block < k_blocks; ++block)
+                for (size_t row = 0; row < static_cast<size_t>(projection.rows); ++row)
+                {
+                    const size_t actual_bit = (block * static_cast<size_t>(projection.rows) + row) * code_bits;
+                    const size_t expected_bit = (block * static_cast<size_t>(projection.source_rows) +
+                        static_cast<size_t>(projection.first_row) + row) * code_bits;
+                    ASSERT_EQ(native_quantised_superblock::loadPackedBits(actual_codes.data(), actual_bit, code_bits),
+                        native_quantised_superblock::loadPackedBits(expected_codes.data(), expected_bit, code_bits))
+                        << "K block=" << block << " row=" << row;
+                }
+        }
+        const size_t superblocks = native_quantised_superblock::superblocksPerRow(static_cast<uint32_t>(k_blocks), phase);
+        const size_t field_bytes = native_quantised_superblock::superblockFieldBytes(actual.codebook_id);
+        const auto actual_sb = download(device, stream, actual.mins, actual_bytes.secondary);
+        const auto expected_sb = download(device, stream, expected.mins, expected_bytes.secondary);
+        for (size_t sb = 0; sb < superblocks; ++sb)
+            ASSERT_EQ(std::memcmp(actual_sb.data() + sb * projection.rows * field_bytes,
+                expected_sb.data() + (sb * projection.source_rows + projection.first_row) * field_bytes,
+                projection.rows * field_bytes), 0) << "superblock=" << sb;
+        return;
+    }
+    expectPlane(device, stream, actual.scales, expected.scales,
+        nativeQuantisedScalePlaneBytes(actual.codebook_id), projection);
+    if (metadata.is_asymmetric)
+        expectPlane(device, stream, actual.mins, expected.mins, sizeof(uint16_t), projection);
+    if (metadata.has_emins)
+        expectPlane(device, stream, actual.emins, expected.emins, sizeof(uint32_t), projection);
 }
 
 /** @brief Join terminal observations before fixture storage or a graph retires. */
@@ -448,7 +501,11 @@ void prove(DeviceId first)
                     max_raw_bytes = std::max(max_raw_bytes,
                         shape.rows == whole.rows ? matrix_raw * ids.size() : matrix_raw);
                 }
-                EXPECT_EQ(planned_bytes, complete_bytes * kGeometry.experts / degree);
+                // Per-slice 256B plane alignment on degree-partitioned projections can add
+                // bounded per-plane rounding relative to whole-matrix bytes / degree.
+                EXPECT_GE(planned_bytes, complete_bytes * kGeometry.experts / degree);
+                EXPECT_LE(planned_bytes, complete_bytes * kGeometry.experts / degree +
+                    kGeometry.experts * kRoles.size() * 3u * 256u);
                 const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
                     .total_bytes = 256u << 20, .admission_available_bytes = 256u << 20};
                 const PhysicalMemoryResource host{.world_rank = 0, .device = DeviceId::cpu(),
@@ -488,7 +545,10 @@ void prove(DeviceId first)
                     if (line.identity.device == device && line.owner == PhysicalMemoryOwner::RoutedExpertWeights)
                     {
                         found_weight_owner = true;
-                        EXPECT_EQ(line.materialized_new_bytes, planned_bytes);
+                        // Coalesced SuperblockCoded slabs share one code-plane padding tail across
+                        // merged experts, so actual materialized bytes are <= per-expert BOM bytes.
+                        EXPECT_LE(line.materialized_new_bytes, planned_bytes);
+                        EXPECT_GT(line.materialized_new_bytes, 0u);
                         EXPECT_EQ(line.planned_new_bytes, planned_bytes);
                     }
                 ASSERT_TRUE(found_weight_owner);
@@ -587,11 +647,7 @@ void prove(DeviceId first)
                         const auto *metadata = native_quantised_formats::forQuantType(format.name);
                         ASSERT_NE(metadata, nullptr);
                         expectPlane(device, stream.get(), actual.payload, expected.payload, metadata->payload_bytes, shape);
-                        expectPlane(device, stream.get(), actual.scales, expected.scales, sizeof(uint16_t), shape);
-                        if (metadata->is_asymmetric)
-                            expectPlane(device, stream.get(), actual.mins, expected.mins, sizeof(uint16_t), shape);
-                        if (metadata->has_emins)
-                            expectPlane(device, stream.get(), actual.emins, expected.emins, sizeof(uint32_t), shape);
+                        expectMetadataPlanes(device, stream.get(), actual, expected, *metadata, shape);
                     }
                 }
                 // Prepared handles, not released sources, satisfy setup replay.
@@ -907,14 +963,7 @@ void proveStaticPreparation(DeviceId first)
                         ASSERT_NE(metadata, nullptr);
                         expectPlane(device, observation_stream.get(), descriptor.payload, oracle.payload,
                             metadata->payload_bytes, expected);
-                        expectPlane(device, observation_stream.get(), descriptor.scales, oracle.scales,
-                            sizeof(uint16_t), expected);
-                        if (metadata->is_asymmetric)
-                            expectPlane(device, observation_stream.get(), descriptor.mins, oracle.mins,
-                                sizeof(uint16_t), expected);
-                        if (metadata->has_emins)
-                            expectPlane(device, observation_stream.get(), descriptor.emins, oracle.emins,
-                                sizeof(uint32_t), expected);
+                        expectMetadataPlanes(device, observation_stream.get(), descriptor, oracle, *metadata, expected);
                         ASSERT_TRUE(backend->synchronizeStream(observation_stream.get(), device.ordinal));
                     }
                 }
@@ -952,7 +1001,8 @@ void proveStaticPreparation(DeviceId first)
                 if (line.identity.device == device && line.owner == PhysicalMemoryOwner::RoutedExpertWeights)
                 {
                     found = true;
-                    EXPECT_EQ(line.materialized_new_bytes, planned_bytes);
+                    EXPECT_LE(line.materialized_new_bytes, planned_bytes);
+                    EXPECT_GT(line.materialized_new_bytes, 0u);
                 }
             EXPECT_TRUE(found);
             if (format.type == TensorType::FP32) proveStaticScalarGemm(*retained, authority, expected_sources);

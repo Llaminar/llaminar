@@ -1539,6 +1539,7 @@ extern "C"
         case 0:  LAUNCH_GROUPED_GATE_UP_KPART(0); break;
         case 4:  LAUNCH_GROUPED_GATE_UP_KPART(4); break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook); break;
+        case llaminar2::kNativeQuantisedMXFP4Codebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedMXFP4Codebook); break;
         case 5:  LAUNCH_GROUPED_GATE_UP_KPART(5); break;
         case 6:  LAUNCH_GROUPED_GATE_UP_KPART(6); break;
         case 7:  LAUNCH_GROUPED_GATE_UP_KPART(7); break;
@@ -1553,7 +1554,6 @@ extern "C"
         case 16: LAUNCH_GROUPED_GATE_UP_KPART(16); break;
         case 17: LAUNCH_GROUPED_GATE_UP_KPART(17); break;
         case 19: LAUNCH_GROUPED_GATE_UP_KPART(19); break;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
         case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_GATE_UP_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_GATE_UP_KPART(kMixedCodebookSentinel); break;
         default:
@@ -1644,6 +1644,7 @@ extern "C"
         case 0:  LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(0); break;
         case 4:  LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(4); break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook); break;
+        case llaminar2::kNativeQuantisedMXFP4Codebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedMXFP4Codebook); break;
         case 5:  LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(5); break;
         case 6:  LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(6); break;
         case 7:  LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(7); break;
@@ -1658,7 +1659,6 @@ extern "C"
         case 16: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(16); break;
         case 17: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(17); break;
         case 19: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(19); break;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
         case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_GATE_UP_RUNTIME_KPART(kMixedCodebookSentinel); break;
         default:
@@ -1778,6 +1778,7 @@ extern "C"
         case 0:  LAUNCH_GROUPED_DOWN_KPART(0); break;
         case 4:  LAUNCH_GROUPED_DOWN_KPART(4); break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook); break;
+        case llaminar2::kNativeQuantisedMXFP4Codebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedMXFP4Codebook); break;
         case 5:  LAUNCH_GROUPED_DOWN_KPART(5); break;
         case 6:  LAUNCH_GROUPED_DOWN_KPART(6); break;
         case 7:  LAUNCH_GROUPED_DOWN_KPART(7); break;
@@ -1792,7 +1793,6 @@ extern "C"
         case 16: LAUNCH_GROUPED_DOWN_KPART(16); break;
         case 17: LAUNCH_GROUPED_DOWN_KPART(17); break;
         case 19: LAUNCH_GROUPED_DOWN_KPART(19); break;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
         case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_DOWN_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_DOWN_KPART(kMixedCodebookSentinel); break;
         default:
@@ -1890,6 +1890,7 @@ extern "C"
         case 0:  LAUNCH_GROUPED_DOWN_RUNTIME_KPART(0); break;
         case 4:  LAUNCH_GROUPED_DOWN_RUNTIME_KPART(4); break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook); break;
+        case llaminar2::kNativeQuantisedMXFP4Codebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedMXFP4Codebook); break;
         case 5:  LAUNCH_GROUPED_DOWN_RUNTIME_KPART(5); break;
         case 6:  LAUNCH_GROUPED_DOWN_RUNTIME_KPART(6); break;
         case 7:  LAUNCH_GROUPED_DOWN_RUNTIME_KPART(7); break;
@@ -1904,7 +1905,6 @@ extern "C"
         case 16: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(16); break;
         case 17: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(17); break;
         case 19: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(19); break;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedExpandedInt8MinCodebook); break;
         case llaminar2::kNativeQuantisedQ2_0Codebook: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(llaminar2::kNativeQuantisedQ2_0Codebook); break;
         case kMixedCodebookSentinel: LAUNCH_GROUPED_DOWN_RUNTIME_KPART(kMixedCodebookSentinel); break;
         default:
@@ -2092,7 +2092,6 @@ namespace llaminar2::cuda::moe
             [&]<std::size_t... Source>(std::index_sequence<Source...>) {
                 (bind.template operator()<native_quantised_formats::kAllSourceFormats[Source].metadata->codebook_id>(), ...);
             }(std::make_index_sequence<native_quantised_formats::kAllSourceFormats.size()>{});
-            bind.template operator()<kNativeQuantisedExpandedInt8MinCodebook>();
             bind.template operator()<kNativeQuantisedIQ4XSSourceScaleCodebook>();
             const std::array entries{std::pair{gate, kThreads}, std::pair{down, retained_grouped_down_threads}};
             for (const auto& [function, threads] : entries)
@@ -2286,28 +2285,9 @@ namespace llaminar2::cuda::moe
         RetainedM1HCFFN sealed_arguments = arguments;
         sealed_arguments.gate_codebook = gate;
         sealed_arguments.down_codebook = down;
-        if (sealed_arguments.gate_promoted_codebook == 0xffu &&
-            (gate == native_formats::Q5_K.codebook_id || gate == native_formats::Q4_K.codebook_id))
-        {
-            sealed_arguments.gate_promoted_codebook = kNativeQuantisedExpandedInt8MinCodebook;
-            sealed_arguments.gate_source_superblock = 1u;
-        }
-        if (sealed_arguments.down_promoted_codebook == 0xffu &&
-            (down == native_formats::Q5_1.codebook_id || down == native_formats::Q4_1.codebook_id))
-        {
-            sealed_arguments.down_promoted_codebook = kNativeQuantisedExpandedInt8MinCodebook;
-            sealed_arguments.down_source_superblock = 0u;
-        }
-        // Only one of gate/down promotion may split the single canonical_count partition.
-        if (sealed_arguments.gate_promoted_codebook != 0xffu &&
-            sealed_arguments.down_promoted_codebook != 0xffu)
-        {
-            // Keep down promotion when down is Q5_1 (Q4_K/Q5_1 layers), else gate promotion.
-            if (down == native_formats::Q5_1.codebook_id)
-                sealed_arguments.gate_promoted_codebook = 0xffu;
-            else
-                sealed_arguments.down_promoted_codebook = 0xffu;
-        }
+        // ExpandedInt8Min promotion is retired; all formats execute at native file density.
+        sealed_arguments.gate_promoted_codebook = 0xffu;
+        sealed_arguments.down_promoted_codebook = 0xffu;
 
         // Declaratively reserve up to 8 SMs so co-resident graph service kernels
         // (MappedTransferService, MoEOverlayDeviceControllerGraphService, outbound

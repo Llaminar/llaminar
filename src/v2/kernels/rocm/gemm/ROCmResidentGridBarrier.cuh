@@ -31,12 +31,13 @@ struct ResidentGridBarrierFor {
      * `drain_vm = false` so `s_waitcnt lgkmcnt(0)` does not stall their in-flight global reads
      * while producers drain their writes before joining.
      */
-    __device__ __forceinline__ void syncEx(bool drain_vm)
+    __device__ __forceinline__ void syncEx(bool drain_vm, bool leader = false)
     {
         if(!words||phase>=Layout::phases)__builtin_trap();
         auto* arrival=words+Layout::words_per_phase*phase;
         auto* generation=arrival+1;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        (void)leader;
         // On gfx906, L1D is write-through to L2 (TCC), while scalar memory
         // atomics and glc loads/stores execute directly in L2 without L1
         // vector-atomic traffic. Using the exact two-word sense protocol avoids
@@ -83,7 +84,7 @@ struct ResidentGridBarrierFor {
         (void)drain_vm;
         __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
         __syncthreads();
-        if(threadIdx.x==0)
+        if(leader)
         {
             const auto before=__hip_atomic_load(generation,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
             const auto ticket=__hip_atomic_fetch_add(arrival,1u,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_AGENT);
@@ -114,7 +115,12 @@ struct ResidentGridBarrierFor {
     /**
      * @brief Release all CTA writes, join the entire resident grid, and acquire peers.
      */
-    __device__ __forceinline__ void sync() { syncEx(true); }
+    __device__ __forceinline__ void sync() { syncEx(true, threadIdx.x == 0); }
+    /**
+     * @brief Same join with the caller's precomputed CTA-leader predicate.
+     * @param leader Whether this lane is thread 0 of its workgroup.
+     */
+    __device__ __forceinline__ void sync(bool leader) { syncEx(true, leader); }
 };
 /** @brief Preserve the standalone FFN's exact two-phase/four-word barrier ABI. */
 using ResidentGridBarrier=ResidentGridBarrierFor<NativeLayoutBarrierLayout::phases>;

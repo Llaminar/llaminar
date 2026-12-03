@@ -64,7 +64,7 @@ namespace llaminar2
         if (!native_quantised_formats::forQuantType(tensorTypeName(params_.lm_head_weight->native_type())))
             return CPURetainedTeamMode::None;
         const auto *w_base = dynamic_cast<const TensorBase *>(params_.lm_head_weight);
-        if (!w_base || w_base->activationRotation() != nullptr)
+        if (!w_base)
             return CPURetainedTeamMode::None;
         return CPURetainedTeamMode::CollectiveTeam;
     }

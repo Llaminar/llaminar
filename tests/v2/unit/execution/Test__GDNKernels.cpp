@@ -22,6 +22,7 @@
 #include "../../utils/CPUPreparedStoreTestAdmission.h"
 
 #include "../../fixtures/CPUGDNStateTestUtils.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include <gtest/gtest.h>
 #include "transfer/TransferEngine.h"
 #include <gmock/gmock.h>
@@ -557,6 +558,8 @@ namespace
          { return test::TestTensorFactory::createIQ1_SRandom({rows, cols}); }},
         {"IQ1_M", 0.930f, [](size_t rows, size_t cols)
          { return test::TestTensorFactory::createIQ1_MRandom({rows, cols}); }},
+        {"MXFP4", 0.980f, [](size_t rows, size_t cols)
+         { return test::TestTensorFactory::createMXFP4Random({rows, cols}); }},
     };
 
     float vectorCosine(const std::vector<float> &actual, const std::vector<float> &expected)
@@ -792,8 +795,9 @@ TEST(Test__GDNKernels, Recurrence_WorkspaceRequirementSharesMergedQKVScratch)
     const auto *scratch = reqs.find(GDNRecurrenceStage::WS_DEINTERLEAVE_SCRATCH);
     ASSERT_NE(scratch, nullptr);
     const size_t row_floats = static_cast<size_t>(32) * static_cast<size_t>((2 * 128) + 128);
+    const size_t wy_floats = gdn::gdnWYPrefillWorkspaceFloats(1536, 32, 128, 128);
     EXPECT_EQ(scratch->size_bytes,
-              static_cast<size_t>(1536) * row_floats * sizeof(float));
+              (static_cast<size_t>(1536) * row_floats + wy_floats) * sizeof(float));
     EXPECT_TRUE(scratch->required);
 }
 

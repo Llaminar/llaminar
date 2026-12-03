@@ -33,6 +33,7 @@
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
 
 namespace llaminar2::rocm::prefill_universal
@@ -43,15 +44,18 @@ namespace llaminar2::rocm::prefill_universal
     static constexpr std::uint32_t kKindDualAsym   = 3u;
     static constexpr std::uint32_t kKindIQ1M       = 4u;
 
-    /** @brief Map any of the 19 execution codebooks to its exact contribution kind. */
+    /** @brief Map any of the supported execution codebooks to its exact contribution kind. */
     __host__ __device__ __forceinline__ constexpr std::uint32_t codebookContributionKind(
         int codebook_id) noexcept
     {
         switch (codebook_id)
         {
-        case 0: case 4: case 6: case 11: case 12: case 15: case 19: case 24: case 25:
+        case 0: case 4: case 6: case 11: case 12: case 15: case 19:
+        case kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case kNativeQuantisedMXFP4Codebook:
+        case kNativeQuantisedQ2_0Codebook:
             return kKindSingleSym;
-        case 5: case 7: case 16: case 23:
+        case 5: case 7: case 16:
             return kKindSingleAsym;
         case 8: case 9: case 13: case 14:
             return kKindDualSym;
@@ -156,27 +160,168 @@ namespace llaminar2::rocm::prefill_universal
         return mt * nt * SK;
     }
 
-    template <int CB, bool NT = false>
-    __device__ __forceinline__ UniversalDecodedBlock decodeUniversalCodebook(
+    template <typename T>
+    __device__ __forceinline__ const T *readfirstlanePtrUniversal(const T *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(ptr);
+        const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(v));
+        const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(v >> 32u));
+        return reinterpret_cast<const T *>(
+            static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+#else
+        return ptr;
+#endif
+    }
+
+    /** @brief Resolved per-block metadata in scalar VGPRs (computed before payload decode so address vars die early). */
+    struct UniversalResolvedMeta
+    {
+        float s_lo;
+        float s_hi;
+        float m_lo;
+        float m_hi;
+        std::uint32_t flags_qh;
+    };
+
+    /**
+     * @brief Shared single-copy metadata loader + exact 0-ULP FP32 scale resolver for all codebooks.
+     *
+     * Runs BEFORE payload decode using the compact runtime superblock decoders with matrix-uniform
+     * pointers hoisted into SGPRs so `block`/`col`/`n` die before `out.w[8]` becomes live, keeping
+     * VGPR usage spill-free on gfx906 & gfx1100.
+     */
+    template <bool UniformDesc = true>
+    __device__ __forceinline__ UniversalResolvedMeta resolveUniversalMetadata(
         rocm_q8_residual::NativeDecoder &decoder,
         const DeviceNativeQuantisedMatrixDesc &desc,
-        std::size_t linear)
+        std::size_t linear,
+        std::uint32_t block,
+        std::uint32_t col,
+        std::uint32_t n)
+    {
+        const std::uint8_t cb = UniformDesc
+            ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(desc.codebook_id))
+            : desc.codebook_id;
+        const std::uint8_t layout = UniformDesc
+            ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(desc.metadata_layout))
+            : desc.metadata_layout;
+        const void *scales_ptr = UniformDesc ? readfirstlanePtrUniversal(desc.scales) : desc.scales;
+        const void *mins_ptr = UniformDesc ? readfirstlanePtrUniversal(desc.mins) : desc.mins;
+        const void *emins_ptr = UniformDesc ? readfirstlanePtrUniversal(desc.emins) : desc.emins;
+        const std::uint32_t u_n = __builtin_amdgcn_readfirstlane(n);
+        ::llaminar2::native_quantised_superblock::StagedBlockMetadata meta{};
+        if (::llaminar2::nativeQuantisedLayoutRepresentation(layout) ==
+            ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
+        {
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            const std::uint32_t phase = ::llaminar2::nativeQuantisedLayoutPhase(layout);
+            const std::uint32_t bit_shift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(layout);
+            const std::size_t sb_idx =
+                static_cast<std::size_t>((block + phase) >> 3) * static_cast<std::size_t>(u_n) +
+                static_cast<std::size_t>(col);
+            const std::uint32_t code = sb::loadCode(cb, scales_ptr, linear, bit_shift);
+            const std::uint32_t sb_word = (sb::superblockFieldBytes(cb) == 4u)
+                ? static_cast<const std::uint32_t *>(mins_ptr)[sb_idx]
+                : static_cast<std::uint32_t>(static_cast<const std::uint16_t *>(mins_ptr)[sb_idx]);
+            meta = sb::decodeSuperblockMetadata(cb, code, sb_word);
+        }
+        else
+        {
+            meta.primary = ::llaminar2::native_quantised_scale::loadStagedPrimary(
+                cb, static_cast<const std::uint16_t *>(scales_ptr), linear);
+            meta.secondary = mins_ptr
+                ? static_cast<const std::uint16_t *>(mins_ptr)[linear]
+                : std::uint16_t{0};
+            if (cb == 10u && emins_ptr)
+                meta.emin = static_cast<const std::uint32_t *>(emins_ptr)[linear];
+        }
+
+        UniversalResolvedMeta out{};
+        const float base = (cb == kNativeQuantisedMXFP4Codebook)
+            ? ::llaminar2::native_quantised_scale::stagedNativeScale(meta.primary)
+            : decoder.fp16_bits_to_float(meta.primary);
+
+        if (cb == 8u)
+        {
+            out.s_lo = device_fp32_contract::multiply(base, static_cast<float>(native_quantised_q6_scale::low(meta.secondary)));
+            out.s_hi = device_fp32_contract::multiply(base, static_cast<float>(native_quantised_q6_scale::high(meta.secondary)));
+            out.flags_qh = kKindDualSym << 16u;
+        }
+        else if (cb == 13u)
+        {
+            out.s_lo = device_fp32_contract::multiply(
+                device_fp32_contract::multiply(base, 0.5f + static_cast<float>(native_quantised_iq2s_scale::low(meta.secondary))), 0.25f);
+            out.s_hi = device_fp32_contract::multiply(
+                device_fp32_contract::multiply(base, 0.5f + static_cast<float>(native_quantised_iq2s_scale::high(meta.secondary))), 0.25f);
+            out.flags_qh = kKindDualSym << 16u;
+        }
+        else if (cb == 9u || cb == 14u || cb == 10u || cb == 17u)
+        {
+            out.s_lo = base;
+            out.s_hi = decoder.fp16_bits_to_float(meta.secondary);
+            if (cb == 10u)
+            {
+                out.m_lo = decoder.fp16_bits_to_float(static_cast<std::uint16_t>(meta.emin));
+                out.m_hi = decoder.fp16_bits_to_float(static_cast<std::uint16_t>(meta.emin >> 16u));
+                out.flags_qh = kKindDualAsym << 16u;
+            }
+            else if (cb == 17u)
+            {
+                out.flags_qh = kKindIQ1M << 16u;
+            }
+            else
+            {
+                out.flags_qh = kKindDualSym << 16u;
+            }
+        }
+        else
+        {
+            if (cb == kNativeQuantisedIQ4XSSourceScaleCodebook)
+                out.s_lo = device_fp32_contract::multiply(base, static_cast<float>(native_quantised_iq4xs_scale::coefficient(meta.secondary)));
+            else if (cb == 11u)
+                out.s_lo = device_fp32_contract::multiply(base, static_cast<float>(native_quantised_iq3s_scale::coefficient(meta.secondary)));
+            else
+                out.s_lo = base;
+
+            if (cb == 5u || cb == 7u || cb == 16u)
+            {
+                out.m_lo = decoder.fp16_bits_to_float(meta.secondary);
+                out.flags_qh = kKindSingleAsym << 16u;
+            }
+            else
+            {
+                out.flags_qh = kKindSingleSym << 16u;
+            }
+        }
+        return out;
+    }
+
+    template <int CB, bool NT = false>
+    __device__ __forceinline__ UniversalDecodedBlock decodeUniversalPayload(
+        rocm_q8_residual::NativeDecoder &decoder,
+        const std::uint8_t *pay_src,
+        UniversalResolvedMeta rmeta)
     {
         using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<CB>;
-        constexpr std::size_t bytes = static_cast<std::size_t>(Traits::payload_bytes);
-        const std::uint8_t *pay_src = desc.payload + linear * bytes;
         UniversalDecodedBlock out{};
+        out.s_lo = rmeta.s_lo;
+        out.s_hi = rmeta.s_hi;
+        out.m_lo = rmeta.m_lo;
+        out.m_hi = rmeta.m_hi;
+        out.flags_qh = rmeta.flags_qh;
         if constexpr (!NT)
         {
             decoder.template decode_groups_vec<CB>(pay_src, out.w);
         }
         else if constexpr (CB == 12)
         {
-            // IQ3_XXS NT load (3x uint32_t) keeps IQ3 LUT hot in L1/L2!
+            // IQ3_XXS NT load (3x uint32_t) keeps IQ3 LUT hot in L1/L2 and restores parity for coded payloads!
             const auto *pw = reinterpret_cast<const std::uint32_t *>(pay_src);
             const std::uint32_t idx_lo = loadMaybeNT<true>(pw + 0);
             const std::uint32_t idx_hi = loadMaybeNT<true>(pw + 1);
-            const std::uint32_t signs32 = loadMaybeNT<true>(pw + 2);
+            const std::uint32_t signs32 =
+                ::llaminar2::rocm_native_metadata::restoreSignParityWord<12>(loadMaybeNT<true>(pw + 2));
             #pragma unroll
             for (int g = 0; g < 8; ++g)
             {
@@ -187,16 +332,16 @@ namespace llaminar2::rocm::prefill_universal
                 out.w[g] = static_cast<std::int32_t>(decoder.iq_apply_signs_4(grid4, nibble));
             }
         }
-        else if constexpr (Traits::is_iq4_lut)
+        else if constexpr (Traits::is_nibble_lut)
         {
-            // IQ4_NL / IQ4_XS NT load (1x uint4)
+            // IQ4_NL / IQ4_XS / MXFP4 NT load (1x uint4)
             const uint4 v = loadMaybeNTU4<true>(pay_src);
             const std::uint32_t raws[4] = {v.x, v.y, v.z, v.w};
             #pragma unroll
             for (int g = 0; g < 4; ++g)
             {
                 std::uint32_t lo = 0u, hi = 0u;
-                decoder.iq4nl_decode_word(raws[g], lo, hi);
+                decoder.template nibble_lut_decode_word<CB>(raws[g], lo, hi);
                 out.w[g] = static_cast<std::int32_t>(lo);
                 out.w[g + 4] = static_cast<std::int32_t>(hi);
             }
@@ -223,7 +368,7 @@ namespace llaminar2::rocm::prefill_universal
                 out.w[g + 4] = static_cast<std::int32_t>(hi);
             }
         }
-        else if constexpr (CB == 25)
+        else if constexpr (CB == kNativeQuantisedQ2_0Codebook)
         {
             const uint2 v = loadMaybeNTU2<true>(pay_src);
             const std::uint32_t words[2] = {v.x, v.y};
@@ -243,87 +388,70 @@ namespace llaminar2::rocm::prefill_universal
         {
             decoder.template decode_groups_vec<CB>(pay_src, out.w);
         }
-
-        const std::uint16_t primary = loadMaybeNT<NT>(static_cast<const std::uint16_t *>(desc.scales) + linear);
-        const std::uint16_t secondary = Traits::requires_secondary_metadata
-            ? loadMaybeNT<NT>(static_cast<const std::uint16_t *>(desc.mins) + linear)
-            : std::uint16_t{0};
-
-        if constexpr (Traits::is_dual_scale)
+        if constexpr (Traits::is_iq1_m)
         {
-            const auto scales = decoder.template native_quantised_dual_scales_rn<CB>(primary, secondary);
-            out.s_lo = scales.low;
-            out.s_hi = scales.high;
-            if constexpr (Traits::is_dual_scale_asym)
-            {
-                const std::uint32_t emin = loadMaybeNT<NT>(static_cast<const std::uint32_t *>(desc.emins) + linear);
-                out.m_lo = decoder.fp16_bits_to_float(static_cast<std::uint16_t>(emin));
-                out.m_hi = decoder.fp16_bits_to_float(static_cast<std::uint16_t>(emin >> 16u));
-                out.flags_qh = kKindDualAsym << 16u;
-            }
-            else if constexpr (Traits::is_iq1_m)
-            {
-                const std::uint16_t qh =
-                    static_cast<std::uint16_t>(pay_src[4]) |
-                    (static_cast<std::uint16_t>(pay_src[5]) << 8u);
-                out.flags_qh = (kKindIQ1M << 16u) | static_cast<std::uint32_t>(qh);
-            }
-            else
-            {
-                out.flags_qh = kKindDualSym << 16u;
-            }
-        }
-        else
-        {
-            out.s_lo = decoder.template native_quantised_single_scale_rn<CB>(primary, secondary);
-            if constexpr (Traits::is_asymmetric)
-            {
-                out.m_lo = decoder.fp16_bits_to_float(secondary);
-                out.flags_qh = kKindSingleAsym << 16u;
-            }
-            else
-            {
-                out.flags_qh = kKindSingleSym << 16u;
-            }
+            const std::uint16_t qh =
+                static_cast<std::uint16_t>(pay_src[4]) |
+                (static_cast<std::uint16_t>(pay_src[5]) << 8u);
+            out.flags_qh = (kKindIQ1M << 16u) | static_cast<std::uint32_t>(qh);
         }
         return out;
     }
 
     /**
-     * @brief All-19-codebook vectorized decoder returning decoded weights + resolved FP32 scales in VGPRs.
+     * @brief All-codebook vectorized decoder returning decoded weights + resolved FP32 scales in VGPRs.
      *
      * Force-inlined so decoder/desc stay in SGPRs/VGPRs with zero private/stack materialization,
      * zero ABI call overhead, and overlapping switch-arm register lifetimes (0B spills on gfx906 & gfx1100).
      */
-    template <bool NT = false>
+    template <bool NT = false, bool UniformDesc = true>
     __device__ __forceinline__ UniversalDecodedBlock decodeUniversalWeightBlock(
         rocm_q8_residual::NativeDecoder &decoder,
         const DeviceNativeQuantisedMatrixDesc &desc,
-        std::size_t linear)
+        std::uint32_t block,
+        std::uint32_t col,
+        std::uint32_t n)
     {
-        switch (desc.codebook_id)
+        const std::uint32_t u_n = __builtin_amdgcn_readfirstlane(n);
+        const std::size_t linear =
+            static_cast<std::size_t>(block) * static_cast<std::size_t>(u_n) + static_cast<std::size_t>(col);
+        const UniversalResolvedMeta rmeta =
+            resolveUniversalMetadata<UniformDesc>(decoder, desc, linear, block, col, u_n);
+        const std::uint8_t cb = UniformDesc
+            ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(desc.codebook_id))
+            : desc.codebook_id;
+        const std::uint8_t *pay_base = UniformDesc ? readfirstlanePtrUniversal(desc.payload) : desc.payload;
+#define LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(CB_VAL)                                                   \
+    case CB_VAL:                                                                                         \
+        return decodeUniversalPayload<CB_VAL, NT>(                                                       \
+            decoder,                                                                                     \
+            pay_base + linear * static_cast<std::size_t>(                                                \
+                rocm_q8_residual::NativeDecoder::CodebookTraits<CB_VAL>::payload_bytes),                 \
+            rmeta)
+        switch (cb)
         {
-        case 0:  return decodeUniversalCodebook<0, NT>(decoder, desc, linear);
-        case 4:  return decodeUniversalCodebook<4, NT>(decoder, desc, linear);
-        case 5:  return decodeUniversalCodebook<5, NT>(decoder, desc, linear);
-        case 6:  return decodeUniversalCodebook<6, NT>(decoder, desc, linear);
-        case 7:  return decodeUniversalCodebook<7, NT>(decoder, desc, linear);
-        case 8:  return decodeUniversalCodebook<8, NT>(decoder, desc, linear);
-        case 9:  return decodeUniversalCodebook<9, NT>(decoder, desc, linear);
-        case 10: return decodeUniversalCodebook<10, NT>(decoder, desc, linear);
-        case 11: return decodeUniversalCodebook<11, NT>(decoder, desc, linear);
-        case 12: return decodeUniversalCodebook<12, NT>(decoder, desc, linear);
-        case 13: return decodeUniversalCodebook<13, NT>(decoder, desc, linear);
-        case 14: return decodeUniversalCodebook<14, NT>(decoder, desc, linear);
-        case 15: return decodeUniversalCodebook<15, NT>(decoder, desc, linear);
-        case 16: return decodeUniversalCodebook<16, NT>(decoder, desc, linear);
-        case 17: return decodeUniversalCodebook<17, NT>(decoder, desc, linear);
-        case 19: return decodeUniversalCodebook<19, NT>(decoder, desc, linear);
-        case 23: return decodeUniversalCodebook<23, NT>(decoder, desc, linear);
-        case 24: return decodeUniversalCodebook<24, NT>(decoder, desc, linear);
-        case 25: return decodeUniversalCodebook<25, NT>(decoder, desc, linear);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(0);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(4);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(5);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(6);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(7);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(8);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(9);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(10);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(11);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(12);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(13);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(14);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(15);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(16);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(17);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(19);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(kNativeQuantisedIQ4XSSourceScaleCodebook);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(kNativeQuantisedMXFP4Codebook);
+        LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE(kNativeQuantisedQ2_0Codebook);
         default: __builtin_trap();
         }
+#undef LLAMINAR_DECODE_UNIVERSAL_PAYLOAD_CASE
     }
 
     /** @brief Exact 0-ULP 8-word signed INT8 dot product (low 16 + high 16). */
@@ -649,10 +777,9 @@ namespace llaminar2::rocm::prefill_universal
                         const int wc = tid & 31;
                         if (kb_w < kb_len && (n0 + wc) < N)
                         {
-                            const std::size_t wlin =
-                                static_cast<std::size_t>(b0 + kb_w) * static_cast<std::size_t>(N) +
-                                static_cast<std::size_t>(n0 + wc);
-                            const UniversalDecodedBlock blk = decodeUniversalWeightBlock(decoder, W, wlin);
+                            const UniversalDecodedBlock blk = decodeUniversalWeightBlock(
+                                decoder, W, static_cast<std::uint32_t>(b0 + kb_w),
+                                static_cast<std::uint32_t>(n0 + wc), static_cast<std::uint32_t>(N));
                             sWLo4[kb_w][wc] = make_int4(blk.w[0], blk.w[1], blk.w[2], blk.w[3]);
                             sWHi4[kb_w][wc] = make_int4(blk.w[4], blk.w[5], blk.w[6], blk.w[7]);
                             sWsLo4[kb_w][wc] = blk.s_lo;
@@ -898,10 +1025,9 @@ namespace llaminar2::rocm::prefill_universal
                     const int wc = tid & 63;
                     if (kb_w < kb_len && (n0 + wc) < N)
                     {
-                        const std::size_t wlin =
-                            static_cast<std::size_t>(b0 + kb_w) * static_cast<std::size_t>(N) +
-                            static_cast<std::size_t>(n0 + wc);
-                        const UniversalDecodedBlock blk = decodeUniversalWeightBlock<false>(decoder, W, wlin);
+                        const UniversalDecodedBlock blk = decodeUniversalWeightBlock<false>(
+                            decoder, W, static_cast<std::uint32_t>(b0 + kb_w),
+                            static_cast<std::uint32_t>(n0 + wc), static_cast<std::uint32_t>(N));
                         u->sWLo[kb_w][wc] = make_int4(blk.w[0], blk.w[1], blk.w[2], blk.w[3]);
                         u->sWHi[kb_w][wc] = make_int4(blk.w[4], blk.w[5], blk.w[6], blk.w[7]);
                         u->sWsLo[kb_w][wc] = blk.s_lo;
@@ -1195,10 +1321,9 @@ namespace llaminar2::rocm::prefill_universal
                     const int wc = tid - 128;
                     if ((n0 + wc) < N4)
                     {
-                        const std::size_t wlin =
-                            static_cast<std::size_t>(b) * static_cast<std::size_t>(N4) +
-                            static_cast<std::size_t>(n0 + wc);
-                        const UniversalDecodedBlock blk = decodeUniversalWeightBlock(decoder, W, wlin);
+                        const UniversalDecodedBlock blk = decodeUniversalWeightBlock(
+                            decoder, W, static_cast<std::uint32_t>(b),
+                            static_cast<std::uint32_t>(n0 + wc), static_cast<std::uint32_t>(N4));
                         u->sWLo[0][wc] = make_int4(blk.w[0], blk.w[1], blk.w[2], blk.w[3]);
                         u->sWHi[0][wc] = make_int4(blk.w[4], blk.w[5], blk.w[6], blk.w[7]);
                         u->sWsLo[0][wc] = blk.s_lo;

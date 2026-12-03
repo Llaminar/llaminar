@@ -50,7 +50,7 @@ namespace
         for (int columns : {1, 31, 63, 64, 128})
         {
             const PrefillScheduleGeometry shape{32, columns, columns, 1, 28,
-                CPUNativeQuantisedEncoding::ExpandedInt8, PrefillRowKernelSet::WideRows};
+                CPUNativeQuantisedEncoding::SignedInt8SingleScale, PrefillRowKernelSet::WideRows};
             EXPECT_EQ(resolvePrefillSchedule(PrefillSchedulePolicy::Auto, shape),
                       PrefillSchedulePolicy::RowChunkGrid);
             for (auto forced : {PrefillSchedulePolicy::RowChunkGrid,
@@ -80,8 +80,7 @@ namespace
 
     TEST(NativeQuantisedPrefillSchedule, LongCompactGridReusesFourRowsOnlyOnWideISA)
     {
-        for (const auto encoding : {CPUNativeQuantisedEncoding::NibbleLUT,
-                                   CPUNativeQuantisedEncoding::ExpandedInt8,
+        for (const auto encoding : {CPUNativeQuantisedEncoding::NibbleLUTSourceScale,
                                    CPUNativeQuantisedEncoding::Q6KNativeDualScale,
                                    CPUNativeQuantisedEncoding::CompactMultiScale})
         for (const auto kernels : {PrefillRowKernelSet::Pairwise, PrefillRowKernelSet::WideRows})
@@ -105,9 +104,10 @@ namespace
 
     TEST(NativeQuantisedPrefillSchedule, CompactUnsignedAndFiveBitEncodingsUseFourRowGridOnWideISA)
     {
-        for (const auto encoding : {CPUNativeQuantisedEncoding::UnsignedInt8,
-                                    CPUNativeQuantisedEncoding::UnsignedNibble,
-                                    CPUNativeQuantisedEncoding::CompactFiveBit})
+        for (const auto encoding : {CPUNativeQuantisedEncoding::SignedInt8SingleScale,
+                                    CPUNativeQuantisedEncoding::NibbleLUT,
+                                    CPUNativeQuantisedEncoding::Q4KSuperblockCoded,
+                                    CPUNativeQuantisedEncoding::Q5NativeSingleScale})
         {
             for (int columns : {256, 320, 2560, 3072, 5120, 10240})
             {

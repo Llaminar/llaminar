@@ -85,15 +85,19 @@ inline void validateCPUQ8ResidualSource(const CPUNativeQuantisedPackedWeights&pa
   NativeQuantisedSourceIdentity{packed.codebook_id,packed.is_superblock,true},m,n,k);
  if(packed.N!=n||packed.K!=k||packed.blocks_per_row!=k/32||!packed.hasInterleavedData()||
     packed.is_asymmetric!=format.is_asymmetric||
-    (packed.payload_bytes!=format.payload_bytes&&!((packed.usesExpandedInt8()||packed.usesUnsignedInt8()||packed.usesNibbleLUT())&&packed.payload_bytes==preparedDataStride(packed.encoding)/64))||
+    (packed.payload_bytes!=format.payload_bytes&&!(packed.usesSignedInt8SingleScale()&&packed.payload_bytes==32))||
     packed.encoding!=preparedEncodingForSource(format)||
-    std::int64_t(packed.data_stride)!=preparedDataStride(packed.encoding)||
-    std::int64_t(packed.interleaved_block_stride)!=preparedInterleavedBlockStride(packed.encoding,packed.is_asymmetric)||
+    std::int64_t(packed.data_stride)!=preparedDataStride(packed.encoding,packed.codebook_id)||
+    std::int64_t(packed.interleaved_block_stride)!=preparedInterleavedBlockStride(packed.encoding,packed.is_asymmetric,packed.codebook_id)||
     packed.numerical_policy!=CPUProjectionNumericalPolicy::BackendNative)
   throw std::invalid_argument("Two-term CPU quantized projection requires its exact canonical prepared source tuple and geometry");
+ // Reject unsealed/deferred storage before any team, on every ISA.
+ const auto view=packed.readView();
 #if defined(__aarch64__) && defined(__ARM_NEON)
- // Reject unsealed/deferred storage and unimplemented tuples before any team.
- CPUNativeNEONProjectionTile<1>::requireExecutable(packed.readView());
+ // NEON additionally rejects unimplemented tuples.
+ CPUNativeNEONProjectionTile<1>::requireExecutable(view);
+#else
+ (void)view;
 #endif
 }
 /**
@@ -231,7 +235,7 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
  const bool is_q8_0_direct =
      packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
      !packed.is_superblock && !packed.is_asymmetric &&
-     (packed.usesExpandedInt8() || packed.usesUnsignedInt8());
+     packed.usesSignedInt8SingleScale();
  if (live == 1 && is_q8_0_direct && chunks * 2 <= omp_get_num_threads())
  {
   const std::int64_t subchunks = chunks * 4;
@@ -256,7 +260,7 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
  }
 #endif
 #if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
- if (avx512 && live >= 6 && is_q8_0_direct && packed.usesUnsignedInt8())
+ if (avx512 && live >= 6 && is_q8_0_direct && packed.usesSignedInt8SingleScale())
  {
   const std::int64_t tiles3 = (static_cast<std::int64_t>(live) + 2) / 3;
 #pragma omp for schedule(static)
@@ -277,18 +281,32 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
    }
    else if (row + 1 < live)
    {
+    const int valid = std::min<std::int64_t>(64, n - chunk * 64);
+    alignas(64) float tail0[64], tail1[64];
+    float *d0 = valid == 64 ? destination0 : tail0;
+    float *d1 = valid == 64 ? destination0 + n : tail1;
     gemm_4row_non_nibble_2z_chunk<true>(
         packed,
         primary_base + row * bpr, residual_base + row * bpr,
         primary_base + (row + 1) * bpr, residual_base + (row + 1) * bpr,
-        destination0, nullptr, destination0 + n, nullptr,
+        d0, nullptr, d1, nullptr,
         chunk, 0, bpr, false);
+    if (valid < 64)
+    {
+     std::copy_n(tail0, valid, destination0);
+     std::copy_n(tail1, valid, destination0 + n);
+    }
    }
    else
    {
+    const int valid = std::min<std::int64_t>(64, n - chunk * 64);
+    alignas(64) float tail0[64];
+    float *d0 = valid == 64 ? destination0 : tail0;
     gemm_2row_non_nibble_chunk<true>(
         packed, primary_base + row * bpr, residual_base + row * bpr,
-        destination0, nullptr, chunk, 0, bpr, false, 64, -1);
+        d0, nullptr, chunk, 0, bpr, false, 64, -1);
+    if (valid < 64)
+     std::copy_n(tail0, valid, destination0);
    }
   }
   return;
@@ -307,7 +325,7 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
    // Preserve the original Q8_0 kernel and its register-store fold exactly.
    // All other canonical encodings retain their own source arithmetic above.
    if(packed.codebook_id!=native_quantised_formats::Q8_0.codebook_id||packed.is_superblock||
-      packed.is_asymmetric||!(packed.usesExpandedInt8()||packed.usesUnsignedInt8()))
+      packed.is_asymmetric||!packed.usesSignedInt8SingleScale())
    {
     const bool second=row+1<live;
     cpuNativeResidualChunk(packed,primary_base+row*bpr,residual_base+row*bpr,
@@ -315,17 +333,23 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
       output+row*n+chunk*64,second?output+(row+1)*n+chunk*64:nullptr,chunk,valid,avx512);
     continue;
    }
-   float *destination0=output+row*n+chunk*64;
+   alignas(64) float tail0[64], tail1[64];
+   float *destination0 = valid == 64 ? output + row * n + chunk * 64 : tail0;
+   float *destination1 = row + 1 < live ? (valid == 64 ? output + (row + 1) * n + chunk * 64 : tail1) : nullptr;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
    if(avx512&&row+1<live) {
     gemm_4row_non_nibble_2z_chunk<true>(packed,primary_base+row*bpr,residual_base+row*bpr,
       primary_base+(row+1)*bpr,residual_base+(row+1)*bpr,
-      destination0,nullptr,destination0+n,nullptr,chunk,0,bpr,false);
+      destination0,nullptr,destination1,nullptr,chunk,0,bpr,false);
+    if (valid < 64) {
+     std::copy_n(tail0, valid, output + row * n + chunk * 64);
+     std::copy_n(tail1, valid, output + (row + 1) * n + chunk * 64);
+    }
     continue;
    }
 #endif
    for(auto current=row;current<std::min<std::int64_t>(row+2,live);++current) {
-    float*destination=destination0+(current-row)*n;
+    float *destination = current == row ? destination0 : destination1;
     const int next_c = (live == 1 && chunk + 1 < chunks) ? static_cast<int>(chunk + 1) : -1;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
     if(avx512)gemm_2row_non_nibble_chunk<true>(packed,primary_base+current*bpr,residual_base+current*bpr,
@@ -334,6 +358,8 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
 #endif
       gemm_2row_non_nibble_chunk_avx2<true>(packed,primary_base+current*bpr,residual_base+current*bpr,
         destination,nullptr,chunk,0,bpr,false);
+    if (valid < 64)
+     std::copy_n(destination, valid, output + current * n + chunk * 64);
    }
 #endif
   }

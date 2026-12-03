@@ -257,8 +257,10 @@ inline void Cell::inspect()
                 const bool grouped=g.merged||g.m<=8||complete;
                 const bool scalar=candidate&&grouped&&g.m==1;
                 const bool cached=!grouped&&g.dk==128&&g.dv==128&&g.m<=2048;
+                const bool small_head_bs128 = candidate && !grouped && g.dk==128 && g.dv==128 &&
+                    !g.snapshot_rows && g.m<=2048 && g.r*g.heads<=24;
                 gx=g.r*g.heads;gy=(g.dv+(candidate&&grouped?31:63))/(candidate&&grouped?32:64);
-                bx=candidate?(scalar?512:grouped?128:g.dv<=64?128:256):256;
+                bx=candidate?(scalar?512:grouped?128:(g.dv<=64||small_head_bs128)?128:256):256;
                 if(candidate&&!grouped){gx=g.heads;gy=(g.dv+(bx/4)-1)/(bx/4);}
                 const int tail=g.dk/4>22?g.dk/4-22:0;
                 shared=candidate?(scalar?0:grouped?std::size_t(2*g.dk+4+256+tail*128)*4:

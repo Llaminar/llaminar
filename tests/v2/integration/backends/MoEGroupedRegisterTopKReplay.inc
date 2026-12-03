@@ -220,7 +220,8 @@ namespace
                     ASSERT_EQ(serial_graph->nodeCount(), size_t(rows));
                     ASSERT_EQ(nodes.size(), 1u);
                     ASSERT_TRUE(nodes[0].name_resolved);
-                    EXPECT_NE(nodes[0].name.find(candidate ? "qfn_grouped_softmax_register_selector_kernel" :
+                    const bool expect_register_selector = candidate || rows == 1 || rows > 8;
+                    EXPECT_NE(nodes[0].name.find(expect_register_selector ? "qfn_grouped_softmax_register_selector_kernel" :
                         "rocm_moe_softmax_topk_decode_equivalent_rows_kernel"), std::string::npos);
                     EXPECT_EQ(nodes[0].grid_x, static_cast<unsigned>(rows));
                     EXPECT_EQ(nodes[0].block_x, 256u);

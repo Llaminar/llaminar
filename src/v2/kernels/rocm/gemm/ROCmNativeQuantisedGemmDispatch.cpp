@@ -50,6 +50,7 @@ constexpr ROCmNativeQuantisedGemmShardFn shardForCodebook(uint8_t codebook_id)
     case 0:
     case 4:
     case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+    case llaminar2::kNativeQuantisedMXFP4Codebook:
         return rocmGemm_native_quantised_fp32_shard_0;
     case 5:
     case 6:
@@ -71,7 +72,6 @@ constexpr ROCmNativeQuantisedGemmShardFn shardForCodebook(uint8_t codebook_id)
         return rocmGemm_native_quantised_fp32_shard_6;
     case 17:
     case 19:
-    case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
     case llaminar2::kNativeQuantisedQ2_0Codebook:
         return rocmGemm_native_quantised_fp32_shard_7;
     default:
@@ -86,6 +86,7 @@ constexpr ROCmNativeQuantisedGemmShardExFn shardExForCodebook(uint8_t codebook_i
     case 0:
     case 4:
     case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+    case llaminar2::kNativeQuantisedMXFP4Codebook:
         return rocmGemm_native_quantised_fp32_shard_ex_0;
     case 5:
     case 6:
@@ -107,7 +108,6 @@ constexpr ROCmNativeQuantisedGemmShardExFn shardExForCodebook(uint8_t codebook_i
         return rocmGemm_native_quantised_fp32_shard_ex_6;
     case 17:
     case 19:
-    case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
     case llaminar2::kNativeQuantisedQ2_0Codebook:
         return rocmGemm_native_quantised_fp32_shard_ex_7;
     default:
@@ -118,10 +118,8 @@ constexpr ROCmNativeQuantisedGemmShardExFn shardExForCodebook(uint8_t codebook_i
 /** @brief Preserve legacy policy semantics for a self-describing decoder. */
 constexpr uint8_t defaultArithmeticPolicyCodebook(uint8_t codebook_id)
 {
-    return codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook ? uint8_t{4} :
-           codebook_id == llaminar2::kNativeQuantisedExpandedInt8MinCodebook
-               ? static_cast<uint8_t>(19)
-               : codebook_id;
+    return codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook ||
+                   codebook_id == llaminar2::kNativeQuantisedMXFP4Codebook ? uint8_t{4} : codebook_id;
 }
 
 constexpr std::array<ROCmNativeQuantisedGridInitShardFn, 10> kGridInitializers = {
@@ -203,9 +201,7 @@ bool llaminar2::rocm::inspectVNNIPrefillLaunch(
 extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
     const int8_t *d_A_int8,
     const uint8_t *d_payload,
-    const void *d_block_scales,
-    const void *d_block_mins,
-    const void *d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float *d_output,
     const float *d_scales_A,
     const float *d_scales_A_blockwise,
@@ -236,9 +232,7 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
     const bool launched = shard(
         d_A_int8,
         d_payload,
-        d_block_scales,
-        d_block_mins,
-        d_block_emins,
+        d_meta,
         d_output,
         d_scales_A,
         d_scales_A_blockwise,
@@ -288,9 +282,7 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy_ex(
 extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
     const int8_t *d_A_int8,
     const uint8_t *d_payload,
-    const void *d_block_scales,
-    const void *d_block_mins,
-    const void *d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float *d_output,
     const float *d_scales_A,
     const float *d_scales_A_blockwise,
@@ -303,7 +295,7 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
     void *stream)
 {
     return rocmGemm_native_quantised_fp32_with_policy_ex(
-        d_A_int8, d_payload, d_block_scales, d_block_mins, d_block_emins,
+        d_A_int8, d_payload, d_meta,
         d_output, d_scales_A, d_scales_A_blockwise, M, N, K,
         codebook_id, arithmetic_policy_codebook_id, device_id, stream,
         nullptr, 0, nullptr);
@@ -313,9 +305,7 @@ extern "C" bool rocmGemm_native_quantised_fp32_with_policy(
 extern "C" bool rocmGemm_native_quantised_fp32(
     const int8_t *d_A_int8,
     const uint8_t *d_payload,
-    const void *d_block_scales,
-    const void *d_block_mins,
-    const void *d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float *d_output,
     const float *d_scales_A,
     const float *d_scales_A_blockwise,
@@ -329,9 +319,7 @@ extern "C" bool rocmGemm_native_quantised_fp32(
     return rocmGemm_native_quantised_fp32_with_policy(
         d_A_int8,
         d_payload,
-        d_block_scales,
-        d_block_mins,
-        d_block_emins,
+        d_meta,
         d_output,
         d_scales_A,
         d_scales_A_blockwise,
@@ -466,6 +454,7 @@ bool matchesVerifierMembers(std::span<const NativeQuantisedVerifierBundleMember>
             if (packet.output[projection] == original.output && packet.payload[projection] == original.weights &&
                 packet.N[projection] == original.n && packet.scales[projection] == original.scales &&
                 packet.mins[projection] == original.mins && packet.emins[projection] == original.emins &&
+                packet.metadata_layout[projection] == original.metadata_layout &&
                 packet.codebook[projection] == canonicalDeviceVnniCodebookId(original.source))
                 match = member;
         }
@@ -797,6 +786,10 @@ NativeQuantisedVerifierCandidate nativeQuantisedVerifierProducer(
             return verifier_selection->candidate;
         }
     }
+    // Bundle and GDN qualifications are keyed by geometry, not source format;
+    // a decoder without any gfx1100 measurement cannot inherit them.
+    if (!nativeQuantisedVerifierWmmaQualified(work.physical_codebook))
+        return NativeQuantisedVerifierCandidate::Dot4;
     if (const auto *bundle = ScopedNativeQuantisedVerifierBundle::current())
     {
         const bool admitted_extent = bundle->kind == VerifierProjectionBundleKind::MaterializedLMHead

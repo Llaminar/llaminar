@@ -503,11 +503,6 @@ private:
         routed_.down_codebook = d_phys;
         routed_.gate_source_superblock = sources[0].native_quantised.is_superblock ? 1u : 0u;
         routed_.down_source_superblock = sources[2].native_quantised.is_superblock ? 1u : 0u;
-        const auto exp_bit = nativeQuantisedCodebookMaskBit(kNativeQuantisedExpandedInt8MinCodebook);
-        if ((gate.execution_codebook_mask & exp_bit) != 0u)
-            routed_.gate_promoted_codebook = kNativeQuantisedExpandedInt8MinCodebook;
-        if ((down.execution_codebook_mask & exp_bit) != 0u)
-            routed_.down_promoted_codebook = kNativeQuantisedExpandedInt8MinCodebook;
     }
 
     /** @brief Resolve canonical and dynamic-promoted codebooks from Apportioned prepared experts. */

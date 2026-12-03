@@ -77,10 +77,12 @@ TEST(Q8ResidualAllFormatsCPU, HC103OriginalPreparedControlChain) {
     llaminar2::test::hc103_cpu::prove(format,rows,64,256,one,alias);
     ASSERT_FALSE(::testing::Test::HasFailure());
    }
-   // Original256-value source blocks cannot represent K320. The canonical
-   // non-superblock families cover original HC rank320 and partial activation CTA.
+   // Original256-value source blocks cannot represent K320, and 64-value Q2_0
+   // blocks cannot represent 4*72=288. Cover original HC rank320 for every
+   // compatible block granularity.
    if(!format.source_is_superblock) {
-    llaminar2::test::hc103_cpu::prove(format,9,72,320,one,alias);
+    const int width = format.source_codebook_id == llaminar2::kNativeQuantisedQ2_0Codebook ? 64 : 72;
+    llaminar2::test::hc103_cpu::prove(format,9,width,320,one,alias);
     ASSERT_FALSE(::testing::Test::HasFailure());
    }
   }
@@ -182,7 +184,8 @@ TEST(Q8ResidualAllFormatsCPU, HC103FusedStageAndTypedOverload) {
     ASSERT_FALSE(::testing::Test::HasFailure());
    }
    if(!format.source_is_superblock) {
-    hc103_cpu::prove(format,9,72,320,teams,alias,operation);
+    const int width = format.source_codebook_id == kNativeQuantisedQ2_0Codebook ? 64 : 72;
+    hc103_cpu::prove(format,9,width,320,teams,alias,operation);
     ASSERT_FALSE(::testing::Test::HasFailure());
    }
   }

@@ -18,6 +18,7 @@
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/rocm/common/ROCmQ4PairedDot.h"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
@@ -289,8 +290,7 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
     const unsigned step = (blocks + parts - 1u) / parts;
     const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
     const std::uint8_t* pay_base = projection.weights.payload;
-    const auto* sc_base = static_cast<const std::uint16_t*>(projection.weights.scales);
-    const auto* mn_base = static_cast<const std::uint16_t*>(projection.weights.mins);
+    const auto meta_planes = llaminar2::native_quantised_scale::metadataPlanes(projection.weights);
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)activated);
@@ -316,13 +316,15 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
             blk_out = blk;
-            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
+            const unsigned col = cb + lc;
+            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
             const std::uint8_t* src = pay_base + elem * 24u;
             ql01 = native_global_weight_read<uint2>(src);
             ql23 = native_global_weight_read<uint2>(src + 8u);
             qh01 = native_global_weight_read<uint2>(src + 16u);
-            primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
-            secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
+            const auto meta = llaminar2::rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+            primary = meta.primary;
+            secondary = meta.secondary;
         };
         const auto consume_q6k = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, uint2 qh01,
                                      std::uint16_t primary, std::uint16_t secondary) {
@@ -956,6 +958,7 @@ struct PreAttnIQTablesLds {
     float* active_output;
     unsigned active_n;
     unsigned active_cb;
+    unsigned active_metadata_layout;
     unsigned active_is_qkv;
     const float* conv_weight;
     const float* conv_bias;
@@ -963,11 +966,13 @@ struct PreAttnIQTablesLds {
     float* gdn_recurrence_in;
 };
 
-/** @brief Exact all-18-codebook K32 block dot contribution for general ROCm GDN projections. */
+/** @brief Exact all-codebook K32 block dot contribution for general ROCm GDN projections. */
 template<std::uint8_t CB>
 __device__ __forceinline__ float generalGDNBlockContribution(
     const PreAttnIQTablesLds* iq_tables_lds,
-    std::size_t linear,
+    unsigned blk,
+    unsigned col,
+    unsigned n_cols,
     const PreAttnQ8Block48 __attribute__((opencl_local))* act)
 {
     llaminar2::NativeEmbeddingIQTables single_iq{};
@@ -980,15 +985,15 @@ __device__ __forceinline__ float generalGDNBlockContribution(
     llaminar2::rocm_q8_residual::NativeDecoder decoder(single_iq);
     using Traits = llaminar2::rocm_q8_residual::NativeDecoder::CodebookTraits<CB>;
     constexpr unsigned bytes = static_cast<unsigned>(Traits::payload_bytes);
+    const std::size_t linear = static_cast<std::size_t>(blk) * n_cols + col;
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act->qs);
     constexpr std::int32_t ones = 0x01010101;
 
-    // Fast low-register direct path for 32-byte raw int8 codebooks (Q8_0 and ExpandedInt8Min)
-    // avoids materializing both pay_buf[32] and w[8] simultaneously (saves 12+ VGPRs).
-    if constexpr (CB == 19u || CB == llaminar2::kNativeQuantisedExpandedInt8MinCodebook) {
+    // Fast low-register direct path for 32-byte raw int8 Q8_0 avoids materializing both pay_buf[32] and w[8].
+    if constexpr (CB == 19u) {
         const std::uint8_t* pay_src = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload) + linear * 32u;
-        std::int32_t dot = 0, sum_a = 0;
+        std::int32_t dot = 0;
         {
             const int4 w0 = native_global_weight_read<int4>(pay_src);
             const RawLdsInt4 a0 = a128[0];
@@ -996,12 +1001,6 @@ __device__ __forceinline__ float generalGDNBlockContribution(
             dot = llaminar2::rocm_integer_contract::signedDot4(a0[1], w0.y, dot);
             dot = llaminar2::rocm_integer_contract::signedDot4(a0[2], w0.z, dot);
             dot = llaminar2::rocm_integer_contract::signedDot4(a0[3], w0.w, dot);
-            if constexpr (Traits::is_asymmetric) {
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a0[0], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a0[1], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a0[2], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a0[3], ones, sum_a);
-            }
         }
         {
             const int4 w1 = native_global_weight_read<int4>(pay_src + 16u);
@@ -1010,26 +1009,22 @@ __device__ __forceinline__ float generalGDNBlockContribution(
             dot = llaminar2::rocm_integer_contract::signedDot4(a1[1], w1.y, dot);
             dot = llaminar2::rocm_integer_contract::signedDot4(a1[2], w1.z, dot);
             dot = llaminar2::rocm_integer_contract::signedDot4(a1[3], w1.w, dot);
-            if constexpr (Traits::is_asymmetric) {
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[0], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[1], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[2], ones, sum_a);
-                sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[3], ones, sum_a);
-            }
         }
         const std::uint16_t primary = native_global_weight_read<std::uint16_t>(
             llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_scales)) + linear);
-        const std::uint16_t secondary = Traits::requires_secondary_metadata
-            ? native_global_weight_read<std::uint16_t>(
-                  llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_mins)) + linear)
-            : 0u;
         return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-            dot, 0, act->scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+            dot, 0, act->scale, primary, 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
     }
 
     std::int32_t w[8];
     const std::uint8_t* pay_src = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload) + linear * bytes;
     decoder.template decode_groups_vec<CB>(pay_src, w);
+    const auto meta_planes = llaminar2::rocm_native_metadata::planesFromLayout(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_scales),
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_mins),
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_emins),
+        static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(iq_tables_lds->active_metadata_layout)));
+    const auto meta = llaminar2::rocm_native_metadata::blockMetadata<CB>(meta_planes, blk, col, n_cols);
     const std::uint16_t iq1m_qh = Traits::is_iq1_m
         ? static_cast<std::uint16_t>(
               static_cast<std::uint16_t>(native_global_weight_read<std::uint8_t>(pay_src + 4u)) |
@@ -1077,18 +1072,8 @@ __device__ __forceinline__ float generalGDNBlockContribution(
                 sum_hi = llaminar2::rocm_integer_contract::signedDot4(a1[3], ones, sum_hi);
             }
         }
-        const std::uint16_t primary = native_global_weight_read<std::uint16_t>(
-            llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_scales)) + linear);
-        const std::uint16_t secondary = Traits::requires_secondary_metadata
-            ? native_global_weight_read<std::uint16_t>(
-                  llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_mins)) + linear)
-            : 0u;
-        const std::uint32_t emin = Traits::is_dual_scale_asym
-            ? native_global_weight_read<std::uint32_t>(
-                  llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint32_t*>(iq_tables_lds->active_emins)) + linear)
-            : 0u;
         return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-            dot_lo, dot_hi, act->scale, primary, secondary, emin,
+            dot_lo, dot_hi, act->scale, meta.primary, meta.secondary, meta.emin,
             sum_lo + sum_hi, sum_lo, sum_hi, iq1m_qh, sg0, sg1, sg2, sg3);
     } else {
         std::int32_t dot = 0, sum_a = 0;
@@ -1118,14 +1103,8 @@ __device__ __forceinline__ float generalGDNBlockContribution(
                 sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[3], ones, sum_a);
             }
         }
-        const std::uint16_t primary = native_global_weight_read<std::uint16_t>(
-            llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_scales)) + linear);
-        const std::uint16_t secondary = Traits::requires_secondary_metadata
-            ? native_global_weight_read<std::uint16_t>(
-                  llaminar2::rocm::full_hc_native::prefixWaveUniform(static_cast<const std::uint16_t*>(iq_tables_lds->active_mins)) + linear)
-            : 0u;
         return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<CB>(
-            dot, 0, act->scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+            dot, 0, act->scale, meta.primary, meta.secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
     }
 }
 
@@ -1142,10 +1121,11 @@ __device__ __forceinline__ void generalGDNFlatLoop(
     if constexpr (CB == 8u) {
         using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
         const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_payload);
-        const auto* sc_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
-            static_cast<const std::uint16_t*>(iq_tables_lds->active_scales));
-        const auto* mn_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(
-            static_cast<const std::uint16_t*>(iq_tables_lds->active_mins));
+        const auto meta_planes = llaminar2::rocm_native_metadata::planesFromLayout(
+            llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_scales),
+            llaminar2::rocm::full_hc_native::prefixWaveUniform(iq_tables_lds->active_mins),
+            nullptr,
+            static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(iq_tables_lds->active_metadata_layout)));
         llaminar2::NativeEmbeddingIQTables empty_iq{};
         llaminar2::rocm_q8_residual::NativeDecoder decoder(empty_iq);
         auto loadQ6K = [&](unsigned t, uint2& ql01, uint2& ql23, uint2& qh01,
@@ -1153,13 +1133,15 @@ __device__ __forceinline__ void generalGDNFlatLoop(
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
             blk_out = blk;
-            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
+            const unsigned col = cb_col + lc;
+            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
             const std::uint8_t* src = pay_base + elem * 24u;
             ql01 = native_global_weight_read<uint2>(src);
             ql23 = native_global_weight_read<uint2>(src + 8u);
             qh01 = native_global_weight_read<uint2>(src + 16u);
-            primary = native_global_weight_read<std::uint16_t>(sc_base + elem);
-            secondary = native_global_weight_read<std::uint16_t>(mn_base + elem);
+            const auto meta = llaminar2::rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+            primary = meta.primary;
+            secondary = meta.secondary;
         };
         auto consumeQ6K = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, uint2 qh01,
                               std::uint16_t primary, std::uint16_t secondary) {
@@ -1208,8 +1190,7 @@ __device__ __forceinline__ void generalGDNFlatLoop(
     for (unsigned t = tid; t < total_tasks; t += NT) {
         unsigned blk = 0u, lc = 0u;
         col_div.divmod(t, blk, lc);
-        const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + (cb_col + lc);
-        terms_lds[t] = generalGDNBlockContribution<CB>(iq_tables_lds, elem, act_lds + blk);
+        terms_lds[t] = generalGDNBlockContribution<CB>(iq_tables_lds, blk, cb_col + lc, n_cols, act_lds + blk);
     }
 }
 
@@ -1264,12 +1245,12 @@ __device__ __forceinline__ void completeGeneralProjectionFlat(
         case 16u: generalGDNFlatLoop<16u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
         case 17u: generalGDNFlatLoop<17u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
         case 19u: generalGDNFlatLoop<19u>(iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols); break;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            generalGDNFlatLoop<llaminar2::kNativeQuantisedExpandedInt8MinCodebook>(
-                iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
-            break;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
             generalGDNFlatLoop<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
+                iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
+            break;
+        case llaminar2::kNativeQuantisedMXFP4Codebook:
+            generalGDNFlatLoop<llaminar2::kNativeQuantisedMXFP4Codebook>(
                 iq_tables_lds, act_lds, terms_lds, cb, cols, total_tasks, n_cols);
             break;
         case llaminar2::kNativeQuantisedQ2_0Codebook:
@@ -1503,6 +1484,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     shared_iq.active_output = proj.output;
                     shared_iq.active_n = static_cast<unsigned>(proj.weights.n);
                     shared_iq.active_cb = static_cast<unsigned>(proj.weights.codebook_id);
+                    shared_iq.active_metadata_layout = static_cast<unsigned>(proj.weights.metadata_layout);
                     shared_iq.active_is_qkv = is_qkv ? 1u : 0u;
                 }
                 llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -1628,6 +1610,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                     shared_iq.active_output = full.ssm_out.output;
                     shared_iq.active_n = ssm_n;
                     shared_iq.active_cb = static_cast<unsigned>(full.ssm_out.weights.codebook_id);
+                    shared_iq.active_metadata_layout = static_cast<unsigned>(full.ssm_out.weights.metadata_layout);
                     shared_iq.active_is_qkv = 0u;
                 }
                 llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -1673,8 +1656,8 @@ static bool supportedNativeCodebook(std::uint8_t cb) noexcept
     switch (cb) {
     case 0u: case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u:
     case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 19u:
-    case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
     case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+    case llaminar2::kNativeQuantisedMXFP4Codebook:
     case llaminar2::kNativeQuantisedQ2_0Codebook:
         return true;
     default:

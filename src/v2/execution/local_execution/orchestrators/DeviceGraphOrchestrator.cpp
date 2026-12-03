@@ -3299,8 +3299,9 @@ namespace llaminar2
              * never enter graph-driver memory admission.
              */
             const size_t device_generation_dynamic_fragment_capacity =
-                resolveMTPRetainedDeviceGenerationFragmentCapacity(
-                    mtp_max_draft_depth_);
+                std::max(resolveMTPRetainedDeviceGenerationFragmentCapacity(mtp_max_draft_depth_),
+                    2u * static_cast<std::size_t>(mtp_max_draft_depth_) + 8u +
+                        DeviceMoERebalanceCadenceRecipe::fragment_count);
             mtp_device_generation_loop_fragment_scratch_.clear();
             mtp_device_generation_loop_fragment_scratch_.reserve(
                 device_generation_dynamic_fragment_capacity);

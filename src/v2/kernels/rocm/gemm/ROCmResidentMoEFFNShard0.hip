@@ -48,7 +48,7 @@ const void* residentMoEFFNKernelFunction(ResidentMoEFFNDecoderProgram program, R
     if(currentResidentMoEFFNProgram()==ResidentMoEFFNProgram::PartitionLocal)
     {
         if(program.groups()!=1)
-            throw std::invalid_argument("Partition-local FFN diagnostic requires the complete affine/byte execution envelope {5,7,19,23}");
+            throw std::invalid_argument("Partition-local FFN diagnostic requires the complete affine/byte execution envelope {5,7,19}");
         if(width!=ResidentMoEFFNSchedulerWidth::UInt32&&width!=ResidentMoEFFNSchedulerWidth::UInt64)
             throw std::invalid_argument("Partition-local FFN diagnostic scheduler width is unknown");
         return width==ResidentMoEFFNSchedulerWidth::UInt32

@@ -27,6 +27,7 @@
 
 #include "backends/DeviceId.h"
 #include "tensors/Tensors.h"
+#include "tensors/MXFP4Format.h"
 #include "kernels/KernelFactory.h"
 #include <memory>
 #include <vector>
@@ -388,6 +389,59 @@ namespace llaminar2::test
             }
 
             return std::make_unique<Q4_0Tensor>(shape, raw_data);
+        }
+
+        /**
+         * @brief Create a deterministic MXFP4 tensor (GGUF type 39).
+         *
+         * Each block quantizes N(0, 0.1) values to the doubled-E2M1 lookup with
+         * a power-of-two E8M0 exponent chosen so the block maximum maps to 12.
+         * Exponents stay inside the exact-FP16 scale window, matching real
+         * checkpoints, so every NativeQuantised preparation path accepts the tensor.
+         * Every 13th block is an all-zero block with e = 0, exactly as ggml's
+         * quantizer writes it, so all-format sweeps also cover the scale-+0
+         * preparation of blocks whose exponent has no FP16 form.
+         *
+         * @param shape Tensor dimensions [rows, cols]; a partial final block per row is
+         *        stored row-padded, like every other block format.
+         * @param seed Random seed.
+         */
+        static std::unique_ptr<MXFP4Tensor> createMXFP4Random(
+            const std::vector<size_t> &shape,
+            uint32_t seed = 42)
+        {
+            const size_t rows = shape[0];
+            const size_t cols = shape[1];
+            const size_t total_blocks =
+                rows * ((cols + MXFP4Block::BLOCK_SIZE - 1) / MXFP4Block::BLOCK_SIZE);
+            std::vector<uint8_t> raw_data(total_blocks * sizeof(MXFP4Block));
+            auto *blocks = reinterpret_cast<MXFP4Block *>(raw_data.data());
+            const auto splitmix64 = [](uint64_t x) noexcept -> uint64_t {
+                x += 0x9e3779b97f4a7c15ULL;
+                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                return x ^ (x >> 31);
+            };
+            const uint64_t base_seed = static_cast<uint64_t>(seed) * 0x9e3779b97f4a7c15ULL;
+            for (size_t i = 0; i < total_blocks; ++i)
+            {
+                if (i % 13 == 5)
+                {
+                    blocks[i].e = 0;
+                    std::memset(blocks[i].qs, 0, sizeof(blocks[i].qs));
+                    continue;
+                }
+                const uint64_t s0 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u);
+                const uint64_t s1 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u + 1u);
+                const uint64_t s2 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u + 2u);
+                // Keep exponents inside [118, 122] (scales 2^-10..2^-6 -> values
+                // within [-0.1875, +0.1875], matching ~N(0, 0.1) inside the exact
+                // FP16 scale window [kMinExactFP16Exponent, kMaxExactFP16Exponent]).
+                blocks[i].e = static_cast<uint8_t>(118u + (s0 % 5u));
+                std::memcpy(blocks[i].qs, &s1, 8);
+                std::memcpy(blocks[i].qs + 8, &s2, 8);
+            }
+            return std::make_unique<MXFP4Tensor>(shape, raw_data);
         }
 
         /**

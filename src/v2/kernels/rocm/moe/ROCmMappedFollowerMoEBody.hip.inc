@@ -579,7 +579,8 @@ namespace llaminar2::rocm::mapped_follower_moe
     {
         constexpr bool kDynamic = (GateCB == kFastDynamicCodebook);
         using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<kDynamic ? 19u : GateCB>;
-        constexpr bool kNeedMins = kDynamic || Traits::requires_secondary_metadata || AllowExpanded;
+        constexpr bool kNeedMins =
+            kDynamic || Traits::requires_secondary_metadata || nativeQuantisedSuperblockCodable(kDynamic ? 19u : GateCB);
         constexpr bool kNeedEmins = kDynamic || (GateCB == 10u);
         FastGateUpDescPair out{};
         out.gate.parts = 1u;
@@ -596,52 +597,61 @@ namespace llaminar2::rocm::mapped_follower_moe
         const std::uint64_t mask_word_addr = reinterpret_cast<std::uint64_t>(mask_base + (u_exp & ~3u));
         ScalarWords4 g_ps, u_ps;
         ScalarWords2 g_m{}, u_m{}, g_em{}, u_em{}, meta_words;
-        unsigned g_cb_word = 0u, u_cb_word = 0u, mask_word = 0u;
+        unsigned g_cb_word = 0u, u_cb_word = 0u, g_lay_word = 0u, u_lay_word = 0u, mask_word = 0u;
         if constexpr (kNeedEmins)
         {
-            asm volatile("s_load_dword %9, %11, 0\n\t"
-                         "s_load_dwordx2 %8, %10, 232\n\t"
-                         "s_load_dwordx4 %0, %10, 0\n\t"
-                         "s_load_dwordx2 %2, %10, 16\n\t"
-                         "s_load_dwordx2 %4, %10, 24\n\t"
-                         "s_load_dword %6, %10, 44\n\t"
-                         "s_load_dwordx4 %1, %10, 56\n\t"
-                         "s_load_dwordx2 %3, %10, 72\n\t"
-                         "s_load_dwordx2 %5, %10, 80\n\t"
-                         "s_load_dword %7, %10, 100\n\t"
+            asm volatile("s_load_dword %11, %13, 0\n\t"
+                         "s_load_dwordx2 %10, %12, 232\n\t"
+                         "s_load_dwordx4 %0, %12, 0\n\t"
+                         "s_load_dwordx2 %2, %12, 16\n\t"
+                         "s_load_dwordx2 %4, %12, 24\n\t"
+                         "s_load_dword %6, %12, 44\n\t"
+                         "s_load_dword %8, %12, 48\n\t"
+                         "s_load_dwordx4 %1, %12, 56\n\t"
+                         "s_load_dwordx2 %3, %12, 72\n\t"
+                         "s_load_dwordx2 %5, %12, 80\n\t"
+                         "s_load_dword %7, %12, 100\n\t"
+                         "s_load_dword %9, %12, 104\n\t"
                          "s_waitcnt lgkmcnt(0)"
                          : "=&s"(g_ps), "=&s"(u_ps), "=&s"(g_m), "=&s"(u_m), "=&s"(g_em), "=&s"(u_em),
-                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(meta_words), "=&s"(mask_word)
+                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(g_lay_word), "=&s"(u_lay_word),
+                           "=&s"(meta_words), "=&s"(mask_word)
                          : "s"(row_addr), "s"(mask_word_addr)
                          : "memory");
         }
         else if constexpr (kNeedMins)
         {
-            asm volatile("s_load_dword %7, %9, 0\n\t"
-                         "s_load_dwordx2 %6, %8, 232\n\t"
-                         "s_load_dwordx4 %0, %8, 0\n\t"
-                         "s_load_dwordx2 %2, %8, 16\n\t"
-                         "s_load_dword %4, %8, 44\n\t"
-                         "s_load_dwordx4 %1, %8, 56\n\t"
-                         "s_load_dwordx2 %3, %8, 72\n\t"
-                         "s_load_dword %5, %8, 100\n\t"
+            asm volatile("s_load_dword %9, %11, 0\n\t"
+                         "s_load_dwordx2 %8, %10, 232\n\t"
+                         "s_load_dwordx4 %0, %10, 0\n\t"
+                         "s_load_dwordx2 %2, %10, 16\n\t"
+                         "s_load_dword %4, %10, 44\n\t"
+                         "s_load_dword %6, %10, 48\n\t"
+                         "s_load_dwordx4 %1, %10, 56\n\t"
+                         "s_load_dwordx2 %3, %10, 72\n\t"
+                         "s_load_dword %5, %10, 100\n\t"
+                         "s_load_dword %7, %10, 104\n\t"
                          "s_waitcnt lgkmcnt(0)"
                          : "=&s"(g_ps), "=&s"(u_ps), "=&s"(g_m), "=&s"(u_m),
-                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(meta_words), "=&s"(mask_word)
+                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(g_lay_word), "=&s"(u_lay_word),
+                           "=&s"(meta_words), "=&s"(mask_word)
                          : "s"(row_addr), "s"(mask_word_addr)
                          : "memory");
         }
         else
         {
-            asm volatile("s_load_dword %5, %7, 0\n\t"
-                         "s_load_dwordx2 %4, %6, 232\n\t"
-                         "s_load_dwordx4 %0, %6, 0\n\t"
-                         "s_load_dword %2, %6, 44\n\t"
-                         "s_load_dwordx4 %1, %6, 56\n\t"
-                         "s_load_dword %3, %6, 100\n\t"
+            asm volatile("s_load_dword %7, %9, 0\n\t"
+                         "s_load_dwordx2 %6, %8, 232\n\t"
+                         "s_load_dwordx4 %0, %8, 0\n\t"
+                         "s_load_dword %2, %8, 44\n\t"
+                         "s_load_dword %4, %8, 48\n\t"
+                         "s_load_dwordx4 %1, %8, 56\n\t"
+                         "s_load_dword %3, %8, 100\n\t"
+                         "s_load_dword %5, %8, 104\n\t"
                          "s_waitcnt lgkmcnt(0)"
                          : "=&s"(g_ps), "=&s"(u_ps),
-                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(meta_words), "=&s"(mask_word)
+                           "=&s"(g_cb_word), "=&s"(u_cb_word), "=&s"(g_lay_word), "=&s"(u_lay_word),
+                           "=&s"(meta_words), "=&s"(mask_word)
                          : "s"(row_addr), "s"(mask_word_addr)
                          : "memory");
         }
@@ -656,7 +666,7 @@ namespace llaminar2::rocm::mapped_follower_moe
             return out;
         out.local_native = true;
         const auto decode_one = [&](const ScalarWords4 &ps, const ScalarWords2 &mn, const ScalarWords2 &em,
-                                    unsigned cb_word, FastPhaseProjection &r) {
+                                    unsigned cb_word, unsigned lay_word, FastPhaseProjection &r) {
             const auto *pay = reinterpret_cast<const std::uint8_t *>(
                 std::uint64_t(ps[0]) | (std::uint64_t(ps[1]) << 32));
             const auto *sc = reinterpret_cast<const std::uint16_t *>(
@@ -675,10 +685,11 @@ namespace llaminar2::rocm::mapped_follower_moe
             if constexpr (kNeedEmins)
                 r.emins = reinterpret_cast<const std::uint32_t *>(std::uint64_t(em[0]) | (std::uint64_t(em[1]) << 32));
             r.codebook = cb;
+            r.metadata_layout = static_cast<std::uint8_t>(lay_word >> 24);
             r.ready = true;
         };
-        decode_one(g_ps, g_m, g_em, g_cb_word, out.gate);
-        decode_one(u_ps, u_m, u_em, u_cb_word, out.up);
+        decode_one(g_ps, g_m, g_em, g_cb_word, g_lay_word, out.gate);
+        decode_one(u_ps, u_m, u_em, u_cb_word, u_lay_word, out.up);
         return out;
 #else
         if (globalWeight<std::uint8_t>(mask_base + u_exp) == 0u)
@@ -1024,23 +1035,10 @@ namespace llaminar2::rocm::mapped_follower_moe
                         {
                             if (paired_fast)
                             {
-                                if constexpr (!AllowExpanded)
-                                {
-                                    fastPublishMetaPanelPair<kGateSec>(
-                                        g_rec.scales, g_rec.mins, u_rec.scales, u_rec.mins,
-                                        F, tile, count, tid, blocks, g_panel, u_panel);
-                                }
-                                else
-                                {
-                                    if (g_cb == GateCB)
-                                        fastPublishMetaPanelPair<kGateSec>(
-                                            g_rec.scales, g_rec.mins, u_rec.scales, u_rec.mins,
-                                            F, tile, count, tid, blocks, g_panel, u_panel);
-                                    else
-                                        fastPublishMetaPanelPair<true>(
-                                            g_rec.scales, g_rec.mins, u_rec.scales, u_rec.mins,
-                                            F, tile, count, tid, blocks, g_panel, u_panel);
-                                }
+                                fastPublishMetaPanelPair<GateCB>(
+                                    g_rec.scales, g_rec.mins, g_rec.metadata_layout,
+                                    u_rec.scales, u_rec.mins, u_rec.metadata_layout,
+                                    F, tile, count, tid, blocks, g_panel, u_panel);
                                 workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                             }
                         }
@@ -1064,21 +1062,10 @@ namespace llaminar2::rocm::mapped_follower_moe
                                             const unsigned bl = (bf < blocks) ? min(blocks, bf + rec.partition_blocks) : bf;
                                             const float val = fastPartitionDynamic(
                                                 waveUniform(rec.codebook), decoder, rec.payload, rec.scales,
-                                                rec.mins, rec.emins, n, F, bf, bl, q8_lds);
+                                                rec.mins, rec.emins, rec.metadata_layout, n, F, bf, bl, q8_lds);
                                             if (role == 0u) gg = val; else uu = val;
                                         }
                                     }
-                                }
-                            }
-                            else if constexpr (!AllowExpanded)
-                            {
-                                if (local_row < count && part < g_parts)
-                                {
-                                    const unsigned bf = part * g_width;
-                                    const unsigned bl = (bf < blocks) ? min(blocks, bf + g_width) : bf;
-                                    fastPairedGateUpPanelPartition<GateCB>(
-                                        decoder, g_rec.payload, g_rec.emins, u_rec.payload, u_rec.emins,
-                                        n, F, local_row, bf, bl, q8_lds, g_panel, u_panel, gg, uu);
                                 }
                             }
                             else
@@ -1089,13 +1076,10 @@ namespace llaminar2::rocm::mapped_follower_moe
                                     {
                                         const unsigned bf = part * g_width;
                                         const unsigned bl = (bf < blocks) ? min(blocks, bf + g_width) : bf;
-                                        if (g_cb == GateCB)
+                                        if (__builtin_expect(g_cb == GateCB, 1))
                                             fastPairedGateUpPanelPartition<GateCB>(
-                                                decoder, g_rec.payload, g_rec.emins, u_rec.payload, u_rec.emins,
-                                                n, F, local_row, bf, bl, q8_lds, g_panel, u_panel, gg, uu);
-                                        else if (g_cb == kNativeQuantisedExpandedInt8MinCodebook)
-                                            fastPairedGateUpPanelPartition<kNativeQuantisedExpandedInt8MinCodebook>(
-                                                decoder, g_rec.payload, g_rec.emins, u_rec.payload, u_rec.emins,
+                                                decoder, g_rec.payload, g_rec.scales, g_rec.mins, g_rec.emins, g_rec.metadata_layout,
+                                                u_rec.payload, u_rec.scales, u_rec.mins, u_rec.emins, u_rec.metadata_layout,
                                                 n, F, local_row, bf, bl, q8_lds, g_panel, u_panel, gg, uu);
                                         else
                                             __builtin_trap();
@@ -1112,12 +1096,9 @@ namespace llaminar2::rocm::mapped_follower_moe
                                             const unsigned bf = part * rec.partition_blocks;
                                             const unsigned bl = (bf < blocks) ? min(blocks, bf + rec.partition_blocks) : bf;
                                             float val = 0.0f;
-                                            if (rec.codebook == GateCB)
+                                            if (__builtin_expect(rec.codebook == GateCB, 1))
                                                 val = fastPartition<GateCB>(
-                                                    decoder, rec.payload, rec.scales, rec.mins, rec.emins, n, F, bf, bl, q8_lds);
-                                            else if (rec.codebook == kNativeQuantisedExpandedInt8MinCodebook)
-                                                val = fastPartition<kNativeQuantisedExpandedInt8MinCodebook>(
-                                                    decoder, rec.payload, rec.scales, rec.mins, rec.emins, n, F, bf, bl, q8_lds);
+                                                    decoder, rec.payload, rec.scales, rec.mins, rec.emins, rec.metadata_layout, n, F, bf, bl, q8_lds);
                                             else
                                                 __builtin_trap();
                                             if (role == 0u) gg = val; else uu = val;
@@ -1283,26 +1264,13 @@ namespace llaminar2::rocm::mapped_follower_moe
 #pragma unroll 1
                                     for (unsigned b = sub; b < u_blocks; b += subs)
                                     {
-                                        const std::size_t idx = static_cast<std::size_t>(b) * H + n;
                                         float contrib = 0.0f;
                                         if (__builtin_expect(cb == DownCB, 1))
                                         {
                                             contrib = fastStreamBlockContributionIdx<DownCB>(
                                                 decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                                                waveUniform(rec.mins), waveUniform(rec.emins), idx, r_q8 + b);
-                                        }
-                                        else if constexpr (AllowExpanded)
-                                        {
-                                            if (cb == kNativeQuantisedExpandedInt8MinCodebook)
-                                            {
-                                                contrib = fastStreamBlockContributionIdx<kNativeQuantisedExpandedInt8MinCodebook>(
-                                                    decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                                                    waveUniform(rec.mins), waveUniform(rec.emins), idx, r_q8 + b);
-                                            }
-                                            else
-                                            {
-                                                __builtin_trap();
-                                            }
+                                                waveUniform(rec.mins), waveUniform(rec.emins),
+                                                waveUniform(rec.metadata_layout), b, n, H, r_q8 + b);
                                         }
                                         else
                                         {
@@ -1342,32 +1310,20 @@ namespace llaminar2::rocm::mapped_follower_moe
                             const unsigned b = waveUniform(b0 + sub);
                             if (valid_ready && b < u_blocks && lane < count)
                             {
-                                const std::size_t idx = static_cast<std::size_t>(b) * H + n;
                                 float contrib = 0.0f;
                                 if constexpr (DownCB == kFastDynamicCodebook)
                                 {
                                     contrib = fastStreamBlockContributionIdxDynamic(
                                         cb, decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                                        waveUniform(rec.mins), waveUniform(rec.emins), idx, r_q8 + b);
+                                        waveUniform(rec.mins), waveUniform(rec.emins),
+                                        waveUniform(rec.metadata_layout), b, n, H, r_q8 + b);
                                 }
                                 else if (__builtin_expect(cb == DownCB, 1))
                                 {
                                     contrib = fastStreamBlockContributionIdx<DownCB>(
                                         decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                                        waveUniform(rec.mins), waveUniform(rec.emins), idx, r_q8 + b);
-                                }
-                                else if constexpr (AllowExpanded)
-                                {
-                                    if (cb == kNativeQuantisedExpandedInt8MinCodebook)
-                                    {
-                                        contrib = fastStreamBlockContributionIdx<kNativeQuantisedExpandedInt8MinCodebook>(
-                                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                                            waveUniform(rec.mins), waveUniform(rec.emins), idx, r_q8 + b);
-                                    }
-                                    else
-                                    {
-                                        __builtin_trap();
-                                    }
+                                        waveUniform(rec.mins), waveUniform(rec.emins),
+                                        waveUniform(rec.metadata_layout), b, n, H, r_q8 + b);
                                 }
                                 else
                                 {

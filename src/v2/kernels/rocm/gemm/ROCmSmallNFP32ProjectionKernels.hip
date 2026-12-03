@@ -409,7 +409,7 @@ namespace
                 const int idx = base + b;
                 sh[b][tid] = acc[idx / RN][idx % RN];
             }
-            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            __syncthreads();
 #pragma unroll
             for (int b = wave; b < BATCH; b += 4)
             {

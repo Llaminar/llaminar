@@ -6584,9 +6584,7 @@ bool launchGatedNormSingleQ8(const GatedNormSingleQ8Input& input,int device,void
         throw std::invalid_argument("Gated-norm SingleQ8 requires exact stream, owned pointers and aligned128 geometry");
     if(HipDeviceGuard::setDevice(device)!=static_cast<int>(hipSuccess))return false;
     const unsigned total_heads = static_cast<unsigned>(input.rows) * static_cast<unsigned>(input.columns / 128);
-    int warp_size = 0;
-    const bool wave64 = (hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device) == hipSuccess) &&
-                        (warp_size == 64);
+    const bool wave64 = llaminar2::rocmHardwareMetadata().at(device).native_wave_width == 64;
     if (wave64 && input.rows >= 16 && input.parameters.norm_dim == 128 &&
         (reinterpret_cast<std::uintptr_t>(input.quant) & 3u) == 0u)
     {

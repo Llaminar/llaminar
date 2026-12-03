@@ -473,9 +473,8 @@ namespace
 #pragma unroll 1
                 for (unsigned b = blk_begin; b < blk_end; ++b)
                 {
-                    const unsigned linear = b * n + col;
                     sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
-                        w, linear, act_codes + b * 32u, act_scales[b]));
+                        w, b, col, act_codes + b * 32u, act_scales[b]));
                 }
             }
             partials[p][lane] = sum;
@@ -541,9 +540,8 @@ namespace
 #pragma unroll 1
                 for (unsigned b = blk_begin; b < blk_end; ++b)
                 {
-                    const unsigned linear = b * n + col;
                     sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
-                        w, linear, act_codes + b * 32u, act_scales[b]));
+                        w, b, col, act_codes + b * 32u, act_scales[b]));
                 }
             }
             if (col_in_tile < col_count)
@@ -1075,8 +1073,8 @@ namespace
         {
         case 0: case 4: case 5: case 6: case 7: case 8: case 9: case 10:
         case 11: case 12: case 13: case 14: case 15: case 16: case 17: case 19:
-        case kNativeQuantisedExpandedInt8MinCodebook:
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case kNativeQuantisedMXFP4Codebook:
         case kNativeQuantisedQ2_0Codebook:
             return true;
         default:

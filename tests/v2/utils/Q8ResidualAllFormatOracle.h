@@ -12,6 +12,10 @@
 #include "QuantizedVerifierFormats.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedCodedMetadata.h"
+#include "tensors/NativeQuantisedSuperblockMetadata.h"
+#include "tensors/MXFP4Format.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include <algorithm>
 #include <array>
@@ -132,7 +136,7 @@ inline Banks cpuBanks(const Q8_1Block *a, const Q8_1Block *b, int rows, int k) {
 inline std::array<int8_t, 32> integerPayload(uint8_t codebook,
                                              std::span<const uint8_t> bytes) {
   std::array<int8_t, 32> out{};
-  if (codebook == 19 || codebook == kNativeQuantisedExpandedInt8MinCodebook) {
+  if (codebook == 19) {
     if (bytes.size() < 32)
       throw std::invalid_argument("Short expanded payload");
     std::memcpy(out.data(), bytes.data(), 32);
@@ -152,7 +156,9 @@ inline std::array<int8_t, 32> integerPayload(uint8_t codebook,
   return out;
 }
 /** @brief FP64 coefficients from actual compact device planes, including
- * additive and source-factor metadata. */
+ * additive and source-factor metadata.
+ * @param primary Staged primary word (native_quantised_scale::loadStagedPrimary):
+ *        the FP16 scale, or the BF16 power of two of a native E8M0 plane. */
 inline std::array<double, 32> coefficients(uint8_t cb,
                                            std::span<const uint8_t> bytes,
                                            uint16_t primary, uint16_t secondary,
@@ -160,6 +166,12 @@ inline std::array<double, 32> coefficients(uint8_t cb,
   const auto q = integerPayload(cb, bytes);
   std::array<double, 32> out{};
   double lo = fp16_to_fp32(primary), hi = fp16_to_fp32(secondary);
+  if (nativeQuantisedScalePlaneBytes(cb) == 1) {
+    const uint32_t bits = uint32_t(primary) << 16;
+    float bf16;
+    std::memcpy(&bf16, &bits, sizeof(bf16));
+    lo = bf16;
+  }
   if (cb == 8) {
     hi = lo * int8_t(secondary >> 8);
     lo *= int8_t(secondary & 255);
@@ -178,8 +190,7 @@ inline std::array<double, 32> coefficients(uint8_t cb,
   for (int i = 0; i < 32; ++i) {
     const double factor = dual && i >= 16 ? hi : lo;
     out[i] = factor * q[i];
-    if (cb == 5 || cb == 7 || cb == 16 ||
-        cb == kNativeQuantisedExpandedInt8MinCodebook)
+    if (cb == 5 || cb == 7 || cb == 16)
       out[i] += hi;
     if (cb == 10)
       out[i] += fp16_to_fp32(uint16_t(emins >> (i < 16 ? 0 : 16)));
@@ -201,14 +212,19 @@ cpuWeights(const cpu::native_quantised::CPUNativeQuantisedPackedWeights &p) {
       const int chunk = n / 64, col = n % 64, z = col / 16, lane = col % 16;
       std::array<double, 32> decoded{};
       if (p.usesCompactMultiScale()) {
+        // Coded compact units carry the source payload at its exact width;
+        // the per-block staged words are reconstructed through the codec
+        // (codedBlockMetadata) and code-in-payload codebooks restore the
+        // sign-parity bits before the integer decoder runs.
         std::array<uint8_t, 32> payload{};
-        for (int j = 0; j < p.payload_bytes; ++j)
-          payload[j] = p.interleavedB(chunk, b, j / 4, z)[lane * 4 + j % 4];
+        cpu::native_quantised::compactColumnPayload(p.blockUnit(chunk, b), p.codebook_id, col, payload.data());
+        ::llaminar2::native_quantised_superblock::restoreCodedPayload(p.codebook_id, payload.data());
+        const auto meta = p.codedBlockMetadata(chunk, b, col);
         decoded = coefficients(
             p.codebook_id,
             std::span<const uint8_t>(payload.data(), p.payload_bytes),
-            p.chunkScales(chunk, b)[col], p.chunkMins(chunk, b)[col],
-            p.codebook_id == 10 ? p.chunkEffectiveMins(chunk, b)[col] : 0);
+            meta.primary, meta.secondary,
+            p.codebook_id == 10 ? meta.emin : 0);
       } else
         for (int i = 0; i < 32; ++i) {
           int value;
@@ -223,28 +239,33 @@ cpuWeights(const cpu::native_quantised::CPUNativeQuantisedPackedWeights &p) {
             const int bit = lane * 4 + i % 4;
             value =
                 (low | (((a >> bit) & 1) << 4) | (((c >> bit) & 1) << 5)) - 32;
-          } else if (p.usesCompactFiveBit()) {
-            const auto byte =
-                p.interleavedB(chunk, b, (i % 16) / 4, z)[lane * 4 + i % 4];
-            const int low = (byte >> (i < 16 ? 0 : 4)) & 15;
-            uint64_t mask = 0;
-            std::memcpy(&mask, p.fiveBitHighBitplane(chunk, b, i / 4, z), 8);
-            const int bit = lane * 4 + i % 4;
-            const int raw5 = low | (static_cast<int>((mask >> bit) & 1u) << 4);
-            value = p.is_asymmetric ? raw5 : raw5 - 16;
+          } else if (p.encoding == cpu::native_quantised::CPUNativeQuantisedEncoding::Q5NativeSingleScale) {
+            // Four nibble groups share one fifth-bit byte per group and column.
+            // Treating groups 4-7 as expanded INT8 reads fifth bits, scales,
+            // and neighboring K blocks as though they were weight coefficients.
+            using Layout = cpu::native_quantised::Q5NativePayload;
+            const auto *unit = p.blockUnit(chunk, b);
+            const int group = (i % 16) / 4, element = i % 4, half = i / 16;
+            const auto nibble = unit[Layout::nibbleOffset(group, col) + element];
+            const auto fifth = unit[Layout::fifthOffset(group, col)];
+            value = ((nibble >> (4 * half)) & 15) |
+                    (((fifth >> (4 * half + element)) & 1) << 4);
+            if (!p.is_asymmetric)
+              value -= 16;
           } else if (p.usesNibbleLUT()) {
-            const auto byte =
-                p.interleavedB(chunk, b, (i % 16) / 4, z)[lane * 4 + i % 4];
-            const int q = (byte >> (i < 16 ? 0 : 4)) & 15;
-            value = p.codebook_id == 0    ? q - 8
-                    : p.codebook_id == 5  ? q
-                    : p.codebook_id == 11 ? cpu::native_quantised::kIQ3SDecodeLUT[q]
-                    : p.codebook_id == 12 ? cpu::native_quantised::kIQ3XXSDecodeLUT[q]
-                    : p.codebook_id == 15 ? cpu::native_quantised::kIQ2XXSDecodeLUT[q]
-                    : p.codebook_id == 16 ? cpu::native_quantised::kIQ1SDecodeLUT[q]
-                                          : kvalues_iq4nl[q];
-          } else if (p.usesUnsignedInt8()) {
-            value = int8_t(p.interleavedB(chunk, b, i / 4, z)[lane * 4 + i % 4] ^ 0x80u);
+            if (p.codebook_id == kNativeQuantisedQ2_0Codebook) {
+              const auto byte =
+                  p.interleavedB(chunk, b, i / 16, z)[lane * 4 + (i / 4) % 4];
+              value = ((byte >> (2 * (i % 4))) & 3) - 1;
+            } else {
+              const auto byte =
+                  p.interleavedB(chunk, b, (i % 16) / 4, z)[lane * 4 + i % 4];
+              const int q = (byte >> (i < 16 ? 0 : 4)) & 15;
+              value = p.codebook_id == 0   ? q - 8
+                      : p.codebook_id == 5 ? q
+                      : p.codebook_id == kNativeQuantisedMXFP4Codebook ? mxfp4::kValues[q]
+                                           : kvalues_iq4nl[q];
+            }
           } else
             value =
                 int8_t(p.interleavedB(chunk, b, i / 4, z)[lane * 4 + i % 4]);

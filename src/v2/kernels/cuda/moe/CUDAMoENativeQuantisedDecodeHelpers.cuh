@@ -360,6 +360,20 @@ namespace
                 packet = load_moe_odd_grid_packet<1,
                     SignSchedule == NativeMoEIQ2SignSchedule::ClampedFunnelAndIndependentProducts>(payload);
 
+            // IQ2_XXS and IQ2_XS sign bytes carry even parity in bit 7; a
+            // superblock-coded payload stores its 4-bit scale code in bit 7, so
+            // recompute per-byte even parity (idempotent for per-block payloads).
+            // IQ2_S signs are explicit eight-bit masks.
+            if constexpr (CodebookId == native_formats::IQ2_XXS.codebook_id ||
+                          CodebookId == native_formats::IQ2_XS.codebook_id)
+            {
+                const uint32_t low = packet.signs & 0x7f7f7f7fu;
+                uint32_t p = low ^ (low >> 4);
+                p ^= (p >> 2);
+                p ^= (p >> 1);
+                packet.signs = low | ((p & 0x01010101u) << 7);
+            }
+
             // Select +8,+25,+43 or -8,-25,-43 directly into each signed byte.
             constexpr uint32_t kPositive = 0x002b1908u;
             constexpr uint32_t kNegative = 0x00d5e7f8u;
@@ -420,7 +434,14 @@ namespace
             const auto *words = reinterpret_cast<const uint32_t *>(payload);
             const uint32_t first_indices = words[0];
             const uint32_t last_indices = words[1];
-            const uint32_t signs = words[2];
+            // IQ3_XXS sign bytes carry even parity in bit 7; restore parity so
+            // superblock-coded scale bits in bit 7 never flip signs.
+            const uint32_t raw_signs = words[2];
+            const uint32_t low_signs = raw_signs & 0x7f7f7f7fu;
+            uint32_t parity = low_signs ^ (low_signs >> 4);
+            parity ^= (parity >> 2);
+            parity ^= (parity >> 1);
+            const uint32_t signs = low_signs | ((parity & 0x01010101u) << 7);
 #pragma unroll
             for (int group = 0; group < 8; ++group)
             {
@@ -438,11 +459,16 @@ namespace
         {
             // Each half of the aligned packet supplies four independent bytes.
             const uint2 packet = *reinterpret_cast<const uint2 *>(payload);
+            const uint32_t low_signs = packet.y & 0x7f7f7f7fu;
+            uint32_t parity = low_signs ^ (low_signs >> 4);
+            parity ^= (parity >> 2);
+            parity ^= (parity >> 1);
+            const uint32_t signs_word = low_signs | ((parity & 0x01010101u) << 7);
 #pragma unroll
             for (int group = 0; group < 4; ++group)
             {
                 const uint32_t index = (packet.x >> (8 * group)) & 0xffu;
-                const uint32_t signs = packet.y >> (8 * group);
+                const uint32_t signs = signs_word >> (8 * group);
                 const uint64_t grid = __ldg(
                     llaminar2::cuda_native_quantised::d_iq2xxs_grid + index);
                 groups[group * 2] = static_cast<int32_t>(
@@ -559,10 +585,8 @@ namespace
      * @param a_vals Eight packed activation groups for one 32-value K block.
      * @param packed_groups Eight decoded signed-weight groups.
      * @param payload Prepared codebook payload for IQ1_M sign extraction.
-     * @param scale_base Prepared primary binary16 scale plane.
-     * @param min_base Secondary scale or minimum plane when required by the compiled codebook.
-     * @param emin_base Q2_K paired-minimum plane when required by the compiled codebook.
-     * @param linear Block-major prepared-metadata index.
+     * @param meta Typed metadata planes of the prepared matrix (either representation).
+     * @param address Block-major metadata address of this block.
      * @param scale_a FP32 scale for the quantized activation block.
      * @param physical_codebook Actual operand identity within the IQ4 payload family.
      * @tparam SharedIQ1MCorrection Reuse the original signed Q8 delta terms prepared by the CTA.
@@ -580,14 +604,15 @@ namespace
         const int32_t *__restrict__ a_vals,
         const int32_t *__restrict__ packed_groups,
         const uint8_t *__restrict__ payload,
-        const uint16_t *__restrict__ scale_base,
-        const uint16_t *__restrict__ min_base,
-        const uint32_t *__restrict__ emin_base,
-        size_t linear,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        ::llaminar2::native_quantised_scale::BlockAddress address,
         float scale_a,
         uint8_t physical_codebook = CodebookId, const MoEIQ1MPreparedCorrection *iq1m_correction = nullptr)
     {
         using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
+        // One authority reconstructs the per-block words for either metadata
+        // representation; every expression below consumes them unchanged.
+        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, address);
 
         static_assert(!SharedIQ1MCorrection || (Traits::is_iq1_m && Order == NativeMoEDotOrder::VerifierWideGrid));
         static_assert(!SplitIQ1SDot || (CodebookId == native_formats::IQ1_S.codebook_id &&
@@ -629,7 +654,7 @@ namespace
             // minimum correction still receive the original combined terms.
             return llaminar2::cuda_native_quantised::
                 native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
-                    dot_lo + dot_hi, 0, scale_a, scale_base[linear], min_base[linear],
+                    dot_lo + dot_hi, 0, scale_a, words.primary, words.secondary,
                     0u, sum_lo + sum_hi, sum_lo, sum_hi, 0u, 0, 0, 0, 0);
         }
         else if constexpr (Order != NativeMoEDotOrder::PartitionPartial &&
@@ -655,8 +680,8 @@ namespace
             // applying the original asymmetric scale and rounding contract.
             return llaminar2::cuda_native_quantised::
                 native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
-                    dot_lo + dot_hi, 0, scale_a, scale_base[linear],
-                    min_base[linear], 0u, sum_lo + sum_hi, 0, 0, 0u, 0, 0, 0, 0);
+                    dot_lo + dot_hi, 0, scale_a, words.primary,
+                    words.secondary, 0u, sum_lo + sum_hi, 0, 0, 0u, 0, 0, 0, 0);
         }
         else
 #endif
@@ -669,8 +694,8 @@ namespace
                 dot = __dp4a(a_vals[group], packed_groups[group], dot);
             const float scale = physical_codebook == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook
                 ? llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
-                      scale_base[linear], min_base[linear])
-                : llaminar2::cuda_native_quantised::fp16_bits_to_float(scale_base[linear]);
+                      words.primary, words.secondary)
+                : llaminar2::cuda_native_quantised::fp16_bits_to_float(words.primary);
             return llaminar2::device_native_quantised_contract::singleScaleBlock(dot, scale, scale_a);
         }
         else if constexpr (Traits::is_dual_scale)
@@ -692,7 +717,7 @@ namespace
             {
                 using namespace llaminar2::device_native_quantised_contract;
                 const auto scales = llaminar2::cuda_native_quantised::
-                    native_quantised_dual_scales_rn<CodebookId>(scale_base[linear], min_base[linear]);
+                    native_quantised_dual_scales_rn<CodebookId>(words.primary, words.secondary);
                 const uint16_t signs = reinterpret_cast<const uint16_t *>(payload)[2];
                 const int low_pair = ((signs >> 3) & 1) | ((signs >> 6) & 2);
                 const int high_pair = ((signs >> 11) & 1) | ((signs >> 14) & 2);
@@ -725,9 +750,9 @@ namespace
                     dot_lo,
                     dot_hi,
                     scale_a,
-                    scale_base[linear],
-                    min_base[linear],
-                    Traits::is_dual_scale_asym ? emin_base[linear] : 0u,
+                    words.primary,
+                    words.secondary,
+                    words.emin,
                     sum_lo + sum_hi,
                     sum_lo,
                     sum_hi,
@@ -754,8 +779,8 @@ namespace
                     dot,
                     0,
                     scale_a,
-                    scale_base[linear],
-                    Traits::requires_secondary_metadata ? min_base[linear] : 0u,
+                    words.primary,
+                    words.secondary,
                     0u,
                     sum_a,
                     0,
@@ -771,11 +796,9 @@ namespace
     template <uint8_t CodebookId, int TileM>
     __device__ __forceinline__ void accumulate_prefill_dot_block(
         const int32_t (&packed_groups)[8],
-        const uint16_t *__restrict__ scale_base,
-        const uint16_t *__restrict__ min_base,
-        const uint32_t *__restrict__ emin_base,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
         const uint8_t *__restrict__ payload,
-        size_t linear,
+        ::llaminar2::native_quantised_scale::BlockAddress address,
         const int32_t *__restrict__ a4_base,
         int a4_stride_i32,
         const float *__restrict__ scale_a_base,
@@ -805,10 +828,8 @@ namespace
                     a4,
                     packed_groups,
                     payload,
-                    scale_base,
-                    min_base,
-                    emin_base,
-                    linear,
+                    meta,
+                    address,
                     scale_a, physical_codebook);
             acc[m] = __fadd_rn(acc[m], contribution);
         }
@@ -861,13 +882,9 @@ namespace
             return;
 
         const uint8_t *gate_payload_base = gate_desc.payload;
-        const uint16_t *gate_scale_base = static_cast<const uint16_t *>(gate_desc.scales);
-        const uint16_t *gate_min_base = static_cast<const uint16_t *>(gate_desc.mins);
-        const uint32_t *gate_emin_base = static_cast<const uint32_t *>(gate_desc.emins);
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate_desc);
         const uint8_t *up_payload_base = up_desc.payload;
-        const uint16_t *up_scale_base = static_cast<const uint16_t *>(up_desc.scales);
-        const uint16_t *up_min_base = static_cast<const uint16_t *>(up_desc.mins);
-        const uint32_t *up_emin_base = static_cast<const uint32_t *>(up_desc.emins);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up_desc);
 
         // Staged activation tile for the current K-block: kTileM tokens × 32 int8 (= 8 int32)
         // plus one blockwise scale per token. Staging once per block (cooperatively) removes
@@ -929,12 +946,12 @@ namespace
             if (active)
             {
                 accumulate_prefill_dot_block<CodebookId, kTileM>(
-                    gate_groups, gate_scale_base, gate_min_base, gate_emin_base, gate_payload,
-                    linear, s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
+                    gate_groups, gate_meta, gate_payload,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(gate_meta, block_idx, n, N), s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
                     tokens_in_group, gate_acc, gate_desc.codebook_id);
                 accumulate_prefill_dot_block<CodebookId, kTileM>(
-                    up_groups, up_scale_base, up_min_base, up_emin_base, up_payload,
-                    linear, s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
+                    up_groups, up_meta, up_payload,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(up_meta, block_idx, n, N), s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
                     tokens_in_group, up_acc, up_desc.codebook_id);
             }
 
@@ -974,9 +991,7 @@ namespace
     {
         constexpr bool OrderedK32 = Order != NativeMoEDotOrder::PartitionPartial;
         const uint8_t *payload_base = desc.payload;
-        const uint16_t *scale_base = static_cast<const uint16_t *>(desc.scales);
-        const uint16_t *min_base = static_cast<const uint16_t *>(desc.mins);
-        const uint32_t *emin_base = static_cast<const uint32_t *>(desc.emins);
+        const auto desc_meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
         float acc = 0.0f;
 
 #pragma unroll (Unroll > 0 ? Unroll : 1)
@@ -1027,10 +1042,8 @@ namespace
                     a4,
                     packed_groups,
                     payload,
-                    scale_base,
-                    min_base,
-                    emin_base,
-                    linear,
+                    desc_meta,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(desc_meta, block_idx, n, N),
                     scale_a,
                     CodebookId,
                     SharedIQ1MCorrection ? iq1m_correction + block_idx : nullptr);
@@ -1140,18 +1153,8 @@ namespace
         gate_acc = 0.0f;
         up_acc = 0.0f;
 
-        const auto *gate_scales =
-            static_cast<const uint16_t *>(gate_desc.scales);
-        const auto *gate_mins =
-            static_cast<const uint16_t *>(gate_desc.mins);
-        const auto *gate_emins =
-            static_cast<const uint32_t *>(gate_desc.emins);
-        const auto *up_scales =
-            static_cast<const uint16_t *>(up_desc.scales);
-        const auto *up_mins =
-            static_cast<const uint16_t *>(up_desc.mins);
-        const auto *up_emins =
-            static_cast<const uint32_t *>(up_desc.emins);
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate_desc);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up_desc);
 
         const size_t gate_bytes =
             llaminar2::cuda_native_quantised::payload_bytes_for_codebook<GateCodebook>();
@@ -1178,10 +1181,8 @@ namespace
                     a4,
                     packed_groups,
                     gate_payload,
-                    gate_scales,
-                    gate_mins,
-                    gate_emins,
-                    linear,
+                    gate_meta,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(gate_meta, block_idx, n, N),
                     scale_a));
 
             const uint8_t *up_payload =
@@ -1194,10 +1195,8 @@ namespace
                     a4,
                     packed_groups,
                     up_payload,
-                    up_scales,
-                    up_mins,
-                    up_emins,
-                    linear,
+                    up_meta,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(up_meta, block_idx, n, N),
                     scale_a));
         }
     }
@@ -1300,6 +1299,8 @@ namespace
             return native_quantised_dot_desc_range<4, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
             return native_quantised_dot_desc_range<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
+        case llaminar2::kNativeQuantisedMXFP4Codebook:
+            return native_quantised_dot_desc_range<llaminar2::kNativeQuantisedMXFP4Codebook, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         case 5:
             return native_quantised_dot_desc_range<5, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         case 6:
@@ -1328,10 +1329,6 @@ namespace
             return native_quantised_dot_desc_range<17, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         case 19:
             return native_quantised_dot_desc_range<19, Order>(desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            return native_quantised_dot_desc_range<
-                llaminar2::kNativeQuantisedExpandedInt8MinCodebook, Order>(
-                desc, n, A_int8, scales_A_blockwise, N, K, b_start, b_end);
         case llaminar2::kNativeQuantisedQ2_0Codebook:
             return native_quantised_dot_desc_range<
                 llaminar2::kNativeQuantisedQ2_0Codebook, Order>(
@@ -1452,28 +1449,32 @@ namespace
         constexpr int unroll = PacketOrder == NativeMoEDotOrder::PartitionPartial || wide_packed_unroll
             ? Packets : 1;
         const auto *a = reinterpret_cast<const int4 *>(activations + first_packet * 32);
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up);
         const int start = first_packet * pitch + column;
         gate_sum = 0.0f;
         up_sum = 0.0f;
 #pragma unroll unroll
         for (int packet = 0; packet < Packets; ++packet)
         {
+            const int block_idx = first_packet + packet;
             const int linear = start + packet * pitch;
             const int4 low = a[2 * packet];
             const int4 high = a[2 * packet + 1];
             const int32_t codes[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
-            const float scale_a = activation_scales[first_packet + packet];
-            const auto contribution = [&](const DeviceNativeQuantisedMatrixDesc &desc) {
+            const float scale_a = activation_scales[block_idx];
+            const auto contribution = [&](const DeviceNativeQuantisedMatrixDesc &desc,
+                                          ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta) {
                 const uint8_t *payload = desc.payload + linear * payload_bytes;
                 int32_t weights[8];
                 decode_moe_native_quantised_packet<CodebookId, PacketOrder, false, SignSchedule>(payload, weights);
                 return moe_native_quantised_block_contribution_rn<CodebookId, PacketOrder, false, SplitIQ1SDot>(
-                    codes, weights, payload, static_cast<const uint16_t *>(desc.scales),
-                    static_cast<const uint16_t *>(desc.mins), static_cast<const uint32_t *>(desc.emins),
-                    linear, scale_a);
+                    codes, weights, payload, meta,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(meta, block_idx, column, pitch),
+                    scale_a);
             };
-            gate_sum = __fadd_rn(gate_sum, contribution(gate));
-            up_sum = __fadd_rn(up_sum, contribution(up));
+            gate_sum = __fadd_rn(gate_sum, contribution(gate, gate_meta));
+            up_sum = __fadd_rn(up_sum, contribution(up, up_meta));
         }
     }
 
@@ -1520,9 +1521,12 @@ namespace
      */
     template <uint8_t Codebook>
     __device__ __forceinline__ float moe_iq4_interleaved_contribution(
-        const DeviceNativeQuantisedMatrixDesc &desc, int linear,
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        int block_idx, int column, int pitch,
         const MoEIQ4InterleavedActivation &codes, float activation_scale)
     {
+        const size_t linear = static_cast<size_t>(block_idx) * pitch + static_cast<size_t>(column);
         const uint4 packet = reinterpret_cast<const uint4 *>(desc.payload)[linear];
         const uint32_t payload[4] = {packet.x, packet.y, packet.z, packet.w};
         int first = 0;
@@ -1540,15 +1544,16 @@ namespace
             last = __dp4a(codes.last[group], static_cast<int32_t>(last_weights), last);
         }
 
-        const uint16_t primary = static_cast<const uint16_t *>(desc.scales)[linear];
+        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<Codebook>(
+            meta, ::llaminar2::native_quantised_scale::blockMajorAddress(meta, block_idx, column, pitch));
         float scale;
         if constexpr (Codebook == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook)
         {
             scale = llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<Codebook>(
-                primary, static_cast<const uint16_t *>(desc.mins)[linear]);
+                words.primary, words.secondary);
         }
         else
-            scale = llaminar2::cuda_native_quantised::fp16_bits_to_float(primary);
+            scale = llaminar2::cuda_native_quantised::fp16_bits_to_float(words.primary);
         return llaminar2::device_native_quantised_contract::singleScaleBlock(
             first + last, scale, activation_scale);
     }
@@ -1574,20 +1579,21 @@ namespace
     {
         constexpr auto nl = native_formats::IQ4_NL.codebook_id;
         constexpr auto xs = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
-        const int base = first_packet * Pitch + column;
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up);
         const auto evaluate = [&]<uint8_t Gate, uint8_t Up>() {
             float gate_sum = 0.0f;
             float up_sum = 0.0f;
 #pragma unroll
             for (int index = 0; index < Packets; ++index)
             {
-                const int linear = base + index * Pitch;
-                const auto activation = moe_iq4_interleaved_activation(codes + (first_packet + index) * 32);
-                const float activation_scale = scales[first_packet + index];
+                const int block_idx = first_packet + index;
+                const auto activation = moe_iq4_interleaved_activation(codes + block_idx * 32);
+                const float activation_scale = scales[block_idx];
                 gate_sum = __fadd_rn(gate_sum, moe_iq4_interleaved_contribution<Gate>(
-                    gate, linear, activation, activation_scale));
+                    gate, gate_meta, block_idx, column, Pitch, activation, activation_scale));
                 up_sum = __fadd_rn(up_sum, moe_iq4_interleaved_contribution<Up>(
-                    up, linear, activation, activation_scale));
+                    up, up_meta, block_idx, column, Pitch, activation, activation_scale));
             }
             gate_out = gate_sum;
             up_out = up_sum;
@@ -1649,6 +1655,7 @@ namespace
             }
             __syncthreads();
         }
+        const auto desc_meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
         const auto evaluate = [&]<uint8_t Physical>() {
             float sum = 0.0f;
 #pragma unroll
@@ -1656,9 +1663,9 @@ namespace
             {
                 const auto activation = stage_activation ? prepared.codes[packet]
                     : moe_iq4_interleaved_activation(codes + packet * 32);
-                const int index = packet * kWideVerifierDownN + column;
                 const float contribution = moe_iq4_interleaved_contribution<Physical>(
-                    desc, index, activation, stage_activation ? prepared.scales[packet] : scales[packet]);
+                    desc, desc_meta, packet, column, kWideVerifierDownN, activation,
+                    stage_activation ? prepared.scales[packet] : scales[packet]);
                 sum = moe_accumulate_rn(sum, __fadd_rn(0.0f, contribution));
             }
             return sum;

@@ -30,11 +30,6 @@
 #include <span>
 #include <vector>
 
-namespace llaminar2
-{
-    class ActivationRotation;
-}
-
 namespace llaminar2::cpu::native_quantised
 {
     struct FusedVerifierRowsDesc;
@@ -278,8 +273,8 @@ namespace llaminar2::cpu::native_quantised
         int get_n() const override { return packed_.N; }
         int get_k() const override { return packed_.K; }
 
-        /** @brief Return whether this kernel applies an activation rotation before quantization. */
-        bool hasActivationRotation() const noexcept { return activation_rotation_ != nullptr; }
+        /** @brief Return whether this kernel applies an activation rotation before quantization (retired). */
+        bool hasActivationRotation() const noexcept { return false; }
 
         /**
          * @brief Pre-resolved single-row pointers and scratch spans for retained OpenMP team execution.
@@ -822,30 +817,6 @@ namespace llaminar2::cpu::native_quantised
         /** Arithmetic identity retained across detach/attach lifecycle events. */
         CPUProjectionNumericalPolicy numerical_policy_ =
             CPUProjectionNumericalPolicy::BackendNative;
-
-        /**
-         * @brief Optional block-diagonal activation transform paired with weights.
-         *
-         * The pointer is immutable after construction and is shared safely by
-         * concurrent callers. Each participant supplies its own admitted scratch.
-         */
-        const ActivationRotation *activation_rotation_ = nullptr;
-
-        /**
-         * @brief Copy and rotate each input row exactly once into borrowed storage.
-         * @param input Immutable source; never modified by this projection.
-         * @param m Simultaneously live rows.
-         * @param k Logical row width paired with the prepared rotation.
-         * @param workspace Participant-owned storage declared by this engine.
-         * @param work Optional original-row admission borrowed before the workshare.
-         * @return Original input for an unrotated engine, otherwise the rotated bank.
-         *
-         * Copy and rotation share one row owner. Existing OpenMP teams enter
-         * the same workshare and its completion barrier publishes the full bank
-         * before quantization. A standalone single row needs no extra team.
-         */
-        const float *maybe_rotate_activation(const float *input, int m, int k, DeviceWorkspaceManager *workspace,
-            const ProjectionRowWork *work = nullptr) const;
 
         /**
          * @brief Record one coarse verifier-kernel timing sample.

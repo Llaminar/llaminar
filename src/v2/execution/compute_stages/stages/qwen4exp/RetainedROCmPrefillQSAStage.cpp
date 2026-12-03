@@ -97,7 +97,7 @@ namespace
 
     bool isSupportedCodebook(int cb) noexcept
     {
-        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 24 || cb == 25 || cb == 26;
     }
 
     bool exportOperand(

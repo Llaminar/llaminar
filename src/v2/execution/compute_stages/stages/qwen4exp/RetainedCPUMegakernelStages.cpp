@@ -372,7 +372,7 @@ namespace
                         d.packed->blocks_per_row != k_blocks ||
                         d.packed->codebook_id != native_quantised_formats::Q8_0.codebook_id ||
                         d.packed->is_superblock || d.packed->is_asymmetric ||
-                        (!d.packed->usesUnsignedInt8() && !d.packed->usesExpandedInt8()))
+                        !d.packed->usesSignedInt8SingleScale())
                     {
                         all_direct_q8_fullk = false;
                         break;

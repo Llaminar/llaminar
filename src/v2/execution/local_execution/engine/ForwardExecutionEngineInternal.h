@@ -32,6 +32,7 @@
 #include "../../compute_stages/ComputeStageFactory.h"
 #include "../../compute_stages/stages/DecodePositionSnapshotStage.h"
 #include "../../moe/MoEOverlayRetainedParentComposer.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "../../../transfer/TransferEngine.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../utils/OpenMPUtils.h"
@@ -108,6 +109,20 @@ namespace llaminar2
             config.max_cached_entries = host.retainedExactPrefillCacheEntries().value_or(
                 static_cast<size_t>(env.execution.prefill_graph_max_cached_buckets));
             return config;
+        }
+
+        /** @return Native sites named by the actual stages, before any CUDA work is submitted. */
+        std::size_t countCUDAPrefillArrivalSites(const ComputeGraph &graph)
+        {
+            std::size_t sites = 0;
+            for (const auto &name : graph.getExecutionOrder())
+            {
+                const auto *node = graph.getNode(name);
+                if (node && node->stage)
+                    if (const auto *arrival = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(node->stage.get()))
+                        sites += arrival->cudaLiveArrivalSites();
+            }
+            return sites;
         }
 
         /** @brief Select the common capture-cache stream from the actual graph execution policy.

@@ -940,6 +940,30 @@ TEST(
         << "Mixed-stride LocalTP geometry must not overlap a scalar owner with the packed bank";
 }
 
+/**
+ * @test Only an FP32-gate router owns the CUDA Q8 gate cache.
+ *
+ * BF16/FP16 gates never bind it, yet it was reserved for every
+ * MoE graph: 128 slots x 256 experts x 4096 = 144 MiB of dead device memory.
+ * Expert stages never own it either.
+ */
+TEST(Test__GpuWorkspaceAllocationPolicy, RouterQ8GateCacheIsDeclaredOnlyForFP32Gates)
+{
+    using llaminar2::MoEWorkspaceBuffers::CUDARouterGateCache;
+    namespace moe = llaminar2::MoEWorkspaceBuffers;
+    const auto q8 = moe::cudaRouting(512, 4096, 256, CUDARouterGateCache::Q8);
+    const auto none = moe::cudaRouting(512, 4096, 256, CUDARouterGateCache::None);
+    ASSERT_NE(q8.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+    ASSERT_NE(q8.find(moe::CUDA_ROUTER_Q8_GATE_SCALES), nullptr);
+    EXPECT_EQ(none.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+    EXPECT_EQ(none.find(moe::CUDA_ROUTER_Q8_GATE_SCALES), nullptr);
+    EXPECT_GE(q8.total_bytes_with_alignment() - none.total_bytes_with_alignment(), 144ull << 20);
+    // The hidden-row Q8 scratch still exists for both: grouped decode uses it.
+    EXPECT_NE(none.find(moe::DECODE_HIDDEN_INT8), nullptr);
+    const auto expert = moe::cudaMoE(512, 4096, 2048, 256, 6, CUDARouterGateCache::None);
+    EXPECT_EQ(expert.find(moe::CUDA_ROUTER_Q8_GATE_WEIGHTS), nullptr);
+}
+
 TEST(Test__GpuWorkspaceAllocationPolicy, MoEWorkspaceActiveExpertIdsCoversAllExperts)
 {
     const int max_seq_len = 9;
@@ -4368,8 +4392,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, CUDANativeQuantisedFusedVerifierRowsPin
         EXPECT_EQ(body.find("prepareRowMajorWeightsOutsideCapture("), std::string::npos);
     }
     EXPECT_NE(m1_compact.find("cudaNativeQuantisedGemvTuned_fp32_withPolicy("
-                              "d_A_int8,impl_->d_weights_native_quantised,impl_->d_weights_native_scales,"
-                              "impl_->d_weights_native_mins,impl_->d_weights_native_emins,d_C,"
+                              "d_A_int8,impl_->d_weights_native_quantised,impl_->nativeMetadataPlanes(),d_C,"
                               "d_scales_A_blockwise,n,k,alpha,beta,nullptr,d_bias,"
                               "impl_->native_codebook_id,arithmetic_policy_codebook_id,"
                               "cuda_device_id_,stream_handle,impl_->gemv_ctx,rowmajor_slot)"),
@@ -4386,6 +4409,86 @@ TEST(Test__GpuWorkspaceAllocationPolicy, CUDANativeQuantisedFusedVerifierRowsPin
               std::string::npos)
         << "The private helper contract should document why the explicit stream "
            "parameter exists.";
+}
+
+/**
+ * @test ROCm device code never calls printf.
+ * @details A HIP device printf binds a hostcall buffer to every kernel that
+ * inlines it, even when the branch never runs, and such launches fail with
+ * hipErrorIllegalState on hosts without native PCIe atomics (gfx906 CI). Fatal
+ * device branches use __builtin_verbose_trap instead. Scans every __device__ and
+ * __global__ body in the ROCm kernel sources; host launch code may log.
+ */
+TEST(Test__GpuWorkspaceAllocationPolicy, ROCmDeviceCodeHasNoHostcallPrintf)
+{
+    const auto root = repoRoot() / "src/v2/kernels/rocm";
+    const std::regex function_head(R"((__device__|__global__)[^;{]*\{)");
+    const std::regex device_printf(R"((^|[^A-Za-z_])printf\s*\()");
+    std::size_t scanned = 0;
+    std::vector<std::string> offenders;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(root))
+    {
+        const auto name = entry.path().filename().string();
+        const bool device_source = name.ends_with(".hip") || name.ends_with(".hip.inc") ||
+            name.ends_with(".inc") || name.ends_with(".h");
+        if (!entry.is_regular_file() || !device_source)
+            continue;
+        const auto source = readFile(entry.path());
+        ++scanned;
+        for (auto head = std::sregex_iterator(source.begin(), source.end(), function_head);
+             head != std::sregex_iterator(); ++head)
+        {
+            std::size_t end = static_cast<std::size_t>(head->position() + head->length());
+            for (int depth = 1; depth > 0 && end < source.size(); ++end)
+                depth += source[end] == '{' ? 1 : source[end] == '}' ? -1 : 0;
+            const auto begin = static_cast<std::size_t>(head->position() + head->length());
+            const auto body = source.substr(begin, end - begin);
+            std::smatch found;
+            if (std::regex_search(body, found, device_printf))
+            {
+                const auto line = 1 + std::count(source.begin(),
+                    source.begin() + static_cast<std::ptrdiff_t>(begin + found.position()), '\n');
+                offenders.push_back(entry.path().lexically_relative(repoRoot()).string() + ":" +
+                    std::to_string(line));
+            }
+        }
+    }
+    EXPECT_GT(scanned, 100u);
+    EXPECT_TRUE(offenders.empty()) << "ROCm device printf (use __builtin_verbose_trap): "
+        << ::testing::PrintToString(offenders);
+}
+
+/**
+ * @test Both CUDA NativeQuantised trainers build MXFP4 weights deterministically.
+ * @details MXFP4 leads with an E8M0 exponent, so the generic half-scale
+ * builders cannot serve it; each trainer has a dedicated O(weight_bytes)
+ * builder with an admitted exponent and never falls back to the random
+ * quantizer in its format table.
+ */
+TEST(Test__GpuWorkspaceAllocationPolicy, CUDANativeQuantisedTrainersBuildDeterministicMXFP4Weights)
+{
+    struct Trainer { const char *path; const char *builder; const char *table_end; };
+    const std::array<Trainer, 2> trainers{{
+        {"tests/v2/performance/kernels/cuda/gemm/Perf__CUDABlockwiseTensorCoreGemmSweep.cpp",
+         "createFastSweepMXFP4Tensor", "const NativeQuantisedFormatInfo &requireNativeQuantisedInfo"},
+        {"tests/v2/performance/kernels/cuda/gemm/Perf__CUDANativeQuantisedDecodeTrainer.cpp",
+         "createTrainerMXFP4Tensor", "using Shape = native_quantised_dispatch::NativeQuantisedShapeSpec;"},
+    }};
+    for (const auto &trainer : trainers)
+    {
+        SCOPED_TRACE(trainer.path);
+        const auto source = readFile(repoRoot() / trainer.path);
+        const auto builder = sliceBetween(source,
+            std::string("std::unique_ptr<TensorBase> ") + trainer.builder + "(", "const std::vector<FormatSpec> kFormats");
+        EXPECT_NE(builder.find("dst[0] = 127;"), std::string::npos)
+            << "MXFP4 trainer weights must carry an admitted E8M0 exponent (127, scale 1.0).";
+        EXPECT_EQ(builder.find("TestTensorFactory"), std::string::npos);
+        const auto table = sliceBetween(source, "const std::vector<FormatSpec> kFormats", trainer.table_end);
+        EXPECT_NE(table.find(std::string("{ return ") + trainer.builder + "(n, k); }"), std::string::npos)
+            << "The MXFP4 entry must use the deterministic builder.";
+        EXPECT_EQ(table.find("TestTensorFactory::create"), std::string::npos)
+            << "Trainer format tables must not use random quantizers.";
+    }
 }
 
 TEST(Test__GpuWorkspaceAllocationPolicy, CUDANativeQuantisedDispatchSweepUsesFastDeterministicWeights)
@@ -17289,9 +17392,16 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
         composer.find(
             "sampling_mode==DeviceGenerationSamplingMode::Stochastic?2u:0u"),
         std::string::npos);
+    // Native parents compose the complete participant-local cadence
+    // (publication, guarded maintenance, acknowledgement) directly; hosted
+    // ticket publishers retain one maintenance transaction per depth.
     EXPECT_NE(
-        composer.find("include_device_moe_maintenance?1u:0u"),
-        std::string::npos);
+        composer.find(
+            "include_device_moe_maintenance?(hosted_execution?1u:"
+            "DeviceMoERebalanceCadenceRecipe::fragment_count):0u"),
+        std::string::npos)
+        << "Fragment reservation must count every maintenance fragment the "
+           "parent actually composes.";
     EXPECT_NE(
         composer.find("source_fragments.capacity()<expected_fragment_count"),
         std::string::npos)
@@ -17333,6 +17443,12 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
     EXPECT_LT(state_publication, terminal_hidden);
     EXPECT_LT(terminal_hidden, maintenance)
         << "Dynamic maintenance must consume exactly the transaction committed by the preceding parent fragments.";
+    const size_t native_cadence = composer.find(
+        "nativeMoERebalanceCadenceRecipe(&fragment_error)");
+    ASSERT_NE(native_cadence, std::string::npos)
+        << "Native parents must embed the shared cadence recipe, not a lent conditional graph.";
+    EXPECT_LT(terminal_hidden, native_cadence)
+        << "The native cadence must also consume the transaction committed by the preceding parent fragments.";
     EXPECT_NE(
         composer.find(
             "DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero"),

@@ -74,7 +74,7 @@ namespace llaminar2::cpu::native_quantised
         int row_stride = 0;     ///< Output stride in floats, at least N.
         int n_block_chunks = 0; ///< Positive number of 64-column chunks per task.
         int workers = 0;        ///< Actual invocation's positive worker budget.
-        CPUNativeQuantisedEncoding encoding = CPUNativeQuantisedEncoding::ExpandedInt8;
+        CPUNativeQuantisedEncoding encoding = CPUNativeQuantisedEncoding::SignedInt8SingleScale;
         PrefillRowKernelSet row_kernels = PrefillRowKernelSet::Pairwise;
     };
 
@@ -94,7 +94,7 @@ namespace llaminar2::cpu::native_quantised
      * and single workers likewise retain column reuse.
      * Long grid launches with native dual-scale/compact multi-scale weights
      * amortize their expensive bitplane/grid decoding over four rows. The
-     * all-format comparison does not justify widening nibble/expanded INT8
+     * all-format comparison does not justify widening nibble/signed Q8
      * encodings. Require 128 rows and four complete worker waves so smaller
      * batches retain the two-row kernel's greater column-level parallelism.
      * All intermediates are widened before rounding or multiplication.
@@ -132,14 +132,15 @@ namespace llaminar2::cpu::native_quantised
             (chunks + geometry.n_block_chunks - 1) / geometry.n_block_chunks;
         const std::int64_t four_row_tasks =
             ((std::int64_t{geometry.rows} + 3) / 4) * blocks;
-        // Compact unsigned/five-bit encodings achieve highest AVX-512 VNNI
+        // Compact native single-scale and Q4_K encodings achieve highest AVX-512 VNNI
         // throughput and balanced wave occupancy with four-row weight-stationary
         // tiles (`FourRowGrid`), including narrow N shapes that would otherwise
         // fall into single-row `RowChunkGrid` or imbalanced `TwoRowNMajor`.
         const bool compact_wide_encoding =
-            geometry.encoding == CPUNativeQuantisedEncoding::UnsignedInt8 ||
-            geometry.encoding == CPUNativeQuantisedEncoding::UnsignedNibble ||
-            geometry.encoding == CPUNativeQuantisedEncoding::CompactFiveBit;
+            geometry.encoding == CPUNativeQuantisedEncoding::SignedInt8SingleScale ||
+            geometry.encoding == CPUNativeQuantisedEncoding::NibbleLUT ||
+            geometry.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded ||
+            geometry.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale;
         if (compact_wide_encoding &&
             geometry.row_kernels == PrefillRowKernelSet::WideRows &&
             geometry.row_stride >= 64 &&

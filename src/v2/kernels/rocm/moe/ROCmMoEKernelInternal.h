@@ -35,6 +35,7 @@
 #include "kernels/rocm/gemm/ROCmGroupedFFNFrontier.h"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedArchitecture.h"
 #include "kernels/rocm/gemm/ROCmGroupedFFNFormatSelection.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "kernels/common/NativeQuantisedDescriptorValidation.h"
 #include "../gemm/ROCmResidentMoEFFN.h"
 #include "../gemm/ROCmNativeLayoutRouterFFN.h"
@@ -152,6 +153,9 @@ namespace
             static_cast<std::uint64_t>(descriptor.source_codebook_id) |
             (static_cast<std::uint64_t>(descriptor.source_is_superblock) << 8U) |
             (static_cast<std::uint64_t>(descriptor.source_identity_present) << 16U));
+        // Metadata representation, phase and code bit shift are part of the
+        // captured descriptor identity (per-block vs superblock-coded readers).
+        words.push_back(static_cast<std::uint64_t>(descriptor.metadata_layout));
     }
 
     /**
@@ -311,6 +315,7 @@ namespace
         case 0:  // Q4_0
         case 4:  // IQ4_NL
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook: // IQ4_XS original tuple
+        case llaminar2::kNativeQuantisedMXFP4Codebook: // MXFP4 (doubled-E2M1 lookup)
         case 5:  // Q4_1 / Q4_K
         case 6:  // Q5_0
         case 7:  // Q5_1 / Q5_K
@@ -325,7 +330,6 @@ namespace
         case 16: // IQ1_S
         case 17: // IQ1_M
         case 19: // Q8_0
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
         case llaminar2::kNativeQuantisedQ2_0Codebook:
             return true;
         default:
@@ -349,7 +353,6 @@ namespace
         case 14: // IQ2_XS high half scale
         case 16: // IQ1_S min correction
         case 17: // IQ1_M high half scale
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook: // Expanded asymmetric min correction
             return true;
         default:
             return false;
@@ -390,21 +393,16 @@ namespace
     }
 
     /**
-     * @brief Validate source provenance and its normalized execution format.
-     *
-     * Expanded INT8+minimum bytes are intentionally shared by several compact
-     * asymmetric sources, so codebook 23 is meaningless for exact arithmetic
-     * without provenance. Other descriptors retain compatibility with legacy
-     * immutable test fixtures, but authoritative provenance is validated when
-     * present rather than trusted as an unchecked policy-table index.
+     * @brief Authenticate the physical decoder against original GGUF provenance.
+     * IQ4_XS cannot infer its source policy from the physical decoder alone;
+     * other immutable descriptors may carry a self-describing decoder.
      */
     bool validateGroupedSourceIdentity(
         const llaminar2::DeviceNativeQuantisedMatrixDesc &desc)
     {
         if (!desc.source_identity_present)
         {
-            return desc.codebook_id != llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook &&
-                   desc.codebook_id != llaminar2::kNativeQuantisedExpandedInt8MinCodebook;
+            return desc.codebook_id != llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
         }
         const auto *source =
             llaminar2::native_quantised_formats::forSourceIdentity(
@@ -437,8 +435,9 @@ namespace
                desc.blocks_per_row == static_cast<uint32_t>(intermediate / 32) &&
                validateGroupedSourceIdentity(desc) &&
                groupedDecodeSupportsCodebook(desc.codebook_id) &&
-               (!groupedDecodeRequiresMins(desc.codebook_id) || desc.mins) &&
-               (!groupedDecodeRequiresEmins(desc.codebook_id) || desc.emins);
+               // Per-block planes or a superblock-coded code + superblock plane.
+               ::llaminar2::rocm_native_metadata::descriptorMetadataComplete(desc, groupedDecodeRequiresMins(desc.codebook_id),
+                                              groupedDecodeRequiresEmins(desc.codebook_id));
     }
 
     bool validateGroupedGateUpDesc(
@@ -450,8 +449,9 @@ namespace
                desc.blocks_per_row == static_cast<uint32_t>(d_model / 32) &&
                validateGroupedSourceIdentity(desc) &&
                groupedDecodeSupportsCodebook(desc.codebook_id) &&
-               (!groupedDecodeRequiresMins(desc.codebook_id) || desc.mins) &&
-               (!groupedDecodeRequiresEmins(desc.codebook_id) || desc.emins);
+               // Per-block planes or a superblock-coded code + superblock plane.
+               ::llaminar2::rocm_native_metadata::descriptorMetadataComplete(desc, groupedDecodeRequiresMins(desc.codebook_id),
+                                              groupedDecodeRequiresEmins(desc.codebook_id));
     }
 
     bool isBlankGroupedDesc(const llaminar2::DeviceNativeQuantisedMatrixDesc &desc)
@@ -955,7 +955,7 @@ extern "C"
         uint32_t local_transfer_slot_count,
         const void *config,
         void *status,
-        void *controller_state,
+        void *arrival_scratch,
         uint32_t command_buffer_count,
         int device_idx,
         void *stream);

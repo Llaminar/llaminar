@@ -41,9 +41,33 @@ enum class RepackFormat : uint8_t {
     Q8_0    = 18,  ///< Symmetric 8-bit (32-element blocks, 34 bytes)
     Q8_1    = 19,  ///< Symmetric 8-bit plus precomputed sum (32-element blocks, 36 bytes)
     Q8_K    = 20,  ///< FP32-scaled signed 8-bit K-quant (256-element source blocks, 292 bytes)
-    Q2_0    = 21,  ///< Symmetric 2-bit (64-element blocks, 18 bytes -> two 32-element 8-byte VNNI blocks)
+    MXFP4   = 21,  ///< OCP MXFP4 (32-element blocks, 17 bytes: E8M0 + FP4 codes)
+    Q2_0    = 22,  ///< Symmetric 2-bit (64-element blocks, 18 bytes -> two 32-element 8-byte VNNI blocks)
     RAW_FP  = 255, ///< Floating-point passthrough (no repack, direct H2D copy)
 };
+
+/**
+ * @brief Check whether the existing prepared layout supports GPU→raw reconstruction.
+ * @param format Source repack format.
+ * @return Whether the prepared representation supports reverse repacking.
+ * @note Q8_K reconstruction retains prepared FP16 scale precision only.
+ */
+[[nodiscard]] inline constexpr bool isReversibleFormat(RepackFormat format) noexcept
+{
+    switch (format) {
+    case RepackFormat::Q4_0:
+    case RepackFormat::IQ4_NL:
+    case RepackFormat::Q4_1:
+    case RepackFormat::Q5_0:
+    case RepackFormat::Q5_1:
+    case RepackFormat::Q8_0:
+    case RepackFormat::Q8_1:
+    case RepackFormat::Q8_K:
+        return true;
+    default:
+        return false;
+    }
+}
 
 /**
  * @brief Return the compact payload bytes emitted for one 32-value block.
@@ -64,6 +88,7 @@ enum class RepackFormat : uint8_t {
     case RepackFormat::Q4_1:
     case RepackFormat::Q4_K:
     case RepackFormat::IQ4_XS:
+    case RepackFormat::MXFP4:
         return 16;
     case RepackFormat::Q5_0:
     case RepackFormat::Q5_1:
@@ -96,6 +121,32 @@ enum class RepackFormat : uint8_t {
     return 0;
 }
 
+/**
+ * @brief Physical execution codebook produced by a superblock repack format.
+ * @return The codebook whose superblock-coded metadata the repack can emit,
+ *         or 0 for formats that never carry coded metadata.
+ */
+[[nodiscard]] inline constexpr uint8_t repackSuperblockCodebook(RepackFormat format) noexcept
+{
+    switch (format)
+    {
+    case RepackFormat::Q4_K: return 5;
+    case RepackFormat::Q5_K: return 7;
+    case RepackFormat::Q6_K: return 8;
+    case RepackFormat::Q3_K: return 9;
+    case RepackFormat::Q2_K: return 10;
+    case RepackFormat::IQ4_XS: return 24;
+    case RepackFormat::IQ3_S: return 11;
+    case RepackFormat::IQ3_XXS: return 12;
+    case RepackFormat::IQ2_S: return 13;
+    case RepackFormat::IQ2_XS: return 14;
+    case RepackFormat::IQ2_XXS: return 15;
+    case RepackFormat::IQ1_S: return 16;
+    case RepackFormat::IQ1_M: return 17;
+    default: return 0;
+    }
+}
+
 /// Function pointer types for backend-agnostic repack kernel dispatch.
 /// DeviceLoadPipeline stores these and calls through them without knowing
 /// whether the underlying implementation is CUDA or ROCm.
@@ -113,6 +164,7 @@ struct RepackKernels {
                                   int packed_group_rows,
                                   int allocation_payload_bytes_per_block,
                                   NativeQuantisedRepackColumns columns,
+                                  uint8_t metadata_layout,
                                   void* stream);
 
     VnniRepackFn vnniRepack = nullptr;
@@ -133,7 +185,8 @@ inline std::optional<RepackFormat> codebookIdToRepackFormat(uint8_t codebook_id,
         case 7:  return RepackFormat::Q5_1;
         case 19: return RepackFormat::Q8_0;
         case 20: return RepackFormat::Q8_1;
-        case 25: return RepackFormat::Q2_0;
+        case kNativeQuantisedMXFP4Codebook: return RepackFormat::MXFP4;
+        case kNativeQuantisedQ2_0Codebook: return RepackFormat::Q2_0;
         default: return std::nullopt;
         }
     } else {

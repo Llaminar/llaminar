@@ -171,7 +171,8 @@ namespace llaminar2
             uint8_t codebook_id, uint32_t blocks_per_row,
             std::shared_ptr<void> lifetime_owner,
             NativeQuantisedSourceIdentity source_identity,
-            NativeQuantisedReusableDeviceAllocationFormat allocation_format)
+            NativeQuantisedReusableDeviceAllocationFormat allocation_format,
+            uint8_t metadata_layout)
             : weights_(nullptr),
               packed_(nullptr),
               lifetime_owner_(std::move(lifetime_owner)),
@@ -189,6 +190,13 @@ namespace llaminar2
             impl_->d_weights_native_emins = d_native_emins;
             impl_->native_quantised_codebook_id = codebook_id;
             impl_->native_quantised_blocks_per_row = blocks_per_row;
+            if (!nativeQuantisedLayoutValid(codebook_id, metadata_layout) ||
+                (metadata_layout && (!d_native_mins || d_native_emins || !d_native_scales ||
+                    (native_quantised_superblock::superblockCodeInPayload(codebook_id) &&
+                        d_native_scales != d_native_quantised))))
+                throw std::invalid_argument(
+                    "[ROCmQuantisedGemmKernel] invalid metadata layout for prepared weights");
+            impl_->native_metadata_layout = metadata_layout;
             const NativeQuantisedFormatInfo *source_format =
                 source_identity.present
                     ? native_quantised_formats::forSourceIdentity(
@@ -197,7 +205,7 @@ namespace llaminar2
                     : nullptr;
             if (!source_format ||
                 !deviceVnniExecutionCompatibleWithSource(*source_format, codebook_id) ||
-                ((codebook_id == 11 || codebook_id == kNativeQuantisedExpandedInt8MinCodebook ||
+                ((codebook_id == 11 ||
                   codebook_id == kNativeQuantisedIQ4XSSourceScaleCodebook) && !d_native_mins))
             {
                 throw std::invalid_argument(
@@ -207,15 +215,19 @@ namespace llaminar2
             impl_->native_source_identity = source_identity;
             if (allocation_format.payload_bytes_per_block != 0)
             {
-                const auto execution_format =
-                    codebook_id == canonicalDeviceVnniCodebookId(*source_format)
-                        ? canonicalDeviceVnniFormat(*source_format)
-                        : migrationStableDeviceVnniFormat(*source_format);
+                const bool coded = cpu::native_quantised::migrationUsesSuperblockCodes(*source_format);
+                if (coded != (metadata_layout != 0) || (coded &&
+                    (allocation_format.payload_bytes_per_block != source_format->payload_bytes ||
+                        !allocation_format.has_mins || allocation_format.has_emins)))
+                    throw std::invalid_argument("[ROCmQuantisedGemmKernel] Reusable slot does not preserve the source's migration metadata layout");
+                const auto execution_format = canonicalDeviceVnniFormat(*source_format);
+                if (codebook_id != execution_format.codebook_id)
+                    throw std::invalid_argument("Reusable slot requires the canonical NativeQuantised execution codebook");
                 if (allocation_format.payload_bytes_per_block <
                         execution_format.payload_bytes_per_block ||
                     (execution_format.is_asymmetric &&
                      !allocation_format.has_mins) ||
-                    (execution_format.has_emins &&
+                    (!coded && execution_format.has_emins &&
                      !allocation_format.has_emins))
                 {
                     throw std::invalid_argument(
@@ -390,7 +402,8 @@ namespace llaminar2
                 .allocation_has_emins = static_cast<std::uint8_t>(impl_->native_allocation_format.has_emins),
                 .source_codebook_id = source.codebook_id,
                 .source_is_superblock = static_cast<std::uint8_t>(source.is_superblock),
-                .source_identity_present = static_cast<std::uint8_t>(source.present)};
+                .source_identity_present = static_cast<std::uint8_t>(source.present),
+                .metadata_layout = impl_->native_metadata_layout};
             (void)requireQ8ResidualNativeMatrix(descriptor, m, n, k);
             if (q8ResidualNeedsIQTables(descriptor.codebook_id))
             {
@@ -573,7 +586,7 @@ namespace llaminar2
                 if (!d_live_rows && input.publication)
                     d_live_rows = input.publication->liveRows();
                 success = rocmGemm_native_quantised_fp32_with_policy_ex(
-                    d_A_int8, weights.payload, weights.scales, weights.mins, weights.emins,
+                    d_A_int8, weights.payload, native_quantised_scale::metadataPlanes(weights),
                     d_out, rowscale, blockscales, m, n, k, weights.codebook_id, policy,
                     rocm_device_id_, gpu_stream_, d_gsk_partials, gsk_partials_bytes, d_live_rows);
             }
@@ -584,7 +597,7 @@ namespace llaminar2
                         static_cast<float*>(output->gpu_data_ptr()),rowscale,partials,n,k,weights.codebook_id,policy,
                         rocm_device_id_,gpu_stream_,blockscales,*publication,output_publication->preparedProducer())
                     :rocmGemv_native_quantised_fp32_with_policy(d_A_int8,weights.payload,
-                        weights.scales,weights.mins,weights.emins,static_cast<float*>(output->gpu_data_ptr()),
+                        native_quantised_scale::metadataPlanes(weights),static_cast<float*>(output->gpu_data_ptr()),
                         rowscale,partials,n,k,weights.codebook_id,policy,rocm_device_id_,gpu_stream_,blockscales);
             }
             if(!success)return false;
@@ -732,6 +745,8 @@ namespace llaminar2
             (void)requireBank(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,
                 static_cast<size_t>(m)*static_cast<size_t>(k/32)*sizeof(std::int32_t));
             const auto blocks=static_cast<size_t>(n)*weights.blocks_per_row;
+            const auto weight_meta=native_quantised_scale::metadataPlanes(weights);
+            const auto metadata_bytes=q8ResidualWeightMetadataBytes(weights);
             const std::array writes{
                 Q8ResidualStorageSpan{input.values.gpu_data_ptr(),std::max(input.values.size_bytes(),quant_bytes*sizeof(float)),alignof(float)},
                 Q8ResidualStorageSpan{output->gpu_data_ptr(),std::max(output->size_bytes(),static_cast<size_t>(m)*static_cast<size_t>(n)*sizeof(float)),alignof(float)},
@@ -743,9 +758,11 @@ namespace llaminar2
                 Q8ResidualStorageSpan{input.gamma.gpu_data_ptr(),std::max(input.gamma.size_bytes(),size_t{128}*sizeof(float)),alignof(float)},
                 Q8ResidualStorageSpan{weights.payload,blocks*(weights.allocation_payload_bytes_per_block?
                     weights.allocation_payload_bytes_per_block:physical.payload_bytes_per_block),16},
-                Q8ResidualStorageSpan{weights.scales,blocks*sizeof(std::uint16_t),alignof(std::uint16_t)},
-                Q8ResidualStorageSpan{weights.mins,weights.mins?blocks*sizeof(std::uint16_t):0,alignof(std::uint16_t)},
-                Q8ResidualStorageSpan{weights.emins,weights.emins?blocks*sizeof(std::uint32_t):0,alignof(std::uint32_t)},
+                Q8ResidualStorageSpan{weights.scales,metadata_bytes.scales,
+                    weight_meta.coded()?1u:nativeQuantisedScalePlaneBytes(weights.codebook_id)},
+                Q8ResidualStorageSpan{weights.mins,metadata_bytes.secondary,
+                    weight_meta.coded()?native_quantised_superblock::superblockFieldBytes(weights.codebook_id):alignof(std::uint16_t)},
+                Q8ResidualStorageSpan{weights.emins,metadata_bytes.emins,alignof(std::uint32_t)},
                 Q8ResidualStorageSpan{workspace->getBuffer(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),
                     workspace->getBufferSize(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),alignof(std::int32_t)},
                 Q8ResidualStorageSpan{row_scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A),alignof(float)},
@@ -795,7 +812,7 @@ namespace llaminar2
                 const size_t gsk_partials_bytes = d_gsk_partials
                     ? workspace->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
                 success = rocmGemm_native_quantised_fp32_with_policy_ex(
-                    native.input.quant, weights.payload, weights.scales, weights.mins, weights.emins,
+                    native.input.quant, weights.payload, native_quantised_scale::metadataPlanes(weights),
                     d_out, native.row_scales, native.input.scales, m, n, k,
                     weights.codebook_id, policy, rocm_device_id_, gpu_stream_,
                     d_gsk_partials, gsk_partials_bytes, input.live_rows);
@@ -803,7 +820,7 @@ namespace llaminar2
             else
             {
                 success = rocmGemv_native_quantised_fp32_with_policy(
-                    native.input.quant, weights.payload, weights.scales, weights.mins, weights.emins,
+                    native.input.quant, weights.payload, native_quantised_scale::metadataPlanes(weights),
                     static_cast<float*>(output->gpu_data_ptr()), native.row_scales, native.partials,
                     n, k, weights.codebook_id, policy, rocm_device_id_, gpu_stream_, native.input.scales);
             }
@@ -843,6 +860,7 @@ namespace llaminar2
             out.scales = impl_->d_weights_native_scales;
             out.mins = impl_->d_weights_native_mins;
             out.emins = impl_->d_weights_native_emins;
+            out.metadata_layout = impl_->native_metadata_layout;
             out.n = static_cast<int>(N_);
             out.k = static_cast<int>(K_);
             out.blocks_per_row = impl_->native_quantised_blocks_per_row;
@@ -1115,9 +1133,7 @@ namespace llaminar2
                 native_ok = rocmGemm_native_quantised_fp32_with_policy_ex(
                     d_A_int8,
                     impl_->d_weights_native_quantised,
-                    impl_->d_weights_native_scales,
-                    impl_->d_weights_native_mins,
-                    impl_->d_weights_native_emins,
+                    impl_->nativeMetadataPlanes(),
                     d_native_output,
                     d_scales_A,
                     d_scales_A_blockwise,
@@ -1839,14 +1855,8 @@ namespace llaminar2
                         (!slice || (slice->firstColumn() == 0 && slice->physicalColumns() == slice->policyColumns()));
                     if (valid)
                     {
-                        candidate.members[index] = {
-                            .weights = descriptor.payload,
-                            .scales = static_cast<const uint16_t *>(descriptor.scales),
-                            .mins = static_cast<const uint16_t *>(descriptor.mins),
-                            .emins = static_cast<const uint32_t *>(descriptor.emins),
-                            .output = static_cast<float *>(projection.output->gpu_data_ptr()),
-                            .n = projection.n,
-                            .source = {descriptor.source_codebook_id, bool(descriptor.source_is_superblock), true}};
+                        candidate.members[index] = NativeQuantisedVerifierBundleMember::bind(
+                            descriptor, static_cast<float *>(projection.output->gpu_data_ptr()));
                         valid = candidate.members[index].output != nullptr;
                     }
                 }
@@ -1885,11 +1895,8 @@ namespace llaminar2
                         valid=owner && owner->rocm_device_id_==rocm_device_id_ && output &&
                             owner->inspectPreparedNativeQuantisedMatrixDesc(descriptor) &&
                             descriptor.n==projection.n && descriptor.k==k && descriptor.source_identity_present;
-                        if(valid)*native_members[role]={.weights=descriptor.payload,
-                            .scales=static_cast<const uint16_t *>(descriptor.scales),
-                            .mins=static_cast<const uint16_t *>(descriptor.mins),
-                            .emins=static_cast<const uint32_t *>(descriptor.emins),.output=output,.n=projection.n,
-                            .source={descriptor.source_codebook_id,bool(descriptor.source_is_superblock),true}};
+                        if (valid)
+                            *native_members[role] = NativeQuantisedVerifierBundleMember::bind(descriptor, output);
                     }
                     else
                     {
@@ -2287,39 +2294,51 @@ namespace llaminar2
                             // Allocate FP16 scales buffer
                             if (upload.d_native_quantised_payload)
                             {
-                                const size_t scales_bytes = packed_->native_quantised_scales.size() * sizeof(uint16_t);
+                                // Shared primary-plane uploader: rounded storage
+                                // capacity, exact live transfer (an odd one-byte
+                                // E8M0 plane never sends its unused storage byte).
                                 void *d_scales_tmp = nullptr;
-                                if (!rocmQuantGemm_allocInt8(
-                                        reinterpret_cast<int8_t **>(&d_scales_tmp),
-                                        scales_bytes,
-                                        rocm_device_id_))
+                                const auto scales_status = uploadNativeQuantisedPrimaryPlane(
+                                    packed_->native_quantised_codebook_id,
+                                    static_cast<size_t>(packed_->N) * packed_->native_quantised_blocks_per_row, 1,
+                                    packed_->native_quantised_scales.data(),
+                                    packed_->native_quantised_scales.size() * sizeof(uint16_t), &d_scales_tmp,
+                                    [&](size_t bytes) -> void *
+                                    {
+                                        void *slab = nullptr;
+                                        return rocmQuantGemm_allocInt8(
+                                                   reinterpret_cast<int8_t **>(&slab), bytes, rocm_device_id_)
+                                                   ? slab : nullptr;
+                                    },
+                                    [&](void *dst, const void *src, size_t bytes)
+                                    {
+                                        err = startupMemcpyAsyncOrSync(
+                                            dst,
+                                            src,
+                                            bytes,
+                                            async_upload_enabled,
+                                            upload.startup_h2d_stream,
+                                            &upload.startup_h2d_pinned_native_scales,
+                                            "ROCmQuantisedGemmKernel::ensureWeightsConverted",
+                                            "native_quantised_scales");
+                                        return err == hipSuccess;
+                                    });
+                                upload.d_native_quantised_scales = d_scales_tmp;
+                                if (scales_status == NativeQuantisedPrimaryPlaneUploadStatus::AllocationFailed)
                                 {
                                     LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised scales");
                                     cleanup_startup_device_upload();
                                     cleanup_startup_async_resources();
                                     return;
                                 }
-                                upload.d_native_quantised_scales = d_scales_tmp;
-                                if (d_scales_tmp)
+                                if (scales_status == NativeQuantisedPrimaryPlaneUploadStatus::CopyFailed)
                                 {
-                                    err = startupMemcpyAsyncOrSync(
-                                        d_scales_tmp,
-                                        packed_->native_quantised_scales.data(),
-                                        scales_bytes,
-                                        async_upload_enabled,
-                                        upload.startup_h2d_stream,
-                                        &upload.startup_h2d_pinned_native_scales,
-                                        "ROCmQuantisedGemmKernel::ensureWeightsConverted",
-                                        "native_quantised_scales");
-                                    if (err != hipSuccess)
-                                    {
-                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised scales: "
-                                                  << hipGetErrorString(err)
-                                                  << "; refusing alternate GEMM path");
-                                        cleanup_startup_device_upload();
-                                        cleanup_startup_async_resources();
-                                        return;
-                                    }
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised scales: "
+                                              << hipGetErrorString(err)
+                                              << "; refusing alternate GEMM path");
+                                    cleanup_startup_device_upload();
+                                    cleanup_startup_async_resources();
+                                    return;
                                 }
                             }
 
@@ -2607,21 +2626,31 @@ namespace llaminar2
                     return;
                 }
 
-                const size_t native_scales_bytes = host_packed.native_quantised_scales.size() * sizeof(uint16_t);
-                if (!rocmQuantGemm_allocInt8(
-                        reinterpret_cast<int8_t **>(&impl_->d_weights_native_scales),
-                        native_scales_bytes,
-                        rocm_device_id_))
+                // Shared primary-plane uploader (see the startup upload above).
+                void *d_native_scales = nullptr;
+                const auto native_scales_status = uploadNativeQuantisedPrimaryPlane(
+                    host_packed.native_quantised_codebook_id,
+                    static_cast<size_t>(host_packed.N) * host_packed.native_quantised_blocks_per_row, 1,
+                    host_packed.native_quantised_scales.data(),
+                    host_packed.native_quantised_scales.size() * sizeof(uint16_t), &d_native_scales,
+                    [&](size_t bytes) -> void *
+                    {
+                        void *slab = nullptr;
+                        return rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&slab), bytes, rocm_device_id_)
+                                   ? slab : nullptr;
+                    },
+                    [&](void *dst, const void *src, size_t bytes)
+                    {
+                        err = hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+                        return err == hipSuccess;
+                    });
+                impl_->d_weights_native_scales = d_native_scales;
+                if (native_scales_status == NativeQuantisedPrimaryPlaneUploadStatus::AllocationFailed)
                 {
                     LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised scales");
                     return;
                 }
-
-                err = hipMemcpy(impl_->d_weights_native_scales,
-                                host_packed.native_quantised_scales.data(),
-                                native_scales_bytes,
-                                hipMemcpyHostToDevice);
-                if (err != hipSuccess)
+                if (native_scales_status == NativeQuantisedPrimaryPlaneUploadStatus::CopyFailed)
                 {
                     LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised scales: "
                               << hipGetErrorString(err));
@@ -2988,9 +3017,7 @@ namespace llaminar2
                     if (!rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
                             impl_->d_A_int8,
                             impl_->d_weights_native_quantised,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
+                            impl_->nativeMetadataPlanes(),
                             d_C,
                             impl_->d_scales_A_blockwise,
                             impl_->d_sums_A_blockwise,
@@ -3052,9 +3079,7 @@ namespace llaminar2
                     if (rocmGemm_native_quantised_fp32_with_policy_ex(
                             impl_->d_A_int8,
                             impl_->d_weights_native_quantised,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
+                            impl_->nativeMetadataPlanes(),
                             d_C,
                             impl_->d_scales_A,
                             impl_->d_scales_A_blockwise,
@@ -3261,9 +3286,7 @@ namespace llaminar2
             if (!rocmGemm_native_quantised_fp32_with_policy_ex(
                     impl_->d_A_int8,
                     impl_->d_weights_native_quantised,
-                    impl_->d_weights_native_scales,
-                    impl_->d_weights_native_mins,
-                    impl_->d_weights_native_emins,
+                    impl_->nativeMetadataPlanes(),
                     d_C,
                     impl_->d_scales_A,
                     impl_->d_scales_A_blockwise,
@@ -3374,9 +3397,7 @@ namespace llaminar2
                         if (!rocmGemv_native_quantised_fp32_with_policy(
                                 impl_->d_A_int8,
                                 impl_->d_weights_native_quantised,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
+                                impl_->nativeMetadataPlanes(),
                                 d_native_output,
                                 impl_->d_scales_A,
                                 impl_->d_scatter_partial,
@@ -3543,9 +3564,7 @@ namespace llaminar2
                 if (rocmGemm_native_quantised_fp32_with_policy_ex(
                         impl_->d_A_int8,
                         impl_->d_weights_native_quantised,
-                        impl_->d_weights_native_scales,
-                        impl_->d_weights_native_mins,
-                        impl_->d_weights_native_emins,
+                        impl_->nativeMetadataPlanes(),
                         d_C,
                         impl_->d_scales_A,
                         impl_->d_scales_A_blockwise,

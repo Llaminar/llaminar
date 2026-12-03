@@ -307,9 +307,15 @@ void proveHC(DeviceId device)
                     auto scalar=input;scalar.device_prefill_chunk.reset();scalar.seq_len=1;scalar.bucket_seq_len=1;
                     scalar.execution_phase=ForwardExecutionPhase::Decode;
                     ComputeGraph serial;const auto serial_prefix=builder->append(serial,scalar,activation,site);
-                    ASSERT_TRUE(hcQueryStage(serial,serial_prefix+"read_up").getParams().verifier_row_range);
-                    EXPECT_EQ(hcQueryStage(serial,serial_prefix+"read_up").getParams().verifier_row_range->countOwner(),nullptr);
-                    EXPECT_NE(hcQueryStage(serial,serial_prefix+"read_up").graphCaptureVariantSignature(),signature);
+                    const std::string serial_read_node =
+                        site == HCQuerySite::Head ? "final_norm" :
+                        (site == HCQuerySite::FeedForward ? "layer0_ffn_norm" : "layer0_attn_norm");
+                    const auto &serial_up = serial.getNode(serial_prefix + "read_up")
+                        ? hcQueryStage(serial, serial_prefix + "read_up")
+                        : hcQueryStage(serial, serial_read_node);
+                    ASSERT_TRUE(serial_up.getParams().verifier_row_range);
+                    EXPECT_EQ(serial_up.getParams().verifier_row_range->countOwner(),nullptr);
+                    EXPECT_NE(serial_up.graphCaptureVariantSignature(),signature);
 
                     auto grouped_config=config;grouped_config.grouped_mtp_verifier=true;
                     grouped_config.mtp.enabled=true;grouped_config.mtp.graph_capacity_draft_tokens=15;

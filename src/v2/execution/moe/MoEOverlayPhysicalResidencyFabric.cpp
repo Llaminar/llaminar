@@ -6,11 +6,23 @@
 
 namespace llaminar2
 {
+    std::uint8_t MoEOverlayProjectionWeightManifest::gpuSuperblockPhase() const noexcept
+    {
+        if (format.isNativeQuantised())
+        {
+            const auto *source = native_quantised_formats::forSourceIdentity(
+                format.native_quantised.codebook_id, format.native_quantised.is_superblock);
+            if (source && cpu::native_quantised::migrationUsesSuperblockCodes(*source))
+                return static_cast<std::uint8_t>(native_quantised_superblock::superblockPhase(first_column / 32));
+        }
+        return 0;
+    }
+
     bool MoEOverlayProjectionWeightManifest::valid() const noexcept
     {
         const auto role = static_cast<std::size_t>(projection);
-        return role < 3 && N > 0 && K > 0 && format.valid() &&
-               (format.isFloating() || (K % 32) == 0);
+        return role < 3 && N > 0 && K > 0 && first_column >= 0 && format.valid() &&
+               (format.isFloating() || (K % 32 == 0 && first_column % 32 == 0));
     }
 
     bool MoEOverlayLayerWeightManifest::valid() const noexcept
@@ -182,6 +194,8 @@ namespace llaminar2
                 return native(native_quantised_formats::IQ4_XS);
             case GGUFTensorType::IQ1_M:
                 return native(native_quantised_formats::IQ1_M);
+            case GGUFTensorType::MXFP4:
+                return native(native_quantised_formats::MXFP4);
             case GGUFTensorType::Q2_0:
                 return native(native_quantised_formats::Q2_0);
             case GGUFTensorType::F32:
@@ -1278,7 +1292,7 @@ namespace llaminar2
                                             source.gpu_packed,
                                             source.format.native_quantised,
                                             static_cast<std::uint32_t>(
-                                                config_.staging_capacity_bytes)).forGPUIntersection(piece.intersection);
+                                                config_.staging_capacity_bytes), piece.intersection);
                                     ++local_remote_gpu_blob_operations;
                                 }
                                 const auto readiness =

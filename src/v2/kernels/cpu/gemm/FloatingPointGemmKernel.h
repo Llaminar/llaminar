@@ -68,10 +68,14 @@ inline constexpr bool fmlalLeafCompiledInEnvelope() noexcept
 #include <memory>
 #include <unordered_map>
 #include <type_traits>
+#if defined(__aarch64__)
+// Owns the shared FPCR profile admission (ARMFloatingPointProfile) used below
+// in every AArch64 envelope, not only the FMLAL one.
+#include "utils/ARMCPUFeatures.h"
+#endif
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_FML)
 #include <arm_neon.h>
 #include <atomic>
-#include "utils/ARMCPUFeatures.h"
 #endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -112,7 +116,9 @@ inline constexpr unsigned long long fmlalLeafInvocations() noexcept { return 0; 
 /**
  * @brief The FPCR profile the FMLAL leaf's ambient conversion contract runs
  *        under: RNE rounding with flush-to-zero off for binary32 and
- *        binary16, and the IEEE binary16 format (AHP off).
+ *        binary16, the IEEE binary16 format (AHP off) and NaN propagation
+ *        (DN off, so NaN operands keep the sign/payload of the scalar
+ *        schedule's exact widening).
  *
  * FPCR.FZ16 is bit 19; bit 26 is AHP (the alternative half-precision
  * format), which would change every FCVT conversion's result format and is
@@ -121,11 +127,9 @@ inline constexpr unsigned long long fmlalLeafInvocations() noexcept { return 0; 
 #if defined(__aarch64__)
 inline bool fmlalFpcrProfileAdmitted(std::uint64_t fpcr) noexcept
 {
-    constexpr std::uint64_t kRModeMask = 0x3ull << 22;
-    constexpr std::uint64_t kFZ = 0x1ull << 24;
-    constexpr std::uint64_t kFZ16 = 0x1ull << 19;
-    constexpr std::uint64_t kAHP = 0x1ull << 26;
-    return (fpcr & (kRModeMask | kFZ | kFZ16 | kAHP)) == 0;
+    // The one shared AArch64 profile authority (also admitted by the native
+    // quantized NEON projection entries).
+    return llaminar2::cpu::ARMFloatingPointProfile::admitted(fpcr);
 }
 #else
 inline constexpr bool fmlalFpcrProfileAdmitted(std::uint64_t) noexcept { return true; }
@@ -1027,121 +1031,7 @@ namespace llaminar2
                                                 const FloatingProjectionRows *selection = nullptr,
                                                 bool decode_equivalent = false)
         {
-            // Fast SIMD 4x4 register-blocked FP32xBF16 GEMM for non-verifier prefill (e.g. QFN
-            // qsa_key_proj [512, 2560] x [128, 2560] BF16), eliminating the scalar K loop.
-            const auto scoped_sel = cpuFloatingProjectionRows(M);
-            if (!decode_equivalent && transpose_B && M >= 16 && N > 0 && K >= 16 &&
-                !selection && !scoped_sel &&
-                !ITensorGemm::VerifierKernelModeScope::active())
-            {
-                const ISALevel isa = activeISALevel();
-                if (isa >= ISALevel::AVX2)
-                {
-                    const int row_tiles = (M + 3) / 4;
-                    const int col_tiles = (N + 3) / 4;
-                    auto simd_bf16 = [&]()
-                    {
-#pragma omp for collapse(2) schedule(static)
-                        for (int rt = 0; rt < row_tiles; ++rt)
-                        {
-                            for (int ct = 0; ct < col_tiles; ++ct)
-                            {
-                                const int r0 = rt * 4;
-                                const int c0 = ct * 4;
-                                const int mr = std::min(4, M - r0);
-                                const int nc = std::min(4, N - c0);
-                                float res[4][4] = {};
-#if defined(__AVX512F__)
-                                if (isa == ISALevel::AVX512 && mr == 4 && nc == 4)
-                                {
-                                    __m512 acc[4][4];
-                                    for (int r = 0; r < 4; ++r)
-                                        for (int c = 0; c < 4; ++c)
-                                            acc[r][c] = _mm512_setzero_ps();
-                                    const float *ap[4] = {
-                                        A + static_cast<size_t>(r0 + 0) * K,
-                                        A + static_cast<size_t>(r0 + 1) * K,
-                                        A + static_cast<size_t>(r0 + 2) * K,
-                                        A + static_cast<size_t>(r0 + 3) * K};
-                                    const uint16_t *bp[4] = {
-                                        B + static_cast<size_t>(c0 + 0) * K,
-                                        B + static_cast<size_t>(c0 + 1) * K,
-                                        B + static_cast<size_t>(c0 + 2) * K,
-                                        B + static_cast<size_t>(c0 + 3) * K};
-                                    int kk = 0;
-                                    for (; kk + 16 <= K; kk += 16)
-                                    {
-                                        __m512 av0 = _mm512_loadu_ps(ap[0] + kk);
-                                        __m512 av1 = _mm512_loadu_ps(ap[1] + kk);
-                                        __m512 av2 = _mm512_loadu_ps(ap[2] + kk);
-                                        __m512 av3 = _mm512_loadu_ps(ap[3] + kk);
-                                        for (int c = 0; c < 4; ++c)
-                                        {
-                                            __m512 bv = _mm512_castsi512_ps(_mm512_slli_epi32(
-                                                _mm512_cvtepu16_epi32(_mm256_loadu_si256(
-                                                    reinterpret_cast<const __m256i *>(bp[c] + kk))), 16));
-                                            acc[0][c] = _mm512_fmadd_ps(av0, bv, acc[0][c]);
-                                            acc[1][c] = _mm512_fmadd_ps(av1, bv, acc[1][c]);
-                                            acc[2][c] = _mm512_fmadd_ps(av2, bv, acc[2][c]);
-                                            acc[3][c] = _mm512_fmadd_ps(av3, bv, acc[3][c]);
-                                        }
-                                    }
-                                    for (int r = 0; r < 4; ++r)
-                                    {
-                                        for (int c = 0; c < 4; ++c)
-                                        {
-                                            float s = _mm512_reduce_add_ps(acc[r][c]);
-                                            for (int k2 = kk; k2 < K; ++k2)
-                                                s = std::fma(ap[r][k2], simd::bf16_to_fp32(bp[c][k2]), s);
-                                            res[r][c] = s;
-                                        }
-                                    }
-                                }
-                                else
-#endif
-                                {
-                                    for (int r = 0; r < mr; ++r)
-                                    {
-                                        const float *ar = A + static_cast<size_t>(r0 + r) * K;
-                                        for (int c = 0; c < nc; ++c)
-                                        {
-                                            const uint16_t *bc = B + static_cast<size_t>(c0 + c) * K;
-                                            int kk = 0;
-                                            float s = 0.0f;
-#if defined(__AVX2__) && defined(__FMA__)
-                                            __m256 vacc = _mm256_setzero_ps();
-                                            for (; kk + 8 <= K; kk += 8)
-                                            {
-                                                __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(
-                                                    _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                                                        reinterpret_cast<const __m128i *>(bc + kk))), 16));
-                                                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(ar + kk), bv, vacc);
-                                            }
-                                            alignas(32) float lanes[8];
-                                            _mm256_store_ps(lanes, vacc);
-                                            for (int l = 0; l < 8; ++l) s += lanes[l];
-#endif
-                                            for (; kk < K; ++kk)
-                                                s = std::fma(ar[kk], simd::bf16_to_fp32(bc[kk]), s);
-                                            res[r][c] = s;
-                                        }
-                                    }
-                                }
-                                for (int r = 0; r < mr; ++r)
-                                {
-                                    for (int c = 0; c < nc; ++c)
-                                    {
-                                        float *out = C + static_cast<size_t>(r0 + r) * N + (c0 + c);
-                                        *out = completeSkinnyMatmulValue(res[r][c], alpha, beta, out);
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    OMP_WORKSHARE_REGION(simd_bf16);
-                    return true;
-                }
-            }
+            (void)decode_equivalent;
             return run_fp32x16_skinny_matmul(
                 A, B, C, M, N, K, transpose_B,
                 [](uint16_t value)
@@ -1973,12 +1863,11 @@ namespace llaminar2
             // contract only under the process profile this leaf admits, so a
             // worker running with any other profile fails fatally here rather
             // than silently changing bytes. No global FPCR writes anywhere.
-            std::uint64_t fpcr;
-            asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+            const std::uint64_t fpcr = llaminar2::cpu::ARMFloatingPointProfile::current();
             if (!fmlalFpcrProfileAdmitted(fpcr))
             {
                 LOG_ERROR("FloatingPointGemmKernel - FMLAL leaf requires the "
-                          "process FP profile RNE with FZ/FZ16 off; observed "
+                          "process FP profile RNE with FZ/FZ16/AHP/DN off; observed "
                           "FPCR=0x" << std::hex << fpcr << std::dec);
                 std::abort();
             }

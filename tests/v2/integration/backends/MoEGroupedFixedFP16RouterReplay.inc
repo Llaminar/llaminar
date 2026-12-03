@@ -59,8 +59,8 @@ namespace
             const auto* expected_entry = rows <= 4 ? "qfn_grouped_fp16_router_fixed_rowsILi4E" :
                                                      "qfn_grouped_fp16_router_fixed_rowsILi8E";
             EXPECT_NE(nodes.front().name.find(expected_entry), std::string::npos) << nodes.front().name;
-            EXPECT_EQ(nodes.front().grid_x, unsigned(experts));
-            EXPECT_EQ(nodes.front().block_x, 128u);
+            EXPECT_EQ(nodes.front().grid_x, unsigned(rows <= 4 ? (experts + 1) / 2 : experts));
+            EXPECT_EQ(nodes.front().block_x, 64u);
             EXPECT_EQ(nodes.front().local_memory_bytes_per_thread, 0u);
             requireRouterLogits(graph->instantiate(), "instantiate fixed-row projection");
 

@@ -20,6 +20,7 @@
 
 #include "tensors/Tensors.h"
 #include "tensors/NativeQuantisedIQ4XSScale.h"
+#include "kernels/common/NativeQuantisedDescriptorValidation.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedWeightPacker.h"
 #include "../../utils/TestTensorFactory.h"
 
@@ -97,6 +98,8 @@ namespace
          [] { return TestTensorFactory::createQ8_1Random({2, 256}); }},
         {"Q8_K", 21, 32, false, true, false,
          [] { return TestTensorFactory::createQ8_KRandom({2, 256}); }},
+        {"MXFP4", kNativeQuantisedMXFP4Codebook, 16, false, false, false,
+         [] { return TestTensorFactory::createMXFP4Random({2, 256}); }},
         {"Q2_0", kNativeQuantisedQ2_0Codebook, 8, false, false, false,
          [] { return TestTensorFactory::createQ2_0Random({2, 256}); }},
     };
@@ -156,9 +159,10 @@ TEST(Test__NativeQuantisedFormatInfo, ExpandedSingleScaleGridsRetainNativeScaleA
     using namespace cpu::native_quantised;
     for (const auto &format : kExpectations)
     {
+        const auto *identity = native_quantised_formats::forSourceIdentity(format.codebook_id, format.is_superblock);
+        ASSERT_NE(identity, nullptr);
         if (!is_payload_decodable(format.codebook_id) ||
-            (preparedEncodingForCodebook(format.codebook_id) != CPUNativeQuantisedEncoding::ExpandedInt8 &&
-             !is_repacked_nibble_lut_format(format.codebook_id)))
+            preparedEncodingForSource(*identity) != CPUNativeQuantisedEncoding::SignedInt8SingleScale)
             continue;
         SCOPED_TRACE(format.name);
         auto tensor = format.create();
@@ -187,22 +191,9 @@ TEST(Test__NativeQuantisedFormatInfo, ExpandedSingleScaleGridsRetainNativeScaleA
                     EXPECT_EQ(cpu.chunkMins(0, block)[row], minimum);
                 const auto *unit = cpu.interleavedBase() +
                     block * cpu.interleaved_block_stride;
-                if (is_repacked_nibble_lut_format(format.codebook_id))
-                {
-                    std::array<uint8_t, 16> repacked{};
-                    for (int b = 0; b < 16; ++b)
-                        repacked[b] = unit[(b / 4) * 256 + row * 4 + b % 4];
-                    std::array<int8_t, 32> decoded{};
-                    decode_nibble_lut_block(format.codebook_id, repacked.data(), decoded.data());
-                    for (int value = 0; value < 32; ++value)
-                        EXPECT_EQ(decoded[value], values[value]);
-                }
-                else
-                {
-                    for (int value = 0; value < 32; ++value)
-                        EXPECT_EQ(static_cast<int8_t>(unit[(value / 4) * 256 + row * 4 + value % 4]),
-                                  values[value]);
-                }
+                for (int value = 0; value < 32; ++value)
+                    EXPECT_EQ(static_cast<int8_t>(unit[(value / 4) * 256 + row * 4 + value % 4]),
+                              values[value]);
             }
         }
     }
@@ -211,6 +202,8 @@ TEST(Test__NativeQuantisedFormatInfo, ExpandedSingleScaleGridsRetainNativeScaleA
 TEST(Test__NativeQuantisedFormatInfo, CompactMultiScaleRetainsNativePayloadAndEveryMetadataBit)
 {
     using namespace cpu::native_quantised;
+    namespace sb = ::llaminar2::native_quantised_superblock;
+    const auto canonicalZero = [](std::uint16_t word) { return word == 0x8000u ? std::uint16_t{0} : word; };
     size_t covered = 0;
     for (const auto &format : kExpectations)
     {
@@ -225,11 +218,24 @@ TEST(Test__NativeQuantisedFormatInfo, CompactMultiScaleRetainsNativePayloadAndEv
         // Source row one makes the destination row origin observably different.
         ASSERT_TRUE(packWeightsCPUNativeQuantised(tensor.get(), packed, 1, 2));
         ASSERT_TRUE(packed.usesCompactMultiScale());
-        EXPECT_FALSE(packed.usesInlineCompensation());
-        EXPECT_EQ(packed.data_stride, 1024);
-        EXPECT_EQ(packed.interleaved_block_stride, 1536);
-        EXPECT_EQ(packed.native_interleaved.size(), 8u * 1536u);
-        EXPECT_EQ(packed.preparedFootprint().weight_bytes_per_n_chunk_k_block, 1536u);
+        // Coded compact units carry the source payload at its exact width, the
+        // exact-width code planes, and one d/dmin word per (column, source
+        // superblock) behind each eight-block unit (CPUNativeQuantisedBlockGeometry).
+        const auto geometry = packed.geometry();
+        EXPECT_EQ(packed.data_stride, format.payload_bytes * 64);
+        EXPECT_EQ(packed.N_padded, 64);
+        EXPECT_EQ(geometry.matrixBytes(1), geometry.rowBytes());
+        EXPECT_EQ(packed.native_interleaved.size(), geometry.rowBytes());
+        EXPECT_EQ(packed.preparedBytes(), packed.native_interleaved.size());
+        // The block stride is the exact payload plus the exact-width code plane;
+        // the superblock bytes follow each eight-block unit, never per block.
+        EXPECT_EQ(geometry.block_stride,
+                  packed.data_stride +
+                      8u * sb::superblockCodePlaneBits(static_cast<std::uint8_t>(format.codebook_id)));
+        EXPECT_EQ(geometry.header_bytes,
+                  64u * sb::superblockFieldBytes(static_cast<std::uint8_t>(format.codebook_id)));
+        EXPECT_EQ(packed.preparedFootprint().weight_bytes_per_n_chunk_k_block,
+                  geometry.block_stride + geometry.header_bytes / 8u);
         EXPECT_TRUE(packed.int8_flat.empty());
         std::array<uint8_t, 8 * 16> payload{};
         std::array<uint16_t, 8> scales{}, secondary{};
@@ -244,29 +250,44 @@ TEST(Test__NativeQuantisedFormatInfo, CompactMultiScaleRetainsNativePayloadAndEv
             source->packVnniBlock(native, 1, 0, block);
         for (int block = 0; block < 8; ++block)
         {
-            EXPECT_EQ(packed.chunkScales(0, block)[0], scales[block]);
-            EXPECT_EQ(packed.chunkMins(0, block)[0], secondary[block]);
-            EXPECT_EQ(packed.chunkEffectiveMins(0, block)[0], emins[block]);
-            const uint8_t *unit = packed.interleavedBase() + block * 1536;
-            for (int column = 0; column < 64; ++column)
-                for (int byte = 0; byte < 16; ++byte)
-                    EXPECT_EQ(unit[(byte / 4) * 256 + column * 4 + byte % 4],
-                        column == 0 && byte < format.payload_bytes
-                            ? payload[block * format.payload_bytes + byte] : 0);
+            // Live column zero holds the exact source payload at its exact width.
+            std::array<std::uint8_t, 16> coded_payload{};
+            compactColumnPayload(packed.blockUnit(0, block), packed.codebook_id, 0, coded_payload.data());
+            sb::restoreCodedPayload(packed.codebook_id, coded_payload.data());
+            for (int byte = 0; byte < format.payload_bytes; ++byte)
+                EXPECT_EQ(coded_payload[byte], payload[block * format.payload_bytes + byte]);
+            // The codec reconstructs the exact legacy per-block staged words.
+            const auto meta = packed.codedBlockMetadata(0, block, 0);
+            EXPECT_EQ(canonicalZero(meta.primary), canonicalZero(scales[block]));
+            EXPECT_EQ(canonicalZero(meta.secondary), canonicalZero(secondary[block]));
+            if (format.codebook_id == 10)
+            {
+                const std::uint32_t expect_emin =
+                    static_cast<std::uint32_t>(canonicalZero(static_cast<std::uint16_t>(emins[block]))) |
+                    (static_cast<std::uint32_t>(canonicalZero(static_cast<std::uint16_t>(emins[block] >> 16))) << 16);
+                EXPECT_EQ(meta.emin, expect_emin);
+            }
+            else
+                EXPECT_EQ(meta.emin, 0u);
+            // Padded columns (single live column) are benign zero words.
             for (int column = 1; column < 64; ++column)
             {
-                EXPECT_EQ(packed.chunkScales(0, block)[column], 0);
-                EXPECT_EQ(packed.chunkMins(0, block)[column], 0);
-                EXPECT_EQ(packed.chunkEffectiveMins(0, block)[column], 0u);
+                std::array<std::uint8_t, 16> padded_payload{};
+                compactColumnPayload(packed.blockUnit(0, block), packed.codebook_id, column, padded_payload.data());
+                EXPECT_EQ(padded_payload, (std::array<std::uint8_t, 16>{}));
+                const auto pad = packed.codedBlockMetadata(0, block, column);
+                EXPECT_EQ(pad.primary, 0u);
+                EXPECT_EQ(pad.secondary, 0u);
+                EXPECT_EQ(pad.emin, 0u);
             }
         }
     }
-    EXPECT_EQ(covered, 5u);
+    EXPECT_EQ(covered, 8u); // Q3_K, Q2_K, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M
 }
 
 TEST(Test__NativeQuantisedFormatInfo, SourceIdentitiesAreExhaustiveUniqueAndCanonical)
 {
-    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
     ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), kExpectations.size());
 
     for (size_t i = 0; i < native_quantised_formats::kAllSourceFormats.size(); ++i)
@@ -285,10 +306,13 @@ TEST(Test__NativeQuantisedFormatInfo, SourceIdentitiesAreExhaustiveUniqueAndCano
             entry.metadata)
             << entry.quant_type;
 
+        // Q8_1/Q8_K share the Q8_0 arithmetic policy; MXFP4 shares IQ4_NL's.
         const uint8_t expected_device_codebook =
             entry.metadata->codebook_id == 20 ||
                     entry.metadata->codebook_id == 21
                 ? static_cast<uint8_t>(19)
+            : entry.metadata->codebook_id == kNativeQuantisedMXFP4Codebook
+                ? static_cast<uint8_t>(4)
                 : entry.metadata->codebook_id;
         EXPECT_EQ(
             canonicalDeviceVnniCodebookId(entry.metadata->codebook_id),
@@ -355,7 +379,9 @@ TEST(Test__NativeQuantisedFormatInfo, PackedRegionSizingMatchesCanonicalMetadata
         EXPECT_EQ(
             regions.payload_bytes,
             blocks * static_cast<size_t>(expected.payload_bytes));
-        EXPECT_EQ(regions.scales_bytes, blocks * sizeof(uint16_t));
+        // Primary plane width follows the physical codebook (1 B for native MXFP4).
+        EXPECT_EQ(regions.scales_bytes,
+                  blocks * nativeQuantisedScalePlaneBytes(canonicalDeviceVnniCodebookId(*format)));
         EXPECT_EQ(
             regions.mins_bytes,
             (expected.is_asymmetric || expected.name == "IQ4_XS" || expected.name == "IQ3_S")
@@ -369,7 +395,7 @@ TEST(Test__NativeQuantisedFormatInfo, PackedRegionSizingMatchesCanonicalMetadata
     }
 }
 
-TEST(Test__NativeQuantisedFormatInfo, MigrationStableAndReusableFormatsCoverEveryCodebook)
+TEST(Test__NativeQuantisedFormatInfo, ReusableAllocationMatchesCanonicalFormatForEverySource)
 {
     for (const auto &expected : kExpectations)
     {
@@ -378,50 +404,80 @@ TEST(Test__NativeQuantisedFormatInfo, MigrationStableAndReusableFormatsCoverEver
             native_quantised_formats::forQuantType(expected.name);
         ASSERT_NE(source, nullptr);
 
-        const auto migrated = migrationStableDeviceVnniFormat(*source);
-        const int expected_migrated_payload =
-            source->codebook_id == 6 || source->codebook_id == 7 ||
-            source->codebook_id == 8 || source->codebook_id == 11 ||
-            source->codebook_id == kNativeQuantisedQ2_0Codebook ||
-            hasCompactMultiScaleVnniPayload(source->codebook_id)
-                ? source->payload_bytes
-                : (source->codebook_id == 0 ||
-                           source->codebook_id == 4 ||
-                           source->codebook_id == 5
-                       ? 16
-                       : 32);
-        const uint8_t expected_migrated_codebook =
-            expected_migrated_payload < 32
-                ? canonicalDeviceVnniCodebookId(*source)
-                : (source->is_asymmetric
-                       ? kNativeQuantisedExpandedInt8MinCodebook
-                       : static_cast<uint8_t>(19));
-        EXPECT_EQ(
-            migrated.payload_bytes_per_block,
-            expected_migrated_payload);
-        EXPECT_EQ(migrated.codebook_id, expected_migrated_codebook);
-        EXPECT_EQ(migrated.is_asymmetric, source->is_asymmetric || expected.name == "IQ4_XS" || expected.name == "IQ3_S");
-        EXPECT_EQ(migrated.has_emins, source->has_emins);
-        EXPECT_TRUE(deviceVnniExecutionCompatibleWithSource(
-            *source, migrated.codebook_id));
-        if (source->codebook_id == 8 || hasCompactMultiScaleVnniPayload(source->codebook_id))
-            EXPECT_FALSE(deviceVnniExecutionCompatibleWithSource(
-                *source, kNativeQuantisedExpandedInt8MinCodebook));
-
-        const auto allocation =
-            reusableDeviceVnniAllocationFormat(*source);
-        EXPECT_EQ(
-            allocation.payload_bytes_per_block,
-            std::max(source->payload_bytes, expected_migrated_payload));
+        const auto allocation = reusableDeviceVnniAllocationFormat(*source);
+        EXPECT_EQ(allocation.payload_bytes_per_block, expected.payload_bytes);
         EXPECT_EQ(allocation.has_mins, source->is_asymmetric || expected.name == "IQ4_XS" || expected.name == "IQ3_S");
         EXPECT_EQ(allocation.has_emins, source->has_emins);
-        EXPECT_GE(
-            allocation.payload_bytes_per_block,
-            source->payload_bytes);
-        EXPECT_GE(
-            allocation.payload_bytes_per_block,
-            migrated.payload_bytes_per_block);
+        EXPECT_FALSE(deviceVnniExecutionCompatibleWithSource(*source, 23));
     }
+}
+
+/**
+ * @test Every physical decoder a source format can reach is publishable.
+ *
+ * The descriptor validator keeps its own numeric inventory for device code.
+ * Each canonical and migration-stable physical codebook must be supported and
+ * must agree with the canonical secondary-plane presence; otherwise MoE
+ * publication silently rejects an otherwise implemented format.
+ */
+TEST(Test__NativeQuantisedFormatInfo, DescriptorValidationCoversEveryReachablePhysicalDecoder)
+{
+    for (const NativeQuantisedSourceFormat &entry : native_quantised_formats::kAllSourceFormats)
+    {
+        SCOPED_TRACE(entry.quant_type);
+        const auto canonical = canonicalDeviceVnniFormat(*entry.metadata);
+        EXPECT_TRUE(NativeQuantisedDescriptorValidation::supported(canonical.codebook_id));
+        EXPECT_EQ(NativeQuantisedDescriptorValidation::secondary(canonical.codebook_id), canonical.is_asymmetric);
+    }
+}
+
+/**
+ * @test Shared publication validation authenticates the metadata layout byte.
+ *
+ * A descriptor claiming superblock-coded metadata is publishable only for a
+ * codable physical codebook and a layout byte with no reserved bits; a
+ * per-block descriptor must carry no phase or code bit shift. Coded matrices
+ * need their superblock plane and never an emins plane.
+ */
+TEST(Test__NativeQuantisedFormatInfo, DescriptorValidationAuthenticatesMetadataLayout)
+{
+    static std::uint8_t payload[4], scales[4], mins[4], emins[4];
+    const auto descriptor = [&](std::uint8_t codebook, std::uint8_t layout, bool with_mins, bool with_emins) {
+        DeviceNativeQuantisedMatrixDesc d{};
+        d.payload = payload;
+        d.scales = scales;
+        d.mins = with_mins ? mins : nullptr;
+        d.emins = with_emins ? emins : nullptr;
+        d.n = 64;
+        d.k = 256;
+        d.blocks_per_row = 8;
+        d.codebook_id = codebook;
+        d.metadata_layout = layout;
+        return d;
+    };
+    const auto coded = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 3, 5);
+    // Codable formats: coded with a superblock plane and no emins.
+    for (const std::uint8_t cb : {5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24})
+    {
+        SCOPED_TRACE(int(cb));
+        EXPECT_TRUE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, coded, true, false)));
+        EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, coded, false, false)));
+        EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, coded, true, true)));
+        // Reserved bit 6 is never valid.
+        EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(
+            descriptor(cb, static_cast<std::uint8_t>(coded | 0x40u), true, false)));
+    }
+    // Non-codable physical codebooks reject a coded layout even with complete planes.
+    for (const std::uint8_t cb : {0, 4, 6, 19, 23, 25, 26})
+    {
+        SCOPED_TRACE(int(cb));
+        EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, 0x80u, true, false)));
+        EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, coded, true, true)));
+    }
+    // A per-block descriptor must not carry a phase or bit shift.
+    EXPECT_TRUE(NativeQuantisedDescriptorValidation::publishable(descriptor(10, 0u, true, true)));
+    EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(10, 0x03u, true, true)));
+    EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(10, 0x08u, true, true)));
 }
 
 TEST(Test__NativeQuantisedFormatInfo, RuntimeCaptureEnvelopeCoversEveryTierRepresentation)
@@ -435,8 +491,6 @@ TEST(Test__NativeQuantisedFormatInfo, RuntimeCaptureEnvelopeCoversEveryTierRepre
         const NativeQuantisedFormatInfo &source = *entry.metadata;
         const uint8_t canonical_codebook =
             canonicalDeviceVnniCodebookId(source);
-        const uint8_t migration_codebook =
-            migrationStableDeviceVnniFormat(source).codebook_id;
         const NativeQuantisedSourceIdentity source_identity{
             .codebook_id = source.codebook_id,
             .is_superblock = source.is_superblock,
@@ -445,8 +499,7 @@ TEST(Test__NativeQuantisedFormatInfo, RuntimeCaptureEnvelopeCoversEveryTierRepre
         const uint32_t expected_policy_mask =
             nativeQuantisedCodebookMaskBit(canonicalDeviceVnniCodebookId(source.codebook_id));
         const uint32_t expected_runtime_mask =
-            nativeQuantisedCodebookMaskBit(canonical_codebook) |
-            nativeQuantisedCodebookMaskBit(migration_codebook);
+            nativeQuantisedCodebookMaskBit(canonical_codebook);
 
         NativeQuantisedExecutionFormatEnvelope immutable_envelope;
         ASSERT_TRUE(addNativeQuantisedExecutionFormat(
@@ -474,27 +527,8 @@ TEST(Test__NativeQuantisedFormatInfo, RuntimeCaptureEnvelopeCoversEveryTierRepre
             compact_runtime_envelope.policy_codebook_mask,
             expected_policy_mask);
 
-        // Publication may first observe either physical representation. Both
-        // must authenticate the same capture identity so tier movement never
-        // requires graph recapture or silently loses a decoder launch.
-        NativeQuantisedExecutionFormatEnvelope migrated_runtime_envelope;
-        ASSERT_TRUE(addNativeQuantisedExecutionFormat(
-            migrated_runtime_envelope,
-            migration_codebook,
-            source_identity,
-            true));
-        EXPECT_EQ(
-            migrated_runtime_envelope.execution_codebook_mask,
-            expected_runtime_mask);
-        EXPECT_EQ(
-            migrated_runtime_envelope.policy_codebook_mask,
-            expected_policy_mask);
-        EXPECT_EQ(
-            migrated_runtime_envelope.execution_codebook_mask,
-            compact_runtime_envelope.execution_codebook_mask);
-        EXPECT_EQ(
-            migrated_runtime_envelope.policy_codebook_mask,
-            compact_runtime_envelope.policy_codebook_mask);
+        NativeQuantisedExecutionFormatEnvelope retired_decoder;
+        EXPECT_FALSE(addNativeQuantisedExecutionFormat(retired_decoder, 23, source_identity, true));
     }
 }
 
@@ -538,8 +572,11 @@ TEST(Test__NativeQuantisedFormatInfo, IQ4XSSourceTupleMappingAndCapacityAreExact
     EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(24, 5));
     EXPECT_EQ(preparedEncodingForSource(xs), CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
     EXPECT_EQ(preparedEncodingForSource(nl), CPUNativeQuantisedEncoding::NibbleLUT);
-    EXPECT_EQ(preparedFootprintForFormat(xs).weight_bytes_per_n_chunk_k_block, 1408);
-    EXPECT_EQ(preparedFootprintForFormat(nl).weight_bytes_per_n_chunk_k_block, 1280);
+    const auto xs_geometry = preparedBlockGeometry(preparedEncodingForSource(xs), xs.is_asymmetric, xs.codebook_id, 8);
+    EXPECT_EQ(xs_geometry.block_stride, 64 * 16 + 48); // Nibble payload and six-bit codes.
+    EXPECT_EQ(xs_geometry.header_bytes, 64 * 2);
+    EXPECT_EQ(preparedFootprintForFormat(xs).weight_bytes_per_n_chunk_k_block, xs_geometry.rowBytes() / 8);
+    EXPECT_EQ(preparedFootprintForFormat(nl).weight_bytes_per_n_chunk_k_block, 1152);
     EXPECT_EQ(nativeQuantisedPackedRegionSizes(17, 288, xs).logicalBytes(), 17u * 9u * 20u);
     EXPECT_EQ(nativeQuantisedPackedRegionSizes(17, 288, nl).logicalBytes(), 17u * 9u * 18u);
     for (unsigned value = 0; value < 64; ++value)
@@ -557,7 +594,7 @@ TEST(Test__NativeQuantisedFormatInfo, IQ4XSSourceTupleMappingAndCapacityAreExact
     EXPECT_EQ(envelope.policy_codebook_mask, uint32_t{1} << 4);
 }
 
-/** @brief Verify Q2_0 (GGML type 42, codebook 25) exact block layout, dequantization, and VNNI packing. */
+/** @brief Verify Q2_0 (GGML type 42, codebook 26) exact block layout, dequantization, and VNNI packing. */
 TEST(Test__NativeQuantisedFormatInfo, Q2_0ExactDequantAndVnniPackMatchesReference)
 {
     static_assert(sizeof(Q2_0Block) == 18u);

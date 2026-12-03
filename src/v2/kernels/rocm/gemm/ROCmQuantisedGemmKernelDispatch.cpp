@@ -319,9 +319,7 @@ namespace llaminar2
                     if (!rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
                             impl_->d_A_int8,
                             impl_->d_weights_native_quantised,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
+                            impl_->nativeMetadataPlanes(),
                             grouped_output,
                             impl_->d_scales_A_blockwise,
                             impl_->d_sums_A_blockwise,
@@ -496,9 +494,7 @@ namespace llaminar2
                         if (!rocmGemv_native_quantised_fp32_with_policy(
                                 impl_->d_A_int8,
                                 impl_->d_weights_native_quantised,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
+                                impl_->nativeMetadataPlanes(),
                                 d_gemv_output,
                                 impl_->d_scales_A,
                                 impl_->d_scatter_partial,
@@ -778,9 +774,7 @@ namespace llaminar2
                         if (rocmGemm_native_quantised_fp32_with_policy_ex(
                                 d_A_int8,
                                 impl_->d_weights_native_quantised,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
+                                impl_->nativeMetadataPlanes(),
                                 d_prefill_output,
                                 d_scales_A,
                                 impl_->d_scales_A_blockwise,
@@ -1691,9 +1685,7 @@ namespace llaminar2
                             proj_ok = rocmGemv_native_quantised_fp32_with_policy(
                                 impl_->d_A_int8,
                                 rocm_kernel->impl_->d_weights_native_quantised,
-                                rocm_kernel->impl_->d_weights_native_scales,
-                                rocm_kernel->impl_->d_weights_native_mins,
-                                rocm_kernel->impl_->d_weights_native_emins,
+                                rocm_kernel->impl_->nativeMetadataPlanes(),
                                 d_output,
                                 impl_->d_scales_A,
                                 stream_partial,
@@ -1791,9 +1783,7 @@ namespace llaminar2
                 projections.size() <= 8)
             {
                 std::array<const uint8_t *, 8> payloads{};
-                std::array<const uint16_t *, 8> scales{};
-                std::array<const uint16_t *, 8> mins{};
-                std::array<const uint32_t *, 8> emins{};
+                std::array<rocm_native_metadata::MetadataPlanes, 8> metas{};
                 std::array<float *, 8> outputs{};
                 std::array<float *, 8> partials{};
                 std::array<const float *, 8> biases{};
@@ -1915,9 +1905,7 @@ namespace llaminar2
                     }
 
                     payloads[i] = rocm_kernel->impl_->d_weights_native_quantised;
-                    scales[i] = static_cast<const uint16_t *>(rocm_kernel->impl_->d_weights_native_scales);
-                    mins[i] = static_cast<const uint16_t *>(rocm_kernel->impl_->d_weights_native_mins);
-                    emins[i] = static_cast<const uint32_t *>(rocm_kernel->impl_->d_weights_native_emins);
+                    metas[i] = rocm_kernel->impl_->nativeMetadataPlanes();
                     outputs[i] = d_output;
                     partials[i] = nullptr;
                     biases[i] = d_bias;
@@ -2020,9 +2008,7 @@ namespace llaminar2
                                             int policy_target_waves = -1) -> bool
                     {
                         std::array<const uint8_t *, 8> group_payloads{};
-                        std::array<const uint16_t *, 8> group_scales{};
-                        std::array<const uint16_t *, 8> group_mins{};
-                        std::array<const uint32_t *, 8> group_emins{};
+                        std::array<rocm_native_metadata::MetadataPlanes, 8> group_metas{};
                         std::array<const float *, 8> group_biases{};
                         std::array<float *, 8> group_outputs{};
                         std::array<float *, 8> group_partials{};
@@ -2035,9 +2021,7 @@ namespace llaminar2
                         {
                             const int projection_index = indices[group_slot];
                             group_payloads[group_slot] = payloads[projection_index];
-                            group_scales[group_slot] = scales[projection_index];
-                            group_mins[group_slot] = mins[projection_index];
-                            group_emins[group_slot] = emins[projection_index];
+                            group_metas[group_slot] = metas[projection_index];
                             group_biases[group_slot] = biases[projection_index];
                             group_outputs[group_slot] = outputs[projection_index];
                             group_partials[group_slot] = partials[projection_index];
@@ -2051,9 +2035,7 @@ namespace llaminar2
                             ? rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums_policy(
                                   impl_->d_A_int8,
                                   group_payloads.data(),
-                                  group_scales.data(),
-                                  group_mins.data(),
-                                  group_emins.data(),
+                                  group_metas.data(),
                                   group_biases.data(),
                                   group_outputs.data(),
                                   impl_->d_scales_A_blockwise,
@@ -2071,9 +2053,7 @@ namespace llaminar2
                             : rocmGemv_native_quantised_small_m_batched_fp32_with_sums_policy(
                                   impl_->d_A_int8,
                                   group_payloads.data(),
-                                  group_scales.data(),
-                                  group_mins.data(),
-                                  group_emins.data(),
+                                  group_metas.data(),
                                   group_biases.data(),
                                   group_outputs.data(),
                                   impl_->d_scales_A_blockwise,
@@ -2372,8 +2352,7 @@ namespace llaminar2
                         auto *kernel=static_cast<ROCmQuantisedGemmKernel *>(p.kernel);
                         auto *partial=reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(impl_->d_scatter_partial_batched)+offsets[local]);
                         if(!enqueueNativeM1Producer(tickets[local],impl_->d_A_int8,
-                            kernel->impl_->d_weights_native_quantised,kernel->impl_->d_weights_native_scales,
-                            kernel->impl_->d_weights_native_mins,kernel->impl_->d_weights_native_emins,
+                            kernel->impl_->d_weights_native_quantised,kernel->impl_->nativeMetadataPlanes(),
                             static_cast<float *>(p.output->gpu_data_ptr()),impl_->d_scales_A,partial,p.n,k,
                             kernel->impl_->native_quantised_codebook_id,
                             requireNativeQuantisedArithmeticPolicyCodebook(kernel->impl_->native_quantised_codebook_id,kernel->impl_->native_source_identity),
@@ -2565,9 +2544,7 @@ namespace llaminar2
                         if (!rocmGemv_native_quantised_fp32_with_policy(
                                 impl_->d_A_int8,
                                 rocm_kernel->impl_->d_weights_native_quantised,
-                                rocm_kernel->impl_->d_weights_native_scales,
-                                rocm_kernel->impl_->d_weights_native_mins,
-                                rocm_kernel->impl_->d_weights_native_emins,
+                                rocm_kernel->impl_->nativeMetadataPlanes(),
                                 d_native_output,
                                 impl_->d_scales_A,
                                 impl_->d_scatter_partial,
@@ -2716,9 +2693,7 @@ namespace llaminar2
                     if (!rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
                             impl_->d_A_int8,
                             rocm_kernel->impl_->d_weights_native_quantised,
-                            rocm_kernel->impl_->d_weights_native_scales,
-                            rocm_kernel->impl_->d_weights_native_mins,
-                            rocm_kernel->impl_->d_weights_native_emins,
+                            rocm_kernel->impl_->nativeMetadataPlanes(),
                             d_prefill_output,
                             impl_->d_scales_A_blockwise,
                             impl_->d_sums_A_blockwise,

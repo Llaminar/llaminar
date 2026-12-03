@@ -358,7 +358,7 @@ void proveGDN(DeviceId device, bool fa_output = false)
    for(const auto &node:nodes){
     EXPECT_EQ(node.local_memory_bytes_per_thread,0u);EXPECT_TRUE(node.name_resolved);
     EXPECT_EQ(node.grid_y,1u);EXPECT_EQ(node.grid_z,1u);EXPECT_EQ(node.block_y,1u);EXPECT_EQ(node.block_z,1u);
-    if(node.name.find("publish")!=std::string::npos){++publishers;EXPECT_EQ(node.block_x,256u);EXPECT_EQ(node.grid_x,(std::uint64_t(m)*(k/32)+7)/8);}
+    if(node.name.find("publish")!=std::string::npos){++publishers;EXPECT_EQ(node.block_x,256u);const std::uint64_t bpc=node.name.find("Vec4")!=std::string::npos?32u:8u;EXPECT_EQ(node.grid_x,(std::uint64_t(m)*(k/32)+bpc-1u)/bpc);}
     if(node.name.find("project")!=std::string::npos){++projections;EXPECT_EQ(node.block_x,static_cast<unsigned>(geometry.threads));EXPECT_EQ(node.grid_x,geometry.blocks);
      EXPECT_EQ(node.name.find("projectGrouped")!=std::string::npos,geometry.strategy==Q8ResidualGroupedStrategy::CooperativeMatrix);}
    }
@@ -1035,11 +1035,14 @@ void proveHC103Chain(DeviceId device,int m,int hidden,int lowRank,bool alias,HC1
      if(node.name.find("projectGrouped")!=std::string::npos){
       ++projections;producers[side]=node.function_identity;
       EXPECT_TRUE(node.name.find("projectGrouped<"+std::to_string(kernelTemplate)+">")!=std::string::npos||
-       node.name.find("projectGroupedILi"+std::to_string(kernelTemplate)+"EE")!=std::string::npos)<<node.name;
+       node.name.find("projectGrouped<"+std::to_string(kernelTemplate)+",")!=std::string::npos||
+       node.name.find("projectGroupedILi"+std::to_string(kernelTemplate)+"EE")!=std::string::npos||
+       node.name.find("projectGroupedILi"+std::to_string(kernelTemplate)+"ELb")!=std::string::npos)<<node.name;
       EXPECT_EQ(node.grid_x,unsigned(((m+31)/32)*((trunk+63)/64)));
       EXPECT_EQ(node.grid_y,1u);EXPECT_EQ(node.grid_z,1u);
       EXPECT_EQ(node.block_x,256u);EXPECT_EQ(node.block_y,1u);EXPECT_EQ(node.block_z,1u);
-      EXPECT_EQ(node.static_shared_memory_bytes,4608u*stagedGroups);
+      const std::size_t expected_lds=(side==0 && kernelTemplate==0)?19968u:4608u*stagedGroups;
+      EXPECT_EQ(node.static_shared_memory_bytes,expected_lds);
       EXPECT_EQ(node.dynamic_shared_memory_bytes,0u);
       EXPECT_EQ(node.local_memory_bytes_per_thread,0u);
      }else{
@@ -1084,7 +1087,7 @@ void proveHC103Chain(DeviceId device,int m,int hidden,int lowRank,bool alias,HC1
     const bool mi50=hardware.isa_target.starts_with("gfx906") && hardware.compute_units==60 &&
         hardware.native_wave_width==64;
     const bool fused=groupedReducer && side==0;
-    EXPECT_EQ(has("qfn_hc_down_long_k_contributions"),fused||(mi50&&qfnGroupedHCDownLongKExperiment()));
+    EXPECT_EQ(has("qfn_hc_down_long_k_contributions"),fused||mi50);
     const bool measured_default=side==0 && policy==LocalGPUExpertKernelPolicy::QFNMI50TP4;
     EXPECT_EQ(has("projectHCGroupedShortK"),mi50&&qfnGroupedHCUpShortKExperiment(measured_default));
     if(measured_default)
@@ -1106,7 +1109,9 @@ void proveHC103Chain(DeviceId device,int m,int hidden,int lowRank,bool alias,HC1
     const bool plainPublish=node.name.find("publish")!=std::string::npos&&node.name.find("q8_residual")!=std::string::npos&&!fusedProducer;
     const bool readNode=node.name.find("readKernel")!=std::string::npos;
     if(fusedProducer) {
-     ASSERT_EQ(side,0);++fused;EXPECT_EQ(node.grid_x,unsigned((std::size_t(m)*lowRank+255)/256));
+     ASSERT_EQ(side,0);++fused;
+     const std::size_t elems_per_cta=node.name.find("Vec4")!=std::string::npos?1024u:256u;
+     EXPECT_EQ(node.grid_x,unsigned((std::size_t(m)*lowRank+elems_per_cta-1u)/elems_per_cta));
      EXPECT_EQ(node.grid_y,1u);EXPECT_EQ(node.grid_z,1u);EXPECT_EQ(node.block_x,256u);EXPECT_EQ(node.block_y,1u);EXPECT_EQ(node.block_z,1u);
     } else if(frozenDown){ASSERT_EQ(side,1);++originalDownCount;}
     else if(plainPublish){ASSERT_EQ(side,1);++originalPublish;}

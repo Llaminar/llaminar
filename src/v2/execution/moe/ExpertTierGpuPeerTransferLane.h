@@ -250,7 +250,10 @@ namespace llaminar2
             ExpertTierGpuBlobChunkProtocol& protocol,
             const ExpertTierSourceReadiness &source_readiness,
             std::string *error,
-            ExpertTierDeviceTimingCapture timing_capture) noexcept;
+            ExpertTierDeviceTimingCapture timing_capture = ExpertTierDeviceTimingCapture::LaneDefault,
+            const GpuExpertPackedDescriptor *coded_source = nullptr,
+            const GpuExpertPackedDescriptor *coded_destination = nullptr,
+            const ExpertTierWeightProjectionIntersection *coded_rectangle = nullptr) noexcept;
 
         /** Release resources through the destination runtime without waiting. */
         void releaseQuiescentResources() noexcept;

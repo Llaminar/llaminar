@@ -13,7 +13,6 @@
 #include "CPUQ8ResidualCorrection.h"
 #include "tensors/TensorClasses.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
-#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "utils/Logger.h"
 
 #include <algorithm>
@@ -87,6 +86,7 @@ namespace llaminar2::cpu::native_quantised
         {
             const auto &d = descriptors[p];
             const int rows = plan.rows[p];
+            const bool panel = plan.panels[p];
             const int tile = rows == 1 ? 1 : (plan.tiles[p] == NEONProjectionRowTile::Pair ? 2 : 4);
             // A lone I8MM row executes the SDOT leaf; shared-row tiles run SMMLA pairs.
             const bool row_pairs = dot == multi_scale::NEONByteDot::I8MM && rows > 1;
@@ -110,10 +110,11 @@ namespace llaminar2::cpu::native_quantised
                 {"requested_verifier_policy", verifierRowsPolicyName(d.verifier_schedule)},
                 {"effective_verifier_policy", effective_verifier},
                 {"physical_row_tile", std::to_string(tile)},
-                {"route", rows == 1 ? "decode_neon_full_k_row"
+                {"route", panel ? "prefill_neon_packed_panel_rows"
+                    : rows == 1 ? "decode_neon_full_k_row"
                     : row_pairs ? (tile == 2 ? "grouped_neon_i8mm_pair_rows" : "grouped_neon_i8mm_four_rows")
                     : (tile == 2 ? "grouped_neon_full_k_pair_rows" : "grouped_neon_full_k_four_rows")},
-                {"task_grid", "row_tile_n_block"},
+                {"task_grid", panel ? "n_chunk_all_rows" : "row_tile_n_block"},
                 {"producer_tasks", std::to_string(tasks[p])},
                 {"reduction_tasks", "0"},
                 {"bundle_scheduler", "layer_global_full_k"}};
@@ -140,15 +141,8 @@ namespace llaminar2::cpu::native_quantised
                                      CPUWeightStoragePlacement placement)
         : numerical_policy_(numerical_policy)
 {
-        // Pick up activation rotation from the weight tensor (if set).
-        // When present, activations will be rotated before Q8_1 quantization
-        // to reduce kurtosis and improve int8 fidelity.
-        // The rotation is also fused into weight packing (dequant→rotate→requant)
-        // so that the original tensor format is preserved.
-        activation_rotation_ = weights->activationRotation();
-
         if (!packWeightsCPUNativeQuantised(weights, packed_, row_start, row_end,
-                                      activation_rotation_, placement))
+                                      placement))
         {
             LOG_ERROR("[CPUNativeQuantisedGemmKernel] Failed to pack weights");
             valid_ = false;
@@ -162,7 +156,6 @@ namespace llaminar2::cpu::native_quantised
                   << " weights (codebook=" << (int)packed_.codebook_id
                   << ", payload=" << packed_.payload_bytes << " B/block"
                   << ", asymmetric=" << packed_.is_asymmetric
-                  << ", rotation=" << (activation_rotation_ != nullptr)
                   << ", permanent_interleaved=true)");
     }
 
@@ -190,8 +183,6 @@ namespace llaminar2::cpu::native_quantised
         // An explicit wider input bank may be shared with another serial
         // projection; it cannot shrink this engine's physical requirement.
         if (columns != packed_.K) requirements.merge(cpuProjectionQ8WorkspaceRequirements(m, columns));
-        if (activation_rotation_)
-            requirements.merge(cpuProjectionFP32WorkspaceRequirements(kCPUProjectionRotation, m, columns));
         return requirements;
     }
 
@@ -205,7 +196,6 @@ namespace llaminar2::cpu::native_quantised
     WorkspaceRequirements CPUNativeQuantisedGemmKernel::q8ResidualCorrectionWorkspaceRequirements(int m,int n,int k) const
 {
         cpu::native_quantised::validateCPUQ8ResidualSource(packed_,m,n,k);
-        if(activation_rotation_)throw std::invalid_argument("Two-term quantized activation cannot silently change a rotated source contract");
         return cpuQ8ResidualCorrectionWorkspaceRequirements(m,n,k);
     }
 
@@ -213,7 +203,6 @@ namespace llaminar2::cpu::native_quantised
         int n,int k,DeviceWorkspaceManager*workspace)
 {
         cpu::native_quantised::validateCPUQ8ResidualSource(packed_,rows.physicalRows(),n,k);
-        if(activation_rotation_)throw std::invalid_argument("Two-term quantized activation requires its unrotated prepared source");
         if(!input||!output||input->native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
             !input->isHostValid()||!output->isHostValid())
             throw std::invalid_argument("Two-term CPU Q8 requires prepared host-owned FP32 tensors");
@@ -229,7 +218,6 @@ namespace llaminar2::cpu::native_quantised
         const auto*input=&hc.raw;auto*activated=&hc.activated;
         validateHCResidualDownRows(rows,rows.physicalRows());
         cpu::native_quantised::validateCPUQ8ResidualSource(packed_,rows.physicalRows(),n,k);
-        if(activation_rotation_)throw std::invalid_argument("Two-term quantized activation requires its unrotated prepared source");
         if(!input||!output||input->native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
             !input->isHostValid()||!output->isHostValid())
             throw std::invalid_argument("Two-term CPU Q8 requires prepared host-owned FP32 tensors");
@@ -324,11 +312,9 @@ namespace llaminar2::cpu::native_quantised
         const float *A_data = A->data() + static_cast<size_t>(activation_row_offset) * k;
         float *C_data = C->mutable_data();
 
-        // Apply activation rotation for kurtosis reduction (if configured)
         const auto activation_storage = q8Workspace(workspace, m, k);
         const auto product_storage = productWorkspace(workspace, m, n, beta);
         const auto partial_storage = partialWorkspace(workspace, m);
-        A_data = maybe_rotate_activation(A_data, m, k, workspace,work);
 
         multiply_native_quantised_with_epilogue(
             packed_, A_data, C_data, m, n, alpha, beta,
@@ -356,7 +342,7 @@ namespace llaminar2::cpu::native_quantised
         int serial_partition_n) const
     {
         out = {};
-        if (!valid_ || activation_rotation_ != nullptr ||
+        if (!valid_ ||
             !A || !C || !workspace ||
             n != packed_.N || k != packed_.K ||
             A->native_type() != TensorType::FP32 || C->native_type() != TensorType::FP32 ||
@@ -663,11 +649,8 @@ namespace llaminar2::cpu::native_quantised
                 static_cast<int>(input_size));
         }
 
-        // Apply activation rotation for kurtosis reduction (if configured)
-        const float *gemm_input = maybe_rotate_activation(swiglu_scratch.data(), m, k, workspace);
-
         multiply_native_quantised_with_epilogue(
-            packed_, gemm_input, output_fp32, m, n, alpha, beta,
+            packed_, swiglu_scratch.data(), output_fp32, m, n, alpha, beta,
             q8Workspace(workspace, m, k), productWorkspace(workspace, m, n, beta),
             partialWorkspace(workspace, m));
         return true;
@@ -718,8 +701,6 @@ namespace llaminar2::cpu::native_quantised
             workspace, kCPUSwiGLUInput, input_size);
         auto shared_q8 = q8Workspace(workspace, m, k);
         (void)partialWorkspace(workspace, m);
-        if (activation_rotation_)
-            (void)CPUInvocationWorkspace::require<float>(workspace, kCPUProjectionRotation, input_size);
         const auto live_input_size = static_cast<size_t>(live_rows) * k;
         const float *gate_fp32 = gate->data();
         const float *up_fp32 = up->data();
@@ -760,12 +741,11 @@ namespace llaminar2::cpu::native_quantised
             k,
             1);
 
-        const float *gemm_input = maybe_rotate_activation(swiglu_scratch.data(), live_rows, k, workspace);
         const int K_blocks = (k + 31) / 32;
         perf_start = perf_enabled ? PerfStatsCollector::Clock::now()
                                   : PerfStatsCollector::Clock::time_point{};
         quantize_activations_to_q8_1(
-            gemm_input,
+            swiglu_scratch.data(),
             shared_q8.data(),
             live_rows,
             k,
@@ -860,7 +840,6 @@ namespace llaminar2::cpu::native_quantised
             if (!vnni || !vnni->valid_ || !projection.output ||
                 projection.n <= 0 || vnni->packed_.K != k ||
                 vnni->packed_.N != projection.n ||
-                vnni->activation_rotation_ != activation_rotation_ ||
                 projection.output->numel() <
                     static_cast<size_t>(m) * projection.n ||
                 (projection.bias &&
@@ -878,7 +857,6 @@ namespace llaminar2::cpu::native_quantised
                 return false;
         }
 
-        input_data = maybe_rotate_activation(input_data, m, k, workspace);
         const int K_blocks = (k + Q8_1Block::BLOCK_SIZE - 1) /
                              Q8_1Block::BLOCK_SIZE;
         auto shared_q8 = q8Workspace(workspace, m, k);
@@ -1010,18 +988,6 @@ namespace llaminar2::cpu::native_quantised
                 return false;
             }
 
-            /*
-             * The fused projection API shares one activation transform.
-             * If a future model ever mixes differently rotated weights in
-             * one fused group, that is a real contract gap and must be
-             * handled explicitly rather than silently producing drift.
-             */
-            if (vnni->activation_rotation_ != activation_rotation_)
-            {
-                LOG_ERROR("[CPUNativeQuantisedGemmKernel] grouped verifier projection rejected at projection "
-                          << i << ": mixed activation rotation contracts");
-                return false;
-            }
             vnni_kernels[i] = vnni;
         }
         for (size_t i = 0; i < projections.size(); ++i)
@@ -1077,9 +1043,6 @@ namespace llaminar2::cpu::native_quantised
             if (fused_partials.size() < required)
                 throw std::runtime_error("CPU fused projection requires admitted ordered-partial storage");
         }
-        if (activation_rotation_)
-            (void)CPUInvocationWorkspace::require<float>(workspace, kCPUProjectionRotation,
-                static_cast<size_t>(m) * k);
         if(live_rows==0) {
             (void)llaminar::v2::beginWorkshare(false);
             return true;
@@ -1090,7 +1053,6 @@ namespace llaminar2::cpu::native_quantised
             PerfStatsCollector::isDomainEnabled("kernel");
         auto perf_start = perf_enabled ? PerfStatsCollector::Clock::now()
                                        : PerfStatsCollector::Clock::time_point{};
-        input_data = maybe_rotate_activation(input_data, live_rows, k, workspace,work);
 
         const int K_blocks = (k + 31) / 32;
         quantize_activations_to_q8_1(
@@ -1259,8 +1221,7 @@ namespace llaminar2::cpu::native_quantised
                 source.ldc < source.n ||
                 !source.output_rows.matches(source.output, source.ldc, source.n, source.rows) ||
                 kernel->packed_.K != k ||
-                kernel->packed_.N != source.n ||
-                kernel->activation_rotation_ != nullptr)
+                kernel->packed_.N != source.n)
             {
                 LOG_ERROR("[CPUNativeQuantisedGemmKernel] batched pre-quantized "
                           "projection contract mismatch at descriptor "
@@ -1373,8 +1334,7 @@ namespace llaminar2::cpu::native_quantised
                     source.ldc < source.n ||
                     !source.output_rows.matches(source.output, source.ldc, source.n, source.rows) ||
                     kernel->packed_.K != expected_k ||
-                    kernel->packed_.N != source.n ||
-                    kernel->activation_rotation_ != nullptr)
+                    kernel->packed_.N != source.n)
                 {
                     LOG_ERROR("[CPUNativeQuantisedGemmKernel] MoE grouped FFN "
                               << phase << " descriptor " << projection
@@ -1508,13 +1468,6 @@ namespace llaminar2::cpu::native_quantised
                           << i);
                 return false;
             }
-            if (vnni->activation_rotation_ != nullptr)
-            {
-                LOG_ERROR("[CPUNativeQuantisedGemmKernel] router-Q8 publication "
-                          "cannot feed a rotated activation contract at projection "
-                          << i);
-                return false;
-            }
             vnni_kernels[i] = vnni;
         }
 
@@ -1619,8 +1572,7 @@ namespace llaminar2::cpu::native_quantised
             auto *vnni = dynamic_cast<CPUNativeQuantisedGemmKernel *>(descs[i].kernel);
             if (!vnni || !vnni->valid_ || !descs[i].input ||
                 !descs[i].output || descs[i].n <= 0 ||
-                vnni->packed_.K != k || vnni->packed_.N != descs[i].n ||
-                vnni->activation_rotation_ != nullptr)
+                vnni->packed_.K != k || vnni->packed_.N != descs[i].n)
                 return false;
         }
 
@@ -1874,34 +1826,6 @@ namespace llaminar2::cpu::native_quantised
             cpuProjectionQ8Blocks(rows, columns));
     }
 
-    const float *CPUNativeQuantisedGemmKernel::maybe_rotate_activation(const float *input, int m, int k, DeviceWorkspaceManager *workspace,
-        const ProjectionRowWork *work) const
-{
-        if (!activation_rotation_)
-            return input;
-
-        const CPUProjectionRowGrid row_grid(m,work);
-        if(!row_grid.beginWorkshare())return input;
-        const size_t len = static_cast<size_t>(m) * k;
-        auto rotated = CPUInvocationWorkspace::require<float>(workspace, kCPUProjectionRotation, len);
-        auto rotate_row = [&](int row) {
-            if(!row_grid.active(row))return;
-            float *destination = rotated.data() + static_cast<size_t>(row) * k;
-            std::memcpy(destination, input + static_cast<size_t>(row) * k, static_cast<size_t>(k) * sizeof(float));
-            activation_rotation_->rotate_inplace(destination, k);
-        };
-        if (m == 1 && !omp_in_parallel()) rotate_row(0);
-        else
-        {
-            auto work = [&]() {
-#pragma omp for schedule(static)
-                for (int row = 0; row < m; ++row) rotate_row(row);
-            };
-            OMP_WORKSHARE_REGION(work);
-        }
-        return rotated.data();
-    }
-
     void CPUNativeQuantisedGemmKernel::recordVerifierTiming(
         const char *name,
         PerfStatsCollector::Clock::time_point start,
@@ -1993,6 +1917,7 @@ namespace llaminar2::cpu::native_quantised
                         __m512i i20 = _mm512_setzero_si512(), i21 = _mm512_setzero_si512();
                         __m512i i22 = _mm512_setzero_si512(), i23 = _mm512_setzero_si512();
 
+                        const __m512i sign_bit = _mm512_set1_epi8(-128);
                         for (int g = 0; g < 8; ++g)
                         {
                             int32_t w0, w1, w2;
@@ -2004,22 +1929,22 @@ namespace llaminar2::cpu::native_quantised
                             const __m512i a2_bc = _mm512_set1_epi32(w2);
                             const uint8_t *const gp = unit + static_cast<size_t>(g) * 256u;
 
-                            const __m512i b0 = _mm512_load_si512(gp + 0);
+                            const __m512i b0 = _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit);
                             i00 = _mm512_dpbusd_epi32(i00, b0, a0_bc);
                             i10 = _mm512_dpbusd_epi32(i10, b0, a1_bc);
                             i20 = _mm512_dpbusd_epi32(i20, b0, a2_bc);
 
-                            const __m512i b1 = _mm512_load_si512(gp + 64);
+                            const __m512i b1 = _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit);
                             i01 = _mm512_dpbusd_epi32(i01, b1, a0_bc);
                             i11 = _mm512_dpbusd_epi32(i11, b1, a1_bc);
                             i21 = _mm512_dpbusd_epi32(i21, b1, a2_bc);
 
-                            const __m512i b2 = _mm512_load_si512(gp + 128);
+                            const __m512i b2 = _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit);
                             i02 = _mm512_dpbusd_epi32(i02, b2, a0_bc);
                             i12 = _mm512_dpbusd_epi32(i12, b2, a1_bc);
                             i22 = _mm512_dpbusd_epi32(i22, b2, a2_bc);
 
-                            const __m512i b3 = _mm512_load_si512(gp + 192);
+                            const __m512i b3 = _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit);
                             i03 = _mm512_dpbusd_epi32(i03, b3, a0_bc);
                             i13 = _mm512_dpbusd_epi32(i13, b3, a1_bc);
                             i23 = _mm512_dpbusd_epi32(i23, b3, a2_bc);
@@ -2032,22 +1957,22 @@ namespace llaminar2::cpu::native_quantised
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
 
-                        const __m512 s0 = loadScales512(packed, sc_ptr + 0);
+                        const __m512 s0 = packed.loadScales512(sc_ptr + 0);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), s0, d0, Policy);
                         fp10 = accumulateSingleScaleBlockAVX512(fp10, _mm512_sub_epi32(i10, ub1), s0, d1, Policy);
                         fp20 = accumulateSingleScaleBlockAVX512(fp20, _mm512_sub_epi32(i20, ub2), s0, d2, Policy);
 
-                        const __m512 s1 = loadScales512(packed, sc_ptr + 16);
+                        const __m512 s1 = packed.loadScales512(sc_ptr + 16);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), s1, d0, Policy);
                         fp11 = accumulateSingleScaleBlockAVX512(fp11, _mm512_sub_epi32(i11, ub1), s1, d1, Policy);
                         fp21 = accumulateSingleScaleBlockAVX512(fp21, _mm512_sub_epi32(i21, ub2), s1, d2, Policy);
 
-                        const __m512 s2 = loadScales512(packed, sc_ptr + 32);
+                        const __m512 s2 = packed.loadScales512(sc_ptr + 32);
                         fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), s2, d0, Policy);
                         fp12 = accumulateSingleScaleBlockAVX512(fp12, _mm512_sub_epi32(i12, ub1), s2, d1, Policy);
                         fp22 = accumulateSingleScaleBlockAVX512(fp22, _mm512_sub_epi32(i22, ub2), s2, d2, Policy);
 
-                        const __m512 s3 = loadScales512(packed, sc_ptr + 48);
+                        const __m512 s3 = packed.loadScales512(sc_ptr + 48);
                         fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), s3, d0, Policy);
                         fp13 = accumulateSingleScaleBlockAVX512(fp13, _mm512_sub_epi32(i13, ub1), s3, d1, Policy);
                         fp23 = accumulateSingleScaleBlockAVX512(fp23, _mm512_sub_epi32(i23, ub2), s3, d2, Policy);
@@ -2081,6 +2006,7 @@ namespace llaminar2::cpu::native_quantised
                         __m512i i02 = _mm512_setzero_si512(), i03 = _mm512_setzero_si512();
                         __m512i i10 = _mm512_setzero_si512(), i11 = _mm512_setzero_si512();
                         __m512i i12 = _mm512_setzero_si512(), i13 = _mm512_setzero_si512();
+                        const __m512i sign_bit = _mm512_set1_epi8(-128);
                         for (int g = 0; g < 8; ++g)
                         {
                             int32_t w0, w1;
@@ -2089,13 +2015,13 @@ namespace llaminar2::cpu::native_quantised
                             const __m512i a0_bc = _mm512_set1_epi32(w0);
                             const __m512i a1_bc = _mm512_set1_epi32(w1);
                             const uint8_t *const gp = unit + static_cast<size_t>(g) * 256u;
-                            const __m512i b0 = _mm512_load_si512(gp + 0);
+                            const __m512i b0 = _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit);
                             i00 = _mm512_dpbusd_epi32(i00, b0, a0_bc); i10 = _mm512_dpbusd_epi32(i10, b0, a1_bc);
-                            const __m512i b1 = _mm512_load_si512(gp + 64);
+                            const __m512i b1 = _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit);
                             i01 = _mm512_dpbusd_epi32(i01, b1, a0_bc); i11 = _mm512_dpbusd_epi32(i11, b1, a1_bc);
-                            const __m512i b2 = _mm512_load_si512(gp + 128);
+                            const __m512i b2 = _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit);
                             i02 = _mm512_dpbusd_epi32(i02, b2, a0_bc); i12 = _mm512_dpbusd_epi32(i12, b2, a1_bc);
-                            const __m512i b3 = _mm512_load_si512(gp + 192);
+                            const __m512i b3 = _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit);
                             i03 = _mm512_dpbusd_epi32(i03, b3, a0_bc); i13 = _mm512_dpbusd_epi32(i13, b3, a1_bc);
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
@@ -2103,16 +2029,16 @@ namespace llaminar2::cpu::native_quantised
                         const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
-                        const __m512 s0 = loadScales512(packed, sc_ptr + 0);
+                        const __m512 s0 = packed.loadScales512(sc_ptr + 0);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), s0, d0, Policy);
                         fp10 = accumulateSingleScaleBlockAVX512(fp10, _mm512_sub_epi32(i10, ub1), s0, d1, Policy);
-                        const __m512 s1 = loadScales512(packed, sc_ptr + 16);
+                        const __m512 s1 = packed.loadScales512(sc_ptr + 16);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), s1, d0, Policy);
                         fp11 = accumulateSingleScaleBlockAVX512(fp11, _mm512_sub_epi32(i11, ub1), s1, d1, Policy);
-                        const __m512 s2 = loadScales512(packed, sc_ptr + 32);
+                        const __m512 s2 = packed.loadScales512(sc_ptr + 32);
                         fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), s2, d0, Policy);
                         fp12 = accumulateSingleScaleBlockAVX512(fp12, _mm512_sub_epi32(i12, ub1), s2, d1, Policy);
-                        const __m512 s3 = loadScales512(packed, sc_ptr + 48);
+                        const __m512 s3 = packed.loadScales512(sc_ptr + 48);
                         fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), s3, d0, Policy);
                         fp13 = accumulateSingleScaleBlockAVX512(fp13, _mm512_sub_epi32(i13, ub1), s3, d1, Policy);
                     }
@@ -2137,24 +2063,25 @@ namespace llaminar2::cpu::native_quantised
                         const uint8_t *const unit = base + (chunk_origin + static_cast<size_t>(kb)) * block_stride;
                         __m512i i00 = _mm512_setzero_si512(), i01 = _mm512_setzero_si512();
                         __m512i i02 = _mm512_setzero_si512(), i03 = _mm512_setzero_si512();
+                        const __m512i sign_bit = _mm512_set1_epi8(-128);
                         for (int g = 0; g < 8; ++g)
                         {
                             int32_t w0;
                             std::memcpy(&w0, a0.qs + g * 4, 4);
                             const __m512i a0_bc = _mm512_set1_epi32(w0);
                             const uint8_t *const gp = unit + static_cast<size_t>(g) * 256u;
-                            i00 = _mm512_dpbusd_epi32(i00, _mm512_load_si512(gp + 0), a0_bc);
-                            i01 = _mm512_dpbusd_epi32(i01, _mm512_load_si512(gp + 64), a0_bc);
-                            i02 = _mm512_dpbusd_epi32(i02, _mm512_load_si512(gp + 128), a0_bc);
-                            i03 = _mm512_dpbusd_epi32(i03, _mm512_load_si512(gp + 192), a0_bc);
+                            i00 = _mm512_dpbusd_epi32(i00, _mm512_xor_si512(_mm512_load_si512(gp + 0), sign_bit), a0_bc);
+                            i01 = _mm512_dpbusd_epi32(i01, _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit), a0_bc);
+                            i02 = _mm512_dpbusd_epi32(i02, _mm512_xor_si512(_mm512_load_si512(gp + 128), sign_bit), a0_bc);
+                            i03 = _mm512_dpbusd_epi32(i03, _mm512_xor_si512(_mm512_load_si512(gp + 192), sign_bit), a0_bc);
                         }
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
-                        fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), loadScales512(packed, sc_ptr + 0), d0, Policy);
-                        fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), loadScales512(packed, sc_ptr + 16), d0, Policy);
-                        fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), loadScales512(packed, sc_ptr + 32), d0, Policy);
-                        fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), loadScales512(packed, sc_ptr + 48), d0, Policy);
+                        fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), packed.loadScales512(sc_ptr + 0), d0, Policy);
+                        fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), packed.loadScales512(sc_ptr + 16), d0, Policy);
+                        fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), packed.loadScales512(sc_ptr + 32), d0, Policy);
+                        fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), packed.loadScales512(sc_ptr + 48), d0, Policy);
                     }
                     _mm512_store_ps(tile[rr] + 0, fp00); _mm512_store_ps(tile[rr] + 16, fp01);
                     _mm512_store_ps(tile[rr] + 32, fp02); _mm512_store_ps(tile[rr] + 48, fp03);
@@ -2203,6 +2130,7 @@ namespace llaminar2::cpu::native_quantised
                     __m512i i4_0 = _mm512_setzero_si512(), i4_1 = _mm512_setzero_si512();
                     __m512i i5_0 = _mm512_setzero_si512(), i5_1 = _mm512_setzero_si512();
 
+                    const __m512i sign_bit = _mm512_set1_epi8(-128);
                     for (int g = 0; g < 8; ++g)
                     {
                         int32_t w0, w1, w2, w3, w4, w5;
@@ -2213,11 +2141,11 @@ namespace llaminar2::cpu::native_quantised
                         const __m512i a2_bc = _mm512_set1_epi32(w2), a3_bc = _mm512_set1_epi32(w3);
                         const __m512i a4_bc = _mm512_set1_epi32(w4), a5_bc = _mm512_set1_epi32(w5);
                         const uint8_t *const gp = unit + static_cast<size_t>(g) * 256u + static_cast<size_t>(zbase) * 64u;
-                        const __m512i b0 = _mm512_load_si512(gp);
+                        const __m512i b0 = _mm512_xor_si512(_mm512_load_si512(gp), sign_bit);
                         i0_0 = _mm512_dpbusd_epi32(i0_0, b0, a0_bc); i1_0 = _mm512_dpbusd_epi32(i1_0, b0, a1_bc);
                         i2_0 = _mm512_dpbusd_epi32(i2_0, b0, a2_bc); i3_0 = _mm512_dpbusd_epi32(i3_0, b0, a3_bc);
                         i4_0 = _mm512_dpbusd_epi32(i4_0, b0, a4_bc); i5_0 = _mm512_dpbusd_epi32(i5_0, b0, a5_bc);
-                        const __m512i b1 = _mm512_load_si512(gp + 64);
+                        const __m512i b1 = _mm512_xor_si512(_mm512_load_si512(gp + 64), sign_bit);
                         i0_1 = _mm512_dpbusd_epi32(i0_1, b1, a0_bc); i1_1 = _mm512_dpbusd_epi32(i1_1, b1, a1_bc);
                         i2_1 = _mm512_dpbusd_epi32(i2_1, b1, a2_bc); i3_1 = _mm512_dpbusd_epi32(i3_1, b1, a3_bc);
                         i4_1 = _mm512_dpbusd_epi32(i4_1, b1, a4_bc); i5_1 = _mm512_dpbusd_epi32(i5_1, b1, a5_bc);
@@ -2229,8 +2157,8 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
                     const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
-                    const __m512 sc0 = loadScales512(packed, sc_ptr);
-                    const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
+                    const __m512 sc0 = packed.loadScales512(sc_ptr);
+                    const __m512 sc1 = packed.loadScales512(sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                     const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d), d3 = nativeQuantisedFP16ScaleToFP32(a3.d);
                     const float d4 = nativeQuantisedFP16ScaleToFP32(a4.d), d5 = nativeQuantisedFP16ScaleToFP32(a5.d);

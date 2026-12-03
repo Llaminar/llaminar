@@ -4,14 +4,11 @@
  *
  * The ordered pair additionally exercises independent low/high integer sums
  * with opposing signed extrema before the unchanged FP contribution/fold.
- * Expanded five-bit pairs at QFN Gate/Up geometry must use the admitted
- * output-tile route and retain the same ordered K32 publication as serial.
  * Canonical source factories and the public serial kernel own grouped-row
- * oracles. Identity-nibble and expanded-five-bit M1 additionally use an
- * independent scalar witness for the original biased integer dot. Prepared
- * inputs authenticate unsigned decoded ranges and the original stored
- * compensation on AVX2 and AVX512. Native grouped execution
- * borrows owned and workspace banks across
+ * oracles. Actual identity-nibble M1 additionally uses an independent scalar
+ * original biased-integer witness, since its public serial entry also changes. Identity-nibble inputs also authenticate unsigned decoded ranges and
+ * the original stored compensation on AVX2 and AVX512. Native grouped execution
+ * borrows the sealed owned bank (a deferred workspace bank is rejected) across
  * changing live rows, purposes and dirty-tail reuse. These are numerical and
  * lifecycle fixtures, not recorded model route replay or performance evidence.
  */
@@ -62,15 +59,10 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedCoefficientDomainContract)
         const auto decoder=nibbleDecodeKind(source.metadata->codebook_id);
         const bool linear=decoder==NibbleDecodeKind::Q4_0_LINEAR ||
                           decoder==NibbleDecodeKind::Q4_1_IDENTITY;
-        if(linear)EXPECT_EQ(encoding,CPUNativeQuantisedEncoding::UnsignedNibble);
+        if(linear)EXPECT_EQ(encoding, source.metadata->is_superblock
+            ? CPUNativeQuantisedEncoding::Q4KSuperblockCoded : CPUNativeQuantisedEncoding::NibbleLUT);
         if(encoding==CPUNativeQuantisedEncoding::NibbleLUTSourceScale)
             EXPECT_EQ(decoder,NibbleDecodeKind::LUT);
-        CPUNativeQuantisedPackedWeights metadata;
-        metadata.encoding=encoding;
-        // Rotated operands keep their original expanded producer; they cannot
-        // enter a nibble-body specialization merely because source codebook0/5.
-        metadata.encoding=preparedEncodingForSource(*source.metadata,true);
-        EXPECT_FALSE(metadata.usesNibbleLUT());
     }
 #endif
 #if defined(__AVX2__)
@@ -108,50 +100,22 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedCoefficientDomainContract)
 #endif
     }
 #endif
-    CPUNativeQuantisedPackedWeights packed;
-    packed.encoding = CPUNativeQuantisedEncoding::ExpandedInt8;
-    packed.is_asymmetric = true;
-    packed.codebook_id = native_quantised_formats::Q5_1.codebook_id;
-    for (bool superblock : {false, true})
-    {
-        packed.is_superblock = superblock;
-        EXPECT_EQ(packed.coefficientDomain(),
-                  CPUNativeQuantisedCoefficientDomain::UnsignedFiveBit);
-    }
-    packed.is_asymmetric = false;
-    EXPECT_EQ(packed.coefficientDomain(), CPUNativeQuantisedCoefficientDomain::SignedInt8);
-    packed.is_asymmetric = true;
-    for (uint8_t codebook : {uint8_t(0), uint8_t(5), uint8_t(6), uint8_t(11),
-                             uint8_t(17), uint8_t(19)})
-    {
-        packed.codebook_id = codebook;
-        EXPECT_EQ(packed.coefficientDomain(), CPUNativeQuantisedCoefficientDomain::SignedInt8);
-    }
-    packed.codebook_id = native_quantised_formats::Q5_1.codebook_id;
-    for (auto encoding : {CPUNativeQuantisedEncoding::NibbleLUT,
-                           CPUNativeQuantisedEncoding::NibbleLUTSourceScale,
-                           CPUNativeQuantisedEncoding::CompactMultiScale,
-                           CPUNativeQuantisedEncoding::Q6KNativeDualScale})
-    {
-        packed.encoding = encoding;
-        EXPECT_EQ(packed.coefficientDomain(), CPUNativeQuantisedCoefficientDomain::SignedInt8);
-    }
 }
 
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
 /**
- * @brief Independent original biased-integer witness for one unsigned row.
- * @param packed Original Q4_1/Q4_K or Q5_1/Q5_K prepared bank.
+ * @brief Independent original biased-integer witness for one actual identity row.
+ * @param packed Original Q4_1/Q4_K prepared bank, without modifying its layout.
  * @param activation One original signed-Q8 row, including raw scale words.
  * @param output Destination for exactly packed.N columns.
  * @param workers Actual original invocation worker count owning serial K cuts.
  *
- * Scalar byte indexing reproduces the OLD unsigned(A+128) dot and stored
- * compensation, never the new swapped-operand VNNI body. Only the unchanged
+ * Scalar byte indexing reproduces the OLD unsigned(A+128) dot and recomputed
+ * weight sum, never the new swapped-operand VNNI body. Only the unchanged
  * FP contribution helpers and fixed partial reducer are shared with production;
  * this makes a changed public M1 kernel unable to certify its own integer dots.
  */
-void originalBiasedUnsignedM1(
+void originalBiasedIdentityM1(
     const cpu::native_quantised::CPUNativeQuantisedPackedWeights& packed,
     const Q8_1Block* activation,float* output,int workers)
 {
@@ -162,9 +126,6 @@ void originalBiasedUnsignedM1(
     // production predicate may interpret this arithmetic-schedule field.
     const int tiles=nativeQuantisedUsesKPartitions(config.k_tiles)?config.k_tiles:1;
     const int blocks_per_tile=(packed.blocks_per_row+tiles-1)/tiles;
-    const bool expanded = packed.coefficientDomain() == CPUNativeQuantisedCoefficientDomain::UnsignedFiveBit;
-    const bool five_bit = packed.usesCompactFiveBit();
-    const int groups = expanded ? 8 : 4;
     std::vector<float> partials(size_t(tiles)*64);
     for(int chunk=0;chunk<(packed.N+63)/64;++chunk) {
         for(int tile=0;tile<tiles;++tile) {
@@ -175,45 +136,30 @@ void originalBiasedUnsignedM1(
                 const auto& input=activation[kb];
                 alignas(64) int32_t dots[64];
                 for(int column=0;column<64;++column) {
-                    int dot=0;
-                    int weight_sum=0;
-                    const int z = column / 16, lane = column % 16;
-                    for(int group=0;group<groups;++group) {
+                    int dot=0, weight_sum=0;
+                    for(int group=0;group<4;++group) {
                         const auto* bytes=reinterpret_cast<const uint8_t*>(
-                            packed.interleavedB(chunk,kb,group,z));
-                        uint64_t hi_lo = 0, hi_hi = 0;
-                        if (five_bit) {
-                            std::memcpy(&hi_lo, packed.fiveBitHighBitplane(chunk, kb, group, z), 8);
-                            std::memcpy(&hi_hi, packed.fiveBitHighBitplane(chunk, kb, group + 4, z), 8);
-                        }
-                        for(int k=0;k<4;++k) {
-                            const uint8_t raw=bytes[lane*4+k];
-                            if (expanded) {
-                                dot+=(int(input.qs[group*4+k])+128)*raw;
-                                weight_sum += raw;
-                            } else if (five_bit) {
-                                const int w_lo = (raw & 15) | (int((hi_lo >> (lane * 4 + k)) & 1u) << 4);
-                                const int w_hi = (raw >> 4) | (int((hi_hi >> (lane * 4 + k)) & 1u) << 4);
-                                dot+=(int(input.qs[group*4+k])+128)*w_lo;
-                                dot+=(int(input.qs[group*4+16+k])+128)*w_hi;
-                                weight_sum += w_lo + w_hi;
-                            } else {
-                                const int w_lo = raw & 15, w_hi = raw >> 4;
-                                dot+=(int(input.qs[group*4+k])+128)*w_lo;
-                                dot+=(int(input.qs[group*4+16+k])+128)*w_hi;
-                                weight_sum += w_lo + w_hi;
-                            }
+                            packed.interleavedB(chunk,kb,group,column/16));
+                        for(int lane=0;lane<4;++lane) {
+                            const uint8_t raw=bytes[(column%16)*4+lane];
+                            weight_sum += (raw & 15) + (raw >> 4);
+                            dot+=(int(input.qs[group*4+lane])+128)*(raw&15);
+                            dot+=(int(input.qs[group*4+16+lane])+128)*(raw>>4);
                         }
                     }
-                    const int comp = packed.usesInlineCompensation() ? int(packed.chunkComp(chunk,kb)[column]) : weight_sum;
-                    dots[column]=dot-128*comp;
+                    dots[column]=dot-128*weight_sum;
+                }
+                alignas(64) float scales[64], minima[64];
+                for (int column = 0; column < 64; ++column)
+                {
+                    scales[column] = packed.blockScale(chunk, kb, column);
+                    minima[column] = packed.blockMin(chunk, kb, column);
                 }
                 for(int segment=0;segment<4;++segment)
                     accum[segment]=accumulateCorrectedSingleScaleBlockAVX512(
                         accum[segment],_mm512_load_si512(dots+segment*16),
-                        loadScales512(packed, packed.chunkScales(chunk,kb)+segment*16),
-                        input.sum_qs,_mm512_cvtph_ps(_mm256_load_si256(
-                            reinterpret_cast<const __m256i*>(packed.chunkMins(chunk,kb)+segment*16))),
+                        _mm512_load_ps(scales+segment*16), input.sum_qs,
+                        _mm512_load_ps(minima+segment*16),
                         nativeQuantisedFP16ScaleToFP32(input.d),packed.numerical_policy);
             }
             for(int segment=0;segment<4;++segment)
@@ -249,7 +195,6 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
         if (source_five_bit)
         {
             geometries.push_back({65, 768});
-            geometries.push_back({320, 2560});
             if (format.source_is_superblock)
                 geometries.push_back({65, 256});
             else
@@ -282,55 +227,18 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                 const auto &packed = kernel.packedWeights();
                 ASSERT_EQ(packed.N, geometry.n);
                 ASSERT_EQ(packed.K, geometry.k);
-                if (source_five_bit)
-                {
-                    ASSERT_TRUE(packed.usesCompactFiveBit());
-                    ASSERT_TRUE(packed.is_asymmetric);
-                    ASSERT_FALSE(packed.usesInlineCompensation());
-                }
-                if (source_identity_nibble)
-                {
-                    ASSERT_TRUE(packed.usesNibbleLUT());
-                    ASSERT_TRUE(packed.usesUnsignedNibble());
-                    ASSERT_TRUE(packed.is_asymmetric);
-                    ASSERT_FALSE(packed.usesInlineCompensation());
-                    ASSERT_EQ(packed.encoding, CPUNativeQuantisedEncoding::UnsignedNibble);
-                    // Validate actual prepared low/high unsigned nibbles without inline comp.
-                    for (int chunk = 0; chunk < (geometry.n + 63) / 64; ++chunk)
-                        for (int kb = 0; kb < packed.blocks_per_row; ++kb)
-                            for (int column = 0; column < std::min(64, geometry.n - chunk * 64); ++column)
-                            {
-                                const int z = column / 16, lane = column % 16;
-                                for (int group = 0; group < 4; ++group)
-                                {
-                                    const auto *raw = reinterpret_cast<const uint8_t *>(
-                                        packed.interleavedB(chunk, kb, group, z));
-                                    for (int value = 0; value < 4; ++value)
-                                    {
-                                        const auto bits = raw[lane * 4 + value];
-                                        const int low = bits & 15, high = bits >> 4;
-                                        ASSERT_GE(low, 0); ASSERT_LE(low, 15);
-                                        ASSERT_GE(high, 0); ASSERT_LE(high, 15);
-                                    }
-                                }
-                            }
-                }
                 const auto workspace = packed.native_interleaved;
                 const int stride = geometry.n + 7;
                 const size_t extent = size_t(max_rows) * stride + 17;
                 std::vector<Q8_1Block> input(size_t(max_rows) * packed.blocks_per_row);
                 std::array<std::vector<float>, 2> output, expected;
-#if defined(__aarch64__)
-                // ARM kernels borrow only the resident publication; a deferred
-                // workspace pointer carries no bounded lease and is rejected.
+                // Kernels borrow only the sealed resident publication; a deferred
+                // workspace pointer carries no bounded lease and is rejected on every ISA.
                 {
                     UnsignedDotBankScope binding(packed, workspace.data());
                     EXPECT_THROW((void)packed.readView(), std::logic_error);
                 }
                 constexpr int bank_count = 1;
-#else
-                constexpr int bank_count = 2;
-#endif
                 for (int bank = 0; bank < bank_count; ++bank)
                 {
                     SCOPED_TRACE(bank);
@@ -371,8 +279,31 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                                 // The optional paired publication uses the same
                                 // unsigned dots, then the ORIGINAL final row add.
                                 // These widths have one block per fixed partition.
+                                // Only the Q5 single-scale program (Q5_1) has a
+                                // paired publication; file-density Q5_K is a
+                                // compact multi-scale unit and must be rejected
+                                // before any write (it previously published row 1
+                                // into the inert destination and row 0 alone).
+                                if (packed.usesCompactMultiScale())
+                                {
+                                    alignas(64) float paired[64], inert[64];
+                                    std::fill_n(paired, 64, guard);
+                                    std::fill_n(inert, 64, guard);
+                                    EXPECT_THROW(gemm_2row_non_nibble_chunk<true>(packed,
+                                        input.data(), input.data() + packed.blocks_per_row,
+                                        paired, inert, 0, 0, packed.blocks_per_row, false), std::invalid_argument);
+                                    EXPECT_THROW(gemm_2row_non_nibble_chunk_avx2<true>(packed,
+                                        input.data(), input.data() + packed.blocks_per_row,
+                                        paired, inert, 0, 0, packed.blocks_per_row, false), std::invalid_argument);
+                                    EXPECT_TRUE(std::all_of(paired, paired + 64,
+                                        [](float value) { return value == guard; }));
+                                    EXPECT_TRUE(std::all_of(inert, inert + 64,
+                                        [](float value) { return value == guard; }));
+                                }
+                                else
                                 for (int chunk : {0, (geometry.n - 1) / 64})
                                 {
+                                    ASSERT_EQ(packed.encoding, CPUNativeQuantisedEncoding::Q5NativeSingleScale);
                                     alignas(64) float paired[64], inert[64];
                                     std::fill_n(paired, 64, guard);
                                     std::fill_n(inert, 64, guard);
@@ -420,16 +351,6 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                                 EXPECT_EQ(plan.projections[0].effective_verifier_schedule, VerifierRowsPolicy::Pairwise);
                                 EXPECT_EQ(plan.projections[0].verifier_resolution.physical_row_tile, 2);
                             }
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                            if (source_five_bit && geometry.k == 2560 && rows > 1 &&
-                                policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
-                                activeISALevel() >= ISALevel::AVX512)
-                            {
-                                ASSERT_EQ(plan.partial_route, NativeQuantisedFusedPartialRoute::OutputTileLocal);
-                                EXPECT_EQ(plan.projections[0].k_blocks_per_tile, 5);
-                                EXPECT_EQ(plan.projections[0].verifier_resolution.physical_row_tile, 2);
-                            }
-#endif
 #endif
                             NativeQuantisedTestPartialStorage partials(plan.sharedPartialFloats());
                             ASSERT_TRUE(gemm_native_quantised_fused_verifier_rows_preq(
@@ -460,8 +381,7 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                                                           extent * sizeof(float)), 0) << "Auto member=" << member;
                             }
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                            if ((source_identity_nibble || source_five_bit) && rows == 1 &&
-                                activeISALevel() >= ISALevel::AVX512)
+                            if(source_identity_nibble && rows==1 && activeISALevel()>=ISALevel::AVX512)
                             {
                                 // Actual public decode and fused one-row members
                                 // must match the independent original integer
@@ -479,7 +399,7 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                                         (scale_bits&0x7c00u)==0x7c00u && (scale_bits&0x03ffu)
                                             ? uint16_t(scale_bits^0x002au):uint16_t(scale_bits^0x8000u);
                                     std::vector<float> original(extent,guard),actual(extent,guard);
-                                    originalBiasedUnsignedM1(packed,input.data(),original.data(),workers);
+                                    originalBiasedIdentityM1(packed,input.data(),original.data(),workers);
                                     gemv_native_quantised_preq(packed,input.data(),actual.data(),serial_partials.span());
                                     EXPECT_EQ(std::memcmp(actual.data(),original.data(),extent*sizeof(float)),0)
                                         << "public M1 versus original biased integer witness";
@@ -492,7 +412,7 @@ TEST(CPUNativeQuantisedFusedCompletion, UnsignedWeightDotAllFormatByteLifecycle)
                                             descriptors[member].purpose=purpose;
                                         }
                                         const auto one=planNativeQuantisedFusedRows(descriptors,max_rows,workers,ISAPath::AUTO);
-                                        if (source_identity_nibble && policy == CPUProjectionNumericalPolicy::GPUAlignedExpert) {
+                                        if(policy==CPUProjectionNumericalPolicy::GPUAlignedExpert) {
                                             ASSERT_EQ(one.partial_route,NativeQuantisedFusedPartialRoute::OutputTileLocal);
                                             ASSERT_TRUE(nativeQuantisedUsesKPartitions(one.projections[0].k_tiles));
                                         }
@@ -624,9 +544,14 @@ TEST(CPUNativeQuantisedFusedCompletion, OrderedNibbleSplitDotBoundaryLifecycle)
         const auto workspace = packed.native_interleaved;
         std::vector<Q8_1Block> input(size_t(max_rows) * packed.blocks_per_row);
         const size_t extent = size_t(max_rows) * stride + 17;
-        for (int bank = 0; bank < 2; ++bank)
         {
-            UnsignedDotBankScope binding(packed, bank ? workspace.data() : nullptr);
+            // A deferred workspace bank is unadmitted on every ISA.
+            UnsignedDotBankScope binding(packed, workspace.data());
+            EXPECT_THROW((void)packed.readView(), std::logic_error);
+        }
+        for (int bank = 0; bank < 1; ++bank)
+        {
+            UnsignedDotBankScope binding(packed, nullptr);
             for (int workers : {1, 3, 7})
             {
                 FusedCompletionScope runtime(workers, std::nullopt);
@@ -699,7 +624,7 @@ TEST(CPUNativeQuantisedFusedCompletion, OrderedNibbleSplitDotBoundaryLifecycle)
             }
         }
     }
-    EXPECT_EQ(nibble_sources, 9); // Canonical Q4_0/Q4_1/Q4_K/IQ4_NL/IQ4_XS + IQ3_S/IQ3_XXS/IQ2_XXS/IQ1_S factories.
+    EXPECT_EQ(nibble_sources, 7); // Q4_0/Q4_1/Q4_K/IQ4_NL/IQ4_XS + MXFP4 (25) + Q2_0 (26).
 }
 #endif // !defined(__aarch64__)
 

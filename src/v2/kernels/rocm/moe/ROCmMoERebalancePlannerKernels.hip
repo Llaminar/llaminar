@@ -1227,6 +1227,9 @@ namespace
             DeviceMoELayerRuntimeView &runtime = runtime_layers[layer];
             if (leader)
             {
+                rebalance_family_planned_occupancy(shared_active_transfer_slot_counts,
+                    gathered_histograms, config, layer, window_index, layer_window_start,
+                    layer_window_count, start_offset, plan_entries, plan_count);
                 shared_layer_invalid =
                     (runtime.active_bank > 1u ||
                      runtime.expert_count != config.num_experts ||
@@ -1241,6 +1244,8 @@ namespace
             __syncthreads();
             if (shared_layer_invalid != 0u)
                 continue;
+            const uint32_t family_active_capacity = rebalance_layer_slot_range(
+                config, layer, config.transfer_slot_directory_capacity).active_capacity;
 
             uint32_t layer_command_count_before = 0u;
             if (leader && defer_runtime_apply && plan_count)
@@ -1510,6 +1515,13 @@ namespace
                             continue;
 
                         const bool ownership_transfer = !hot_replica_cache;
+                        if (!ownership_transfer && config.transfer_slot_layer_ranges &&
+                            shared_active_transfer_slot_counts[transfer.destination_participant] >= family_active_capacity)
+                        {
+                            if (status)
+                                ++status->capacity_limited_candidates;
+                            continue;
+                        }
                         if (ownership_transfer &&
                             (shared_expert_owners[transfer.expert] !=
                                  static_cast<int32_t>(
@@ -1522,7 +1534,7 @@ namespace
                                      transfer.source_participant,
                                      transfer.destination_participant,
                                      config.participant_count,
-                                     config.active_transfer_slot_capacity)))
+                                     family_active_capacity)))
                         {
                             if (status)
                                 ++status->capacity_limited_candidates;
@@ -1647,6 +1659,8 @@ namespace
                                 break;
                             }
                         }
+                        else if (config.transfer_slot_layer_ranges)
+                            ++shared_active_transfer_slot_counts[transfer.destination_participant];
                         ++accepted_transfers;
                     }
                 }
@@ -1801,7 +1815,7 @@ namespace
                             config.dynamic_min_improvement_per_mille,
                             shared_expert_transfer_backed_participant_mask,
                             shared_active_transfer_slot_counts,
-                            config.active_transfer_slot_capacity);
+                            family_active_capacity);
                     if (!swap_choice.valid)
                     {
                         ++dynamic_ownership_swap_rejections;
@@ -2354,6 +2368,7 @@ namespace
                                 uint32_t destination_slot = kDeviceMoEInvalidSlot;
                                 uint32_t payload_slot = kDeviceMoEInvalidSlot;
                                 if (destination_choice.destination_participant < kDeviceMoEMaxParticipants &&
+                                    (!config.transfer_slot_layer_ranges || shared_active_transfer_slot_counts[destination_choice.destination_participant] < family_active_capacity) &&
                                     shared_destination_transfer_slot_counts[
                                         destination_choice.destination_participant] < payload_slot_capacity &&
                                     source_participant >= 0 &&
@@ -2391,6 +2406,8 @@ namespace
                                 {
                                     ++shared_destination_transfer_slot_counts[
                                         destination_choice.destination_participant];
+                                    if (config.transfer_slot_layer_ranges)
+                                        ++shared_active_transfer_slot_counts[destination_choice.destination_participant];
                                     ++shared_source_payload_slot_counts[
                                         static_cast<uint32_t>(source_participant)];
                                     shared_post_policy_resident_mask[best_expert] =
@@ -2520,6 +2537,7 @@ namespace
                             uint32_t destination_slot = kDeviceMoEInvalidSlot;
                             uint32_t payload_slot = kDeviceMoEInvalidSlot;
                             if (config.participant_id < kDeviceMoEMaxParticipants &&
+                                (!config.transfer_slot_layer_ranges || shared_active_transfer_slot_counts[config.participant_id] < family_active_capacity) &&
                                 shared_destination_transfer_slot_counts[config.participant_id] < payload_slot_capacity &&
                                 source_participant >= 0 &&
                                 static_cast<uint32_t>(source_participant) < kDeviceMoEMaxParticipants &&
@@ -2553,6 +2571,8 @@ namespace
                                     status))
                             {
                                 ++shared_destination_transfer_slot_counts[config.participant_id];
+                                if (config.transfer_slot_layer_ranges)
+                                    ++shared_active_transfer_slot_counts[config.participant_id];
                                 ++shared_source_payload_slot_counts[
                                     static_cast<uint32_t>(source_participant)];
                                 shared_post_policy_resident_mask[best_expert] =
@@ -3522,6 +3542,9 @@ namespace
             DeviceMoELayerRuntimeView &runtime = runtime_layers[layer];
             if (leader)
             {
+                rebalance_family_planned_occupancy(shared_active_transfer_slot_counts,
+                    gathered_histograms, config, layer, window_index, layer_window_start,
+                    layer_window_count, start_offset, plan_entries, plan_count);
                 shared_layer_invalid =
                     (runtime.active_bank > 1u ||
                      runtime.expert_count != config.num_experts ||
@@ -3534,6 +3557,8 @@ namespace
             __syncthreads();
             if (shared_layer_invalid != 0u)
                 continue;
+            const uint32_t family_active_capacity = rebalance_layer_slot_range(
+                config, layer, config.transfer_slot_directory_capacity).active_capacity;
 
             uint32_t layer_command_count_before = 0u;
             if (leader && plan_count)
@@ -3609,7 +3634,7 @@ namespace
                             config.dynamic_min_improvement_per_mille,
                             shared_expert_transfer_backed_participant_mask,
                             shared_active_transfer_slot_counts,
-                            config.active_transfer_slot_capacity);
+                            family_active_capacity);
                     if (!swap_choice.valid)
                     {
                         ++dynamic_ownership_swap_rejections;
@@ -4091,6 +4116,12 @@ namespace
                 rebalance_actual_layer_for_wave_index(config, selected_wave_state, wave_layer);
             const DeviceMoELayerRuntimeView &runtime = runtime_layers[layer];
             unsigned long long value = 0ULL;
+            if (config.histogram_layout == llaminar2::moe_rebalance_abi::HistogramLayout::TransferFamilyOccupancy && expert == 0u)
+            {
+                auto *words = reinterpret_cast<uint32_t *>(local_histograms);
+                words[2u * uint64_t{total} + wave_layer] =
+                    rebalance_active_transfer_slot_expert_count(runtime_layers, config, layer);
+            }
             if (runtime.active_bank <= 1u &&
                 runtime.expert_count == config.num_experts &&
                 runtime.top_k == config.top_k &&
@@ -4117,9 +4148,9 @@ namespace
                     bank.experts[expert].owner_participant ==
                     static_cast<int32_t>(config.participant_id);
                 const uint32_t active_transfer_slots =
-                    idx == 0u
+                    (config.histogram_layout == llaminar2::moe_rebalance_abi::HistogramLayout::ResidentOnly && idx == 0u)
                         ? rebalance_active_transfer_slot_expert_count(
-                              runtime_layers, config)
+                              runtime_layers, config, layer)
                         : 0u;
                 unsigned long long cumulative_count = 0ULL;
                 for (uint32_t source = 0u;

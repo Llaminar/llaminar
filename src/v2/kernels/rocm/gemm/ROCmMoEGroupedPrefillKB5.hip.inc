@@ -30,7 +30,10 @@ template <NativeQuantisedFormatPrefill FMT, bool NT_LOAD>
 __device__ __forceinline__ MoEPrefillRawWeightBlock<FMT>
 moe_prefill_fetch_raw_weight_block_kb5(
     const DeviceNativeQuantisedMatrixDesc& desc,
-    size_t linear)
+    size_t linear,
+    int b,
+    int n,
+    int N)
 {
 #if defined(__GFX9__)
     if constexpr (NT_LOAD)
@@ -58,6 +61,19 @@ moe_prefill_fetch_raw_weight_block_kb5(
             raw.p4_0 = make_uint4(v0[0], v0[1], v0[2], v0[3]);
             raw.p4_1 = make_uint4(v1[0], v1[1], v1[2], v1[3]);
         }
+        if constexpr (::llaminar2::nativeQuantisedSuperblockCodable(static_cast<uint8_t>(FMT)))
+        {
+            if (desc.metadata_layout != 0u)
+            {
+                const auto words = ::llaminar2::rocm_native_metadata::blockMetadataAs<static_cast<uint8_t>(FMT), true>(
+                    ::llaminar2::native_quantised_scale::metadataPlanes(desc),
+                    linear, static_cast<uint32_t>(b), static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                raw.sc = words.primary;
+                if constexpr (Traits::is_asymmetric)
+                    raw.mn = words.secondary;
+                return raw;
+            }
+        }
         raw.sc = __builtin_nontemporal_load(static_cast<const uint16_t*>(desc.scales) + linear);
         if constexpr (Traits::is_asymmetric)
         {
@@ -66,7 +82,7 @@ moe_prefill_fetch_raw_weight_block_kb5(
         return raw;
     }
 #endif
-    return moe_prefill_fetch_raw_weight_block<FMT>(desc, linear);
+    return moe_prefill_fetch_raw_weight_block<FMT>(desc, linear, b, n, N);
 }
 
 template <NativeQuantisedFormatPrefill FMT, int TM = 8, int TN = 64, bool SINGLE_BUF = false>
@@ -175,7 +191,7 @@ void moe_grouped_gate_up_kb5_prefill_kernel(
     stage5(0, 0);
     int lin = n;
     MoEPrefillRawWeightBlock<FMT> pf_raw{};
-    if (lane_owns) pf_raw = moe_prefill_fetch_raw_weight_block_kb5<FMT, SINGLE_BUF>(desc, static_cast<size_t>(lin));
+    if (lane_owns) pf_raw = moe_prefill_fetch_raw_weight_block_kb5<FMT, SINGLE_BUF>(desc, static_cast<size_t>(lin), 0, n, N);
     moe_prefill_block_barrier<TN>();
     int cur = 0;
 
@@ -194,7 +210,7 @@ void moe_grouped_gate_up_kb5_prefill_kernel(
                 moe_prefill_unpack_raw_weight_block<FMT>(pf_raw, pg, bw);
                 lin += N;
                 if (kb < 4 || part + 1 < u_kp)
-                    pf_raw = moe_prefill_fetch_raw_weight_block_kb5<FMT, SINGLE_BUF>(desc, static_cast<size_t>(lin));
+                    pf_raw = moe_prefill_fetch_raw_weight_block_kb5<FMT, SINGLE_BUF>(desc, static_cast<size_t>(lin), part * 5 + kb + 1, n, N);
                 const int4* a_base = reinterpret_cast<const int4*>(sA[rbuf][kb]);
                 const uint2* m_base = sMeta[rbuf][kb];
                 moe_prefill_static_for<TM>([&](auto ir) __attribute__((always_inline)) {

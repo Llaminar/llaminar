@@ -43,28 +43,6 @@
 namespace llaminar2 {
 
 /**
- * @brief Check whether the existing prepared layout supports GPU→raw reconstruction.
- * @note Q8_K reconstruction retains prepared FP16 scale precision only.
- */
-inline bool isReversibleFormat(RepackFormat format)
-{
-    switch (format) {
-    case RepackFormat::Q4_0:
-    case RepackFormat::IQ4_NL:
-    case RepackFormat::Q4_1:
-    case RepackFormat::Q5_0:
-    case RepackFormat::Q5_1:
-    case RepackFormat::Q8_0:
-    case RepackFormat::Q8_1:
-    case RepackFormat::Q8_K:
-    case RepackFormat::Q2_0:
-        return true;
-    default:
-        return false;
-    }
-}
-
-/**
  * @brief Launch CUDA kernel to reverse-repack GPU separated VNNI → raw GGUF blocks.
  *
  * Supports the reconstruction formats above, including FP16-scale Q8_K. Returns

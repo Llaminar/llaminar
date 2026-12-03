@@ -263,8 +263,15 @@ void proveH(DeviceId device, int m, int k, int experts,
                 basis == RouterQ8Basis::Original ? "original" : "signed_hadamard32", "whole_rows",
                 route == HRoute::AutomaticNative ? 16 : 0,1);
         std::vector<GPUGraphKernelNodeInfo> nodes; ASSERT_TRUE(graph->inspectKernelNodes(nodes));
-        ASSERT_EQ(nodes.size(), basis==RouterQ8Basis::SignedHadamard32 ? 3u : 2u);
-        bool found=false, tensor_core=false;
+        const bool single_token_fused = m == 1 &&
+            route == HRoute::DecodeEquivalent && nodes.size() == 1u &&
+            ((device.is_cuda() &&
+              nodes[0].name.find("router_gate_logits_single_token_q8_fused") != std::string::npos) ||
+             (device.is_rocm() &&
+              nodes[0].name.find("rocm_moe_gate_logits_single_token_q8_fused") != std::string::npos));
+        if (!single_token_fused)
+            ASSERT_EQ(nodes.size(), basis==RouterQ8Basis::SignedHadamard32 ? 3u : 2u);
+        bool found=single_token_fused && basis==RouterQ8Basis::SignedHadamard32, tensor_core=false;
         for(const auto &node:nodes)
         {
             ASSERT_EQ(node.local_memory_bytes_per_thread,0u);

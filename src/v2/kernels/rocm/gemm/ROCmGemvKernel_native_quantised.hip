@@ -705,16 +705,14 @@ template <int TILE_N, int CPT, NativeQuantisedFormat FMT, bool HasWork = false>
 __global__ void gemv_native_quantised_kernel_t(
     const int8_t*    __restrict__ d_A_int8,       // [K] quantized activations (INT8)
     const uint8_t*   __restrict__ d_payload,      // [blocks_per_row × N × payload_bytes] payload
-    const uint16_t*  __restrict__ d_block_scales,  // [blocks_per_row × N] FP16 scale (d)
-    const uint16_t*  __restrict__ d_block_mins,    // [blocks_per_row × N] FP16 min (m), NULL for symmetric
-    const uint32_t*  __restrict__ d_block_emins,   // [blocks_per_row × N] packed {lo,hi} emins (Q2_K only, else nullptr)
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded metadata
     float*           __restrict__ d_C_fp32,        // [N] output (FP32), used when kblocks=1
     float*           __restrict__ d_partial_fp32,  // [KB × N] partials, used when kblocks>1
     const float*     __restrict__ d_scale_A,       // [1] per-row activation scale (CK fallback, used when d_scale_A_blockwise==nullptr)
     const float*     __restrict__ d_scale_A_blockwise, // [blocks_per_row] per-block activation scales
     int N, int K, int kblocks, llaminar2::ProjectionRowWork work)
 {
-    nativeM1ColumnsBody<TILE_N,CPT,FMT,HasWork>(d_A_int8,d_payload,d_block_scales,d_block_mins,d_block_emins,
+    nativeM1ColumnsBody<TILE_N,CPT,FMT,HasWork>(d_A_int8,d_payload,d_meta,
         d_C_fp32,d_partial_fp32,d_scale_A,d_scale_A_blockwise,N,K,kblocks,work,blockIdx.x,blockIdx.y,threadIdx.x);
 }
 
@@ -1105,6 +1103,8 @@ template <int TN,int CPT,bool HasWork>
 void finishNativeM1Producer(float *partials,float *output,int n,int kb,int device,void *stream,
     llaminar2::rocm::NativeM1ReductionTicket *deferred,llaminar2::ProjectionRowWork work)
 {
+    static_assert(std::is_same_v<decltype(gemv_native_quantised_reduce_kernel_t<TN,CPT,HasWork>),
+        llaminar2::rocm::NativeM1ReducerSignature>);
     if(deferred)
     {
         if(hipPeekAtLastError()!=hipSuccess)throw std::runtime_error("M1 deferred producer submission failed");
@@ -1344,14 +1344,18 @@ llaminar2::rocm::NativeQ8SerialKernelResources inspectNativeQ8SerialSymbol(
  */
 template <int TN, int CPT, NativeQuantisedFormat FMT>
 void launchNativeQuantisedSerialGeometry(
-    const int8_t *A, const uint8_t *payload, const uint16_t *scales,
-    const uint16_t *mins, const uint32_t *emins, float *output, float *partials,
+    const int8_t *A, const uint8_t *payload, const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,
+    float *output, float *partials,
     const float *scale_a, const float *block_scales, int N, int K, int kb,
     uint8_t arithmetic_policy, int device, void *stream,
     llaminar2::rocm::NativeQ8SerialGeometry geometry,
     llaminar2::rocm::NativeM1ReductionTicket *deferred=nullptr,
     const llaminar2::rocm::NativeQ8SerialGeometryAdmission *prepared=nullptr)
 {
+    static_assert(std::is_same_v<decltype(gemv_native_quantised_kernel_t<TN,CPT,FMT,false>),
+        llaminar2::rocm::NativeM1ProducerSignature>);
+    static_assert(std::is_same_v<decltype(gemv_native_quantised_kernel_t<TN,CPT,FMT,true>),
+        llaminar2::rocm::NativeM1ProducerSignature>);
     static_assert(CPT == 1 || CPT == 2);
     static_assert(TN % CPT == 0);
     using Loads=llaminar2::rocm::NativeQ8SerialProducerLoads;
@@ -1383,13 +1387,13 @@ void launchNativeQuantisedSerialGeometry(
                 if constexpr(TN==128)
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_k32_contribution_tile_kernel_t<HasWork>),
                         dim3(grid_n,kb,1),dim3(producer_spec.block_threads),0,static_cast<hipStream_t>(stream),
-                        A,payload,scales,output,partials,scale_a,block_scales,N,K,kb,work);
+                        A,payload,meta.primary,output,partials,scale_a,block_scales,N,K,kb,work);
                 else throw std::invalid_argument("native-Q8 K32 contribution tile requires original128 CPT1 reducer geometry");
             }
             else if(loads==Loads::TwoK32Lookahead)
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_two_k32_lookahead_kernel_t<TN,HasWork>),
                     dim3(grid_n,kb,1),block,0,static_cast<hipStream_t>(stream),
-                    A,payload,scales,output,partials,scale_a,block_scales,N,K,kb,work);
+                    A,payload,meta.primary,output,partials,scale_a,block_scales,N,K,kb,work);
             else if(loads==Loads::Original)
             {
                 if(!g_native_q8_serial_scope&&!prepared&&!deferred&&
@@ -1403,17 +1407,17 @@ void launchNativeQuantisedSerialGeometry(
                     const int grid_ctas = std::min(total_tiles, max_resident);
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_persistent_fused_kb_kernel_t<HasWork>),
                         dim3(grid_ctas,1,1),dim3(64*kb,1,1),0,static_cast<hipStream_t>(stream),
-                        A,payload,scales,output,scale_a,block_scales,N,K,kb,work);
+                        A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,work);
                     used_fused_q8_kb = true;
                 }
                 else if(!g_native_q8_serial_scope&&!prepared&&kb==1&&N>=16384)
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_pair_int4_kernel_t<TN,HasWork>),
                         dim3(grid_n,kb,1),dim3(TN*2,1,1),0,static_cast<hipStream_t>(stream),
-                        A,payload,scales,output,partials,scale_a,block_scales,N,K,kb,work);
+                        A,payload,meta.primary,output,partials,scale_a,block_scales,N,K,kb,work);
                 else
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_quantised_kernel_t<TN,CPT,FMT,HasWork>),
                         dim3(grid_n,kb,1),block,0,static_cast<hipStream_t>(stream),
-                        A,payload,scales,mins,emins,output,partials,scale_a,block_scales,N,K,kb,work);
+                        A,payload,meta,output,partials,scale_a,block_scales,N,K,kb,work);
             }
             else throw std::invalid_argument("unknown native-Q8 producer load schedule");
         }
@@ -1422,7 +1426,7 @@ void launchNativeQuantisedSerialGeometry(
             if(loads!=Loads::Original)throw std::invalid_argument("native-Q8 lookahead requires admitted64/128 CPT1 source");
             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_quantised_kernel_t<TN,CPT,FMT,HasWork>),
                 dim3(grid_n,kb,1),block,0,static_cast<hipStream_t>(stream),
-                A,payload,scales,mins,emins,output,partials,scale_a,block_scales,N,K,kb,work);
+                A,payload,meta,output,partials,scale_a,block_scales,N,K,kb,work);
         }
     if (g_native_q8_serial_scope && hipPeekAtLastError() != hipSuccess)
     {
@@ -1499,9 +1503,7 @@ template <int IQ_TN, NativeQuantisedFormat FMT, bool HasWork = false>
 __device__ __forceinline__ void nativeM1IQLDSBody(
     const int8_t*    __restrict__ d_A_int8,
     const uint8_t*   __restrict__ d_payload,
-    const uint16_t*  __restrict__ d_block_scales,
-    const uint16_t*  __restrict__ d_block_mins,
-    const uint32_t*  __restrict__ d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float*           __restrict__ d_C_fp32,
     float*           __restrict__ d_partial_fp32,
     const float*     __restrict__ d_scale_A,
@@ -1572,8 +1574,8 @@ __device__ __forceinline__ void nativeM1IQLDSBody(
             }
 
             iq_decode_accumulate_block<1, FMT, true>(
-                a4, sum_a, d_payload, d_block_scales, d_block_mins,
-                n, N, static_cast<size_t>(b) * static_cast<size_t>(N), &f_acc,
+                a4, sum_a, d_payload, d_meta,
+                n, N, static_cast<size_t>(b) * static_cast<size_t>(N), b, &f_acc,
                 lds32, lds64, scale_ab);
         }
 
@@ -1600,16 +1602,14 @@ template <int IQ_TN, NativeQuantisedFormat FMT, bool HasWork = false>
 __global__ void gemv_iq_lds_kernel_t(
     const int8_t*    __restrict__ d_A_int8,
     const uint8_t*   __restrict__ d_payload,
-    const uint16_t*  __restrict__ d_block_scales,
-    const uint16_t*  __restrict__ d_block_mins,
-    const uint32_t*  __restrict__ d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float*           __restrict__ d_C_fp32,
     float*           __restrict__ d_partial_fp32,
     const float*     __restrict__ d_scale_A,
     const float*     __restrict__ d_scale_A_blockwise,
     int N, int K, int kblocks, llaminar2::ProjectionRowWork work)
 {
-    nativeM1IQLDSBody<IQ_TN,FMT,HasWork>(d_A_int8,d_payload,d_block_scales,d_block_mins,d_block_emins,
+    nativeM1IQLDSBody<IQ_TN,FMT,HasWork>(d_A_int8,d_payload,d_meta,
         d_C_fp32,d_partial_fp32,d_scale_A,d_scale_A_blockwise,N,K,kblocks,work,blockIdx.x,blockIdx.y);
 }
 
@@ -1725,15 +1725,12 @@ static bool nativeM1UsesIQLDS(std::uint8_t execution,int n,int k)
  * @brief Execute serial NativeQuantised GEMV with an explicit arithmetic policy.
  *
  * The execution codebook owns physical decoding; the arithmetic policy
- * codebook owns generated occupancy and split-K reduction order. These IDs
- * differ after compact CPU weights are promoted into expanded codebook 23.
+ * codebook owns generated occupancy and split-K reduction order.
  */
 static bool nativeM1WithReduction(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,  // __half* (FP16 scale d)
-    const void* d_block_mins,    // __half* (FP16 min m), NULL for symmetric formats
-    const void* d_block_emins,   // uint32_t* packed {lo,hi} emins (Q2_K only, else nullptr)
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
     float* d_C_fp32,
     const float* d_scale_A,
     float* d_partial_fp32,       // [KB_MAX × N] partial buffer (nullable when KB=1)
@@ -1745,8 +1742,9 @@ static bool nativeM1WithReduction(
     llaminar2::rocm::NativeM1ReductionTicket *deferred,
     const llaminar2::rocm::NativeQ8SerialGeometryAdmission *prepared=nullptr)
 {
-    if(reinterpret_cast<std::uintptr_t>(stream)<=2 || device_id<0 || N<=0 || K<=0 || !d_A_int8 || !d_payload || !d_block_scales || !d_C_fp32)
-        throw std::invalid_argument("Native M1 submission requires exact non-null operands, device and stream");
+    if(reinterpret_cast<std::uintptr_t>(stream)<=2 || device_id<0 || N<=0 || K<=0 || !d_A_int8 || !d_payload || !d_C_fp32 ||
+       !::llaminar2::rocm_native_metadata::metadataPlanesAdmitted(codebook_id, d_meta))
+        throw std::invalid_argument("Native M1 submission requires exact non-null operands, admitted metadata, device and stream");
     if(prepared&&(g_native_q8_serial_scope||codebook_id!=NATIVE_QUANTISED_Q8_0||
         arithmetic_policy_codebook_id!=19||!d_scale_A_blockwise||g_native_quantised_serial_partition_n!=0||
         prepared->deviceOrdinal()!=device_id||prepared->geometry()!=llaminar2::rocm::NativeQ8SerialGeometry::TN128CPT1||
@@ -1780,9 +1778,6 @@ static bool nativeM1WithReduction(
         llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
 
     const int blocks_per_row = K / 32;
-    const uint16_t* d_scales_u16 = static_cast<const uint16_t*>(d_block_scales);
-    const uint16_t* d_mins_u16   = static_cast<const uint16_t*>(d_block_mins);
-    const uint32_t* d_emins_u32  = static_cast<const uint32_t*>(d_block_emins);
 
     const auto& rocm_env = llaminar2::debugEnv().rocm;
     const int api_kb_override =
@@ -1966,7 +1961,7 @@ static bool nativeM1WithReduction(
             do { llaminar2::dispatchProjectionWorkMode(1,[&]<bool HasWork>() { \
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_iq_lds_kernel_t<IQ_TN,FMT_TAG,HasWork>), \
                     dim3(grid_n,kb),block,0,static_cast<hipStream_t>(stream), \
-                    d_A_int8,d_payload,d_scales_u16,d_mins_u16,d_emins_u32, \
+                    d_A_int8,d_payload,d_meta, \
                     d_C_fp32,d_partial_fp32,d_scale_A,d_scale_A_blockwise,N,K,kb,llaminar2::projectionWorkForLaunch(1)); \
                 finishNativeM1Producer<IQ_TN,1,HasWork>(d_partial_fp32,d_C_fp32,N,kb,device_id,stream,deferred,llaminar2::projectionWorkForLaunch(1)); \
             }); } while(false)
@@ -2005,14 +2000,8 @@ static bool nativeM1WithReduction(
 
         constexpr int DEFAULT_TARGET_WAVES_PER_CU = 24;
 
-        // Both expanded INT8 representations have the same payload traffic
-        // and direct decode.  Codebook 23 adds only the already-vectorized
-        // asymmetric correction, so it intentionally inherits codebook 19's
-        // trained launch policy until its own certification corpus is added.
         constexpr int Q8_0_TARGET_WAVES_PER_CU = 4;
-        const bool uses_expanded_int8 =
-            codebook_id == static_cast<uint8_t>(NATIVE_QUANTISED_Q8_0) ||
-            codebook_id == static_cast<uint8_t>(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
+        const bool uses_expanded_int8 = codebook_id == NATIVE_QUANTISED_Q8_0;
         const int default_waves = uses_expanded_int8
                                       ? Q8_0_TARGET_WAVES_PER_CU
                                       : DEFAULT_TARGET_WAVES_PER_CU;
@@ -2060,7 +2049,7 @@ static bool nativeM1WithReduction(
          */
         #define LAUNCH_NATIVE_QUANTISED(FMT_TAG) \
             launchNativeQuantisedSerialGeometry<TN, CPT, FMT_TAG>( \
-                d_A_int8, d_payload, d_scales_u16, d_mins_u16, d_emins_u32, \
+                d_A_int8, d_payload, d_meta, \
                 d_C_fp32, d_partial_fp32, d_scale_A, d_scale_A_blockwise, N, K, kb, \
                 arithmetic_policy_codebook_id, device_id, stream, serial_geometry,deferred,prepared)
 
@@ -2069,6 +2058,7 @@ static bool nativeM1WithReduction(
         case NATIVE_QUANTISED_Q4_0:     LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q4_0);     break;
         case NATIVE_QUANTISED_IQ4_NL:   LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_IQ4_NL);   break;
         case NATIVE_QUANTISED_IQ4_XS_SOURCE:   LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_IQ4_XS_SOURCE);   break;
+        case NATIVE_QUANTISED_MXFP4:    LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_MXFP4);    break;
         case NATIVE_QUANTISED_Q4_1:     LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q4_1);     break;
         case NATIVE_QUANTISED_Q5_0:     LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q5_0);     break;
         case NATIVE_QUANTISED_Q5_1:     LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q5_1);     break;
@@ -2088,7 +2078,7 @@ static bool nativeM1WithReduction(
             using G = llaminar2::rocm::NativeQ8SerialGeometry;
 #define LAUNCH_NATIVE_Q8_GEOMETRY(TILE, COLUMNS) \
             launchNativeQuantisedSerialGeometry<TILE, COLUMNS, NATIVE_QUANTISED_Q8_0>( \
-                d_A_int8, d_payload, d_scales_u16, d_mins_u16, d_emins_u32, \
+                d_A_int8, d_payload, d_meta, \
                 d_C_fp32, d_partial_fp32, d_scale_A, d_scale_A_blockwise, N, K, kb, \
                 arithmetic_policy_codebook_id, device_id, stream, serial_geometry,deferred,prepared)
             switch (serial_geometry)
@@ -2103,9 +2093,6 @@ static bool nativeM1WithReduction(
 #undef LAUNCH_NATIVE_Q8_GEOMETRY
             break;
         }
-        case NATIVE_QUANTISED_EXPANDED_INT8_MIN:
-            LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_EXPANDED_INT8_MIN);
-            break;
         case NATIVE_QUANTISED_Q2_0:
             LAUNCH_NATIVE_QUANTISED(NATIVE_QUANTISED_Q2_0);
             break;
@@ -2144,11 +2131,11 @@ static bool nativeM1WithReduction(
 
 /** @brief Preserve the public immediate-reduction ABI through the shared original dispatcher. */
 bool rocmGemv_native_quantised_fp32_with_policy(const int8_t *A,const uint8_t *payload,
-    const void *scales,const void *mins,const void *emins,float *output,const float *scale_a,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes meta,float *output,const float *scale_a,
     float *partials,int n,int k,uint8_t execution,uint8_t policy,int device,void *stream,
     const float *block_scales)
 {
-    return nativeM1WithReduction(A,payload,scales,mins,emins,output,scale_a,partials,
+    return nativeM1WithReduction(A,payload,meta,output,scale_a,partials,
         n,k,execution,policy,device,stream,block_scales,nullptr);
 }
 
@@ -2156,9 +2143,7 @@ bool rocmGemv_native_quantised_fp32_with_policy(const int8_t *A,const uint8_t *p
 bool rocmGemv_native_quantised_fp32(
     const int8_t* d_A_int8,
     const uint8_t* d_payload,
-    const void* d_block_scales,
-    const void* d_block_mins,
-    const void* d_block_emins,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
     float* d_C_fp32,
     const float* d_scale_A,
     float* d_partial_fp32,
@@ -2170,9 +2155,7 @@ bool rocmGemv_native_quantised_fp32(
     return rocmGemv_native_quantised_fp32_with_policy(
         d_A_int8,
         d_payload,
-        d_block_scales,
-        d_block_mins,
-        d_block_emins,
+        d_meta,
         d_C_fp32,
         d_scale_A,
         d_partial_fp32,
@@ -2259,11 +2242,11 @@ extern "C" bool rocmNativeEmbeddingIQTableView(
 namespace llaminar2::rocm
 {
 bool enqueueNativeM1Producer(NativeM1ReductionTicket &ticket,const std::int8_t *A,
-    const std::uint8_t *payload,const void *scales,const void *mins,const void *emins,
+    const std::uint8_t *payload,const rocm_native_metadata::MetadataPlanes meta,
     float *output,const float *scale_a,float *partials,int n,int k,std::uint8_t execution,
     std::uint8_t policy,int device,void *stream,const float *block_scales)
 {
-    return nativeM1WithReduction(A,payload,scales,mins,emins,output,scale_a,partials,
+    return nativeM1WithReduction(A,payload,meta,output,scale_a,partials,
         n,k,execution,policy,device,stream,block_scales,&ticket);
 }
 
@@ -2283,7 +2266,9 @@ bool enqueueNativeM1HCDownProjection(const std::int8_t *A,const std::uint8_t *pa
     debugEnv().rocm.native_quantised_gemv_kb>0||debugEnv().rocm.native_quantised_gemv_target_waves>0)
     throw std::invalid_argument("HC down epilogue requires original native19 M1 reducer policy and sealed complete banks");
  NativeM1ReductionTicket ticket;
- if(!nativeM1WithReduction(A,payload,scales,mins,emins,output,scale_a,partials,
+ // Native Q8 (execution 19, enforced above) has no superblock-coded representation.
+ const auto meta=rocm_native_metadata::perBlockMetadataPlanes(scales,mins,emins);
+ if(!nativeM1WithReduction(A,payload,meta,output,scale_a,partials,
     n,k,execution,policy,device,stream,block_scales,&ticket,prepared))
     throw std::runtime_error("Original HC down producer enqueue failed");
  const auto& shape=ticket.producerShape();

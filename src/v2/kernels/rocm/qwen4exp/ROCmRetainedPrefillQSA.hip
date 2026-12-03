@@ -10,6 +10,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
@@ -2897,7 +2898,7 @@ namespace
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 3)
 #else
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 1 : 2)
 #endif
     void rocmRetainedPrefillQSAPreKernel(PrefillQSAPreInvocation inv)
     {
@@ -3219,7 +3220,7 @@ namespace
 #if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : (ShortChunk ? 4 : 3))
 #else
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 1 : 2)
 #endif
     void rocmRetainedPrefillQSAPostKernel(PrefillQSAPostInvocation inv)
     {
@@ -3305,7 +3306,10 @@ namespace
             op.quantised.n != n || op.quantised.k != k)
             return false;
         const int cb = op.quantised.codebook_id;
-        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 || cb == 23 || cb == 24 || cb == 25;
+        return cb == 0 || (cb >= 4 && cb <= 17) || cb == 19 ||
+               cb == kNativeQuantisedIQ4XSSourceScaleCodebook ||
+               cb == kNativeQuantisedMXFP4Codebook ||
+               cb == kNativeQuantisedQ2_0Codebook;
     }
 
     bool isSupportedFlex(const MatrixOperand &op, int n, int k, bool allow_absent) noexcept
@@ -3423,9 +3427,8 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        int cus = 0;
-        st = hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device);
-        if (st == hipSuccess && active > 0 && cus > 0)
+        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        if (active > 0 && cus > 0)
         {
             admission.invocation = bound;
             admission.function = fn;
@@ -3433,7 +3436,7 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
             admission.grid = static_cast<unsigned>(active * cus);
             admission.general_codebooks = !q8_fast;
         }
-        else if (st == hipSuccess) st = hipErrorInvalidConfiguration;
+        else st = hipErrorInvalidConfiguration;
     }
     if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
     return st;
@@ -3499,9 +3502,8 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        int cus = 0;
-        st = hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device);
-        if (st == hipSuccess && active > 0 && cus > 0)
+        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        if (active > 0 && cus > 0)
         {
             admission.invocation = bound;
             admission.function = fn;
@@ -3509,7 +3511,7 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
             admission.grid = static_cast<unsigned>(active * cus);
             admission.general_codebooks = !q8_fast;
         }
-        else if (st == hipSuccess) st = hipErrorInvalidConfiguration;
+        else st = hipErrorInvalidConfiguration;
     }
     if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
     return st;

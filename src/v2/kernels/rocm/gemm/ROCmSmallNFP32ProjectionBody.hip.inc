@@ -13,16 +13,16 @@ namespace llaminar2::rocm::floating_projection_native {
  */
 __device__ __forceinline__ float reduce(float value,float* scratch,unsigned lane,bool member) {
         if(member) scratch[lane] = value;
-#if defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
         __syncthreads();
-#endif
+        for (unsigned stride = 128; stride >= 64; stride >>= 1)
+        {
+            if (member && lane < stride) scratch[lane] += scratch[lane + stride];
+            __syncthreads();
+        }
+#if defined(__GFX9__)
         if (member && lane < 64)
         {
-            const float left = scratch[lane] + scratch[lane + 128];
-            const float right = scratch[lane + 64] + scratch[lane + 192];
-            value = left + right;
+            value = scratch[lane];
 #pragma unroll
             for (unsigned stride = 32; stride; stride >>= 1)
             {
@@ -30,6 +30,20 @@ __device__ __forceinline__ float reduce(float value,float* scratch,unsigned lane
                 if (lane < stride) value += partner;
             }
         }
+#else
+        if (member && lane < 32) scratch[lane] += scratch[lane + 32];
+        __syncthreads();
+        if (member && lane < 32)
+        {
+            value = scratch[lane];
+#pragma unroll
+            for (unsigned stride = 16; stride; stride >>= 1)
+            {
+                const float partner = __shfl_down(value, stride, 32);
+                if (lane < stride) value += partner;
+            }
+        }
+#endif
         return member ? value : 0.0f;
 
 }

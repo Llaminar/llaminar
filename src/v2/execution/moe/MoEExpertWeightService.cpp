@@ -9,6 +9,8 @@
  * never migrate, replace, or discard already filled execution storage.
  * Registry-only consumers drop references on departure without releasing shared
  * weights or mutating the canonical registry and prepared-store ownership.
+ * Initial GPU pool plans retain the source operand's coded metadata declaration
+ * so physical allocation and expert admission describe the same native planes.
  */
 
 #include "MoEExpertWeightService.h"
@@ -24,6 +26,8 @@
 #include "../../kernels/cpu/gemm/CPUPackedWeights.h"
 #include "../../kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../../loaders/MmapRegion.h"
+#include "../../loaders/BoundedGPUExpertSource.h"
+#include "MoEExpertGPUWeightPlan.h"
 #include "../../loaders/ExpertGemmRegistry.h"
 #include "../../loaders/GPUVramPreflight.h"
 #include "../../loaders/gpu_pipeline/LoadOrchestrator.h"
@@ -329,6 +333,8 @@ namespace llaminar2
             {
             case TensorType::IQ4_NL:
                 return bytes_for(IQ4_NLBlock::BLOCK_SIZE, sizeof(IQ4_NLBlock));
+            case TensorType::MXFP4:
+                return bytes_for(MXFP4Block::BLOCK_SIZE, sizeof(MXFP4Block));
             case TensorType::IQ4_XS:
                 return bytes_for(IQ4_XSBlock::BLOCK_SIZE, sizeof(IQ4_XSBlock));
             case TensorType::Q8_0:
@@ -545,7 +551,10 @@ namespace llaminar2
                     slot.d_native_quantised_emins,
                     codebook_id, blocks_per_row,
                     lifetime_owner,
-                    source_identity);
+                    source_identity,
+                    NativeQuantisedReusableDeviceAllocationFormat{},
+                    // The pool slot's producer chose its metadata representation.
+                    slot.metadata_layout);
             }
 #endif
             return nullptr;
@@ -2039,6 +2048,7 @@ namespace llaminar2
                     format.payload_bytes,
                     canonicalDeviceVnniFormat(format).is_asymmetric,
                     format.has_emins,
+                    nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(format)),
                     source_bytes);
                 transfer_sources.push_back(std::move(*source));
                 max_raw_bytes = std::max(max_raw_bytes, source_bytes);
@@ -2158,7 +2168,10 @@ namespace llaminar2
                         slot->d_native_quantised_emins,
                         canonicalDeviceVnniCodebookId(format), blocks_per_row,
                         orchestrator,
-                        sourceIdentityFor(format));
+                        sourceIdentityFor(format),
+                        NativeQuantisedReusableDeviceAllocationFormat{},
+                        // The pool slot's producer chose its metadata representation.
+                        slot->metadata_layout);
                 }
 #endif
 
@@ -2380,8 +2393,6 @@ namespace llaminar2
                 }
 #endif
 
-                const int N = static_cast<int>(view->rows());
-                const int K = static_cast<int>(view->cols());
                 const size_t raw_bytes = quantizedViewRawBytes(*view);
                 if (raw_bytes == 0)
                 {
@@ -2393,9 +2404,8 @@ namespace llaminar2
                 // Unique name per expert per group
                 const std::string slot_name = std::string(grp.label) + "_e" + std::to_string(e);
 
-                orchestrator->planWeight(gpu_ordinal, slot_name, N, K,
-                                         vnni->payload_bytes, canonicalDeviceVnniFormat(*vnni).is_asymmetric,
-                                         vnni->has_emins, raw_bytes);
+                planMoEExpertGPUWeight(*orchestrator, ctx.device_id, slot_name, *view,
+                                       raw_bytes, GPUPreparedWeightPoolLayout::SourceNative);
                 max_raw_bytes = std::max(max_raw_bytes, raw_bytes);
                 ++total_planned;
             }
@@ -2519,7 +2529,10 @@ namespace llaminar2
                         slot->d_native_quantised_emins,
                         canonicalDeviceVnniCodebookId(*vnni), blocks_per_row,
                         orchestrator,
-                        sourceIdentityFor(*vnni)); // lifetime: keeps VRAM pool alive
+                        sourceIdentityFor(*vnni), // lifetime: keeps VRAM pool alive
+                        NativeQuantisedReusableDeviceAllocationFormat{},
+                        // The pool slot's producer chose its metadata representation.
+                        slot->metadata_layout);
                 }
 #endif
 
@@ -3594,6 +3607,7 @@ namespace llaminar2
                 spec.is_asymmetric = is_asymmetric != 0;
                 spec.has_emins = has_emins != 0;
                 spec.codebook_id = src_desc.codebook_id;
+                spec.scale_plane = nativeQuantisedScalePlaneWidth(src_desc.codebook_id);
                 specs.push_back(std::move(spec));
             }
             return specs;
@@ -4446,6 +4460,7 @@ namespace llaminar2
                 spec.is_asymmetric = canonicalDeviceVnniFormat(*vnni).is_asymmetric;
                 spec.has_emins = vnni->has_emins;
                 spec.codebook_id = vnni->codebook_id;
+                spec.scale_plane = nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(*vnni));
                 specs.push_back(std::move(spec));
             }
             return specs;
@@ -4530,7 +4545,10 @@ namespace llaminar2
                     slot.d_native_quantised_emins,
                     canonicalDeviceVnniCodebookId(vnni), blocks_per_row,
                     lifetime_owner,
-                    sourceIdentityFor(vnni));
+                    sourceIdentityFor(vnni),
+                    NativeQuantisedReusableDeviceAllocationFormat{},
+                    // The pool slot's producer chose its metadata representation.
+                    slot.metadata_layout);
             }
 #endif
             return nullptr;
@@ -4765,6 +4783,7 @@ namespace llaminar2
                         vnni->payload_bytes,
                         canonicalDeviceVnniFormat(*vnni).is_asymmetric,
                         vnni->has_emins,
+                        nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(*vnni)),
                         /*raw_gguf_bytes=*/0);
                 }
 

@@ -78,6 +78,7 @@ namespace
         {
         case 0:
         case 4:
+        case llaminar2::kNativeQuantisedMXFP4Codebook:
             payload_bytes = 16u;
             return true;
         case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
@@ -131,10 +132,6 @@ namespace
         case 19:
         case 20:
             payload_bytes = 32u;
-            return true;
-        case llaminar2::kNativeQuantisedExpandedInt8MinCodebook:
-            payload_bytes = 32u;
-            is_asymmetric = 1u;
             return true;
         case llaminar2::kNativeQuantisedQ2_0Codebook:
             payload_bytes = 8u;
@@ -202,6 +199,13 @@ namespace
             return false;
         }
 
+        if (src.metadata_layout || dst.metadata_layout)
+            return src.metadata_layout && dst.metadata_layout && src.codebook_id == dst.codebook_id &&
+                llaminar2::nativeQuantisedLayoutValid(src.codebook_id, src.metadata_layout) &&
+                llaminar2::nativeQuantisedLayoutValid(dst.codebook_id, dst.metadata_layout) &&
+                llaminar2::nativeQuantisedLayoutPhase(src.metadata_layout) == llaminar2::nativeQuantisedLayoutPhase(dst.metadata_layout) &&
+                src.payload && dst.payload && src.scales && dst.scales && src.mins && dst.mins && !src.emins && !dst.emins;
+
         uint8_t src_payload_bytes = 0u;
         uint8_t src_is_asymmetric = 0u;
         uint8_t src_has_emins = 0u;
@@ -234,12 +238,16 @@ namespace
         dst.source_codebook_id = src.source_codebook_id;
         dst.source_is_superblock = src.source_is_superblock;
         dst.source_identity_present = src.source_identity_present;
+        // Keep the destination allocation's code bit offset.
     }
 
     __device__ __forceinline__ bool rebalance_matrix_copy_ready(
         const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntryView &entry)
     {
+        if (desc.metadata_layout)
+            return rebalance_matrix_desc_ready(desc) && llaminar2::nativeQuantisedLayoutValid(desc.codebook_id, desc.metadata_layout) &&
+                desc.mins && !desc.emins;
         (void)entry;
         uint8_t payload_bytes = 0u;
         uint8_t is_asymmetric = 0u;
@@ -993,14 +1001,15 @@ namespace
             return false;
         }
 
+        const auto range = rebalance_layer_slot_range(config, plan.layer, local_transfer_slot_count);
         uint32_t selected_slot = kDeviceMoEInvalidSlot;
 
         /*
          * Reusing the current slot for the same logical expert preserves the
          * runtime pointer identity and is preferable to consuming a new slot.
          */
-        for (uint32_t slot = 0u;
-             slot < local_transfer_slot_count;
+        for (uint32_t slot = range.first;
+             slot < range.end;
              ++slot)
         {
             const auto &entry = local_transfer_slots[slot];
@@ -1028,9 +1037,9 @@ namespace
          * Otherwise consume only storage whose previous publication is already
          * retired.
          */
-        for (uint32_t slot = 0u;
+        for (uint32_t slot = range.first;
              selected_slot == kDeviceMoEInvalidSlot &&
-             slot < local_transfer_slot_count;
+             slot < range.end;
              ++slot)
         {
             const auto &entry = local_transfer_slots[slot];
@@ -1062,9 +1071,9 @@ namespace
          * collective payload. The generation ticket below then authenticates that
          * no other transaction changed the slot before incoming unpack.
          */
-        for (uint32_t slot = 0u;
+        for (uint32_t slot = range.first;
              selected_slot == kDeviceMoEInvalidSlot &&
-             slot < local_transfer_slot_count;
+             slot < range.end;
              ++slot)
         {
             const auto &entry = local_transfer_slots[slot];
@@ -1095,9 +1104,9 @@ namespace
          * only after a complete runtime scan proves that no owner, active
          * assignment, or duplicate descriptor protects the allocation.
          */
-        for (uint32_t slot = 0u;
+        for (uint32_t slot = range.first;
              selected_slot == kDeviceMoEInvalidSlot &&
-             slot < local_transfer_slot_count;
+             slot < range.end;
              ++slot)
         {
             const auto &entry = local_transfer_slots[slot];
@@ -1193,9 +1202,10 @@ namespace
             target_runtime.reserved_u64[2] > 0xffffffffULL
                 ? 0xffffffffu
                 : static_cast<uint32_t>(target_runtime.reserved_u64[2]);
+        const auto range = rebalance_layer_slot_range(config, plan.layer, local_transfer_slot_count);
         uint32_t selected_slot = kDeviceMoEInvalidSlot;
-        for (uint32_t slot_index = 0u;
-             slot_index < local_transfer_slot_count;
+        for (uint32_t slot_index = range.first;
+             slot_index < range.end;
              ++slot_index)
         {
             const auto &prior = local_transfer_slots[slot_index];
@@ -1371,6 +1381,47 @@ namespace
             dst_bytes[i] = src_bytes[i];
     }
 
+    /** @return Byte extents used on the wire, excluding code-plane allocation padding. */
+    __device__ __forceinline__ llaminar2::NativeQuantisedMetadataPlaneBytes rebalance_wire_planes(
+        const DeviceNativeQuantisedMatrixDesc &desc, bool asymmetric, bool emins)
+    {
+        namespace sb = llaminar2::native_quantised_superblock;
+        const auto blocks = rebalance_block_count(desc);
+        if (!desc.metadata_layout)
+            return llaminar2::NativeQuantisedMetadataPlaneBytes::of(blocks, desc.codebook_id, asymmetric, emins);
+        const auto phase = llaminar2::nativeQuantisedLayoutPhase(desc.metadata_layout);
+        return {(blocks * sb::superblockCodePlaneBits(desc.codebook_id) + 7) / 8,
+                sb::planeBytes(desc.codebook_id, desc.n, desc.blocks_per_row, phase).superblock, 0};
+    }
+
+    /** @brief Pack live bits only, normalizing a coalesced matrix's bit offset to zero on the wire. */
+    __device__ void rebalance_pack_coded_plane(const DeviceNativeQuantisedMatrixDesc &src, uint8_t *wire)
+    {
+        namespace sb = llaminar2::native_quantised_superblock;
+        const auto bits = rebalance_block_count(src) * sb::superblockCodePlaneBits(src.codebook_id);
+        const auto shift = llaminar2::nativeQuantisedLayoutCodeBitShift(src.metadata_layout);
+        for (auto bit = uint64_t(threadIdx.x) * 8; bit < bits; bit += uint64_t(blockDim.x) * 8)
+        {
+            const auto width = static_cast<unsigned>(bits - bit < 8 ? bits - bit : 8);
+            wire[bit / 8] = uint8_t(sb::loadPackedBits(static_cast<const uint8_t *>(src.scales), bit + shift, width));
+        }
+    }
+
+    /** @brief Update only this matrix's code bits, preserving neighbors in shared pool words. */
+    __device__ void rebalance_unpack_coded_plane(const uint8_t *wire, const DeviceNativeQuantisedMatrixDesc &dst)
+    {
+        namespace sb = llaminar2::native_quantised_superblock;
+        const auto bits = rebalance_block_count(dst) * sb::superblockCodePlaneBits(dst.codebook_id);
+        const auto address = reinterpret_cast<uintptr_t>(dst.scales);
+        const auto shift = llaminar2::nativeQuantisedLayoutCodeBitShift(dst.metadata_layout) + (address & 3u) * 8;
+        auto *aligned = reinterpret_cast<void *>(address & ~uintptr_t{3});
+        for (auto bit = uint64_t(threadIdx.x) * 8; bit < bits; bit += uint64_t(blockDim.x) * 8)
+        {
+            const auto width = static_cast<unsigned>(bits - bit < 8 ? bits - bit : 8);
+            sb::storePackedBits(aligned, bit + shift, width, wire[bit / 8]);
+        }
+    }
+
     __device__ __forceinline__ unsigned long long rebalance_projection_payload_bytes(
         const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntryView &entry)
@@ -1382,11 +1433,9 @@ namespace
         if (!rebalance_projection_format(desc, payload_bytes_per_block, is_asymmetric, has_emins))
             return 0ULL;
         const unsigned long long blocks = rebalance_block_count(desc);
-        const unsigned long long scales_bytes = blocks * sizeof(uint16_t);
+        const auto planes = rebalance_wire_planes(desc, is_asymmetric != 0, has_emins != 0);
         return blocks * static_cast<unsigned long long>(payload_bytes_per_block) +
-               scales_bytes +
-               (is_asymmetric != 0u ? scales_bytes : 0ULL) +
-               (has_emins != 0u ? blocks * sizeof(uint32_t) : 0ULL);
+               planes.scales + planes.secondary + planes.emins;
     }
 
     __device__ __forceinline__ unsigned long long rebalance_expert_payload_bytes(
@@ -1419,16 +1468,19 @@ namespace
         const unsigned long long blocks = rebalance_block_count(src);
         const unsigned long long payload_bytes =
             blocks * static_cast<unsigned long long>(payload_bytes_per_block);
-        const unsigned long long scales_bytes = blocks * sizeof(uint16_t);
-        const unsigned long long mins_bytes =
-            is_asymmetric != 0u ? scales_bytes : 0ULL;
-        const unsigned long long emins_bytes =
-            has_emins != 0u ? blocks * sizeof(uint32_t) : 0ULL;
+        // Packed transfer layout uses the same plane widths as allocation.
+        const auto planes = rebalance_wire_planes(src, is_asymmetric != 0, has_emins != 0);
+        const unsigned long long scales_bytes = planes.scales;
+        const unsigned long long mins_bytes = planes.secondary;
+        const unsigned long long emins_bytes = planes.emins;
 
         unsigned long long offset = 0ULL;
         rebalance_copy_bytes(src.payload, payload + offset, payload_bytes);
         offset += payload_bytes;
-        rebalance_copy_bytes(src.scales, payload + offset, scales_bytes);
+        if (src.metadata_layout)
+            rebalance_pack_coded_plane(src, payload + offset);
+        else
+            rebalance_copy_bytes(src.scales, payload + offset, scales_bytes);
         offset += scales_bytes;
         if (mins_bytes > 0ULL)
         {
@@ -1457,16 +1509,19 @@ namespace
         const unsigned long long blocks = rebalance_block_count(dst);
         const unsigned long long payload_bytes =
             blocks * static_cast<unsigned long long>(payload_bytes_per_block);
-        const unsigned long long scales_bytes = blocks * sizeof(uint16_t);
-        const unsigned long long mins_bytes =
-            is_asymmetric != 0u ? scales_bytes : 0ULL;
-        const unsigned long long emins_bytes =
-            has_emins != 0u ? blocks * sizeof(uint32_t) : 0ULL;
+        // Packed transfer layout uses the same plane widths as allocation.
+        const auto planes = rebalance_wire_planes(dst, is_asymmetric != 0, has_emins != 0);
+        const unsigned long long scales_bytes = planes.scales;
+        const unsigned long long mins_bytes = planes.secondary;
+        const unsigned long long emins_bytes = planes.emins;
 
         unsigned long long offset = 0ULL;
         rebalance_copy_bytes(payload + offset, dst.payload, payload_bytes);
         offset += payload_bytes;
-        rebalance_copy_bytes(payload + offset, dst.scales, scales_bytes);
+        if (dst.metadata_layout)
+            rebalance_unpack_coded_plane(payload + offset, dst);
+        else
+            rebalance_copy_bytes(payload + offset, dst.scales, scales_bytes);
         offset += scales_bytes;
         if (mins_bytes > 0ULL)
         {

@@ -304,6 +304,8 @@ namespace llaminar2
             return std::make_unique<IQ1_STensor>(shape, raw_data);
         case TensorType::IQ1_M:
             return std::make_unique<IQ1_MTensor>(shape, raw_data);
+        case TensorType::MXFP4:
+            return std::make_unique<MXFP4Tensor>(shape, raw_data);
         case TensorType::Q2_0:
             return std::make_unique<Q2_0Tensor>(shape, raw_data);
         default:
@@ -374,6 +376,8 @@ namespace llaminar2
             return std::make_unique<IQ1_STensor>(shape, std::move(raw_data),original_allocator);
         case TensorType::IQ1_M:
             return std::make_unique<IQ1_MTensor>(shape, std::move(raw_data),original_allocator);
+        case TensorType::MXFP4:
+            return std::make_unique<MXFP4Tensor>(shape, std::move(raw_data), original_allocator);
         case TensorType::Q2_0:
             return std::make_unique<Q2_0Tensor>(shape, std::move(raw_data),original_allocator);
         default:
@@ -454,6 +458,8 @@ namespace llaminar2
             return std::make_unique<IQ1_STensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
         case TensorType::IQ1_M:
             return std::make_unique<IQ1_MTensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
+        case TensorType::MXFP4:
+            return std::make_unique<MXFP4Tensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
         case TensorType::Q2_0:
             return std::make_unique<Q2_0Tensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
         default:

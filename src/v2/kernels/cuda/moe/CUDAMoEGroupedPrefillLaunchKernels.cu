@@ -117,13 +117,9 @@ namespace
             return;
 
         const uint8_t *gate_payload_base = gate_desc.payload;
-        const uint16_t *gate_scale_base = static_cast<const uint16_t *>(gate_desc.scales);
-        const uint16_t *gate_min_base = static_cast<const uint16_t *>(gate_desc.mins);
-        const uint32_t *gate_emin_base = static_cast<const uint32_t *>(gate_desc.emins);
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate_desc);
         const uint8_t *up_payload_base = up_desc.payload;
-        const uint16_t *up_scale_base = static_cast<const uint16_t *>(up_desc.scales);
-        const uint16_t *up_min_base = static_cast<const uint16_t *>(up_desc.mins);
-        const uint32_t *up_emin_base = static_cast<const uint32_t *>(up_desc.emins);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up_desc);
 
         __shared__ __align__(16) int32_t s_a[kTileM * 8];
         __shared__ float s_scale[kTileM];
@@ -173,12 +169,12 @@ namespace
             if (active)
             {
                 accumulate_prefill_dot_block<CodebookId, kTileM>(
-                    gate_groups, gate_scale_base, gate_min_base, gate_emin_base, gate_payload,
-                    linear, s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
+                    gate_groups, gate_meta, gate_payload,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(gate_meta, block_idx, n, N), s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
                     tokens_in_group, gate_acc, gate_desc.codebook_id);
                 accumulate_prefill_dot_block<CodebookId, kTileM>(
-                    up_groups, up_scale_base, up_min_base, up_emin_base, up_payload,
-                    linear, s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
+                    up_groups, up_meta, up_payload,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(up_meta, block_idx, n, N), s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
                     tokens_in_group, up_acc, up_desc.codebook_id);
             }
 
@@ -305,9 +301,7 @@ namespace
             return;
 
         const uint8_t *payload_base = desc.payload;
-        const uint16_t *scale_base = static_cast<const uint16_t *>(desc.scales);
-        const uint16_t *min_base = static_cast<const uint16_t *>(desc.mins);
-        const uint32_t *emin_base = static_cast<const uint32_t *>(desc.emins);
+        const auto desc_meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
 
         // Staged activation tile (see gate_up kernel) to remove redundant L1 loads.
         // 16-byte aligned for vectorized 2× int4 (128-bit) per-token reads.
@@ -344,8 +338,8 @@ namespace
                     linear * llaminar2::cuda_native_quantised::payload_bytes_for_codebook<CodebookId>();
                 llaminar2::cuda_native_quantised::decode_groups_vec<CodebookId>(payload, packed_groups);
                 accumulate_prefill_dot_block<CodebookId, kTileM>(
-                    packed_groups, scale_base, min_base, emin_base, payload,
-                    linear, s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
+                    packed_groups, desc_meta, payload,
+                    ::llaminar2::native_quantised_scale::blockMajorAddress(desc_meta, block_idx, n, N), s_a, /*a4_stride_i32=*/8, s_scale, /*scale_a_stride=*/1,
                     tokens_in_group, acc, desc.codebook_id);
             }
 
@@ -1511,6 +1505,7 @@ extern "C"
                 QUERY_GROUPED_PREFILL_CODEBOOK(0);
                 QUERY_GROUPED_PREFILL_CODEBOOK(4);
                 QUERY_GROUPED_PREFILL_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+                QUERY_GROUPED_PREFILL_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
                 QUERY_GROUPED_PREFILL_CODEBOOK(5);
                 QUERY_GROUPED_PREFILL_CODEBOOK(6);
                 QUERY_GROUPED_PREFILL_CODEBOOK(7);
@@ -1525,8 +1520,6 @@ extern "C"
                 QUERY_GROUPED_PREFILL_CODEBOOK(16);
                 QUERY_GROUPED_PREFILL_CODEBOOK(17);
                 QUERY_GROUPED_PREFILL_CODEBOOK(19);
-                QUERY_GROUPED_PREFILL_CODEBOOK(
-                    llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
                 QUERY_GROUPED_PREFILL_CODEBOOK(
                     llaminar2::kNativeQuantisedQ2_0Codebook);
             case kMixedCodebookSentinel:
@@ -1997,6 +1990,7 @@ extern "C"
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(0);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(4);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+                    LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(llaminar2::kNativeQuantisedMXFP4Codebook);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(5);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(6);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(7);
@@ -2011,8 +2005,6 @@ extern "C"
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(16);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(17);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(19);
-                    LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(
-                        llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
                     LAUNCH_GROUPED_GATEUP_ORDERED_KPART_IF_PRESENT(
                         llaminar2::kNativeQuantisedQ2_0Codebook);
                     if (!launched_gateup)
@@ -2108,6 +2100,7 @@ extern "C"
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(0);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(4);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+                LAUNCH_GROUPED_GATEUP_IF_PRESENT(llaminar2::kNativeQuantisedMXFP4Codebook);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(5);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(6);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(7);
@@ -2122,8 +2115,6 @@ extern "C"
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(16);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(17);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(19);
-                LAUNCH_GROUPED_GATEUP_IF_PRESENT(
-                    llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
                 LAUNCH_GROUPED_GATEUP_IF_PRESENT(
                     llaminar2::kNativeQuantisedQ2_0Codebook);
                 if (!launched_gateup)
@@ -2349,6 +2340,7 @@ extern "C"
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(0);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(4);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+                    LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(llaminar2::kNativeQuantisedMXFP4Codebook);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(5);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(6);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(7);
@@ -2363,8 +2355,6 @@ extern "C"
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(16);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(17);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(19);
-                    LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(
-                        llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
                     LAUNCH_GROUPED_DOWN_ORDERED_KPART_IF_PRESENT(
                         llaminar2::kNativeQuantisedQ2_0Codebook);
                 }
@@ -2450,6 +2440,7 @@ extern "C"
             LAUNCH_GROUPED_DOWN_IF_PRESENT(0);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(4);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+            LAUNCH_GROUPED_DOWN_IF_PRESENT(llaminar2::kNativeQuantisedMXFP4Codebook);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(5);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(6);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(7);
@@ -2464,8 +2455,6 @@ extern "C"
             LAUNCH_GROUPED_DOWN_IF_PRESENT(16);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(17);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(19);
-            LAUNCH_GROUPED_DOWN_IF_PRESENT(
-                llaminar2::kNativeQuantisedExpandedInt8MinCodebook);
             LAUNCH_GROUPED_DOWN_IF_PRESENT(
                 llaminar2::kNativeQuantisedQ2_0Codebook);
             if (!launched_down)

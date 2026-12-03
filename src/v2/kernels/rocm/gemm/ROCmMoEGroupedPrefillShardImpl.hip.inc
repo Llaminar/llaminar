@@ -76,6 +76,7 @@
 #include "../../../utils/DebugEnv.h"
 #include "../../common/NativeQuantisedGroupedDecodePolicy.h"
 #include "../../common/DeviceNativeQuantisedMatrixDesc.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
 #include "../../common/DeviceOrderedRouteFold.h"
 #include "ROCmMoEGroupedPrefillKernels.h"
 #include "ROCmMoEPrefillArithmetic.h"
@@ -90,6 +91,7 @@
 #include <string>
 #include "../ops/ROCmSwiGLUDecodeEquivalentMath.h"
 #include "ROCmNativeQuantisedDecodeEquivalentMath.h"
+#include "ROCmNativeQuantisedNibbleLUT.h"
 #include "ROCmMoEGroupedPrefillDispatchGenerated.inc"
 #include "ROCmMoEProductionPrefillPolicy.h"
 #include "ROCmMoEGroupedPrefillRoutePolicy.h"
@@ -280,6 +282,7 @@ enum NativeQuantisedFormatPrefill : uint8_t {
     NATIVE_QUANTISED_PF_Q4_0    = 0,
     NATIVE_QUANTISED_PF_IQ4_XS_SOURCE = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook,
     NATIVE_QUANTISED_PF_IQ4_NL  = 4,
+    NATIVE_QUANTISED_PF_MXFP4   = llaminar2::kNativeQuantisedMXFP4Codebook,
     NATIVE_QUANTISED_PF_Q4_1    = 5,
     NATIVE_QUANTISED_PF_Q5_0    = 6,
     NATIVE_QUANTISED_PF_Q5_1    = 7,
@@ -294,8 +297,6 @@ enum NativeQuantisedFormatPrefill : uint8_t {
     NATIVE_QUANTISED_PF_IQ1_S   = 16,
     NATIVE_QUANTISED_PF_IQ1_M   = 17,
     NATIVE_QUANTISED_PF_Q8_0    = 19,
-    NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN =
-        llaminar2::kNativeQuantisedExpandedInt8MinCodebook,
     NATIVE_QUANTISED_PF_Q2_0    = llaminar2::kNativeQuantisedQ2_0Codebook,
 };
 
@@ -311,7 +312,7 @@ template <NativeQuantisedFormatPrefill FMT>
 struct PrefillNATIVE_QUANTISEDTraits {
     static constexpr bool is_asymmetric =
         FMT == NATIVE_QUANTISED_PF_Q4_1 || FMT == NATIVE_QUANTISED_PF_Q5_1 ||
-        FMT == NATIVE_QUANTISED_PF_IQ1_S || FMT == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_PF_IQ1_S;
     static constexpr bool is_iq3_grid = (FMT == NATIVE_QUANTISED_PF_IQ3_S || FMT == NATIVE_QUANTISED_PF_IQ3_XXS);
     static constexpr bool is_iq2_grid = (FMT == NATIVE_QUANTISED_PF_IQ2_S || FMT == NATIVE_QUANTISED_PF_IQ2_XS || FMT == NATIVE_QUANTISED_PF_IQ2_XXS);
     static constexpr bool is_iq1_grid = (FMT == NATIVE_QUANTISED_PF_IQ1_S || FMT == NATIVE_QUANTISED_PF_IQ1_M);
@@ -330,10 +331,11 @@ struct PrefillNATIVE_QUANTISEDTraits {
     static constexpr bool is_2bit = (FMT == NATIVE_QUANTISED_PF_Q2_K);
     static constexpr bool is_q2_0 = (FMT == NATIVE_QUANTISED_PF_Q2_0);
     static constexpr bool is_8bit =
-        FMT == NATIVE_QUANTISED_PF_Q8_0 || FMT == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN;
+        FMT == NATIVE_QUANTISED_PF_Q8_0;
     static constexpr bool requires_secondary_metadata =
         is_asymmetric || is_dual_scale || FMT == NATIVE_QUANTISED_PF_IQ3_S || FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE;
-    static constexpr bool uses_lut = (FMT == NATIVE_QUANTISED_PF_IQ4_NL || FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE);
+    static constexpr bool uses_lut = (FMT == NATIVE_QUANTISED_PF_IQ4_NL || FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ||
+                                      FMT == NATIVE_QUANTISED_PF_MXFP4);
     static constexpr int payload_bytes =
         is_8bit ? 32 :
         is_iq1_grid ? 6 :
@@ -351,15 +353,17 @@ __device__ __forceinline__ bool prefill_native_quantised_desc_shape_ok(
     int K)
 {
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
+    // Per-block descriptors own their secondary/emin planes; superblock-coded
+    // descriptors own a code plane plus a superblock plane and reconstruct both.
     return desc.payload &&
-           desc.scales &&
            desc.n == N &&
            desc.k == K &&
            desc.blocks_per_row == static_cast<uint32_t>(K / 32) &&
            (desc.codebook_id == static_cast<uint8_t>(FMT) ||
             (FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE && desc.codebook_id == NATIVE_QUANTISED_PF_IQ4_NL)) &&
-           (!(Traits::requires_secondary_metadata && desc.codebook_id != NATIVE_QUANTISED_PF_IQ4_NL) || desc.mins) &&
-           (!Traits::is_dual_scale_asym || desc.emins);
+           ::llaminar2::rocm_native_metadata::descriptorMetadataComplete(desc,
+               Traits::requires_secondary_metadata && desc.codebook_id != NATIVE_QUANTISED_PF_IQ4_NL,
+               Traits::is_dual_scale_asym);
 }
 
 // IQ grid lookup tables (separate copies for this TU — initialized via
@@ -599,7 +603,9 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
         if constexpr (Traits::is_iq3_grid && !Traits::has_qh) {
             // IQ3_XXS: 8-byte qs + 4-byte signs = 12 bytes
             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-            const uint32_t w0 = pw[0], w1 = pw[1], w2 = pw[2];
+            const uint32_t w0 = pw[0], w1 = pw[1];
+            // Coded payloads keep their scale code in the sign parity bits.
+            const uint32_t w2 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[2]);
             uint32_t words[8];
             if constexpr(BATCH_IQ3_XXS)
                 llaminar2::rocm::loadIQ3XXSGridBatch(w0,w1,d_pf_iq3xxs_grid,words);
@@ -636,7 +642,9 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
         else if constexpr (Traits::is_iq2_grid && !Traits::has_qh) {
             // IQ2_XXS: 4-byte qs + 4-byte signs = 8 bytes
             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-            const uint32_t w_qs = pw[0], w_signs = pw[1];
+            const uint32_t w_qs = pw[0];
+            // Coded payloads keep their scale code in the sign parity bits.
+            const uint32_t w_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT)>(pw[1]);
             #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int idx = (w_qs >> (l * 8)) & 0xFF;
@@ -655,8 +663,10 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
         else if constexpr (Traits::is_iq2_grid) {
             // IQ2_S / IQ2_XS: 4-byte qs + 4-byte qh_signs + 1-byte signs3 = 9 bytes
             const uint32_t* pw = reinterpret_cast<const uint32_t*>(payload);
-            const uint32_t w_qs = pw[0], w_qh_signs = pw[1];
-            const uint8_t signs3 = payload[8];
+            const uint32_t w_qs = pw[0];
+            // IQ2_XS coded sign parity restore (qh lane and IQ2_S untouched).
+            const uint32_t w_qh_signs = ::llaminar2::rocm_native_metadata::restoreSignParityWord<static_cast<uint8_t>(FMT), 0xFFFFFF00u>(pw[1]);
+            const uint8_t signs3 = ::llaminar2::rocm_native_metadata::restoreSignParity<static_cast<uint8_t>(FMT)>(payload[8]);
             #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 int idx = (w_qs >> (l * 8)) & 0xFF;
@@ -786,17 +796,20 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
             packed_groups[g + 4] = static_cast<int32_t>(val_hi);
         }
     }
-    else if constexpr (FMT == NATIVE_QUANTISED_PF_IQ4_NL || FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE) {
+    else if constexpr (FMT == NATIVE_QUANTISED_PF_IQ4_NL || FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ||
+                       FMT == NATIVE_QUANTISED_PF_MXFP4) {
         /*
          * IQ4_NL / IQ4_XS verifier prefill must follow the same v_perm decode
          * expression as the M=1 MoE row-decode helper.  The removed pair-LUT
          * produced the intended int8 values, but it gave this translation unit
          * a different expression tree and shifted FP32 verifier rows by ULPs.
          */
-        constexpr uint32_t CB_LO_A = 0xBFAD9881u;
-        constexpr uint32_t CB_LO_B = 0xF6EADDCFu;
-        constexpr uint32_t CB_HI_A = 0x26190D01u;
-        constexpr uint32_t CB_HI_B = 0x71594535u;
+        // Only the packed lookup words differ between IQ4 and MXFP4.
+        constexpr auto lut = llaminar2::rocm::nibble_lut::words<static_cast<int>(FMT)>();
+        constexpr uint32_t CB_LO_A = lut.lo_a;
+        constexpr uint32_t CB_LO_B = lut.lo_b;
+        constexpr uint32_t CB_HI_A = lut.hi_a;
+        constexpr uint32_t CB_HI_B = lut.hi_b;
         constexpr uint32_t MUX_IDENTITY = 0x03020100u;
         constexpr uint32_t MUX_BIT3_MASK = 0x04040404u;
         #pragma unroll
@@ -872,7 +885,7 @@ __device__ __forceinline__ void moe_prefill_decode_groups(
 template <NativeQuantisedFormatPrefill FMT, bool UseExactSum=false>
 __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
     const DeviceNativeQuantisedMatrixDesc& desc,
-    size_t linear,
+    const ::llaminar2::rocm_native_metadata::StagedBlockMetadata& words,
     const uint8_t* __restrict__ payload,
     const int32_t* __restrict__ packed_groups,
     const int32_t* __restrict__ a4,
@@ -880,9 +893,6 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
     float acc, int exactSum=0)
 {
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
-    const uint16_t* scale_base = static_cast<const uint16_t*>(desc.scales);
-    const uint16_t* min_base = static_cast<const uint16_t*>(desc.mins);
-    const uint32_t* emin_base = static_cast<const uint32_t*>(desc.emins);
 
     if constexpr (Traits::is_dual_scale)
     {
@@ -896,7 +906,7 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
             acc_hi = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], acc_hi);
 
         const auto weight_scales = rocm_native_quantised_load_dual_weight_scales<FMT>(
-            scale_base[linear], min_base[linear]);
+            words.primary, words.secondary);
         const float scale_lo = weight_scales.low;
         const float scale_hi = weight_scales.high;
         if constexpr (Traits::is_dual_scale_asym)
@@ -913,7 +923,7 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
                 sum_a_hi = ::llaminar2::rocm_integer_contract::signedDot4(
                     a4[g], ones, sum_a_hi);
 
-            const uint32_t emin_packed = emin_base[linear];
+            const uint32_t emin_packed = words.emin;
             const uint16_t emin_lo_bits =
                 static_cast<uint16_t>(emin_packed);
             const uint16_t emin_hi_bits =
@@ -998,19 +1008,23 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
         for (int g = 0; g < 8; ++g)
             dot = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], packed_groups[g], dot);
 
-        const uint16_t scale_bits = scale_base[linear];
+        // The IQ4 family tag (24) also loads descriptor-4 primaries; both share
+        // the identical 2-byte FP16 plane, so the family load is exact for either.
+        static_assert(::llaminar2::nativeQuantisedScalePlaneBytes(4) ==
+                      ::llaminar2::nativeQuantisedScalePlaneBytes(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook));
+        const uint16_t scale_bits = words.primary;
         // Physical24 also admits an IQ4_NL gate/up partner. Resolve the
         // actual descriptor word meaning independently for each projection.
         float block_d;
         if constexpr (FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE)
             block_d = desc.codebook_id == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE
                 ? rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_PF_IQ4_XS_SOURCE>(
-                      scale_bits, min_base[linear])
+                      scale_bits, words.secondary)
                 : rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_PF_IQ4_NL>(
                       scale_bits, uint16_t{0});
         else
             block_d = rocm_native_quantised_load_single_weight_scale<FMT>(scale_bits,
-                FMT == NATIVE_QUANTISED_PF_IQ3_S ? min_base[linear] : uint16_t{0});
+                FMT == NATIVE_QUANTISED_PF_IQ3_S ? words.secondary : uint16_t{0});
         if constexpr (Traits::is_asymmetric)
         {
             int32_t sum_a = exactSum;
@@ -1022,7 +1036,7 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
                     sum_a = ::llaminar2::rocm_integer_contract::signedDot4(a4[g], ones, sum_a);
             }
 
-            const uint16_t min_bits = min_base[linear];
+            const uint16_t min_bits = words.secondary;
             const float block_m =
                 __half2float(*reinterpret_cast<const __half*>(&min_bits));
             acc = rocm_native_quantised_commit_corrected_single_scale_block(
@@ -1041,6 +1055,22 @@ __device__ __forceinline__ float moe_prefill_accumulate_decoded_block(
     }
 
     return acc;
+}
+
+/**
+ * @brief Address block (@p block, @p column) of a @p pitch-column descriptor and commit it.
+ */
+template <NativeQuantisedFormatPrefill FMT, bool UseExactSum=false>
+__device__ __forceinline__ float moe_prefill_accumulate_decoded_block_at(
+    const DeviceNativeQuantisedMatrixDesc& desc, int block, int column, int pitch,
+    const uint8_t* __restrict__ payload, const int32_t* __restrict__ packed_groups,
+    const int32_t* __restrict__ a4, float scale_ab, float acc, int exactSum=0)
+{
+    const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+        ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(block),
+        static_cast<uint32_t>(column), static_cast<uint32_t>(pitch));
+    return moe_prefill_accumulate_decoded_block<FMT, UseExactSum>(
+        desc, words, payload, packed_groups, a4, scale_ab, acc, exactSum);
 }
 
 /**
@@ -1065,24 +1095,21 @@ template <NativeQuantisedFormatPrefill FMT>
 __device__ __forceinline__ MoEPrefillDecodedBlockWeights<FMT>
 moe_prefill_decode_block_weights(
     const DeviceNativeQuantisedMatrixDesc& desc,
-    size_t linear,
+    const ::llaminar2::rocm_native_metadata::StagedBlockMetadata& words,
     const uint8_t* __restrict__ payload)
 {
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
     MoEPrefillDecodedBlockWeights<FMT> w{};
-    const uint16_t* scale_base = static_cast<const uint16_t*>(desc.scales);
-    const uint16_t* min_base = static_cast<const uint16_t*>(desc.mins);
 
     if constexpr (Traits::is_dual_scale)
     {
         const auto weight_scales = rocm_native_quantised_load_dual_weight_scales<FMT>(
-            scale_base[linear], min_base[linear]);
+            words.primary, words.secondary);
         w.s0 = weight_scales.low;
         w.s1 = weight_scales.high;
         if constexpr (Traits::is_dual_scale_asym)
         {
-            const uint32_t* emin_base = static_cast<const uint32_t*>(desc.emins);
-            const uint32_t emin_packed = emin_base[linear];
+            const uint32_t emin_packed = words.emin;
             const uint16_t emin_lo_bits = static_cast<uint16_t>(emin_packed);
             const uint16_t emin_hi_bits = static_cast<uint16_t>(emin_packed >> 16);
             w.m0 = __half2float(*reinterpret_cast<const __half*>(&emin_lo_bits));
@@ -1096,12 +1123,12 @@ moe_prefill_decode_block_weights(
     }
     else
     {
-        const uint16_t scale_bits = scale_base[linear];
+        const uint16_t scale_bits = words.primary;
         if constexpr (FMT == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE)
         {
             w.s0 = desc.codebook_id == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE
                 ? rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_PF_IQ4_XS_SOURCE>(
-                      scale_bits, min_base[linear])
+                      scale_bits, words.secondary)
                 : rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_PF_IQ4_NL>(
                       scale_bits, uint16_t{0});
         }
@@ -1109,11 +1136,11 @@ moe_prefill_decode_block_weights(
         {
             w.s0 = rocm_native_quantised_load_single_weight_scale<FMT>(
                 scale_bits,
-                FMT == NATIVE_QUANTISED_PF_IQ3_S ? min_base[linear] : uint16_t{0});
+                FMT == NATIVE_QUANTISED_PF_IQ3_S ? words.secondary : uint16_t{0});
         }
         if constexpr (Traits::is_asymmetric)
         {
-            const uint16_t min_bits = min_base[linear];
+            const uint16_t min_bits = words.secondary;
             w.s1 = __half2float(*reinterpret_cast<const __half*>(&min_bits));
         }
     }
@@ -1280,10 +1307,14 @@ __device__ __forceinline__ float moe_prefill_dot_desc_range(
         const uint8_t* payload = payload_base + linear * PB;
         moe_prefill_decode_groups<FMT, USE_STAGED_IQ2_S>(
             payload, packed_groups, staged_iq2s_grid);
+        // One metadata authority for per-block and superblock-coded descriptors.
+        const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+            ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(b),
+            static_cast<uint32_t>(n), static_cast<uint32_t>(N));
 
         const int32_t* a4 = reinterpret_cast<const int32_t*>(slot_A + b * 32);
         acc = moe_prefill_accumulate_decoded_block<FMT>(
-            desc, linear, payload, packed_groups, a4, slot_scales[b], acc);
+            desc, words, payload, packed_groups, a4, slot_scales[b], acc);
     }
 
     return acc;
@@ -1447,12 +1478,11 @@ moe_prefill_prepare_dual_scale_block_terms(
             a4[group], packed_groups[group], terms.high_dot);
     }
 
-    const uint16_t* low_scales =
-        static_cast<const uint16_t*>(desc.scales);
-    const uint16_t* high_scales =
-        static_cast<const uint16_t*>(desc.mins);
+    const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+        ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(block_index),
+        static_cast<uint32_t>(n), static_cast<uint32_t>(N));
     const auto weight_scales = rocm_native_quantised_load_dual_weight_scales<FMT>(
-        low_scales[linear], high_scales[linear]);
+        words.primary, words.secondary);
     terms.low_scale = weight_scales.low;
     terms.high_scale = weight_scales.high;
     terms.activation_scale = slot_scales[block_index];
@@ -2015,7 +2045,10 @@ template <NativeQuantisedFormatPrefill FMT>
 __device__ __forceinline__ MoEPrefillRawWeightBlock<FMT>
 moe_prefill_fetch_raw_weight_block(
     const DeviceNativeQuantisedMatrixDesc& desc,
-    size_t linear)
+    size_t linear,
+    int b,
+    int n,
+    int N)
 {
     using Traits = PrefillNATIVE_QUANTISEDTraits<FMT>;
     MoEPrefillRawWeightBlock<FMT> raw{};
@@ -2040,6 +2073,19 @@ moe_prefill_fetch_raw_weight_block(
         const uint4* p4 = reinterpret_cast<const uint4*>(payload);
         raw.p4_0 = p4[0];
         raw.p4_1 = p4[1];
+    }
+    if constexpr (::llaminar2::nativeQuantisedSuperblockCodable(static_cast<uint8_t>(FMT)))
+    {
+        if (desc.metadata_layout != 0u)
+        {
+            const auto words = ::llaminar2::rocm_native_metadata::blockMetadataAs<static_cast<uint8_t>(FMT), true>(
+                ::llaminar2::native_quantised_scale::metadataPlanes(desc),
+                linear, static_cast<uint32_t>(b), static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+            raw.sc = words.primary;
+            if constexpr (Traits::is_asymmetric)
+                raw.mn = words.secondary;
+            return raw;
+        }
     }
     raw.sc = static_cast<const uint16_t*>(desc.scales)[linear];
     if constexpr (Traits::is_asymmetric)
@@ -2447,7 +2493,7 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
     if constexpr (kPrefetchWeights)
     {
         if (owns_column && u_blocks_per_row > 0)
-            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n), 0, n, N);
     }
 
 #pragma unroll 1
@@ -2477,7 +2523,7 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                         const size_t next_linear =
                             static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
                             static_cast<size_t>(n);
-                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear, b + 1, n, N);
                     }
                     moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
                 }
@@ -2489,7 +2535,10 @@ void moe_grouped_gate_up_batch_invariant_tiled_prefill_kernel(
                         static_cast<size_t>(n);
                     const uint8_t* payload = payload_base + linear * payload_bytes;
                     moe_prefill_decode_groups<FMT>(payload, packed_groups);
-                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                    const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+                        ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(b),
+                        static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, words, payload);
                 }
 #pragma unroll
                 for (int rg = 0; rg < TILE_M; rg += 2)
@@ -3403,7 +3452,7 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
             if constexpr (kPrefetchWeights)
             {
                 if (u_blocks_per_row > 0)
-                    pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+                    pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n), 0, n, N);
             }
 #pragma unroll 1
             for (int b = 0; b < u_blocks_per_row; ++b)
@@ -3418,7 +3467,7 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
                         const size_t next_linear =
                             static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
                             static_cast<size_t>(n);
-                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear, b + 1, n, N);
                     }
                     moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
                 }
@@ -3430,7 +3479,10 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
                         static_cast<size_t>(n);
                     const uint8_t* payload = payload_base + linear * payload_bytes;
                     moe_prefill_decode_groups<FMT>(payload, packed_groups);
-                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                    const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+                        ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(b),
+                        static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, words, payload);
                 }
 #pragma unroll
                 for (int rg = 0; rg < TILE_M; rg += 2)
@@ -3494,7 +3546,7 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
     if constexpr (kPrefetchWeights)
     {
         if (owns_column && u_blocks_per_row > 0)
-            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n));
+            pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, static_cast<size_t>(n), 0, n, N);
     }
 #pragma unroll 1
     for (int partition = 0; partition < u_k_partitions; ++partition)
@@ -3523,7 +3575,7 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
                         const size_t next_linear =
                             static_cast<size_t>(b + 1) * static_cast<size_t>(N) +
                             static_cast<size_t>(n);
-                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear);
+                        pf_raw = moe_prefill_fetch_raw_weight_block<FMT>(desc, next_linear, b + 1, n, N);
                     }
                     moe_prefill_unpack_raw_weight_block<FMT>(cur_raw, packed_groups, block_weights);
                 }
@@ -3535,7 +3587,10 @@ void moe_grouped_down_batch_invariant_tiled_prefill_kernel(
                         static_cast<size_t>(n);
                     const uint8_t* payload = payload_base + linear * payload_bytes;
                     moe_prefill_decode_groups<FMT>(payload, packed_groups);
-                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, linear, payload);
+                    const auto words = ::llaminar2::rocm_native_metadata::blockMetadata<static_cast<uint8_t>(FMT)>(
+                        ::llaminar2::native_quantised_scale::metadataPlanes(desc), static_cast<uint32_t>(b),
+                        static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                    block_weights = moe_prefill_decode_block_weights<FMT>(desc, words, payload);
                 }
 #pragma unroll
                 for (int rg = 0; rg < TILE_M; rg += 2)
@@ -3737,6 +3792,19 @@ void moe_grouped_down_q5_single_stage_coalesced_kernel(
         pf_p4 = make_uint4(pw[0], pw[1], pw[2], pw[3]);
         pfqh = pw[4];
 #endif
+        if constexpr (::llaminar2::nativeQuantisedSuperblockCodable(static_cast<uint8_t>(FMT)))
+        {
+            if (desc.metadata_layout != 0u)
+            {
+                const auto words = ::llaminar2::rocm_native_metadata::blockMetadataAs<static_cast<uint8_t>(FMT), true>(
+                    ::llaminar2::native_quantised_scale::metadataPlanes(desc),
+                    lin, static_cast<uint32_t>(b), static_cast<uint32_t>(n), static_cast<uint32_t>(N));
+                sc_pf = words.primary;
+                if constexpr (Traits::is_asymmetric)
+                    mn_pf = words.secondary;
+                return;
+            }
+        }
         sc_pf = sc_base[lin];
         if constexpr (Traits::is_asymmetric)
             mn_pf = mn_base[lin];
@@ -4162,6 +4230,9 @@ __device__ __forceinline__ float moe_prefill_dot_desc_serial_m1_dispatch(
     case NATIVE_QUANTISED_PF_IQ4_XS_SOURCE:
         return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_IQ4_XS_SOURCE>(
             desc, n, slot_A, slot_scales, N, k_partitions);
+    case NATIVE_QUANTISED_PF_MXFP4:
+        return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_MXFP4>(
+            desc, n, slot_A, slot_scales, N, k_partitions);
     case NATIVE_QUANTISED_PF_Q4_1:
         return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_Q4_1>(
             desc, n, slot_A, slot_scales, N, k_partitions);
@@ -4203,9 +4274,6 @@ __device__ __forceinline__ float moe_prefill_dot_desc_serial_m1_dispatch(
             desc, n, slot_A, slot_scales, N, k_partitions);
     case NATIVE_QUANTISED_PF_Q8_0:
         return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_Q8_0>(
-            desc, n, slot_A, slot_scales, N, k_partitions);
-    case NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN:
-        return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN>(
             desc, n, slot_A, slot_scales, N, k_partitions);
     case NATIVE_QUANTISED_PF_Q2_0:
         return moe_prefill_dot_desc_serial_m1<NATIVE_QUANTISED_PF_Q2_0>(
@@ -4756,13 +4824,9 @@ namespace
         llaminar2::rocm::generated::ROCmMoEGroupedPrefillConfig generated{};
         const uint8_t role_id =
             role == MoEPrefillProjectionRole::GateUp ? 0u : 1u;
-        // Expanded asymmetric INT8 has codebook-19 payload traffic and the
-        // same launch geometry. It deliberately inherits the sealed codebook-
-        // 19 policy until a dedicated synthetic-format corpus is certified;
-        // execution and telemetry retain codebook 23.
         const uint8_t policy_codebook =
-            format == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
-            format == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0) :
+            format == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE || format == NATIVE_QUANTISED_PF_MXFP4
+                ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
             format == NATIVE_QUANTISED_PF_Q2_0 ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q4_0) :
             static_cast<uint8_t>(format);
         if (!llaminar2::rocm::generated::selectROCmMoEGroupedPrefillGenerated(
@@ -4871,8 +4935,8 @@ namespace
             exact{};
         const auto policy_codebook = [](int codebook)
         {
-            return codebook == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
-                   codebook == NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q8_0) :
+            return codebook == NATIVE_QUANTISED_PF_IQ4_XS_SOURCE || codebook == NATIVE_QUANTISED_PF_MXFP4
+                       ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_IQ4_NL) :
                    codebook == NATIVE_QUANTISED_PF_Q2_0 ? static_cast<uint8_t>(NATIVE_QUANTISED_PF_Q4_0) :
                    static_cast<uint8_t>(codebook);
         };
@@ -5133,6 +5197,7 @@ auto selectMoERouteOwnedFormat(uint8_t codebook, Select select)
     case NATIVE_QUANTISED_PF_Q4_0: return select.template operator()<NATIVE_QUANTISED_PF_Q4_0>();
     case NATIVE_QUANTISED_PF_IQ4_NL: return select.template operator()<NATIVE_QUANTISED_PF_IQ4_NL>();
     case NATIVE_QUANTISED_PF_IQ4_XS_SOURCE: return select.template operator()<NATIVE_QUANTISED_PF_IQ4_XS_SOURCE>();
+    case NATIVE_QUANTISED_PF_MXFP4: return select.template operator()<NATIVE_QUANTISED_PF_MXFP4>();
     case NATIVE_QUANTISED_PF_Q4_1: return select.template operator()<NATIVE_QUANTISED_PF_Q4_1>();
     case NATIVE_QUANTISED_PF_Q5_0: return select.template operator()<NATIVE_QUANTISED_PF_Q5_0>();
     case NATIVE_QUANTISED_PF_Q5_1: return select.template operator()<NATIVE_QUANTISED_PF_Q5_1>();
@@ -5147,7 +5212,6 @@ auto selectMoERouteOwnedFormat(uint8_t codebook, Select select)
     case NATIVE_QUANTISED_PF_IQ1_S: return select.template operator()<NATIVE_QUANTISED_PF_IQ1_S>();
     case NATIVE_QUANTISED_PF_IQ1_M: return select.template operator()<NATIVE_QUANTISED_PF_IQ1_M>();
     case NATIVE_QUANTISED_PF_Q8_0: return select.template operator()<NATIVE_QUANTISED_PF_Q8_0>();
-    case NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN: return select.template operator()<NATIVE_QUANTISED_PF_EXPANDED_INT8_MIN>();
     case NATIVE_QUANTISED_PF_Q2_0: return select.template operator()<NATIVE_QUANTISED_PF_Q2_0>();
     default: throw std::invalid_argument("unsupported physical ROCm route-owned native decoder");
     }
@@ -5460,9 +5524,12 @@ llaminar2::rocm::MoERouteOwnedGateUpAdmission
 llaminar2::rocm::admitMoERouteOwnedGateUpGeometry(
     MoERouteOwnedGateUpGeometry geometry, uint8_t codebook, int device)
 {
+    // Physical decoder bit plus its source arithmetic policy bit (MXFP4 -> IQ4_NL).
     const auto bit = llaminar2::nativeQuantisedCodebookMaskBit(codebook);
+    const auto policy_bit = llaminar2::nativeQuantisedCodebookMaskBit(
+        codebook == llaminar2::kNativeQuantisedMXFP4Codebook ? uint8_t{4} : codebook);
     return admitMoERouteOwnedGateUpGeometry(geometry,
-        llaminar2::NativeQuantisedExecutionFormatEnvelope{bit, bit}, device);
+        llaminar2::NativeQuantisedExecutionFormatEnvelope{bit, policy_bit}, device);
 }
 
 llaminar2::rocm::MoERouteOwnedKernelResources

@@ -24,6 +24,7 @@
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include "kernels/common/NativeQuantisedScaleLoad.h"
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -41,8 +42,8 @@
 extern "C" {
 /** @brief Production prefill bridge; the fixture never recompiles a device body. */
 bool cudaNativeQuantisedPrefill_fp32_withPolicy(
-    const int8_t*, const uint8_t*, const uint16_t*, const uint16_t*,
-    const uint32_t*, float*, const float*, const int32_t*, int, int, int,
+    const int8_t*, const uint8_t*, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes,
+    float*, const float*, const int32_t*, int, int, int,
     float, float, const float*, const float*, uint8_t, uint8_t, int, void*,
     CUDAPrefillContext*);
 /** @brief Select the existing diagnostic BK256 candidate before workers start. */
@@ -140,7 +141,7 @@ void verifyBK256Context(int device, int rows)
     check(cudaStreamSynchronize(session.stream));
     check(cudaStreamBeginCapture(session.stream, cudaStreamCaptureModeThreadLocal));
     const bool launched = cudaNativeQuantisedPrefill_fp32_withPolicy(
-        activation.data, payload.data, scales.data, nullptr, nullptr, output.data,
+        activation.data, payload.data, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{scales.data, nullptr, nullptr, 0}, output.data,
         activation_scales.data, nullptr, rows, n, k, 1, 0, nullptr, nullptr,
         0, 0, device, session.stream, context.get());
     // End even an invalidated capture before unwinding its stream/buffers.
@@ -309,6 +310,14 @@ void run(int m,int n,int k,int kb,Epilogue epilogue,int tile_id=CB==7?2:5) {
         scales[i]=uint16_t(0x2400u+(mixed(i+25)&0x7ffu));
         mins[i]=uint16_t(0xa000u+(mixed(i+51)&0x7ffu));
     }
+    if constexpr (llaminar2::nativeQuantisedScalePlaneBytes(CB) == 1) {
+        // Native MXFP4: one admitted E8M0 byte per block (2^-10..2^5) plus zero
+        // markers. An odd block count leaves a ragged final word, as in production.
+        auto *bytes = reinterpret_cast<uint8_t *>(scales.data());
+        std::fill(bytes, bytes + scales.size() * sizeof(uint16_t), uint8_t{0});
+        for(std::size_t i=0;i<blocks;++i)
+            bytes[i] = mixed(i+25)%23==7 ? uint8_t{0} : uint8_t(118u+mixed(i+25)%16u);
+    }
     for(std::size_t i=0;i<elements;++i) activation[i]=int(mixed(i+133)%255)-127;
     for(int row=0;row<m;++row) for(int block=0;block<k/32;++block) {
         activation_scales[std::size_t(row)*(k/32)+block]=float(1+mixed(row+block*7)%31)/256;
@@ -359,7 +368,9 @@ void run(int m,int n,int k,int kb,Epilogue epilogue,int tile_id=CB==7?2:5) {
         llaminar2::cuda::prefill::CanonicalM1PartitionGeometry partitions{
             kb, (k / 32 + kb - 1) / kb};
         int ordered = 1;
-        void *arguments[]{&a.data, &p.data, &s.data, &b.data, &emins,
+        // The kernel takes one typed metadata-plane argument (per-block planes here).
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta{s.data, b.data, emins, 0};
+        void *arguments[]{&a.data, &p.data, &meta,
             &out.data, &sa.data, &asum.data, &prior_data, &bias_data,
             &m, &n, &k, &alpha, &beta, &partitions, &ordered};
         check(cudaStreamBeginCapture(session.stream,cudaStreamCaptureModeThreadLocal));
@@ -488,8 +499,10 @@ TEST(CUDANativeQuantisedPrefillStaging, SharedActivationCorrectionsMatchExactRow
                     // CUDA copies these immutable dimensions at capture; it never
                     // retains a pointer to the host's scalar argument array.
                     int rows = m, columns = n, reduction = k;
-                    void *arguments[]{&activation.data, &payload.data, &scales.data,
-                        &minima.data, &emins, &output.data, &activation_scales.data,
+                    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta{
+                        scales.data, minima.data, emins, 0};
+                    void *arguments[]{&activation.data, &payload.data, &meta,
+                        &output.data, &activation_scales.data,
                         &activation_sums, &prior, &bias, &rows, &columns, &reduction,
                         &alpha, &beta, &partitions, &ordered};
                     check(cudaStreamBeginCapture(session.stream, cudaStreamCaptureModeThreadLocal));
@@ -589,6 +602,7 @@ TEST(CUDANativeQuantisedPrefillStaging, CapturedCandidatesMatchRegisterDecode)
     verifyCodebook<5>();
     verifyCodebook<6>();
     verifyCodebook<7>();
+    verifyCodebook<llaminar2::kNativeQuantisedMXFP4Codebook>();
 }
 
 /** @brief Every staged tile preserves full output/partials over retained replay. */
@@ -613,6 +627,7 @@ TEST(CUDANativeQuantisedPrefillStaging, AllStagedTilesMatchRegisterDecode)
     verify.template operator()<5>();
     verify.template operator()<6>();
     verify.template operator()<7>();
+    verify.template operator()<llaminar2::kNativeQuantisedMXFP4Codebook>();
 }
 
 /** @brief Every diagnostic identity must inspect the kernel it would launch. */
@@ -625,9 +640,11 @@ TEST(CUDANativeQuantisedPrefillStaging, ResourceQueriesNameExactStagingSymbols)
     verifyCodebookResources<5>(symbols);
     verifyCodebookResources<6>(symbols);
     verifyCodebookResources<7>(symbols);
+    verifyCodebookResources<llaminar2::kNativeQuantisedMXFP4Codebook>(symbols);
     // The Q5_1 direct tile-2 family excludes AsyncWeight/AsyncAll. Every other
-    // codebook, arithmetic family and staging schedule has its own symbol.
-    EXPECT_EQ(symbols.size(), 40u - 2u);
+    // codebook (six, including MXFP4), arithmetic family and staging schedule
+    // has its own symbol.
+    EXPECT_EQ(symbols.size(), 48u - 2u);
     using llaminar2::cuda::prefill::PrefillStagingSchedule;
     CUDADensePrefillKernelResources primary{}, auxiliary{};
     // BK256 has no staged-nibble specialization, and tile 1 lacks a copy

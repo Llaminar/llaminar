@@ -34,7 +34,11 @@ namespace
     using llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_sum_f32;
     using llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_max_f32;
 
-    __device__ void moe_select_topk_probabilities_block(
+    // Force inlining: as an out-of-line callee (three router call sites) the
+    // gfx1100 function-call ABI saves two registers to scratch, which the spill
+    // guard rejects. Inlined into each router kernel it is spill-free on every
+    // shipping target; the comparison order and results are unchanged.
+    __device__ __forceinline__ void moe_select_topk_probabilities_block(
         float *__restrict__ expert_probs,
         int num_experts,
         int top_k,
@@ -1166,25 +1170,11 @@ void rocm_moe_gate_logits_q8_btree_db_exact_kernel(
 
     const int total_steps = FullTail ? 32 : ((bpr > 64) ? 20 : 16);
 
+    // Match `rocm_moe_wave_reduce_sum_f32` (ascending XOR butterfly: adjacent pairs
+    // first, then 4, 8, 16, 32, 64) for blocks 0..63 (steps 0..15) and 64..127
+    // (steps 16..31, or 64..79 for !FullTail since inactive lanes add +0.0f).
     auto get_blk = [](int step, int bi) __attribute__((always_inline)) -> int {
-        if (step < 16)
-        {
-            const int r = static_cast<int>(__brev(static_cast<unsigned>(step)) >> 28);
-            const int off = (bi == 0) ? 0 : ((bi == 1) ? 32 : ((bi == 2) ? 16 : 48));
-            return r + off;
-        }
-        if constexpr (FullTail)
-        {
-            const int r = static_cast<int>(__brev(static_cast<unsigned>(step - 16)) >> 28);
-            const int off = (bi == 0) ? 0 : ((bi == 1) ? 32 : ((bi == 2) ? 16 : 48));
-            return 64 + r + off;
-        }
-        else
-        {
-            const int r = static_cast<int>(__brev(static_cast<unsigned>(step - 16)) >> 30);
-            const int off = (bi == 0) ? 0 : ((bi == 1) ? 8 : ((bi == 2) ? 4 : 12));
-            return 64 + r + off;
-        }
+        return step * 4 + bi;
     };
 
     const int x_half = tid & 1;

@@ -150,8 +150,8 @@ void launchCTAOwnedHCRead(const CTAOwnedHCReadProgram& program,const PersistentH
     1,args.down_weights.k,program.device_.ordinal,stream,32))
   throw std::runtime_error("CTA-owned HC original SingleQ8 producer failed");
  NativeM1ReductionTicket ticket;
- if(!enqueueNativeM1Producer(ticket,args.input_codes,args.down_weights.payload,args.down_weights.scales,
-    args.down_weights.mins,args.down_weights.emins,args.raw_down,nullptr,args.down_partials,
+ if(!enqueueNativeM1Producer(ticket,args.input_codes,args.down_weights.payload,
+    native_quantised_scale::metadataPlanes(args.down_weights),args.raw_down,nullptr,args.down_partials,
     args.down_weights.n,args.down_weights.k,args.down_weights.codebook_id,
     canonicalDeviceVnniCodebookId(args.down_weights.source_codebook_id),program.device_.ordinal,stream,args.input_scales))
   throw std::runtime_error("CTA-owned HC original down producer failed");

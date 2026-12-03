@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "../../../backends/rocm/HipDeviceGuard.h"
+#include "../../../backends/rocm/ROCmHardwareMetadata.h"
 
 // BF16 type support
 #if defined(__HIP_PLATFORM_AMD__)
@@ -243,19 +244,8 @@ void rocm_rmsnorm_fp32_wave64_kernel(
 
 int rocm_rmsnorm_cached_wave_width(int device_idx)
 {
-    static std::atomic<int> cached[64]{};
-    if (device_idx < 0 || device_idx >= 64) return 0;
-    int width = cached[device_idx].load(std::memory_order_relaxed);
-    if (width == 0)
-    {
-        int attr = 0;
-        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeWarpSize, device_idx) == hipSuccess && attr > 0)
-        {
-            cached[device_idx].store(attr, std::memory_order_relaxed);
-            width = attr;
-        }
-    }
-    return width;
+    if (device_idx < 0) return 0;
+    return llaminar2::rocmHardwareMetadata().at(device_idx).native_wave_width;
 }
 
 // ============================================================================

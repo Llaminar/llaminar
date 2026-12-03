@@ -53,6 +53,8 @@ struct BundleFixture
             const int p=packet.num_projections++;
             const auto &original=operation.members[member];
             packet.payload[p]=original.weights;packet.scales[p]=original.scales;
+            packet.mins[p]=original.mins;packet.emins[p]=original.emins;
+            packet.metadata_layout[p]=original.metadata_layout;
             packet.output[p]=original.output;packet.N[p]=original.n;
             packet.codebook[p]=canonicalDeviceVnniCodebookId(original.source);
         }
@@ -72,6 +74,31 @@ TEST(ROCmVerifierBundlePolicy, OrderedSubgroupsAndResetKeepOriginalIdentity)
         EXPECT_TRUE(matchesNativeQuantisedVerifierBundle(f.operation,f.work,0));
     }
     EXPECT_TRUE(measuredNativeQuantisedVerifierBundle(f.operation));
+}
+
+/** @test The production member binding preserves a coded slice's complete plane identity. */
+TEST(ROCmVerifierBundlePolicy, CodedMemberPreservesPhaseAndBitOffset)
+{
+    BundleFixture f;
+    // Q4_K uses packed 12-bit codes, so starting on an odd code has bit offset 4.
+    const auto layout = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 3, 4);
+    const DeviceNativeQuantisedMatrixDesc matrix{
+        .payload = &f.weights[1], .scales = &f.scales[1], .mins = &f.scales[3],
+        .n = 1024, .k = 5120, .blocks_per_row = 160, .codebook_id = 5,
+        .source_codebook_id = 5, .source_is_superblock = 1, .source_identity_present = 1,
+        .metadata_layout = layout};
+    f.operation.members[1] = NativeQuantisedVerifierBundleMember::bind(matrix, &f.outputs[1]);
+    f.subgroup(2);
+    // The packet describes the actual producer, not the member snapshot.
+    f.packet.metadata_layout[0] = layout;
+    ASSERT_TRUE(matchesNativeQuantisedVerifierBundle(f.operation, f.work, 0));
+    for (const auto different : {uint8_t{0},
+        nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 2, 4),
+        nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 3, 0)})
+    {
+        f.packet.metadata_layout[0] = different;
+        EXPECT_FALSE(matchesNativeQuantisedVerifierBundle(f.operation, f.work, 0));
+    }
 }
 
 /** @test A same-shaped leaf cannot borrow a foreign row, operand, member or arithmetic policy. */
@@ -236,8 +263,11 @@ TEST(ROCmVerifierBundlePolicy, GateUpSourceInventoryAndMeasuredHoles)
         const NativeQuantisedSourceIdentity source{format.source_codebook_id,format.source_is_superblock,true};
         operation.members[0].source=operation.members[1].source=source;
         const bool native=measuredNativeQuantisedVerifierBundle(operation);selected+=native;
-        if(m<2 || m>16)EXPECT_FALSE(native);
-        if(m==16)EXPECT_TRUE(native);
+        // The measured panel has no MXFP4 or Q2_0 key, so neither bundles natively.
+        const bool measured=format.source_codebook_id!=kNativeQuantisedMXFP4Codebook &&
+                            format.source_codebook_id!=kNativeQuantisedQ2_0Codebook;
+        if(m<2 || m>16 || !measured)EXPECT_FALSE(native);
+        if(m==16 && measured)EXPECT_TRUE(native);
         auto unknown=operation;unknown.k+=32;EXPECT_FALSE(measuredNativeQuantisedVerifierBundle(unknown));
         unknown=operation;unknown.members[1].n+=64;EXPECT_FALSE(measuredNativeQuantisedVerifierBundle(unknown));
         unknown=operation;unknown.members[0].source.present=false;EXPECT_FALSE(measuredNativeQuantisedVerifierBundle(unknown));
@@ -335,4 +365,15 @@ TEST(ROCmVerifierBundlePolicy, MaterializedHeadSingletonScopeReplay)
         EXPECT_EQ(hasNativeQuantisedMaterializedHead(),kind==VerifierProjectionBundleKind::MaterializedLMHead);
     }
     EXPECT_FALSE(hasNativeQuantisedMaterializedHead());
+}
+
+/** @test Automatic verifier WMMA qualification excludes the unmeasured MXFP4 decoder. */
+TEST(ROCmVerifierBundlePolicy, WmmaQualificationExcludesUnmeasuredMXFP4)
+{
+    using namespace llaminar2;
+    using namespace llaminar2::rocm;
+    for (const auto &format : test::quantizedVerifierFormats())
+        EXPECT_EQ(nativeQuantisedVerifierWmmaQualified(format.device_execution_codebook_id),
+                  format.device_execution_codebook_id != kNativeQuantisedMXFP4Codebook)
+            << format.label;
 }

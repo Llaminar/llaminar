@@ -40,6 +40,7 @@
  * or the enclosing whole HIP capture; no global ordinal resource pool survives.
  */
 
+#include "kernels/cpu/gemm/CPUNativeQuantisedEncoding.h"
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include "ROCmQuantisedActivationProducers.h"
@@ -53,6 +54,8 @@
 #include "ROCmFloatingPointGemmKernel.h"
 #include "kernels/common/HCDownProjectionInput.h"
 #include "kernels/common/HCBranchNormSingleQ8Publication.h"
+#include "tensors/NativeQuantisedScalePlane.h"
+#include "kernels/common/NativeQuantisedPrimaryPlaneUpload.h"
 #include "kernels/common/GPUQ8ResidualNative.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
@@ -364,9 +367,7 @@ namespace llaminar2
             bool rocmGemm_native_quantised_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* (FP16 m, nullable)
-                const void *d_block_emins,  // uint32_t* (packed FP16 emins, Q2_K only, else NULL)
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_output,
                 const float *d_scales_A,
                 const float *d_scales_A_blockwise, // [M × blocks_per_row] per-block scales (nullptr = row-wise)
@@ -378,9 +379,7 @@ namespace llaminar2
             bool rocmGemm_native_quantised_fp32_with_policy(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales,
-                const void *d_block_mins,
-                const void *d_block_emins,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_output,
                 const float *d_scales_A,
                 const float *d_scales_A_blockwise,
@@ -393,9 +392,7 @@ namespace llaminar2
             bool rocmGemm_native_quantised_fp32_with_policy_ex(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales,
-                const void *d_block_mins,
-                const void *d_block_emins,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_output,
                 const float *d_scales_A,
                 const float *d_scales_A_blockwise,
@@ -436,9 +433,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* (FP16 m), NULL for symmetric formats
-                const void *d_block_emins,  // uint32_t* (packed FP16 emins, Q2_K only, else NULL)
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_C_fp32,
                 const float *d_scale_A,
                 float *d_partial_fp32, // [KB_MAX × N] partial buffer (nullable when KB=1)
@@ -451,9 +446,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_fp32_with_policy(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales,
-                const void *d_block_mins,
-                const void *d_block_emins,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_C_fp32,
                 const float *d_scale_A,
                 float *d_partial_fp32,
@@ -466,9 +459,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_small_m_fp32(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* auxiliary mins/scales, nullable for symmetric formats
-                const void *d_block_emins,  // uint32_t* packed emins, Q2_K only
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_C_fp32,
                 const float *d_scale_A_blockwise, // [M × blocks_per_row]
                 float *d_partial_fp32,            // [KB_MAX × M × N]
@@ -479,9 +470,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_small_m_fp32_with_sums(
                 const int8_t *d_A_int8,
                 const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* auxiliary mins/scales, nullable for symmetric formats
-                const void *d_block_emins,  // uint32_t* packed emins, Q2_K only
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta, // per-block or superblock-coded block metadata
                 float *d_C_fp32,
                 const float *d_scale_A_blockwise, // [M × blocks_per_row]
                 const int32_t *d_sum_A_blockwise, // [M × blocks_per_row], nullable
@@ -494,9 +483,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_small_m_batched_fp32_with_sums(
                 const int8_t *d_A_int8,
                 const uint8_t *const *d_payloads,
-                const uint16_t *const *d_block_scales,
-                const uint16_t *const *d_block_mins,
-                const uint32_t *const *d_block_emins,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes *d_metas, // per-projection block metadata
                 const float *const *d_biases,
                 float *const *d_outputs,
                 const float *d_scale_A_blockwise, // [M × blocks_per_row]
@@ -513,9 +500,7 @@ namespace llaminar2
             bool rocmGemv_native_quantised_small_m_batched_mixed_fp32_with_sums(
                 const int8_t *d_A_int8,
                 const uint8_t *const *d_payloads,
-                const uint16_t *const *d_block_scales,
-                const uint16_t *const *d_block_mins,
-                const uint32_t *const *d_block_emins,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes *d_metas, // per-projection block metadata
                 const float *const *d_biases,
                 float *const *d_outputs,
                 const float *d_scale_A_blockwise, // [M × blocks_per_row]
@@ -810,6 +795,23 @@ namespace llaminar2
             void *d_weights_native_emins = nullptr;   // [blocks_per_row × N] uint32_t* (Q2_K only, packed {lo,hi} FP16 emins)
             uint8_t native_quantised_codebook_id = 0;
             uint32_t native_quantised_blocks_per_row = 0;
+            /**
+             * Packed metadata layout (representation, superblock phase, code
+             * bit shift) recorded by the weights' producer; zero is the
+             * per-block-plane layout.
+             */
+            uint8_t native_metadata_layout = 0;
+
+            /** @return The typed metadata planes of the prepared native matrix. */
+            [[nodiscard]] ::llaminar2::rocm_native_metadata::MetadataPlanes nativeMetadataPlanes() const
+            {
+                const auto planes = ::llaminar2::rocm_native_metadata::planesFromLayout(
+                    d_weights_native_scales, d_weights_native_mins, d_weights_native_emins, native_metadata_layout);
+                if (!::llaminar2::rocm_native_metadata::metadataPlanesAdmitted(native_quantised_codebook_id, planes))
+                    throw std::logic_error(
+                        "[ROCmQuantisedGemmKernel] prepared weights carry an invalid metadata layout");
+                return planes;
+            }
             NativeQuantisedSourceIdentity native_source_identity;
             // Borrowed immutable IQ view is bound cold once and never replaced.
             // A backend reset invalidates it together with the prepared weights.

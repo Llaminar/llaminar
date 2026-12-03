@@ -879,7 +879,14 @@ namespace llaminar2
 
 #ifdef HAVE_ROCM
             std::optional<rocm::ROCmPreQuantizedPrimaryQ8Scope> reuse_primary_q8_scope;
-            if (corrected_qkv && params_.device_id.is_rocm() && M > 1 && bound_workspace_)
+            const bool qkv_quantized_all_sibling_rows =
+                !params_.qkv_row_range ||
+                params_.qkv_row_range->captureIdentity().count == nullptr ||
+                (params_.prefill_live_rows.has_value() &&
+                 params_.prefill_live_rows->captureIdentity() ==
+                     params_.qkv_row_range->captureIdentity());
+            if (corrected_qkv && qkv_quantized_all_sibling_rows &&
+                params_.device_id.is_rocm() && M > 1 && bound_workspace_)
             {
                 reuse_primary_q8_scope.emplace(
                     A_base->gpu_data_ptr(),

@@ -200,12 +200,18 @@ void prove(const QuantizedVerifierFormatCase &format,Geometry geometry,Attention
     WeightSources sources=WeightSources::Homogeneous,PairPolicy pairing=PairPolicy::ForcedWmma,
     AutomaticDomain domain=AutomaticDomain::MeasuredBundle,std::optional<ProfileSelection> profile=std::nullopt) {
     int count=0;
-    if (hipGetDeviceCount(&count)!=hipSuccess || !count) GTEST_SKIP()<<"No ROCm device";
-    const auto device=DeviceId::rocm(0);
-    auto worker=GPUDeviceContextPool::instance().retainAMDContext(0);
+    if (hipGetDeviceCount(&count)!=hipSuccess || !count || !getROCmBackend()) GTEST_SKIP()<<"No ROCm device";
+    int ordinal=-1;
+    for (int i=0;i<count;++i) {
+        if (nativeQuantisedHardwareForDevice(i).architecture==native_quantised::NativeQuantisedArchitecture::rocm(11,0,0)) {
+            ordinal=i; break;
+        }
+    }
+    if (ordinal<0) GTEST_SKIP()<<"Native gfx1100 required";
+    const auto device=DeviceId::rocm(ordinal);
+    auto worker=GPUDeviceContextPool::instance().retainAMDContext(ordinal);
     worker->submitAndWait([&] {
-        if (nativeQuantisedHardwareForDevice(0).architecture!=native_quantised::NativeQuantisedArchitecture::rocm(11,0,0))
-            GTEST_SKIP()<<"Native gfx1100 required";
+        ASSERT_EQ(hipSetDevice(ordinal),hipSuccess);
         const auto stream=static_cast<hipStream_t>(worker->defaultStream());
         const bool qkv=set==AttentionProjectionSet::QueryKeyValue, timed=timing!=TimingRows::None;
         const bool mixed=sources==WeightSources::Mixed || sources==WeightSources::MixedWithBias;
@@ -322,7 +328,7 @@ void prove(const QuantizedVerifierFormatCase &format,Geometry geometry,Attention
                     ? CapturedVerifierExtent::exactHostedRequest(device,rows) : CapturedVerifierExtent{});
                 ScopedNativeQuantisedVerifierCandidate candidate(path
                     ? (automatic?NativeQuantisedVerifierCandidate::Automatic:NativeQuantisedVerifierCandidate::WmmaM16N64)
-                    : NativeQuantisedVerifierCandidate::Dot4,0);
+                    : NativeQuantisedVerifierCandidate::Dot4,ordinal);
                 ASSERT_TRUE(execute(*owners[path],input.get(),outputs[path]));ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
                 TransferEngine::requireDeviceInput(input.get(),device,stream);
                 TransferEngine::requireDeviceInput(live.get(),device,stream);
