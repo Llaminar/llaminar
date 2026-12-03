@@ -46,6 +46,20 @@
         constexpr std::uint32_t kLut1 = 0xf6eaddcfu; // vals[4..7]
         constexpr std::uint32_t kLut2 = 0x26190d01u; // vals[8..11]
         constexpr std::uint32_t kLut3 = 0x71594535u; // vals[12..15]
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Direct byte-aligned v_perm_b32: lo nibbles already sit at bytes 0..3 -> 6 v_perm_b32 total (5.4x fewer VALU!).
+        const std::uint32_t lo_idx = w & 0x07070707u;
+        const std::uint32_t lo_p0 = __builtin_amdgcn_perm(kLut1, kLut0, lo_idx);
+        const std::uint32_t lo_p1 = __builtin_amdgcn_perm(kLut3, kLut2, lo_idx);
+        const std::uint32_t lo_sel = 0x03020100u | ((w >> 1u) & 0x04040404u);
+        out_lo = __builtin_amdgcn_perm(lo_p1, lo_p0, lo_sel);
+
+        const std::uint32_t hi_idx = (w >> 4u) & 0x07070707u;
+        const std::uint32_t hi_p0 = __builtin_amdgcn_perm(kLut1, kLut0, hi_idx);
+        const std::uint32_t hi_p1 = __builtin_amdgcn_perm(kLut3, kLut2, hi_idx);
+        const std::uint32_t hi_sel = 0x03020100u | ((w >> 5u) & 0x04040404u);
+        out_hi = __builtin_amdgcn_perm(hi_p1, hi_p0, hi_sel);
+#else
         const std::uint32_t halves = 0x32103210u | ((w >> 1u) & 0x44444444u);
         const std::uint32_t first = fastBytePerm(
             fastBytePerm(kLut0, kLut1, w),
@@ -55,23 +69,29 @@
             fastBytePerm(kLut2, kLut3, w >> 16u), halves >> 16u);
         out_lo = fastBytePerm(first, last, 0x6420u);
         out_hi = fastBytePerm(first, last, 0x7531u);
+#endif
     }
 
-    /** @brief Exact packed-byte IQ3_XXS sign application matching DeviceNativeQuantisedDecodeBody::iq_apply_signs_4. */
+    /**
+     * @brief Exact packed-byte sign application for strictly positive non-zero IQ grids
+     *        (iq3xxs_grid bytes in [4..62], iq2s_grid bytes in [8..43] -> (grid4 ^ mask) + bits never carries).
+     */
     __device__ __forceinline__ std::uint32_t fastIQApplySigns4(
         std::uint32_t grid4, std::uint32_t sign_lo4) noexcept
     {
 #if defined(__GFX9__)
-        std::uint32_t spread;
+        // Prevent LLVM InstCombine from folding (sign_bits << 8) - sign_bits into quarter-rate 4-cycle v_mul_lo_u32!
+        std::uint32_t spread, shl8, sign_mask;
         __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(spread) : "s"(0x00204081u), "v"(sign_lo4));
         const std::uint32_t sign_bits = spread & 0x01010101u;
+        __asm__("v_lshlrev_b32 %0, 8, %1" : "=v"(shl8) : "v"(sign_bits));
+        __asm__("v_sub_u32 %0, %1, %2" : "=v"(sign_mask) : "v"(shl8), "v"(sign_bits));
+        return (grid4 ^ sign_mask) + sign_bits;
 #else
         const std::uint32_t sign_bits = ((sign_lo4 & 0x0Fu) * 0x00204081u) & 0x01010101u;
-#endif
         const std::uint32_t sign_mask = (sign_bits << 8u) - sign_bits;
-        const std::uint32_t a = grid4 ^ sign_mask;
-        const std::uint32_t low = ((a & 0x7F7F7F7Fu) | 0x80808080u) - (sign_mask & 0x7F7F7F7Fu);
-        return low ^ ((a ^ ~sign_mask) & 0x80808080u);
+        return (grid4 ^ sign_mask) + sign_bits;
+#endif
     }
 
     /** @brief Load one codebook-typed superblock metadata word (4B for Q4_K/Q5_K, 2B for IQ3_XXS/IQ2_S/IQ4_XS). */
@@ -613,7 +633,7 @@
             else
             {
                 // Q5_K (20B/block stride): adjacent lanes share 64B cache lines -> keep payload L1-cached!
-                const std::uint32_t off_p = lin * 20u;
+                const std::uint32_t off_p = (lin << 4u) + (lin << 2u);
                 raw.p0 = loadSAddrU4(payload, off_p);
                 raw.qh = loadSAddrU32(payload, off_p + 16u);
             }
@@ -653,7 +673,7 @@
         {
             (void)mins; (void)metadata_layout; (void)blk; (void)uN;
             // Q5_0 (20B/block stride): adjacent lanes share 64B cache lines -> keep payload L1-cached!
-            const std::uint32_t off_p = lin * 20u;
+            const std::uint32_t off_p = (lin << 4u) + (lin << 2u);
             raw.p0 = loadSAddrU4(payload, off_p);
             raw.qh = loadSAddrU32(payload, off_p + 16u);
             raw.sc_mn = static_cast<std::uint32_t>(
@@ -672,7 +692,7 @@
             (void)mins; (void)blk; (void)uN;
             // IQ3_XXS (12B/block stride): adjacent lanes share 64B cache lines -> L1-cached 3x U32;
             // SuperblockCoded carries its 4-bit code inside payload bit 7 -> ZERO scales plane load!
-            const std::uint32_t off_p = lin * 12u;
+            const std::uint32_t off_p = (lin << 3u) + (lin << 2u);
             raw.p0 = make_uint4(
                 loadSAddrU32(payload, off_p),
                 loadSAddrU32(payload, off_p + 4u),
@@ -691,7 +711,7 @@
         {
             (void)blk; (void)uN;
             // IQ2_S (9B/block stride): adjacent lanes share 64B cache lines -> L1-cached 2x unaligned U32 + U8!
-            const std::uint32_t off_p = lin * 9u;
+            const std::uint32_t off_p = (lin << 3u) + lin;
             raw.p0 = make_uint4(
                 loadSAddrU32Unaligned(payload, off_p),
                 loadSAddrU32Unaligned(payload, off_p + 4u),
@@ -1078,8 +1098,8 @@
                             const std::uint32_t next_b = static_cast<std::uint32_t>(has_next_b ? (b + 1) : b);
                             if constexpr (GateUpCB == 12 || GateUpCB == 13)
                             {
-                                // Separate Gate and Up decode/dot over shared LDS sA: eliminates simultaneous wg[8]+wu[8]+grid
-                                // register pressure (-10 VGPRs -> 0B spills at 3 CTAs/CU!) while preserving 1x HBM sA staging!
+                                // Separate Gate and Up decode/dot over shared LDS sA with 2-row interleaved v_dot4 + FMA:
+                                // eliminates simultaneous wg[8]+wu[8]+grid VGPR pressure while doubling ds_read_b128 overlap!
                                 {
                                     int32_t wg[8];
                                     float g_sc = 0.0f, g_mn = 0.0f;
@@ -1087,38 +1107,51 @@
                                     fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wgp, wgs, wgm, wg_lay, lin, next_b, uN, gcur);
                                     if (g_coded && (kb + 1 < kb_len) && (static_cast<std::uint32_t>(kb + 1) == g_sb_split))
                                         g_sb_word = loadFastSuperblockWord<GateUpCB, false>(wgm, (g_sb0 + 1u) * uN + static_cast<std::uint32_t>(ch * 64 + (freshTid() & 63)));
-                                    staticFor<kMoETM>([&](auto R) {
-                                        constexpr int r = R.value;
-                                        if (r < rows)
+                                    staticFor<kMoETM / 2>([&](auto P) {
+                                        constexpr int r0 = P.value * 2;
+                                        if (rows > r0)
                                         {
-                                            const int4 a0 = smem.moe.sA[wave][kb].a[r][0];
-                                            const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
-                                            const float2 mt = smem.moe.sMeta[wave][kb][r];
-                                            int32_t dg0 = rocm_integer_contract::signedDot4(a0.x, wg[0], 0);
-                                            dg0 = rocm_integer_contract::signedDot4(a0.y, wg[1], dg0);
-                                            dg0 = rocm_integer_contract::signedDot4(a0.z, wg[2], dg0);
-                                            dg0 = rocm_integer_contract::signedDot4(a0.w, wg[3], dg0);
+                                            const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
+                                            const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                            int32_t d0 = rocm_integer_contract::signedDot4(a00.x, wg[0], 0);
+                                            int32_t d1 = rocm_integer_contract::signedDot4(a10.x, wg[0], 0);
+                                            d0 = rocm_integer_contract::signedDot4(a00.y, wg[1], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.y, wg[1], d1);
+                                            d0 = rocm_integer_contract::signedDot4(a00.z, wg[2], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.z, wg[2], d1);
+                                            d0 = rocm_integer_contract::signedDot4(a00.w, wg[3], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.w, wg[3], d1);
+                                            const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                            const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                            const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                            const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                             if constexpr (kFastIsDualSym<GateUpCB>)
                                             {
-                                                int32_t dg1 = rocm_integer_contract::signedDot4(a1.x, wg[4], 0);
-                                                dg1 = rocm_integer_contract::signedDot4(a1.y, wg[5], dg1);
-                                                dg1 = rocm_integer_contract::signedDot4(a1.z, wg[6], dg1);
-                                                dg1 = rocm_integer_contract::signedDot4(a1.w, wg[7], dg1);
-                                                const float paired = device_fp32_contract::add(
-                                                    device_fp32_contract::multiply(g_sc, static_cast<float>(dg0)),
-                                                    device_fp32_contract::multiply(g_mn, static_cast<float>(dg1)));
-                                                accG[r] = device_fp32_contract::add(
-                                                    accG[r], device_fp32_contract::multiply(mt.x, paired));
+                                                int32_t h0 = rocm_integer_contract::signedDot4(a01.x, wg[4], 0);
+                                                int32_t h1 = rocm_integer_contract::signedDot4(a11.x, wg[4], 0);
+                                                h0 = rocm_integer_contract::signedDot4(a01.y, wg[5], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.y, wg[5], h1);
+                                                h0 = rocm_integer_contract::signedDot4(a01.z, wg[6], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.z, wg[6], h1);
+                                                h0 = rocm_integer_contract::signedDot4(a01.w, wg[7], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.w, wg[7], h1);
+                                                accG[r0] = fmaf(m0.x * g_sc, static_cast<float>(d0), accG[r0]);
+                                                accG[r0 + 1] = fmaf(m1.x * g_sc, static_cast<float>(d1), accG[r0 + 1]);
+                                                accG[r0] = fmaf(m0.x * g_mn, static_cast<float>(h0), accG[r0]);
+                                                accG[r0 + 1] = fmaf(m1.x * g_mn, static_cast<float>(h1), accG[r0 + 1]);
                                             }
                                             else
                                             {
-                                                int32_t dg = rocm_integer_contract::signedDot4(a1.x, wg[4], dg0);
-                                                dg = rocm_integer_contract::signedDot4(a1.y, wg[5], dg);
-                                                dg = rocm_integer_contract::signedDot4(a1.z, wg[6], dg);
-                                                dg = rocm_integer_contract::signedDot4(a1.w, wg[7], dg);
-                                                accG[r] = device_fp32_contract::add(
-                                                    accG[r], device_fp32_contract::multiply(
-                                                        device_fp32_contract::multiply(mt.x, g_sc), static_cast<float>(dg)));
+                                                d0 = rocm_integer_contract::signedDot4(a01.x, wg[4], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.x, wg[4], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.y, wg[5], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.y, wg[5], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.z, wg[6], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.z, wg[6], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.w, wg[7], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.w, wg[7], d1);
+                                                accG[r0] = fmaf(m0.x * g_sc, static_cast<float>(d0), accG[r0]);
+                                                accG[r0 + 1] = fmaf(m1.x * g_sc, static_cast<float>(d1), accG[r0 + 1]);
                                             }
                                         }
                                     });
@@ -1130,38 +1163,51 @@
                                     fetchFastWeightBlockPtrsU32<GateUpCB, true, true, false>(wup, wus, wum, wu_lay, lin, next_b, uN, ucur);
                                     if (u_coded && (kb + 1 < kb_len) && (static_cast<std::uint32_t>(kb + 1) == u_sb_split))
                                         u_sb_word = loadFastSuperblockWord<GateUpCB, false>(wum, (u_sb0 + 1u) * uN + static_cast<std::uint32_t>(ch * 64 + (freshTid() & 63)));
-                                    staticFor<kMoETM>([&](auto R) {
-                                        constexpr int r = R.value;
-                                        if (r < rows)
+                                    staticFor<kMoETM / 2>([&](auto P) {
+                                        constexpr int r0 = P.value * 2;
+                                        if (rows > r0)
                                         {
-                                            const int4 a0 = smem.moe.sA[wave][kb].a[r][0];
-                                            const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
-                                            const float2 mt = smem.moe.sMeta[wave][kb][r];
-                                            int32_t du0 = rocm_integer_contract::signedDot4(a0.x, wu[0], 0);
-                                            du0 = rocm_integer_contract::signedDot4(a0.y, wu[1], du0);
-                                            du0 = rocm_integer_contract::signedDot4(a0.z, wu[2], du0);
-                                            du0 = rocm_integer_contract::signedDot4(a0.w, wu[3], du0);
+                                            const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
+                                            const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                            int32_t d0 = rocm_integer_contract::signedDot4(a00.x, wu[0], 0);
+                                            int32_t d1 = rocm_integer_contract::signedDot4(a10.x, wu[0], 0);
+                                            d0 = rocm_integer_contract::signedDot4(a00.y, wu[1], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.y, wu[1], d1);
+                                            d0 = rocm_integer_contract::signedDot4(a00.z, wu[2], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.z, wu[2], d1);
+                                            d0 = rocm_integer_contract::signedDot4(a00.w, wu[3], d0);
+                                            d1 = rocm_integer_contract::signedDot4(a10.w, wu[3], d1);
+                                            const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                            const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
+                                            const float2 m0 = smem.moe.sMeta[wave][kb][r0];
+                                            const float2 m1 = smem.moe.sMeta[wave][kb][r0 + 1];
                                             if constexpr (kFastIsDualSym<GateUpCB>)
                                             {
-                                                int32_t du1 = rocm_integer_contract::signedDot4(a1.x, wu[4], 0);
-                                                du1 = rocm_integer_contract::signedDot4(a1.y, wu[5], du1);
-                                                du1 = rocm_integer_contract::signedDot4(a1.z, wu[6], du1);
-                                                du1 = rocm_integer_contract::signedDot4(a1.w, wu[7], du1);
-                                                const float paired = device_fp32_contract::add(
-                                                    device_fp32_contract::multiply(u_sc, static_cast<float>(du0)),
-                                                    device_fp32_contract::multiply(u_mn, static_cast<float>(du1)));
-                                                accU[r] = device_fp32_contract::add(
-                                                    accU[r], device_fp32_contract::multiply(mt.x, paired));
+                                                int32_t h0 = rocm_integer_contract::signedDot4(a01.x, wu[4], 0);
+                                                int32_t h1 = rocm_integer_contract::signedDot4(a11.x, wu[4], 0);
+                                                h0 = rocm_integer_contract::signedDot4(a01.y, wu[5], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.y, wu[5], h1);
+                                                h0 = rocm_integer_contract::signedDot4(a01.z, wu[6], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.z, wu[6], h1);
+                                                h0 = rocm_integer_contract::signedDot4(a01.w, wu[7], h0);
+                                                h1 = rocm_integer_contract::signedDot4(a11.w, wu[7], h1);
+                                                accU[r0] = fmaf(m0.x * u_sc, static_cast<float>(d0), accU[r0]);
+                                                accU[r0 + 1] = fmaf(m1.x * u_sc, static_cast<float>(d1), accU[r0 + 1]);
+                                                accU[r0] = fmaf(m0.x * u_mn, static_cast<float>(h0), accU[r0]);
+                                                accU[r0 + 1] = fmaf(m1.x * u_mn, static_cast<float>(h1), accU[r0 + 1]);
                                             }
                                             else
                                             {
-                                                int32_t du = rocm_integer_contract::signedDot4(a1.x, wu[4], du0);
-                                                du = rocm_integer_contract::signedDot4(a1.y, wu[5], du);
-                                                du = rocm_integer_contract::signedDot4(a1.z, wu[6], du);
-                                                du = rocm_integer_contract::signedDot4(a1.w, wu[7], du);
-                                                accU[r] = device_fp32_contract::add(
-                                                    accU[r], device_fp32_contract::multiply(
-                                                        device_fp32_contract::multiply(mt.x, u_sc), static_cast<float>(du)));
+                                                d0 = rocm_integer_contract::signedDot4(a01.x, wu[4], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.x, wu[4], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.y, wu[5], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.y, wu[5], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.z, wu[6], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.z, wu[6], d1);
+                                                d0 = rocm_integer_contract::signedDot4(a01.w, wu[7], d0);
+                                                d1 = rocm_integer_contract::signedDot4(a11.w, wu[7], d1);
+                                                accU[r0] = fmaf(m0.x * u_sc, static_cast<float>(d0), accU[r0]);
+                                                accU[r0 + 1] = fmaf(m1.x * u_sc, static_cast<float>(d1), accU[r0 + 1]);
                                             }
                                         }
                                     });
@@ -1209,12 +1255,8 @@
                                         }
                                         else
                                         {
-                                            accG[r] = device_fp32_contract::add(
-                                                accG[r], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(mt.x, g_sc), static_cast<float>(dg)));
-                                            accU[r] = device_fp32_contract::add(
-                                                accU[r], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(mt.x, u_sc), static_cast<float>(du)));
+                                            accG[r] = fmaf(mt.x * g_sc, static_cast<float>(dg), accG[r]);
+                                            accU[r] = fmaf(mt.x * u_sc, static_cast<float>(du), accU[r]);
                                         }
                                     }
                                 });
@@ -1408,6 +1450,11 @@
                             const uint16_t *wm_k = up_k ? u_wm : g_wm;
                             const std::uint8_t lay_k = up_k ? u_lay : g_lay;
                             unpackFastWeightBlock<GateUpCB, false>(wcur, w, wf_sc, wf_mn, wm_k, lay_k, lin, static_cast<std::uint32_t>(b), uN, tail_same_phase, tail_sb_word, iq3xxs_grid, iq2s_grid);
+#if defined(__HIP_DEVICE_COMPILE__)
+                            if constexpr (GateUpCB == 12 || GateUpCB == 13)
+                                __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]),
+                                                      "+v"(w[4]), "+v"(w[5]), "+v"(w[6]), "+v"(w[7]));
+#endif
                             const bool has_next_b = (b + 1 < bpr);
                             lin += has_next_b ? uN : 0u;
                             const std::uint32_t next_b = static_cast<std::uint32_t>(has_next_b ? (b + 1) : b);
@@ -1449,14 +1496,10 @@
                                         h1 = rocm_integer_contract::signedDot4(a11.z, w[6], h1);
                                         h0 = rocm_integer_contract::signedDot4(a01.w, w[7], h0);
                                         h1 = rocm_integer_contract::signedDot4(a11.w, w[7], h1);
-                                        const float p0 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d0)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h0)));
-                                        const float p1 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d1)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h1)));
-                                        acc[r0] = device_fp32_contract::add(acc[r0], device_fp32_contract::multiply(m0.x, p0));
-                                        acc[r0 + 1] = device_fp32_contract::add(acc[r0 + 1], device_fp32_contract::multiply(m1.x, p1));
+                                        acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
+                                        acc[r0] = fmaf(m0.x * wf_mn, static_cast<float>(h0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_mn, static_cast<float>(h1), acc[r0 + 1]);
                                     }
                                     else
                                     {
@@ -1475,12 +1518,8 @@
                                         }
                                         else
                                         {
-                                            acc[r0] = device_fp32_contract::add(
-                                                acc[r0], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m0.x, wf_sc), static_cast<float>(d0)));
-                                            acc[r0 + 1] = device_fp32_contract::add(
-                                                acc[r0 + 1], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m1.x, wf_sc), static_cast<float>(d1)));
+                                            acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                            acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
                                         }
                                     }
                                 }
@@ -1727,6 +1766,11 @@
                             float wf_sc = 0.0f, wf_mn = 0.0f;
                             const std::uint32_t safe_lin = owns ? lin : (static_cast<std::uint32_t>(b) * uN);
                             unpackFastWeightBlock<GateUpCB, false>(wcur, w, wf_sc, wf_mn, wm, w_lay, safe_lin, static_cast<std::uint32_t>(b), uN, hw_same_phase, hw_sb_word, iq3xxs_grid, iq2s_grid);
+#if defined(__HIP_DEVICE_COMPILE__)
+                            if constexpr (GateUpCB == 12 || GateUpCB == 13)
+                                __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]),
+                                                      "+v"(w[4]), "+v"(w[5]), "+v"(w[6]), "+v"(w[7]));
+#endif
                             lin += uN;
                             if constexpr (kFusedHalfWave)
                             {
@@ -1773,14 +1817,10 @@
                                         h1 = rocm_integer_contract::signedDot4(a11.z, w[6], h1);
                                         h0 = rocm_integer_contract::signedDot4(a01.w, w[7], h0);
                                         h1 = rocm_integer_contract::signedDot4(a11.w, w[7], h1);
-                                        const float p0 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d0)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h0)));
-                                        const float p1 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d1)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h1)));
-                                        acc[r0] = device_fp32_contract::add(acc[r0], device_fp32_contract::multiply(m0.x, p0));
-                                        acc[r0 + 1] = device_fp32_contract::add(acc[r0 + 1], device_fp32_contract::multiply(m1.x, p1));
+                                        acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
+                                        acc[r0] = fmaf(m0.x * wf_mn, static_cast<float>(h0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_mn, static_cast<float>(h1), acc[r0 + 1]);
                                     }
                                     else
                                     {
@@ -1792,19 +1832,10 @@
                                         d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
                                         d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
                                         d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                        if constexpr (GateUpCB == 19)
+                                        if constexpr (!kFastIsAsym<GateUpCB>)
                                         {
                                             acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
                                             acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
-                                        }
-                                        else if constexpr (!kFastIsAsym<GateUpCB>)
-                                        {
-                                            acc[r0] = device_fp32_contract::add(
-                                                acc[r0], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m0.x, wf_sc), static_cast<float>(d0)));
-                                            acc[r0 + 1] = device_fp32_contract::add(
-                                                acc[r0 + 1], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m1.x, wf_sc), static_cast<float>(d1)));
                                         }
                                         else
                                         {
@@ -1888,14 +1919,10 @@
                                         h1 = rocm_integer_contract::signedDot4(a11.z, w[6], h1);
                                         h0 = rocm_integer_contract::signedDot4(a01.w, w[7], h0);
                                         h1 = rocm_integer_contract::signedDot4(a11.w, w[7], h1);
-                                        const float p0 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d0)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h0)));
-                                        const float p1 = device_fp32_contract::add(
-                                            device_fp32_contract::multiply(wf_sc, static_cast<float>(d1)),
-                                            device_fp32_contract::multiply(wf_mn, static_cast<float>(h1)));
-                                        acc[r0] = device_fp32_contract::add(acc[r0], device_fp32_contract::multiply(m0.x, p0));
-                                        acc[r0 + 1] = device_fp32_contract::add(acc[r0 + 1], device_fp32_contract::multiply(m1.x, p1));
+                                        acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
+                                        acc[r0] = fmaf(m0.x * wf_mn, static_cast<float>(h0), acc[r0]);
+                                        acc[r0 + 1] = fmaf(m1.x * wf_mn, static_cast<float>(h1), acc[r0 + 1]);
                                     }
                                     else
                                     {
@@ -1907,19 +1934,10 @@
                                         d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
                                         d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
                                         d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                        if constexpr (GateUpCB == 19)
+                                        if constexpr (!kFastIsAsym<GateUpCB>)
                                         {
                                             acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
                                             acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
-                                        }
-                                        else if constexpr (!kFastIsAsym<GateUpCB>)
-                                        {
-                                            acc[r0] = device_fp32_contract::add(
-                                                acc[r0], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m0.x, wf_sc), static_cast<float>(d0)));
-                                            acc[r0 + 1] = device_fp32_contract::add(
-                                                acc[r0 + 1], device_fp32_contract::multiply(
-                                                    device_fp32_contract::multiply(m1.x, wf_sc), static_cast<float>(d1)));
                                         }
                                         else
                                         {
@@ -2198,19 +2216,10 @@
                                     d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
                                     d0 = rocm_integer_contract::signedDot4(a01.w, w[7], d0);
                                     d1 = rocm_integer_contract::signedDot4(a11.w, w[7], d1);
-                                    if constexpr (DownCB == 19)
+                                    if constexpr (!kFastIsAsym<DownCB>)
                                     {
                                         acc[r0] = fmaf(m0.x * wf_sc, static_cast<float>(d0), acc[r0]);
                                         acc[r0 + 1] = fmaf(m1.x * wf_sc, static_cast<float>(d1), acc[r0 + 1]);
-                                    }
-                                    else if constexpr (!kFastIsAsym<DownCB>)
-                                    {
-                                        acc[r0] = device_fp32_contract::add(
-                                            acc[r0], device_fp32_contract::multiply(
-                                                device_fp32_contract::multiply(m0.x, wf_sc), static_cast<float>(d0)));
-                                        acc[r0 + 1] = device_fp32_contract::add(
-                                            acc[r0 + 1], device_fp32_contract::multiply(
-                                                device_fp32_contract::multiply(m1.x, wf_sc), static_cast<float>(d1)));
                                     }
                                     else
                                     {
