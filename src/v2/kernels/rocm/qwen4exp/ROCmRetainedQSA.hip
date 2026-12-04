@@ -33,6 +33,8 @@
 #include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeEquivalentMath.h"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
 #include "kernels/rocm/moe/ROCmOriginalRouterPhase.hip.inc"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -736,6 +738,142 @@ namespace
             dot_lo, dot_hi, act_lds[blk].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
     }
 
+    /** @brief Decode and accumulate one Q5_K K32 block against AS3 LDS Q8 activations (0-ULP exact). */
+    __device__ __forceinline__ float qsaConsumeQ5KBlock(
+        const QSAQ8Block48 __attribute__((opencl_local)) *act_lds,
+        unsigned blk,
+        uint2 ql01, uint2 ql23, std::uint32_t qh,
+        std::uint16_t primary, std::uint16_t secondary)
+    {
+        using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
+        const auto *a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local)) *>(act_lds[blk].qs);
+        const RawLdsInt4 a0 = a128[0];
+        const RawLdsInt4 a1 = a128[1];
+        const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+        constexpr std::int32_t ones = 0x01010101;
+        std::int32_t dot = 0, sum_a = 0;
+#pragma unroll
+        for (unsigned g = 0u; g < 4u; ++g)
+        {
+            const std::uint32_t raw = raws[g];
+            const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh >> (g * 4u)) & 0xFu);
+            const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh >> (g * 4u + 16u)) & 0xFu);
+            const std::int32_t w_lo = static_cast<std::int32_t>((raw & 0x0F0F0F0Fu) | hb_lo);
+            const std::int32_t w_hi = static_cast<std::int32_t>(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi);
+            dot = rocm_integer_contract::signedDot4(a0[g], w_lo, dot);
+            dot = rocm_integer_contract::signedDot4(a1[g], w_hi, dot);
+            sum_a = rocm_integer_contract::signedDot4(a0[g], ones, sum_a);
+            sum_a = rocm_integer_contract::signedDot4(a1[g], ones, sum_a);
+        }
+        NativeEmbeddingIQTables empty_iq{};
+        rocm_q8_residual::NativeDecoder decoder(empty_iq);
+        return decoder.template native_quantised_block_contribution_from_reduced_terms_rn<7u>(
+            dot, 0, act_lds[blk].scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+    }
+
+    /** @brief Zero-waste flat-task Q5_K projection over contiguous [c_begin, c_end) for UD-IQ1_S Wo. */
+    template <unsigned NT = kThreads, bool CompactPath = false, bool TwoWay = true>
+    __device__ __forceinline__ void qsaCompleteFlatQ5K(
+        const ROCmRetainedQSAProjection &proj,
+        unsigned c_begin,
+        unsigned c_end,
+        const QSAQ8Block48 *activated,
+        unsigned width,
+        float *lds_buf,
+        unsigned lds_floats,
+        bool split_q_gate,
+        float *dst_q,
+        float *dst_gate)
+    {
+        if (c_begin >= c_end)
+            return;
+        const unsigned tid = threadIdx.x;
+        const unsigned blocks = width >> 5;
+        const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(proj.k_partitions));
+        const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
+        const std::uint8_t *pay_base = proj.weights.payload;
+        const auto meta_planes = native_quantised_scale::metadataPlanes(proj.weights);
+        const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
+            (const unsigned char __attribute__((opencl_local)) *)activated);
+        auto *terms_lds = (float __attribute__((opencl_local)) *)(
+            (unsigned char __attribute__((opencl_local)) *)lds_buf);
+
+        const unsigned total_c = c_end - c_begin;
+        const unsigned per_col_floats = (CompactPath || (kb > 1u && kb <= 16u)) ? blocks : (blocks + kb);
+        const unsigned lds_col_cap = (lds_floats >= per_col_floats)
+            ? (lds_floats / per_col_floats)
+            : max(1u, lds_floats / blocks);
+        const unsigned chunks = (total_c + lds_col_cap - 1u) / lds_col_cap;
+        const unsigned max_chunk_cols = (total_c + chunks - 1u) / chunks;
+#pragma unroll 1
+        for (unsigned cb = c_begin; cb < c_end; cb += max_chunk_cols)
+        {
+            const unsigned cols = min(max_chunk_cols, c_end - cb);
+            const unsigned total_tasks = blocks * cols;
+            const auto col_div = full_hc_native::PrefixFastDiv32::make(cols);
+
+            const auto load_q5k = [&](unsigned t, uint2 &ql01, uint2 &ql23, std::uint32_t &qh,
+                                      std::uint16_t &p, std::uint16_t &s, unsigned &blk_out)
+            {
+                unsigned blk = 0u, lc = 0u;
+                col_div.divmod(t, blk, lc);
+                blk_out = blk;
+                const unsigned col = cb + lc;
+                const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
+                const std::uint8_t *src = pay_base + elem * 20u;
+                ql01 = qsaGlobalRead<uint2>(src);
+                ql23 = qsaGlobalRead<uint2>(src + 8u);
+                qh = qsaGlobalRead<std::uint32_t>(src + 16u);
+                const auto meta = rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, n_cols);
+                p = meta.primary;
+                s = meta.secondary;
+            };
+            if (tid < total_tasks)
+            {
+                if constexpr (TwoWay)
+                {
+                    uint2 ql01_0{}, ql23_0{}, ql01_1{}, ql23_1{};
+                    std::uint32_t qh_0 = 0u, qh_1 = 0u;
+                    std::uint16_t p0 = 0u, s0 = 0u, p1 = 0u, s1 = 0u;
+                    unsigned blk0 = 0u, blk1 = 0u;
+                    load_q5k(tid, ql01_0, ql23_0, qh_0, p0, s0, blk0);
+#pragma unroll 1
+                    for (unsigned t = tid; t < total_tasks; t += 2u * NT)
+                    {
+                        const bool has1 = (t + NT < total_tasks);
+                        if (has1)
+                            load_q5k(t + NT, ql01_1, ql23_1, qh_1, p1, s1, blk1);
+                        terms_lds[t] = qsaConsumeQ5KBlock(act_lds, blk0, ql01_0, ql23_0, qh_0, p0, s0);
+                        if (t + 2u * NT < total_tasks)
+                            load_q5k(t + 2u * NT, ql01_0, ql23_0, qh_0, p0, s0, blk0);
+                        if (has1)
+                            terms_lds[t + NT] = qsaConsumeQ5KBlock(act_lds, blk1, ql01_1, ql23_1, qh_1, p1, s1);
+                    }
+                }
+                else
+                {
+#pragma unroll 1
+                    for (unsigned t = tid; t < total_tasks; t += NT)
+                    {
+                        uint2 ql01{}, ql23{};
+                        std::uint32_t qh = 0u;
+                        std::uint16_t p = 0u, s = 0u;
+                        unsigned blk = 0u;
+                        load_q5k(t, ql01, ql23, qh, p, s, blk);
+                        terms_lds[t] = qsaConsumeQ5KBlock(act_lds, blk, ql01, ql23, qh, p, s);
+                    }
+                }
+            }
+
+            llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+            qsaFoldAndPublishChunk<NT, CompactPath>(
+                terms_lds, blocks, kb, cols, cb, lds_floats, col_div,
+                split_q_gate, proj.output, dst_q, dst_gate);
+            if (cb + max_chunk_cols < c_end)
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        }
+    }
+
     /** @brief Zero-waste flat-task copy-free ping-pong NT Q6_K projection over contiguous [c_begin, c_end). */
     template <unsigned NT = kThreads, bool CompactPath = false, bool TwoWay = true>
     __device__ __forceinline__ void qsaCompleteFlatQ6K(
@@ -1434,12 +1572,6 @@ namespace
         }
     }
 
-    /** @brief Compile-time codebook specialization for QSA Pre-Attention (backed by all-19 GeneralAll19). */
-    enum class QSACodebookMode : std::uint8_t { AllQ8, AllQ6K, GeneralAll19 };
-
-    /** @brief Compile-time codebook specialization for QSA Post-Attention Wo (backed by all-19 GeneralAll19). */
-    enum class QSAPostCodebookMode : std::uint8_t { Q8, Q6K, GeneralAll19 };
-
     /** @brief Resident ROCm cooperative QSA Pre-Attention megakernel. */
     template <QSACodebookMode Mode, bool CompactPath = false>
     __global__ __launch_bounds__(kThreads, 1)
@@ -1824,7 +1956,8 @@ namespace
         static_assert(Parts == 8 || Parts == 33, "Closed ROCm FP16 QSA partition program");
         constexpr bool kIsQ8 = (Mode == QSAPostCodebookMode::Q8);
         constexpr bool kIsQ6K = (Mode == QSAPostCodebookMode::Q6K);
-        constexpr bool kHasDedicatedPrefetch = kIsQ8 || kIsQ6K;
+        constexpr bool kIsQ5K = (Mode == QSAPostCodebookMode::Q5K);
+        constexpr bool kHasDedicatedPrefetch = kIsQ8 || kIsQ6K || kIsQ5K;
         constexpr unsigned kHalfPostThreads = kThreads >> 1; // 512 pairs
         constexpr unsigned kQ8Bursts = 4u; // 4 * 512 = 2,048 tasks prefetched in 16 waves (0B spills on gfx906!)
         constexpr unsigned kQ6Bursts = 2u; // 2 * 1024 = 2,048 tasks prefetched in 16 waves (reuses regs in tail -> 0B spills!)
@@ -1913,6 +2046,30 @@ namespace
                 };
                 ld_q6(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
                 ld_q6(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1, q6_ps1);
+            }
+            else if constexpr (kIsQ5K)
+            {
+                const std::uint8_t *w_pay = inv.wo.weights.payload;
+                const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
+                const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
+                const auto ld_q5 = [&](unsigned t, uint2 &ql01, uint2 &ql23, std::uint32_t &qh, std::uint32_t &ps)
+                {
+                    if (t < wo_tasks)
+                    {
+                        unsigned blk, lc;
+                        col_div.divmod(t, blk, lc);
+                        const unsigned col = wo_c_begin + lc;
+                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
+                        const std::uint8_t *src = w_pay + e * 20u;
+                        ql01 = qsaGlobalRead<uint2>(src);
+                        ql23 = qsaGlobalRead<uint2>(src + 8u);
+                        qh = qsaGlobalRead<std::uint32_t>(src + 16u);
+                        const auto meta = rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, wo_n);
+                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
+                    }
+                };
+                ld_q5(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
+                ld_q5(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1.x, q6_ps1);
             }
         }
 
@@ -2189,6 +2346,65 @@ namespace
                     kPostLdsFloats, false, nullptr, nullptr);
             }
         }
+        else if constexpr (kIsQ5K)
+        {
+            if (prefetch_wo)
+            {
+                const unsigned kb = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(inv.wo.k_partitions));
+                const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
+                    (const unsigned char __attribute__((opencl_local)) *)shared.wo_act);
+                auto *terms_lds = (float __attribute__((opencl_local)) *)(
+                    (unsigned char __attribute__((opencl_local)) *)wo_lds);
+                const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
+                const auto cons_q5 = [&](unsigned t, uint2 ql01, uint2 ql23, std::uint32_t qh, std::uint32_t ps)
+                {
+                    if (t < wo_tasks)
+                    {
+                        unsigned blk, lc;
+                        col_div.divmod(t, blk, lc);
+                        terms_lds[t] = qsaConsumeQ5KBlock(
+                            act_lds, blk, ql01, ql23, qh,
+                            static_cast<std::uint16_t>(ps & 0xFFFFu), static_cast<std::uint16_t>(ps >> 16));
+                    }
+                };
+                cons_q5(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
+                cons_q5(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1.x, q6_ps1);
+                if (wo_tasks > kQ6Bursts * kThreads)
+                {
+                    const std::uint8_t *w_pay = inv.wo.weights.payload;
+                    const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
+                    const auto ld_q5_tail = [&](unsigned t, uint2 &ql01, uint2 &ql23, std::uint32_t &qh, std::uint32_t &ps)
+                    {
+                        unsigned blk, lc;
+                        col_div.divmod(t, blk, lc);
+                        const unsigned col = wo_c_begin + lc;
+                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
+                        const std::uint8_t *src = w_pay + e * 20u;
+                        ql01 = qsaGlobalRead<uint2>(src);
+                        ql23 = qsaGlobalRead<uint2>(src + 8u);
+                        qh = qsaGlobalRead<std::uint32_t>(src + 16u);
+                        const auto meta = rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, wo_n);
+                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
+                    };
+#pragma unroll 1
+                    for (unsigned t = tid + kQ6Bursts * kThreads; t < wo_tasks; t += kThreads)
+                    {
+                        ld_q5_tail(t, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
+                        cons_q5(t, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
+                    }
+                }
+                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                qsaFoldAndPublishChunk<kThreads, false>(
+                    terms_lds, wo_blocks, kb, wo_cols, wo_c_begin, kPostLdsFloats,
+                    col_div, false, inv.wo.output, nullptr, nullptr);
+            }
+            else
+            {
+                qsaCompleteFlatQ5K<kThreads, false, false>(
+                    inv.wo, wo_c_begin, wo_c_end, shared.wo_act, wo_k, wo_lds,
+                    kPostLdsFloats, false, nullptr, nullptr);
+            }
+        }
         else
         {
             __shared__ QsaGeneralLds gen_lds;
@@ -2260,6 +2476,11 @@ namespace
     bool isQ6KROCmProj(const ROCmRetainedQSAProjection &p) noexcept
     {
         return p.weights.codebook_id == 8u && p.weights.scales && p.weights.mins && !p.weights.emins;
+    }
+
+    bool isQ5KROCmProj(const ROCmRetainedQSAProjection &p) noexcept
+    {
+        return p.weights.codebook_id == 7u && p.weights.scales && p.weights.mins && !p.weights.emins;
     }
 
     bool validROCmIndexerProj(const ROCmRetainedQSAIndexerProj &p, int expected_n, bool optional) noexcept
@@ -2405,16 +2626,32 @@ hipError_t prepareROCmRetainedQSAPreAttention(
             return hipErrorInvalidValue;
     }
 
-    const bool all_q8 = isQ8ROCmProj(resolved.wq) && isQ8ROCmProj(resolved.wk) && isQ8ROCmProj(resolved.wv) &&
-                        isQ8OrFloatingROCmIndexer(resolved.qsa_key) &&
-                        isQ8OrFloatingROCmIndexer(resolved.qsa_query);
-    const bool all_q6k = !all_q8 &&
-                         isQ6KROCmProj(resolved.wq) && isQ6KROCmProj(resolved.wk) && isQ6KROCmProj(resolved.wv) &&
-                         isQ6KOrFloatingROCmIndexer(resolved.qsa_key) &&
-                         isQ6KOrFloatingROCmIndexer(resolved.qsa_query);
-    const QSACodebookMode cb_mode = all_q8
-        ? QSACodebookMode::AllQ8
-        : (all_q6k ? QSACodebookMode::AllQ6K : QSACodebookMode::GeneralAll19);
+    const auto qsaProjSpec = [](const ROCmRetainedQSAProjection &p) noexcept -> std::uint8_t {
+        if (isQ8ROCmProj(p)) return 19u;
+        if (isQ6KROCmProj(p)) return 8u;
+        return 0xFFu;
+    };
+    const QSACodebookMode cb_mode = selectQSAPreCodebookMode(
+        qsaProjSpec(resolved.wq),
+        qsaProjSpec(resolved.wk),
+        qsaProjSpec(resolved.wv),
+        isQ8OrFloatingROCmIndexer(resolved.qsa_key) && isQ8OrFloatingROCmIndexer(resolved.qsa_query),
+        isQ6KOrFloatingROCmIndexer(resolved.qsa_key) && isQ6KOrFloatingROCmIndexer(resolved.qsa_query));
+    if (isQSAPreCompatCodebookMode(cb_mode))
+    {
+        LOG_WARN("[ROCmRetainedQSA] Slow compatibility-layer Pre-Attention codebook dispatch on ROCm:"
+                 << device << " (wq/wk/wv=" << int(resolved.wq.weights.codebook_id) << "/"
+                 << int(resolved.wk.weights.codebook_id) << "/" << int(resolved.wv.weights.codebook_id)
+                 << "). Add a specialized QSA Pre-Attention mode for production models.");
+        PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks",
+            std::to_string(int(resolved.wq.weights.codebook_id)) + "/" +
+            std::to_string(int(resolved.wk.weights.codebook_id)) + "/" +
+            std::to_string(int(resolved.wv.weights.codebook_id)));
+        PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_qsa_compat_codebook_dispatches", 1.0, "prepare_pre",
+            "ROCm:" + std::to_string(device), std::move(tags));
+    }
     const void *fn = selectQSAPreFunction(cb_mode, false);
     if (!fn)
         return hipErrorInvalidValue;
@@ -2539,9 +2776,21 @@ hipError_t prepareROCmRetainedQSAPostAttention(
         return hipErrorInvalidValue;
     const bool parts33 =
         a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33;
-    const QSAPostCodebookMode post_mode = isQ8ROCmProj(invocation.wo)
-        ? QSAPostCodebookMode::Q8
-        : (isQ6KROCmProj(invocation.wo) ? QSAPostCodebookMode::Q6K : QSAPostCodebookMode::GeneralAll19);
+    const std::uint8_t wo_spec = isQ8ROCmProj(invocation.wo)
+        ? 19u
+        : (isQ6KROCmProj(invocation.wo) ? 8u : (isQ5KROCmProj(invocation.wo) ? 7u : 0xFFu));
+    const QSAPostCodebookMode post_mode = selectQSAPostCodebookMode(wo_spec);
+    if (isQSAPostCompatCodebookMode(post_mode))
+    {
+        LOG_WARN("[ROCmRetainedQSA] Slow compatibility-layer Post-Attention codebook dispatch on ROCm:"
+                 << device << " (wo=" << int(invocation.wo.weights.codebook_id)
+                 << "). Add a specialized QSA Post-Attention mode for production models.");
+        PerfStatsCollector::Tags tags;
+        tags.emplace("codebook", std::to_string(int(invocation.wo.weights.codebook_id)));
+        PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_qsa_compat_codebook_dispatches", 1.0, "prepare_post",
+            "ROCm:" + std::to_string(device), std::move(tags));
+    }
     const void *fn = nullptr;
     if (parts33)
     {
@@ -2552,6 +2801,9 @@ hipError_t prepareROCmRetainedQSAPostAttention(
             break;
         case QSAPostCodebookMode::Q6K:
             fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<33, QSAPostCodebookMode::Q6K>);
+            break;
+        case QSAPostCodebookMode::Q5K:
+            fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<33, QSAPostCodebookMode::Q5K>);
             break;
         case QSAPostCodebookMode::GeneralAll19:
             fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<33, QSAPostCodebookMode::GeneralAll19>);
@@ -2567,6 +2819,9 @@ hipError_t prepareROCmRetainedQSAPostAttention(
             break;
         case QSAPostCodebookMode::Q6K:
             fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<8, QSAPostCodebookMode::Q6K>);
+            break;
+        case QSAPostCodebookMode::Q5K:
+            fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<8, QSAPostCodebookMode::Q5K>);
             break;
         case QSAPostCodebookMode::GeneralAll19:
             fn = reinterpret_cast<const void *>(&rocmRetainedQSAPostAttentionKernel<8, QSAPostCodebookMode::GeneralAll19>);

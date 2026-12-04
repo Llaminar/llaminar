@@ -298,8 +298,54 @@ TEST(Q8ResidualCorrectionDevice, ROCmRetainedPreAttentionGDN)
     GTEST_SKIP()<<"The retained pre-attention leaf requires a native 60-CU gfx906 participant";
 }
 
+/** @brief Build deterministic valid Q8_0 (19), Q6_K (8), or Q5_K (7) weights for GDN replay. */
+static std::unique_ptr<TensorBase> makeGDNReplayWeights(std::uint8_t cb, int n, int k, std::uint32_t seed)
+{
+    if (cb == 19u) {
+        return std::make_unique<Q8_0Tensor>(
+            std::vector<std::size_t>{unsigned(n), unsigned(k)}, nativeWeights(n, k));
+    }
+    const std::size_t sbs = (std::size_t(n) * std::size_t(k)) / 256u;
+    if (cb == 8u) {
+        std::vector<std::uint8_t> raw(sbs * sizeof(Q6_KBlock));
+        for (std::size_t sb = 0; sb < sbs; ++sb) {
+            Q6_KBlock blk{};
+            for (int i = 0; i < 128; ++i)
+                blk.ql[i] = static_cast<std::uint8_t>((sb * 31u + i * 17u + seed) & 0xFFu);
+            for (int i = 0; i < 64; ++i)
+                blk.qh[i] = static_cast<std::uint8_t>((sb * 13u + i * 29u + seed) & 0xFFu);
+            for (int i = 0; i < 16; ++i)
+                blk.scales[i] = static_cast<std::int8_t>(int((sb * 7u + i * 5u + seed) % 25u) - 12);
+            blk.d = fp32_to_fp16(0.00390625f * float(1 + int((sb + seed) % 4u)));
+            std::memcpy(raw.data() + sb * sizeof(Q6_KBlock), &blk, sizeof(blk));
+        }
+        return std::make_unique<Q6_KTensor>(
+            std::vector<std::size_t>{unsigned(n), unsigned(k)}, raw);
+    }
+    if (cb == 7u) {
+        std::vector<std::uint8_t> raw(sbs * sizeof(Q5_KBlock));
+        for (std::size_t sb = 0; sb < sbs; ++sb) {
+            Q5_KBlock blk{};
+            blk.d = fp32_to_fp16(0.00390625f * float(1 + int((sb + seed) % 4u)));
+            blk.dmin = fp32_to_fp16(0.001953125f * float(1 + int((sb * 3u + seed) % 4u)));
+            for (int i = 0; i < 12; ++i)
+                blk.scales[i] = static_cast<std::uint8_t>((sb * 19u + i * 11u + seed + 3u) & 0xFFu);
+            for (int i = 0; i < 32; ++i)
+                blk.qh[i] = static_cast<std::uint8_t>((sb * 23u + i * 7u + seed) & 0xFFu);
+            for (int i = 0; i < 128; ++i)
+                blk.qs[i] = static_cast<std::uint8_t>((sb * 37u + i * 13u + seed) & 0xFFu);
+            std::memcpy(raw.data() + sb * sizeof(Q5_KBlock), &blk, sizeof(blk));
+        }
+        return std::make_unique<Q5_KTensor>(
+            std::vector<std::size_t>{unsigned(n), unsigned(k)}, raw);
+    }
+    throw std::invalid_argument("Unsupported GDN replay codebook");
+}
+
 /** @brief Replay the full GDN attention megakernel (HC + QKV/Z/A/B + conv + recurrence + gated_norm + ssm_out) against staged ROCm. */
-static void proveRetainedFullGDNMegakernel(DeviceId device, int n_k_heads, int n_v_heads)
+static void proveRetainedFullGDNMegakernel(
+    DeviceId device, int n_k_heads, int n_v_heads,
+    std::uint8_t qkv_cb = 19u, std::uint8_t out_cb = 19u, bool run_timing = true)
 {
     constexpr int H=2560,K=4*H,R=320,D=128;
     const int QKV=2*n_k_heads*D+n_v_heads*D;
@@ -312,21 +358,22 @@ static void proveRetainedFullGDNMegakernel(DeviceId device, int n_k_heads, int n
     worker.submitAndWait([&] {
         Storage storage{device,backend,ExplicitGPUStream(worker.getOrCreateAuxiliaryStream("full_gdn_mk_replay")).get()};
         const std::array shapes{std::array{R,K},std::array{K,R},std::array{QKV,H},std::array{Z,H},std::array{H,Z}};
-        std::array<std::vector<std::uint8_t>,5> originals;
-        std::array<std::unique_ptr<Q8_0Tensor>,5> sources;
+        const std::array<std::uint8_t,5> role_cbs{19u, 19u, qkv_cb, qkv_cb, out_cb};
+        std::array<std::unique_ptr<TensorBase>,5> sources;
         std::array<test::GpuPreparedGemm,5> prepared;
         std::array<DeviceNativeQuantisedMatrixDesc,5> weights;
+        const unsigned ctx_salt = unsigned(n_v_heads) * 1024u + unsigned(qkv_cb) * 32u + unsigned(out_cb);
         for(unsigned role=0;role<shapes.size();++role) {
             const auto n=shapes[role][0],k=shapes[role][1];
-            originals[role]=nativeWeights(n,k);
-            sources[role]=std::make_unique<Q8_0Tensor>(std::vector<std::size_t>{unsigned(n),unsigned(k)},originals[role]);
+            sources[role]=makeGDNReplayWeights(role_cbs[role], n, k, role * 17u + ctx_salt);
             prepared[role]=test::makeGpuPreparedGemm(sources[role].get(),device,
-                "full_gdn.orig."+std::to_string(n_v_heads)+"."+std::to_string(role),
-                ModelContextId{890000+unsigned(n_v_heads)*16u+role});
+                "full_gdn.orig."+std::to_string(ctx_salt)+"."+std::to_string(role),
+                ModelContextId{890000+ctx_salt*8u+role});
             auto* engine=prepared[role].kernel;
             engine->setGPUStream(storage.stream);
-            require(engine->exportNativeQuantisedMatrixDesc(weights[role])&&weights[role].valid()&&weights[role].codebook_id==19,
-                    "Original native Q8 prepared operands");
+            require(engine->exportNativeQuantisedMatrixDesc(weights[role])&&weights[role].valid()&&
+                    weights[role].codebook_id==role_cbs[role],
+                    "Original native prepared operands");
         }
         auto* residual=storage.allocate<float>(K);
         auto* previous=storage.allocate<float>(H);
@@ -545,6 +592,8 @@ static void proveRetainedFullGDNMegakernel(DeviceId device, int n_k_heads, int n
             }
         }
         // Hardware timing comparison (500 graph replays on MI50) + per-phase breakdown
+        require(!cand.general_codebooks, "Specialized Unsloth GDN mode must not fall into GeneralAll19 compat layer");
+        if (run_timing) {
         hipEvent_t t0{}, t1{};
         require(hipEventCreate(&t0)==hipSuccess&&hipEventCreate(&t1)==hipSuccess,"Events");
         for(unsigned side=0;side<2;++side) {
@@ -626,6 +675,7 @@ static void proveRetainedFullGDNMegakernel(DeviceId device, int n_k_heads, int n
             });
         }
         (void)hipEventDestroy(t0); (void)hipEventDestroy(t1);
+        }
         require(backend->synchronizeStream(storage.stream,device.ordinal),"Sync");
         for(auto& g:graphs) g.reset();
     });
@@ -642,6 +692,28 @@ TEST(Q8ResidualCorrectionDevice, ROCmRetainedFullGDNMegakernelReplay)
            (device.isa_target!="gfx906"&&!device.isa_target.starts_with("gfx906:")))continue;
         proveRetainedFullGDNMegakernel(DeviceId::rocm(device.ordinal),4,12);
         proveRetainedFullGDNMegakernel(DeviceId::rocm(device.ordinal),8,24);
+        return;
+    }
+    GTEST_SKIP()<<"The retained full GDN megakernel requires a native 60-CU gfx906 participant";
+}
+
+/** @test Bit-exact parity across all specialized Unsloth QFN GDN (Q6_K / Q5_K / Q8_0) decode modes. */
+TEST(Q8ResidualCorrectionDevice, ROCmRetainedFullGDNUnslothCodebooksReplay)
+{
+    auto* backend=getBackendFor(DeviceId::rocm(0));
+    require(backend&&backend->deviceCount()>0,"ROCm lane requires at least one visible physical device");
+    const auto& metadata=rocmHardwareMetadata();
+    for(std::size_t index=0;index<metadata.size();++index) {
+        const auto& device=metadata.at(static_cast<int>(index));
+        if(device.compute_units!=60||device.native_wave_width!=64||
+           (device.isa_target!="gfx906"&&!device.isa_target.starts_with("gfx906:")))continue;
+        const DeviceId dev = DeviceId::rocm(device.ordinal);
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 8u, 19u, false); // Q6K_Q8Out
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 8u, 8u,  false); // Q6K_Q6K
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 19u, 8u, false); // Q8_Q6K
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 19u, false); // Q5K_Q8Out
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 7u, 7u,  false); // Q5K_Q5K
+        proveRetainedFullGDNMegakernel(dev, 4, 12, 8u, 7u,  false); // Q6K_Q5K
         return;
     }
     GTEST_SKIP()<<"The retained full GDN megakernel requires a native 60-CU gfx906 participant";

@@ -568,7 +568,7 @@ namespace llaminar2::rocm::mapped_follower_moe
      * Identical to `makeFastGateUpDescPair` except validates `DeviceMoEProjectionSet::Complete`
      * (whole experts owned by apportioned overlay followers).
      */
-    template<std::uint8_t GateCB, bool AllowExpanded>
+    template<std::uint8_t GateCB, bool AllowExpanded, std::uint8_t UpCB = GateCB>
     __device__ __forceinline__ FastGateUpDescPair followerGateUpDescPair(
         const DeviceMoEExpertDescriptorView *experts_table,
         const std::uint8_t *local_mask,
@@ -579,9 +579,12 @@ namespace llaminar2::rocm::mapped_follower_moe
     {
         constexpr bool kDynamic = (GateCB == kFastDynamicCodebook);
         using Traits = rocm_q8_residual::NativeDecoder::CodebookTraits<kDynamic ? 19u : GateCB>;
+        using UpTraits = rocm_q8_residual::NativeDecoder::CodebookTraits<kDynamic ? 19u : UpCB>;
         constexpr bool kNeedMins =
-            kDynamic || Traits::requires_secondary_metadata || nativeQuantisedSuperblockCodable(kDynamic ? 19u : GateCB);
-        constexpr bool kNeedEmins = kDynamic || (GateCB == 10u);
+            kDynamic || Traits::requires_secondary_metadata || UpTraits::requires_secondary_metadata ||
+            nativeQuantisedSuperblockCodable(kDynamic ? 19u : GateCB) ||
+            nativeQuantisedSuperblockCodable(kDynamic ? 19u : UpCB);
+        constexpr bool kNeedEmins = kDynamic || (GateCB == 10u) || (UpCB == 10u);
         FastGateUpDescPair out{};
         out.gate.parts = 1u;
         out.gate.partition_blocks = reduction >> 5;
@@ -713,7 +716,7 @@ namespace llaminar2::rocm::mapped_follower_moe
      * paired Gate/Up/SwiGLU -> direct-to-mapped preweighted Down -> return metadata
      * & timeline release -> dynamic service telemetry in ONE resident launch.
      */
-    template<std::uint8_t GateCB, std::uint8_t DownCB, bool AllowExpanded = false>
+    template<std::uint8_t GateCB, std::uint8_t DownCB, bool AllowExpanded = false, std::uint8_t UpCB = GateCB>
     __global__ __launch_bounds__(1024, 1) void fastMappedFollowerMoEKernel(
         MappedFollowerMoEArgs args,
         unsigned dynamic_bytes,
@@ -996,7 +999,7 @@ namespace llaminar2::rocm::mapped_follower_moe
                             asGlobal(gate_partials_out)[std::size_t(k) * F + o] = 0.0f;
                         continue;
                     }
-                    const FastGateUpDescPair pair = followerGateUpDescPair<GateCB, AllowExpanded>(
+                    const FastGateUpDescPair pair = followerGateUpDescPair<GateCB, AllowExpanded, UpCB>(
                         experts_table, local_mask, static_cast<unsigned>(expert), policy_parts, exec_mask, H);
                     if (__builtin_expect(!pair.local_native || (!pair.gate.ready && !pair.up.ready), 0))
                     {
@@ -1015,16 +1018,21 @@ namespace llaminar2::rocm::mapped_follower_moe
                     const std::uint8_t g_cb = waveUniform(g_rec.codebook);
                     const std::uint8_t u_cb = waveUniform(u_rec.codebook);
                     constexpr bool kDynamicGate = (GateCB == kFastDynamicCodebook);
+                    constexpr bool kSplitGateUp = (UpCB != GateCB);
                     if constexpr (!AllowExpanded && !kDynamicGate)
                     {
-                        if (__builtin_expect(!g_ready || !u_ready || g_cb != GateCB || u_cb != GateCB ||
-                                             g_parts != u_parts || g_width != u_width, 0))
+                        if (__builtin_expect(!g_ready || !u_ready ||
+                                             g_parts != u_parts || g_width != u_width ||
+                                             (kSplitGateUp
+                                                  ? !((g_cb == GateCB && u_cb == UpCB) || (g_cb == UpCB && u_cb == GateCB))
+                                                  : (g_cb != GateCB || u_cb != GateCB)),
+                                             0))
                             __builtin_trap();
                     }
                     constexpr bool kGateSec = kDynamicGate
                         ? true
                         : rocm_q8_residual::NativeDecoder::CodebookTraits<kDynamicGate ? 19u : GateCB>::requires_secondary_metadata;
-                    const bool paired_fast = !kDynamicGate && (!AllowExpanded ||
+                    const bool paired_fast = !kDynamicGate && !kSplitGateUp && (!AllowExpanded ||
                         waveUniform(g_ready && u_ready && (g_cb == u_cb) && (g_parts == u_parts) && (g_width == u_width)));
 
 #pragma unroll 1
@@ -1099,6 +1107,14 @@ namespace llaminar2::rocm::mapped_follower_moe
                                             if (__builtin_expect(rec.codebook == GateCB, 1))
                                                 val = fastPartition<GateCB>(
                                                     decoder, rec.payload, rec.scales, rec.mins, rec.emins, rec.metadata_layout, n, F, bf, bl, q8_lds);
+                                            else if constexpr (kSplitGateUp)
+                                            {
+                                                if (__builtin_expect(rec.codebook == UpCB, 1))
+                                                    val = fastPartition<UpCB>(
+                                                        decoder, rec.payload, rec.scales, rec.mins, rec.emins, rec.metadata_layout, n, F, bf, bl, q8_lds);
+                                                else
+                                                    __builtin_trap();
+                                            }
                                             else
                                                 __builtin_trap();
                                             if (role == 0u) gg = val; else uu = val;

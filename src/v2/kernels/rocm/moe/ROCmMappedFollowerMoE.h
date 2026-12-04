@@ -134,17 +134,37 @@ namespace llaminar2::rocm
     const void *fastMappedFollowerMoEShard0Function(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
 
-    /** @brief Lookup Shard 1 mapped follower specializations (IQ1/IQ2/IQ3/IQ4 & mixed pairs). */
+    /** @brief Lookup Shard 1 mapped follower specializations (IQ1/IQ2/IQ3/IQ4 & Unsloth mixed pairs). */
     const void *fastMappedFollowerMoEShard1Function(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
 
-    /** @brief Resolve the compiled specialized resident follower kernel for physical masks. */
-    inline const void *fastMappedFollowerMoEKernelFunction(
+    /** @brief Return the explicit slow dynamic compatibility-layer follower kernel. */
+    const void *fastMappedFollowerMoECompatFunction() noexcept;
+
+    /** @brief Lookup only compile-time specialized non-compat mapped follower kernels. */
+    inline const void *fastMappedFollowerMoESpecializedFunction(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
     {
         if (const void *fn = fastMappedFollowerMoEShard0Function(gate_mask, down_mask))
             return fn;
         return fastMappedFollowerMoEShard1Function(gate_mask, down_mask);
+    }
+
+    /** @brief Return whether @p fn is the slow dynamic compatibility-layer follower kernel. */
+    inline bool isFastMappedFollowerMoECompatFunction(const void *fn) noexcept
+    {
+        return fn != nullptr && fn == fastMappedFollowerMoECompatFunction();
+    }
+
+    /** @brief Resolve the compiled resident follower kernel (specialized first, then slow compat layer). */
+    inline const void *fastMappedFollowerMoEKernelFunction(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
+    {
+        if (const void *fn = fastMappedFollowerMoESpecializedFunction(gate_mask, down_mask))
+            return fn;
+        if (gate_mask != 0u && down_mask != 0u)
+            return fastMappedFollowerMoECompatFunction();
+        return nullptr;
     }
 
     /**

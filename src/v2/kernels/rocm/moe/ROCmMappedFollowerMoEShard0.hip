@@ -7,8 +7,12 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
@@ -144,6 +148,19 @@ namespace llaminar2::rocm
         const void *fn = fastMappedFollowerMoEKernelFunction(args.gate_execution_mask, args.down_execution_mask);
         if (!fn)
             throw std::invalid_argument("ROCm mapped follower MoE has no compiled specialized kernel for execution masks");
+        if (isFastMappedFollowerMoECompatFunction(fn))
+        {
+            std::ostringstream mask_oss;
+            mask_oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
+            LOG_WARN("[ROCmMappedFollowerMoE] Slow compatibility-layer codebook dispatch on ROCm:"
+                     << device.ordinal << " (masks gate/down=" << mask_oss.str()
+                     << "). Add a specialized follower decode shard for production models.");
+            PerfStatsCollector::Tags tags;
+            tags.emplace("masks", mask_oss.str());
+            PerfStatsCollector::addCounter(
+                "forward_graph", "rocm_mapped_follower_compat_codebook_dispatches", 1.0, "prepare",
+                "ROCm:" + std::to_string(device.ordinal), std::move(tags));
+        }
 
         constexpr std::size_t static_lds = sizeof(mapped_follower_moe::MappedFollowerStaticLds);
         if (hardware.compute_units <= 0 || hardware.lds_per_block <= static_lds)

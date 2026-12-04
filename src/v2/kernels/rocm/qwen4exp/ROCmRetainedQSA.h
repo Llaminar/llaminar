@@ -23,6 +23,64 @@ namespace llaminar2::rocm::retained_qsa
     inline constexpr unsigned kMaxROCmRetainedQSAQHeads = 24u;
     inline constexpr unsigned kMaxROCmRetainedQSAKVHeads = 2u;
 
+    /**
+     * @brief Compile-time codebook specialization for QSA Pre-Attention.
+     *
+     * Covers every quantized Unsloth QFN QSA pre-attention mix (`Q8_0` and `Q6_K`);
+     * `GeneralAll19` is an explicit slow compatibility layer only.
+     */
+    enum class QSACodebookMode : std::uint8_t
+    {
+        AllQ8 = 0,
+        AllQ6K,
+        GeneralAll19
+    };
+
+    /**
+     * @brief Compile-time codebook specialization for QSA Post-Attention Wo.
+     *
+     * Covers every quantized Unsloth QFN QSA output-projection mix (`Q8_0`, `Q6_K`, `Q5_K`);
+     * `GeneralAll19` is an explicit slow compatibility layer only.
+     */
+    enum class QSAPostCodebookMode : std::uint8_t
+    {
+        Q8 = 0,
+        Q6K,
+        Q5K,
+        GeneralAll19
+    };
+
+    /** @brief Classify (wq, wk, wv) codebook IDs into a specialized or compat QSA Pre mode. */
+    constexpr QSACodebookMode selectQSAPreCodebookMode(
+        std::uint8_t wq_cb, std::uint8_t wk_cb, std::uint8_t wv_cb,
+        bool idx_q8_ok = true, bool idx_q6k_ok = true) noexcept
+    {
+        if (wq_cb == 19u && wk_cb == 19u && wv_cb == 19u && idx_q8_ok)
+            return QSACodebookMode::AllQ8;
+        if (wq_cb == 8u && wk_cb == 8u && wv_cb == 8u && idx_q6k_ok)
+            return QSACodebookMode::AllQ6K;
+        return QSACodebookMode::GeneralAll19;
+    }
+
+    /** @brief Classify Wo codebook ID into a specialized or compat QSA Post mode. */
+    constexpr QSAPostCodebookMode selectQSAPostCodebookMode(std::uint8_t wo_cb) noexcept
+    {
+        if (wo_cb == 19u) return QSAPostCodebookMode::Q8;
+        if (wo_cb == 8u)  return QSAPostCodebookMode::Q6K;
+        if (wo_cb == 7u)  return QSAPostCodebookMode::Q5K;
+        return QSAPostCodebookMode::GeneralAll19;
+    }
+
+    constexpr bool isQSAPreCompatCodebookMode(QSACodebookMode mode) noexcept
+    {
+        return mode == QSACodebookMode::GeneralAll19;
+    }
+
+    constexpr bool isQSAPostCompatCodebookMode(QSAPostCodebookMode mode) noexcept
+    {
+        return mode == QSAPostCodebookMode::GeneralAll19;
+    }
+
     /** @brief Prepared NativeQuantised projection and its canonical ROCm M1 K-partition count. */
     struct ROCmRetainedQSAProjection
     {

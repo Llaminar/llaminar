@@ -26,11 +26,13 @@ namespace llaminar2::rocm
             LLAMINAR_FOLLOWER_IQ(4u, 19u, false)
             LLAMINAR_FOLLOWER_IQ(24u, 24u, false)
             LLAMINAR_FOLLOWER_IQ(24u, 24u, true)
+            LLAMINAR_FOLLOWER_IQ(24u, 4u, false)
+            LLAMINAR_FOLLOWER_IQ(24u, 6u, false)
             LLAMINAR_FOLLOWER_IQ(24u, 7u, false)
             LLAMINAR_FOLLOWER_IQ(24u, 8u, false)
             LLAMINAR_FOLLOWER_IQ(24u, 19u, false)
 
-            // All 7 IQ1/IQ2/IQ3 grid codebooks (homogeneous + common mixed GGUF pairs).
+            // All 7 IQ1/IQ2/IQ3 grid codebooks (homogeneous + all Unsloth QFN mixed pairs).
             LLAMINAR_FOLLOWER_IQ(11u, 11u, false)
             LLAMINAR_FOLLOWER_IQ(12u, 12u, false)
             LLAMINAR_FOLLOWER_IQ(13u, 13u, false)
@@ -41,17 +43,36 @@ namespace llaminar2::rocm
             LLAMINAR_FOLLOWER_IQ(17u, 17u, false)
             LLAMINAR_FOLLOWER_IQ(11u, 5u, false)
             LLAMINAR_FOLLOWER_IQ(11u, 8u, false)
+            LLAMINAR_FOLLOWER_IQ(12u, 4u, false)
+            LLAMINAR_FOLLOWER_IQ(12u, 6u, false)
+            LLAMINAR_FOLLOWER_IQ(12u, kNativeQuantisedQ2_0Codebook, false)
+            LLAMINAR_FOLLOWER_IQ(13u, 4u, false)
             LLAMINAR_FOLLOWER_IQ(13u, 5u, false)
+            LLAMINAR_FOLLOWER_IQ(13u, 6u, false)
             LLAMINAR_FOLLOWER_IQ(13u, 8u, false)
+            LLAMINAR_FOLLOWER_IQ(13u, kNativeQuantisedQ2_0Codebook, false)
+            LLAMINAR_FOLLOWER_IQ(14u, kNativeQuantisedQ2_0Codebook, false)
+            LLAMINAR_FOLLOWER_IQ(15u, 4u, false)
+            LLAMINAR_FOLLOWER_IQ(15u, kNativeQuantisedQ2_0Codebook, false)
 
 #undef LLAMINAR_FOLLOWER_IQ
         }
 
-        // Complete runtime-dispatched all-18-codebook general follower entry covering every
-        // arbitrary (Gate, Up, Down) GGUF quantization mix and multi-codebook dynamic union.
-        if (gate_mask != 0u && down_mask != 0u)
-            return reinterpret_cast<const void *>(&fastMappedFollowerMoEKernel<kFastDynamicCodebook, kFastDynamicCodebook, true>);
+        // UD-IQ1_S split Gate=IQ2_S (13) / Up=IQ2_XXS (15) with Down=Q2_0 (26).
+        constexpr std::uint32_t kSplitIq2sIq2xxs = (std::uint32_t{1} << 13u) | (std::uint32_t{1} << 15u);
+        constexpr std::uint32_t kQ2_0Mask = std::uint32_t{1} << kNativeQuantisedQ2_0Codebook;
+        if (gate_mask == kSplitIq2sIq2xxs && down_mask == kQ2_0Mask)
+            return reinterpret_cast<const void *>(
+                &fastMappedFollowerMoEKernel<13u, kNativeQuantisedQ2_0Codebook, false, 15u>);
+
         return nullptr;
+    }
+
+    const void *fastMappedFollowerMoECompatFunction() noexcept
+    {
+        using namespace mapped_follower_moe;
+        return reinterpret_cast<const void *>(
+            &fastMappedFollowerMoEKernel<kFastDynamicCodebook, kFastDynamicCodebook, true>);
     }
 
 } // namespace llaminar2::rocm

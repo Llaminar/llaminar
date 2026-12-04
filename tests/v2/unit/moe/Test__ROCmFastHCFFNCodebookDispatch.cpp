@@ -9,6 +9,9 @@
 
 #include "kernels/rocm/gemm/ROCmFastFullNativeHCFFN.h"
 #include "kernels/rocm/gemm/ROCmMappedRetainedHCFFN.h"
+#include "kernels/rocm/gemm/RetainedPreAttentionDevice.h"
+#include "kernels/rocm/moe/ROCmMappedFollowerMoE.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedQSA.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <array>
@@ -199,7 +202,59 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothQFNQuantMixesWithoutCompatFa
             args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false);
         EXPECT_EQ(selected_compact, compact) << c.label;
         EXPECT_FALSE(isFastFullNativeHCFFNCompatFunction(selected_compact)) << c.label;
+
+        const void *follower_spec = fastMappedFollowerMoESpecializedFunction(c.routed_gate, c.routed_down);
+        const void *follower = fastMappedFollowerMoEKernelFunction(c.routed_gate, c.routed_down);
+        EXPECT_NE(follower_spec, nullptr) << "follower " << c.label;
+        EXPECT_EQ(follower, follower_spec) << "follower " << c.label;
+        EXPECT_FALSE(isFastMappedFollowerMoECompatFunction(follower)) << "follower " << c.label;
     }
+}
+
+TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothGDNAndQSADecodeModesWithoutCompatFallback)
+{
+    using pre_attention_probe::GDNCodebookMode;
+    using pre_attention_probe::isGDNCompatCodebookMode;
+    using pre_attention_probe::selectGDNCodebookMode;
+    using retained_qsa::QSACodebookMode;
+    using retained_qsa::QSAPostCodebookMode;
+    using retained_qsa::isQSAPostCompatCodebookMode;
+    using retained_qsa::isQSAPreCompatCodebookMode;
+    using retained_qsa::selectQSAPostCodebookMode;
+    using retained_qsa::selectQSAPreCodebookMode;
+
+    // Every quantized Unsloth QFN GDN (qkv/z, ssm_out) combination resolves to a specialized mode.
+    struct GdnCase { std::uint8_t qkv; std::uint8_t out; GDNCodebookMode expected; };
+    const std::array<GdnCase, 7> gdn_cases{{
+        {19u, 19u, GDNCodebookMode::AllQ8},     // Q8_0, UD-Q6_K_XL, UD-Q5_K_XL, UD-Q4_K_XL
+        {8u,  19u, GDNCodebookMode::Q6K_Q8Out}, // UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS
+        {8u,  8u,  GDNCodebookMode::Q6K_Q6K},   // UD-IQ3_XXS (35L)
+        {19u, 8u,  GDNCodebookMode::Q8_Q6K},    // UD-IQ3_XXS (1L)
+        {7u,  19u, GDNCodebookMode::Q5K_Q8Out}, // UD-Q2_0, UD-IQ1_M (30L)
+        {7u,  7u,  GDNCodebookMode::Q5K_Q5K},   // UD-IQ1_S (30L)
+        {8u,  7u,  GDNCodebookMode::Q6K_Q5K},   // UD-IQ1_S (6L)
+    }};
+    for (const auto &c : gdn_cases)
+    {
+        const auto m = selectGDNCodebookMode(c.qkv, c.qkv, c.out, true);
+        EXPECT_EQ(m, c.expected);
+        EXPECT_FALSE(isGDNCompatCodebookMode(m));
+    }
+    EXPECT_TRUE(isGDNCompatCodebookMode(selectGDNCodebookMode(5u, 5u, 19u, true)));
+    EXPECT_TRUE(isGDNCompatCodebookMode(selectGDNCodebookMode(8u, 19u, 19u, true)));
+
+    // Every quantized Unsloth QFN QSA Pre (Q8_0, Q6_K) and Post Wo (Q8_0, Q6_K, Q5_K) resolves specialized.
+    EXPECT_EQ(selectQSAPreCodebookMode(19u, 19u, 19u), QSACodebookMode::AllQ8);
+    EXPECT_FALSE(isQSAPreCompatCodebookMode(selectQSAPreCodebookMode(19u, 19u, 19u)));
+    EXPECT_EQ(selectQSAPreCodebookMode(8u, 8u, 8u), QSACodebookMode::AllQ6K);
+    EXPECT_FALSE(isQSAPreCompatCodebookMode(selectQSAPreCodebookMode(8u, 8u, 8u)));
+    EXPECT_TRUE(isQSAPreCompatCodebookMode(selectQSAPreCodebookMode(5u, 5u, 5u)));
+
+    EXPECT_EQ(selectQSAPostCodebookMode(19u), QSAPostCodebookMode::Q8);
+    EXPECT_EQ(selectQSAPostCodebookMode(8u), QSAPostCodebookMode::Q6K);
+    EXPECT_EQ(selectQSAPostCodebookMode(7u), QSAPostCodebookMode::Q5K);
+    EXPECT_FALSE(isQSAPostCompatCodebookMode(selectQSAPostCodebookMode(7u)));
+    EXPECT_TRUE(isQSAPostCompatCodebookMode(selectQSAPostCodebookMode(5u)));
 }
 
 TEST(ROCmFastHCFFNCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompatLayer)
@@ -214,13 +269,17 @@ TEST(ROCmFastHCFFNCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompatLayer
     EXPECT_EQ(fastFullNativeHCFFNSpecializedFunction(custom), nullptr);
     EXPECT_EQ(fastFullNativeHCFFNSpecializedCompactFunction(custom), nullptr);
     EXPECT_EQ(fastMappedFFNSuffixSpecializedFunction(custom), nullptr);
+    EXPECT_EQ(fastMappedFollowerMoESpecializedFunction(custom.routed_gate, custom.routed_down), nullptr);
 
     const void *compat_full = fastFullNativeHCFFNKernelFunction(custom);
     const void *compat_mapped = fastMappedFFNSuffixKernelFunction(custom);
+    const void *compat_follower = fastMappedFollowerMoEKernelFunction(custom.routed_gate, custom.routed_down);
     EXPECT_NE(compat_full, nullptr);
     EXPECT_NE(compat_mapped, nullptr);
+    EXPECT_NE(compat_follower, nullptr);
     EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(compat_full));
     EXPECT_TRUE(isFastMappedFFNSuffixCompatFunction(compat_mapped));
+    EXPECT_TRUE(isFastMappedFollowerMoECompatFunction(compat_follower));
 
     // When allow_compat=false, compact selection must refuse to silently return CompatCompact.
     const auto args = makeCompactEligibleArgs(custom);
