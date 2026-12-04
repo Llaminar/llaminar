@@ -27,7 +27,9 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     // A positive prefix activates at least two experts, each with 32
     // Gate/Up column tiles. On GB10 this exceeds the resident grid and forces
     // the same CTA to republish its shared epilogue for a later tile.
-    constexpr int capacity = 19, width = 256, intermediate = 1024, groups = 2, rank = 128;
+    // Three full K stripes exercise both halves and reuse the first; the
+    // final output tile has one live column and the final row tile is partial.
+    constexpr int capacity = 19, width = 256, intermediate = 1024, groups = 2, rank = 129, groupWidth = 768;
     constexpr int hc = 4, mixWidth = (2 + hc) * hc, experts = 3, topK = 2, slots = capacity * topK;
     constexpr auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
     constexpr int gateParts = 4, downParts = 4;
@@ -47,9 +49,11 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     DeviceBuffer<std::int32_t> live(3), tokens(capacity);
     const auto rows = llaminar2::DeviceRowRange::deviceCounted(capacity, live.data + 1);
     const RowExtent extent{capacity, live.data + 1};
-    DeviceBuffer<float> attention(capacity * width), residual(capacity * hc * width), layerTrunk(capacity * hc * width);
-    DeviceBuffer<float> lowWeight(groups * rank * (width / groups)), outWeight(width * groups * rank),
+    DeviceBuffer<float> attention(capacity * groups * groupWidth), residual(capacity * hc * width), layerTrunk(capacity * hc * width);
+    DeviceBuffer<float> lowWeight(groups * rank * groupWidth), outWeight(width * groups * rank),
         mixWeight(mixWidth * hc * width);
+    constexpr unsigned q8BlockBytes = 34, q8ValuesPerBlock = 32;
+    DeviceBuffer<std::uint8_t> lowWeightQ8(groups * rank * (groupWidth / q8ValuesPerBlock) * q8BlockBytes);
     DeviceBuffer<float> low(capacity * groups * rank), wo(capacity * width), mixes(capacity * mixWidth),
         normalized(capacity * width), attnPost(capacity * hc), attnComb(capacity * hc * hc),
         ffnPost(capacity * hc), ffnComb(capacity * hc * hc), gain(width), mixScale(3), mixBase(mixWidth);
@@ -82,6 +86,18 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     DeviceBuffer<float *> cRefs(1);
 
     upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
+    std::vector<std::uint8_t> recordedQ8(lowWeightQ8.count);
+    constexpr std::array<std::uint16_t, 6> scales{0x1400, 0x1700, 0x1980, 0x0001, 0x8000, 0x9a00};
+    for (std::size_t block = 0; block < recordedQ8.size() / q8BlockBytes; ++block)
+    {
+        auto *const packed = recordedQ8.data() + block * q8BlockBytes;
+        const auto scale = scales[block % scales.size()];
+        packed[0] = static_cast<std::uint8_t>(scale);
+        packed[1] = static_cast<std::uint8_t>(scale >> 8u);
+        for (unsigned v = 0; v < q8ValuesPerBlock; ++v)
+            packed[2 + v] = static_cast<std::uint8_t>(131u * block + 13u * v + 217u);
+    }
+    upload(lowWeightQ8, recordedQ8);
     upload(outWeight, randomVector(outWeight.count, 3252u, 0.07f));
     upload(mixWeight, randomVector(mixWeight.count, 9417u, 0.04f));
     upload(gain, std::vector<float>(width, 0.9375f));
@@ -146,8 +162,6 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         .mixes = mixes.data, .scale = mixScale.data, .base = mixBase.data, .gain = gain.data,
         .output = normalized.data, .post = ffnPost.data, .comb = ffnComb.data};
     const HCWriteArgs terminal{extent, hc, width, combined.data, ffnPost.data, ffnComb.data, layerTrunk.data, layerTrunk.data};
-    const GroupedProjectionArgs grouped{extent, groups, rank, width / groups, WeightFormat::FP32,
-        lowWeight.data, attention.data, low.data};
     const auto &q8Format = llaminar2::test::quantizedVerifierFormat("Q8_0");
     auto q8GateSource = q8Format.create({intermediate, width}, 12101u);
     auto q8UpSource = q8Format.create({intermediate, width}, 12107u);
@@ -240,6 +254,10 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         }
         upload(runtime, originalRuntime);
         const auto sharedG = useQ8 ? qg : g, sharedU = useQ8 ? qu : u, sharedD = useQ8 ? qd : d;
+        const GroupedProjectionArgs grouped{extent, groups, rank, groupWidth,
+            useQ8 ? WeightFormat::Q8_0 : WeightFormat::FP32,
+            useQ8 ? static_cast<const void *>(lowWeightQ8.data) : static_cast<const void *>(lowWeight.data),
+            attention.data, low.data};
         expectedDemand.assign(demandBanks.count, {});
         upload(demandBanks, expectedDemand);
         const backend::PackedPrefillPostAttentionBinding binding{

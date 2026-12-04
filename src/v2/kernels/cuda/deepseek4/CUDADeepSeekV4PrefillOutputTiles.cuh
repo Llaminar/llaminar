@@ -9,6 +9,7 @@
 #pragma once
 
 #include "CUDADeepSeekV4DecodeOutput.h"
+#include "CUDADeepSeekV4PrefillQ8OutputTile.cuh"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include "kernels/common/DeviceRowRange.h"
 #include <algorithm>
@@ -19,6 +20,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
     namespace wave = ::llaminar2::cuda::resident_projection;
     namespace tiles = ::llaminar2::cuda::prefill;
 
+    /** @brief Original layout selects its resident stripe reader during capture preparation. */
+    enum class PrefillOutputStripeReader : std::uint8_t { Original, PipelinedQ8 };
+
     /** @brief Exact participant-local reuse of the attention-output publication roles. */
     struct PrefillOutputTiles
     {
@@ -27,12 +31,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
         HCWriteArgs trunk;
         wave::ResidentDenseK32Bank bank;
         unsigned groupTiles;
+        PrefillOutputStripeReader stripeReader;
+    };
+
+    /** @brief CTA-local temporaries of the complete original grouped projection. */
+    struct PrefillGroupedOutputScratch
+    {
+        float activation[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
+        PrefillQ8OutputTileScratch packed;
     };
 
     /** @brief One CTA can recycle the same bytes across the two projections. */
     union PrefillOutputScratch
     {
-        float grouped[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
+        PrefillGroupedOutputScratch grouped;
         wave::ResidentProjectionScratch projection;
     };
 
@@ -60,7 +72,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto k = static_cast<unsigned>(a.rank * a.groups);
         PrefillOutputTiles result{.lowRank = a, .output = {.input = a.output, .reduction = k}, .trunk = h,
             .bank = {binding.codes.data(), binding.scales.data()},
-            .groupTiles = static_cast<unsigned>(a.groups) * tiles::residentBK64Tiles(a.rank, cuda_detail::kProjectionOutputsPerCTA)};
+            .groupTiles = static_cast<unsigned>(a.groups) * tiles::residentBK64Tiles(a.rank, cuda_detail::kProjectionOutputsPerCTA),
+            .stripeReader = admitsPipelinedQ8PrefillOutput(a) ? PrefillOutputStripeReader::PipelinedQ8
+                                                             : PrefillOutputStripeReader::Original};
         wave::bindResidentProjection(result.output, device, binding.outputWeights, binding.projection, h.hidden, capacity);
         const auto elements = static_cast<std::size_t>(capacity) * k;
         if (result.output.packs && (!result.bank.codes || !result.bank.scales || k % 32u ||
@@ -97,9 +111,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             const auto first = (task / a.groupTiles) * cuda_detail::kProjectionRowTile;
             const auto left = rows - first;
-            cuda_detail::executeGroupedProjectionTile(a.lowRank, static_cast<int>(task % a.groupTiles),
-                static_cast<int>(first), static_cast<int>(min(left, static_cast<unsigned>(cuda_detail::kProjectionRowTile))),
-                scratch.grouped);
+            const auto groupTile = task % a.groupTiles;
+            const auto count = min(left, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
+            if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
+                executePipelinedQ8PrefillOutputTile(a.lowRank, groupTile, first, count,
+                    scratch.grouped.activation, scratch.grouped.packed);
+            else
+                cuda_detail::executeGroupedProjectionTile(a.lowRank, static_cast<int>(groupTile),
+                    static_cast<int>(first), static_cast<int>(count), scratch.grouped.activation);
             __syncthreads();
         }
         // All low-rank rows are materialized (in FP32) before the resident wave
