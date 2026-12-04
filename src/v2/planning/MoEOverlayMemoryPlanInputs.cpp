@@ -313,10 +313,9 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
     // parent executable, not another native pool per layer. Its one live
     // post-attention handle replaces the standalone counted payload sites:
     // release, CPU acquire and canonical materialization are in-grid roles.
-    const bool uses_hosted_dispatch = request.model.deepseek_v4 && runtime.batch_size == 1 &&
-        !retainsMTPGraphCapacity(runtime.mtp) && !debugEnv().moe_expert_overlay.dense_transfer &&
-        plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident;
-    if (uses_hosted_dispatch && MoEOverlayHostedDispatchTopology::forRank(plan, request.rank_plan.rank))
+    const bool ordinary_deepseek = request.model.deepseek_v4 && runtime.batch_size == 1 &&
+        !retainsMTPGraphCapacity(runtime.mtp) && !debugEnv().moe_expert_overlay.dense_transfer;
+    if (ordinary_deepseek && MoEOverlayHostedDispatchTopology::forRank(plan, request.rank_plan.rank))
     {
         if (request.model.expert_used_count <= 0)
             throw std::invalid_argument("Hosted capture inventory requires a positive top-k");

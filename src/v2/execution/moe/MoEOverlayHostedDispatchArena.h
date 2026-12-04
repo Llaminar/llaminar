@@ -34,7 +34,7 @@ namespace llaminar2
 
         /**
          * @brief Project the only rank-local hosted ticket authority from the admitted topology.
-         * @param plan Canonical resolved plan, before any device allocation.
+         * @param plan Canonical plan with sealed host-resident authority, before any device allocation.
          * @param rank Exact participating world rank, never inferred from device count.
          * @return Topology for one CUDA continuation with local CPU receivers, or no such authority.
          *         A distributed/relayed or higher-level transport belongs to a different contract.

@@ -491,8 +491,7 @@ bool DeepSeekV4Graph::ownsHostedPostSchedule(DeviceId device) const
     const auto &input = modelForwardInput();
     const auto &plan = *config_.moe.routed_expert_plan;
     if (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
-        !executableForwardSubmissionIntent(input.graph_submission_intent) || retainsMTPGraphCapacity(config_.mtp) ||
-        plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident)
+        !executableForwardSubmissionIntent(input.graph_submission_intent) || retainsMTPGraphCapacity(config_.mtp))
         return false;
     const auto authority = MoEOverlayHostedDispatchTopology::forRank(plan, config_.moe.overlay_mpi_ctx->rank());
     return authority && authority->source == device;

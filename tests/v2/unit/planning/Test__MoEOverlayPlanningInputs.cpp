@@ -14,6 +14,7 @@
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "config/OrchestrationConfig.h"
@@ -141,6 +142,36 @@ namespace llaminar2
                     .has_embedding = rank.has_embedding, .has_lm_head = rank.has_lm_head};
             }
         };
+    }
+
+    /** @test Physical proximity alone cannot reserve the hosted CPU ticket. */
+    TEST(MoEOverlayMemoryPlanInputs, HostedDispatchRequiresSealedHostAuthority)
+    {
+        auto plan = topology(DeviceType::CUDA);
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        auto &continuation = plan.domains.front();
+        continuation.scope = ExecutionDomainScope::SINGLE;
+        continuation.participants.resize(1);
+        auto host = continuation;
+        host.name = "local-cpu";
+        host.backend = CollectiveBackendType::MPI;
+        host.participants = {GlobalDeviceAddress::cpu()};
+        plan.domains.push_back(host);
+        plan.routed_tiers.front().fallback = false;
+        plan.routed_tiers.push_back({.name = "capacity", .domain = host.name, .priority = 38, .fallback = true});
+        for (const auto authority : {MoEOverlayAuthorityExecutionKind::Unresolved,
+                                     MoEOverlayAuthorityExecutionKind::DeviceResident})
+        {
+            plan.authority_execution = authority;
+            EXPECT_FALSE(MoEOverlayHostedDispatchTopology::forRank(plan, 0).has_value());
+        }
+        plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
+        const auto admitted = MoEOverlayHostedDispatchTopology::forRank(plan, 0);
+        ASSERT_TRUE(admitted.has_value());
+        EXPECT_EQ(admitted->source, DeviceId::cuda(0));
+        EXPECT_EQ(admitted->world_rank, 0);
+        EXPECT_EQ(admitted->cpu_members, (std::vector<std::int32_t>{1}));
+        EXPECT_FALSE(MoEOverlayHostedDispatchTopology::forRank(plan, 1).has_value());
     }
 
     /**

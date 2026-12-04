@@ -25,7 +25,9 @@ namespace llaminar2
     std::optional<MoEOverlayHostedDispatchTopology> MoEOverlayHostedDispatchTopology::forRank(
         const MoERoutedExpertPlacementPlan &plan, int rank)
     {
-        if (rank < 0 || !plan.enabled || !plan.isTieredOverlay()) return std::nullopt;
+        if (rank < 0 || !plan.enabled || !plan.isTieredOverlay() ||
+            plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident)
+            return std::nullopt;
         const auto participants = MoEExpertOwnerMap::declaredParticipants(
             plan, {.reject_tensor_sharded_domains = false});
         const auto root_id = std::max(0, plan.continuation_domain_spec.logical_root_participant);
