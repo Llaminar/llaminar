@@ -13,11 +13,13 @@
  *  - the participant arena BOM for N = 1..4 at release geometry: N = 1 is the
  *    existing single-device inventory byte for byte; each participant pays the
  *    replicated banks, indexer and trunk in full plus only its own
- *    query/attention scratch and wo_a output; context growth per participant
- *    equals single-device growth (replicated pools, 3,514 B/token).
+ *    query/attention scratch, split-decode head tiles and wo_a output;
+ *    context growth per participant equals single-device growth (replicated
+ *    pools, 3,514 B/token).
  */
 #include <gtest/gtest.h>
 
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
@@ -127,23 +129,35 @@ TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourPar
         for (const int context : {32768, 1 << 20})
         {
             const std::size_t whole = deepSeekV4ArenaExtensionBytes(model, rows, context);
-            // Participant-local scratch: DSV4_Q and DSV4_ATTN (rows x heads x hd) and DSV4_OA (rows x groups x R).
-            const auto local = [&](const DeepSeekV4AttentionShard &s) {
+            const DeepSeekV4AttentionShard wholeShard{0, 0, int(model.o_groups), 0, int(model.heads)};
+            // DSV4_Q/ATTN/OA scale with the live head/group ownership and row
+            // envelope. DSV4_ATTN_PARTIAL is different: one decode row, with
+            // a complete physical head tile per chunk even for a partial shard.
+            const auto rowScratch = [&](const DeepSeekV4AttentionShard &s) {
                 return std::size_t(rows) * sizeof(float) *
                        (2 * std::size_t(s.head_count) * hd + std::size_t(s.group_count) * rank);
             };
-            const std::size_t replicated = whole - local({0, 0, int(model.o_groups), 0, int(model.heads)});
+            constexpr std::size_t tile = deepseek4::kDeepSeekV4SparseAttentionHeadTile;
+            constexpr std::size_t chunks = deepseek4::kDeepSeekV4SparseAttentionChunks;
+            const auto partialScratch = [&](const DeepSeekV4AttentionShard &s) {
+                const std::size_t tiles = (std::size_t(s.head_count) + tile - 1) / tile;
+                return sizeof(float) * tiles * tile * chunks * (2 + hd);
+            };
+            const std::size_t replicated = whole - rowScratch(wholeShard) - partialScratch(wholeShard);
             for (int n = 1; n <= 4; ++n)
             {
                 SCOPED_TRACE(::testing::Message() << "rows=" << rows << " context=" << context << " N=" << n);
                 const auto tp = DeepSeekV4TensorParallelGeometry::partition(model, n);
-                std::size_t total = 0;
+                std::size_t total = 0, totalPartials = 0;
                 for (int p = 0; p < n; ++p)
                 {
+                    const auto &shard = tp.shard(p);
+                    const std::size_t partial = partialScratch(shard);
                     const std::size_t bytes = tp.participantArenaExtensionBytes(p, rows, context);
-                    EXPECT_EQ(bytes, replicated + local(tp.shard(p)))
-                        << "banks, indexer and trunk in full; only own query/attention/wo_a scratch";
+                    EXPECT_EQ(bytes, replicated + rowScratch(shard) + partial)
+                        << "replicated banks and participant-local row and split-decode scratch";
                     total += bytes;
+                    totalPartials += partial;
                     // Replicated banks: context growth equals single-device growth.
                     EXPECT_EQ(tp.participantArenaExtensionBytes(p, rows, 1 << 20) -
                                   tp.participantArenaExtensionBytes(p, rows, 32768),
@@ -151,7 +165,9 @@ TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourPar
                                   deepSeekV4ArenaExtensionBytes(model, rows, 32768));
                 }
                 if (n == 1) EXPECT_EQ(total, whole) << "one participant is the existing inventory";
-                EXPECT_EQ(total, std::size_t(n) * replicated + local({0, 0, int(model.o_groups), 0, int(model.heads)}));
+                EXPECT_EQ(total, std::size_t(n) * replicated + rowScratch(wholeShard) + totalPartials);
+                if (n == 3)
+                    EXPECT_GT(totalPartials, partialScratch(wholeShard)) << "24/24/16 heads require 2/2/1 native tiles";
             }
         }
     // Replicated packed pools per participant: 21 * (584/4 + 68/4) + 20 * 584/128 bytes per token.
