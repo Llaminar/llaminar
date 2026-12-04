@@ -4019,10 +4019,7 @@ __device__ __forceinline__ void fastDownPhase(
                             const std::uint8_t mlay = lds_descs[r].metadata_layout;
                             const unsigned col = owned.begin + lc;
                             const std::size_t idx = std::size_t(b) * H + col;
-                            // 16B Q4_K uses single-insn NT load; 20B Q5_K stays cached so wv+qhv share the 64B L2 line.
-                            wv = (DownCB == 5u)
-                                ? full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes)
-                                : globalWeight<int4>(pay + idx * kDownPayBytes);
+                            wv = full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes);
                             if constexpr (DownCB == 7u)
                                 qhv = globalWeight<std::uint32_t>(pay + idx * kDownPayBytes + 16u);
                             else
@@ -4123,11 +4120,11 @@ __device__ __forceinline__ void fastDownPhase(
                     }
                 }
 
-                // Reverse-wave paired Q8_0 Shared Down (waves 15..10 finish routed first -> balanced 2-pass CTA!).
+                // Wave-rotated paired Q8_0 Shared Down (waves 2..8 start immediately after routed pass 1!).
                 const bool sh_rdy = waveUniform(lds_descs[routes].ready);
                 const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
                 const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
-                const unsigned sh_tid = tid ^ 960u;
+                const unsigned sh_tid = (tid + 896u) & 1023u;
                 const unsigned sh_pair = sh_tid >> 1;
                 const unsigned sh_hp = sh_tid & 1u;
 #pragma unroll 1
@@ -5181,13 +5178,21 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
                     const float4 v0 = (tid < n_quads) ? globalWeight<float4>(gate_partials4 + tid) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     const bool has1 = (tid + 320u < n_quads);
                     const float4 v1 = has1 ? globalWeight<float4>(gate_partials4 + tid + 320u) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    const unsigned passes = waveUniform((n_quads > 640u) ? 3u : 2u);
+                    if constexpr (CompactFastPath && GateCB == 5u && UpCB == 5u) {
 #pragma unroll 1
-                    for (unsigned p = 0u; p < passes; ++p) {
-                        const unsigned q = tid + p * 320u;
-                        if (q < n_quads) {
-                            const float4 val = (p == 0u) ? v0 : ((p == 1u) ? v1 : globalWeight<float4>(gate_partials4 + q));
-                            fastQuantizeFourLds(val, q, d_q8);
+                        for (unsigned p = 0u; p < 2u; ++p) {
+                            const unsigned q = tid + p * 320u;
+                            if (q < n_quads) fastQuantizeFourLds((p == 0u) ? v0 : v1, q, d_q8);
+                        }
+                    } else {
+                        const unsigned passes = waveUniform((n_quads > 640u) ? 3u : 2u);
+#pragma unroll 1
+                        for (unsigned p = 0u; p < passes; ++p) {
+                            const unsigned q = tid + p * 320u;
+                            if (q < n_quads) {
+                                const float4 val = (p == 0u) ? v0 : ((p == 1u) ? v1 : globalWeight<float4>(gate_partials4 + q));
+                                fastQuantizeFourLds(val, q, d_q8);
+                            }
                         }
                     }
                 } else if constexpr (!CompactFastPath) {
