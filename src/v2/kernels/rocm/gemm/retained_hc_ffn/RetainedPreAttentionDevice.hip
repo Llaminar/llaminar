@@ -168,8 +168,9 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
     constexpr unsigned parts = 16u;
     const unsigned step = (blocks + parts - 1u) / parts;
     const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
-    const std::uint8_t* payload = projection.weights.payload;
-    const unsigned short* scales = static_cast<const unsigned short*>(projection.weights.scales);
+    const std::uint8_t* payload = llaminar2::rocm::full_hc_native::prefixWaveUniform(projection.weights.payload);
+    const std::uint8_t* scales_bytes = reinterpret_cast<const std::uint8_t*>(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(projection.weights.scales));
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)activated);
@@ -186,28 +187,58 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-#pragma unroll 1
-        for (unsigned t = pair_id; t < total_tasks; t += 512u) {
+        // Static 2-load issue (payload int4 + coalesced scale ushort) with 32-bit offsets so
+        // SIInsertWaitcnts tracks exact vmcnt(2) across the 2x-unrolled ping-pong loop!
+        const auto load_q8 = [&](unsigned t, int4& wv, unsigned short& sv, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
-            const std::size_t e = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
-            const int4 wv = llaminar2::rocm::full_hc_native::ntWeightRead<int4>(
-                payload + e * 32u + half_part * 16u);
-            const unsigned short sv = (half_part == 0u)
-                ? llaminar2::rocm::full_hc_native::ntWeightRead<unsigned short>(scales + e)
-                : 0u;
+            blk_out = blk;
+            const unsigned elem = blk * n_cols + (cb + lc);
+            wv = llaminar2::rocm::full_hc_native::ntWeightRead<int4>(
+                payload + ((elem << 5) | (half_part << 4)));
+            sv = llaminar2::rocm::full_hc_native::ntWeightRead<unsigned short>(
+                scales_bytes + (elem << 1));
+        };
+        const auto consume_q8 = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
                 act_lds[blk].qs)[half_part];
+            const float act_scale = act_lds[blk].scale;
             int d = 0;
             d = llaminar2::rocm_integer_contract::signedDot4(aq[0], wv.x, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[1], wv.y, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[2], wv.z, d);
             d = llaminar2::rocm_integer_contract::signedDot4(aq[3], wv.w, d);
-            const int full = d + __shfl_xor(d, 1, 64);
+            const int full = llaminar2::rocm::full_hc_native::prefixPairSumXor1(d);
             if (half_part == 0u) {
-                const float ws = __half2float(__ushort_as_half(sv));
+                unsigned sv_u = sv;
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(sv_u));
+#endif
+                const float ws = __half2float(__ushort_as_half(static_cast<unsigned short>(sv_u)));
                 terms_lds[t] = llaminar2::device_native_quantised_contract::singleScaleBlock(
-                    full, ws, act_lds[blk].scale);
+                    full, ws, act_scale);
+            }
+        };
+
+        if (pair_id < total_tasks) {
+            int4 w_a{}, w_b{};
+            unsigned short s_a = 0u, s_b = 0u;
+            unsigned blk_a = 0u, blk_b = 0u;
+            load_q8(pair_id, w_a, s_a, blk_a);
+            unsigned t = pair_id;
+#pragma unroll 1
+            for (; t + 1024u < total_tasks; t += 1024u) {
+                load_q8(t + 512u, w_b, s_b, blk_b);
+                consume_q8(t, blk_a, w_a, s_a);
+                load_q8(t + 1024u, w_a, s_a, blk_a);
+                consume_q8(t + 512u, blk_b, w_b, s_b);
+            }
+            if (t + 512u < total_tasks) {
+                load_q8(t + 512u, w_b, s_b, blk_b);
+                consume_q8(t, blk_a, w_a, s_a);
+                consume_q8(t + 512u, blk_b, w_b, s_b);
+            } else {
+                consume_q8(t, blk_a, w_a, s_a);
             }
         }
 
@@ -291,8 +322,20 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
     constexpr unsigned parts = 16u;
     const unsigned step = (blocks + parts - 1u) / parts;
     const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
-    const std::uint8_t* pay_base = projection.weights.payload;
+    const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(projection.weights.payload);
     const auto meta_planes = llaminar2::native_quantised_scale::metadataPlanes(projection.weights);
+    // Unify Coded (superblockCodeBits(8)==16, shift==0) and PerBlock into TWO static aligned
+    // uint16 loads with ZERO in-loop representation branch and ZERO 3-byte unaligned loads!
+    const bool is_coded = __builtin_amdgcn_readfirstlane(meta_planes.coded());
+    const std::uint8_t* p_plane_bytes = reinterpret_cast<const std::uint8_t*>(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(
+            is_coded ? static_cast<const std::uint16_t*>(meta_planes.secondary) : meta_planes.primary));
+    const std::uint8_t* s_plane_bytes = reinterpret_cast<const std::uint8_t*>(
+        llaminar2::rocm::full_hc_native::prefixWaveUniform(
+            is_coded ? meta_planes.primary : static_cast<const std::uint16_t*>(meta_planes.secondary)));
+    if (__builtin_expect(!p_plane_bytes || !s_plane_bytes, 0)) __builtin_trap();
+    const unsigned p_shift = __builtin_amdgcn_readfirstlane(is_coded ? 3u : 0u);
+    const unsigned p_phase = __builtin_amdgcn_readfirstlane(is_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u);
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)activated);
@@ -311,27 +354,38 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        const auto load_q6k = [&](unsigned t, uint2& ql01, uint2& ql23, uint2& qh01,
+        const auto load_q6k = [&](unsigned t, uint4& ql, uint2& qh01,
                                   std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
             blk_out = blk;
             const unsigned col = cb + lc;
-            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
-            const std::uint8_t* src = pay_base + elem * 24u;
-            ql01 = native_global_weight_read<uint2>(src);
-            ql23 = native_global_weight_read<uint2>(src + 8u);
-            qh01 = native_global_weight_read<uint2>(src + 16u);
-            const auto meta = llaminar2::rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
-            primary = meta.primary;
-            secondary = meta.secondary;
+            const unsigned elem = blk * n_cols + col;
+            const unsigned pay_off = elem * 24u;
+            ql = native_global_weight_read<uint4>(pay_base + pay_off);
+            qh01 = native_global_weight_read<uint2>(pay_base + pay_off + 16u);
+            const unsigned p_idx = ((blk + p_phase) >> p_shift) * n_cols + col;
+            primary = native_global_weight_read<std::uint16_t>(p_plane_bytes + (p_idx << 1));
+            secondary = native_global_weight_read<std::uint16_t>(s_plane_bytes + (elem << 1));
         };
-        const auto consume_q6k = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, uint2 qh01,
+        const auto unpack_q6k_hi2 = [](std::uint32_t qh_byte) -> std::uint32_t {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            std::uint32_t m0, m1;
+            asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m0) : "s"(0x00010010u), "v"(qh_byte));
+            asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m1) : "s"(0x00400400u), "v"(qh_byte));
+            return (m0 & 0x00300030u) | (m1 & 0x30003000u);
+#else
+            return ((qh_byte & 0x03u) << 4) | ((qh_byte & 0x0Cu) << 10) |
+                   ((qh_byte & 0x30u) << 16) | ((qh_byte & 0xC0u) << 22);
+#endif
+        };
+        const auto consume_q6k = [&](unsigned t, unsigned blk, uint4 ql, uint2 qh01,
                                      std::uint16_t primary, std::uint16_t secondary) {
             const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[blk].qs);
             const RawLdsInt4 a0 = a128[0];
             const RawLdsInt4 a1 = a128[1];
-            const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+            const float act_scale = act_lds[blk].scale;
+            const std::uint32_t raws[4]{ql.x, ql.y, ql.z, ql.w};
             const std::uint32_t qh_lo = qh01.x;
             const std::uint32_t qh_hi = qh01.y;
             std::int32_t dot_lo = 0, dot_hi = 0;
@@ -340,33 +394,39 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                 const std::uint32_t raw = raws[g];
                 const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
                 const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
-                const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
-                    ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
-                const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
-                    ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+                const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) | unpack_q6k_hi2(qhl);
+                const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) | unpack_q6k_hi2(qhh);
                 const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
                 const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
                 dot_lo = llaminar2::rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
                 dot_hi = llaminar2::rocm_integer_contract::signedDot4(a1[g], w_hi, dot_hi);
             }
             terms_lds[t] = decoder.template native_quantised_block_contribution_from_reduced_terms_rn<8u>(
-                dot_lo, dot_hi, act_lds[blk].scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
+                dot_lo, dot_hi, act_scale, primary, secondary, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
         };
 
+        // True 2x-unrolled ping-pong (ZERO cur=nxt copies -> s_waitcnt vmcnt(4) inside loop!).
         if (tid < total_tasks) {
-            uint2 cur_ql01{}, cur_ql23{}, cur_qh01{}, nxt_ql01{}, nxt_ql23{}, nxt_qh01{};
-            std::uint16_t cur_p = 0u, cur_s = 0u, nxt_p = 0u, nxt_s = 0u;
-            unsigned blk_cur = 0u, blk_nxt = 0u;
-            load_q6k(tid, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s, blk_cur);
+            uint4 ql_a{}, ql_b{};
+            uint2 qh_a{}, qh_b{};
+            std::uint16_t p_a = 0u, s_a = 0u, p_b = 0u, s_b = 0u;
+            unsigned blk_a = 0u, blk_b = 0u;
+            load_q6k(tid, ql_a, qh_a, p_a, s_a, blk_a);
             unsigned t = tid;
 #pragma unroll 1
-            for (; t + NT < total_tasks; t += NT) {
-                load_q6k(t + NT, nxt_ql01, nxt_ql23, nxt_qh01, nxt_p, nxt_s, blk_nxt);
-                consume_q6k(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
-                cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh01 = nxt_qh01;
-                cur_p = nxt_p; cur_s = nxt_s; blk_cur = blk_nxt;
+            for (; t + 2u * NT < total_tasks; t += 2u * NT) {
+                load_q6k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
+                consume_q6k(t, blk_a, ql_a, qh_a, p_a, s_a);
+                load_q6k(t + 2u * NT, ql_a, qh_a, p_a, s_a, blk_a);
+                consume_q6k(t + NT, blk_b, ql_b, qh_b, p_b, s_b);
             }
-            consume_q6k(t, blk_cur, cur_ql01, cur_ql23, cur_qh01, cur_p, cur_s);
+            if (t + NT < total_tasks) {
+                load_q6k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
+                consume_q6k(t, blk_a, ql_a, qh_a, p_a, s_a);
+                consume_q6k(t + NT, blk_b, ql_b, qh_b, p_b, s_b);
+            } else {
+                consume_q6k(t, blk_a, ql_a, qh_a, p_a, s_a);
+            }
         }
 
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -1634,8 +1694,8 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
                 const unsigned sb = is_qkv ? blockIdx.x : (blockIdx.x - qkv_ctas);
                 const unsigned sc = is_qkv ? qkv_ctas : z_ctas;
                 const unsigned sn = is_qkv ? n_qkv : n_z;
-                const unsigned cb = static_cast<unsigned>((std::uint64_t(sb) * sn) / sc);
-                const unsigned ce = static_cast<unsigned>((std::uint64_t(sb + 1u) * sn) / sc);
+                unsigned cb = 0u, ce = 0u;
+                llaminar2::rocm::full_hc_native::prefixPartitionRangeCompact(sb, sn, sc, cb, ce);
                 if (cb < ce) run_proj(is_qkv, cb, ce);
             }
         } else {
@@ -1703,8 +1763,14 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned value_dim = static_cast<unsigned>(full.n_v_heads) * 128u;
         const unsigned v_blocks = value_dim / 32u;
         const unsigned ssm_n = static_cast<unsigned>(full.ssm_out.weights.n);
-        const unsigned ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
-        const unsigned ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
+        unsigned ssm_c_begin = 0u, ssm_c_end = 0u;
+        if constexpr (CompactPath) {
+            llaminar2::rocm::full_hc_native::prefixPartitionRangeCompact(
+                blockIdx.x, ssm_n, gridDim.x, ssm_c_begin, ssm_c_end);
+        } else {
+            ssm_c_begin = static_cast<unsigned>((std::uint64_t(blockIdx.x) * ssm_n) / gridDim.x);
+            ssm_c_end = static_cast<unsigned>((std::uint64_t(blockIdx.x + 1u) * ssm_n) / gridDim.x);
+        }
         const unsigned min_ssm_lds_bytes =
             (((!kIsGeneral ? v_blocks : (v_blocks + 16u)) * max(1u, ssm_c_end - ssm_c_begin) * sizeof(float) + 15u) & ~15u);
         DeferredGDNStateFlush deferred_state{};
