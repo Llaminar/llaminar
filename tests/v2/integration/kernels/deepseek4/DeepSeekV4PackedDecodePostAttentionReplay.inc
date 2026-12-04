@@ -8,9 +8,9 @@
  * certify the hosted CPU service.
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
+#include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
 
-/** @test Full M1 output/FFN/shared/residual publication matches the original ordered decode path. */
-TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
+void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles)
 {
     namespace backend = llaminar2::deepseek4::cuda;
     namespace q8 = llaminar2::device_q8_activation_contract;
@@ -20,7 +20,10 @@ TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
     using Weight = backend::FloatingDecodeProjection;
     using Format = llaminar2::DeviceMoEWeightFormat;
     using Floating = llaminar2::DeviceMoEFloatingMatrixDesc;
-    constexpr int width = 256, intermediate = 768, hc = 4, mixWidth = (2 + hc) * hc;
+    // Match the existing all-format fixture's original hidden width while
+    // keeping the mixed floating-format cross product small.
+    const int width = allFloatingRoles ? 256 : 1024;
+    constexpr int hc = 4, mixWidth = (2 + hc) * hc;
     constexpr int experts = 3, topK = 2, groups = 2, rank = 128;
     constexpr float guard = -1799.125f, clamp = 0.125f, routeScale = 1.125f;
     constexpr std::uint64_t generation = 110u;
@@ -63,7 +66,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
         bits.push_back(static_cast<std::uint16_t>(qat::bitsOf(v) >> 16));
     upload(routerGate, bits);
 
-    const auto &format = llaminar2::test::quantizedVerifierFormat("Q4_K");
+    const auto &format = llaminar2::test::quantizedVerifierFormat(packedFormat);
     std::vector<DeviceNativeQuantisedMatrixDesc> g(experts + 1), u(experts + 1), d(experts + 1);
     std::vector<DeviceMoELayerRuntime> originalRuntime(1);
     auto &source = originalRuntime.front();
@@ -114,7 +117,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
     DeviceBuffer<float *> routeGatePointer(topK), routeUpPointer(topK);
     DeviceBuffer<const float *> routeReadGate(topK), routeReadUp(topK);
     DeviceBuffer<Floating> floatGate(experts + 1), floatUp(experts + 1), floatDown(experts + 1);
-    constexpr std::size_t weightsPerProjection = width * floatingIntermediate;
+    const auto weightsPerProjection = static_cast<std::size_t>(width) * floatingIntermediate;
     DeviceBuffer<float> nativeF32(3 * weightsPerProjection);
     DeviceBuffer<std::uint16_t> native16(3 * weightsPerProjection);
     upload(unitWeight, std::vector<float>{1.f});
@@ -133,10 +136,17 @@ TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
     upload(routeReadGate, std::vector<const float *>(routeGatePtrs.begin(), routeGatePtrs.end()));
     upload(routeReadUp, std::vector<const float *>(routeUpPtrs.begin(), routeUpPtrs.end()));
     const auto packedRuntime = originalRuntime;
+    const bool directRoutedDown = intermediate / 32 <= downParts;
     for (const auto sharedFormat : {Format::NativeQuantised, Format::FP32, Format::FP16, Format::BF16})
     for (bool floatingRoutes : {false, true})
     {
         if (floatingRoutes && sharedFormat == Format::NativeQuantised) continue;
+        // The narrow standalone canonical projection selects the direct sum
+        // even for an unweighted shared expert. Do not compare it against the
+        // production shared split-K contract. Narrow routed results still
+        // traverse the complete captured program, with an original FP32 peer.
+        if (!allFloatingRoles && (floatingRoutes ||
+            sharedFormat != (directRoutedDown ? Format::FP32 : Format::NativeQuantised))) continue;
         SCOPED_TRACE(static_cast<unsigned>(sharedFormat));
         SCOPED_TRACE(floatingRoutes);
         originalRuntime = packedRuntime;
@@ -342,6 +352,26 @@ TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
                 EXPECT_EQ(published[0].decode_histogram[e], hits);
                 EXPECT_EQ(published[0].decode_local_histogram[e], hits);
             }
+        }
+    }
+}
+
+/** @test Full M1 output/FFN/shared/residual publication matches the original ordered decode path. */
+TEST_F(DeepSeekV4CUDAKernels, PackedDecodePostAttentionReplay)
+{
+    replayPackedDecodePost("Q4_K", 768, true);
+}
+
+/** @test Every admitted packed source drives the actual resident post program, including direct and split-K Down. */
+TEST_F(DeepSeekV4CUDAKernels, ResidentPackedExpertDecodeReplay)
+{
+    for (const auto &format : llaminar2::test::quantizedVerifierFormats())
+    {
+        SCOPED_TRACE(format.label);
+        for (const int width : {256, 768})
+        {
+            SCOPED_TRACE(width);
+            ASSERT_NO_FATAL_FAILURE(replayPackedDecodePost(format.label, width, false));
         }
     }
 }

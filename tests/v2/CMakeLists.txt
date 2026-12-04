@@ -1122,10 +1122,8 @@ if(HAVE_CUDA)
     # scores, bounded-scratch selection) and the captured production stages
     # (padded/zero live rows, frontier exactly once, reset/replay, and image-span
     # archive restore followed by the same continuation schedule).
-    # Keep the test-only cooperative entry in the backend device link; the
-    # actual resident leaves stay in their production CUDA translation unit.
-    target_sources(cuda_backend PRIVATE
-        integration/kernels/deepseek4/DeepSeekV4PackedExpertDecodeReplay.cu)
+    # The all-format decode replay enters the production captured post program;
+    # no test-only CUDA entry is compiled into the backend device link.
     add_executable(v2_test_deepseek4_cuda_kernels
         integration/kernels/deepseek4/Test__DeepSeekV4CUDAKernels.cpp
         integration/kernels/deepseek4/Test__DeepSeekV4CapturedStages.cpp

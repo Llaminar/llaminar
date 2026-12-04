@@ -78,6 +78,13 @@ template <typename T> struct DeviceBuffer
 class DeepSeekV4CUDAKernels : public ::testing::Test
 {
 protected:
+    /** @brief Replay the retained production post against original standalone operators.
+     * @param packedFormat Original deterministic packed fixture format name.
+     * @param intermediate Actual expert width, selecting the original narrow or split-K Down equation.
+     * @param allFloatingRoles Also exercise all original packed/floating shared and routed combinations.
+     */
+    void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
+
     void SetUp() override
     {
         int devices = 0;
@@ -683,7 +690,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillIngressReplay.inc"
 #include "DeepSeekV4NativeAttentionReplay.inc"
 #include "DeepSeekV4PrefillPostAttentionReplay.inc"
-#include "DeepSeekV4PackedExpertDecodeReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
