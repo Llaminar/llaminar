@@ -67,6 +67,7 @@ namespace llaminar2
     class DeviceMoERebalanceTransferState;
     class MoEOverlayNodeLocalRouteExchange;
     class MoEOverlayPersistentGraphStorage;
+    struct ResidentWholeExpertPrefillWorkspace;
 
     /**
      * @brief Setup-owned CPU grouped-MoE scratch shared by one serial graph family.
@@ -868,6 +869,21 @@ namespace llaminar2
 
         /** @return Immutable graph-declared parameters for declarative local-region lowering. */
         [[nodiscard]] const Params &declaration() const noexcept { return params_; }
+
+#ifdef HAVE_CUDA
+        /**
+         * @brief Prepare original whole-expert operand banks for a resident ordinary prefill consumer.
+         * @param rows The exact counted phase binding; count owner and capacity must match this stage.
+         * @param ctx Original CUDA participant context.
+         * @param stream Original explicit capture stream, before recording begins.
+         * @return Original grouped scratch and descriptor views with physical leases; the prepared
+         *         kernel owner and the graph runtime table must outlive the reader.
+         * @throws std::runtime_error On unprepared, foreign or mismatched route/workspace authority.
+         * @note This resource transition does not execute the retired grouping or projection kernels.
+         */
+        [[nodiscard]] ResidentWholeExpertPrefillWorkspace prepareOriginalResidentPrefillOperands(
+            const DeviceRowRange &rows, IDeviceContext &ctx, void *stream);
+#endif
 
         /**
          * @brief Test whether an ownership publication would change this stage.

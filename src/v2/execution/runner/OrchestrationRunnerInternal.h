@@ -387,37 +387,47 @@ namespace llaminar2
             {
                 const bool mtp_predictor_layer =
                     selection.layer_idx >= main_layer_count;
+                const auto device = selection.device.to_string();
+                const PerfStatsCollector::Tags tags{
+                    {"layer", std::to_string(selection.layer_idx)},
+                    {"owner_order",
+                     routedExpertOwnerOrderToString(owner_order)},
+                    {"participant",
+                     std::to_string(selection.participant_id)},
+                    {"tier", std::to_string(selection.tier_idx)},
+                    {"tier_participant_count",
+                     std::to_string(selection.tier_participant_count)},
+                    {"selection_layout",
+                     routed_expert_ownership::
+                             expertIdsFormContiguousSpan(
+                                 selection.expert_ids)
+                         ? "contiguous"
+                         : "noncontiguous"},
+                    {"frozen_owner_map_match",
+                     selection.matches_frozen_owner_map
+                         ? "true"
+                         : "false"},
+                    {"publication", "initial_epoch_bank"},
+                    {"layer_role",
+                     mtp_predictor_layer
+                         ? "mtp_predictor"
+                         : "main_transformer"},
+                };
                 PerfStatsCollector::addCounter(
-                    "moe_placement",
-                    "routed_expert_weight_selection",
+                    "moe_placement", "routed_expert_weight_selection",
                     static_cast<double>(selection.expert_ids.size()),
-                    "model_setup",
-                    selection.device.to_string(),
-                    {
-                        {"layer", std::to_string(selection.layer_idx)},
-                        {"owner_order",
-                         routedExpertOwnerOrderToString(owner_order)},
-                        {"participant",
-                         std::to_string(selection.participant_id)},
-                        {"tier", std::to_string(selection.tier_idx)},
-                        {"tier_participant_count",
-                         std::to_string(selection.tier_participant_count)},
-                        {"selection_layout",
-                         routed_expert_ownership::
-                                 expertIdsFormContiguousSpan(
-                                     selection.expert_ids)
-                             ? "contiguous"
-                             : "noncontiguous"},
-                        {"frozen_owner_map_match",
-                         selection.matches_frozen_owner_map
-                             ? "true"
-                             : "false"},
-                        {"publication", "initial_epoch_bank"},
-                        {"layer_role",
-                         mtp_predictor_layer
-                             ? "mtp_predictor"
-                             : "main_transformer"},
-                    });
+                    "model_setup", device, tags);
+                // Fold only the physically installed initial bank. A count
+                // and a contiguous-layout tag alone cannot prove that two
+                // independent movement arms began with the same expert IDs.
+                PerfStatsCollector::recordOrderedSequenceStep(
+                    "moe_placement", "initial_epoch_bank_expert_ids",
+                    {static_cast<uint64_t>(selection.expert_ids.size())},
+                    "model_setup", device, tags);
+                for (const int expert : selection.expert_ids)
+                    PerfStatsCollector::recordOrderedSequenceStep(
+                        "moe_placement", "initial_epoch_bank_expert_ids",
+                        {static_cast<uint64_t>(expert)}, "model_setup", device, tags);
             }
         }
 

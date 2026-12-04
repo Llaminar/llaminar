@@ -500,20 +500,23 @@ namespace llaminar2
                 "Inference runner rejected request penalty policy at "
                 "request admission");
         }
-        {
-            // A text request stages null, clearing the previous request's rows.
-            if (prompt_rows && prompt_rows->position_rows.size() > prompt_tokens.size())
-                return setError("Prompt-embedding rows name positions beyond the prompt");
-            // The bank map is indexed by absolute position: multimodal rows
-            // require a fresh sequence (no restored prefix or prior turn).
-            if (prompt_rows && runner_->get_position() != 0)
-                return setError("Multimodal prompt rows require a prefill from position 0");
-            prompt_atomic_spans_ = prompt_rows ? prompt_rows->atomic_spans : std::vector<std::pair<int, int>>{};
-            if (prompt_rows && mpi_coordinated_world)
-                return setError("Multimodal prompt rows are not implemented for multi-rank placements");
-            if (!runner_->stagePromptEmbeddingRows(std::move(prompt_rows)))
-                return setError("Inference runner rejected the request's prompt-embedding rows");
-        }
+        if (prompt_rows && prompt_rows->position_rows.size() > prompt_tokens.size())
+            return setError("Prompt-embedding rows name positions beyond the prompt");
+        // New multimodal admission starts at position zero; only this
+        // request's authenticated prefix restore may then advance it.
+        if (prompt_rows && runner_->get_position() != 0)
+            return setError("Multimodal prompt rows require a prefill from position 0");
+        prompt_atomic_spans_ = prompt_rows ? prompt_rows->atomic_spans : std::vector<std::pair<int, int>>{};
+        if (prompt_rows && mpi_coordinated_world)
+            return setError("Multimodal prompt rows are not implemented for multi-rank placements");
+        const auto stage_prompt_suffix = [&](std::size_t restored) {
+            // Cache identity belongs to the complete original input. Only
+            // the committed restore frontier may retire a vision producer;
+            // staging null (including a text request) clears the old map.
+            if (!runner_->stagePromptEmbeddingRows(promptEmbeddingSuffix(prompt_rows, restored)))
+                return setError("Inference runner rejected the request's prompt-embedding suffix");
+            return true;
+        };
 
         mtp_bypassed_ = false;
         mtp_bypass_recorded_for_request_ = false;
@@ -1048,6 +1051,9 @@ namespace llaminar2
                     }
                 }
 
+                if (!stage_prompt_suffix(static_cast<std::size_t>(matched_tokens)))
+                    return false;
+
                 if (matched_tokens > 0 && prefixCacheTraceEnabled())
                 {
                     const PrefixRuntimeStateSnapshot probe = runner_->prefixStateProbe();
@@ -1294,6 +1300,8 @@ namespace llaminar2
         // Run forward pass
         try
         {
+            if (!stage_prompt_suffix(0))
+                return false;
             const int stable_llep_prefill_window =
                 stableRoutedPrefillAssignmentWindowTokens(
                     /*prefix_cache_block_size=*/0,

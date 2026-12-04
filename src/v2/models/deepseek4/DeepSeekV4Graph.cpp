@@ -28,7 +28,13 @@
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
-#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4CompressedStatePublication.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
+#include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
+#include "../../execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "../../utils/DebugEnv.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../memory/BufferArena.h"
@@ -322,6 +328,26 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     };
 
     // ---------------------------------------------------------------- compressor + indexer
+    const auto decode_row = deepseek4::ExactDecodeRow::from(
+        forward_input_construction_, device, stage_rows, positions_data);
+    const auto carry_policy = deepseek4::compressedStateCarryPolicy(decode_row);
+#ifdef HAVE_CUDA
+    const GraphComposer composer(graph);
+    const auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
+        forward_input_construction_, device, stage_rows, positions_data);
+    std::optional<deepseek4::DecodeIngressRegion> ingress;
+    std::optional<GraphNodeRef> shortlist;
+    if (decode_row || prefill_rows)
+        ingress = deepseek4::DecodeIngressRegion{composer.ref(normalized), composer.ref(q_a), composer.ref(q_a_norm),
+            composer.ref(q_b), composer.ref(q_rope), composer.ref(kv), composer.ref(kv_rope), std::nullopt, std::nullopt};
+#endif
+    const auto compressedBank = [&](const std::string &name, const std::string &kv_dependency,
+                                    const std::string &score_dependency, Stage::CompressorPool operation) {
+        operation.carry = carry_policy;
+        return deepseek4::appendCompressedStatePublication(graph, prefix + name,
+            {.device = device, .mpi = mpi_ctx_.get(), .rows = stage_rows, .pool = std::move(operation)},
+            kv_dependency, score_dependency);
+    };
     std::optional<Qwen4ExpIntBinding> pool;
     std::optional<Qwen4ExpIntBinding> selected;
     int pool_rows = 1;
@@ -335,19 +361,22 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto pool_offset = layout.compPoolWordOffset(m, layer_idx);
         const auto c_kv = gemm(prefix + "comp_kv", w.compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_COMP_KV, normalized);
         const auto c_sc = gemm(prefix + "comp_gate", w.compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_COMP_SCORE, normalized);
+#ifdef HAVE_CUDA
+        if (ingress) ingress->compressor = deepseek4::DecodeCompressorRegion{composer.ref(c_kv), composer.ref(c_sc)};
+#endif
         const auto ape = gain(w.compressor.ape, "attn_compressor_ape");
-        const auto c_pool = prim(prefix + "comp_pool", Stage::CompressorPool{geometry, positions,
+        const auto compressed = compressedBank("comp", c_kv, c_sc, {geometry, positions,
             f32(BufferId::DSV4_COMP_KV), f32(BufferId::DSV4_COMP_SCORE), ape,
             f32(BufferId::DSV4_COMP_RING_KV, state_offset), f32(BufferId::DSV4_COMP_RING_SCORE, state_offset),
             gain(w.compressor.norm, "attn_compressor_norm"), eps, policy.rope,
-            i32at(BufferId::DSV4_COMP_POOL, pool_offset)}, {c_kv, c_sc});
-        // The carried state is overwritten only after the pool has read it.
-        const auto c_store = prim(prefix + "comp_store", Stage::CompressorStore{geometry, positions,
-            f32(BufferId::DSV4_COMP_KV), f32(BufferId::DSV4_COMP_SCORE), ape,
-            f32(BufferId::DSV4_COMP_RING_KV, state_offset), f32(BufferId::DSV4_COMP_RING_SCORE, state_offset)},
-            {c_pool});
-        attention_dependencies.push_back(c_pool);
-        bank_writers.push_back(c_store);
+            i32at(BufferId::DSV4_COMP_POOL, pool_offset)});
+#ifdef HAVE_CUDA
+        if (prefill_rows && ingress)
+            ingress->compressor->publication = deepseek4::PrefillCompactStateRegion{
+                composer.ref(compressed.pool), composer.ref(compressed.carry)};
+#endif
+        attention_dependencies.push_back(compressed.pool);
+        if (compressed.carry != compressed.pool) bank_writers.push_back(compressed.carry);
         pool = i32at(BufferId::DSV4_COMP_POOL, pool_offset);
         if (policy.ratio == 4)
         {
@@ -363,23 +392,32 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, BufferId::DSV4_IDX_W, normalized);
             const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_IDX_KV, normalized);
             const auto i_sc = gemm(prefix + "idx_gate", w.indexer_compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_IDX_SCORE, normalized);
+#ifdef HAVE_CUDA
+            if (ingress) ingress->indexer = deepseek4::DecodeIndexerRegion{
+                {composer.ref(i_kv), composer.ref(i_sc)}, composer.ref(i_w), composer.ref(i_q), composer.ref(i_q_rope)};
+#endif
             const auto i_ape = gain(w.indexer_compressor.ape, "indexer_compressor_ape");
-            const auto i_pool = prim(prefix + "idx_pool", Stage::CompressorPool{indexer_geometry, positions,
+            const auto indexer = compressedBank("idx", i_kv, i_sc, {indexer_geometry, positions,
                 f32(BufferId::DSV4_IDX_KV), f32(BufferId::DSV4_IDX_SCORE), i_ape,
                 f32(BufferId::DSV4_IDX_RING_KV, istate), f32(BufferId::DSV4_IDX_RING_SCORE, istate),
                 gain(w.indexer_compressor.norm, "indexer_compressor_norm"), eps, policy.rope,
-                i32at(BufferId::DSV4_IDX_POOL, ipool)}, {i_kv, i_sc});
-            const auto i_store = prim(prefix + "idx_store", Stage::CompressorStore{indexer_geometry, positions,
-                f32(BufferId::DSV4_IDX_KV), f32(BufferId::DSV4_IDX_SCORE), i_ape,
-                f32(BufferId::DSV4_IDX_RING_KV, istate), f32(BufferId::DSV4_IDX_RING_SCORE, istate)}, {i_pool});
-            bank_writers.push_back(i_store);
+                i32at(BufferId::DSV4_IDX_POOL, ipool)});
+#ifdef HAVE_CUDA
+            if (prefill_rows && ingress)
+                ingress->indexer->compressor.publication = deepseek4::PrefillCompactStateRegion{
+                    composer.ref(indexer.pool), composer.ref(indexer.carry)};
+#endif
+            if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);
             const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
             std::optional<Qwen4ExpFloatBinding> scores;
             if (device.is_gpu()) scores = f32(BufferId::DSV4_IDX_SCORES);
             const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
                 m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
                 f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), scores,
-                i32(BufferId::DSV4_IDX_SELECTED)}, {i_q_rope, i_w, i_pool});
+                i32(BufferId::DSV4_IDX_SELECTED)}, {i_q_rope, i_w, indexer.pool});
+#ifdef HAVE_CUDA
+            shortlist = composer.ref(topk);
+#endif
             attention_dependencies.push_back(topk);
             selected = i32(BufferId::DSV4_IDX_SELECTED);
         }
@@ -404,8 +442,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.
-    bank_writers.push_back(prim(prefix + "raw_store", Stage::RawStore{layout.kv, m.window(), positions,
-        f32(BufferId::K_PROJ), raw_ring}, {prefix + "attention"}));
+    const auto raw_store = prim(prefix + "raw_store", Stage::RawStore{layout.kv, m.window(), positions,
+        f32(BufferId::K_PROJ), raw_ring}, {prefix + "attention"});
+    bank_writers.push_back(raw_store);
 
     // The cache owns no DeepSeek-V4 payload; the terminal layer publishes the
     // forward's real rows to its device frontier exactly once (GPU). CPU
@@ -426,7 +465,82 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
 
     const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, wo_b);
+#ifdef HAVE_CUDA
+    if (ingress)
+        deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                          : deepseek4::AttentionIngressRows{*prefill_rows},
+            std::move(*ingress));
+    const bool resident_layer = ownsHostedPostSchedule(device) || declaresResidentLocalWholeExperts(device);
+    if ((prefill_rows || decode_row) && resident_layer)
+        deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                          : deepseek4::AttentionIngressRows{*prefill_rows},
+            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)});
+    if (decode_row && !resident_layer)
+        deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
+#endif
     graph.setTerminalNode(terminal);
     return graph;
+}
+
+bool DeepSeekV4Graph::ownsHostedPostSchedule(DeviceId device) const
+{
+#ifdef HAVE_CUDA
+    if (!device.is_cuda() || !forward_input_construction_ || !config_.moe.routed_expert_plan ||
+        !config_.moe.overlay_mpi_ctx || debugEnv().moe_expert_overlay.dense_transfer)
+        return false;
+    const auto &input = modelForwardInput();
+    const auto &plan = *config_.moe.routed_expert_plan;
+    if (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
+        !executableForwardSubmissionIntent(input.graph_submission_intent) || retainsMTPGraphCapacity(config_.mtp) ||
+        plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident)
+        return false;
+    const auto authority = MoEOverlayHostedDispatchTopology::forRank(plan, config_.moe.overlay_mpi_ctx->rank());
+    return authority && authority->source == device;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
+{
+#ifdef HAVE_CUDA
+    if (!device.is_cuda() || !forward_input_construction_ || config_.moe.routed_expert_plan ||
+        config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || (config_.tp_ctx && config_.tp_ctx->degree() != 1) ||
+        config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers() ||
+        retainsMTPGraphCapacity(config_.mtp))
+        return false;
+    const auto &input = modelForwardInput();
+    return input.execution_role == ForwardExecutionRole::MainInference && input.batch_size == 1 &&
+        executableForwardSubmissionIntent(input.graph_submission_intent);
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerComposition &layer)
+{
+#ifdef HAVE_CUDA
+    const bool hosted = ownsHostedPostSchedule(layer.device);
+    if (!hosted && !declaresResidentLocalWholeExperts(layer.device)) return;
+    const auto &input = modelForwardInput();
+    const auto stageRows = modelExtensionRows(input.seq_len, layer.device);
+    const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
+    const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, stageRows, positions);
+    const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, stageRows, positions);
+    if (!decode && !prefill)
+        throw std::invalid_argument("DeepSeek-V4 hosted post requires the original ordinary decode or counted prefill row owner");
+    const auto prefix = "layer" + std::to_string(layer.layer) + "_";
+    const GraphComposer composer(graph);
+    deepseek4::lowerPackedPostAttention(graph, decode ? deepseek4::AttentionIngressRows{*decode}
+                                                      : deepseek4::AttentionIngressRows{*prefill},
+        {composer.ref(prefix + "wo_a"), composer.ref(prefix + "wo_b"),
+            composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)},
+        hosted ? deepseek4::PostAttentionBoundary::ColocatedCPU : deepseek4::PostAttentionBoundary::DeviceOnly);
+#else
+    (void)graph;
+    (void)layer;
+#endif
 }
 } // namespace llaminar2

@@ -183,6 +183,14 @@ struct CapturedServingGraphMemoryInventory
     /** Present only when the complete ordinary request program is retained. */
     std::optional<OrdinaryGenerationGraphPlan> ordinary_generation;
 
+    /** @brief Original singleton CUDA layer roster naming the resident mutable-work family. */
+    struct ResidentDeepSeekCUDA
+    {
+        std::size_t layers; ///< Complete admitted main model, not carried MTP layers.
+        std::size_t selected_layers; ///< CSA subset with its independently sized shortlist.
+    };
+    std::optional<ResidentDeepSeekCUDA> resident_deepseek_cuda;
+
     /** @return true when this declaration names at least one executable. */
     [[nodiscard]] bool enabled() const noexcept
     {

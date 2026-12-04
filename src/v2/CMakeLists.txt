@@ -419,6 +419,7 @@ if(HAVE_CUDA)
         # decode: eight complete, deterministic modules behind one host-only
         # dispatcher that owns the public ABI and the launch-policy state.
         kernels/cuda/gemm/CUDANativeQuantisedPrefillDispatch.cu
+        kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard1.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard2.cu
@@ -1753,6 +1754,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayNodeLocalRankBatchTransport.cpp
     execution/moe/MoEOverlayNodeLocalRouteExchange.cpp
     execution/moe/MoEOverlaySparseCollective.cpp
+    execution/moe/MoEOverlayHostedDispatchArena.cpp
     execution/moe/MoEOverlayParticipantResidency.cpp
     execution/moe/SocketAwareRebalancer.cpp
     execution/moe/MoERebalanceController.cpp
@@ -2118,6 +2120,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/deepseek4/DeepSeekV4Kernels.cpp
     kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
     models/deepseek4/DeepSeekV4Config.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp

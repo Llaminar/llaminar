@@ -35,6 +35,7 @@ namespace llaminar2
     class IMoERuntimeTable;
     class MappedHostTransferArena;
     class MoEOverlayDispatchTicketStorage;
+    class MoEOverlayHostedDispatchArena;
     class MoELocalExpertSerialBufferArena;
     class MoEExpertOwnerMap;
     class MoEOverlayCollectiveWorkspace;
@@ -252,6 +253,9 @@ namespace llaminar2
             DeviceId device, void *device_state_publication_stream,
             const int32_t *sequence_lengths_device, const int32_t *absolute_position_ids_device,
             const Qwen4ExpPredictorResidualBinding *predictor);
+
+        /** @return Whether this model declares one complete CUDA-local expert body for the current ordinary graph. */
+        virtual bool declaresResidentLocalWholeExperts(DeviceId) const { return false; }
 
         ComputeGraph buildDeviceMoERebalanceMaintenanceGraph(
             DeviceId device) override;
@@ -719,6 +723,19 @@ namespace llaminar2
          */
         std::shared_ptr<MappedHostTransferArena>
         mappedOverlayTicketArenaForDevice(DeviceId device);
+
+        /**
+         * @brief Retain the original serial hosted publication storage, only for the admitted CUDA root.
+         * @param device Exact graph publisher, not the physical hosting CPU.
+         * @param plan Canonical resolved overlay plan from startup.
+         * @param owners Original topology/CPU cohort source.
+         * @return Stable arena, or null when the original plan belongs to a different transport.
+         */
+        std::shared_ptr<const MoEOverlayHostedDispatchArena> hostedDispatchArenaForContinuation(
+            DeviceId device, const MoERoutedExpertPlacementPlan &plan, const MoEExpertOwnerMap &owners);
+
+        /** One serial owner across layers and the ordinary graph family (never shared with MTP). */
+        std::shared_ptr<const MoEOverlayHostedDispatchArena> moe_hosted_dispatch_arena_;
 
         std::unordered_map<std::string, std::unique_ptr<MoERuntimeTable>> moe_runtime_tables_;
         /** One geometrically registered mapped ticket arena per exact GPU. */

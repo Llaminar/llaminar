@@ -12,6 +12,7 @@
 #include "../../fixtures/planning/RecordedHostServicePlanning.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
@@ -463,6 +464,29 @@ namespace llaminar2
             2u * quoteCUDALiveLaunchReservationBytes(1u));
         inventory.cuda_arrival_owners.add({CUDAArrivalOwnerRole::PrefixRehydration, 1u, 1u});
         EXPECT_THROW((void)estimateCapturedGraphExecutableBytes(device, inventory), std::invalid_argument);
+    }
+
+    /** @test Native DeepSeek work handles count live definitions, not selectors, rows, or CPU cutpoints. */
+    TEST(MoEOverlayMemoryPlanInputs, DeepSeekV4ResidentCUDAWorkHandleGeometry)
+    {
+        using namespace llaminar2::deepseek4;
+        using Phase = CUDAArrivalPhase;
+        using Attention = CUDAArrivalAttention;
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 43u, 21u), 193u);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 43u, 21u), 64u);
+        for (const auto phase : {Phase::CountedPrefill, Phase::FixedDecodePosition})
+        {
+            const auto one = ingressCUDAArrivalSites(phase) + postCUDAArrivalSites(phase);
+            EXPECT_EQ(residentCUDAArrivalSites(phase, 1u, 0u),
+                one + nativeAttentionCUDAArrivalSites(phase, Attention::WindowOrExhaustive));
+            EXPECT_EQ(residentCUDAArrivalSites(phase, 1u, 1u),
+                one + nativeAttentionCUDAArrivalSites(phase, Attention::Selected));
+            EXPECT_THROW((void)residentCUDAArrivalSites(phase, 0u, 0u), std::invalid_argument);
+            EXPECT_THROW((void)residentCUDAArrivalSites(phase, 3u, 4u), std::invalid_argument);
+            EXPECT_THROW((void)residentCUDAArrivalSites(phase, std::numeric_limits<std::size_t>::max(), 1u),
+                std::overflow_error);
+        }
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 257u, 19u), 1047u);
     }
 
     /** @test Prefix policy cannot change epoch-owned CUDA arrival or physical executable counts. */

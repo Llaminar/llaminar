@@ -42,8 +42,21 @@ void replayNativeFiniteBody(DeviceId device,std::size_t liveBytes){
             .maximum_bytes=capacity,.name="finite_storage_native",.perf_device=device.toString()});
         const auto factory=epoch?epoch->graphBranchFactory():GraphCaptureAuxiliaryBranchFactory{};
         auto progress=factory.valid()?factory.create():nullptr;
-        if(device.is_cuda()){ASSERT_TRUE(factory.valid());ASSERT_TRUE(progress);}
-        else{ASSERT_TRUE(factory.empty());ASSERT_FALSE(progress);}
+        if (device.is_cuda())
+        {
+            ASSERT_TRUE(factory.valid());
+            ASSERT_TRUE(progress);
+            // Exactly one persistent worker CTA holds a processor until the
+            // original main terminal. The parent must admit cooperative grids
+            // against this budget rather than the unoccupied device.
+            EXPECT_EQ(factory.co_residency.reserved_processors, kMappedTransferCapturedServiceBlocks);
+        }
+        else
+        {
+            ASSERT_TRUE(factory.empty());
+            ASSERT_FALSE(progress);
+            EXPECT_EQ(factory.co_residency, NativeCoResidencyReservation::none());
+        }
         auto parent=RetainedParticipantGraphExecutableFixtureAccess::original(original,worker->defaultStream());
         auto storage=RetainedParticipantGraphExecutableFixtureAccess::original(original,worker->defaultStream());
         auto executable=RetainedParticipantGraphExecutableFixtureAccess::original(original,worker->defaultStream());

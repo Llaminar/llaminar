@@ -17,6 +17,8 @@
 #include "backends/NativeAuxiliaryStreamOwnership.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "backends/cuda/CUDALiveLaunchMemoryContract.h"
 #include "execution/moe/MoEOverlaySparseCollective.h"
 #include "transfer/TransferEngine.h"
 #include <algorithm>
@@ -27,19 +29,33 @@
 #include <vector>
 
 namespace llaminar2::test {
+/** @brief Original published device operands replayed by the hosted outbound ticket regression. */
+struct HostedDispatchRecordedInputs final {
+    static constexpr int top_k = 3;
+    static constexpr int experts = 4;
+    std::array<std::array<std::int32_t,experts>,2> owners{};
+    std::array<std::uint32_t,2> epochs{};
+    DeviceMoEOverlayEpochTicket ticket{};
+    DeviceMoEOverlayEpochStatus status{};
+    std::int32_t live_rows = 0;
+};
+
 /** @brief Existing geometry/policy for one serial component replay, declared before admission. */
 struct OriginalMappedComponentProgram final {
-    enum class Kind { Ticket, TicketCompletion, Sparse, Dense };
+    enum class Kind { Ticket, TicketCompletion, HostedDispatch, Sparse, Dense };
     Kind kind;
     std::size_t rows, width, epochs;
     bool retained=false;
     MoENodeLocalRouteOwnership ownership=MoENodeLocalRouteOwnership::ExclusiveParticipant;
+    MoEOverlayCanonicalRouteTicketWork canonical_work=MoEOverlayCanonicalRouteTicketWork::OriginalProtocol;
     bool operator==(const OriginalMappedComponentProgram&)const=default;
     /** @return Actual logical GPU allocations in creator order, grouped by endpoint role. */
     std::array<std::vector<std::size_t>,2> deviceBanks()const {
         const auto bytes=rows*width*sizeof(float);
         if(kind==Kind::Ticket)return {{{4096,bytes,32*4096},{}}};
         if(kind==Kind::TicketCompletion)return {};
+        if(kind==Kind::HostedDispatch)
+            return {{{sizeof(HostedDispatchRecordedInputs), rows*HostedDispatchRecordedInputs::top_k*2u*sizeof(float),bytes},{}}};
         if(kind==Kind::Dense)return {{{bytes},{bytes}}};
         std::array<std::vector<std::size_t>,2> banks{{
             {bytes*8,rows*8*sizeof(std::int32_t),bytes,bytes*epochs,sizeof(std::int32_t),sizeof(MoENodeLocalRoutePeerDeviceBinding)},
@@ -81,7 +97,8 @@ public:
             // This finite protocol has one ticket role or two route roles.
             // Validate that type before indexing its fixed role-bank array.
             const bool completion=program.kind==OriginalMappedComponentProgram::Kind::TicketCompletion;
-            if(completion || program.kind==OriginalMappedComponentProgram::Kind::Ticket) {
+            const bool hosted=program.kind==OriginalMappedComponentProgram::Kind::HostedDispatch;
+            if(completion || hosted || program.kind==OriginalMappedComponentProgram::Kind::Ticket) {
                 if(devices_.size()!=1)throw std::invalid_argument("CPU ticket needs exactly its original GPU owner");
             } else if(devices_.size()!=2)
                 throw std::invalid_argument("Local route component needs its two distinct original GPUs");
@@ -89,6 +106,13 @@ public:
             const auto banks=program.deviceBanks();
             for(std::size_t role=0;role<devices_.size();++role)for(const auto bytes:banks[role])
                 temporary.add(original_->resource(devices_[role]),PhysicalMemoryOwner::ExecutionWorkspace,bytes);
+            if(program.canonical_work==MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows) {
+                if (program.kind!=OriginalMappedComponentProgram::Kind::Ticket || !program.retained ||
+                    !devices_[0].is_cuda() || program.rows<=kCUDACanonicalTicketBoundedSlots)
+                    throw std::invalid_argument("Counted ticket fixture requires one original retained bulk CUDA return");
+                temporary.add(original_->resource(devices_[0]), PhysicalMemoryOwner::NativeGraphExecutable,
+                    quoteCUDALiveLaunchReservationBytes(1u));
+            }
             if(program.kind==OriginalMappedComponentProgram::Kind::Ticket) {
                 ticket=true;events[0]=34;++graphs[0];
                 temporary.add(host,PhysicalMemoryOwner::ActivationTransportStaging,
@@ -97,6 +121,22 @@ public:
                 const std::array requests{MappedHostTransferArena::AllocationRequest{
                     MoEOverlayCanonicalRouteReturnTicketStorage::metadataLayout(program.rows).bytes,64}};
                 temporary.add(host,PhysicalMemoryOwner::ActivationTransportStaging,MappedHostTransferArena::backingBytes(requests));
+            } else if(hosted) {
+                if (!program.retained || !devices_[0].is_cuda())
+                    throw std::invalid_argument("Hosted fixture requires its original retained CUDA transport owner");
+                constexpr int top_k = HostedDispatchRecordedInputs::top_k;
+                const MoEOverlayHostedDispatchArenaGeometry layout{0,1,static_cast<int>(program.rows),1};
+                temporary.add(host,PhysicalMemoryOwner::ExecutionWorkspace,layout.directoryOffset());
+                temporary.add(original_->resource(devices_[0]),PhysicalMemoryOwner::ExecutionWorkspace,layout.bytes());
+                if (program.rows > 1)
+                    temporary.add(original_->resource(devices_[0]), PhysicalMemoryOwner::NativeGraphExecutable,
+                        quoteCUDALiveLaunchReservationBytes(1u));
+                const std::array requests{
+                    MappedHostTransferArena::AllocationRequest{MoEOverlayDispatchTicketStorage::mappedPayloadBytes(
+                        static_cast<int>(program.rows), top_k, static_cast<int>(program.width)),64},
+                    MappedHostTransferArena::AllocationRequest{sizeof(std::uint64_t),64}};
+                temporary.add(host,PhysicalMemoryOwner::ActivationTransportStaging,MappedHostTransferArena::backingBytes(requests));
+                events[0]=std::max<std::size_t>(events[0],2u);++graphs[0];
             } else if(completion) {
                 events[0]=std::max<std::size_t>(events[0],2u);++graphs[0];
                 const std::array requests{MappedHostTransferArena::AllocationRequest{

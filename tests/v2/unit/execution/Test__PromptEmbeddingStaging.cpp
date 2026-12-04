@@ -82,6 +82,56 @@ std::shared_ptr<PromptEmbeddingRows> deviceRows(std::vector<std::int32_t> positi
 }
 } // namespace
 
+/** @test Restored images never enter the suffix producer; new image slots stay exact. */
+TEST(PromptEmbeddingStaging, RestoredPrefixStagesOnlyUncachedImageRows)
+{
+    auto full = deviceRows({0, 1, 3, 4, 2, 0, 1, 5, 6, 2, 0}, {2, 2});
+    full->atomic_spans = {{1, 5}, {6, 10}};
+    ASSERT_TRUE(full->valid());
+    EXPECT_EQ(promptEmbeddingSuffix(full, 0).get(), full.get());
+    EXPECT_THROW((void)promptEmbeddingSuffix(full, 3), std::invalid_argument);
+    EXPECT_FALSE(promptEmbeddingSuffix(full, 10));
+    EXPECT_FALSE(promptEmbeddingSuffix(full, 11));
+    const auto suffix = promptEmbeddingSuffix(full, 5);
+    ASSERT_TRUE(suffix && suffix->valid());
+    EXPECT_EQ(suffix->atomic_spans, (std::vector<std::pair<int, int>>{{6, 10}}));
+    EXPECT_EQ(suffix->position_rows, (std::vector<std::int32_t>{0, 0, 0, 0, 0, 0, 1, 3, 4, 2, 0}));
+    ASSERT_EQ(suffix->device_rows->images.size(), 1u);
+    EXPECT_EQ(suffix->device_rows->images.front().bank_row, 2u);
+    EXPECT_EQ(suffix->device_rows->images.front().content_hash, full->device_rows->images.back().content_hash);
+    EXPECT_EQ(suffix->rowContentHash(2), full->rowContentHash(4));
+    EXPECT_EQ(suffix->rowContentHash(3), full->rowContentHash(5));
+    EXPECT_EQ(full->device_rows->images.size(), 2u); // Original prefix key source is immutable.
+    EXPECT_EQ(full->position_rows[3], 4);
+
+    PromptEmbeddingStaging staging;
+    std::vector<std::int32_t> bank(kBank.map_capacity, 0);
+    ASSERT_TRUE(staging.stage(full, kBank));
+    publish(staging, bank);
+    ASSERT_TRUE(staging.stage(suffix, kBank));
+    publish(staging, bank);
+    EXPECT_EQ(bank[3], 0);
+    EXPECT_EQ(bank[8], 4);
+    ASSERT_TRUE(staging.stage(promptEmbeddingSuffix(full, 10), kBank));
+    EXPECT_EQ(staging.rows(), nullptr);
+    publish(staging, bank);
+    EXPECT_EQ(bank, std::vector<std::int32_t>(kBank.map_capacity, 0));
+}
+
+/** @test Host rows preserve exact values and aliases when compacted around the frontier. */
+TEST(PromptEmbeddingStaging, RestoredPrefixCompactsReferencedHostRows)
+{
+    auto full = std::make_shared<PromptEmbeddingRows>();
+    full->width = 2;
+    full->rows = {1, 2, 3, 4, 5, 6};
+    full->position_rows = {1, 2, 0, 3, 3, 2, 0};
+    const auto suffix = promptEmbeddingSuffix(full, 3);
+    ASSERT_TRUE(suffix && suffix->valid());
+    EXPECT_EQ(suffix->rows, (std::vector<float>{3, 4, 5, 6}));
+    EXPECT_EQ(suffix->position_rows, (std::vector<std::int32_t>{0, 0, 0, 2, 2, 1, 0}));
+    EXPECT_EQ(suffix->rowContentHash(1), full->rowContentHash(2));
+}
+
 /** @test Image -> text -> text -> image: every request reads only its own map. */
 TEST(PromptEmbeddingStaging, ImageTextImageClearsEveryPreviouslyNamedPosition)
 {

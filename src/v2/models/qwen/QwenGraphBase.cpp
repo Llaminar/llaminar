@@ -1854,8 +1854,12 @@ namespace llaminar2
 
         // Merge: attention -> FFN
         std::string attn_last = attn_graph.terminalNode();
+        const std::string ffn_last = ffn_graph.terminalNode().empty() ? attn_last : ffn_graph.terminalNode();
         attn_graph.merge(std::move(ffn_graph), attn_last);
-        postLayerComposition(attn_graph, {ctx.layer_idx, ctx.device, {}, attn_last});
+        // Keep the original attention completion as a role, not the public
+        // terminal of a now-composed layer. Lowerers preserve the FFN identity.
+        attn_graph.setTerminalNode(ffn_last);
+        postLayerComposition(attn_graph, {ctx.layer_idx, ctx.device, {}, attn_last, ffn_last});
 
         return attn_graph;
     }
@@ -2427,7 +2431,7 @@ namespace llaminar2
 
             // Merge FFN graph, connecting to attention terminal
             graph.merge(std::move(ffn_graph), attn_last);
-            postLayerComposition(graph, {layer, device, prev_node, attn_last});
+            postLayerComposition(graph, {layer, device, prev_node, attn_last, ffn_last});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
@@ -2792,7 +2796,7 @@ namespace llaminar2
 
             // Merge FFN graph, connecting to attention terminal
             graph.merge(std::move(ffn_graph), attn_last);
-            postLayerComposition(graph, {layer, device, prev_node, attn_last});
+            postLayerComposition(graph, {layer, device, prev_node, attn_last, ffn_last});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
@@ -3144,7 +3148,7 @@ namespace llaminar2
 
                 // Merge FFN graph
                 graph.merge(std::move(ffn_graph), attn_last);
-                postLayerComposition(graph, {layer, stage_device, prev_node, attn_last});
+                postLayerComposition(graph, {layer, stage_device, prev_node, attn_last, ffn_last});
 
                 prev_node = ffn_last;
             }

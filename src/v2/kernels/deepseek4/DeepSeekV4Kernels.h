@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define DSV4_HD __host__ __device__ inline
@@ -286,16 +287,11 @@ inline constexpr int kDeepSeekV4IndexerScoreThreads = 256;
 
 /**
  * @brief Upper bound on GPU indexer-score CTAs per scored row.
- * @details The visible pool grows with the decode position, which is device
- * owned, so a captured launch cannot size its grid to it. Rather than
- * launching one CTA per 256 pool blocks of the context capacity (1,024 CTAs
- * per row at 1M context), each row is covered by at most this many CTAs
- * that grid-stride over the visible blocks. A CTA with no visible block exits
- * before staging the 32 KiB query. 256 CTAs keep several resident CTAs per
- * SM on current GPUs while bounding surplus launches independently of the
- * context length. Every pool block is scored by exactly one thread with an
- * unchanged per-score arithmetic order, so the scores do not depend on this
- * bound.
+ * @details A row's eligible score tiles are capped at this native parallelism.
+ * Remaining keys are covered by striding within the row. The retained CUDA
+ * controller sizes the live visible prefix; standalone score diagnostics may
+ * instead use the admitted pool capacity. The bound never changes ownership
+ * or arithmetic order of a key's score.
  */
 inline constexpr int kDeepSeekV4IndexerScoreMaxBlocksPerRow = 256;
 
@@ -303,10 +299,10 @@ inline constexpr int kDeepSeekV4IndexerScoreMaxBlocksPerRow = 256;
  * @brief Submitted x-extent of the GPU indexer-score grid for a pool capacity.
  * @return min(ceil(poolRows / 256), kDeepSeekV4IndexerScoreMaxBlocksPerRow), or 0 for an empty pool.
  */
-constexpr int deepSeekV4IndexerScoreGridX(int poolRows) noexcept
+DSV4_HD constexpr int deepSeekV4IndexerScoreGridX(int poolRows) noexcept
 {
     if (poolRows <= 0) return 0;
-    const int blocks = (poolRows + kDeepSeekV4IndexerScoreThreads - 1) / kDeepSeekV4IndexerScoreThreads;
+    const int blocks = 1 + (poolRows - 1) / kDeepSeekV4IndexerScoreThreads;
     return blocks < kDeepSeekV4IndexerScoreMaxBlocksPerRow ? blocks : kDeepSeekV4IndexerScoreMaxBlocksPerRow;
 }
 
@@ -524,6 +520,15 @@ public:
     virtual void compressorStore(const CompressorStoreArgs &args, void *stream) const = 0;
     /** @brief Pool completed blocks into the compressed pool. */
     virtual void compressorPool(const CompressorPoolArgs &args, void *stream) const = 0;
+    /**
+     * @brief Publish a completed CUDA decode interval, then replace its one original carry row.
+     * @param args Original exact-row interval operands, including the read side of both carry aliases.
+     * @param stateKV Writable original KV carry.
+     * @param stateScore Writable original score carry.
+     * @param stream Explicit original CUDA stream.
+     */
+    virtual void compressorCommitSingleRow(const CompressorPoolArgs &, float *, float *, void *) const
+    { throw std::logic_error("Single-row DeepSeek-V4 compressor commit requires CUDA"); }
     /** @brief Store raw window rows in the ring. */
     virtual void rawStore(const RawStoreArgs &args, void *stream) const = 0;
     /** @brief Indexer scoring and top-k selection. */

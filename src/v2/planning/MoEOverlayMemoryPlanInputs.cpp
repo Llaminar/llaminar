@@ -13,9 +13,12 @@
 #include "planning/PlanningObservedResource.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "utils/DebugEnv.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -286,24 +289,81 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             [](const auto &member) { return member.owned_by_current_rank && member.local_device.is_cuda(); }))
         return result;
 
+    using Source = MoEOverlayActivationBatchInventory::SourceKind;
+    const auto &runtime = request.rank_plan.runtime;
+    // Retained ordinary DeepSeek-V4 ingress always borrows its original chunk
+    // count, even when that chunk can contain only one row. Other arrival
+    // operators add sites to this same native owner, not another pool.
+    const auto ingressSitesPerLayer = [&](const auto &source) -> std::size_t {
+        return request.model.deepseek_v4 && runtime.batch_size == 1 &&
+            (source.kind == Source::PrefillBucket || source.kind == Source::RequestPrefill ||
+             source.kind == Source::PrefixRehydration)
+                ? deepseek4::ingressCUDAArrivalSites(deepseek4::CUDAArrivalPhase::CountedPrefill) : 0u;
+    };
+    const auto addOwner = [&](const auto &source, std::size_t sites) {
+        result.add({source.kind == Source::PrefixRehydration ? CUDAArrivalOwnerRole::PrefixRehydration
+                                                            : CUDAArrivalOwnerRole::Prefill,
+            request.model_graph_topology_variant_count, sites});
+    };
+    const auto addSource = [&](const auto &source, std::size_t sites_per_layer) {
+        addOwner(source, captured_graph_memory_detail::checkedMultiply(sites_per_layer, source.model_layers.size(),
+            "CUDA counted prefill sites overflow the original parent"));
+    };
+    // Host ticket units are compilation fragments of the same original
+    // parent executable, not another native pool per layer. Its one live
+    // post-attention handle replaces the standalone counted payload sites:
+    // release, CPU acquire and canonical materialization are in-grid roles.
+    const bool uses_hosted_dispatch = request.model.deepseek_v4 && runtime.batch_size == 1 &&
+        !retainsMTPGraphCapacity(runtime.mtp) && !debugEnv().moe_expert_overlay.dense_transfer &&
+        plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident;
+    if (uses_hosted_dispatch && MoEOverlayHostedDispatchTopology::forRank(plan, request.rank_plan.rank))
+    {
+        if (request.model.expert_used_count <= 0)
+            throw std::invalid_argument("Hosted capture inventory requires a positive top-k");
+        for (const auto &source : sources.sources())
+        {
+            const auto ingress = ingressSitesPerLayer(source);
+            if (!ingress && source.kind != Source::Decode) continue;
+            const auto &geometry = *request.model.deepseek_v4;
+            if (source.model_layers.size() != geometry.layers || source.model_layers.empty() ||
+                source.model_layers.front() != 0 || source.model_layers.back() != static_cast<int>(geometry.layers) - 1 ||
+                geometry.csa_layers > geometry.layers)
+                throw std::invalid_argument("DeepSeek-V4 hosted CUDA attention needs the admitted complete model layer roster");
+            if (source.kind == Source::Decode)
+            {
+                // Both ordinary serving forwards own their own submitted
+                // graph, with distinct host-token vs resident-token input.
+                // Only compact split and CSA shortlist are mutable in decode.
+                const auto sites = deepseek4::residentCUDAArrivalSites(deepseek4::CUDAArrivalPhase::FixedDecodePosition,
+                    source.model_layers.size(), geometry.csa_layers);
+                result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
+                continue;
+            }
+            addOwner(source, deepseek4::residentCUDAArrivalSites(deepseek4::CUDAArrivalPhase::CountedPrefill,
+                source.model_layers.size(), geometry.csa_layers));
+        }
+        return result; // Native TP peer-arrival is a different transport and never shares these owners.
+    }
+
     const auto declare = GraphBuilderRegistry::requireArrivalDeclaration(request.model.architecture);
     const auto &env = debugEnv().moe_rebalance;
-    if (!env.device_rebalance_maintenance_graph)
-        return result;
-    const bool native_transport = continuation->scope == ExecutionDomainScope::RANK_LOCAL &&
+    const bool native_transport = env.device_rebalance_maintenance_graph &&
+        continuation->scope == ExecutionDomainScope::RANK_LOCAL &&
         continuation->participants.size() > 1u && continuation->participants.size() <= kDeviceMoEMaxParticipants &&
         (continuation->backend == CollectiveBackendType::AUTO || continuation->backend == CollectiveBackendType::NCCL) &&
         std::all_of(continuation->participants.begin(), continuation->participants.end(),
             [](const auto &member) { return member.owned_by_current_rank && member.local_device.is_cuda(); });
     if (!native_transport)
+    {
+        for (const auto &source : sources.sources()) addSource(source, ingressSitesPerLayer(source));
         return result;
+    }
 
     const auto &policy = request.capacity_policy;
     const bool maintenance = policy.usesDeviceTransferDirectory() &&
         policy.device_rebalance_workspace_capacity->usesCollectivePayloadLane();
-    const auto &runtime = request.rank_plan.runtime;
     using Arrival = DeviceMoEArrivalForwardDeclaration;
-    using Source = MoEOverlayActivationBatchInventory::SourceKind;
     if (plan.routed_tiers.empty())
         throw std::invalid_argument("CUDA arrival-site admission has no original routed tier");
     const auto tier = std::find_if(plan.domains.begin(), plan.domains.end(),
@@ -317,7 +377,10 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
         // The overlay builder only declares sites in original ordinary prefill
         // owners. Its epoch-owned archive role never emits an attached owner.
         if (source.kind != Source::PrefillBucket && source.kind != Source::RequestPrefill)
+        {
+            addSource(source, ingressSitesPerLayer(source));
             continue;
+        }
         const auto declaration = declare({
             .phase = Arrival::Phase::OrdinaryPrefill,
             .prefix_payload = Arrival::PrefixPayload::OverlayEpochOwned,
@@ -327,11 +390,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             .top_k = static_cast<std::uint64_t>(request.model.expert_used_count),
             .minimum_routed_rows = runtime.moe_routed_prefill.least_loaded_min_routed_rows,
         }, Arrival::Transport::NativeLocalTP);
-        if (declaration.sites() != 0u && source.model_layers.size() >
-            std::numeric_limits<std::size_t>::max() / declaration.sites())
-            throw std::overflow_error("CUDA forward arrival-site count overflows size_t");
-        result.add({CUDAArrivalOwnerRole::Prefill, request.model_graph_topology_variant_count,
-            source.model_layers.size() * declaration.sites()});
+        addSource(source, declaration.sites() + ingressSitesPerLayer(source));
     }
     if (maintenance)
     {

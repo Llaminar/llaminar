@@ -95,7 +95,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
 
             MoEExpertOverlayProfiler::flush();
@@ -136,7 +136,7 @@ namespace llaminar2
                               << " entering MPI worker loop for benchmark inference");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             MoEExpertOverlayProfiler::flush();
             return 0;
         }
@@ -149,7 +149,7 @@ namespace llaminar2
             MoEExpertOverlayProfiler::flush();
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
-            runner->shutdown();
+            ctx.shutdownInference();
             return success ? 0 : 1;
         };
 

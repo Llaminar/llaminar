@@ -33,6 +33,7 @@
 #pragma once
 #include "DeepSeekV4Kernels.h"
 #include "DeepSeekV4Math.h"
+#include "kernels/common/WindowAttentionSplitWork.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -97,34 +98,70 @@ __device__ inline float warpSum(float value)
     return value;
 }
 
-// --------------------------------------------------------------------------- hyper-connections
-__global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
+/**
+ * @brief Preserve the standalone CUDA RMS inverse when the same body is inlined into a resident wave.
+ * @param sum Fixed-tree sum of squares already reduced for this row or head.
+ * @param width Original positive number of elements in that reduction.
+ * @param epsilon Original model norm epsilon.
+ * @return The original FTZ approximate inverse RMS, with division and addition as separate operations.
+ *
+ * The standalone CUDA bodies used RSQ, while nvcc lowered the same C++
+ * expression to SQRT followed by RCP in the cooperative entries. The two
+ * sequences produce different rounded values; pin the original instruction
+ * sequence so the enclosing grid cannot change visible HC/head bytes.
+ */
+__device__ __forceinline__ float originalRMSInverse(float sum, int width, float epsilon)
 {
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= liveRows(a.extent)) return;
-    __shared__ float scratch[kThreads];
-    __shared__ float pre[4];
+    float inverse;
+    asm("{\n\t"
+        ".reg .f32 ms;\n\t"
+        "div.approx.ftz.f32 ms, %1, %2;\n\t"
+        "add.ftz.f32 ms, ms, %3;\n\t"
+        "rsqrt.approx.ftz.f32 %0, ms;\n\t"
+        "}" : "=f"(inverse) : "f"(sum), "f"(static_cast<float>(width)), "f"(epsilon));
+    return inverse;
+}
+
+// --------------------------------------------------------------------------- hyper-connections
+/** @brief Exclusive CTA scratch for one original HC read and RMS publication. */
+struct HCReadScratch
+{
+    float sum[kThreads];
+    float pre[4];
+    // Lane 0 solves Sinkhorn in the original order; keep the indexed matrix
+    // in the CTA's scratch, not a per-thread local frame in cooperative grids.
+    float comb[16];
+};
+
+/**
+ * @brief Execute the original HC read for one live row independently of grid shape.
+ * @param a Original mix, gains, trunk and publication views.
+ * @param r Live request row owned by this CTA.
+ * @param scratch Shared CTA storage; the caller must join before recycling it.
+ */
+__device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCReadScratch &scratch)
+{
+    float *const pre = scratch.pre;
     const int hc = a.hc;
     const int width = hc * a.hidden;
     const int mixWidth = a.head ? hc : (2 + hc) * hc;
     const float *x = a.trunk + static_cast<std::size_t>(r) * width;
     float partial = 0.0f;
     for (int i = threadIdx.x; i < width; i += kThreads) partial = fmaf(x[i], x[i], partial);
-    const float ss = blockSum(partial, scratch);
+    const float ss = blockSum(partial, scratch.sum);
     if (threadIdx.x == 0)
     {
-        const float rs = 1.0f / sqrtf(ss / static_cast<float>(width) + a.normEps);
+        const float rs = originalRMSInverse(ss, width, a.normEps);
         const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
         for (int j = 0; j < hc; ++j) pre[j] = math::sigmoid(m[j] * rs * a.scale[0] + a.base[j]) + a.hcEps;
         if (!a.head)
         {
             float *post = a.post + static_cast<std::size_t>(r) * hc;
             for (int j = 0; j < hc; ++j) post[j] = 2.0f * math::sigmoid(m[hc + j] * rs * a.scale[1] + a.base[hc + j]);
-            float comb[16];
-            for (int i = 0; i < hc * hc; ++i) comb[i] = m[2 * hc + i] * rs * a.scale[2] + a.base[2 * hc + i];
-            math::sinkhorn(comb, hc, a.sinkhornIters, a.hcEps);
+            for (int i = 0; i < hc * hc; ++i) scratch.comb[i] = m[2 * hc + i] * rs * a.scale[2] + a.base[2 * hc + i];
+            math::sinkhorn(scratch.comb, hc, a.sinkhornIters, a.hcEps);
             float *dst = a.comb + static_cast<std::size_t>(r) * hc * hc;
-            for (int i = 0; i < hc * hc; ++i) dst[i] = comb[i];
+            for (int i = 0; i < hc * hc; ++i) dst[i] = scratch.comb[i];
         }
     }
     __syncthreads();
@@ -139,30 +176,61 @@ __global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
         sq = fmaf(y, y, sq);
     }
     if (!a.gain) return;
-    const float total = blockSum(sq, scratch);
-    const float inv = 1.0f / sqrtf(total / static_cast<float>(a.hidden) + a.outputEps);
+    const float total = blockSum(sq, scratch.sum);
+    const float inv = originalRMSInverse(total, a.hidden, a.outputEps);
     for (int d = threadIdx.x; d < a.hidden; d += kThreads) out[d] = out[d] * inv * a.gain[d];
 }
 
+/** @brief Original one-CTA-per-row HC adapter. */
+__global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
+{
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= liveRows(a.extent)) return;
+    __shared__ HCReadScratch scratch;
+    executeHCReadRow(a, row, scratch);
+}
+
+/**
+ * @brief Apply the original ordered HC write to one complete projection column.
+ * @param a Original trunk and coefficient views, also admitting exact in-place publication.
+ * @param r Live request row owned by this output task.
+ * @param d Physical hidden column owned by the task.
+ * @param block Fully reduced, rounded FP32 output column before any HC arithmetic.
+ */
+__device__ __forceinline__ void publishHCColumn(const HCWriteArgs &a, std::size_t r, int d, float block)
+{
+    const int hc = a.hc;
+    const auto stride = static_cast<std::size_t>(a.hidden);
+    const auto base = r * hc * stride;
+    const auto *const input = a.trunk + base + d;
+    // Read every original lane before publishing any output: trunk/output
+    // may alias exactly. Named scalars avoid an address-taken four-float
+    // stack array when this leaf appears twice in one cooperative body.
+    const float x0 = input[0];
+    const float x1 = hc > 1 ? input[stride] : 0.0f;
+    const float x2 = hc > 2 ? input[2u * stride] : 0.0f;
+    const float x3 = hc > 3 ? input[3u * stride] : 0.0f;
+    const float *post = a.post + r * hc;
+    const float *comb = a.comb + r * hc * hc;
+    for (int k = 0; k < hc; ++k)
+    {
+        float y = post[k] * block;
+        y = fmaf(comb[k], x0, y);
+        if (hc > 1) y = fmaf(comb[hc + k], x1, y);
+        if (hc > 2) y = fmaf(comb[2 * hc + k], x2, y);
+        if (hc > 3) y = fmaf(comb[3 * hc + k], x3, y);
+        a.output[base + static_cast<std::size_t>(k) * stride + d] = y;
+    }
+}
+
+/** @brief Original one-thread-per-output-column HC publication adapter. */
 __global__ __launch_bounds__(kThreads) void hcWriteKernel(HCWriteArgs a)
 {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const std::size_t r = index / a.hidden;
     const int d = static_cast<int>(index % a.hidden);
     if (r >= static_cast<std::size_t>(liveRows(a.extent))) return;
-    const int hc = a.hc;
-    const std::size_t base = r * hc * a.hidden;
-    float in[4];
-    for (int j = 0; j < hc; ++j) in[j] = a.trunk[base + static_cast<std::size_t>(j) * a.hidden + d];
-    const float block = a.block[r * a.hidden + d];
-    const float *post = a.post + r * hc;
-    const float *comb = a.comb + r * hc * hc;
-    for (int k = 0; k < hc; ++k)
-    {
-        float y = post[k] * block;
-        for (int j = 0; j < hc; ++j) y = fmaf(comb[j * hc + k], in[j], y);
-        a.output[base + static_cast<std::size_t>(k) * a.hidden + d] = y;
-    }
+    publishHCColumn(a, r, d, a.block[index]);
 }
 
 __global__ __launch_bounds__(kThreads) void hcExpandKernel(HCExpandArgs a)
@@ -288,21 +356,32 @@ __device__ inline void packIndexerShared(const PackedIndexerKeyFormat &format, c
 }
 
 // --------------------------------------------------------------------------- norm + rope
-__global__ __launch_bounds__(kThreads) void headNormRopeKernel(HeadNormRopeArgs a)
+/** @brief Scratch for one original query, raw-KV or index head transformation. */
+struct HeadNormRopeTileScratch
 {
-    const int task = static_cast<int>(blockIdx.x);
+    float sum[kThreads];
+    float head[kMaxHeadDim];
+    int exponents[kMaxHeadDim / kFP4BlockSize];
+};
+
+/**
+ * @brief Transform exactly one live head with the standalone block's arithmetic.
+ * @param a Original norm, RoPE and QAT operands and policy.
+ * @param task Index in the live row-major head domain (not a launch-grid coordinate).
+ * @param scratch Shared CTA storage exclusively owned through the final stores;
+ *        a resident caller must join all threads before reusing this storage.
+ */
+__device__ __forceinline__ void executeHeadNormRopeTile(const HeadNormRopeArgs &a, int task,
+    HeadNormRopeTileScratch &scratch)
+{
     const int r = task / a.heads;
-    if (r >= liveRows(a.extent)) return;
-    __shared__ float scratch[kThreads];
-    __shared__ float vec_storage[kMaxHeadDim];
-    __shared__ int exponents[kMaxHeadDim / kFP4BlockSize];
     float *v = a.data + static_cast<std::size_t>(task) * a.headDim;
     // RoPE and QAT need the whole head staged. A plain RMS norm wider than
     // the staging buffer (q_a_norm over q_lora_rank) normalizes in place:
     // each thread reads and writes only its own strided channels and the
     // block reduction is unchanged, so the arithmetic is identical.
     const bool in_place = a.headDim > kMaxHeadDim;
-    float *vec = in_place ? v : vec_storage;
+    float *vec = in_place ? v : scratch.head;
     if (!in_place)
     {
         for (int d = threadIdx.x; d < a.headDim; d += kThreads) vec[d] = v[d];
@@ -312,8 +391,8 @@ __global__ __launch_bounds__(kThreads) void headNormRopeKernel(HeadNormRopeArgs 
     {
         float partial = 0.0f;
         for (int d = threadIdx.x; d < a.headDim; d += kThreads) partial = fmaf(vec[d], vec[d], partial);
-        const float ss = blockSum(partial, scratch);
-        const float inv = 1.0f / sqrtf(ss / static_cast<float>(a.headDim) + a.eps);
+        const float ss = blockSum(partial, scratch.sum);
+        const float inv = originalRMSInverse(ss, a.headDim, a.eps);
         for (int d = threadIdx.x; d < a.headDim; d += kThreads) vec[d] = vec[d] * inv * (a.gain ? a.gain[d] : 1.0f);
         __syncthreads();
     }
@@ -333,8 +412,17 @@ __global__ __launch_bounds__(kThreads) void headNormRopeKernel(HeadNormRopeArgs 
         __syncthreads();
     }
     if (in_place) return;
-    quantizeShared(a.quant, vec, a.headDim, a.rope.ropeDim, exponents);
+    quantizeShared(a.quant, vec, a.headDim, a.rope.ropeDim, scratch.exponents);
     for (int d = threadIdx.x; d < a.headDim; d += kThreads) v[d] = vec[d];
+}
+
+/** @brief Original one-CTA-per-head launch adapter. */
+__global__ __launch_bounds__(kThreads) void headNormRopeKernel(HeadNormRopeArgs a)
+{
+    const int task = static_cast<int>(blockIdx.x);
+    if (task / a.heads >= liveRows(a.extent)) return;
+    __shared__ HeadNormRopeTileScratch scratch;
+    executeHeadNormRopeTile(a, task, scratch);
 }
 
 // --------------------------------------------------------------------------- compressor
@@ -356,15 +444,15 @@ __global__ __launch_bounds__(kThreads) void compressorStoreKernel(CompressorStor
     a.stateScore[slot] = a.score[index] + a.ape[static_cast<std::size_t>(pos % a.geometry.ratio) * width + c];
 }
 
-__global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolArgs a)
+/**
+ * @brief Publish the original ordered pool value using one CTA's immutable old carry view.
+ * @param a Original projections, banks and numerical policy.
+ * @param start First absolute position owned by this invocation's fresh projections.
+ * @param block Absolute interval known to have completed.
+ */
+__device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block)
 {
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= liveRows(a.extent)) return;
     const auto &g = a.geometry;
-    const int start = contiguousStart(a.positions, r);
-    const int pos = start + r;
-    if ((pos + 1) % g.ratio != 0) return;
-    const int block = pos / g.ratio;
     if (block >= g.poolRows) invalidDeviceState();
     __shared__ float scratch[kThreads];
     __shared__ float vec[kMaxHeadDim];
@@ -434,15 +522,52 @@ __global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolA
     }
 }
 
-/** @brief One CTA per live row: pack the last @c window rows into the ring. */
-__global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
+/** @brief Preserve the original separate prefill pooling and carry lifetimes. */
+__global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolArgs a)
 {
     const int r = static_cast<int>(blockIdx.x);
-    const int live = liveRows(a.extent);
-    if (r >= live) return;
+    if (r >= liveRows(a.extent)) return;
     const int start = contiguousStart(a.positions, r);
     const int pos = start + r;
-    if (pos <= start + live - 1 - a.window) return;
+    if ((pos + 1) % a.geometry.ratio == 0)
+        publishCompletedCompressorInterval(a, start, pos / a.geometry.ratio);
+}
+
+#if defined(DSV4_CUDA)
+/**
+ * @brief Commit the original CUDA M1 carry, including its compact pool entry only when due.
+ * @param a Original fixed one-row input and carried read roots.
+ * @param stateKV Writable alias of the original KV carry.
+ * @param stateScore Writable alias of the original score carry.
+ * @details A completed interval reads the entire old carry. The inter-phase
+ * barrier must precede every store, even though only one slot is overwritten.
+ * Prefill continues to join separate pool CTAs before replacing carried rows.
+ */
+__global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(CompressorPoolArgs a,
+    float *stateKV, float *stateScore)
+{
+    const auto &g = a.geometry;
+    const int pos = contiguousStart(a.positions, 0);
+    if (pos < 0 || pos / g.ratio >= g.poolRows) invalidDeviceState();
+    if (pos % g.ratio == g.ratio - 1)
+    {
+        publishCompletedCompressorInterval(a, pos, pos / g.ratio);
+        __syncthreads();
+    }
+    const int width = g.projectionWidth();
+    const auto slot = static_cast<std::size_t>(pos % g.stateRows()) * width;
+    const auto bias = static_cast<std::size_t>(pos % g.ratio) * width;
+    for (int c = threadIdx.x; c < width; c += kThreads)
+    {
+        stateKV[slot + c] = a.kv[c];
+        stateScore[slot + c] = a.score[c] + a.ape[bias + c];
+    }
+}
+#endif
+
+/** @brief Pack one surviving row into its exact original raw-ring slot. */
+__device__ __forceinline__ void packRawRingRow(const RawStoreArgs &a, int r, int pos)
+{
     __shared__ float vec[kMaxHeadDim];
     __shared__ int exponents[kMaxHeadDim / kFP4BlockSize];
     const float *src = a.kv + static_cast<std::size_t>(r) * a.format.headDim;
@@ -450,6 +575,17 @@ __global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
     __syncthreads();
     packKVShared(a.format, vec, exponents,
                  a.ring + static_cast<std::size_t>(pos % a.window) * a.format.entryBytes());
+}
+
+/** @brief Standalone adapter for declared raw publications outside a native live program. */
+__global__ __launch_bounds__(kThreads) void rawStoreKernel(RawStoreArgs a)
+{
+    const int r = static_cast<int>(blockIdx.x);
+    const int live = liveRows(a.extent);
+    if (r >= live) return;
+    const int start = contiguousStart(a.positions, r);
+    const int pos = start + r;
+    if (pos > start + live - 1 - a.window) packRawRingRow(a, r, pos);
 }
 
 // --------------------------------------------------------------------------- indexer
@@ -514,13 +650,9 @@ __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
  * 16 heads into its score in ascending head order (qat::indexerAccumulate),
  * so the score keeps the CPU's operation sequence exactly.
  */
-__global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a, int rowBase)
+__device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a, int r, int passRow,
+    int visible, int first, int stride)
 {
-    const int r = rowBase + static_cast<int>(blockIdx.y);
-    if (r >= liveRows(a.extent)) return;
-    const int visible = min((a.positions[r] + 1) / a.ratio, a.poolRows);
-    const int first = static_cast<int>(blockIdx.x) * kThreads;
-    if (first >= visible) return;
     const int dim = a.format.headDim;
     const int blocks = a.format.scaleCount();
     const int heads16 = (a.heads + kIndexerHeadTile - 1) / kIndexerHeadTile * kIndexerHeadTile;
@@ -550,10 +682,9 @@ __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a
     __syncthreads();
 
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
-    float *rowScores = a.scores + static_cast<std::size_t>(blockIdx.y) * a.poolRows;
+    float *rowScores = a.scores + static_cast<std::size_t>(passRow) * a.poolRows;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int scaleOffset = a.format.scaleOffset();
-    const int stride = static_cast<int>(gridDim.x) * kThreads;
     for (int tile = first; tile < visible; tile += stride) // CTA-uniform
     {
         float score = 0.0f;
@@ -620,6 +751,18 @@ __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a
     }
 }
 
+/** @brief Standalone score publication keeps the original fixed-shape diagnostic operator. */
+__global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a, int rowBase)
+{
+    const int passRow = static_cast<int>(blockIdx.y);
+    const int row = rowBase + passRow;
+    if (row >= liveRows(a.extent)) return;
+    const int visible = min((a.positions[row] + 1) / a.ratio, a.poolRows);
+    const int first = static_cast<int>(blockIdx.x) * kThreads;
+    if (first < visible)
+        scoreVisibleIndexerTile(a, row, passRow, visible, first, static_cast<int>(gridDim.x) * kThreads);
+}
+
 /** @brief Order-preserving map of a float to an unsigned key (larger float -> larger key). */
 __device__ inline unsigned orderedKey(float value)
 {
@@ -630,15 +773,18 @@ __device__ inline unsigned orderedKey(float value)
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-/** @brief Per-row radix selection of the top-k keys of one pass; output set in ascending block order. */
-__global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs a, int rowBase)
+/** @brief Publish the original ascending shortlist for one row, with no score reads when all keys fit. */
+__device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
+    int visible, bool skipAllFitScores)
 {
-    const int r = rowBase + static_cast<int>(blockIdx.x);
-    if (r >= liveRows(a.extent)) return;
-    const int visible = min((a.positions[r] + 1) / a.ratio, a.poolRows);
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
-    const float *scores = a.scores + static_cast<std::size_t>(blockIdx.x) * a.poolRows;
+    if (skipAllFitScores && visible <= a.topK)
+    {
+        for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += kThreads) out[k] = k < keep ? k : -1;
+        return;
+    }
+    const float *scores = a.scores + static_cast<std::size_t>(passRow) * a.poolRows;
     __shared__ unsigned histogram[256];
     __shared__ unsigned prefix, prefixMask, remaining;
     if (threadIdx.x == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); }
@@ -718,6 +864,15 @@ __global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs 
     __syncthreads();
     for (int i = threadIdx.x; i < a.topK; i += kThreads)
         if (i >= keep) out[i] = -1;
+}
+
+/** @brief Preserve the standalone score/selection boundary for explicit diagnostic callers. */
+__global__ __launch_bounds__(kThreads) void indexerSelectKernel(IndexerTopKArgs a, int rowBase)
+{
+    const int passRow = static_cast<int>(blockIdx.x);
+    const int row = rowBase + passRow;
+    if (row < liveRows(a.extent))
+        publishIndexerShortlistRow(a, row, passRow, min((a.positions[row] + 1) / a.ratio, a.poolRows), false);
 }
 
 // --------------------------------------------------------------------------- sparse attention
@@ -807,17 +962,22 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
  * values, never on the chunk's row count or which bank holds a key, so
  * chunked and whole prefills are bit-identical.
  *
- * Launch geometry: rows x ceil(heads / 16) CTAs over the captured row extent;
- * padded rows exit before any load (the live count is device owned). The
- * key loop covers only the row's live keys, never the pool capacity.
+ * Launch geometry: rows x ceil(heads / 16) CTAs. NativeLive requires the
+ * already-updated native extent exactly; only the standalone adapter accepts
+ * an externally padded grid. Each row consumes only its visible key span.
  */
+template<bool NativeLive = false>
 __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentionArgs a)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int r = static_cast<int>(blockIdx.x) / groups;
     const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
     const int live = liveRows(a.extent);
-    if (r >= live) return;
+    if constexpr (NativeLive)
+    {
+        if (gridDim.x != static_cast<unsigned>(live) * groups || r >= live) invalidDeviceState();
+    }
+    else if (r >= live) return;
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int warp = static_cast<int>(threadIdx.x) / 32;
@@ -864,7 +1024,8 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
     const int rawCount = pos + span.right - rawFirst + 1;
     int compCount = 0;
     if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
-    else if (a.access == CompressedAccess::Selected) compCount = a.topK;
+    else if (a.access == CompressedAccess::Selected)
+        compCount = NativeLive ? min(a.topK, (pos + 1) / a.ratio) : a.topK;
     const int total = rawCount + compCount;
 
     // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
@@ -1048,14 +1209,26 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
 }
 
 
+/** @return The original fixed partition geometry, independent of how many partitions issue. */
+__host__ __device__ inline WindowAttentionSplitWork sparseDecodeSplitWork(const SparseAttentionArgs &a)
+{
+    return {static_cast<unsigned>(a.window), a.access == CompressedAccess::None ? 0u : static_cast<unsigned>(a.ratio),
+        a.access == CompressedAccess::Selected ? static_cast<unsigned>(a.topK) : 0u, static_cast<unsigned>(a.keyChunks)};
+}
+
+/** @brief Keep the original numerical partition plan; native M1 launches only its nonempty prefix. */
+template<bool Compact = false>
 __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseAttentionArgs a)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
-    const int cg = static_cast<int>(blockIdx.x) / chunks;
-    const int chunkIndex = static_cast<int>(blockIdx.x) % chunks;
-    const int r = cg / groups;
-    const int group = cg % groups;
+    const int cg = Compact ? 0 : static_cast<int>(blockIdx.x) / chunks;
+    const int chunkIndex = Compact ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x) % chunks;
+    const int r = Compact ? 0 : cg / groups;
+    const int group = Compact ? static_cast<int>(blockIdx.x) : cg % groups;
+    if constexpr (Compact)
+        if (gridDim.x != static_cast<unsigned>(groups) || gridDim.y > static_cast<unsigned>(chunks) || gridDim.z != 1u)
+            invalidDeviceState();
     const int h0 = group * kAttentionHeadTile;
     const int live = liveRows(a.extent);
     if (r >= live) return;
@@ -1123,13 +1296,16 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
 #pragma unroll
         for (int i = 0; i < 4; ++i) o[nt][i] = 0.0f;
 
-    // Split decode: each CTA owns a contiguous aligned tile range of this
-    // row's keys. Chunk order is fixed (ascending) so the combine is
-    // deterministic; a chunk that would be empty still launches and merges.
-    const int tileCount = (total + kAttentionKeyTile - 1) / kAttentionKeyTile;
-    const int perChunk = (tileCount + chunks - 1) / chunks;
+    // Preserve the original boundaries and merge order even when the tail of
+    // the shortlist consists entirely of absent keys. Only empty *suffix*
+    // partitions can disappear; any last partial tile keeps its arithmetic.
+    const int nominalTiles = (total + kAttentionKeyTile - 1) / kAttentionKeyTile;
+    const int perChunk = (nominalTiles + chunks - 1) / chunks;
     const int firstTile = chunkIndex * perChunk;
-    const int lastTile = firstTile + perChunk < tileCount ? firstTile + perChunk : tileCount;
+    const int liveKeys = Compact && a.access == CompressedAccess::Selected
+        ? rawCount + min(a.topK, (pos + 1) / a.ratio) : total;
+    const int liveTiles = (liveKeys + kAttentionKeyTile - 1) / kAttentionKeyTile;
+    const int lastTile = min(firstTile + perChunk, liveTiles);
     for (int tile = firstTile; tile < lastTile; ++tile)
     {
         const int k0 = tile * kAttentionKeyTile;
@@ -1347,6 +1523,7 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
  * by the two-phase max/merge, within the documented CPU tolerance; replays
  * are deterministic because the chunk order is fixed.
  */
+template<bool Compact = false>
 __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseAttentionArgs a)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
@@ -1357,6 +1534,10 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int chunks = a.keyChunks;
+    // Untouched suffix scratch belongs to no producer in this graph replay.
+    // The ordered combine reads only this position's issued partitions.
+    const int produced = Compact ? static_cast<int>(sparseDecodeSplitWork(a).activeChunks(
+        static_cast<unsigned>(a.positions[0]), kAttentionKeyTile)) : chunks;
     const int regionSize = kAttentionHeadTile * (2 + dim);
     const float *base = a.partial + static_cast<std::size_t>((r * groups + group) * chunks) * regionSize;
     const int si = static_cast<int>(threadIdx.x) / kAttentionHeadTile;
@@ -1365,15 +1546,22 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     const int cols = (dim + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int first = dg * cols;
     const int last = first + cols < dim ? first + cols : dim;
+    // A compact M1 uses the four admitted native slots as scalar register
+    // values. Predicate each read, not the array index; indexing by a mutable
+    // bound otherwise materializes a private per-thread array in local memory.
+    const int loops = Compact ? kDeepSeekV4SparseAttentionChunks : produced;
     float mMax = -FLT_MAX;
-    for (int c = 0; c < chunks; ++c)
-        mMax = fmaxf(mMax, base[static_cast<std::size_t>(c) * regionSize + si]);
-    float e[kAttentionHeadTile];
-    for (int c = 0; c < chunks; ++c)
-        e[c] = expf(base[static_cast<std::size_t>(c) * regionSize + si] - mMax);
+#pragma unroll
+    for (int c = 0; c < loops; ++c)
+        if (!Compact || c < produced) mMax = fmaxf(mMax, base[static_cast<std::size_t>(c) * regionSize + si]);
+    float e[Compact ? kDeepSeekV4SparseAttentionChunks : kAttentionHeadTile];
+#pragma unroll
+    for (int c = 0; c < loops; ++c)
+        if (!Compact || c < produced) e[c] = expf(base[static_cast<std::size_t>(c) * regionSize + si] - mMax);
     float denom = 0.0f;
-    for (int c = 0; c < chunks; ++c)
-        denom += base[static_cast<std::size_t>(c) * regionSize + kAttentionHeadTile + si] * e[c];
+#pragma unroll
+    for (int c = 0; c < loops; ++c)
+        if (!Compact || c < produced) denom += base[static_cast<std::size_t>(c) * regionSize + kAttentionHeadTile + si] * e[c];
     const int h = group * kAttentionHeadTile + si;
     if (h >= a.heads) return;
     const int pos = contiguousStart(a.positions, r) + r;
@@ -1382,12 +1570,14 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     for (; d + 1 < last; d += 2)
     {
         float acc0 = 0.0f, acc1 = 0.0f;
-        for (int c = 0; c < chunks; ++c)
-        {
-            const float *oc = base + static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim;
-            acc0 += oc[d] * e[c];
-            acc1 += oc[d + 1] * e[c];
-        }
+#pragma unroll
+        for (int c = 0; c < loops; ++c)
+            if (!Compact || c < produced)
+            {
+                const float *oc = base + static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim;
+                acc0 += oc[d] * e[c];
+                acc1 += oc[d + 1] * e[c];
+            }
         float x0 = acc0 / denom, x1 = acc1 / denom;
         if (d >= nope)
         {
@@ -1403,8 +1593,10 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     if (d < last)
     {
         float acc = 0.0f;
-        for (int c = 0; c < chunks; ++c)
-            acc += base[static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim + d] * e[c];
+#pragma unroll
+        for (int c = 0; c < loops; ++c)
+            if (!Compact || c < produced)
+                acc += base[static_cast<std::size_t>(c) * regionSize + 2 * kAttentionHeadTile + si * dim + d] * e[c];
         out[d] = acc / denom;
     }
 }
@@ -1417,7 +1609,14 @@ inline constexpr int kProjectionColumns = 256;       ///< Input columns staged p
 inline constexpr int kProjectionOutputsPerCTA = kWarps * kProjectionOutputsPerWarp;
 
 /**
- * @brief Grouped low-rank projection over a tile of rows: grid (output tile of one group, row tile).
+ * @brief Execute an original grouped low-rank (output, row) tile without deriving ownership from the grid.
+ * @param a Original native weight density and row-major input/output operands.
+ * @param outputTile One live output tile across the disjoint output groups.
+ * @param r0 First live row of this tile.
+ * @tparam RowTile Rows sharing the same weight tile. One-row retained decode
+ *         does not allocate or carry a 16-row accumulator bank.
+ * @param rows Exact count of live rows in this tile, in [1, RowTile].
+ * @param x CTA-owned input tile scratch; the caller must join any previous users.
  * @details Each weight element is read once per kProjectionRowTile rows
  * instead of once per row; the group's input rows are staged in shared memory
  * kProjectionColumns at a time. Every (row, output) keeps the single-row
@@ -1428,29 +1627,26 @@ inline constexpr int kProjectionOutputsPerCTA = kWarps * kProjectionOutputsPerWa
  * bit-identical for any row tiling, and decode (one live row) reads each
  * weight once as before.
  */
-__global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProjectionArgs a)
+template <int RowTile>
+__device__ __forceinline__ void executeGroupedProjectionTile(const GroupedProjectionArgs &a, int outputTile,
+    int r0, int rows, float (&x)[RowTile][kProjectionColumns])
 {
     const int tiles = (a.rank + kProjectionOutputsPerCTA - 1) / kProjectionOutputsPerCTA;
-    const int g = static_cast<int>(blockIdx.x) / tiles;
-    const int firstOutput = (static_cast<int>(blockIdx.x) % tiles) * kProjectionOutputsPerCTA;
-    const int live = liveRows(a.extent);
-    const int r0 = static_cast<int>(blockIdx.y) * kProjectionRowTile;
-    if (r0 >= live) return;
-    const int rows = min(kProjectionRowTile, live - r0);
+    const int g = outputTile / tiles;
+    const int firstOutput = (outputTile % tiles) * kProjectionOutputsPerCTA;
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int outputs = a.groups * a.rank;
-    __shared__ float x[kProjectionRowTile][kProjectionColumns];
-    float acc[kProjectionOutputsPerWarp][kProjectionRowTile];
+    float acc[kProjectionOutputsPerWarp][RowTile];
 #pragma unroll
     for (int j = 0; j < kProjectionOutputsPerWarp; ++j)
 #pragma unroll
-        for (int t = 0; t < kProjectionRowTile; ++t) acc[j][t] = 0.0f;
+        for (int t = 0; t < RowTile; ++t) acc[j][t] = 0.0f;
     for (int k0 = 0; k0 < a.groupWidth; k0 += kProjectionColumns)
     {
         const int width = min(kProjectionColumns, a.groupWidth - k0);
         __syncthreads();
-        for (int i = static_cast<int>(threadIdx.x); i < kProjectionRowTile * kProjectionColumns;
+        for (int i = static_cast<int>(threadIdx.x); i < RowTile * kProjectionColumns;
              i += static_cast<int>(kThreads))
         {
             const int t = i / kProjectionColumns, c = i % kProjectionColumns;
@@ -1475,7 +1671,7 @@ __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProje
                     const float d = math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
                     const float q = static_cast<float>(static_cast<std::int8_t>(b[2 + lane]));
 #pragma unroll
-                    for (int t = 0; t < kProjectionRowTile; ++t)
+                    for (int t = 0; t < RowTile; ++t)
                         if (t < rows) acc[j][t] = fmaf(d, q * x[t][c0 + lane], acc[j][t]);
                 }
                 else if (c < a.groupWidth)
@@ -1484,7 +1680,7 @@ __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProje
                         ? math::bf16ToFloat(static_cast<const std::uint16_t *>(a.weight)[out * a.groupWidth + c])
                         : static_cast<const float *>(a.weight)[out * a.groupWidth + c];
 #pragma unroll
-                    for (int t = 0; t < kProjectionRowTile; ++t)
+                    for (int t = 0; t < RowTile; ++t)
                         if (t < rows) acc[j][t] = fmaf(w, x[t][c0 + lane], acc[j][t]);
                 }
             }
@@ -1495,13 +1691,23 @@ __global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProje
     {
         const int o = firstOutput + warp * kProjectionOutputsPerWarp + j;
 #pragma unroll
-        for (int t = 0; t < kProjectionRowTile; ++t)
+        for (int t = 0; t < RowTile; ++t)
         {
             const float sum = warpSum(acc[j][t]);
             if (lane == 0 && o < a.rank && t < rows)
                 a.output[static_cast<std::size_t>(r0 + t) * outputs + static_cast<std::size_t>(g) * a.rank + o] = sum;
         }
     }
+}
+
+/** @brief Original `(output tile, row tile)` adapter shares the resident projection body. */
+__global__ __launch_bounds__(kThreads) void groupedProjectionKernel(GroupedProjectionArgs a)
+{
+    const int live = liveRows(a.extent);
+    const int r0 = static_cast<int>(blockIdx.y) * kProjectionRowTile;
+    if (r0 >= live) return;
+    __shared__ float inputTile[kProjectionRowTile][kProjectionColumns];
+    executeGroupedProjectionTile(a, static_cast<int>(blockIdx.x), r0, min(kProjectionRowTile, live - r0), inputTile);
 }
 
 // --------------------------------------------------------------------------- routing
@@ -1655,6 +1861,24 @@ public:
         compressorPoolKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("compressorPool");
     }
+#if defined(DSV4_CUDA)
+    /** @copydoc IDeepSeekV4Kernels::compressorCommitSingleRow */
+    void compressorCommitSingleRow(const CompressorPoolArgs &a, float *stateKV, float *stateScore,
+        void *stream) const override
+    {
+        const auto &g = a.geometry;
+        require(a.extent.rows == 1 && !a.extent.liveRows && a.positions && a.kv && a.score && a.ape && a.gain &&
+                    a.pool && g.poolRows > 0 && stateKV && stateScore && stateKV == a.stateKV &&
+                    stateScore == a.stateScore && stateKV != stateScore && g.headDim > 0 &&
+                    g.headDim <= kMaxHeadDim && (g.ratio == 4 || g.ratio == 128),
+                "single-row compressor commit requires the original FP32 carry aliases and position");
+        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()
+                    : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
+                "single-row compressor commit geometry is not representable");
+        compressorCommitSingleRowKernel<<<1u, kThreads, 0, explicitStream(stream)>>>(a, stateKV, stateScore);
+        checkLaunch("compressorCommitSingleRow");
+    }
+#endif
     void rawStore(const RawStoreArgs &a, void *stream) const override
     {
         require(a.positions && a.kv && a.ring && a.window > 0 && a.format.valid() && a.format.headDim <= kMaxHeadDim,
@@ -1699,15 +1923,15 @@ public:
             require(a.partial, "sparseAttention split decode requires the admitted partial buffer");
             SparseAttentionArgs args = a;
             args.keyChunks = kDeepSeekV4SparseAttentionChunks;
-            sparseAttentionChunkedKernel<<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
+            sparseAttentionChunkedKernel<false><<<grid(a.extent.rows * headGroups * args.keyChunks, 1), kThreads, 0,
                                             explicitStream(stream)>>>(args);
             checkLaunch("sparseAttention");
-            sparseAttentionCombineKernel<<<grid(a.extent.rows * headGroups, 1), kThreads, 0,
+            sparseAttentionCombineKernel<false><<<grid(a.extent.rows * headGroups, 1), kThreads, 0,
                                           explicitStream(stream)>>>(args);
             checkLaunch("sparseAttentionCombine");
             return;
         }
-        sparseAttentionKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * headGroups, 1), kThreads, 0,
+        sparseAttentionKernel<false><<<grid(static_cast<std::size_t>(a.extent.rows) * headGroups, 1), kThreads, 0,
                                 explicitStream(stream)>>>(a);
         checkLaunch("sparseAttention");
     }

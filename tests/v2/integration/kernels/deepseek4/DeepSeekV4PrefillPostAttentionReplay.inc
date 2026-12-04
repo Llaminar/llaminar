@@ -1,0 +1,498 @@
+/**
+ * @file DeepSeekV4PrefillPostAttentionReplay.inc
+ * @brief Captured packed prefill post-attention replay against the original CUDA operator graph.
+ *
+ * This fixture fixes original FP32 output/mixer projection arithmetic,
+ * physical BF16 router weights, prepared routed expert formats, original
+ * canonical slot order, and the dense shared branch. It qualifies only the
+ * device-only post kernel, not the independent hosted service, original
+ * cuBLAS arithmetic, or serving.
+ */
+#include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
+#include "kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
+#include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
+#include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
+#include "kernels/common/DeviceOrderedRouteFold.h"
+#include "kernels/common/DeviceQ8ActivationNumericalContract.h"
+
+/** @test Full retained positive and empty post replays match standalone projection, routing, and original IMMA. */
+TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    namespace moe = llaminar2::cuda::moe;
+    namespace q8 = llaminar2::device_q8_activation_contract;
+    using llaminar2::DeviceMoELayerRuntime;
+    using llaminar2::DeviceNativeQuantisedMatrixDesc;
+    // A positive prefix activates at least two experts, each with 32
+    // Gate/Up column tiles. On GB10 this exceeds the resident grid and forces
+    // the same CTA to republish its shared epilogue for a later tile.
+    constexpr int capacity = 19, width = 256, intermediate = 1024, groups = 2, rank = 128;
+    constexpr int hc = 4, mixWidth = (2 + hc) * hc, experts = 3, topK = 2, slots = capacity * topK;
+    constexpr auto directoryCapacity = moe::groupedImmaDirectoryEntries(slots, experts);
+    constexpr int gateParts = 4, downParts = 4;
+    constexpr float clamp = 0.02f, guard = -1799.125f, routeScale = 1.125f;
+    constexpr std::uint64_t generation = 109u;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
+    ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
+    const auto span = []<class T>(DeviceBuffer<T> &b) { return std::span<T>{b.data, b.count}; };
+    const auto compareBytes = []<class T>(const std::vector<T> &candidate, const std::vector<T> &control, const char *role) {
+        ASSERT_EQ(candidate.size(), control.size());
+        EXPECT_EQ(std::memcmp(candidate.data(), control.data(), candidate.size() * sizeof(T)), 0) << role;
+    };
+
+    DeviceBuffer<std::int32_t> live(3), tokens(capacity);
+    const auto rows = llaminar2::DeviceRowRange::deviceCounted(capacity, live.data + 1);
+    const RowExtent extent{capacity, live.data + 1};
+    DeviceBuffer<float> attention(capacity * width), residual(capacity * hc * width), layerTrunk(capacity * hc * width);
+    DeviceBuffer<float> lowWeight(groups * rank * (width / groups)), outWeight(width * groups * rank),
+        mixWeight(mixWidth * hc * width);
+    DeviceBuffer<float> low(capacity * groups * rank), wo(capacity * width), mixes(capacity * mixWidth),
+        normalized(capacity * width), attnPost(capacity * hc), attnComb(capacity * hc * hc),
+        ffnPost(capacity * hc), ffnComb(capacity * hc * hc), gain(width), mixScale(3), mixBase(mixWidth);
+    DeviceBuffer<float> logits(capacity * experts), ids(slots), weights(slots), bias(experts);
+    DeviceBuffer<std::uint16_t> routerGate(experts * width);
+    DeviceBuffer<std::int8_t> hiddenCodes(capacity * width), swigluCodes(slots * intermediate);
+    DeviceBuffer<float> hiddenScales(capacity * width / 32), swigluScales(slots * intermediate / 32),
+        compact(slots * width), canonical(slots * width), routed(capacity * width), combined(capacity * width),
+        sharedGate(capacity * intermediate), sharedUp(capacity * intermediate), shared(capacity * width),
+        sharedScales(capacity * std::max(width, intermediate) / 32), partials(capacity * width * intermediate / 32);
+    DeviceBuffer<std::int8_t> sharedCodes(capacity * std::max(width, intermediate));
+    DeviceBuffer<std::int32_t> sharedSums(sharedScales.count);
+    std::unique_ptr<CUDAPrefillContext, decltype(&cudaPrefillContext_destroy)> denseContext(
+        cudaPrefillContext_create(ordinal), cudaPrefillContext_destroy);
+    ASSERT_TRUE(denseContext);
+    cudaPrefillContext_bindWorkspace(denseContext.get(), partials.data, partials.count * sizeof(float));
+    DeviceBuffer<int> counts(experts), offsets(experts), groupedSlots(slots), inverse(slots), runtimeIDs(slots), runtimeOwners(slots);
+    DeviceBuffer<float> groupedWeights(slots), runtimeWeights(slots);
+    DeviceBuffer<std::uint32_t> directory(directoryCapacity + 1u);
+    DeviceBuffer<DeviceNativeQuantisedMatrixDesc> gate(experts), up(experts), down(experts);
+    using FloatMeta = llaminar2::DeviceMoEFloatingMatrixDesc;
+    using Format = llaminar2::DeviceMoEWeightFormat;
+    constexpr int floatIntermediate = 257;
+    constexpr auto floatMatrixSize = static_cast<std::size_t>(width) * floatIntermediate;
+    DeviceBuffer<FloatMeta> floatGate(experts), floatUp(experts), floatDown(experts);
+    DeviceBuffer<float> floatingF32(3 * floatMatrixSize), floatingSwiGLU(slots * floatIntermediate);
+    DeviceBuffer<std::uint16_t> floatingF16(3 * floatMatrixSize);
+    DeviceBuffer<DeviceMoELayerRuntime> runtime(1);
+    DeviceBuffer<const float *> aRefs(1), bRefs(1);
+    DeviceBuffer<float *> cRefs(1);
+
+    upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
+    upload(outWeight, randomVector(outWeight.count, 3252u, 0.07f));
+    upload(mixWeight, randomVector(mixWeight.count, 9417u, 0.04f));
+    upload(gain, std::vector<float>(width, 0.9375f));
+    upload(mixScale, std::vector<float>{0.25f, 0.5f, 0.375f});
+    upload(mixBase, randomVector(mixBase.count, 4146u, 0.18f));
+    upload(attnPost, randomVector(attnPost.count, 4441u, 0.25f));
+    upload(attnComb, randomVector(attnComb.count, 4447u, 0.25f));
+    upload(bias, std::vector<float>{1.0f, 0.125f, -0.75f});
+    auto gateSource = randomVector(routerGate.count, 4057u, 0.063f);
+    std::vector<std::uint16_t> gateBits;
+    for (auto v : gateSource) gateBits.push_back(static_cast<std::uint16_t>(qat::bitsOf(v) >> 16));
+    upload(routerGate, gateBits);
+
+    const auto &nativeFormat = llaminar2::test::quantizedVerifierFormat("Q4_K");
+    auto gateSourceTensor = nativeFormat.create({intermediate, width}, 9281u);
+    auto upSourceTensor = nativeFormat.create({intermediate, width}, 9282u);
+    auto downSourceTensor = nativeFormat.create({width, intermediate}, 9283u);
+    auto preparedGate = llaminar2::test::makeGpuPreparedGemm(gateSourceTensor.get(), device, "dsv4.qfn.post.gate");
+    auto preparedUp = llaminar2::test::makeGpuPreparedGemm(upSourceTensor.get(), device, "dsv4.qfn.post.up");
+    auto preparedDown = llaminar2::test::makeGpuPreparedGemm(downSourceTensor.get(), device, "dsv4.qfn.post.down");
+    DeviceNativeQuantisedMatrixDesc g{}, u{}, d{};
+    ASSERT_TRUE(preparedGate.kernel->inspectPreparedNativeQuantisedMatrixDesc(g));
+    ASSERT_TRUE(preparedUp.kernel->inspectPreparedNativeQuantisedMatrixDesc(u));
+    ASSERT_TRUE(preparedDown.kernel->inspectPreparedNativeQuantisedMatrixDesc(d));
+
+    using llaminar2::moe_runtime_abi::DeviceMoERuntimeHistogramBank;
+    namespace history = llaminar2::moe_runtime_abi;
+    DeviceBuffer<DeviceMoERuntimeHistogramBank> demandBanks(2);
+    DeviceBuffer<std::uint32_t> demandWriter(1);
+    std::vector<DeviceMoERuntimeHistogramBank> expectedDemand(2);
+    upload(demandBanks, expectedDemand);
+    std::vector<DeviceMoELayerRuntime> originalRuntime(1);
+    auto &source = originalRuntime.front();
+    source.active_epoch = 1u;
+    source.expert_count = experts;
+    source.top_k = topK;
+    source.banks[0].epoch = 1u;
+    source.banks[0].expert_count = experts;
+    source.prefill_token_capacity = capacity;
+    source.prefill_route_capacity = slots;
+    source.route_expert_ids = runtimeIDs.data;
+    source.route_participant_ids = runtimeOwners.data;
+    source.route_weights = runtimeWeights.data;
+    source.expert_counts = counts.data;
+    source.expert_offsets = offsets.data;
+    source.grouped_token_ids = groupedSlots.data;
+    source.grouped_route_weights = groupedWeights.data;
+    source.runtime_histogram_banks = demandBanks.data;
+    source.runtime_histogram_active_bank = demandWriter.data;
+    for (int i = 0; i < experts; ++i)
+    {
+        source.banks[0].local_compute_mask[i] = 1;
+        source.banks[0].resident_participant_mask[i] = 1;
+        source.banks[0].experts[i] = {.gate = g, .up = u, .down = d,
+            .logical_expert_id = i, .owner_participant = 0, .local_slot = i};
+    }
+    upload(runtime, originalRuntime);
+
+    using Weight = llaminar2::cuda::FloatingDecodeProjection;
+    const HCWriteArgs attentionHC{extent, hc, width, wo.data, attnPost.data, attnComb.data, residual.data, layerTrunk.data};
+    const HCReadArgs read{.extent = extent, .hc = hc, .hidden = width, .trunk = layerTrunk.data,
+        .mixes = mixes.data, .scale = mixScale.data, .base = mixBase.data, .gain = gain.data,
+        .output = normalized.data, .post = ffnPost.data, .comb = ffnComb.data};
+    const HCWriteArgs terminal{extent, hc, width, combined.data, ffnPost.data, ffnComb.data, layerTrunk.data, layerTrunk.data};
+    const GroupedProjectionArgs grouped{extent, groups, rank, width / groups, WeightFormat::FP32,
+        lowWeight.data, attention.data, low.data};
+    const auto &q8Format = llaminar2::test::quantizedVerifierFormat("Q8_0");
+    auto q8GateSource = q8Format.create({intermediate, width}, 12101u);
+    auto q8UpSource = q8Format.create({intermediate, width}, 12107u);
+    auto q8DownSource = q8Format.create({width, intermediate}, 12109u);
+    auto q8Gate = llaminar2::test::makeGpuPreparedGemm(q8GateSource.get(), device, "dsv4.qfn.post.q8-gate");
+    auto q8Up = llaminar2::test::makeGpuPreparedGemm(q8UpSource.get(), device, "dsv4.qfn.post.q8-up");
+    auto q8Down = llaminar2::test::makeGpuPreparedGemm(q8DownSource.get(), device, "dsv4.qfn.post.q8-down");
+    DeviceNativeQuantisedMatrixDesc qg, qu, qd;
+    ASSERT_TRUE(q8Gate.kernel->inspectPreparedNativeQuantisedMatrixDesc(qg));
+    ASSERT_TRUE(q8Up.kernel->inspectPreparedNativeQuantisedMatrixDesc(qu));
+    ASSERT_TRUE(q8Down.kernel->inspectPreparedNativeQuantisedMatrixDesc(qd));
+
+    // Exercise both dense physical domains and each original floating route
+    // family. Floating Gate/Up includes a partial final warp-column stripe.
+    const auto packedRuntime = originalRuntime;
+    struct RoutedCase
+    {
+        bool useQ8;
+        Format format;
+        const llaminar2::test::QuantizedVerifierFormatCase *packed;
+    };
+    std::vector<RoutedCase> cases{{false, Format::NativeQuantised, &nativeFormat},
+        {false, Format::FP32, nullptr}, {true, Format::FP16, nullptr}, {true, Format::BF16, nullptr}};
+    for (const auto &packed : llaminar2::test::quantizedVerifierFormats())
+        cases.push_back({true, Format::NativeQuantised, &packed});
+    for (const auto [useQ8, routeFormat, packed] : cases)
+    {
+        SCOPED_TRACE(useQ8 ? "Q8 dense native entry" : "general dense native entry");
+        SCOPED_TRACE(packed ? packed->label : (routeFormat == Format::FP32 ? "FP32" :
+            routeFormat == Format::FP16 ? "FP16" : "BF16"));
+        originalRuntime = packedRuntime;
+        const auto clampPolicy = llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp);
+        const bool floating = routeFormat != Format::NativeQuantised;
+        backend::RoutedExpertPrefillProjection projection = backend::PackedExpertPrefillBinding{
+            intermediate, gateParts, downParts, clampPolicy, span(directory), span(swigluCodes), span(swigluScales),
+            span(compact), span(gate), span(up), span(down), span(hiddenCodes), span(hiddenScales)};
+        std::vector<FloatMeta> fg(experts), fu(experts), fd(experts);
+        DeviceNativeQuantisedMatrixDesc rg = g, ru = u, rd = d;
+        std::vector<std::unique_ptr<llaminar2::TensorBase>> routedSources;
+        std::vector<llaminar2::test::GpuPreparedGemm> routedWeights;
+        if (packed && packed != &nativeFormat)
+        {
+            routedSources.push_back(packed->create({intermediate, width}, 9281u));
+            routedSources.push_back(packed->create({intermediate, width}, 9282u));
+            routedSources.push_back(packed->create({width, intermediate}, 9283u));
+            std::vector<llaminar2::TensorBase *> original;
+            for (const auto &tensor : routedSources) original.push_back(tensor.get());
+            routedWeights = llaminar2::test::makeGpuPreparedGemmBatch(original, device, "dsv4.qfn.prefill.route");
+            ASSERT_TRUE(routedWeights[0].kernel->inspectPreparedNativeQuantisedMatrixDesc(rg));
+            ASSERT_TRUE(routedWeights[1].kernel->inspectPreparedNativeQuantisedMatrixDesc(ru));
+            ASSERT_TRUE(routedWeights[2].kernel->inspectPreparedNativeQuantisedMatrixDesc(rd));
+            for (int e = 0; e < experts; ++e)
+            {
+                auto &record = originalRuntime.front().banks[0].experts[e];
+                record.gate = rg; record.up = ru; record.down = rd;
+            }
+        }
+        if (floating)
+        {
+            const auto dense = randomVector(3 * floatMatrixSize, 45297u, 0.125f);
+            if (routeFormat == Format::FP32) upload(floatingF32, dense);
+            else
+            {
+                std::vector<std::uint16_t> words(dense.size());
+                for (std::size_t i = 0; i < words.size(); ++i)
+                {
+                    const auto bits = qat::bitsOf(dense[i]);
+                    words[i] = routeFormat == Format::BF16 ? static_cast<std::uint16_t>(bits >> 16u)
+                        : static_cast<std::uint16_t>(0x2800u | ((bits >> 16u) & 0x8000u) | ((bits >> 13u) & 0x3ffu));
+                }
+                upload(floatingF16, words);
+            }
+            const auto matrix = [&](unsigned i, int n, int k) {
+                const auto offset = i * floatMatrixSize;
+                return FloatMeta{routeFormat == Format::FP32 ? static_cast<const void *>(floatingF32.data + offset)
+                    : static_cast<const void *>(floatingF16.data + offset), n, k};
+            };
+            for (int e = 0; e < experts; ++e)
+            {
+                fg[e] = matrix(e % 2, floatIntermediate, width);
+                fu[e] = matrix(1 - e % 2, floatIntermediate, width);
+                fd[e] = matrix(2, width, floatIntermediate);
+                auto &record = originalRuntime.front().banks[0].experts[e];
+                record.gate = {}; record.up = {}; record.down = {};
+                record.floating_gate = fg[e]; record.floating_up = fu[e]; record.floating_down = fd[e];
+                record.weight_format = routeFormat;
+            }
+            projection = backend::FloatingExpertPrefillBinding{floatIntermediate, routeFormat, clampPolicy,
+                span(floatGate), span(floatUp), span(floatDown), span(floatingSwiGLU), span(compact)};
+        }
+        upload(runtime, originalRuntime);
+        const auto sharedG = useQ8 ? qg : g, sharedU = useQ8 ? qu : u, sharedD = useQ8 ? qd : d;
+        expectedDemand.assign(demandBanks.count, {});
+        upload(demandBanks, expectedDemand);
+        const backend::PackedPrefillPostAttentionBinding binding{
+            .rows = rows,
+            .attention = {grouped, Weight{Weight::Encoding::FP32, outWeight.data, width, groups * rank}, wo.data,
+                attentionHC, {}, {}},
+            .ffnMix = {Weight{Weight::Encoding::FP32, mixWeight.data, mixWidth, hc * width}, mixes.data, mixWidth},
+            .ffnRead = read,
+            .router = {.gate = span(routerGate), .experts = experts, .topK = topK, .selectionBias = bias.data,
+                .routeScale = routeScale, .logits = span(logits), .ids = span(ids), .weights = span(weights)},
+            .routed = {.runtime = runtime.data, .expertCounts = span(counts), .expertOffsets = span(offsets),
+                .groupedSlots = span(groupedSlots), .originalToGrouped = span(inverse), .groupedWeights = span(groupedWeights),
+                .projection = projection,
+                .routed = span(routed), .demand = llaminar2::MoEGroupedPlanDemand::OrdinaryPrefill},
+            .shared = backend::DenseSharedPrefillBinding{
+                {backend::NativeDecodeProjection{sharedG}, sharedGate.data, intermediate},
+                {backend::NativeDecodeProjection{sharedU}, sharedUp.data, intermediate},
+                {backend::NativeDecodeProjection{sharedD}, shared.data, width},
+                llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp), span(sharedCodes), span(sharedScales)},
+            .combined = span(combined),
+            .terminal = terminal, .boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::CompleteReplica},
+        };
+        auto foreign = binding;
+        if (floating)
+            std::get<backend::FloatingExpertPrefillBinding>(foreign.routed.projection).swiglu = span(floatingSwiGLU).first(1);
+        else
+            std::get<backend::PackedExpertPrefillBinding>(foreign.routed.projection).directory = span(directory).first(directoryCapacity);
+        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        foreign = binding;
+        foreign.routed.canonical = span(canonical);
+        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        foreign = binding;
+        foreign.routed.demand = llaminar2::MoEGroupedPlanDemand::DeferredAcceptedRows;
+        EXPECT_THROW(backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        const auto reserve = useQ8 ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
+                                   : llaminar2::NativeCoResidencyReservation::none();
+        const auto post = backend::PackedPrefillPostAttentionProgram::prepare(device, binding, generation, reserve);
+        EXPECT_THROW(post.record(stream_, generation + 1u), std::invalid_argument);
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        post.record(stream_, generation);
+        ASSERT_TRUE(graph.endCapture());
+        EXPECT_EQ(graph.computeNodeCount(), 2u);
+        ASSERT_TRUE(graph.instantiate());
+        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
+
+        const auto projectFP32 = [&](const float *a, const float *b, float *c, int m, int n, int k) {
+            const float *hostA[]{a}, *hostB[]{b};
+            float *hostC[]{c};
+            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
+                hostA, hostB, hostC, 1, ordinal, stream_));
+            ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, m, n, k, 1, ordinal, stream_));
+        };
+        const auto denseProject = [&](const DeviceNativeQuantisedMatrixDesc &w, float *out, int active) {
+            ASSERT_TRUE(cudaNativeQuantisedPrefill_fp32_withPolicy(sharedCodes.data, w.payload,
+                llaminar2::native_quantised_scale::metadataPlanes(w), out, sharedScales.data, sharedSums.data, active,
+                w.n, w.k, 1.f, 0.f, nullptr, nullptr, w.codebook_id, w.arithmeticPolicyCodebookId(), ordinal,
+                stream_, denseContext.get()));
+        };
+        const std::array observed{&low, &wo, &mixes, &normalized, &ffnPost, &ffnComb, &logits, &ids, &weights,
+            &compact, &canonical, &routed, &combined, &layerTrunk, &hiddenScales, &swigluScales,
+            &sharedGate, &sharedUp, &shared, &sharedScales, &floatingSwiGLU};
+        constexpr int directoryGuard = -720113;
+        const auto reset = [&] {
+            for (auto *b : observed) upload(*b, std::vector<float>(b->count, guard));
+            for (auto *b : {&counts, &offsets, &groupedSlots, &inverse, &runtimeIDs, &runtimeOwners})
+                upload(*b, std::vector<int>(b->count, directoryGuard));
+            for (auto *b : {&groupedWeights, &runtimeWeights})
+                upload(*b, std::vector<float>(b->count, guard));
+            upload(hiddenCodes, std::vector<std::int8_t>(hiddenCodes.count, -126));
+            upload(swigluCodes, std::vector<std::int8_t>(swigluCodes.count, -126));
+            upload(sharedCodes, std::vector<std::int8_t>(sharedCodes.count, -126));
+            upload(directory, std::vector<std::uint32_t>(directory.count, 0xcac31462u));
+        };
+
+        struct RecordedRowPrefix { int active; unsigned seed; std::uint32_t writer; };
+        for (const auto [active, seed, writer] : {RecordedRowPrefix{19, 541u, history::makeHistogramWriterState(0, true)},
+                {7, 547u, history::makeHistogramWriterState(0, false)}, {0, 0u, history::makeHistogramWriterState(1, true)},
+                {1, 551u, history::makeHistogramWriterState(1, true)}, {2, 557u, history::makeHistogramWriterState(1, true)},
+                {4, 563u, history::makeHistogramWriterState(0, true)}, {19, 541u, history::makeHistogramWriterState(0, true)}})
+        {
+            SCOPED_TRACE(active);
+            upload(demandWriter, std::vector{writer});
+            upload(attention, randomVector(attention.count, seed, 0.71875f));
+            upload(residual, randomVector(residual.count, seed + 1u, 0.21875f));
+            reset();
+            std::vector<int> expectedCounts(experts, directoryGuard), expectedOffsets(experts, directoryGuard);
+            std::vector<int> expectedSlots(slots, directoryGuard), expectedInverse(slots, directoryGuard);
+            std::vector<int> expectedIDs(slots, directoryGuard), expectedOwners(slots, directoryGuard);
+            std::vector<float> expectedOriginalWeights(slots, guard), expectedGroupedWeights(slots, guard);
+            if (active)
+            {
+                // Replay original standalone operators at exact M. Only the test
+                // oracle may observe intermediate device values to build its plan.
+                const RowExtent fixed{active, nullptr};
+                auto ga = grouped; ga.extent = fixed; gpu_->groupedProjection(ga, stream_);
+                ASSERT_NO_FATAL_FAILURE(projectFP32(low.data, outWeight.data, wo.data, active, width, groups * rank));
+                auto ah = attentionHC; ah.extent = fixed; gpu_->hcWrite(ah, stream_);
+                ASSERT_NO_FATAL_FAILURE(projectFP32(layerTrunk.data, mixWeight.data, mixes.data, active, mixWidth, hc * width));
+                auto rh = read; rh.extent = fixed; gpu_->hcRead(rh, stream_);
+                ASSERT_TRUE(cudaMoE_route_logits_bf16(normalized.data, routerGate.data, logits.data, active, width, experts, ordinal, stream_));
+                ASSERT_TRUE(cudaMoE_scored_router_logit_transform(logits.data, active, experts, topK, bias.data,
+                    nullptr, 0, nullptr, nullptr, ordinal, stream_, nullptr, 0, 0));
+                ASSERT_TRUE(cudaMoE_softmax_topk(logits.data, ids.data, weights.data, active, experts, topK, true,
+                    ordinal, stream_, nullptr));
+                ASSERT_TRUE(cudaMoE_scale_route_weights(weights.data, active, topK, routeScale, nullptr, ordinal, stream_));
+                const auto selected = download(ids), selectedWeights = download(weights);
+                std::vector<int> sourceSlots, groupCounts(experts), groupOffsets(experts);
+                std::vector<float> groupWeights;
+                for (int e = 0; e < experts; ++e)
+                {
+                    groupOffsets[e] = static_cast<int>(sourceSlots.size());
+                    for (int slot = 0; slot < active * topK; ++slot)
+                        if (selected[slot] == e)
+                        {
+                            sourceSlots.push_back(slot);
+                            groupWeights.push_back(selectedWeights[slot]);
+                            ++groupCounts[e];
+                        }
+                }
+                ASSERT_EQ(sourceSlots.size(), active * topK);
+                expectedCounts = groupCounts;
+                expectedOffsets = groupOffsets;
+                std::copy(sourceSlots.begin(), sourceSlots.end(), expectedSlots.begin());
+                std::copy(groupWeights.begin(), groupWeights.end(), expectedGroupedWeights.begin());
+                for (int position = 0; position < active * topK; ++position)
+                {
+                    expectedInverse[sourceSlots[position]] = position;
+                    expectedIDs[position] = static_cast<int>(selected[position]);
+                    expectedOwners[position] = 0;
+                    expectedOriginalWeights[position] = selectedWeights[position];
+                }
+                if (history::histogramWriterAdmitsRows(writer))
+                {
+                    auto &want = expectedDemand[history::histogramWriterBank(writer)];
+                    for (int e = 0; e < experts; ++e)
+                    {
+                        want.selected[1][e] += groupCounts[e];
+                        want.local[1][e] += groupCounts[e];
+                    }
+                }
+                upload(counts, groupCounts); upload(offsets, groupOffsets);
+                upload(groupedSlots, sourceSlots); upload(groupedWeights, groupWeights);
+                if (floating)
+                {
+                    upload(inverse, expectedInverse);
+                    upload(runtimeIDs, expectedIDs);
+                    upload(floatGate, fg); upload(floatUp, fu); upload(floatDown, fd);
+                    // The retired standalone floating kernel supplies the
+                    // original per-route weighted scalar, before the fold.
+                    ASSERT_TRUE(cudaMoE_grouped_floating_prefill_pipeline(normalized.data, floatGate.data, floatUp.data,
+                        floatDown.data, inverse.data, runtimeIDs.data, groupedWeights.data, floatingSwiGLU.data,
+                        nullptr, canonical.data, active, active * topK, topK, width, floatIntermediate, experts,
+                        routeFormat, ordinal, stream_, llaminar2::MoEPrefillProjectionExecution::complete(width), clamp));
+                    const auto originalTerms = download(canonical);
+                    std::vector<float> packedTerms(slots * width, guard);
+                    for (int i = 0; i < active * topK; ++i)
+                        std::copy_n(originalTerms.data() + sourceSlots[i] * width, width, packedTerms.data() + i * width);
+                    upload(compact, packedTerms);
+                    upload(canonical, std::vector<float>(canonical.count, guard));
+                }
+                else
+                {
+                    upload(gate, std::vector<DeviceNativeQuantisedMatrixDesc>(experts, rg));
+                    upload(up, std::vector<DeviceNativeQuantisedMatrixDesc>(experts, ru));
+                    upload(down, std::vector<DeviceNativeQuantisedMatrixDesc>(experts, rd));
+                    const auto x = download(normalized);
+                    std::vector<std::int8_t> codeOracle(active * width);
+                    std::vector<float> scaleOracle(active * width / 32);
+                    for (std::size_t packet = 0; packet < scaleOracle.size(); ++packet)
+                    {
+                        float peak = 0.f;
+                        for (unsigned lane = 0; lane < 32u; ++lane) peak = q8::maximumAbsoluteValue(peak, x[packet * 32u + lane]);
+                        const float s = q8::scale(peak);
+                        scaleOracle[packet] = s;
+                        for (unsigned lane = 0; lane < 32u; ++lane) codeOracle[packet * 32u + lane] = q8::quantize(x[packet * 32u + lane], s);
+                    }
+                    upload(hiddenCodes, codeOracle); upload(hiddenScales, scaleOracle);
+                    constexpr auto c = moe::GroupedImmaColumns::Columns32;
+                    const auto sourceRows = llaminar2::MoEGroupedSourceRows::routeIndices(groupedSlots.data, active, topK);
+                    ASSERT_TRUE(cudaMoEGroupedImma_buildDirectory(counts.data, directory.data + 1, experts, active * topK,
+                        directoryCapacity, ordinal, stream_));
+                    ASSERT_TRUE(cudaMoEGroupedImma_projectGateUpSwiGlu(hiddenCodes.data, hiddenScales.data, sourceRows,
+                        gate.data, up.data, counts.data, offsets.data, directory.data + 1, swigluCodes.data, swigluScales.data,
+                        directoryCapacity, experts, active * topK, intermediate, width, 1u << rg.codebook_id, gateParts,
+                        c, moe::GroupedImmaGateUpSchedule::PairedProjections, ordinal, stream_, clamp));
+                    ASSERT_TRUE(cudaMoEGroupedImma_project(swigluCodes.data, swigluScales.data, down.data, counts.data,
+                        offsets.data, directory.data + 1, groupedWeights.data, compact.data, directoryCapacity, experts,
+                        active * topK, width, intermediate, 1u << rd.codebook_id, downParts, c, ordinal, stream_));
+                }
+                const auto compactReference = download(compact);
+                std::vector<float> canonicalReference(active * topK * width), routedReference(active * width);
+                for (std::size_t i = 0; i < sourceSlots.size(); ++i)
+                    std::copy_n(compactReference.data() + i * width, width, canonicalReference.data() + sourceSlots[i] * width);
+                for (int row = 0; row < active; ++row)
+                    for (int col = 0; col < width; ++col)
+                        routedReference[row * width + col] = llaminar2::device_ordered_route_fold::sum(
+                            canonicalReference.data() + row * topK * width + col, width, topK);
+                // The original shared path uses dense K32/SwiGLU and prepared
+                // dense projection policy. It is not a one-expert grouped route.
+                ASSERT_TRUE(cudaQuantGemm_quantizeActivationsBlockwiseWithSums(normalized.data, sharedCodes.data,
+                    sharedScales.data, sharedSums.data, active, width, ordinal, stream_));
+                ASSERT_NO_FATAL_FAILURE(denseProject(sharedG, sharedGate.data, active));
+                ASSERT_NO_FATAL_FAILURE(denseProject(sharedU, sharedUp.data, active));
+                ASSERT_TRUE(cudaMoE_swiglu_clamp_operands(sharedGate.data, sharedUp.data, active * intermediate,
+                    clamp, ordinal, stream_));
+                ASSERT_TRUE(cudaOps_fused_swiglu_quantize_blockwise_with_sums(sharedGate.data, sharedUp.data,
+                    sharedCodes.data, sharedScales.data, sharedSums.data, active, intermediate, ordinal, stream_));
+                ASSERT_NO_FATAL_FAILURE(denseProject(sharedD, shared.data, active));
+                auto combinedReference = download(shared);
+                for (int i = 0; i < active * width; ++i) combinedReference[i] += routedReference[i];
+                // The serial-order reference uses original-slot products. The
+                // device-only production body must not materialize that mirror.
+                upload(routed, routedReference); upload(combined, combinedReference);
+                auto th = terminal; th.extent = fixed; gpu_->hcWrite(th, stream_);
+            }
+            std::vector<std::vector<float>> reference;
+            for (auto *b : observed) reference.push_back(download(*b));
+            const auto codeReference = download(hiddenCodes), swigluReference = download(swigluCodes);
+            const auto sharedCodeReference = download(sharedCodes);
+            reset();
+            upload(live, std::vector<std::int32_t>{701, active, 903});
+            ASSERT_TRUE(graph.launch());
+            for (std::size_t i = 0; i < observed.size(); ++i)
+            {
+                SCOPED_TRACE(i);
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(*observed[i]), reference[i], "post FP32 bank"));
+            }
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(hiddenCodes), codeReference, "expert hidden K32"));
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(swigluCodes), swigluReference, "expert SwiGLU K32"));
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(sharedCodes), sharedCodeReference, "dense shared SwiGLU K32"));
+            EXPECT_EQ(download(live), (std::vector<std::int32_t>{701, active, 903}));
+            EXPECT_EQ(download(counts), expectedCounts);
+            EXPECT_EQ(download(offsets), expectedOffsets);
+            EXPECT_EQ(download(groupedSlots), expectedSlots);
+            EXPECT_EQ(download(inverse), expectedInverse);
+            EXPECT_EQ(download(runtimeIDs), expectedIDs);
+            EXPECT_EQ(download(runtimeOwners), expectedOwners);
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(runtimeWeights), expectedOriginalWeights, "original route weights"));
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(groupedWeights), expectedGroupedWeights, "grouped route weights"));
+            const auto demand = download(demandBanks);
+            EXPECT_EQ(std::memcmp(demand.data(), expectedDemand.data(), demand.size() * sizeof(demand.front())), 0)
+                << "Only the admitted original prefill writer bank may receive selected/local live routes";
+            const auto after = download(directory);
+            if (!active || floating)
+                EXPECT_TRUE(std::all_of(after.begin(), after.end(), [](auto value) { return value == 0xcac31462u; }));
+            else
+            {
+                ASSERT_LE(after.front(), directoryCapacity);
+                ASSERT_GT(after.front(), 0u);
+                EXPECT_TRUE(std::all_of(after.begin() + 1 + after.front(), after.end(),
+                    [](auto value) { return value == 0xcac31462u; }));
+            }
+        }
+    }
+}

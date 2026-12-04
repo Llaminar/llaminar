@@ -7,3 +7,9 @@
  */
 #define DSV4_CUDA 1
 #include "../../deepseek4/GPUDeepSeekV4Kernels.cuh"
+#include "CUDADeepSeekV4DecodeOutput.inc"
+#include "CUDADeepSeekV4DecodeIngress.inc"
+#include "CUDADeepSeekV4PrefillIngress.inc"
+#include "CUDADeepSeekV4NativeAttention.inc"
+#include "CUDADeepSeekV4PrefillPostAttentionProgram.inc"
+#include "CUDADeepSeekV4PackedDecodePostAttention.inc"

@@ -57,6 +57,40 @@
 
 using namespace llaminar2;
 
+/** @test One original CUDA MoE workspace reserves exactly its extent word and the positive tile envelope. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAGroupedImmaDirectoryOwnsLiveCountAndTilePlane)
+{
+    using cuda::moe::GroupedImmaDirectoryStorage;
+    using cuda::moe::kGroupedImmaTileRows;
+    for (const int rows : {1, 7, 16, 17, 256, 511})
+        for (const int experts : {1, 5, 23, 256, 512})
+            for (const int topK : {1, std::min(experts, 6)})
+            {
+                const auto slots = rows * topK;
+                const auto layout = GroupedImmaDirectoryStorage::forGeometry(slots, experts);
+                const auto contract = MoEWorkspaceBuffers::cudaMoE(rows, 4096, 2048, experts, topK);
+                const auto found = std::find_if(contract.buffers.begin(), contract.buffers.end(), [](const auto &buffer) {
+                    return buffer.name == MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY;
+                });
+                ASSERT_NE(found, contract.buffers.end());
+                EXPECT_EQ(found->size_bytes, sizeof(std::uint32_t) * (layout.tileCapacity + 1u));
+                EXPECT_EQ(GroupedImmaDirectoryStorage::kTileOffset, 1u);
+                EXPECT_LE(layout.tileCapacity, slots);
+                // Distribute in original expert order and vary the fraction of
+                // occupied experts. A tile tail is storage, not visible work.
+                for (const int occupied : {1, std::min(experts, slots)})
+                {
+                    std::size_t liveTiles = 0u;
+                    for (int e = 0; e < occupied; ++e)
+                    {
+                        const int count = slots / occupied + (e < slots % occupied);
+                        liveTiles += (count + kGroupedImmaTileRows - 1) / kGroupedImmaTileRows;
+                    }
+                    EXPECT_LE(liveTiles, layout.tileCapacity);
+                }
+            }
+}
+
 /** @test Missing participant facts cannot be replaced by planner-local CPU detection. */
 TEST(Test__WorkspaceMemoryEstimator, CPUProjectionRequiresPublishedQuantizedGeometryOnly)
 {

@@ -75,6 +75,12 @@ public:
         const int32_t *sequence_lengths_device = nullptr) override;
 
 private:
+    /** @copydoc QwenGraphBase::postLayerComposition */
+    void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
+    /** @return Whether this participant owns the original colocated CUDA service for ordinary main inference. */
+    bool ownsHostedPostSchedule(DeviceId device) const;
+    /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
+    bool declaresResidentLocalWholeExperts(DeviceId device) const override;
     /** @brief State-bank geometry derived from the admitted raw-ring allocation. */
     DeepSeekV4StateLayout stateLayout() const;
     /** @return The vision image bank and position map of a vision checkpoint. */

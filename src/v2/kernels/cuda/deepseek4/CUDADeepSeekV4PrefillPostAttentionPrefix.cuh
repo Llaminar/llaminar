@@ -1,0 +1,94 @@
+/**
+ * @file CUDADeepSeekV4PrefillPostAttentionPrefix.cuh
+ * @brief Participant-local prefill output, HC/FFN read and complete scored router roles.
+ *
+ * The prepared BF16 router route uses the original BF16 weight traversal and
+ * FP32 reduction, not a half-activation policy or the dense projection fold.
+ * Route publication remains exact and precedes both CPU ticket release and
+ * participant-local expert compute. This is an in-grid phase, not a kernel.
+ */
+#pragma once
+
+#include "CUDADeepSeekV4PrefillOutputTiles.cuh"
+#include "CUDADeepSeekV4PostAttentionRouting.cuh"
+#include "kernels/cuda/moe/CUDAOriginalBF16RouterLogits.cuh"
+
+namespace llaminar2::deepseek4::cuda::post_attention
+{
+    /** @brief The original weights and observations upstream of expert placement. */
+    struct PrefillBF16PostAttentionPrefix
+    {
+        PrefillOutputTiles attention;
+        wave::ResidentProjectionWave<1u> ffnMix;
+        HCReadArgs ffnRead;
+        const __nv_bfloat16 *routerGate;
+        ScoredPostAttentionRoutes routes;
+    };
+
+    /** @brief Exclusive CTA scratch. Every physical view is live only until the next grid join. */
+    template<int ExpertCapacity, int TopKCapacity> union PrefillBF16PostAttentionScratch
+    {
+        PrefillOutputScratch attention;
+        wave::ResidentProjectionScratch projection;
+        cuda_detail::HCReadScratch ffnRead;
+        float routerWarpSums[routing::kBF16RouterRowTile][32];
+        ScoredPostAttentionScratch<ExpertCapacity, TopKCapacity, cuda_detail::kThreads> routing;
+    };
+
+    /** @return One CTA task per live token tile and original expert row. */
+    __device__ __host__ inline unsigned prefillBF16RouterWork(unsigned rows, unsigned experts)
+    {
+        return tiles::residentBK64Tiles(rows, routing::kBF16RouterRowTile) * experts;
+    }
+
+    /** @return Largest active prefix role; caller further restricts to resources of its full kernel. */
+    __device__ __host__ inline unsigned prefillBF16PostAttentionPrefixWork(const PrefillBF16PostAttentionPrefix &a,
+        unsigned rows)
+    {
+        const auto output = prefillOutputWork(a.attention, rows);
+        const auto mix = wave::residentProjectionWavePeak(a.ffnMix, rows);
+        const auto scores = prefillBF16RouterWork(rows, static_cast<unsigned>(a.routes.selection.experts));
+        const auto projection = output > mix ? output : mix;
+        return projection > scores ? projection : scores;
+    }
+
+    /**
+     * @brief Publish the complete original post-attention trunk and live router planes inside the parent grid.
+     * @param a Original output/HC and prepared BF16 routing roles for one participant.
+     * @param rows The exact active prefix from the parent, not bucket or expert capacity.
+     * @param scratch CTA-private projection, HC and router state.
+     * @param grid Caller-owned cooperative group; joins order every cross-CTA consumer.
+     * @pre The FFN trunk is the output attention HC wrote. The FFN read's
+     *      bank is the original hidden operand of the BF16 router. Its mix wave
+     *      reuses the already admitted K32 bank (not additional storage).
+     */
+    template<tiles::ResidentBK64TileDomain Domain, int ExpertCapacity, int TopKCapacity>
+    __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
+        unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
+        cooperative_groups::grid_group grid)
+    {
+        publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
+        wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.attention.bank, rows, scratch.projection, grid);
+        for (auto row = blockIdx.x; row < rows; row += gridDim.x)
+        {
+            cuda_detail::executeHCReadRow(a.ffnRead, static_cast<int>(row), scratch.ffnRead);
+            __syncthreads();
+        }
+        grid.sync();
+        const auto experts = static_cast<unsigned>(a.routes.selection.experts);
+        const auto hidden = static_cast<unsigned>(a.ffnRead.hidden);
+        const auto scores = prefillBF16RouterWork(rows, experts);
+        for (auto task = blockIdx.x; task < scores; task += gridDim.x)
+        {
+            const auto row = (task / experts) * routing::kBF16RouterRowTile, expert = task % experts;
+            const auto live = min(rows - row, routing::kBF16RouterRowTile);
+            routing::publishOriginalBF16RouterLogitTile(a.ffnRead.output + static_cast<std::size_t>(row) * hidden,
+                a.routerGate + static_cast<std::size_t>(expert) * hidden,
+                a.routes.logits + static_cast<std::size_t>(row) * experts + expert,
+                static_cast<int>(hidden), experts, live, scratch.routerWarpSums);
+            __syncthreads();
+        }
+        grid.sync();
+        publishScoredPostAttentionRoutes(a.routes, rows, scratch.routing, grid);
+    }
+} // namespace llaminar2::deepseek4::cuda::post_attention

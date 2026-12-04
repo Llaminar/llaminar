@@ -3106,6 +3106,8 @@ namespace llaminar2
             return false;
         }
 
+        graph.bindCoResidentProcessors(auxiliary_branch_factory.co_residency);
+
         const bool cache_state_consistent =
             (!segment_cache.initialized &&
              segment_cache.executable_submission_state ==

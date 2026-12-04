@@ -11,10 +11,14 @@
  */
 
 #include <gtest/gtest.h>
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4ResidentPostBufferContract.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4ResidentPostWorkspace.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include <algorithm>
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "execution/local_execution/graph/HeterogeneousOverlaySection.h"
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
+#include "kernels/common/OrderedVisibleTileWork.h"
 #include <stdexcept>
 #include <string>
 
@@ -29,11 +33,13 @@ namespace
         ContractStage(std::string stage_name,
                       DeviceId device,
                       bool collective = false,
-                      bool manual_boundary = false)
+                      bool manual_boundary = false,
+                      ManualGraphBoundaryScheduling scheduling = ManualGraphBoundaryScheduling::BetweenExecutableLaunches,
+                      ConcurrentManualFailureRole failure_role = ConcurrentManualFailureRole::None)
             : IComputeStage(device),
               name_(std::move(stage_name)),
               collective_(collective),
-              manual_boundary_(manual_boundary) {}
+              manual_boundary_(manual_boundary), scheduling_(scheduling), failure_role_(failure_role) {}
 
         bool execute(IDeviceContext *) override { return true; }
         std::string name() const override { return name_; }
@@ -42,6 +48,8 @@ namespace
         ComputeStageType type() const override { return ComputeStageType::COPY; }
         bool isCollectiveStage() const override { return collective_; }
         bool isManualGraphBoundary() const override { return manual_boundary_; }
+        ManualGraphBoundaryScheduling manualGraphBoundaryScheduling() const noexcept override { return scheduling_; }
+        ConcurrentManualFailureRole concurrentManualFailureRole() const noexcept override { return failure_role_; }
         bool isGraphCapturable() const override { return !manual_boundary_ && device().is_gpu(); }
         bool supportsBackend(ComputeBackendType) const override { return true; }
         StageDumpInfo buildDumpInfoImpl() const override { return {}; }
@@ -50,6 +58,8 @@ namespace
         std::string name_;
         bool collective_;
         bool manual_boundary_;
+        ManualGraphBoundaryScheduling scheduling_;
+        ConcurrentManualFailureRole failure_role_;
     };
 
     std::unique_ptr<IComputeStage> gpuStage(const std::string &name, DeviceId dev = DeviceId::cuda(0),
@@ -61,6 +71,206 @@ namespace
     std::unique_ptr<IComputeStage> manualCPUStage(const std::string &name)
     {
         return std::make_unique<ContractStage>(name, DeviceId::cpu(), false, true);
+    }
+
+    /** @test Native compact attention CTA IDs cover exactly each competitive row's admitted visible tiles. */
+    TEST(GraphComposerContract, CompetitiveScoreTilesExcludeUnneededRows)
+    {
+        constexpr std::uint32_t ratio = 4, tile = 256, threshold = (512 + 1) * ratio - 1;
+        for (const std::uint32_t cap : {1u, 3u, 256u})
+            for (const std::uint32_t start : {0u, 2016u, 2047u, 4092u, 300003u})
+                for (const std::uint32_t rows : {0u, 1u, 7u, 31u, 64u})
+                {
+                    const OrderedVisibleTileWork work{ratio, tile, cap};
+                    const auto span = OrderedVisibleTileSpan::atOrAfter(start, rows, threshold);
+                    std::uint64_t cta = 0u;
+                    for (std::uint32_t row = 0u; row < rows; ++row)
+                    {
+                        if (start + row < threshold) continue;
+                        const auto keys = (start + row + 1u) / ratio;
+                        const auto blocks = std::min(cap, (keys + tile - 1u) / tile);
+                        for (std::uint32_t column = 0u; column < blocks; ++column)
+                        {
+                            std::uint32_t observedRow = 99u, observedTile = 99u;
+                            ASSERT_TRUE(work.locate(span, cta++, observedRow, observedTile));
+                            ASSERT_EQ(observedRow, row);
+                            ASSERT_EQ(observedTile, column);
+                        }
+                    }
+                    EXPECT_EQ(work.count(span), cta);
+                    std::uint32_t outsideRow = 0xD5u, outsideTile = 0x51u;
+                    EXPECT_FALSE(work.locate(span, cta, outsideRow, outsideTile));
+                    EXPECT_EQ(outsideRow, 0xD5u);
+                    EXPECT_EQ(outsideTile, 0x51u);
+                }
+    }
+
+    /** @test Contracted writes still ask the arena to prepare exactly the original materialized outputs. */
+    TEST(GraphComposerContract, ResidentHostedPostPreservesWritePreparation)
+    {
+        using B = BufferId;
+        auto out = StageBufferContract::build();
+        deepseek4::appendResidentPostWrites(out, StageBufferContract::build()
+            .addPreallocatedOutput(B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS, "FP32")
+            .addPreallocatedOutput(B::ATTN_PROJ)
+            .addOutput(B::DSV4_OA, "FP32"));
+        deepseek4::appendResidentPostWrites(out, StageBufferContract::build()
+            .addInOut(B::ATTN_PROJ, "FP32")
+            .addPreallocatedOutput(B::DSV4_OA, "FP32"));
+        ASSERT_EQ(out.allWrites().size(), 3u);
+        EXPECT_TRUE(out.allArenaReads().empty());
+        const auto prepare = out.writesRequiringPrepare();
+        ASSERT_EQ(prepare.size(), 2u);
+        EXPECT_EQ(prepare[0].id, B::ATTN_PROJ);
+        EXPECT_EQ(prepare[0].access, BufferAccess::WRITE);
+        EXPECT_STREQ(prepare[0].dtype, "FP32");
+        EXPECT_EQ(prepare[1].id, B::DSV4_OA);
+        EXPECT_THROW(deepseek4::appendResidentPostWrites(out, StageBufferContract::build().addOutput(B::DSV4_OA, "INT32")),
+            std::logic_error);
+    }
+
+    /** @test A 512-row retained hosted phase never reserves the retired floating GEMM redirect. */
+    TEST(GraphComposerContract, ResidentHostedWorkspacePreservesCanonicalNamedExtents)
+    {
+        const auto size = [](const WorkspaceRequirements &req, const char *name) {
+            const auto view = std::find_if(req.buffers.begin(), req.buffers.end(),
+                [&](const auto &buffer) { return buffer.name == name; });
+            return view == req.buffers.end() ? std::size_t{0} : view->size_bytes;
+        };
+        using namespace MoEWorkspaceBuffers;
+        for (const int m : {1, 128, 512})
+        {
+            const auto rows = static_cast<std::size_t>(m);
+            const auto req = deepseek4::ResidentPostWorkspaceGeometry{m, 4096, 2048, 256, 6, 16384}.declare();
+            ASSERT_EQ(size(req, GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), 0u);
+            EXPECT_EQ(size(req, CUDA_ROUTER_Q8_GATE_WEIGHTS), 0u);
+            EXPECT_EQ(size(req, GemmWorkspaceBuffers::QUANT_A), rows * 16384u);
+            EXPECT_EQ(size(req, GemmWorkspaceBuffers::SCALES_A_BLOCKWISE), rows * 512u * sizeof(float));
+            EXPECT_EQ(size(req, ROUTE_LOGITS), rows * 256u * sizeof(float));
+            EXPECT_EQ(size(req, GROUP_ORIGINAL_TO_GROUPED), rows * 6u * sizeof(int));
+            EXPECT_EQ(size(req, CUDA_PREFILL_WORK_DIRECTORY),
+                cuda::moe::GroupedImmaDirectoryStorage::forGeometry(rows * 6u, 256u).words() * sizeof(uint32_t));
+        }
+        const auto floating = deepseek4::ResidentPostWorkspaceGeometry{7, 4096, 2048, 256, 6, 0}.declare();
+        EXPECT_EQ(size(floating, GemmWorkspaceBuffers::QUANT_A), 0u);
+        EXPECT_THROW((void)(deepseek4::ResidentPostWorkspaceGeometry{512, 4096, 2048, 256, 6, 1025}.declare()),
+            std::invalid_argument);
+    }
+
+    /** @test Keep the independent CPU chain while retiring one CUDA ticket round trip inside a resident region. */
+    TEST(GraphComposerContract, ResidentHostedRegionPreservesSubmissionAndRejectsOtherProducers)
+    {
+        enum class Shape { Complete, Coalesced, CoalescedWithFence, RetireAfterRelease, WrongPublisher, UnwitnessedFence,
+                           ForeignGPUEdge, EarlyHostCompletion, WrongReturnEdge, SecondReturnConsumer };
+        for (const auto shape : {Shape::Complete, Shape::Coalesced, Shape::CoalescedWithFence, Shape::RetireAfterRelease,
+                                 Shape::WrongPublisher, Shape::UnwitnessedFence, Shape::ForeignGPUEdge,
+                                 Shape::EarlyHostCompletion, Shape::WrongReturnEdge, Shape::SecondReturnConsumer})
+        {
+            SCOPED_TRACE(static_cast<int>(shape));
+            ComputeGraph graph;
+            const auto graphics = DeviceId::cuda(0), cpu = DeviceId::cpu();
+            graph.setNativeCaptureEnvelope(GraphNativeCaptureEnvelope::HeterogeneousTicketAuthorityTransaction);
+            for (const auto *name : {"attention", "packet", "independent_gpu", "pre_host", "acquire", "commit", "after"})
+                graph.addNode(name, gpuStage(name), graphics);
+            graph.addNode("cpu_entry", std::make_unique<ContractStage>("dispatch", cpu, false, true,
+                shape == Shape::EarlyHostCompletion ? ManualGraphBoundaryScheduling::BetweenExecutableLaunches
+                                                   : ManualGraphBoundaryScheduling::ConcurrentTicketService), cpu);
+            graph.addNode("cpu_return", std::make_unique<ContractStage>("return", cpu, false, true,
+                ManualGraphBoundaryScheduling::ConcurrentTicketService, ConcurrentManualFailureRole::DeviceIngressPublisher), cpu);
+            const bool coalesced = shape == Shape::Coalesced;
+            const bool fence = shape == Shape::CoalescedWithFence || shape == Shape::UnwitnessedFence;
+            const auto *const cut = coalesced ? "packet" : "pre_host";
+            graph.addDependency("packet", "attention");
+            graph.addDependency("pre_host", "packet");
+            graph.addDependency("cpu_entry", "packet");
+            if (fence)
+            {
+                graph.addNode("old_local_writer", gpuStage("local_writer"), graphics);
+                graph.addDependency("old_local_writer", "packet");
+                graph.addDependency("pre_host", "old_local_writer");
+                graph.addDependency("cpu_entry", "old_local_writer");
+                graph.addDependency("cpu_entry", cut);
+            }
+            graph.addTypedDependency("cpu_entry", cut, GraphDependencyKind::HostSubmissionOrder);
+            graph.addDependency("cpu_return", "cpu_entry");
+            const bool separateRetirement = shape == Shape::RetireAfterRelease || shape == Shape::WrongPublisher;
+            if (separateRetirement)
+            {
+                graph.addNode("cpu_retire", std::make_unique<ContractStage>("retire mapped CPU lease", cpu, false, true,
+                    ManualGraphBoundaryScheduling::ConcurrentTicketService), cpu);
+                graph.addDependency("cpu_retire", "cpu_return");
+            }
+            graph.addDependency("acquire", "pre_host");
+            graph.addTypedDependency("acquire", separateRetirement ? "cpu_retire" : "cpu_return", shape == Shape::WrongReturnEdge
+                ? GraphDependencyKind::ScratchOrder : GraphDependencyKind::DataFlow);
+            graph.addDependency("commit", "acquire");
+            graph.addDependency("after", "commit");
+            graph.setHeterogeneousTicketUnitContract(cut, {.identity = "original.layer.ticket",
+                .disposition = GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary});
+            if (shape == Shape::ForeignGPUEdge) graph.addDependency("cpu_return", "independent_gpu");
+            if (shape == Shape::SecondReturnConsumer) graph.addDependency("after", "cpu_return");
+            std::vector<std::string> members{"packet", "pre_host", "acquire", "commit"};
+            if (fence) members.push_back("old_local_writer");
+            const auto exports = graph.discoverLocalRegionExports(members, "commit");
+            GraphComposer composer(graph);
+            const auto lower = [&] {
+                HostedMegakernelService ticket{.dispatch = composer.ref("packet"), .cutpoint = composer.ref(cut),
+                    .acquire = composer.ref("acquire"),
+                    .return_publisher = composer.ref(shape == Shape::WrongPublisher ? "cpu_retire" : "cpu_return"),
+                    .service = {composer.ref("cpu_entry"), composer.ref("cpu_return")},
+                    .submission_fences = {}};
+                if (separateRetirement) ticket.service.push_back(composer.ref("cpu_retire"));
+                if (shape == Shape::CoalescedWithFence) ticket.submission_fences.push_back(composer.ref("old_local_writer"));
+                LocalMegakernelRegionSpec spec{.members = {}, .terminal = composer.ref("commit"),
+                    .replacement = gpuStage("packed_post"), .capture_policy = std::nullopt};
+                for (const auto &name : members) spec.members.push_back(composer.ref(name));
+                return lowerHostedMegakernelRegion(graph, std::move(spec), std::move(ticket));
+            };
+            if (shape != Shape::Complete && !coalesced && shape != Shape::CoalescedWithFence && shape != Shape::RetireAfterRelease)
+            {
+                const auto nodes = graph.getExecutionOrder();
+                const auto generation = graph.topologyGeneration();
+                EXPECT_THROW(lower(), std::invalid_argument);
+                EXPECT_EQ(graph.getExecutionOrder(), nodes);
+                EXPECT_EQ(graph.topologyGeneration(), generation);
+                continue;
+            }
+            // The ordinary contraction cannot turn device-completion order
+            // into a CPU submission order or remove the returning edge.
+            EXPECT_THROW(graph.replaceClosedLocalRegion(members, "commit", gpuStage("packed_post"), exports,
+                LocalRegionCapturePolicy::HeterogeneousTicketLocal), std::invalid_argument);
+            ASSERT_NO_THROW((void)lower());
+            ASSERT_NO_THROW(graph.validateDeclarativeInvariants());
+            EXPECT_EQ(graph.getNode("packet"), nullptr);
+            EXPECT_EQ(graph.getNode("acquire"), nullptr);
+            const auto *const commit = graph.getNode("commit");
+            ASSERT_NE(commit, nullptr);
+            ASSERT_TRUE(commit->heterogeneous_ticket_unit_contract);
+            EXPECT_EQ(commit->heterogeneous_ticket_unit_contract->identity, "original.layer.ticket");
+            EXPECT_EQ(graph.dependencyEdges("commit"), (std::vector{GraphDependencyEdge{"attention", GraphDependencyKind::DataFlow}}));
+            EXPECT_EQ(graph.dependencyEdges("cpu_entry"), (std::vector{GraphDependencyEdge{"commit", GraphDependencyKind::HostSubmissionOrder}}));
+            EXPECT_TRUE(graph.hasDependency("cpu_return", "cpu_entry"));
+            if (separateRetirement) EXPECT_TRUE(graph.hasDependency("cpu_retire", "cpu_return"));
+            EXPECT_TRUE(graph.hasDependency("after", "commit"));
+
+            // FIFO topological traversal admits next CUDA work before the
+            // CPU chain retires. One logical host unit must not be fragmented
+            // by those ready GPU siblings, nor manufacture a completion edge.
+            const auto &unordered = graph.getExecutionOrder();
+            EXPECT_LT(std::find(unordered.begin(), unordered.end(), "after"),
+                std::find(unordered.begin(), unordered.end(), "cpu_return"));
+            const auto ordered = graph.retainedConcurrentTicketRecordingOrder();
+            const auto cutpoint = std::find(ordered.begin(), ordered.end(), "commit");
+            ASSERT_NE(cutpoint, ordered.end());
+            ASSERT_GE(ordered.end() - cutpoint, separateRetirement ? 5 : 4);
+            EXPECT_EQ(cutpoint[1], "cpu_entry");
+            EXPECT_EQ(cutpoint[2], "cpu_return");
+            if (separateRetirement) EXPECT_EQ(cutpoint[3], "cpu_retire");
+            EXPECT_EQ(cutpoint[separateRetirement ? 4 : 3], "after");
+            EXPECT_EQ(graph.dependencyEdges("after"), (std::vector{GraphDependencyEdge{"commit", GraphDependencyKind::DataFlow}}));
+            graph.addDependency("cpu_return", "after");
+            EXPECT_THROW((void)graph.retainedConcurrentTicketRecordingOrder(), std::logic_error);
+        }
     }
 
     // =========================================================================

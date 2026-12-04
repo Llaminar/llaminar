@@ -49,6 +49,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "kernels/common/MoERuntimeDescriptorLaunch.h"
 #include "CUDARouterQ8Prefill.h"
+#include "CUDAOriginalRouterTopK.cuh"
 #include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "tensors/NativeQuantisedScalePlane.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
@@ -3274,98 +3275,12 @@ namespace
                (candidate_value == best_value && candidate_id < best_id);
     }
 
+    /** @brief Original top-k tournament for the complete and split decode wrappers. */
     __device__ void moe_select_topk_probabilities_block(
-        float *__restrict__ values,
-        int num_experts,
-        int top_k,
-        int *__restrict__ selected,
-        float *__restrict__ selected_weights,
-        float *__restrict__ reductions,
-        int *__restrict__ reduction_indices)
+        float *__restrict__ values, int experts, int topK, int *__restrict__ selected,
+        float *__restrict__ weights, float *, int *)
     {
-        constexpr unsigned kFullWarpMask = 0xffffffffu;
-        constexpr int kWarpWidth = 32;
-        const int lane = threadIdx.x & (kWarpWidth - 1);
-        const int warp_id = threadIdx.x / kWarpWidth;
-        (void)reductions;
-        (void)reduction_indices;
-
-        /*
-         * Router rows are independent and the grid supplies thousands of
-         * blocks during prefill, so block-level parallelism is already ample.
-         * Within a row, one warp can scan all supported experts with a stable
-         * strided tournament.  This removes the two CTA barriers that the
-         * former eight-warp merge paid for every selected slot.  The remaining
-         * block barrier publishes the complete selected table once.
-         *
-         * This is not a reduced-capability path: lanes stride over the whole
-         * `num_experts` range, including the supported 257..1024 geometries.
-         */
-        if (warp_id == 0)
-        {
-            for (int k = 0; k < top_k; ++k)
-            {
-                float best_value = -INFINITY;
-                int best = kMaxExperts;
-                for (int expert = lane;
-                     expert < num_experts;
-                     expert += kWarpWidth)
-                {
-                    const float value = values[expert];
-                    if (moe_topk_pair_better(
-                            value,
-                            expert,
-                            best_value,
-                            best))
-                    {
-                        best_value = value;
-                        best = expert;
-                    }
-                }
-
-                for (int offset = kWarpWidth / 2;
-                     offset > 0;
-                     offset >>= 1)
-                {
-                    const float other_value =
-                        __shfl_down_sync(
-                            kFullWarpMask,
-                            best_value,
-                            offset);
-                    const int other_id =
-                        __shfl_down_sync(
-                            kFullWarpMask,
-                            best,
-                            offset);
-                    if (moe_topk_pair_better(
-                            other_value,
-                            other_id,
-                            best_value,
-                            best))
-                    {
-                        best_value = other_value;
-                        best = other_id;
-                    }
-                }
-
-                const int winner =
-                    __shfl_sync(kFullWarpMask, best, 0);
-                if (lane == 0)
-                {
-                    selected[k] = best;
-                    selected_weights[k] = best_value;
-                }
-                for (int expert = lane;
-                     expert < num_experts;
-                     expert += kWarpWidth)
-                {
-                    if (expert == winner)
-                        values[expert] = -INFINITY;
-                }
-                __syncwarp(kFullWarpMask);
-            }
-        }
-        __syncthreads();
+        llaminar2::cuda::moe::selectOriginalRouterTopK<kMaxExperts>(values, experts, topK, selected, weights);
     }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

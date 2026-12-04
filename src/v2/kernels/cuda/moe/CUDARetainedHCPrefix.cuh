@@ -11,7 +11,7 @@
 #include "CUDARetainedHCPrefix.h"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/GPUHCDownPublication.cuh"
-#include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
+#include "kernels/cuda/gemm/CUDARetainedKpartProjection.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 
 #include <cooperative_groups.h>
@@ -135,111 +135,6 @@ namespace llaminar2::cuda::moe
         return device_native_quantised_contract::singleScaleBlock(lo + hi, weight_scale, activation_scale);
     }
 
-    /** @brief Exact all-23-codebook K32 block dot contribution for one CUDA NativeQuantised matrix. */
-    template<uint8_t CodebookId>
-    __device__ __forceinline__ float retainedNativeQuantisedBlockContribution(
-        const DeviceNativeQuantisedMatrixDesc& desc,
-        unsigned block_idx,
-        unsigned column,
-        const int8_t* codes,
-        float act_scale)
-    {
-        using Traits = ::llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
-        const auto* a4 = reinterpret_cast<const int4*>(codes);
-        const int4 lo = a4[0], hi = a4[1];
-        const int32_t a[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-        const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
-        const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(
-            meta, block_idx, column, static_cast<unsigned>(desc.n));
-        const uint8_t* payload = desc.payload + addr.linear * Traits::payload_bytes;
-        int32_t w[8];
-        ::llaminar2::cuda_native_quantised::decode_groups_vec<CodebookId>(payload, w);
-        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, addr);
-        const uint16_t primary = words.primary;
-        const uint16_t secondary = Traits::requires_secondary_metadata ? words.secondary : 0u;
-        const uint32_t emin = Traits::is_dual_scale_asym ? words.emin : 0u;
-
-        if constexpr (Traits::is_dual_scale)
-        {
-            int dot_lo = 0, dot_hi = 0, sum_lo = 0, sum_hi = 0;
-#pragma unroll
-            for (int g = 0; g < 4; ++g)
-            {
-                dot_lo = __dp4a(a[g], w[g], dot_lo);
-                dot_hi = __dp4a(a[g + 4], w[g + 4], dot_hi);
-                sum_lo = __dp4a(a[g], 0x01010101, sum_lo);
-                sum_hi = __dp4a(a[g + 4], 0x01010101, sum_hi);
-            }
-            uint16_t iq1m_qh = 0u;
-            int sg0 = 0, sg1 = 0, sg2 = 0, sg3 = 0;
-            if constexpr (Traits::is_iq1_m)
-            {
-                iq1m_qh = static_cast<uint16_t>(payload[4]) | (static_cast<uint16_t>(payload[5]) << 8u);
-                sg0 = __dp4a(a[0], 0x01010101, 0) + __dp4a(a[1], 0x01010101, 0);
-                sg1 = __dp4a(a[2], 0x01010101, 0) + __dp4a(a[3], 0x01010101, 0);
-                sg2 = __dp4a(a[4], 0x01010101, 0) + __dp4a(a[5], 0x01010101, 0);
-                sg3 = __dp4a(a[6], 0x01010101, 0) + __dp4a(a[7], 0x01010101, 0);
-            }
-            return ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
-                dot_lo, dot_hi, act_scale, primary, secondary, emin,
-                sum_lo + sum_hi, sum_lo, sum_hi, iq1m_qh, sg0, sg1, sg2, sg3);
-        }
-        else
-        {
-            int dot = 0, sum_a = 0;
-#pragma unroll
-            for (int g = 0; g < 8; ++g)
-            {
-                dot = __dp4a(a[g], w[g], dot);
-                if constexpr (Traits::is_asymmetric)
-                    sum_a = __dp4a(a[g], 0x01010101, sum_a);
-            }
-            return ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
-                dot, 0, act_scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
-        }
-    }
-
-    /** @brief Runtime-dispatched all-23-codebook K32 block dot contribution. */
-    static __device__ __forceinline__ float retainedNativeQuantisedBlockDynamic(
-        const DeviceNativeQuantisedMatrixDesc& desc,
-        unsigned block_idx,
-        unsigned column,
-        const int8_t* codes,
-        float act_scale)
-    {
-        switch (desc.codebook_id)
-        {
-        case 0:  return retainedNativeQuantisedBlockContribution<0>(desc, block_idx, column, codes, act_scale);
-        case 4:  return retainedNativeQuantisedBlockContribution<4>(desc, block_idx, column, codes, act_scale);
-        case 5:  return retainedNativeQuantisedBlockContribution<5>(desc, block_idx, column, codes, act_scale);
-        case 6:  return retainedNativeQuantisedBlockContribution<6>(desc, block_idx, column, codes, act_scale);
-        case 7:  return retainedNativeQuantisedBlockContribution<7>(desc, block_idx, column, codes, act_scale);
-        case 8:  return retainedNativeQuantisedBlockContribution<8>(desc, block_idx, column, codes, act_scale);
-        case 9:  return retainedNativeQuantisedBlockContribution<9>(desc, block_idx, column, codes, act_scale);
-        case 10: return retainedNativeQuantisedBlockContribution<10>(desc, block_idx, column, codes, act_scale);
-        case 11: return retainedNativeQuantisedBlockContribution<11>(desc, block_idx, column, codes, act_scale);
-        case 12: return retainedNativeQuantisedBlockContribution<12>(desc, block_idx, column, codes, act_scale);
-        case 13: return retainedNativeQuantisedBlockContribution<13>(desc, block_idx, column, codes, act_scale);
-        case 14: return retainedNativeQuantisedBlockContribution<14>(desc, block_idx, column, codes, act_scale);
-        case 15: return retainedNativeQuantisedBlockContribution<15>(desc, block_idx, column, codes, act_scale);
-        case 16: return retainedNativeQuantisedBlockContribution<16>(desc, block_idx, column, codes, act_scale);
-        case 17: return retainedNativeQuantisedBlockContribution<17>(desc, block_idx, column, codes, act_scale);
-        case 19: return retainedNativeQuantisedBlockContribution<19>(desc, block_idx, column, codes, act_scale);
-        case ::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
-            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
-                desc, block_idx, column, codes, act_scale);
-        case ::llaminar2::kNativeQuantisedMXFP4Codebook:
-            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedMXFP4Codebook>(
-                desc, block_idx, column, codes, act_scale);
-        case ::llaminar2::kNativeQuantisedQ2_0Codebook:
-            return retainedNativeQuantisedBlockContribution<::llaminar2::kNativeQuantisedQ2_0Codebook>(
-                desc, block_idx, column, codes, act_scale);
-        default:
-            __trap();
-            return 0.0f;
-        }
-    }
-
     /** @brief General all-23-codebook HC Down partition fold. */
     __device__ __forceinline__ float retainedHCDownPartialGeneral(
         const RetainedHCPrefix& prefix, int column, int partition)
@@ -252,7 +147,7 @@ namespace llaminar2::cuda::moe
 #pragma unroll 1
         for (int group = first; group < last; ++group)
         {
-            const float value = retainedNativeQuantisedBlockDynamic(
+            const float value = retained_projection::retainedNativeQuantisedBlockDynamic(
                 down, static_cast<unsigned>(group), static_cast<unsigned>(column),
                 prefix.norm_codes + group * 32, prefix.norm_scales[group]);
             sum = __fadd_rn(sum, value);
@@ -270,10 +165,10 @@ namespace llaminar2::cuda::moe
 #pragma unroll 1
         for (unsigned group = 0; group < weight.blocks_per_row; ++group)
         {
-            primary = __fadd_rn(primary, retainedNativeQuantisedBlockDynamic(
+            primary = __fadd_rn(primary, retained_projection::retainedNativeQuantisedBlockDynamic(
                 weight, group, static_cast<unsigned>(column),
                 up.primary + group * 32, up.primaryScales[group]));
-            residual = __fadd_rn(residual, retainedNativeQuantisedBlockDynamic(
+            residual = __fadd_rn(residual, retained_projection::retainedNativeQuantisedBlockDynamic(
                 weight, group, static_cast<unsigned>(column),
                 up.residual + group * 32, up.residualScales[group]));
         }

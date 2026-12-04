@@ -51,6 +51,8 @@ namespace llaminar2
         };
 
         explicit ResidualAddStage(Params params);
+        /** @return Immutable original add order and output roles for closed-region lowering. */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
 
         bool execute(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::ADD_RESIDUAL; }

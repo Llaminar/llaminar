@@ -1,0 +1,383 @@
+/**
+ * @file CUDADeepSeekV4PrefillPostAttentionProgram.inc
+ * @brief Device resource admission and capture recording for a resident packed post-attention phase.
+ *
+ * Included by the native DeepSeek-V4 compilation unit. This backend boundary
+ * authenticates physical views; it cannot grant an independent CPU service
+ * edge. The whole-layer graph planner must prove that separately before it
+ * may select the colocated launch role.
+ */
+#include "CUDADeepSeekV4PrefillPostAttentionProgram.cuh"
+#include "CUDADeepSeekV4PrefillPostAttention.h"
+#include "execution/moe/DeviceMoERuntimeABI.h"
+#include <cmath>
+#include <limits>
+
+namespace llaminar2::deepseek4::cuda::post_attention
+{
+    SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
+        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve)
+    {
+#if CUDART_VERSION >= 13000
+        if (role != NativePrefillPostRole::DeviceOnly && role != NativePrefillPostRole::ColocatedCPU)
+            throw std::invalid_argument("DeepSeek-V4 prefill post-attention has an unknown service role");
+        const bool hosted = role == NativePrefillPostRole::ColocatedCPU;
+        const auto capacity = args.rows.physicalRows();
+        const auto owner = args.rows.captureIdentity();
+        const auto &a = args.compute;
+        const auto &prefix = a.prefix;
+        const auto &routes = prefix.routes;
+        const auto width = prefix.ffnRead.hidden;
+        const auto matchesExtent = [&](const RowExtent &e) { return e.rows == capacity && e.liveRows == owner.count; };
+        if (!device.is_cuda() || capacity <= 0 || !owner.count || owner.first_physical_row != 0 ||
+            owner.repeats_per_row != 1 || owner.count_capacity != capacity || !matchesExtent(prefix.attention.trunk.extent) ||
+            !matchesExtent(prefix.ffnRead.extent) || !matchesExtent(a.commit.trunk.extent) ||
+            prefix.ffnRead.trunk != prefix.attention.trunk.output || a.commit.trunk.trunk != prefix.attention.trunk.output ||
+            prefix.ffnRead.trunk != prefix.ffnMix.input || prefix.ffnMix.count != 1u ||
+            prefix.ffnMix.projections[0].output != prefix.ffnRead.mixes ||
+            !prefix.ffnRead.output || !prefix.ffnRead.post || !prefix.ffnRead.comb ||
+            !prefix.routerGate || !routes.logits || !routes.ids || !routes.weights ||
+            (!routes.selection.hashTable && !routes.selection.bias) ||
+            ((routes.selection.hashTable || routes.selection.imageBias) && !routes.selection.tokens) ||
+            routes.selection.experts <= 0 || routes.selection.experts > 1024 ||
+            routes.selection.topK <= 0 || routes.selection.topK > 16 || routes.selection.topK > routes.selection.experts ||
+            capacity > std::numeric_limits<int>::max() / routes.selection.experts || width <= 0 || width % 32 ||
+            a.ownership.ids != routes.ids || a.ownership.weights != routes.weights || a.ownership.experts != routes.selection.experts ||
+            a.ownership.topK != routes.selection.topK || a.scatter.topK != routes.selection.topK ||
+            (a.ownership.demand != MoEGroupedPlanDemand::None && a.ownership.demand != MoEGroupedPlanDemand::OrdinaryPrefill) ||
+            a.commit.topK != a.scatter.topK || a.commit.trunk.hidden != width || a.scatter.width != width ||
+            a.scatter.originalToGrouped != a.ownership.originalToGrouped ||
+            !a.scatter.compactOutput || a.scatter.canonical != a.commit.canonicalRoutes ||
+            (hosted != (a.scatter.canonical != nullptr)) || !a.commit.routed || !a.commit.combined ||
+            a.commit.combined != a.commit.trunk.block ||
+            a.commit.trunk.post != prefix.ffnRead.post || a.commit.trunk.comb != prefix.ffnRead.comb ||
+            !a.commit.trunk.output)
+            throw std::invalid_argument("DeepSeek-V4 prefill post-attention operands do not preserve the original layer cut");
+        const auto checkExpert = [&](const NativeGroupedPostExperts &e, int slots, int experts) {
+            return e.groups.counts && e.groups.offsets && e.groups.directory == e.live.tiles && e.live.tiles && e.live.extent &&
+                e.live.capacity && e.groups.experts == experts && e.groups.slots == slots &&
+                e.gateUp.hiddenCodes == a.hiddenCodes && e.gateUp.hiddenScales == a.hiddenScales &&
+                e.gateUp.sourceRows.capacity() == capacity && e.gateUp.gate && e.gateUp.up && e.down.down && e.down.output &&
+                e.gateUp.swigluCodes && e.gateUp.swigluScales && e.down.swigluCodes == e.gateUp.swigluCodes &&
+                e.down.swigluScales == e.gateUp.swigluScales && e.gateUp.reduction == width && e.down.columns == width &&
+                e.gateUp.columns > 0 && e.gateUp.columns % 32 == 0 && e.down.reduction == e.gateUp.columns &&
+                e.gateUp.parts > 0 && e.down.parts > 0;
+        };
+        const auto slots = capacity * routes.selection.topK;
+        const bool floating = deviceMoEWeightFormatIsFloating(a.ownership.format);
+        if (floating)
+        {
+            const auto &f = a.routed.floating;
+            if (f.format != a.ownership.format || f.experts != a.ownership.experts || f.topK != a.ownership.topK ||
+                f.width != width || f.intermediate <= 0 || !f.swiglu || f.swiglu == f.output ||
+                f.output != a.scatter.compactOutput || f.hidden != prefix.ffnRead.output ||
+                f.counts != a.ownership.counts || f.offsets != a.ownership.offsets || f.slots != a.ownership.slots ||
+                f.ids != a.ownership.ids || f.weights != a.ownership.groupedWeights ||
+                !f.gate || !f.up || !f.down || f.gate != a.ownership.gate || f.up != a.ownership.up || f.down != a.ownership.down)
+                throw std::invalid_argument("DeepSeek-V4 prefill lost the original floating expert and slot geometry");
+        }
+        else
+        {
+            const auto &g = a.routed.packed;
+            if (a.ownership.format != DeviceMoEWeightFormat::NativeQuantised || !a.hiddenCodes || !a.hiddenScales ||
+                !checkExpert(g, slots, routes.selection.experts) || !g.down.weights ||
+                g.down.output != a.scatter.compactOutput || g.gateUp.gate != a.ownership.gate ||
+                g.gateUp.up != a.ownership.up || g.down.down != a.ownership.down)
+                throw std::invalid_argument("DeepSeek-V4 prefill lost the original packed expert and slot geometry");
+        }
+        if (a.commit.shared && (a.shared.gateUp.count != 2u || a.shared.down.count != 1u ||
+            a.shared.gateUp.input != prefix.ffnRead.output || a.commit.shared != a.shared.down.projections[0].output))
+            throw std::invalid_argument("DeepSeek-V4 prefill lost the original dense shared expert");
+        const auto &out = args.ticket.outbound;
+        const auto &in = args.ticket.inbound;
+        if (hosted ? (!out.valid() || !in.valid() || out.routes.live_rows != owner.count ||
+                out.routes.capacity != capacity || out.routes.top_k != a.scatter.topK || out.hidden.width != width ||
+                out.hidden.source != prefix.ffnRead.output || out.routes.experts != routes.ids || out.routes.weights != routes.weights ||
+                in.route_capacity != static_cast<std::size_t>(slots) || in.d_model != width || in.output_fixed_point_int32_bits ||
+                (!in.metadataOnly() && in.canonical_route_contributions_fp32 != a.scatter.canonical) ||
+                a.ownership.ownership != expert::ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers)
+                   : (out.publication.valid() || in.control))
+            throw std::invalid_argument("DeepSeek-V4 prefill post-attention cannot borrow a foreign hosted ticket");
+        // Only a sealed complete original dense domain may bind the narrow
+        // physical image. Routed expert codebooks still use their original tables.
+        using Domain = tiles::ResidentBK64TileDomain;
+        const auto onlyQ8 = wave::waveUsesOnlyQ8PackedTiles(prefix.attention.output) &&
+            wave::waveUsesOnlyQ8PackedTiles(prefix.ffnMix) &&
+            (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
+                                  wave::waveUsesOnlyQ8PackedTiles(a.shared.down)));
+        const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+            return onlyQ8
+                ? (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::Q8Only, FloatingRoutes>)
+                          : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only, FloatingRoutes>))
+                : (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::AllCodebooks, FloatingRoutes>)
+                          : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, FloatingRoutes>));
+        };
+        const auto *const kernel = floating ? entry.template operator()<true>() : entry.template operator()<false>();
+        const auto *const selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
+                                            : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
+        return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
+            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve), args, selector, hosted ? 32u : 1u};
+#else
+        (void)device; (void)args; (void)role; (void)generation; (void)reserve;
+        throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
+#endif
+    }
+
+    void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
+    {
+#if CUDART_VERSION >= 13000
+        const auto native = static_cast<cudaStream_t>(stream);
+        if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread || generation != program.admission.generation())
+            throw std::invalid_argument("DeepSeek-V4 native prefill post-attention requires its exact stream and generation");
+        auto args = program.args;
+        auto resident = program.admission.maximumGrid();
+        cudaGraphDeviceNode_t handle{};
+        void *selectorArgs[]{&handle, &args, &resident};
+        void *workArgs[]{&args, &resident};
+        cudaKernelNodeParams control{}, work{};
+        control.func = const_cast<void *>(program.selector);
+        control.gridDim = dim3(1u);
+        control.blockDim = dim3(program.selectorThreads);
+        control.kernelParams = selectorArgs;
+        work.func = const_cast<void *>(program.admission.function());
+        work.gridDim = dim3(1u);
+        work.blockDim = dim3(program.admission.threads());
+        work.kernelParams = workArgs;
+        const auto status = appendCUDADeferredKernelLaunch(native, control, 3u, work, CUDACapturedKernelGrid::Cooperative);
+        if (status != cudaSuccess)
+            throw std::runtime_error(std::string("DeepSeek-V4 native prefill post-attention recording: ") + cudaGetErrorString(status));
+#else
+        (void)program; (void)stream; (void)generation;
+        throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
+#endif
+    }
+} // namespace llaminar2::deepseek4::cuda::post_attention
+namespace llaminar2::deepseek4::cuda
+{
+    namespace post = post_attention;
+    namespace moe = ::llaminar2::cuda::moe;
+
+    namespace
+    {
+        /** @brief Require a complete reserved span without reading any device values. */
+        template<class T>
+        void requirePostSpan(std::span<T> view, std::size_t needed, const char *role)
+        {
+            if (!view.data() || view.size() < needed)
+                throw std::invalid_argument(std::string("DeepSeek-V4 post-attention missing admitted ") + role);
+        }
+
+        /**
+         * @brief Seal an exact local grouped expert work view.
+         * @param b Prepared projection geometry and original graph arena banks.
+         * @param counts, offsets Original expert-indexed data, with exactly `experts` descriptors addressable.
+         * @param source Original token view (routed slots or shared token coordinates).
+         * @param gate, up, down Original participant-local expert descriptor tables.
+         * @param weights Existing original compact route weights, null only for unweighted shared.
+         * @param hiddenCodes, hiddenScales Admitted original per-token activation bank.
+         * @param slots, experts, hidden Exact immutable slot/descriptor axes and original hidden width.
+         */
+        post::NativeGroupedPostExperts bindPackedExperts(const PackedExpertPrefillBinding &b,
+            const int *counts, const int *offsets, MoEGroupedSourceRows source,
+            const DeviceNativeQuantisedMatrixDesc *gate, const DeviceNativeQuantisedMatrixDesc *up,
+            const DeviceNativeQuantisedMatrixDesc *down, const float *weights, const std::int8_t *hiddenCodes,
+            const float *hiddenScales, int slots, int experts, int hidden)
+        {
+            if (slots <= 0 || experts <= 0 || hidden <= 0 || b.intermediate <= 0 || b.intermediate % 32 ||
+                !counts || !offsets || !gate || !up || !down || b.gateUpParts <= 0 || b.downParts <= 0)
+                throw std::invalid_argument("DeepSeek-V4 post-attention has invalid original packed expert geometry");
+            const auto directoryLayout = moe::GroupedImmaDirectoryStorage::forGeometry(slots, experts);
+            const auto swiglu = static_cast<std::size_t>(slots) * b.intermediate;
+            requirePostSpan(b.directory, directoryLayout.words(), "live expert directory");
+            auto *const tiles = b.directory.data() + moe::GroupedImmaDirectoryStorage::kTileOffset;
+            requirePostSpan(b.swigluCodes, swiglu, "SwiGLU codes");
+            requirePostSpan(b.swigluScales, swiglu / 32u, "SwiGLU scales");
+            requirePostSpan(b.output, static_cast<std::size_t>(slots) * hidden, "compact expert Down output");
+            if (reinterpret_cast<std::uintptr_t>(b.swigluCodes.data()) % 16u)
+                throw std::invalid_argument("DeepSeek-V4 resident expert SwiGLU codes require native 16-byte alignment");
+            return {
+                .groups = {counts, offsets, tiles, experts, slots},
+                .live = {tiles, b.directory.data(), static_cast<unsigned>(directoryLayout.tileCapacity)},
+                .gateUp = {hiddenCodes, hiddenScales, source, gate, up, b.swigluCodes.data(), b.swigluScales.data(),
+                    b.intermediate, hidden, b.gateUpParts, b.activation.operandLimit()},
+                .down = {b.swigluCodes.data(), b.swigluScales.data(), down, weights, b.output.data(),
+                    hidden, b.intermediate, b.downParts},
+            };
+        }
+    }
+
+    /** @brief Only the cold prepared program keeps a complete native argument image. */
+    struct PackedPrefillPostAttentionProgram::Impl
+    {
+        post::SealedNativePrefillPost program;
+    };
+
+    PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepare(DeviceId device,
+        const PackedPrefillPostAttentionBinding &b, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+    {
+        const int rows = b.rows.physicalRows(), width = b.ffnRead.hidden;
+        const int experts = b.router.experts, topK = b.router.topK;
+        if (rows <= 0 || width <= 0 || width % 32 || b.ffnRead.hc <= 0 || b.ffnRead.hc > 4 ||
+            width > std::numeric_limits<int>::max() / b.ffnRead.hc || experts <= 0 ||
+            experts > static_cast<int>(moe_runtime_abi::kMaxExperts) || topK <= 0 || topK > experts || topK > 16 ||
+            rows > std::numeric_limits<int>::max() / experts ||
+            rows > static_cast<int>(moe_grouped_directory::kMaximumRows) / topK || !b.routed.runtime ||
+            !std::isfinite(b.router.routeScale) || b.router.routeScale <= 0.f ||
+            (b.router.hashTable && b.router.hashVocabulary <= 0) ||
+            (b.router.imageBias && (b.router.imageBase < 0 || b.router.imageCount <= 0 ||
+                b.router.imageBase > std::numeric_limits<int>::max() - b.router.imageCount)))
+            throw std::invalid_argument("DeepSeek-V4 packed prefill post-attention has invalid original geometry");
+        const auto slots = rows * topK;
+        const auto hiddenElements = static_cast<std::size_t>(rows) * width;
+        const auto routeElements = static_cast<std::size_t>(slots) * width;
+        requirePostSpan(b.router.gate, static_cast<std::size_t>(width) * experts, "prepared BF16 router gate");
+        requirePostSpan(b.router.logits, static_cast<std::size_t>(rows) * experts, "FP32 router logits");
+        requirePostSpan(b.router.ids, slots, "original expert IDs");
+        requirePostSpan(b.router.weights, slots, "original route weights");
+        requirePostSpan(b.routed.expertCounts, experts, "runtime expert counts");
+        requirePostSpan(b.routed.expertOffsets, experts, "runtime expert offsets");
+        requirePostSpan(b.routed.groupedSlots, slots, "runtime grouped slots");
+        requirePostSpan(b.routed.originalToGrouped, slots, "inverse grouped slots");
+        requirePostSpan(b.routed.groupedWeights, slots, "runtime grouped weights");
+        const auto &projection = b.routed.projection;
+        const auto extent = routeElements;
+        const auto compact = std::visit([&](const auto &p) {
+            requirePostSpan(p.gate, experts, "resident gate descriptors");
+            requirePostSpan(p.up, experts, "resident up descriptors");
+            requirePostSpan(p.down, experts, "resident down descriptors");
+            requirePostSpan(p.output, extent, "resident compact Down rows");
+            return p.output.data();
+        }, projection);
+        if (std::holds_alternative<ColocatedCPUPostAttention>(b.boundary))
+            requirePostSpan(b.routed.canonical, routeElements, "hosted canonical preweighted route bank");
+        else if (b.routed.canonical.data() || !b.routed.canonical.empty())
+            throw std::invalid_argument("DeepSeek-V4 local prefill folds the original compact Down rows without a canonical mirror");
+        requirePostSpan(b.routed.routed, hiddenElements, "ordered routed result");
+        requirePostSpan(b.combined, hiddenElements, "shared-combined FFN result");
+        if (b.ffnMix.columns != (2 + b.ffnRead.hc) * b.ffnRead.hc || b.routed.canonical.data() == compact)
+            throw std::invalid_argument("DeepSeek-V4 prefill post-attention requires distinct canonical/compact banks and exact HC lanes");
+
+        post::PrefillBF16PostAttentionPrefix prefix{
+            .attention = post::preparePrefillOutputTiles(device, b.rows, b.attention),
+            .ffnMix = {.input = b.ffnRead.trunk, .reduction = static_cast<unsigned>(b.ffnRead.hc * width)},
+            .ffnRead = b.ffnRead,
+            .routerGate = reinterpret_cast<const __nv_bfloat16 *>(b.router.gate.data()),
+            .routes = {
+                {experts, topK, b.router.selectionBias, b.router.hashTable, b.router.hashVocabulary, b.router.tokenIDs,
+                    b.router.imageBias, b.router.imageBase, b.router.imageCount},
+                b.router.routeScale, b.router.logits.data(), b.router.ids.data(), b.router.weights.data()},
+        };
+        post::wave::bindResidentProjection(prefix.ffnMix, device, b.ffnMix.weights, b.ffnMix.output, b.ffnMix.columns, rows);
+        if (prefix.ffnMix.packs)
+        {
+            const auto elements = hiddenElements * b.ffnRead.hc;
+            requirePostSpan(b.attention.codes, elements, "reused dense FFN mix codes");
+            requirePostSpan(b.attention.scales, elements / 32u, "reused dense FFN mix scales");
+            if (reinterpret_cast<std::uintptr_t>(b.attention.codes.data()) % 16u)
+                throw std::invalid_argument("DeepSeek-V4 resident FFN mix requires aligned original dense codes");
+        }
+        post::NativeRoutedPrefillExperts routed{.floating = {}};
+        std::int8_t *hiddenCodes = nullptr;
+        float *hiddenScales = nullptr;
+        auto format = DeviceMoEWeightFormat::NativeQuantised;
+        if (const auto *p = std::get_if<PackedExpertPrefillBinding>(&projection))
+        {
+            requirePostSpan(p->hiddenCodes, hiddenElements, "expert hidden codes");
+            requirePostSpan(p->hiddenScales, hiddenElements / 32u, "expert hidden scales");
+            if (reinterpret_cast<std::uintptr_t>(p->hiddenCodes.data()) % 16u)
+                throw std::invalid_argument("DeepSeek-V4 packed prefill requires aligned hidden K32 scratch");
+            hiddenCodes = p->hiddenCodes.data();
+            hiddenScales = p->hiddenScales.data();
+            routed = {.packed = bindPackedExperts(*p, b.routed.expertCounts.data(),
+                b.routed.expertOffsets.data(), MoEGroupedSourceRows::routeIndices(b.routed.groupedSlots.data(), rows, topK),
+                p->gate.data(), p->up.data(), p->down.data(), b.routed.groupedWeights.data(),
+                hiddenCodes, hiddenScales, slots, experts, width)};
+        }
+        else
+        {
+            const auto &fp = std::get<FloatingExpertPrefillBinding>(projection);
+            if (!deviceMoEWeightFormatIsFloating(fp.format) || fp.intermediate <= 0 || fp.swiglu.data() == compact)
+                throw std::invalid_argument("DeepSeek-V4 floating prefill requires separate original SwiGLU and Down storage");
+            requirePostSpan(fp.swiglu, static_cast<std::size_t>(slots) * fp.intermediate, "floating grouped SwiGLU");
+            format = fp.format;
+            routed = {.floating = {b.routed.expertCounts.data(), b.routed.expertOffsets.data(), b.routed.groupedSlots.data(),
+                b.router.ids.data(), b.routed.groupedWeights.data(), b.ffnRead.output,
+                fp.gate.data(), fp.up.data(), fp.down.data(), fp.swiglu.data(), compact,
+                format, experts, topK, width, fp.intermediate, fp.activation.operandLimit()}};
+        }
+
+        post::NativeDenseSharedPrefill shared{};
+        if (b.shared)
+        {
+            const auto &s = *b.shared;
+            if (s.gate.columns <= 0 || s.gate.columns != s.up.columns || s.down.columns != width ||
+                s.gate.output == s.up.output || s.down.output == s.gate.output || s.down.output == s.up.output ||
+                s.down.output == b.combined.data() || s.down.output == b.routed.routed.data())
+                throw std::invalid_argument("DeepSeek-V4 prefill lost its distinct original dense shared operands");
+            shared.gateUp.input = b.ffnRead.output;
+            shared.gateUp.reduction = static_cast<unsigned>(width);
+            post::wave::bindResidentProjection(shared.gateUp, device, s.gate.weights, s.gate.output, s.gate.columns, rows);
+            post::wave::bindResidentProjection(shared.gateUp, device, s.up.weights, s.up.output, s.up.columns, rows);
+            shared.down.input = s.gate.output; // The Down leaf consumes both clamped operands via its own expression.
+            shared.down.reduction = static_cast<unsigned>(s.gate.columns);
+            post::wave::bindResidentProjection(shared.down, device, s.down.weights, s.down.output, width, rows);
+            shared.operandLimit = s.activation.operandLimit();
+            if (shared.gateUp.packs || shared.down.packs)
+            {
+                const auto stride = std::max(shared.gateUp.packs ? width : 0, shared.down.packs ? s.gate.columns : 0);
+                if (stride % 32 || reinterpret_cast<std::uintptr_t>(s.codes.data()) % 16u)
+                    throw std::invalid_argument("DeepSeek-V4 dense shared prefill requires aligned original K32 scratch");
+                const auto elements = static_cast<std::size_t>(rows) * stride;
+                requirePostSpan(s.codes, elements, "dense shared K32 codes");
+                requirePostSpan(s.scales, elements / 32u, "dense shared K32 scales");
+                shared.bank = {s.codes.data(), s.scales.data()};
+            }
+        }
+        post::HostedTicketEndpoints ticket{};
+        auto role = post::NativePrefillPostRole::DeviceOnly;
+        moe::ResidentWholeExpertOwnership ownership;
+        if (const auto *host = std::get_if<ColocatedCPUPostAttention>(&b.boundary))
+        {
+            role = post::NativePrefillPostRole::ColocatedCPU;
+            ownership = moe::ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers;
+            ticket = {host->outbound, host->inbound};
+        }
+        else
+        {
+            switch (std::get<DeviceOnlyPostAttention>(b.boundary).ownership)
+            {
+            case NativePrefillLocalOwnership::CompleteReplica:
+                ownership = moe::ResidentWholeExpertOwnership::FullyReplicated;
+                break;
+            case NativePrefillLocalOwnership::AcquiredRuntimeOwner:
+                ownership = moe::ResidentWholeExpertOwnership::AcquiredRuntimeOwner;
+                break;
+            default:
+                throw std::invalid_argument("DeepSeek-V4 post-attention has unknown original expert ownership");
+            }
+        }
+        // Only the typed cold projection binding can erase descriptor addresses
+        // for the original format-dispatched publication primitive.
+        const auto tables = std::visit([](const auto &p) {
+            return std::array<void *, 3>{p.gate.data(), p.up.data(), p.down.data()};
+        }, projection);
+        auto program = post::sealNativePrefillPost(device, {b.rows, {
+            .prefix = prefix,
+            .ownership = {b.routed.runtime, b.router.ids.data(), b.router.weights.data(), b.routed.originalToGrouped.data(),
+                b.routed.expertCounts.data(), b.routed.expertOffsets.data(), b.routed.groupedSlots.data(),
+                b.routed.groupedWeights.data(), tables[0], tables[1], tables[2], format, experts, topK, ownership, b.routed.demand},
+            .routed = routed, .shared = shared,
+            .hiddenCodes = hiddenCodes, .hiddenScales = hiddenScales,
+            .scatter = {b.routed.originalToGrouped.data(), compact, b.routed.canonical.data(), topK, width},
+            .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
+                b.shared ? b.shared->down.output : nullptr, b.combined.data(), b.terminal},
+        }, ticket}, role, workspaceGeneration, reserve);
+        return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program)}));
+    }
+
+    void PackedPrefillPostAttentionProgram::record(void *stream, std::uint64_t workspaceGeneration) const
+    {
+        if (!impl_) throw std::logic_error("DeepSeek-V4 post-attention record lacks cold native admission");
+        post::recordNativePrefillPost(impl_->program, stream, workspaceGeneration);
+    }
+} // namespace llaminar2::deepseek4::cuda

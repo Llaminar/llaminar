@@ -3,6 +3,7 @@
  * @brief CUDA MoE grouped NativeQuantised prefill kernels, resource inspection, and prefill pipeline launcher.
  */
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
+#include "CUDAExpertQ8Activation.cuh"
 
 namespace
 {
@@ -40,27 +41,10 @@ namespace
         if (block_idx >= blocks_per_row || col >= K)
             return;
 
-        const float value = hidden[static_cast<size_t>(slot) * K + col];
-
-        // Warp-local absmax reduction (each warp owns its own 32-element block).
-        float abs_value =
-            llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                value, 0.0f);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1)
-            abs_value =
-                llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                    abs_value, __shfl_xor_sync(0xffffffffu, abs_value, mask));
-
-        const float scale =
-            llaminar2::device_q8_activation_contract::scale(abs_value);
-        if (lane == 0)
-            scales_A_blockwise[static_cast<size_t>(slot) * blocks_per_row + block_idx] = scale;
-
-        A_int8[static_cast<size_t>(slot) * K + col] =
-            static_cast<int8_t>(
-                llaminar2::device_q8_activation_contract::quantize(
-                    value, scale));
+        const auto packet = static_cast<std::size_t>(slot) * blocks_per_row + block_idx;
+        llaminar2::cuda::moe::publishExpertK32(
+            hidden[static_cast<std::size_t>(slot) * K + col], A_int8 + packet * 32u,
+            scales_A_blockwise + packet, lane);
     }
 
 

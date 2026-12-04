@@ -23,6 +23,7 @@
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
 
 namespace llaminar2
 {
@@ -1573,6 +1574,30 @@ namespace llaminar2
         }
         moe_mapped_ticket_arenas_.emplace(key, arena);
         return arena;
+    }
+
+    std::shared_ptr<const MoEOverlayHostedDispatchArena>
+    Qwen35MoEGraph::hostedDispatchArenaForContinuation(DeviceId device,
+        const MoERoutedExpertPlacementPlan &plan, const MoEExpertOwnerMap &owners)
+    {
+        const auto authority = prepared_weight_store_ ? prepared_weight_store_->physicalMemoryAuthority() : nullptr;
+        if (!authority)
+            throw std::logic_error("Original hosted dispatch owner has no physical-memory authority");
+        if (!moe_hosted_dispatch_arena_)
+        {
+            const auto topology = MoEOverlayHostedDispatchTopology::forRank(plan, authority->worldRank());
+            if (!topology) return nullptr;
+            if (topology->source != device)
+                throw std::logic_error("Original hosted dispatch selected a foreign continuation root");
+            const auto geometry = MoEOverlayHostedDispatchArenaGeometry{
+                config_.pp_layer_offset, config_.n_layers, overlaySparseProtocolRowCapacity(config_, device),
+                static_cast<std::uint32_t>(topology->cpu_members.size())};
+            moe_hosted_dispatch_arena_ = std::make_shared<const MoEOverlayHostedDispatchArena>(
+                *topology, geometry, owners, static_cast<std::uint32_t>(config_.moe.num_experts), authority);
+        }
+        if (moe_hosted_dispatch_arena_->operands().device() != device)
+            throw std::logic_error("Hosted dispatch graph attempted to borrow another device's directory");
+        return moe_hosted_dispatch_arena_;
     }
 
     std::shared_ptr<MoEOverlayCollectiveWorkspace>

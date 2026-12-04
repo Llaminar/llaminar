@@ -4,6 +4,7 @@
  */
 #include "CUDAMoEDecodeRouterBody.cuh"
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
+#include "CUDAOriginalFloatingExpertDot.cuh"
 
 namespace
 {
@@ -481,43 +482,9 @@ namespace
                            gate.n == intermediate && gate.k == d_model &&
                            up.n == intermediate && up.k == d_model;
 
-        float gate_sum = 0.0f;
-        float up_sum = 0.0f;
-        if (ready)
-        {
-            const size_t weight_base =
-                static_cast<size_t>(n) * static_cast<size_t>(d_model);
-            for (int k = static_cast<int>(threadIdx.x);
-                 k < d_model;
-                 k += kThreads)
-            {
-                const float activation = hidden[k];
-                gate_sum = fmaf(
-                    activation,
-                    load_floating_moe_weight(
-                        gate.data, weight_base + static_cast<size_t>(k), format),
-                    gate_sum);
-                up_sum = fmaf(
-                    activation,
-                    load_floating_moe_weight(
-                        up.data, weight_base + static_cast<size_t>(k), format),
-                    up_sum);
-            }
-        }
-        gate_sums[threadIdx.x] = gate_sum;
-        up_sums[threadIdx.x] = up_sum;
-        __syncthreads();
-        for (int stride = kThreads / 2; stride > 0; stride >>= 1)
-        {
-            if (static_cast<int>(threadIdx.x) < stride)
-            {
-                gate_sums[threadIdx.x] = moe_accumulate_rn(
-                    gate_sums[threadIdx.x], gate_sums[threadIdx.x + stride]);
-                up_sums[threadIdx.x] = moe_accumulate_rn(
-                    up_sums[threadIdx.x], up_sums[threadIdx.x + stride]);
-            }
-            __syncthreads();
-        }
+        static_assert(kThreads == llaminar2::cuda::moe::original_floating::kThreads);
+        llaminar2::cuda::moe::original_floating::gateUp(
+            hidden, gate, up, n, format, gate_sums, up_sums, ready);
         if (threadIdx.x == 0 && valid)
         {
             gate_outputs[route][n] = ready ? gate_sums[0] : 0.0f;
@@ -569,40 +536,10 @@ namespace
                 down = down_descs[expert];
             const bool ready = valid && down.data &&
                                down.n == d_model && down.k == intermediate;
-            float sum = 0.0f;
-            if (ready)
-            {
-                const size_t weight_base =
-                    static_cast<size_t>(n) * static_cast<size_t>(intermediate);
-                for (int k = static_cast<int>(threadIdx.x);
-                     k < intermediate;
-                     k += kThreads)
-                {
-                    const float gate = gate_rows[route][k];
-                    const float up = up_rows[route][k];
-                    const float swiglu =
-                        llaminar2::device_swiglu_contract::swigluValue(
-                            gate, up, swiglu_limit);
-                    sum = fmaf(
-                        swiglu,
-                        load_floating_moe_weight(
-                            down.data,
-                            weight_base + static_cast<size_t>(k),
-                            format),
-                        sum);
-                }
-            }
-            sums[threadIdx.x] = sum;
-            __syncthreads();
-            for (int stride = kThreads / 2; stride > 0; stride >>= 1)
-            {
-                if (static_cast<int>(threadIdx.x) < stride)
-                {
-                    sums[threadIdx.x] = moe_accumulate_rn(
-                        sums[threadIdx.x], sums[threadIdx.x + stride]);
-                }
-                __syncthreads();
-            }
+            static_assert(kThreads == llaminar2::cuda::moe::original_floating::kThreads);
+            llaminar2::cuda::moe::original_floating::down(
+                ready ? gate_rows[route] : nullptr, ready ? up_rows[route] : nullptr,
+                down, n, format, swiglu_limit, sums, ready);
             if (threadIdx.x == 0)
             {
                 const float projected = ready ? sums[0] : 0.0f;
@@ -668,33 +605,10 @@ namespace
         const bool ready = gate.data && up.data &&
                            gate.n == intermediate && gate.k == d_model &&
                            up.n == intermediate && up.k == d_model;
-        float gate_sums[warp::partitions_per_lane]{};
-        float up_sums[warp::partitions_per_lane]{};
-        if (ready)
-        {
-            const float *row = hidden + static_cast<size_t>(original_slot / top_k) * d_model;
-            const size_t weight_base = static_cast<size_t>(n) * d_model;
-            // Register p emulates original thread lane+32*p. Moving between
-            // columns changes scheduling, never that thread's FMA order.
-            for (int base = 0; base < d_model; base += warp::partitions)
-            {
-    #pragma unroll
-                for (int partition = 0; partition < warp::partitions_per_lane; ++partition)
-                {
-                    const int k = base + lane + partition * warp::width;
-                    if (k < d_model)
-                    {
-                        const float activation = row[k];
-                        gate_sums[partition] = fmaf(activation,
-                            load_floating_moe_weight(gate.data, weight_base + k, format), gate_sums[partition]);
-                        up_sums[partition] = fmaf(activation,
-                            load_floating_moe_weight(up.data, weight_base + k, format), up_sums[partition]);
-                    }
-                }
-            }
-        }
-        const float gate_sum = warp::reduce(gate_sums);
-        const float up_sum = warp::reduce(up_sums);
+        namespace original = llaminar2::cuda::moe::original_floating;
+        const float *const row = hidden + static_cast<size_t>(original_slot / top_k) * d_model;
+        const auto [gate_sum, up_sum] = ready ? original::projectWarp<true>(gate, up, n, format, [&](int k) { return row[k]; })
+                                             : original::WarpResult{0.f, 0.f};
         if (lane == 0)
         {
             const size_t index = static_cast<size_t>(grouped_slot) * intermediate + n;
@@ -753,21 +667,9 @@ namespace
                     output_sum = moe_accumulate_rn(output_sum, 0.0f);
                 continue;
             }
-            float sums[warp::partitions_per_lane]{};
-            const size_t row_base = static_cast<size_t>(grouped_slot) * intermediate;
-            const size_t weight_base = static_cast<size_t>(n) * intermediate;
-            for (int base = 0; base < intermediate; base += warp::partitions)
-            {
-    #pragma unroll
-                for (int partition = 0; partition < warp::partitions_per_lane; ++partition)
-                {
-                    const int k = base + lane + partition * warp::width;
-                    if (k < intermediate)
-                        sums[partition] = fmaf(grouped_swiglu[row_base + k],
-                            load_floating_moe_weight(down.data, weight_base + k, format), sums[partition]);
-                }
-            }
-            const float sum = warp::reduce(sums);
+            const float *const row = grouped_swiglu + static_cast<size_t>(grouped_slot) * intermediate;
+            const float sum = llaminar2::cuda::moe::original_floating::projectWarp<false>(
+                down, {}, n, format, [&](int k) { return row[k]; }).first;
             if (lane == 0)
                 output_sum = grouped_weights
                     ? moe_accumulate_rn(output_sum, moe_weight_route_rn(grouped_weights[grouped_slot], sum))
@@ -1256,6 +1158,8 @@ namespace
     }
 
 } // namespace
+
+#include "CUDAResidentPackedExpertDecode.inc"
 
 extern "C"
 {

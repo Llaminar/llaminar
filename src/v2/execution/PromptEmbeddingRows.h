@@ -28,9 +28,11 @@
 
 #include "PromptEmbeddingDeviceEncoder.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -135,4 +137,81 @@ struct PromptEmbeddingRows
         return true;
     }
 };
+
+/**
+ * @brief Prepare replacement rows for the uncomputed suffix of an admitted request.
+ * @param rows The original valid payload, already used in the full prompt cache key.
+ * @param frontier Number of tokens successfully restored by the runner.
+ * @return Payload with absolute positions and only live suffix rows/producers, or null
+ *         when none are live. A cold request borrows the unchanged original payload.
+ * @throws std::invalid_argument If the frontier would split an atomic image span.
+ */
+[[nodiscard]] inline std::shared_ptr<const PromptEmbeddingRows> promptEmbeddingSuffix(
+    const std::shared_ptr<const PromptEmbeddingRows> &rows, std::size_t frontier)
+{
+    if (!rows) return {};
+    if (!rows->valid()) throw std::invalid_argument("Prompt-embedding suffix requires a valid original payload");
+    if (frontier == 0) return rows;
+    for (const auto &[begin, end] : rows->atomic_spans)
+        if (static_cast<std::size_t>(begin) < frontier && frontier < static_cast<std::size_t>(end))
+            throw std::invalid_argument("Prompt-embedding restore frontier splits an atomic span");
+    if (frontier >= rows->position_rows.size() ||
+        std::none_of(rows->position_rows.begin() + frontier, rows->position_rows.end(),
+                     [](auto row) { return row != 0; }))
+        return {};
+    auto suffix = std::make_shared<PromptEmbeddingRows>();
+    suffix->width = rows->width;
+    suffix->position_rows.resize(rows->position_rows.size());
+    for (const auto &[begin, end] : rows->atomic_spans)
+    {
+        if (static_cast<std::size_t>(end) > frontier)
+            suffix->atomic_spans.emplace_back(begin, end);
+    }
+    // Map entries keep absolute token positions, but the live bank has its
+    // own compact row indices. Zero means no replacement in either map.
+    std::vector<std::int32_t> remap(rows->rowCount() + 1);
+    for (std::size_t pos = frontier; pos < rows->position_rows.size(); ++pos)
+        if (const auto row = rows->position_rows[pos]; row != 0) remap[row] = -1;
+    if (const auto &source = rows->device_rows)
+    {
+        auto device = std::make_shared<PromptEmbeddingDeviceRows>();
+        device->encoder = source->encoder;
+        const auto learned = source->encoder->learnedRowCount();
+        device->row_hashes.assign(source->row_hashes.begin(), source->row_hashes.begin() + learned);
+        for (std::size_t r = 1; r <= learned; ++r)
+            remap[r] = static_cast<std::int32_t>(r);
+        for (const auto &image : source->images)
+        {
+            const auto first = image.bank_row;
+            const auto last = first + image.slotCount();
+            // Tower attention is over the complete image. Keep the whole
+            // producer only if the suffix actually names one of its slots.
+            if (std::none_of(remap.begin() + first + 1, remap.begin() + last + 1,
+                             [](auto v) { return v == -1; })) continue;
+            const auto next = device->row_hashes.size();
+            device->images.push_back(image);
+            device->images.back().bank_row = next;
+            device->row_hashes.insert(device->row_hashes.end(),
+                source->row_hashes.begin() + first, source->row_hashes.begin() + last);
+            for (std::size_t r = first; r < last; ++r)
+                remap[r + 1] = static_cast<std::int32_t>(next + r - first + 1);
+        }
+        device->row_count = device->row_hashes.size();
+        suffix->device_rows = std::move(device);
+    }
+    else
+    {
+        for (std::size_t r = 1; r < remap.size(); ++r)
+        {
+            if (remap[r] != -1) continue;
+            remap[r] = static_cast<std::int32_t>(suffix->rowCount() + 1);
+            const auto begin = rows->rows.begin() + (r - 1) * rows->width;
+            suffix->rows.insert(suffix->rows.end(), begin, begin + rows->width);
+        }
+    }
+    for (std::size_t pos = frontier; pos < rows->position_rows.size(); ++pos)
+        suffix->position_rows[pos] = remap[rows->position_rows[pos]];
+    if (!suffix->valid()) throw std::logic_error("Prompt-embedding suffix lost its original live geometry");
+    return suffix;
+}
 } // namespace llaminar2

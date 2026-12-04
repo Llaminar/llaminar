@@ -1,0 +1,639 @@
+/**
+ * @file DeepSeekV4DecodeIngressLowering.cpp
+ * @brief Authenticate the original pre-attention operand DAG and lower it to one CUDA grid.
+ *
+ * Cold construction consumes typed primitive roles, then preserves every
+ * visible intermediate with its original physical storage. Explicit bank and
+ * attention consumers inherit the completed ingress edge; no host or bank
+ * work is recorded inside the local tile program.
+ */
+#include "DeepSeekV4DecodeIngressLowering.h"
+#include "execution/local_execution/graph/ICapturedCoResidentStage.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+
+#ifdef HAVE_CUDA
+#include "DeepSeekV4PrimitiveStage.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/LocalMegakernelLowering.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
+#include "loaders/PreparedWeightStore.h"
+#include "tensors/Tensors.h"
+#include "transfer/TransferEngine.h"
+
+#include <algorithm>
+#include <bit>
+#include <array>
+#include <limits>
+#include <stdexcept>
+
+namespace llaminar2::deepseek4
+{
+std::optional<ExactPrefillIngressRows> ExactPrefillIngressRows::from(const ForwardInput *forward, DeviceId device,
+    const Qwen4ExpStageRows &stage, const std::int32_t *positions)
+{
+    if (!forward || !device.is_cuda() || forward->execution_phase != ForwardExecutionPhase::Prefill ||
+        forward->execution_role != ForwardExecutionRole::MainInference ||
+        !executableForwardSubmissionIntent(forward->graph_submission_intent) || !forward->device_prefill_chunk)
+        return std::nullopt;
+    const auto *count = stage.liveRows ? std::get_if<Qwen4ExpNativeIntInput>(&stage.liveRows->value) : nullptr;
+    const auto &chunk = *forward->device_prefill_chunk;
+    if (!devicePrefillChunkOwnsInput(*forward) || forward->device != device || stage.capacity != forward->seq_len ||
+        !positions || positions != chunk.chunk_position_ids_device || !count || count->owner != device ||
+        count->data != chunk.chunk_real_rows_device || count->capacity != 1)
+        throw std::invalid_argument("DeepSeek-V4 prefill ingress needs the original CUDA chunk and exact live-row owner");
+    return ExactPrefillIngressRows{device, DeviceRowRange::deviceCounted(stage.capacity, count->data), positions};
+}
+
+namespace
+{
+    using Primitive = DeepSeekV4PrimitiveStage;
+    using Projection = GEMMStage::Params;
+    using Head = Primitive::HeadNormRope;
+
+    /** @brief Reject foreign original bindings before a contraction can mutate the graph. */
+    void require(bool condition, const char *reason)
+    {
+        if (!condition) throw std::invalid_argument(reason);
+    }
+
+    /** @brief The original, unfused prepared GEMM has no independent epilogue or collective. */
+    bool originalProjection(const Projection &p, int rows)
+    {
+        return p.m == rows && p.n > 0 && p.k > 0 && p.A && p.B && p.C && p.a_buffer_id && p.c_buffer_id &&
+            p.prepared_ref && p.prepared_store && p.alpha == 1.f && p.beta == 0.f && !p.bias && !p.bias_tensor &&
+            !p.bias_required && !p.needs_allreduce && !p.gate_input && !p.do_swiglu && !p.hc_down_output &&
+            !p.hc_prepublished_down && !p.hc_branch_norm_input && !p.hc_residual_down && !p.hc_short_k_read &&
+            !p.gated_norm && !p.projection_row_work && !p.prefill_live_rows && !p.request_rows &&
+            !p.verifier_row_range && !p.force_decode_equivalent_verifier_prefill &&
+            p.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8;
+    }
+
+    /** @brief Two original projections and their optional exact prefill state pair. */
+    struct Compressor
+    {
+        Projection kv, score;
+        std::optional<Primitive::CompressorPool> state;
+    };
+    /** @brief CSA's original local arithmetic and optional indexer-bank publisher, not shortlist or attention. */
+    struct Indexer { Compressor compressor; Projection weights, query; Head finish; };
+    /** @brief Closed inventory of original operator roles; no phase may synthesize a missing operand. */
+    struct Declaration
+    {
+        Projection mixes;
+        Primitive::HCRead read;
+        Projection queryA, queryB, rawKV;
+        Head bottleneck, queryFinish, rawFinish;
+        std::optional<Compressor> compressor;
+        std::optional<Indexer> indexer;
+    };
+
+    /** @brief Bind immutable prepared weight and mutable output only during cold capture preparation. */
+    class RetainedAttentionIngress final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
+    {
+        struct View
+        {
+            Qwen4ExpFloatBinding binding;
+            std::size_t elements;
+            const char *name;
+            bool output;
+            std::shared_ptr<const CapturedDeviceStorageLease> lease;
+            bool readsOldCarry = false;
+            [[nodiscard]] std::size_t extent() const noexcept { return binding.byteOffset + elements * sizeof(float); }
+        };
+        /** @brief Exact compact INT32 backing and its original live allocation lease. */
+        struct PoolView
+        {
+            Qwen4ExpIntBinding binding;
+            std::size_t bytes;
+            std::shared_ptr<const CapturedDeviceStorageLease> lease;
+            [[nodiscard]] std::size_t extent() const noexcept { return binding.byteOffset + bytes; }
+        };
+        struct Weight
+        {
+            const TensorBase *source;
+            std::shared_ptr<const CapturedDeviceStorageLease> lease;
+        };
+        struct Engine
+        {
+            const Projection *original;
+            ITensorGemm *engine = nullptr;
+        };
+    public:
+        /** @brief Seal one exact phase and every externally observable original physical root. */
+        RetainedAttentionIngress(DeviceId device, AttentionIngressRows rows, Declaration decl)
+            : IComputeStage(device), rows_(std::move(rows)), decl_(std::move(decl))
+        {
+            const auto &h = decl_.read;
+            require(!h.head && h.hc > 0 && h.hc <= 4 && h.hidden > 0 && h.gain && h.post && h.comb &&
+                    !h.mixed && (!decl_.indexer || decl_.compressor),
+                "DeepSeek-V4 fixed ingress requires the original block HC read and compact-stream roles");
+            match(decl_.mixes, h.trunk, h.hc * h.hidden, h.mixes, (2 + h.hc) * h.hc);
+            add(h.trunk, h.hc * h.hidden, "input_trunk", false);
+            add(h.mixes, decl_.mixes.n, "mixes", true);
+            add(h.output, h.hidden, "normalized", true);
+            add(*h.post, h.hc, "post", true);
+            add(*h.comb, h.hc * h.hc, "comb", true);
+            addWeight(h.scale); addWeight(h.base); addWeight(*h.gain);
+            bindHead(decl_.queryA, h.output, h.hidden, decl_.bottleneck, "query_bottleneck");
+            bindHead(decl_.queryB, decl_.bottleneck.data, decl_.queryA.n, decl_.queryFinish, "query");
+            bindHead(decl_.rawKV, h.output, h.hidden, decl_.rawFinish, "raw_kv");
+            if (decl_.compressor)
+            {
+                bindOutput(decl_.compressor->kv, h.output, h.hidden, "compressor_kv");
+                bindOutput(decl_.compressor->score, h.output, h.hidden, "compressor_score");
+                if (decl_.compressor->state) admitCompactState(*decl_.compressor->state, "attention_carry_kv", "attention_carry_score");
+            }
+            if (const auto &i = decl_.indexer)
+            {
+                bindOutput(i->compressor.kv, h.output, h.hidden, "indexer_kv");
+                bindOutput(i->compressor.score, h.output, h.hidden, "indexer_score");
+                bindOutput(i->weights, h.output, h.hidden, "indexer_weights");
+                bindHead(i->query, decl_.bottleneck.data, decl_.queryA.n, i->finish, "indexer_query");
+                if (i->compressor.state) admitCompactState(*i->compressor.state, "indexer_carry_kv", "indexer_carry_score");
+            }
+        }
+
+        /** @return This is projection compute, optionally including original compact-bank publication; not sparse attention. */
+        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        /** @return Supported native participant for this concrete stage. */
+        bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_CUDA; }
+        /** @return The original prepare boundary seals the native function once. */
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
+        /** @return The stage needs its exact cold launch preparation before capture. */
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        /** @return Only a sealed native program may record. */
+        bool isGraphCapturable() const override { return static_cast<bool>(program_); }
+        /** @return A materialized prefix owns one selector and one native compute launch. */
+        std::size_t cudaLiveArrivalSites() const noexcept override
+        { return ingressCUDAArrivalSites(prefill() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition); }
+        /** @return The original live prefix protects every prefill input and output. */
+        bool supportsPaddedPrefillRealLengthContract() const override { return prefill() != nullptr; }
+        /** @return Exact counted operands are materialized by cold graph preparation. */
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return prefill() != nullptr; }
+
+        /** @return Original graph memory roles, including snapshot and downstream bank consumers. */
+        StageBufferContract bufferContract() const override
+        {
+            auto contract = StageBufferContract::build();
+            for (const auto &v : views_)
+                if (v.readsOldCarry) contract.addInOut(v.binding.buffer);
+                else if (v.output) contract.addOutput(v.binding.buffer);
+                else contract.addInput(v.binding.buffer);
+            for (const auto &p : pools_) contract.addOutput(p.binding.buffer, "INT32");
+            for (const auto &w : weights_) contract.addWeight(const_cast<TensorBase *>(w.source));
+            for (const auto &e : engines_)
+                contract.addPreparedWeight(const_cast<ITensor *>(e.original->B), e.original->prepared_store, *e.original->prepared_ref);
+            return contract;
+        }
+        /** @return Original projection and post-QAT bytes at the participant frontier. */
+        StageDumpInfo buildDumpInfoImpl() const override
+        {
+            StageDumpInfo out;
+            for (const auto &v : views_)
+                if (v.output && !v.readsOldCarry)
+                {
+                    const auto *base = static_cast<const std::byte *>(v.binding.tensor->raw_data());
+                    const auto rows = static_cast<std::size_t>(extent().rows);
+                    out.outputs.push_back({v.name, base ? base + v.binding.byteOffset : nullptr, rows, v.elements / rows,
+                        "FP32", sizeof(float), v.elements * sizeof(float), v.binding.tensor, {}, v.binding.byteOffset});
+                }
+            return out;
+        }
+        /** @return Whether every original prepared weight can be resolved without changing physical representations. */
+        bool validatePreparedWeights(std::string *error) const override
+        {
+            for (const auto &e : engines_)
+            {
+                const auto &p = *e.original;
+                const auto binding = p.prepared_store->binding(*p.prepared_ref);
+                if (!binding || !binding->immutable || binding->tensor != p.B || !p.prepared_store->gemmKernel(*p.prepared_ref))
+                {
+                    if (error) *error = "DeepSeek-V4 ingress lost its immutable prepared GEMM";
+                    return false;
+                }
+            }
+            return true;
+        }
+        /** @return One reusable original dense pack bank for the largest live projection row. */
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements out;
+            const auto codes = packElements();
+            if (codes)
+                out.buffers = {{GemmWorkspaceBuffers::QUANT_A, codes, 256u, true},
+                    {GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, codes / 32u * sizeof(float), 256u, true}};
+            return out;
+        }
+        /** @brief Only a retired stage may change its original workspace manager. */
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override
+        {
+            require(!program_ || workspace_ == workspace, "Cannot replace retained DeepSeek-V4 ingress workspace");
+            workspace_ = workspace;
+        }
+        /** @brief Unbind after executable retirement, never while a recorded address remains live. */
+        void unbindWorkspace() override { bindWorkspace(nullptr); }
+        /** @return The original participant workspace is wired. */
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        /** @return Original participant workspace; the phase owns no allocation. */
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+
+        /** @brief Prepare immutable kernels and physical leases using exact original participant ownership. */
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            require(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
+                    reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(),
+                "DeepSeek-V4 ingress needs the original cold CUDA worker and stream");
+            if (program_) { verify(stream); return true; }
+            require(validatePreparedWeights(nullptr), "DeepSeek-V4 ingress cannot resolve the original prepared source");
+            const auto &transfer = TransferEngine::instance();
+            for (auto &v : views_) v.lease = transfer.retainCapturedDeviceStorage(*v.binding.tensor, device(), v.extent());
+            for (auto &v : pools_) v.lease = transfer.retainCapturedDeviceStorage(*v.binding.tensor, device(), v.extent());
+            for (auto &w : weights_) w.lease = transfer.retainCapturedDeviceStorage(*w.source, device(), w.source->size_bytes());
+            for (auto &e : engines_) e.engine = e.original->prepared_store->gemmKernel(*e.original->prepared_ref);
+            const auto row = extent();
+            const auto &h = decl_.read;
+            cuda::DecodeIngressBinding inv{
+                .mixes = project(decl_.mixes),
+                .read = {.extent = row, .hc = h.hc, .hidden = h.hidden, .normEps = h.normEps, .hcEps = h.hcEps,
+                    .sinkhornIters = h.sinkhornIters, .trunk = ptr(h.trunk), .mixes = ptr(h.mixes),
+                    .scale = weight(h.scale), .base = weight(h.base), .gain = weight(*h.gain), .outputEps = h.outputEps,
+                    .output = ptr(h.output), .post = ptr(*h.post), .comb = ptr(*h.comb)},
+                .queryA = project(decl_.queryA), .queryBottleneck = finish(decl_.bottleneck),
+                .queryB = project(decl_.queryB), .queryFinish = finish(decl_.queryFinish),
+                .rawKV = project(decl_.rawKV), .rawFinish = finish(decl_.rawFinish)};
+            if (decl_.compressor) inv.compressor = compressor(*decl_.compressor);
+            if (const auto &i = decl_.indexer)
+                inv.indexer = cuda::DecodeIndexerInputs{compressor(i->compressor), project(i->weights), project(i->query), finish(i->finish)};
+            if (pack_width_)
+            {
+                require(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
+                    "DeepSeek-V4 ingress could not admit the original native IQ tables");
+                const auto codes = packElements();
+                codes_ = workspace_->retainBuffer(GemmWorkspaceBuffers::QUANT_A, 0u, codes);
+                scales_ = workspace_->retainBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, 0u, codes / 32u * sizeof(float));
+                inv.codes = {static_cast<std::int8_t *>(codes_->data()), codes};
+                inv.scales = {static_cast<float *>(scales_->data()), codes / 32u};
+            }
+            workspace_id_ = workspace_->id();
+            if (const auto *p = prefill())
+            {
+                cuda::PrefillIngressBinding binding{p->rows, inv};
+                if (decl_.compressor && decl_.compressor->state)
+                    binding.compressedAttention = compactBinding(*decl_.compressor->state);
+                if (decl_.indexer && decl_.indexer->compressor.state)
+                    binding.compressedIndexer = compactBinding(*decl_.indexer->compressor.state);
+                program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
+            }
+            else
+                program_.emplace(cuda::DecodeIngressProgram::prepare(device(), inv, workspace_id_, sealCoResidentProcessors()));
+            stream_ = stream;
+            verify(stream);
+            return true;
+        }
+
+        /** @brief Record one exact compute node and publish all original downstream operand events. */
+        bool execute(IDeviceContext *ctx) override
+        {
+            require(ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
+                "Retained DeepSeek-V4 ingress requires the original participant capture");
+            const auto exec = gpuExecution();
+            verify(exec.nativeStream());
+            for (const auto &v : views_)
+            {
+                if (!v.output || v.readsOldCarry) exec.requirePreparedInput(v.binding.tensor);
+                if (v.output) exec.requirePreparedOutput(v.binding.tensor);
+            }
+            for (const auto &p : pools_) exec.requirePreparedOutput(p.binding.tensor);
+            for (const auto &w : weights_) exec.requirePreparedInput(const_cast<TensorBase *>(w.source));
+            std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
+            for (const auto &v : views_) if (v.output) exec.publish(v.binding.tensor);
+            for (const auto &p : pools_) exec.publish(p.binding.tensor);
+            return true;
+        }
+
+        /** @return Original graph identities and arithmetic metadata, never a current position or route value. */
+        std::uint64_t graphCaptureVariantSignature() const override
+        {
+            if (program_) verify(stream_);
+            std::uint64_t h = 14695981039346656037ull;
+            const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            mix(rows_.index());
+            mix(reinterpret_cast<std::uintptr_t>(positions()));
+            if (const auto *p = prefill())
+            {
+                mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
+                mix(p->rows.physicalRows());
+            }
+            else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
+            for (const auto &v : views_)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(v.binding.tensor));
+                mix(v.binding.byteOffset); mix(v.elements);
+            }
+            for (const auto &p : pools_)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(p.binding.tensor));
+                mix(p.binding.byteOffset); mix(p.bytes);
+            }
+            // Same physical sizes can encode different ratios and RoPE.
+            // Every policy scalar is frozen into the device argument image.
+            for (const auto *state : {decl_.compressor && decl_.compressor->state ? &*decl_.compressor->state : nullptr,
+                decl_.indexer && decl_.indexer->compressor.state ? &*decl_.indexer->compressor.state : nullptr})
+            {
+                mix(state != nullptr);
+                if (!state) continue;
+                mix(reinterpret_cast<std::uintptr_t>(state->gain.tensor));
+                mix(reinterpret_cast<std::uintptr_t>(state->ape.tensor));
+                const auto &g = state->geometry;
+                mix(g.ratio); mix(g.headDim); mix(g.poolRows); mix(static_cast<unsigned>(g.stream)); mix(g.ropeDim);
+                const auto &r = state->rope;
+                mix(r.ropeDim); mix(r.yarn);
+                for (auto value : {state->eps, r.base, r.factor, r.rampLow, r.rampHigh})
+                    mix(std::bit_cast<std::uint32_t>(value));
+            }
+            for (const auto &e : engines_)
+            {
+                mix(e.original->prepared_ref->binding_id); mix(e.original->n); mix(e.original->k);
+            }
+            return h;
+        }
+        /** @brief Retire every original physical borrow after the capture owner retires. */
+        void invalidateKernelDynamicState() override
+        {
+            program_.reset(); codes_.reset(); scales_.reset(); stream_ = nullptr; workspace_id_ = 0u;
+            for (auto &v : views_) v.lease.reset();
+            for (auto &p : pools_) p.lease.reset();
+            for (auto &w : weights_) w.lease.reset();
+            for (auto &e : engines_) e.engine = nullptr;
+        }
+        /** @brief Replay contains no mutable host per-request state. */
+        void resetSessionStatePreservingCapturedReplay() override {}
+        /** @brief Preparation contains no per-request state to reset. */
+        void resetSessionStatePreservingLazyInitialization() override {}
+
+    private:
+        /** @return Original device-owned chunk admission, distinguished from ordinary decode. */
+        const ExactPrefillIngressRows *prefill() const noexcept { return std::get_if<ExactPrefillIngressRows>(&rows_); }
+        /** @return Original declared row bank and its optional device count. */
+        RowExtent extent() const noexcept
+        {
+            if (const auto *p = prefill()) return {p->rows.physicalRows(), p->rows.countOwner()};
+            return {1, nullptr};
+        }
+        /** @return Original device positions for the admitted phase. */
+        const std::int32_t *positions() const noexcept
+        {
+            if (const auto *p = prefill()) return p->positions;
+            return std::get<ExactDecodeRow>(rows_).snapshot().position;
+        }
+        /** @return Borrowed logical size for the fixed workspace admission, not issued live work. */
+        std::size_t packElements() const noexcept { return pack_width_ * static_cast<std::size_t>(extent().rows); }
+        /** @return Ordinary original GEMM has one of the native floating storage types. */
+        static bool floating(const Projection &p)
+        {
+            const auto t = p.B->native_type();
+            return t == TensorType::FP32 || t == TensorType::FP16 || t == TensorType::BF16;
+        }
+        /** @brief Admit one non-overlapping original FP32 view. */
+        void add(Qwen4ExpFloatBinding b, int elements, const char *name, bool output)
+        {
+            require(elements > 0 && static_cast<std::size_t>(extent().rows) <=
+                std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(elements),
+                "DeepSeek-V4 ingress arena row extent overflows");
+            addExtent(b, static_cast<std::size_t>(extent().rows) * static_cast<std::size_t>(elements), name, output);
+        }
+        /** @brief Admit one exact physical FP32 range; carried roots are read before they are replaced. */
+        void addExtent(Qwen4ExpFloatBinding b, std::size_t count, const char *name, bool output, bool oldCarry = false)
+        {
+            require(b.tensor && b.tensor->native_type() == TensorType::FP32 &&
+                    b.byteOffset <= b.tensor->size_bytes() && count <=
+                        (b.tensor->size_bytes() - b.byteOffset) / sizeof(float), "DeepSeek-V4 ingress arena view is out of bounds");
+            View v{b, count, name, output, {}, oldCarry};
+            for (const auto &prior : views_)
+                require(prior.binding.buffer != b.buffer && (prior.binding.tensor != b.tensor ||
+                        prior.extent() <= b.byteOffset || v.extent() <= prior.binding.byteOffset),
+                        "DeepSeek-V4 ingress views must not overwrite live independent operands");
+            views_.push_back(v);
+        }
+        /** @brief Admit the two original FP32 carry roots and exactly one typed packed destination view. */
+        void admitCompactState(const Primitive::CompressorPool &p, const char *kvRole, const char *scoreRole)
+        {
+            const auto &g = p.geometry;
+            const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&p.positions.value);
+            require(prefill() && pos && pos->owner == device() && pos->data == positions() &&
+                pos->capacity == static_cast<std::size_t>(extent().rows) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
+                (g.ratio == 4 || g.ratio == 128) && g.poolRows > 0 && g.entryBytes() > 0 && g.entryBytes() % 4 == 0,
+                "DeepSeek-V4 ingress cannot bind a foreign compact prefill publisher");
+            const auto carry = static_cast<std::size_t>(g.stateRows()) * g.projectionWidth();
+            addExtent(p.stateKV, carry, kvRole, true, true);
+            addExtent(p.stateScore, carry, scoreRole, true, true);
+            const auto bytes = static_cast<std::size_t>(g.poolRows) * g.entryBytes();
+            const PoolView pool{p.pool, bytes, {}};
+            require(p.pool.tensor && p.pool.tensor->native_type() == TensorType::INT32 &&
+                p.pool.byteOffset <= p.pool.tensor->size_bytes() && bytes <= p.pool.tensor->size_bytes() - p.pool.byteOffset,
+                "DeepSeek-V4 ingress compressed pool lies outside its original compact bank");
+            for (const auto &prior : pools_)
+                require(prior.binding.buffer != p.pool.buffer && (prior.binding.tensor != p.pool.tensor ||
+                    prior.extent() <= p.pool.byteOffset || pool.extent() <= prior.binding.byteOffset),
+                    "DeepSeek-V4 ingress state waves may not alias independent compressed streams");
+            pools_.push_back(pool);
+            addWeight(p.ape); addWeight(p.gain);
+        }
+        /** @return Native state arguments with exactly the original prepared FP32 and packed physical views. */
+        cuda::PrefillCompactStateBinding compactBinding(const Primitive::CompressorPool &p) const
+        {
+            auto *const kv = ptr(p.stateKV);
+            auto *const score = ptr(p.stateScore);
+            auto *const pool = reinterpret_cast<std::uint8_t *>(p.pool.tensor->gpu_data_ptr()) + p.pool.byteOffset;
+            return {{extent(), p.geometry, positions(), ptr(p.kv), ptr(p.score), weight(p.ape), kv, score,
+                weight(p.gain), p.eps, p.rope, pool}, kv, score};
+        }
+        /** @brief Connect only the original full tensor GEMM and its exact original physical dimensions. */
+        void match(const Projection &p, Qwen4ExpFloatBinding source, int k, Qwen4ExpFloatBinding output, int n)
+        {
+            require(originalProjection(p, extent().rows) && p.A == source.tensor && p.C == output.tensor && p.k == k && p.n == n &&
+                    p.a_buffer_id == source.buffer && p.c_buffer_id == output.buffer && p.device_id == device() &&
+                    !source.byteOffset && !output.byteOffset, "DeepSeek-V4 ingress cannot replace a non-original GEMM");
+            engines_.push_back({&p, nullptr});
+            if (!floating(p))
+            {
+                require(k % 32 == 0, "DeepSeek-V4 original native row requires complete K32 packets");
+                pack_width_ = std::max(pack_width_, static_cast<std::size_t>(k));
+            }
+        }
+        /** @brief Preflight an independent original projection with no post-transform. */
+        void bindOutput(const Projection &p, Qwen4ExpFloatBinding input, int k, const char *name)
+        {
+            auto *out = dynamic_cast<TensorBase *>(p.C);
+            require(out && p.c_buffer_id, "DeepSeek-V4 ingress projection output must own an original arena tensor");
+            Qwen4ExpFloatBinding b(*out, *p.c_buffer_id);
+            match(p, input, k, b, p.n);
+            add(b, p.n, name, true);
+        }
+        /** @brief Preflight the in-place post-transform using the original position and gain. */
+        void bindHead(const Projection &p, Qwen4ExpFloatBinding input, int k, const Head &h, const char *name)
+        {
+            require(h.heads > 0 && h.headDim > 0 && static_cast<std::int64_t>(h.heads) * h.headDim == p.n,
+                "DeepSeek-V4 ingress head transform does not cover its original projection");
+            match(p, input, k, h.data, p.n);
+            add(h.data, p.n, name, true);
+            if (h.positions)
+            {
+                const auto *view = std::get_if<Qwen4ExpNativeIntInput>(&h.positions->value);
+                require(view && view->owner == device() && view->data == positions() &&
+                    view->capacity == static_cast<std::size_t>(extent().rows),
+                    "DeepSeek-V4 ingress shift or RoPE uses a foreign original position bank");
+            }
+            if (h.gain) addWeight(*h.gain);
+        }
+        /** @brief Retain an immutable original HC/RMS gain, without interpreting a prepared GEMM weight as FP32. */
+        void addWeight(Qwen4ExpImmutableWeightBinding w)
+        {
+            require(w.tensor && w.tensor->native_type() == TensorType::FP32, "DeepSeek-V4 ingress gain must be original FP32");
+            if (std::none_of(weights_.begin(), weights_.end(), [&](const Weight &v) { return v.source == w.tensor; }))
+                weights_.push_back({w.tensor, {}});
+        }
+        /** @return Original mutable pointer, whose lease has already been secured. */
+        static float *ptr(Qwen4ExpFloatBinding x)
+        {
+            return reinterpret_cast<float *>(static_cast<std::byte *>(x.tensor->gpu_data_ptr()) + x.byteOffset);
+        }
+        /** @return Original immutable FP32 gain, already materialized and leased. */
+        static const float *weight(Qwen4ExpImmutableWeightBinding x)
+        { return static_cast<const float *>(x.tensor->gpu_data_ptr()); }
+        /** @return The exact original complete backend projection description. */
+        cuda::DecodeProjectionOutput project(const Projection &p) const
+        {
+            const auto it = std::find_if(engines_.begin(), engines_.end(), [&](const Engine &e) { return e.original == &p; });
+            require(it != engines_.end() && it->engine, "DeepSeek-V4 ingress prepared projection was not sealed");
+            auto *out = static_cast<float *>(dynamic_cast<TensorBase &>(*p.C).gpu_data_ptr());
+            if (floating(p))
+            {
+                ContiguousFloatingPointWeightDescriptor d;
+                require(it->engine->exportContiguousFloatingPointWeights(d) && d.valid() && d.type == p.B->native_type(),
+                    "DeepSeek-V4 ingress needs the original prepared floating matrix");
+                using E = ::llaminar2::cuda::FloatingDecodeProjection::Encoding;
+                return {::llaminar2::cuda::FloatingDecodeProjection{d.type == TensorType::FP32 ? E::FP32 :
+                    d.type == TensorType::FP16 ? E::FP16 : E::BF16, d.data, d.n, d.k}, out, p.n};
+            }
+            DeviceNativeQuantisedMatrixDesc d;
+            require(it->engine->inspectPreparedNativeQuantisedMatrixDesc(d) && d.valid(),
+                "DeepSeek-V4 ingress lost its original native-density weight view");
+            return {::llaminar2::cuda::NativeDecodeProjection{d}, out, p.n};
+        }
+        /** @return Both original prepared inputs for a separately ordered compact-state writer. */
+        cuda::DecodeCompressorInputs compressor(const Compressor &p) const { return {project(p.kv), project(p.score)}; }
+        /** @return Original device head transform, after the exact projection output is complete. */
+        HeadNormRopeArgs finish(const Head &h) const
+        {
+            return {extent(), h.heads, h.headDim, h.normalize, h.eps, h.gain ? weight(*h.gain) : nullptr,
+                h.rope, h.inverse, h.quant, h.positions ? positions() : nullptr, ptr(h.data)};
+        }
+        /** @brief Authenticate retained address and workspace identity without queries or transfers. */
+        void verify(void *stream) const
+        {
+            require(program_ && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
+                "DeepSeek-V4 ingress capture identity changed");
+            const auto &transfer = TransferEngine::instance();
+            for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
+            for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
+            for (const auto &w : weights_) transfer.requireCapturedDeviceStorage(*w.lease, *w.source, device(), w.source->size_bytes());
+            for (const auto &e : engines_)
+                require(e.engine && e.original->prepared_store->gemmKernel(*e.original->prepared_ref) == e.engine,
+                    "DeepSeek-V4 ingress prepared source changed after graph admission");
+            if (pack_width_)
+                require(codes_ && scales_ && workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A) == codes_->data() &&
+                    workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE) == scales_->data(),
+                    "DeepSeek-V4 ingress K32 workspace changed after graph admission");
+        }
+
+        const AttentionIngressRows rows_;
+        const Declaration decl_;
+        std::vector<View> views_;
+        std::vector<PoolView> pools_;
+        std::vector<Weight> weights_;
+        std::vector<Engine> engines_;
+        std::size_t pack_width_ = 0u;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> codes_, scales_;
+        std::optional<std::variant<cuda::DecodeIngressProgram, cuda::PrefillIngressProgram>> program_;
+        void *stream_ = nullptr;
+        std::uint64_t workspace_id_ = 0u;
+    };
+}
+
+void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region)
+{
+    const auto *p = std::get_if<ExactPrefillIngressRows>(&rows);
+    const auto device = p ? p->device : std::get<ExactDecodeRow>(rows).device();
+    const auto capacity = p ? p->rows.physicalRows() : 1;
+    const auto *count = p ? p->rows.countOwner() : nullptr;
+    GraphComposer compose(graph);
+    std::vector<GraphNodeRef> members;
+    const auto node = [&](const GraphNodeRef &ref) -> const ComputeNode & {
+        compose.requireMember(ref, "DeepSeek-V4 decode ingress role");
+        const auto *n = graph.getNode(ref.name());
+        require(n && n->device == device, "DeepSeek-V4 ingress contains a foreign stage");
+        members.push_back(ref);
+        return *n;
+    };
+    const auto gemm = [&](const GraphNodeRef &ref) -> Projection {
+        const auto *stage = dynamic_cast<const GEMMStage *>(node(ref).stage.get());
+        require(stage, "DeepSeek-V4 ingress projection role must reference an original GEMM");
+        return stage->getParams();
+    };
+    const auto primitive = [&](const GraphNodeRef &ref) -> const Primitive::Operation & {
+        const auto *stage = dynamic_cast<const Primitive *>(node(ref).stage.get());
+        require(stage && stage->getParams().rows.capacity == capacity,
+            "DeepSeek-V4 ingress has a foreign primitive row envelope");
+        const auto &stageRows = stage->getParams().rows.liveRows;
+        const auto *owner = stageRows ? std::get_if<Qwen4ExpNativeIntInput>(&stageRows->value) : nullptr;
+        require(count ? owner && owner->owner == device && owner->data == count && owner->capacity == 1 : !stageRows,
+            "DeepSeek-V4 ingress primitive did not borrow its original row authority");
+        return stage->getParams().operation;
+    };
+    const auto &read = std::get<Primitive::HCRead>(primitive(region.normalized));
+    const auto &incoming = graph.getNode(region.normalized.name())->dependencies;
+    require(incoming.size() == 1u, "DeepSeek-V4 HC read must have its original mix producer");
+    Declaration decl{gemm(compose.ref(incoming.front())), read, gemm(region.queryA), gemm(region.queryB), gemm(region.rawKV),
+        std::get<Head>(primitive(region.queryBottleneck)), std::get<Head>(primitive(region.queryFinish)),
+        std::get<Head>(primitive(region.rawFinish)), std::nullopt, std::nullopt};
+    const auto compact = [&](const DecodeCompressorRegion &refs) {
+        Compressor out{gemm(refs.kv), gemm(refs.score)};
+        if (!refs.publication) return out;
+        const auto &roles = *refs.publication;
+        const auto *const pool = std::get_if<Primitive::CompressorPool>(&primitive(roles.pool));
+        const auto *const carry = std::get_if<Primitive::CompressorStore>(&primitive(roles.carry));
+        require(p && pool && carry && pool->carry == Primitive::CompressorCarry::SeparatePublication &&
+            graph.hasDependency(roles.pool.name(), refs.kv.name()) && graph.hasDependency(roles.pool.name(), refs.score.name()) &&
+            graph.hasDependency(roles.carry.name(), roles.pool.name()),
+            "DeepSeek-V4 ingress compact state needs its two original projections and a pool-before-carry edge");
+        const auto sameView = [](Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y) {
+            return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset;
+        };
+        const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&carry->positions.value);
+        const auto &a = pool->geometry, &b = carry->geometry;
+        require(a.ratio == b.ratio && a.headDim == b.headDim && a.stream == b.stream && a.ropeDim == b.ropeDim &&
+            a.poolRows == b.poolRows && pos && pos->owner == device && pos->data == p->positions &&
+            pos->capacity == static_cast<std::size_t>(capacity) && pool->ape.tensor == carry->ape.tensor &&
+            pool->kv.tensor == out.kv.C && pool->score.tensor == out.score.C && !pool->kv.byteOffset && !pool->score.byteOffset &&
+            sameView(pool->kv, carry->kv) && sameView(pool->score, carry->score) &&
+            sameView(pool->stateKV, carry->stateKV) && sameView(pool->stateScore, carry->stateScore),
+            "DeepSeek-V4 ingress compact state has incompatible original pool/carry views");
+        out.state = *pool;
+        return out;
+    };
+    if (const auto &c = region.compressor) decl.compressor = compact(*c);
+    if (const auto &i = region.indexer)
+        decl.indexer = Indexer{compact(i->compressor), gemm(i->weights), gemm(i->query),
+            std::get<Head>(primitive(i->queryFinish))};
+    (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+        .members = std::move(members), .terminal = region.queryFinish,
+        .replacement = std::make_unique<RetainedAttentionIngress>(device, std::move(rows), std::move(decl))});
+}
+} // namespace llaminar2::deepseek4
+#endif

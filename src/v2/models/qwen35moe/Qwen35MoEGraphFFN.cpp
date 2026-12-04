@@ -484,8 +484,10 @@ namespace llaminar2
                 throw std::logic_error("Qwen35 MoE singleton native lowering differs from its complete admitted stage ownership");
             return true;
         }();
+        const bool resident_local_whole_experts = !use_expert_overlay && !mtp_sidecar_context &&
+            declaresResidentLocalWholeExperts(device);
         const bool resolved_fully_replicated_local_rows =
-            single_participant_overlay_local ||
+            resident_local_whole_experts || single_participant_overlay_local ||
             (resolved_local_tp_replicated_fast_candidate &&
              !phase_split_local_tp_apportioned_gpu_prefill) ||
             (!use_expert_overlay &&
@@ -881,7 +883,7 @@ namespace llaminar2
          */
         const bool bind_overlay_epoch = use_expert_overlay;
         if (total_tokens == 1 &&
-            (mapped_intermediate_shards ||
+            (resident_local_whole_experts || mapped_intermediate_shards ||
              (rocm_env.moe_grouped_decode && rocm_env.moe_device_routed_decode && runtime_table_eligible)))
         {
             moe_runtime_table = moeRuntimeTableForDevice(
@@ -3080,7 +3082,7 @@ namespace llaminar2
                         ? MoEDecodeDescriptorSource::RuntimePlacementTable
                         : MoEDecodeDescriptorSource::StaticDescriptorTable;
                 expert_params.runtime_decode_has_explicit_owner_metadata =
-                    single_participant_overlay_local ||
+                    resident_local_whole_experts || single_participant_overlay_local ||
                     masked_local_tp_overlay_decode_runtime_table ||
                     captured_distributed_overlay_runtime_table ||
                     full_local_tp_replicated_overlay_decode_runtime_table ||
@@ -4701,7 +4703,7 @@ namespace llaminar2
                 const bool standard_gpu_runtime_table_requested =
                     device.is_gpu() &&
                     moe_runtime_table &&
-                    (serial_decode_runtime_table_requested ||
+                    (resident_local_whole_experts || serial_decode_runtime_table_requested ||
                      grouped_main_verifier_layer);
                 if (standard_gpu_runtime_table_requested)
                 {

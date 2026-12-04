@@ -179,8 +179,19 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             add(a.kv, rows, w, Access::Input, "kv");
             add(a.score, rows, w, Access::Input, "score");
             addFP32Weight(a.ape, sz(g.ratio) * w, "ape");
-            add(a.stateKV, sz(g.stateRows()), w, Access::Input, "state_kv");
-            add(a.stateScore, sz(g.stateRows()), w, Access::Input, "state_score");
+            const bool commit = a.carry == CompressorCarry::CommitOriginalDecodeRow;
+            const auto carry_alias = commit ? AliasPolicy::ExactOutputAliasAllowed : AliasPolicy::Disjoint;
+            if (commit)
+                require(device().is_cuda() && rows == 1u && !params_.rows.liveRows,
+                        "fused carry replacement requires the original fixed CUDA decode row");
+            add(a.stateKV, sz(g.stateRows()), w, Access::Input, "state_kv", carry_alias);
+            add(a.stateScore, sz(g.stateRows()), w, Access::Input, "state_score", carry_alias);
+            if (commit)
+            {
+                // The exact same carry roots are read before any slot is overwritten.
+                add(a.stateKV, sz(g.stateRows()), w, Access::Output, "committed_state_kv");
+                add(a.stateScore, sz(g.stateRows()), w, Access::Output, "committed_state_score");
+            }
             addFP32Weight(a.gain, sz(g.headDim), "gain");
             add(a.pool, sz(g.poolRows), sz(g.entryBytes() / 4), Access::Output, "pool");
         },
@@ -350,9 +361,12 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                        out(a.stateKV), out(a.stateScore)}, stream);
         },
         [&](const CompressorPool &a) {
-            kernels_->compressorPool({rows, a.geometry, intInput(a.positions), f(a.kv), f(a.score), w32(a.ape),
-                                      f(a.stateKV), f(a.stateScore), w32(a.gain), a.eps, a.rope,
-                                      bytesOut(a.pool)}, stream);
+            const deepseek4::CompressorPoolArgs pool{rows, a.geometry, intInput(a.positions), f(a.kv),
+                f(a.score), w32(a.ape), f(a.stateKV), f(a.stateScore), w32(a.gain), a.eps, a.rope, bytesOut(a.pool)};
+            if (a.carry == CompressorCarry::CommitOriginalDecodeRow)
+                kernels_->compressorCommitSingleRow(pool, out(a.stateKV), out(a.stateScore), stream);
+            else
+                kernels_->compressorPool(pool, stream);
         },
         [&](const RawStore &a) {
             kernels_->rawStore({rows, a.format, a.window, intInput(a.positions), f(a.kv), bytesOut(a.ring)}, stream);

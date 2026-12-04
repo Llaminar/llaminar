@@ -88,6 +88,8 @@ public:
         Qwen4ExpImmutableWeightBinding ape;         ///< [ratio, projectionWidth] FP32.
         Qwen4ExpFloatBinding stateKV, stateScore;   ///< Persistent [stateRows, projectionWidth].
     };
+    /** @brief Which stage is responsible for replacing the original FP32 carry. */
+    enum class CompressorCarry : std::uint8_t { SeparatePublication, CommitOriginalDecodeRow };
     /** @brief Pool completed blocks (chunk scratch + carried state) into the packed pool. */
     struct CompressorPool
     {
@@ -100,6 +102,7 @@ public:
         float eps;
         deepseek4::RopePolicy rope;
         Qwen4ExpIntBinding pool;                    ///< Persistent packed [poolRows, entryWords] INT32 words.
+        CompressorCarry carry = CompressorCarry::SeparatePublication; ///< Exact original row ownership.
     };
     /** @brief Pack the chunk's last @c window kv rows into the persistent window ring. */
     struct RawStore

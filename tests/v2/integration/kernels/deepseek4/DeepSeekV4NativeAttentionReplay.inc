@@ -1,0 +1,179 @@
+/**
+ * @file DeepSeekV4NativeAttentionReplay.inc
+ * @brief Replay original attention, shortlist and raw archives with exact live native work roles.
+ *
+ * Each frame starts with the same QAT and compact state bytes for the literal
+ * standalone and device-counted programs. Includes zero work, all-fit CSA,
+ * competitive CSA with several scratch passes, partial head tiles, and a
+ * shrinking suffix after an overwriting long raw-ring publication. Fixed
+ * decode additionally checks exact live partials and poison in every
+ * unsubmitted partition, preserving the original partition arithmetic.
+ */
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
+
+/** @test W, HCA and CSA native attention chains preserve the original outputs and compact bank bytes. */
+TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    // This isolated replay has no inference runner. Admit physical facts at
+    // its startup boundary before the cooperative CSA resource check.
+    llaminar2::initializeCUDAHardwareMetadata();
+    constexpr int heads = 17, width = 128, idxHeads = 3, idxWidth = 128, window = 8, capacity = 19;
+    constexpr int scoreRows = 4, poolRows = 1088, topK = 64;
+    constexpr int groups = 1 + (heads - 1) / kDeepSeekV4SparseAttentionHeadTile;
+    const PackedKVEntryFormat kvFormat{width, 64};
+    const PackedIndexerKeyFormat idxFormat{idxWidth};
+    const auto rope = RopePolicy::make(64, 10000.f, 0, 1.f, 32.f, 1.f);
+    const auto seedPool = [&](int rows, unsigned seed) {
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(rows) * kvFormat.entryBytes() + 32, 0xD5u);
+        auto x = randomVector(static_cast<std::size_t>(rows) * width, seed, 0.25f);
+        for (int r = 0; r < rows; ++r)
+            qat::packKVEntry(kvFormat, x.data() + r * width, data.data() + 16 + r * kvFormat.entryBytes());
+        return data;
+    };
+    const auto ringSeed = seedPool(window, 901), poolSeed = seedPool(poolRows, 902);
+    auto keys = randomVector(poolRows * idxWidth, 903, 0.5f);
+    std::vector<std::uint8_t> idxSeed(poolRows * idxFormat.entryBytes());
+    for (int r = 0; r < poolRows; ++r)
+        qat::packIndexerKey(idxFormat, keys.data() + r * idxWidth, idxSeed.data() + r * idxFormat.entryBytes());
+    auto indexQuery = randomVector(capacity * idxHeads * idxWidth, 904, 0.125f);
+    for (int r = 0; r < capacity * idxHeads; ++r)
+        qat::apply(ActivationQuant::HadamardFP4, indexQuery.data() + r * idxWidth, idxWidth, 64);
+    auto kv = randomVector(capacity * width, 905, 0.25f);
+    for (int r = 0; r < capacity; ++r)
+        qat::apply(ActivationQuant::FP8NopeBF16Rope, kv.data() + r * width, width, 64);
+
+    // The original attention epilogue stores float2 pairs. Keep the guard
+    // inside the allocation without shifting the original vector alignment.
+    constexpr int outGuard = 2;
+    DeviceBuffer<float> dQ(capacity * heads * width), dKV(kv.size()), dSinks(heads),
+        dOut(dQ.count + 2 * outGuard), dIdxQ(indexQuery.size()), dWeights(capacity * idxHeads), dScores(scoreRows * poolRows + 2),
+        dPartial(deepSeekV4SparseAttentionPartialElements(heads, width) + 2);
+    DeviceBuffer<std::uint8_t> dPool(poolSeed.size()), dRaw(ringSeed.size()), dIdx(idxSeed.size());
+    DeviceBuffer<std::int32_t> dSelected(capacity * topK + 2), dPositions(capacity), dLive(3);
+    upload(dQ, randomVector(dQ.count, 906, 0.3f)); upload(dKV, kv);
+    upload(dSinks, randomVector(dSinks.count, 907, 0.1f)); upload(dIdxQ, indexQuery);
+    upload(dWeights, randomVector(dWeights.count, 908, 0.2f));
+    upload(dPool, poolSeed); upload(dIdx, idxSeed);
+    constexpr float poison = -797.f;
+    constexpr std::int32_t guard = 117527;
+    for (const bool decode : {false, true})
+    for (const int ratio : {0, 128, 4})
+    {
+        SCOPED_TRACE(decode);
+        SCOPED_TRACE(ratio);
+        const auto count = decode ? llaminar2::DeviceRowRange::fullyActive(1)
+            : llaminar2::DeviceRowRange::deviceCounted(capacity, dLive.data + 1);
+        const RowExtent e{count.physicalRows(), count.countOwner()};
+        const auto access = ratio == 4 ? CompressedAccess::Selected : ratio ? CompressedAccess::All : CompressedAccess::None;
+        backend::NativeAttentionBinding binding{count,
+            {e, heads, kvFormat, window, ratio, topK, access, 1.f / std::sqrt(static_cast<float>(width)), rope,
+                dPositions.data, dQ.data, dKV.data, dRaw.data + 16, ratio ? dPool.data + 16 : nullptr,
+                ratio == 4 ? dSelected.data + 1 : nullptr, dSinks.data, dOut.data + outGuard,
+                decode ? dPartial.data + 1 : nullptr, decode ? kDeepSeekV4SparseAttentionChunks : 1},
+            {e, kvFormat, window, dPositions.data, dKV.data, dRaw.data + 16},
+            std::nullopt, decode ? backend::NativeAttentionPhase::FixedDecodePosition : backend::NativeAttentionPhase::CountedPrefill};
+        if (ratio == 4)
+            binding.indexer = IndexerTopKArgs{e, idxHeads, idxFormat, ratio, topK, poolRows, scoreRows,
+                dPositions.data, dIdxQ.data, dWeights.data, 1.f / 64.f, dIdx.data, dScores.data + 1, dSelected.data + 1};
+        auto foreign = binding;
+        ++foreign.raw.ring;
+        EXPECT_THROW(backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
+        foreign = binding;
+        ++foreign.attention.output;
+        EXPECT_THROW(backend::NativeAttentionProgram::prepare(device, foreign, 7u), std::invalid_argument);
+        const auto reserve = binding.indexer
+            ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
+            : llaminar2::NativeCoResidencyReservation::none();
+        auto program = backend::NativeAttentionProgram::prepare(device, binding, 7u, reserve);
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        program.record(stream_, 7u);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_TRUE(graph.instantiate());
+        EXPECT_EQ(graph.computeNodeCount(), (decode ? 4u : 3u) + (ratio == 4 ? 1u : 0u));
+        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), (decode ? 1u : 2u) + (ratio == 4 ? 1u : 0u));
+        for (const auto [recordedRows, start] : {std::pair{19, 0}, {7, 2037}, {0, 8}, {1, 23}, {19, 4087},
+                                                {3, 125}, {0, 0}, {19, 0}})
+        {
+            const int rows = decode ? 1 : recordedRows;
+            SCOPED_TRACE(rows);
+            SCOPED_TRACE(start);
+            auto pos = std::vector<std::int32_t>(capacity, -1);
+            for (int r = 0; r < rows; ++r) pos[r] = start + r;
+            upload(dPositions, pos);
+            const auto reset = [&] {
+                upload(dOut, std::vector<float>(dOut.count, poison));
+                upload(dScores, std::vector<float>(dScores.count, poison));
+                upload(dPartial, std::vector<float>(dPartial.count, poison));
+                upload(dSelected, std::vector<std::int32_t>(dSelected.count, guard));
+                upload(dRaw, ringSeed);
+            };
+            reset();
+            if (rows)
+            {
+                if (auto i = binding.indexer)
+                {
+                    i->extent = {rows, nullptr};
+                    gpu_->indexerTopK(*i, stream_);
+                }
+                auto a = binding.attention; auto raw = binding.raw;
+                a.extent = raw.extent = {rows, nullptr};
+                gpu_->sparseAttention(a, stream_); gpu_->rawStore(raw, stream_);
+                ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess) << "standalone attention oracle";
+            }
+            const auto out = download(dOut);
+            const auto raw = download(dRaw);
+            const auto selected = download(dSelected);
+            const auto fullPartials = download(dPartial);
+            reset();
+            upload(dLive, std::vector<std::int32_t>{guard, rows, guard});
+            ASSERT_TRUE(graph.launch());
+            ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess) << "retained native attention replay";
+            const auto actual = download(dOut);
+            for (int i = 0; i < outGuard; ++i)
+            {
+                EXPECT_EQ(actual[i], poison);
+                EXPECT_EQ(actual[actual.size() - 1 - i], poison);
+            }
+            EXPECT_EQ(std::memcmp(out.data(), actual.data(), out.size() * sizeof(float)), 0);
+            EXPECT_EQ(download(dRaw), raw);
+            EXPECT_EQ(download(dSelected), selected);
+            EXPECT_EQ(download(dPositions), pos);
+            EXPECT_EQ(download(dLive), (std::vector<std::int32_t>{guard, rows, guard}));
+            const auto scores = download(dScores);
+            EXPECT_EQ(scores.front(), poison); EXPECT_EQ(scores.back(), poison);
+            if (decode)
+            {
+                const int rawKeys = std::min(start + 1, window);
+                const int visible = ratio ? (start + 1) / ratio : 0;
+                const int nominal = rawKeys + (ratio == 4 ? topK : visible);
+                const int live = rawKeys + (ratio == 4 ? std::min(topK, visible) : visible);
+                constexpr int tile = 16, partitionCount = kDeepSeekV4SparseAttentionChunks;
+                const int fullTiles = 1 + (nominal - 1) / tile;
+                const int partitionTiles = 1 + (fullTiles - 1) / partitionCount;
+                const int issued = 1 + (live - 1) / tile / partitionTiles;
+                constexpr int words = (2 + width) * kDeepSeekV4SparseAttentionHeadTile;
+                const auto partials = download(dPartial);
+                EXPECT_EQ(partials.front(), poison);
+                EXPECT_EQ(partials.back(), poison);
+                for (int group = 0; group < groups; ++group)
+                {
+                    const auto begin = 1 + group * partitionCount * words;
+                    // Each consumed partition is byte-identical to the literal
+                    // split arithmetic. Skipped suffix memory is not touched.
+                    EXPECT_EQ(std::memcmp(partials.data() + begin, fullPartials.data() + begin,
+                        issued * words * sizeof(float)), 0);
+                    EXPECT_TRUE(std::all_of(partials.begin() + begin + issued * words,
+                        partials.begin() + begin + partitionCount * words, [](float v) { return v == poison; }));
+                }
+            }
+            if (ratio != 4 || !rows || (start + rows) / ratio <= topK)
+                EXPECT_TRUE(std::all_of(scores.begin(), scores.end(), [](float v) { return v == poison; }));
+        }
+    }
+}

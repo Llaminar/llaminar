@@ -1,0 +1,72 @@
+/**
+ * @file CUDADeepSeekV4DecodeOutput.h
+ * @brief CUDA resident decode subprogram from the original attention output to the HC trunk.
+ *
+ * This boundary owns the output projection arithmetic, not KV publication,
+ * routing, expert transport or stream ownership. Prepared weights, mutable
+ * activations and the packed projection scratch are borrowed from the graph
+ * and its admitted workspace. One cooperative invocation executes the two
+ * dependent projections and ordered HC write in one native grid.
+ */
+#pragma once
+
+#include "kernels/cuda/gemm/CUDAOriginalDecodeProjection.h"
+#include "kernels/common/NativeCooperativeKernel.h"
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <variant>
+
+namespace llaminar2::deepseek4::cuda
+{
+    using ::llaminar2::cuda::DecodeProjectionWeights;
+    using ::llaminar2::cuda::FloatingDecodeProjection;
+    using ::llaminar2::cuda::NativeDecodeProjection;
+
+    /** @brief Complete original operand roots of the fixed one-row post-attention output component. */
+    struct DecodeOutputBinding
+    {
+        GroupedProjectionArgs lowRank; ///< Original grouped wo_a input and intermediate publication.
+        DecodeProjectionWeights outputWeights; ///< Immutable original wo_b prepared weight view.
+        float *projection; ///< Fully reduced original FP32 wo_b value, retained for observers.
+        HCWriteArgs trunk;  ///< Exact original post/comb/trunk and destination bindings.
+        std::span<std::int8_t> codes; ///< Original dense code workspace, empty for floating weights.
+        std::span<float> scales; ///< Original dense FP32 scale workspace, empty for floating weights.
+    };
+
+    /** @brief Compiled resident program and its sealed native resource admission. */
+    class DecodeOutputProgram final
+    {
+    public:
+        /**
+         * @brief Resolve original native partition order and certify exact CUDA resident geometry.
+         * @param device Participant owning the existing workspace and prepared weights.
+         * @param binding Original complete wholly device-resident one-row operands.
+         * @param workspaceGeneration Original owner generation, retained across capture and replay.
+         * @param reserve Processor reservation for independently runnable explicit services.
+         * @return Immutable ready-to-record native program. Invalid/unowned arithmetic fails admission.
+         */
+        [[nodiscard]] static DecodeOutputProgram prepare(DeviceId device, DecodeOutputBinding binding,
+            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve);
+
+        /** @brief Submit the single resident CUDA grid on the exact current capture stream. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+
+        /** @return Number of issued CTAs, capped by both useful work and exact loaded residency. */
+        [[nodiscard]] unsigned blocks() const noexcept { return blocks_; }
+        /** @return Identity of the complete compiled grid, including its resolved original fold. */
+        [[nodiscard]] std::uint64_t captureIdentity() const noexcept;
+
+    private:
+        /** @brief Only successfully resolved and admitted native launch bindings enter this representation. */
+        DecodeOutputProgram(DecodeOutputBinding binding, NativeCooperativeKernelAdmission native,
+            unsigned blocks, unsigned partitions, unsigned blocksPerPartition)
+            : binding_(binding), native_(native), blocks_(blocks), partitions_(partitions),
+              blocks_per_partition_(blocksPerPartition) {}
+        DecodeOutputBinding binding_;
+        NativeCooperativeKernelAdmission native_;
+        unsigned blocks_, partitions_, blocks_per_partition_;
+    };
+} // namespace llaminar2::deepseek4::cuda

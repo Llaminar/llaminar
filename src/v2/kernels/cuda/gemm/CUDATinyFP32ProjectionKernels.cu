@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "CUDATinyProjectionSharedKernel.cuh"
+#include "CUDAOriginalFloatingProjectionTile.cuh"
 
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "kernels/common/FloatingProjectionRows.h"
@@ -25,7 +26,8 @@
 
 namespace
 {
-    constexpr int TINY_FP32_BLOCK = 256;
+    namespace floating_tile = llaminar2::cuda::floating_projection;
+    constexpr int TINY_FP32_BLOCK = floating_tile::kOriginalBlockThreads;
     constexpr int TINY_FP32_MAX_BATCH = 8;
     constexpr int TINY_PROJECTION_WARP_SIZE = 32;
     constexpr int TINY_PROJECTION_WARPS = TINY_FP32_BLOCK / TINY_PROJECTION_WARP_SIZE;
@@ -124,14 +126,7 @@ namespace
     template <int WeightDtype>
     __device__ __forceinline__ float projection_weight(const float *weights, size_t index)
     {
-        if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_FP32)
-            return weights[index];
-        else if constexpr (WeightDtype == TINY_PROJECTION_WEIGHT_BF16)
-            return bf16_bits_to_float(reinterpret_cast<const uint16_t *>(weights)[index]);
-        else
-            // Native conversion is exact for every finite FP16 weight, including
-            // subnormals. It avoids a divergent software exponent-normalizing loop.
-            return __half2float(reinterpret_cast<const __half *>(weights)[index]);
+        return floating_tile::readWeight<static_cast<floating_tile::NativeWeight>(WeightDtype)>(weights, index);
     }
 
     /** @brief Widen an admitted activation; HalfActivation selects physical half storage.
@@ -175,29 +170,11 @@ namespace
         const float *a = d_A_array[batch], *b = d_B_array[batch];
         float *c = d_C_array[batch];
         if (!a || !b || !c) return;
-        float sum = 0.0f;
-        for (int k = threadIdx.x; k < K; k += TINY_FP32_BLOCK)
-            sum += projection_activation<HalfActivation>(a, static_cast<size_t>(m) * K + k) *
-                   projection_weight<WeightDtype>(b, static_cast<size_t>(n) * K + k);
         __shared__ float parts[TINY_FP32_BLOCK];
-        parts[threadIdx.x] = sum;
-        __syncthreads();
-        if (threadIdx.x < 32)
-        {
-            // The first warp evaluates the same cross-warp tree from the
-            // published partials. Only that publication needs a block barrier;
-            // the final five levels are warp-local and keep their old order.
-            const int lane = threadIdx.x;
-            const float low = (parts[lane] + parts[lane + 128]) +
-                              (parts[lane + 64] + parts[lane + 192]);
-            const float high = (parts[lane + 32] + parts[lane + 160]) +
-                               (parts[lane + 96] + parts[lane + 224]);
-            float result = low + high;
-            #pragma unroll
-            for (int stride = 16; stride > 0; stride >>= 1)
-                result += __shfl_down_sync(0xffffffffu, result, stride);
-            if (lane == 0) c[static_cast<size_t>(m) * N + n] = result;
-        }
+        const float result = floating_tile::originalBlockDot(K,
+            [&](int k) { return projection_activation<HalfActivation>(a, static_cast<size_t>(m) * K + k); },
+            [&](int k) { return projection_weight<WeightDtype>(b, static_cast<size_t>(n) * K + k); }, parts);
+        if (threadIdx.x == 0) c[static_cast<size_t>(m) * N + n] = result;
     }
 
     /**

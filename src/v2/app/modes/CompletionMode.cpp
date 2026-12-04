@@ -45,7 +45,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             return 1;
         }
@@ -75,7 +75,7 @@ namespace llaminar2
                              << " entering MPI worker loop for completion inference");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             return 0;
         }
 
@@ -90,7 +90,7 @@ namespace llaminar2
             {
                 runner->shutdownMPIWorkers();
             }
-            runner->shutdown();
+            ctx.shutdownInference();
             return exit_code;
         };
 

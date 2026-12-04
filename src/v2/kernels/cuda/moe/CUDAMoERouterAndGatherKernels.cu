@@ -3,6 +3,9 @@
  * @brief CUDA MoE router gate logits (FP32/FP16/BF16/Q8), softmax/top-k, token gather/scatter, shared expert gate, and SwiGLU kernels.
  */
 #include "CUDAMoEDecodeRouterBody.cuh"
+#include "CUDAScoredRouterRow.cuh"
+#include "CUDAOriginalRouterTopK.cuh"
+#include "CUDAOriginalBF16RouterLogits.cuh"
 #include <mma.h>
 
 namespace
@@ -105,28 +108,9 @@ namespace
         const float *h = hidden + static_cast<size_t>(token) * d_model;
         const __nv_bfloat16 *g = gate_weights + static_cast<size_t>(expert) * d_model;
 
-        float sum = 0.0f;
-        for (int j = threadIdx.x; j < d_model; j += blockDim.x)
-            sum += h[j] * __bfloat162float(g[j]);
-
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum += __shfl_down_sync(0xffffffffu, sum, offset);
-
-        const int lane = threadIdx.x & 31;
-        const int warp = threadIdx.x >> 5;
-        const int num_warps = blockDim.x >> 5;
-        __shared__ float warp_sums[32];
-        if (lane == 0)
-            warp_sums[warp] = sum;
-        __syncthreads();
-        if (warp == 0)
-        {
-            float v = (lane < num_warps) ? warp_sums[lane] : 0.0f;
-            for (int offset = 16; offset > 0; offset >>= 1)
-                v += __shfl_down_sync(0xffffffffu, v, offset);
-            if (lane == 0)
-                logits[static_cast<size_t>(token) * num_experts + expert] = v;
-        }
+        __shared__ float warpSums[32];
+        llaminar2::cuda::moe::publishOriginalBF16RouterLogit(
+            h, g, logits + static_cast<std::size_t>(token) * num_experts + expert, d_model, warpSums);
     }
 
     /**
@@ -1178,115 +1162,29 @@ namespace
             return;
         }
 
-        __shared__ float values[kMaxExperts];
-        __shared__ float reductions[kThreads];
-        __shared__ int red_idx[kThreads];
-        __shared__ int selected[kMaxTopK];
-        __shared__ float selected_weights[kMaxTopK];
-
-        const size_t row_offset = static_cast<size_t>(token) * num_experts;
-        for (int expert = threadIdx.x; expert < num_experts; expert += blockDim.x)
-            values[expert] = logits[row_offset + expert];
-        __syncthreads();
-
-        /*
-         * Softmax is strictly monotonic, so select experts from the raw router
-         * logits. This prevents an all-expert probability reduction from
-         * changing a near-tie decision when M changes. The pair reduction has a
-         * fixed tree and a lower-expert-id tie break, matching decode routing.
-         */
-        moe_select_topk_probabilities_block(
-            values,
-            num_experts,
-            top_k,
-            selected,
-            selected_weights,
-            reductions,
-            red_idx);
-
-        /*
-         * Compute the full softmax with the same fixed 256-thread reduction
-         * tree used by `softmax_topk_decode_runtime_kernel`.  The previous
-         * correctness-first implementation accumulated all 256 exponentials
-         * on thread zero.  Although that made the addition order obvious, it
-         * left the remaining 255 threads idle during the most expensive part
-         * of every router row.
-         *
-         * The reduction below is independent of `seq_len`: one block always
-         * owns one row and `num_experts` alone determines which values each
-         * thread contributes.  Exact-M and padded graph launches therefore
-         * execute the same arithmetic tree for every active row.  Keeping this
-         * tree identical to decode is also important for grouped MTP verifier
-         * rows, whose published weights must be byte-identical to serial
-         * single-token routing.
-         */
-        const float max_value = selected_weights[0];
-        float local_sum = 0.0f;
-        for (int expert = threadIdx.x; expert < num_experts; expert += blockDim.x)
-        {
-            const float exponential =
-                expf(logits[row_offset + expert] - max_value);
-            values[expert] = exponential;
-            local_sum += exponential;
-        }
-        reductions[threadIdx.x] = local_sum;
-        __syncthreads();
-
-        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
-        {
-            if (threadIdx.x < stride)
-                reductions[threadIdx.x] += reductions[threadIdx.x + stride];
-            __syncthreads();
-        }
-
-        const float denominator = reductions[0];
-        for (int expert = threadIdx.x; expert < num_experts; expert += blockDim.x)
-        {
-            const float probability =
-                denominator > 0.0f ? values[expert] / denominator : 0.0f;
-            values[expert] = probability;
-            logits[row_offset + expert] = probability;
-        }
-        __syncthreads();
-
-        if (threadIdx.x == 0)
-        {
-            float selected_sum = 0.0f;
-            for (int k = 0; k < top_k; ++k)
-            {
-                selected_weights[k] = values[selected[k]];
-                selected_sum += selected_weights[k];
-            }
-
-            for (int k = 0; k < top_k; ++k)
-            {
-                const size_t out = static_cast<size_t>(token) * top_k + k;
-                const float probability =
-                    normalize_weights && selected_sum > 0.0f
-                        ? selected_weights[k] / selected_sum
-                        : selected_weights[k];
+        using llaminar2::cuda::moe::OriginalRouterTopKScratch;
+        using llaminar2::cuda::moe::publishOriginalRouterTopKRow;
+        __shared__ OriginalRouterTopKScratch<kMaxExperts, kMaxTopK, kThreads> scratch;
+        const auto first = static_cast<std::size_t>(token) * top_k;
+        publishOriginalRouterTopKRow<kMaxExperts, kMaxTopK, kThreads, false>(
+            logits + static_cast<std::size_t>(token) * num_experts, num_experts, top_k, normalize_weights,
+            scratch, [&](int k, int expert, float probability) {
+                const auto out = first + k;
                 if constexpr (Partitioned)
-                    selected_packet[out] = {static_cast<float>(selected[k]), probability};
+                    selected_packet[out] = {static_cast<float>(expert), probability};
                 else
                 {
-                    expert_indices[out] = static_cast<float>(selected[k]);
+                    expert_indices[out] = static_cast<float>(expert);
                     expert_weights[out] = probability;
                 }
                 if (deferred_selected_route_ledger)
                 {
-                    /*
-                     * The continuation GPU knows selection but not which
-                     * heterogeneous participant will execute the ticket.
-                     * Retain only global demand; participant-local evidence is
-                     * deliberately absent rather than guessed.
-                     */
-                    deferred_selected_route_ledger
-                        ->deferred_verifier_route_expert_ids[out] = selected[k];
-                    deferred_selected_route_ledger
-                        ->deferred_verifier_route_participant_ids[out] = -1;
+                    // The continuation publishes selected demand, not the
+                    // identity of the heterogeneous expert service owner.
+                    deferred_selected_route_ledger->deferred_verifier_route_expert_ids[out] = expert;
+                    deferred_selected_route_ledger->deferred_verifier_route_participant_ids[out] = -1;
                 }
-            }
-        }
+            });
     }
 
     /** @copydoc softmax_topk_decode_runtime_body */
@@ -2467,86 +2365,10 @@ __global__ void softmax_topk_decode_descriptors_kernel(
             if (row >= live)
                 return;
         }
-        __shared__ float scores[kMaxExperts];
-        __shared__ float keys[kMaxExperts];
-        __shared__ int chosen[kMaxTopK];
-        __shared__ float best_value[kThreads];
-        __shared__ int best_index[kThreads];
-        float *row_logits = logits + static_cast<size_t>(row) * num_experts;
-        // DeepSeek-V4 vision: image sentinels select by s + exp_probs_b_vl on every layer.
-        bool image_row = false;
-        if (image_bias && token_ids)
-        {
-            const int32_t token = token_ids[token_row];
-            image_row = token >= image_base && token < image_base + image_count;
-        }
-        const bool hashed = hash_table && !image_row;
-        const float *select_bias = image_row ? image_bias : bias;
-        for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
-        {
-            const float x = row_logits[e];
-            const float s = sqrtf(x > 20.0f ? x : log1pf(expf(x)));
-            scores[e] = s;
-            keys[e] = hashed ? 0.0f : s + select_bias[e];
-        }
-        __syncthreads();
-        if (hashed)
-        {
-            if (threadIdx.x == 0)
-            {
-                const int token = token_ids[token_row];
-                if (token < 0 || token >= hash_vocab)
-                    __trap();
-                for (int k = 0; k < top_k; ++k)
-                    chosen[k] = hash_table[static_cast<size_t>(token) * top_k + k];
-            }
-        }
-        else
-        {
-            for (int k = 0; k < top_k; ++k)
-            {
-                float value = -INFINITY;
-                int index = num_experts;
-                for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
-                    if (keys[e] > value || (keys[e] == value && e < index))
-                    {
-                        value = keys[e];
-                        index = e;
-                    }
-                best_value[threadIdx.x] = value;
-                best_index[threadIdx.x] = index;
-                __syncthreads();
-                for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
-                {
-                    if (threadIdx.x < stride)
-                    {
-                        const float other = best_value[threadIdx.x + stride];
-                        const int other_index = best_index[threadIdx.x + stride];
-                        if (other > best_value[threadIdx.x] ||
-                            (other == best_value[threadIdx.x] && other_index < best_index[threadIdx.x]))
-                        {
-                            best_value[threadIdx.x] = other;
-                            best_index[threadIdx.x] = other_index;
-                        }
-                    }
-                    __syncthreads();
-                }
-                if (threadIdx.x == 0)
-                {
-                    chosen[k] = best_index[0];
-                    keys[best_index[0]] = -INFINITY;
-                }
-                __syncthreads();
-            }
-        }
-        __syncthreads();
-        for (int e = threadIdx.x; e < num_experts; e += blockDim.x)
-        {
-            bool selected = false;
-            for (int k = 0; k < top_k; ++k)
-                selected |= chosen[k] == e;
-            row_logits[e] = selected ? logf(scores[e]) : -1.0e30f;
-        }
+        __shared__ llaminar2::cuda::moe::ScoredRouterRowScratch<kMaxExperts, kMaxTopK, kThreads> scratch;
+        llaminar2::cuda::moe::transformScoredRouterRow(logits + static_cast<size_t>(row) * num_experts,
+            token_row, {num_experts, top_k, bias, hash_table, hash_vocab, token_ids, image_bias,
+                image_base, image_count}, scratch);
     }
 
     /** @brief Multiply published prefill route weights by the route scale. */

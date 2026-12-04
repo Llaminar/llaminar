@@ -1,0 +1,128 @@
+/**
+ * @file DeepSeekV4PostAttentionCut.h
+ * @brief Typed original arithmetic and service roles of one composed DeepSeek-V4 layer.
+ *
+ * The model declares the two residual write frontiers and the output
+ * projection producer. This utility walks only that original FFN ancestry;
+ * compact state/attention are not inside it. Node type, not a string prefix,
+ * authenticates every absorbed operation.
+ */
+#pragma once
+
+#include "DeepSeekV4HostedPostSchedule.h"
+#include "DeepSeekV4PostAttentionLowering.h"
+#include "DeepSeekV4PrimitiveStage.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "execution/compute_stages/stages/MoERoutingStage.h"
+#include "execution/compute_stages/stages/ResidualAddStage.h"
+
+namespace llaminar2::deepseek4
+{
+    /** @brief A borrowed cold declaration, only valid until contraction of these graph members. */
+    struct OriginalPostAttentionCut
+    {
+        std::vector<GraphNodeRef> local;
+        GraphNodeRef terminal;
+        const DeepSeekV4PrimitiveStage *grouped = nullptr, *attentionWrite = nullptr, *ffnRead = nullptr, *ffnWrite = nullptr;
+        const GEMMStage *output = nullptr, *mix = nullptr;
+        const MoERoutingStage *router = nullptr;
+        const MoEExpertComputeStage *routed = nullptr;
+        const SharedExpertFFNStage *shared = nullptr;
+        const MoECanonicalRouteReduceStage *fold = nullptr;
+        const ResidualAddStage *combine = nullptr;
+        const MoEOverlayTicketPublishStage *dispatch = nullptr;
+        const MoEOverlayTicketConsumeStage *acquire = nullptr;
+        std::optional<HostedMegakernelService> service;
+    };
+
+    /**
+     * @brief Find and authenticate one complete CUDA post region without modifying the graph.
+     * @param graph Original composed participant DAG.
+     * @param device Exact continuation participant.
+     * @param frontiers Explicit attention-output and FFN retirement roles.
+     * @return Original typed stages and closed concurrent CPU service, if present in the declaration.
+     * @throws std::invalid_argument For outside computation, duplicate semantic roles or incompatible captures.
+     */
+    [[nodiscard]] inline OriginalPostAttentionCut originalPostAttentionCut(ComputeGraph &graph,
+        DeviceId device, const PostAttentionFrontier &frontiers)
+    {
+        const GraphComposer composer(graph);
+        for (const auto *ref : {&frontiers.grouped, &frontiers.projection, &frontiers.attentionWrite, &frontiers.ffnWrite})
+            composer.requireMember(*ref, "DeepSeek-V4 native post frontier");
+        if (!device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 native post requires its CUDA continuation");
+        const auto expected = [&]<class Stage>(const GraphNodeRef &ref) -> const Stage * {
+            const auto *const n = graph.getNode(ref.name());
+            const auto *const s = dynamic_cast<const Stage *>(n->stage.get());
+            if (!s || n->device != device || s->device() != device)
+                throw std::invalid_argument("DeepSeek-V4 native post has foreign frontier " + ref.name());
+            return s;
+        };
+        using Prim = DeepSeekV4PrimitiveStage;
+        OriginalPostAttentionCut out;
+        out.terminal = frontiers.ffnWrite;
+        out.grouped = expected.template operator()<Prim>(frontiers.grouped);
+        out.output = expected.template operator()<GEMMStage>(frontiers.projection);
+        out.attentionWrite = expected.template operator()<Prim>(frontiers.attentionWrite);
+        out.ffnWrite = expected.template operator()<Prim>(frontiers.ffnWrite);
+        if (!std::holds_alternative<Prim::GroupedProjection>(out.grouped->getParams().operation) ||
+            !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
+            !std::holds_alternative<Prim::HCWrite>(out.ffnWrite->getParams().operation) ||
+            !graph.hasDependency(frontiers.projection.name(), frontiers.grouped.name()) ||
+            !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name()))
+            throw std::invalid_argument("DeepSeek-V4 native post requires the declared original projection/HC chain");
+        std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), frontiers.ffnWrite.name()};
+        std::vector<std::string> wave{frontiers.ffnWrite.name()};
+        for (std::size_t n = 0; n < wave.size(); ++n)
+            for (const auto &edge : graph.dependencyEdges(wave[n]))
+                if (visited.insert(edge.producer).second) wave.push_back(edge.producer);
+        if (visited.contains(frontiers.grouped.name()) || visited.contains(frontiers.projection.name()))
+            throw std::invalid_argument("DeepSeek-V4 FFN bypasses its original attention trunk write");
+        visited.insert(frontiers.grouped.name());
+        visited.insert(frontiers.projection.name());
+        const auto &order = graph.getExecutionOrder();
+        GraphNodeRef dispatch, acquire, cut;
+        for (const auto &name : order)
+        {
+            if (!visited.contains(name)) continue;
+            const auto *const n = graph.getNode(name);
+            if (n->device.is_cpu() && n->stage->isManualGraphBoundary()) continue;
+            if (n->device != device || n->stage->device() != device || n->stage->isCollectiveStage() || n->stage->isManualGraphBoundary())
+                throw std::invalid_argument("DeepSeek-V4 native post has no local implementation of frontier " + name);
+            const auto ref = composer.ref(name);
+            out.local.push_back(ref);
+            if (n->heterogeneous_ticket_unit_contract)
+            {
+                if (cut || n->heterogeneous_ticket_unit_contract->disposition != GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary)
+                    throw std::invalid_argument("DeepSeek-V4 native post has incompatible original CPU service cuts");
+                cut = ref;
+            }
+            if (ref == frontiers.grouped || ref == frontiers.projection || ref == frontiers.attentionWrite || ref == frontiers.ffnWrite)
+                continue;
+            const auto record = [&]<class Stage>(const Stage *&role) {
+                const auto *typed = dynamic_cast<const Stage *>(n->stage.get());
+                if (!typed) return false;
+                if (role) throw std::invalid_argument("DeepSeek-V4 native post repeats original role at " + name);
+                role = typed;
+                return true;
+            };
+            if (record(out.dispatch)) dispatch = ref;
+            else if (record(out.acquire)) acquire = ref;
+            else if (!record(out.mix) && !record(out.ffnRead) && !record(out.router) && !record(out.routed) &&
+                     !record(out.shared) && !record(out.fold) && !record(out.combine))
+                throw std::invalid_argument("DeepSeek-V4 native post encountered unimplemented original role " + name);
+        }
+        if (!out.mix || !out.ffnRead || !std::holds_alternative<Prim::HCRead>(out.ffnRead->getParams().operation) ||
+            !out.router || !out.routed)
+            throw std::invalid_argument("DeepSeek-V4 native post lost its original FFN mix/read/router/routed roles");
+        if (dispatch || acquire || cut)
+        {
+            out.service = bindOriginalHostedPostSchedule(graph, dispatch, acquire, cut);
+            if (out.service->service.size() + out.local.size() != visited.size())
+                throw std::invalid_argument("DeepSeek-V4 native post has a CPU node outside its one original service");
+        }
+        else if (out.local.size() != visited.size())
+            throw std::invalid_argument("DeepSeek-V4 native post cannot borrow undeclared CPU work");
+        return out;
+    }
+}

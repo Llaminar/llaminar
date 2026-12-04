@@ -427,6 +427,7 @@ namespace llaminar2
             DeviceId device; ///< Execution participant chosen for this layer.
             const std::string &input_boundary; ///< Preceding producer, empty at graph entry.
             const std::string &attention_terminal; ///< Original attention-to-FFN join.
+            const std::string &ffn_terminal; ///< Original completion of the composed residual branch.
         };
 
         /**

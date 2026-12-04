@@ -6,10 +6,17 @@
  * loading a model. An idle keep-alive client must not capture the sole worker,
  * and SSE must retain its connection only until the complete stream is sent.
  * Model work retains one dedicated thread while control requests remain independent.
+ * Retirement must destroy a request-side image owner before the runner resets
+ * the device, including a rejected attempt with a live HTTP handler lease.
  */
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "app/AppContext.h"
+#include "app/modes/ChatCompletionHandler.h"
 #include "app/modes/ServerMode.h"
+#include "mocks/MockOrchestrationRunner.h"
+#include "mocks/MockTokenizer.h"
 #include "app/modes/SerializedInferenceExecutor.h"
 #include "httplib.h"
 
@@ -24,6 +31,25 @@ using namespace llaminar2;
 
 namespace
 {
+    /** @brief Model-free stand-in for an encoder that owns PMA-tracked device resources. */
+    class RetirementImageEncoder final : public multimodal::IPromptImageEncoder
+    {
+        const std::string placeholder_{"<image>"};
+    public:
+        /** @return Unused model placeholder for the constructed HTTP handler. */
+        const std::string &placeholderText() const noexcept override { return placeholder_; }
+        /** @return Unused model token for the constructed HTTP handler. */
+        std::int32_t placeholderToken() const noexcept override { return 314; }
+        /** @return One request image admission. */
+        int maxImagesPerRequest() const noexcept override { return 1; }
+        /** @brief This construction/retirement proof never expands an image. */
+        multimodal::ExpandedPrompt expand(const std::vector<std::int32_t> &,
+            const std::vector<std::vector<std::uint8_t>> &) const override
+        {
+            throw std::logic_error("Vision retirement fixture does not admit image work");
+        }
+    };
+
     /** @brief Stop and join a pre-bound HTTP listener on every test exit. */
     class ScopedHttpListener
     {
@@ -98,6 +124,26 @@ namespace
         EXPECT_EQ(second->status, 200);
         EXPECT_EQ(second->body, "available");
     }
+}
+
+/** @test Retire the exact production handler lease before requesting model-device reset. */
+TEST(Test__ServerMode, ImageEncoderRetiresBeforeExclusiveRunnerShutdown)
+{
+    auto runner = std::make_unique<testing::StrictMock<llaminar2::test::MockOrchestrationRunner>>();
+    auto tokenizer = std::make_shared<testing::NiceMock<llaminar2::test::MockTokenizer>>();
+    AppContext ctx{.runner = std::move(runner), .tokenizer = std::move(tokenizer),
+                   .image_encoder = std::make_shared<RetirementImageEncoder>()};
+    const std::weak_ptr<const multimodal::IPromptImageEncoder> tracked = ctx.image_encoder;
+    auto &mock = static_cast<llaminar2::test::MockOrchestrationRunner &>(*ctx.runner);
+    {
+        ChatCompletionHandler handler(*ctx.runner, *ctx.tokenizer, "vision-fixture", ctx.image_encoder);
+        EXPECT_THROW(ctx.shutdownInference(), std::logic_error);
+        EXPECT_FALSE(tracked.expired());
+    }
+    EXPECT_CALL(mock, shutdown()).WillOnce([&] { EXPECT_TRUE(tracked.expired()); });
+    ctx.shutdownInference();
+    EXPECT_FALSE(ctx.image_encoder);
+    EXPECT_TRUE(ctx.runner); // terminal metrics still have a live object
 }
 
 TEST(Test__ServerMode, SerializedInferenceTaskQueue_RunsJobsOnOneWorkerThread)

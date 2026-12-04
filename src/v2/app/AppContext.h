@@ -18,6 +18,7 @@
 #include "utils/Assertions.h"
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 
 namespace llaminar2
 {
@@ -48,6 +49,23 @@ namespace llaminar2
         std::shared_ptr<ITokenizer> tokenizer;
         /// Request image pipeline selected by --mmproj; null for text-only serving.
         std::shared_ptr<const multimodal::IPromptImageEncoder> image_encoder;
+
+        /**
+         * @brief Retire mode-owned image resources before the runner's exclusive device reset.
+         * @pre Every request worker and frontend holding an encoder lease has retired.
+         * @throws std::logic_error If a live request frontend can still hold device allocations.
+         * @details The runner object remains available for terminal metrics. The process
+         * session and communicators remain live until normal context destruction.
+         */
+        void shutdownInference()
+        {
+            if (image_encoder && image_encoder.use_count() != 1)
+                throw std::logic_error("Inference retirement requires all image encoder leases to retire first");
+            // The vision tower's prepared weights and workspace are tracked
+            // by the same device lifetime as the language model.
+            image_encoder.reset();
+            if (runner) runner->shutdown();
+        }
 
         /**
          * @brief Resolve this process's immutable request-command role.

@@ -1122,13 +1122,18 @@ if(HAVE_CUDA)
     # scores, bounded-scratch selection) and the captured production stages
     # (padded/zero live rows, frontier exactly once, reset/replay, and image-span
     # archive restore followed by the same continuation schedule).
+    # Keep the test-only cooperative entry in the backend device link; the
+    # actual resident leaves stay in their production CUDA translation unit.
+    target_sources(cuda_backend PRIVATE
+        integration/kernels/deepseek4/DeepSeekV4PackedExpertDecodeReplay.cu)
     add_executable(v2_test_deepseek4_cuda_kernels
         integration/kernels/deepseek4/Test__DeepSeekV4CUDAKernels.cpp
-        integration/kernels/deepseek4/Test__DeepSeekV4CapturedStages.cpp)
+        integration/kernels/deepseek4/Test__DeepSeekV4CapturedStages.cpp
+        integration/kernels/deepseek4/DeepSeekV4PrefillTileReplay.cu)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch
+            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1139,6 +1144,83 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4AttentionScratchAdmission)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4GroupedProjectionTileArithmeticReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4GroupedProjectionTileArithmeticReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DecodeCompressorCommitReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DecodeCompressorCommitReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DecodeOutputProjectionAndHCReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DecodeOutputProjectionAndHCReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DecodeIngressProjectionAndQATReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DecodeIngressProjectionAndQATReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPrefillTensorTileReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;TensorCore;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentPrefillTensorTileReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPrefillProjectionWaveReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;TensorCore;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentPrefillProjectionWaveReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPrefillIngressReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentPrefillIngressReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 90)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPackedExpertDecodeReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentPackedExpertDecodeReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedDecodePostAttentionReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;NativeQuantised;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedDecodePostAttentionReplay)
     # Lightning-indexer throughput at release geometry (512-row prefill chunk and
     # one decode row at 32K, 256K and 1M). Economy measurement only.
     add_executable(v2_perf_cuda_deepseek4_indexer performance/kernels/Perf__CUDADeepSeekV4Indexer.cpp)
@@ -10133,6 +10215,13 @@ add_v2_test(V2_Integration_PromptEmbeddingMapLifecycle
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptEmbeddingMapLifecycle)
+add_v2_test(V2_Integration_PromptEmbeddingRestoredSuffixContract
+    COMMAND $<TARGET_FILE:v2_test_prompt_embedding_staging>
+        --gtest_filter=PromptEmbeddingStaging.RestoredPrefixStagesOnlyUncachedImageRows:PromptEmbeddingStaging.RestoredPrefixCompactsReferencedHostRows
+        --gtest_repeat=20 --gtest_break_on_failure
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;PrefixCache;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptEmbeddingRestoredSuffixContract)
 
 # DeepSeek-V4 image admission equals Pillow (golden JSON embedded for installed runners).
 set(DSV4_IMAGE_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4ImageGolden.generated.h")
@@ -13053,6 +13142,13 @@ if(HAVE_CUDA)
         NO_MODELS
         TIMEOUT 60
     )
+    add_v2_test(V2_Integration_CUDANormalizedQ8ArithmeticPolicyContract
+        COMMAND $<TARGET_FILE:v2_integration_cuda_canonical_kpart_fold>
+            --gtest_filter=CUDACanonicalArithmeticPolicy.NormalizedQ8SourcesKeepTheOriginalSchedule
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GEMM;NativeQuantised;Contract;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDANormalizedQ8ArithmeticPolicyContract)
     # Superblock-coded metadata: per-block codes plus per-superblock d/dmin must
     # reproduce every legacy word and byte-identical GEMV/small-M/prefill outputs.
     add_executable(v2_integration_cuda_superblock_coded_metadata
@@ -13505,6 +13601,22 @@ add_v2_test(V2_Integration_CUDA_MoEOverlayCPUColdPromotionGroupedParity
     NO_MODELS
     TIMEOUT 30
 )
+add_v2_test(V2_Integration_CUDA_DeepSeekV4PrefillExactCanonicalTicketReplay
+    COMMAND $<TARGET_FILE:v2_integration_cross_tier_expert_arithmetic>
+        --gtest_filter=Test__CrossTierExpertArithmeticParity.DeepSeekV4PrefillExactCanonicalTicketReplayCUDA
+        --gtest_brief=1
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV4;MoE;GraphCapture;ByteExact;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PrefillExactCanonicalTicketReplay)
+foreach(_dsv4_format IN ITEMS IQ2_S IQ3_S IQ3_XXS MXFP4)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4CrossTierArithmetic_${_dsv4_format}
+        COMMAND $<TARGET_FILE:v2_integration_cross_tier_expert_arithmetic>
+            --gtest_filter=ObservedSourceFormats/CUDADeepSeekV4CrossTierArithmetic.ClampedProjectionBytesMatch/${_dsv4_format}
+            --gtest_brief=1
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;CPU;DeepSeekV4;MoE;NumericalParity;ByteExact"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CrossTierArithmetic_${_dsv4_format})
+endforeach()
 add_v2_test(V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats
     COMMAND $<TARGET_FILE:v2_integration_cross_tier_expert_arithmetic>
             --gtest_filter=Test__CrossTierExpertArithmeticParity.CPUAndCUDAAllQuantizedExpertFormatsAreByteExactAcrossM:Test__CrossTierExpertArithmeticParity.CPUAndCUDAFloatingExpertDecodeIsByteExact
@@ -16297,6 +16409,13 @@ add_v2_test(V2_Unit_ComputeGraphExecution
     LABELS "V2;Unit;Execution;ComputeGraph;TopologicalSort;DependencyResolution;SnapshotCallback;Statistics"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_CapturedCoResidentProcessorContract
+    COMMAND $<TARGET_FILE:v2_test_compute_graph_execution>
+            --gtest_filter=CapturedCoResidentProcessorContract.BindsBeforePrepareAndRejectsRetargeting
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GraphCapture;Ownership;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CapturedCoResidentProcessorContract)
 add_v2_test(V2_Integration_MoEOverlayRankBatchLocalWork
     COMMAND $<TARGET_FILE:v2_test_compute_graph_execution>
             --gtest_filter=MoEOverlayRankBatchGraphSchedule.*
@@ -16385,6 +16504,34 @@ add_v2_test(V2_Integration_Contract_GraphComposerDeclarativeInvariants
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Contract_GraphComposerDeclarativeInvariants)
+add_v2_test(V2_Integration_ResidentHostedRegionSubmissionContract
+    COMMAND $<TARGET_FILE:v2_test_graph_composer>
+        --gtest_filter=GraphComposerContract.ResidentHostedRegionPreservesSubmissionAndRejectsOtherProducers
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Execution;Contract;MoE;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ResidentHostedRegionSubmissionContract)
+add_v2_test(V2_Integration_DeepSeekV4ResidentPostWorkspaceContract
+    COMMAND $<TARGET_FILE:v2_test_graph_composer>
+        --gtest_filter=GraphComposerContract.ResidentHostedWorkspacePreservesCanonicalNamedExtents
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MoE;Contract;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ResidentPostWorkspaceContract)
+add_v2_test(V2_Integration_DeepSeekV4ResidentPostWritePreparationContract
+    COMMAND $<TARGET_FILE:v2_test_graph_composer>
+        --gtest_filter=GraphComposerContract.ResidentHostedPostPreservesWritePreparation
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MoE;Contract;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ResidentPostWritePreparationContract)
+add_v2_test(V2_Integration_DeepSeekV4CompetitiveScoreTileGeometry
+    COMMAND $<TARGET_FILE:v2_test_graph_composer>
+        --gtest_filter=GraphComposerContract.CompetitiveScoreTilesExcludeUnneededRows
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Geometry;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CompetitiveScoreTileGeometry)
 
 # Test: IGraphBuilder interface and MockGraphBuilder
 # Part of Phase 5: Declarative QwenStandardGraph refactoring - Interface extraction
@@ -28655,6 +28802,18 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;Pipeline;GraphCapture;Regression"
         MPI_PROCS 1 NO_MODELS TIMEOUT 30)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_PipelineFollowerMoECadence)
+    add_v2_test(V2_Integration_CUDACooperativeNativeGridReplay
+        COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
+            --gtest_filter=Test__CUDAGraphCapture.ImportedCooperativeNativeGridReplaysLiveGeometry
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDACooperativeNativeGridReplay)
+    add_v2_test(V2_Integration_CUDANativeGridRoleGeometry
+        COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
+            --gtest_filter=Test__CUDAGraphCapture.ImportedNativeGridRolesRetainIndependentGeometry
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Regression"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDANativeGridRoleGeometry)
     add_v2_test(V2_Integration_CUDA_MoEArrivalFirstReplayAfterRequestReset
         COMMAND $<TARGET_FILE:v2_integration_cuda_graph_capture>
             --gtest_filter=Test__CUDAGraphCapture.FirstArrivalReplayAfterRequestResetUsesNewGrid
@@ -31544,6 +31703,12 @@ add_v2_test(V2_Unit_WorkspaceMemoryEstimator
     LABELS "V2;Unit;Planning;WorkspaceMemoryEstimator;Workspace"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_CUDAGroupedImmaDirectoryStorageContract
+    COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
+        --gtest_filter=Test__WorkspaceMemoryEstimator.CUDAGroupedImmaDirectoryOwnsLiveCountAndTilePlane
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Workspace;PhysicalMemoryAuthority;MoE;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAGroupedImmaDirectoryStorageContract)
 add_v2_test(V2_Integration_CPUProjectionPanelWorkspaceAdmission
     COMMAND $<TARGET_FILE:v2_test_workspace_memory_estimator>
         --gtest_filter=Test__WorkspaceMemoryEstimator.CPUProjectionPanelUsesParticipantAndPhysicalStrips:Test__WorkspaceMemoryEstimator.CPUProjectionPanelQuoteCoversNarrowerTeams:Test__WorkspaceMemoryEstimator.CPUDownTransformUsesCanonicalShapeAndSerialNameMerge
@@ -31620,7 +31785,7 @@ target_link_libraries(v2_test_memory_planner llaminar2_core GTest::gtest GTest::
 target_include_directories(v2_test_memory_planner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 add_v2_test(V2_Integration_CUDAArrivalOwnerMemoryAdmission
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
-        --gtest_filter=MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionRequiresBuilderDeclaration:MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder:MoEOverlayMemoryPlanInputs.CUDAArrivalCensusRequiresBaseExecutableSlots:MoEOverlayMemoryPlanInputs.CUDAPrefixEnablementPreservesEpochOwnedArrivalBOM
+        --gtest_filter=MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionRequiresBuilderDeclaration:MoEOverlayMemoryPlanInputs.CUDAArrivalAdmissionCoversEveryRoutedMoEBuilder:MoEOverlayMemoryPlanInputs.CUDAArrivalCensusRequiresBaseExecutableSlots:MoEOverlayMemoryPlanInputs.CUDAPrefixEnablementPreservesEpochOwnedArrivalBOM:MoEOverlayMemoryPlanInputs.DeepSeekV4ResidentCUDAWorkHandleGeometry:RankMemoryPlanInputs.DeepSeekV4ResidentCUDARequiresCompleteOrdinarySingleton
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;ExpertOverlay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
@@ -44604,6 +44769,15 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDLocalDevic
 
 include(cmake/V2PooledForwardStatusTests.cmake)
 
+# The HTTP and one-shot vision owner must retire before the runner resets a native device.
+add_v2_test(V2_Integration_PromptImageEncoderRetirement
+    COMMAND $<TARGET_FILE:v2_test_server_mode>
+        --gtest_filter=Test__ServerMode.ImageEncoderRetiresBeforeExclusiveRunnerShutdown
+        --gtest_repeat=20 --gtest_break_on_failure
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Server;Vision;Lifetime;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptImageEncoderRetirement)
+
 # HTTP participant identity retains original CPU expert NUMA independently of GPU primary binding.
 add_v2_test(V2_Integration_ServerOverlayCPUOwnerNUMAReplay
     COMMAND $<TARGET_FILE:v2_test_server_mode>
@@ -46555,6 +46729,8 @@ if((HAVE_CUDA OR HAVE_ROCM) AND TARGET v2_integration_captured_transfer_channel)
         integration/transfer/Test__MappedActivationPacketCUDAAndROCm.cpp)
     set(_original_component_cases
         "V2_Integration_CanonicalRouteTicketAckRace_CUDA|CPUCanonicalRouteTicketReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CUDARetainedHostedDispatchLivePayloadReplay|CUDARetainedHostedDispatchPublishesOnlyDemandedRows|CUDA|1"
+        "V2_Integration_CUDACountedCanonicalReturnReplay|CUDACountedCanonicalReturnReplay|CUDA|1"
         "V2_Integration_CanonicalRouteTicketAckRace_ROCm|CPUCanonicalRouteTicketReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CanonicalRoutes_CUDA2_Async|SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_OrnithPrefill|SparseCanonicalRoutesAcrossTwoCUDADevicesMatchOrnithQ4KPrefillGeometry|CUDA|2"

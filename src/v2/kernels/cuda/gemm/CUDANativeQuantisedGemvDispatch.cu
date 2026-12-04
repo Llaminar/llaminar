@@ -197,6 +197,9 @@ bool cudaNativeQuantisedGemvTuned_resolveArithmeticPolicy(
     int *force_two_phase,
     int *exact_kb)
 {
+    // Resolve arithmetic family before the physical shard switch. Source
+    // provenance remains in the descriptor; Q8_1/Q8_K need no new decoder.
+    codebook_id = llaminar2::nativeQuantisedPolicyCodebook(codebook_id);
     LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_queryCompleteGeneratedDispatch,
         false,
@@ -226,6 +229,7 @@ bool cudaNativeQuantisedGemvTuned_resolveGroupedArithmeticPolicy(
     int *kernel,
     int *grouped_rows)
 {
+    codebook_id = llaminar2::nativeQuantisedPolicyCodebook(codebook_id);
     LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_queryGeneratedGroupedDispatch,
         false,
@@ -247,6 +251,7 @@ bool cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
     int *uses_ordered_reducer,
     int *k_partitions)
 {
+    codebook_id = llaminar2::nativeQuantisedPolicyCodebook(codebook_id);
     LLAMINAR_ROUTE_CUDA_NATIVE_QUANTISED_SHARD(
         cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule,
         false,

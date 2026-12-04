@@ -98,6 +98,20 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
 
 #if CUDART_VERSION >= 12080
     /**
+     * @brief Get the allocation target for the selected exact Gate/Up suffix.
+     * @tparam GateCodebook Physical routed codebook of this entry.
+     * @details SM80 and SM89 cannot keep the exact IQ2_XXS suffix in 64 registers.
+     * Preserve the physical kernel and let native occupancy size its launch.
+     */
+    template<uint8_t GateCodebook>
+    inline constexpr int kSuffixGateUpTargetCTAs =
+        GateCodebook == kRetainedSuffixDynamicCodebook || GateCodebook == 12u
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 890)
+        || GateCodebook == native_formats::IQ2_XXS.codebook_id
+#endif
+        ? 2 : 3;
+
+    /**
      * @brief High-occupancy 10-warp split-K Gate/Up + exact ordered SwiGLU Q8 publication.
      *
      * Each CTA owns 2 canonical partitions x 5 K32 blocks = 10 warps (320 threads),
@@ -108,7 +122,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
     template<uint8_t GateCodebook>
     __global__ __launch_bounds__(
         llaminar2::cuda::moe::retained_suffix_gate_up_threads,
-        (GateCodebook == kRetainedSuffixDynamicCodebook || GateCodebook == 12u) ? 2 : 3)
+        kSuffixGateUpTargetCTAs<GateCodebook>)
     void retainedQFNM1SuffixGateUp(const __grid_constant__ RetainedM1HCFFN args)
     {
         using namespace llaminar2::cuda::moe;

@@ -391,10 +391,10 @@ namespace llaminar2
             add(reqs, CUDA_RUNTIME_PREFILL_UP_DESC_TABLE, runtime_prefill_descs);
             add(reqs, CUDA_RUNTIME_PREFILL_DOWN_DESC_TABLE, runtime_prefill_descs);
             add(reqs, CUDA_PREFILL_WORK_DIRECTORY,
-                cuda::moe::groupedImmaDirectoryEntries(
+                cuda::moe::GroupedImmaDirectoryStorage::forGeometry(
                     static_cast<std::size_t>(std::max(1, max_seq_len)) *
                         static_cast<std::size_t>(std::max(1, top_k)),
-                    static_cast<std::size_t>(num_experts)) *
+                    static_cast<std::size_t>(num_experts)).words() *
                     sizeof(uint32_t));
             return reqs;
         }

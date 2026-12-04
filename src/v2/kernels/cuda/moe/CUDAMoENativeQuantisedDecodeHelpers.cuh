@@ -4,34 +4,15 @@
  */
 #pragma once
 #include "CUDAMoEKernelsCommon.cuh"
+#include "CUDAExpertDecodeSwiGLUK32.cuh"
 
 namespace
 {
-    /**
-     * @brief Publish one original SwiGLU K32 packet directly from warp registers.
-     * @param gate Original rounded per-lane gate projection.
-     * @param up Original rounded per-lane up projection.
-     * @param codes Destination for the complete packet.
-     * @param scale_out Destination for the packet's FP32 scale word.
-     * @param lane Lane owning one element of the complete packet.
-     */
+    /** @brief Standalone and QFN adapter for the original expert SwiGLU packet publication. */
     __device__ __forceinline__ void publish_decode_swiglu_q8(
         float gate, float up, int8_t *codes, float *scale_out, int lane, float swiglu_limit = 0.0f)
     {
-        // A non-positive limit is the unclamped contract, byte-identical to swigluValue(gate, up).
-        const float value = llaminar2::device_swiglu_contract::swigluValue(gate, up, swiglu_limit);
-        float maximum = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(value, 0.0f);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1)
-        {
-            maximum = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                maximum, __shfl_xor_sync(0xffffffffu, maximum, mask));
-        }
-        const float scale = llaminar2::device_q8_activation_contract::scale(maximum);
-        if (lane == 0)
-            *scale_out = scale;
-        codes[lane] = static_cast<int8_t>(
-            llaminar2::device_q8_activation_contract::quantize(value, scale));
+        llaminar2::cuda::moe::publishExpertDecodeSwiGLUK32(gate, up, codes, scale_out, lane, swiglu_limit);
     }
 
 

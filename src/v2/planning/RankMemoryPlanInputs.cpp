@@ -748,13 +748,22 @@ namespace llaminar2
                     cfg.last_layer < profile.mainLayerCount() - 1
                     ? MTPGenerationParentRole::PipelineFollower
                     : MTPGenerationParentRole::Controller;
-                const auto graph_inventory = resolveCapturedServingGraphMemoryInventory(
+                auto graph_inventory = resolveCapturedServingGraphMemoryInventory(
                     configured_prefill_buckets,
                     request.plan.runtime.mtp,
                     family,
                     parent_role,
                     generation_domain,
                     query_programs);
+                // The ordinary rank planner sees only the native complete
+                // local owner. ExpertOverlay has its own typed inventory.
+                if (cfg.device.is_cuda() && profile.deepseek_v4 && cfg.batch_size == 1 &&
+                    !graph_inventory.mtp_graph_owners.retainsGraphCapacity() && !request.plan.usesLocalTP() &&
+                    !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() && !request.plan.usesPipelineParallel() &&
+                    cfg.total_shards == 1 && cfg.first_layer == 0 &&
+                    (cfg.last_layer < 0 || cfg.last_layer == profile.mainLayerCount() - 1))
+                    graph_inventory.resident_deepseek_cuda = CapturedServingGraphMemoryInventory::ResidentDeepSeekCUDA{
+                        profile.deepseek_v4->layers, profile.deepseek_v4->csa_layers};
                 cfg.captured_serving_graphs = graph_inventory;
                 if (cfg.graph_snapshot_memory.valid())
                 {

@@ -68,6 +68,7 @@
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "utils/Logger.h"
 
 #include "fort.hpp"
@@ -1611,6 +1612,24 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             auto graph_owners = cfg.captured_serving_graphs.mtp_graph_owners;
             if (cfg.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
                 graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
+            CapturedCUDAArrivalOwnerInventory arrival;
+            if (const auto &dsv4 = cfg.captured_serving_graphs.resident_deepseek_cuda)
+            {
+                if (!cfg.device.is_cuda() || graph_owners.retainsGraphCapacity() || !cfg.captured_serving_graphs.ordinary_generation ||
+                    generation_execution != DeviceGenerationExecutionPolicy::NativeConditionalGraph || cfg.total_shards != 1 ||
+                    cfg.captured_serving_graphs.generation_parent_role != MTPGenerationParentRole::Controller)
+                    throw std::invalid_argument("DeepSeek-V4 resident CUDA handles require the original native singleton graph family");
+                using Phase = deepseek4::CUDAArrivalPhase;
+                const auto prefill_sites = deepseek4::residentCUDAArrivalSites(Phase::CountedPrefill, dsv4->layers, dsv4->selected_layers);
+                const auto decode_sites = deepseek4::residentCUDAArrivalSites(Phase::FixedDecodePosition, dsv4->layers, dsv4->selected_layers);
+                const auto programs = cfg.captured_serving_graphs.sparse_query_program_count;
+                arrival.add({CUDAArrivalOwnerRole::Prefill, prefill_executable_count, prefill_sites});
+                arrival.add({CUDAArrivalOwnerRole::SerialDecode, programs, decode_sites});
+                arrival.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, programs, decode_sites});
+                // The WHILE body imports its own physical mutable slots from
+                // the resident-input definition, not the source executable.
+                arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
+            }
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
@@ -1632,6 +1651,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                             graph_owners.generalAuxiliaryExecutableSlotCount(),
                         .bounded_helper_executable_count =
                             graph_owners.boundedHelperExecutableSlotCount(),
+                        .cuda_arrival_owners = std::move(arrival),
                     });
         }
 

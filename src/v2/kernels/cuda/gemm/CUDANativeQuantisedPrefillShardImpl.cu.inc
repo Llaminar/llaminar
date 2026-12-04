@@ -55,6 +55,10 @@
 #include "CUDANativeQuantisedPrefillShard.h"
 #include "CUDANativeQuantisedPrefillDiagnostics.h"
 #include "CUDANativeQuantisedPrefillDevice.cuh"
+#include "CUDANativeQuantisedResidentBK64.cuh"
+#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7
+#include "CUDANativeQuantisedResidentQ8Tile.cuh"
+#endif
 #include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "kernels/common/WorkspaceOverwriteContract.h"
 #include "utils/DebugEnv.h"
@@ -1880,7 +1884,7 @@ namespace
      * superblock planes and never carry an effective-minimum plane.
      */
     template <uint8_t CB>
-    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes prefillMetadataPlanes(
+    __host__ __device__ ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes prefillMetadataPlanes(
         ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes planes)
     {
         using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CB>;
@@ -1936,6 +1940,70 @@ namespace
             return false;
     }
 } // namespace
+
+namespace llaminar2::cuda::prefill
+{
+    /** @brief Evaluate an authenticated matching codebook in its physical shard only. */
+    template<unsigned CB>
+    static __device__ __forceinline__ bool runResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
+        const std::int8_t *codes, const float *scales, int rows, unsigned mTile, unsigned nTile, ResidentBK64Scratch &storage)
+    {
+        if constexpr (!kShardOwnsCodebook<CB>)
+            return false;
+        else
+        {
+            if (projection.weights.codebook_id != CB) return false;
+            using Geometry = ResidentBK64Geometry;
+            using Scratch = BK64TileScratch<CB, Geometry::rows, Geometry::columns, Geometry::stages>;
+            static_assert(sizeof(Scratch) <= sizeof(ResidentBK64Scratch));
+            static_assert(alignof(Scratch) <= alignof(ResidentBK64Scratch));
+            // Every runtime-selected body uses the original in-tile ordered
+            // reducer, not a second tensor layout or per-format global buffer.
+            executeNativeQuantisedBK64Tile<CB, Geometry::rows, Geometry::columns,
+                Geometry::warpsM, Geometry::warpsN, Geometry::stages>(
+                codes, projection.weights.payload,
+                prefillMetadataPlanes<CB>(native_quantised_scale::metadataPlanes(projection.weights)),
+                projection.output, scales, nullptr, nullptr, nullptr,
+                rows, projection.weights.n, projection.weights.k, 1.0f, 0.0f,
+                projection.serial, projection.orderedReducer, {mTile, nTile, 0u},
+                *reinterpret_cast<Scratch *>(storage.bytes));
+            return true;
+        }
+    }
+
+    /** @brief Use the same codebook-to-shard inventory as the standalone dispatcher. */
+    template<unsigned... CB>
+    static __device__ __forceinline__ bool visitResidentOwnedBK64Tile(const ResidentBK64Projection &projection,
+        const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage,
+        std::integer_sequence<unsigned, CB...>)
+    {
+        return (runResidentOwnedBK64Tile<CB>(projection, codes, scales, rows, row, col, storage) || ...);
+    }
+
+#if LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD == 7
+/** @copydoc llaminar2::cuda::prefill::residentBK64Q8Tile */
+__device__ void residentBK64Q8Tile(const ResidentBK64Projection &projection,
+    const std::int8_t *codes, const float *scales, int rows, unsigned row, unsigned col, ResidentBK64Scratch &storage)
+{
+    static_assert(kShardOwnsCodebook<kResidentBK64Q8_0>);
+    if (!canUseResidentQ8Tile(projection.weights) || reinterpret_cast<std::uintptr_t>(codes) % 16u)
+        __trap();
+    executeResidentQ8Tile(projection, codes, scales, rows, row, col, *reinterpret_cast<ResidentQ8TileScratch *>(storage.bytes));
+}
+#endif
+
+/** @brief Device-callable leaf, linked into the enclosing grid; never a separate launch. */
+__device__ void LLAMINAR_RESIDENT_BK64_DEVICE_SYMBOL(LLAMINAR_CUDA_NATIVE_QUANTISED_PREFILL_SHARD)(
+    const ResidentBK64Projection &projection, const std::int8_t *codes, const float *scales, int rows,
+    unsigned row, unsigned col, ResidentBK64Scratch &storage)
+{
+    // Eight-bit domain is total. Unowned cases are constexpr-discarded and
+    // must not instantiate codebook decoder bodies in this translation unit.
+    if (!visitResidentOwnedBK64Tile(projection, codes, scales, rows, row, col, storage,
+            std::make_integer_sequence<unsigned, 256>{}))
+        __trap();
+}
+} // namespace llaminar2::cuda::prefill
 
 extern "C"
 {

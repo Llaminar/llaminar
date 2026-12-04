@@ -30,6 +30,7 @@
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -1474,6 +1475,25 @@ namespace llaminar2
                             }
                         }
                     }
+                }
+            }
+
+            // An ordinary colocated DeepSeek continuation owns one exclusive
+            // directory shared between serial publisher stages, not per graph
+            // bucket. The host part is a temporary cold roster upload only.
+            if (profile.deepseek_v4 && rank_plan.runtime.batch_size == 1 &&
+                !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
+                !debugEnv().moe_expert_overlay.dense_transfer)
+            {
+                if (const auto hosted = MoEOverlayHostedDispatchTopology::forRank(overlay_plan, rank_plan.rank))
+                {
+                    const MoEOverlayHostedDispatchArenaGeometry outbound{
+                        family.first_model_layer, family.main_layer_count,
+                        input.activation_channel_row_capacity, static_cast<std::uint32_t>(hosted->cpu_members.size())};
+                    physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.bytes());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.directoryOffset());
                 }
             }
 

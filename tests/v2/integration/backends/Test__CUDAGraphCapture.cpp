@@ -181,6 +181,101 @@ TEST_F(Test__CUDAGraphCapture, FinalImportsDoNotAliasLiveLaunchBindings)
     });
 }
 
+/** @brief Record a production deferred chain against the active native owner. */
+cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t, unsigned *);
+
+/** @test One selector authenticates separate mutable roles and exact dependency order across nested imports. */
+TEST_F(Test__CUDAGraphCapture, ImportedNativeGridRolesRetainIndependentGeometry)
+{
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        unsigned *words = nullptr;
+        constexpr unsigned kInputs = 6;
+        ASSERT_EQ(cudaMalloc(&words, kInputs * sizeof(unsigned)), cudaSuccess);
+        std::unique_ptr<unsigned, decltype(&cudaFree)> storage(words, cudaFree);
+        auto source = ctx().createGraphCapture(stream);
+        ASSERT_TRUE(source->beginCapture());
+        ASSERT_EQ(recordCUDALiveLaunchChainProof(stream, words), cudaSuccess);
+        ASSERT_TRUE(source->endCapture());
+        ASSERT_TRUE(source->instantiate());
+        EXPECT_EQ(source->computeNodeCount(), 3u);
+        EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*source).loweredLiveLaunchSiteCount(), 2u);
+        auto nested = ctx().createGraphCapture(stream);
+        const std::array steps{GPUOrderedTimelineStep{.name = "live role chain", .capture = source.get()}};
+        ASSERT_TRUE(nested->buildOrderedTimelineTransaction(steps));
+        auto parent = ctx().createGraphCapture(stream);
+        const std::array imports{
+            DeviceControlledLoopFragment{.name = "first live role import", .capture = nested.get()},
+            DeviceControlledLoopFragment{.name = "second live role import", .capture = nested.get()},
+        };
+        ASSERT_TRUE(parent->buildDeviceControlledTransaction(imports));
+        ASSERT_TRUE(parent->instantiate());
+        EXPECT_EQ(parent->computeNodeCount(), 6u);
+        EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*parent).loweredLiveLaunchSiteCount(), 4u);
+        for (const auto [first, second] : {std::pair{7u, 3u}, {0u, 2u}, {1u, 0u}, {0u, 0u}, {3u, 7u}})
+        {
+            constexpr unsigned kGuard = 0xd3cafe42u;
+            std::array<unsigned, kInputs> observed{first, second, 0u, 0u, kGuard, kGuard};
+            ASSERT_EQ(cudaMemcpyAsync(words, observed.data(), sizeof(observed), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_TRUE(parent->launch());
+            ASSERT_EQ(cudaMemcpyAsync(observed.data(), words, sizeof(observed), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            // The first import sees first completed increments; the next sees twice that count.
+            EXPECT_EQ(observed, (std::array<unsigned, kInputs>{first, second, 2u * first,
+                second * (2u + 3u * first), 0u, kGuard}));
+        }
+    });
+}
+
+/** @brief Verify native simultaneous residency for the proof's largest submitted grid. */
+cudaError_t admitCUDACooperativeLiveLaunchProof(int, unsigned);
+
+/** @brief Record the exact cooperative proof body against one original CUDA capture. */
+cudaError_t recordCUDACooperativeLiveLaunchProof(cudaStream_t, const unsigned *, unsigned *, unsigned *,
+    unsigned *, unsigned *);
+
+/** @test Live cooperative grid selection retains real grid barriers across independent graph imports. */
+TEST_F(Test__CUDAGraphCapture, ImportedCooperativeNativeGridReplaysLiveGeometry)
+{
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        constexpr unsigned kInputs = 6;
+        int device = -1;
+        ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+        ASSERT_EQ(admitCUDACooperativeLiveLaunchProof(device, 7u), cudaSuccess);
+        uint32_t *words = nullptr;
+        ASSERT_EQ(cudaMalloc(&words, kInputs * sizeof(uint32_t)), cudaSuccess);
+        std::unique_ptr<uint32_t, decltype(&cudaFree)> storage(words, cudaFree);
+        auto source = ctx().createGraphCapture(stream);
+        ASSERT_TRUE(source->beginCapture());
+        const auto recording = recordCUDACooperativeLiveLaunchProof(stream, words, words + 1, words + 2,
+            words + 3, words + 4);
+        ASSERT_TRUE(source->endCapture());
+        ASSERT_EQ(recording, cudaSuccess);
+        auto parent = ctx().createGraphCapture(stream);
+        const std::array imports{
+            DeviceControlledLoopFragment{.name = "first live cooperative grid", .capture = source.get()},
+            DeviceControlledLoopFragment{.name = "second live cooperative grid", .capture = source.get()},
+        };
+        ASSERT_TRUE(parent->buildDeviceControlledTransaction(imports));
+        ASSERT_TRUE(parent->instantiate());
+        EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*parent).loweredLiveLaunchSiteCount(), 2u);
+        // Record the full/partial/empty/reset address sequence once. Each
+        // phase reuses the same final executable and leaves one guarded word.
+        for (const auto live : {7u, 3u, 0u, 1u, 7u, 0u, 3u})
+        {
+            constexpr uint32_t kPoison = 0xd3cafe42u;
+            std::array<uint32_t, kInputs> state{live, kPoison, kPoison, kPoison, 0u, kPoison};
+            ASSERT_EQ(cudaMemcpyAsync(words, state.data(), sizeof(state), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_TRUE(parent->launch());
+            ASSERT_EQ(cudaMemcpyAsync(state.data(), words, sizeof(state), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            const auto mask = live == 0u ? kPoison : (1u << live) - 1u;
+            EXPECT_EQ(state, (std::array<uint32_t, kInputs>{live, 0u, mask, mask, live * 2u, kPoison}));
+        }
+    });
+}
+
 /** @test A real request reset changes the first submitted grid, not the retained executable. */
 TEST_F(Test__CUDAGraphCapture, FirstArrivalReplayAfterRequestResetUsesNewGrid)
 {

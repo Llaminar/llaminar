@@ -689,6 +689,13 @@ namespace llaminar2::test
         std::size_t end;   ///< Exclusive original index of the last source format.
     };
 
+    /** @brief Hidden and intermediate widths shared by the independent expert oracles. */
+    struct CrossTierArithmeticGeometry
+    {
+        int hidden = 3072; ///< Existing Qwen3.5-122B expert hidden width.
+        int intermediate = 1024; ///< Existing Qwen3.5-122B expert intermediate width.
+    };
+
     /**
      * @brief Prove one logical quantized expert is byte-stable across CPU/GPU.
      *
@@ -715,6 +722,8 @@ namespace llaminar2::test
      *        without overflowing the synthetic fixtures' oversized scales.
      * @param selected_formats Optional bounded registration over original source
      *        indices. Every index retains the full sweep's seeds and model IDs.
+     * @param activation Model's exact SwiGLU operand policy for both programs.
+     * @param geometry Physical expert widths, shared without padding or truncation.
      */
     inline void runCPUToGPUAllFormatExpertArithmeticParity(
         const char *backend_label,
@@ -724,7 +733,8 @@ namespace llaminar2::test
             native_quantised_transfer_parity_detail::crossTierArithmeticFormats(),
         float input_scale = 1.0f,
         std::optional<CrossTierArithmeticFormatRange> selected_formats = std::nullopt,
-        ExpertSwiGLUActivationPolicy activation = {})
+        ExpertSwiGLUActivationPolicy activation = {},
+        CrossTierArithmeticGeometry geometry = {})
     {
         using namespace native_quantised_transfer_parity_detail;
         using CpuKernel =
@@ -746,11 +756,15 @@ namespace llaminar2::test
         if (range.begin >= range.end || range.end > formats.size())
             throw std::invalid_argument("Cross-tier parity format range is outside the source inventory");
 
-        // Qwen3.5-122B production expert geometry. Both K widths exercise the
-        // complete GPU-aligned expert tree, while M=65 crosses from the
-        // verifier family into the scalable prefill family.
-        constexpr int kDModel = 3072;
-        constexpr int kIntermediate = 1024;
+        // Both K widths must exercise the complete GPU-aligned expert tree.
+        // Separately, M=65 crosses into the scalable prefill family. Visit
+        // production hidden/intermediate strides, not a smaller proxy width.
+        const int d_model = geometry.hidden;
+        const int intermediate = geometry.intermediate;
+        if (d_model < 512 || intermediate < 512 || d_model % 256 || intermediate % 256)
+            throw std::invalid_argument("Cross-tier proof requires complete source blocks and K partitions");
+        const auto kDModel = static_cast<std::size_t>(d_model);
+        const auto kIntermediate = static_cast<std::size_t>(intermediate);
         constexpr int kNumExperts = 1;
         constexpr int kTopK = 1;
         constexpr int kMaximumRows = 65;
@@ -1023,16 +1037,16 @@ namespace llaminar2::test
                         .input_q8 = hidden_q8.data(),
                         .output = cpu_gate.data(),
                         .rows = rows,
-                        .n = kIntermediate,
-                        .ldc = kIntermediate,
+                        .n = intermediate,
+                        .ldc = intermediate,
                     },
                     {
                         .kernel = cpu_kernels[1].get(),
                         .input_q8 = hidden_q8.data(),
                         .output = cpu_up.data(),
                         .rows = rows,
-                        .n = kIntermediate,
-                        .ldc = kIntermediate,
+                        .n = intermediate,
+                        .ldc = intermediate,
                     },
                 }};
                 const std::array<CpuDescriptor, 1> down{{{
@@ -1040,8 +1054,8 @@ namespace llaminar2::test
                     .input_q8 = cpu_activation_q8.data(),
                     .output = cpu_output.data(),
                     .rows = rows,
-                    .n = kDModel,
-                    .ldc = kDModel,
+                    .n = d_model,
+                    .ldc = d_model,
                 }}};
                 using PartialStorage = llaminar2::test::NativeQuantisedTestPartialStorage;
                 PartialStorage grouped_partials(std::max(
@@ -1411,7 +1425,7 @@ namespace llaminar2::test
                         ASSERT_TRUE(gpu_kernel->prepareRouteLaunch(router.get(), {
                             .kind = MoERouteLaunchKind::RuntimeDecode,
                             .physical_rows = 1,
-                            .d_model = kDModel,
+                            .d_model = d_model,
                             .num_experts = kNumExperts,
                             .top_k = kTopK,
                         }));

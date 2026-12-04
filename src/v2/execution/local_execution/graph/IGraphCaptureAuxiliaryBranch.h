@@ -11,6 +11,7 @@
  */
 
 #pragma once
+#include "kernels/common/NativeCooperativeKernel.h"
 
 #include "backends/DeviceId.h"
 #include "collective/LocalTPCaptureSourceDefinition.h"
@@ -111,6 +112,7 @@ namespace llaminar2
     {
         const void *authority_identity = nullptr; ///< Stable model-lifetime owner.
         DeviceId device = DeviceId::invalid();    ///< Exact branch GPU.
+        NativeCoResidencyReservation co_residency; ///< Native processors potentially occupied until main terminal.
         std::function<std::unique_ptr<IGraphCaptureAuxiliaryBranch>()>
             create; ///< Cold, allocation-permitted construction callback.
 
@@ -128,7 +130,7 @@ namespace llaminar2
         [[nodiscard]] bool empty() const noexcept
         {
             return authority_identity == nullptr && !device.is_valid() &&
-                   !create;
+                   !create && co_residency == NativeCoResidencyReservation::none();
         }
     };
 } // namespace llaminar2

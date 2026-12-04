@@ -47,6 +47,7 @@
 
 namespace llaminar2
 {
+    struct MoEOverlayHostedDispatchPackLaunch;
     class MoEIntermediateShardDescriptorDeclaration;
     class OriginalM1HiddenQ8Binding;
     class OriginalM1HiddenQ8ReadView;
@@ -1814,6 +1815,20 @@ namespace llaminar2
         {
             (void)launch;
             (void)packet;
+            return false;
+        }
+
+        /**
+         * @brief Enqueue live original hosted dispatch payload on its retained producer stream.
+         * @param launch Exact stream of the existing ticket owner.
+         * @param ticket Immutable mapped ticket geometry and source placement.
+         * @return Whether the selected backend accepted this exact captured policy.
+         */
+        virtual bool packMoEOverlayHostedDispatchTicket(const MoEKernelLaunchContext &launch,
+            const MoEOverlayHostedDispatchPackLaunch &ticket)
+        {
+            (void)launch;
+            (void)ticket;
             return false;
         }
 

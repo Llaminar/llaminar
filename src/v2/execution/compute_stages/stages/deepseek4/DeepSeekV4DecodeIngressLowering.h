@@ -1,0 +1,78 @@
+/**
+ * @file DeepSeekV4DecodeIngressLowering.h
+ * @brief Declarative pre-attention contraction of original DeepSeek-V4 decode and prefill graphs.
+ *
+ * Names the original local HC/projection/head transforms and optional
+ * prefill compact state roles. Sparse attention and CSA score/shortlist
+ * remain separate consumers of the original bank and query frontier.
+ */
+#pragma once
+
+#include "DeepSeekV4ExactDecodeRow.h"
+#include "execution/local_execution/graph/GraphComposer.h"
+#include "kernels/common/DeviceRowRange.h"
+#include <variant>
+
+namespace llaminar2::deepseek4
+{
+    /** @brief The exact retained prefill chunk authority for the local arithmetic region. */
+    struct ExactPrefillIngressRows
+    {
+        DeviceId device;
+        DeviceRowRange rows;
+        const std::int32_t *positions;
+        /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
+        [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
+            DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
+    };
+
+    /** @brief Distinct live authorities for one common set of original graph roles. */
+    using AttentionIngressRows = std::variant<ExactDecodeRow, ExactPrefillIngressRows>;
+
+    /** @brief Original prefill publications, linked pool-read completion before carry reuse. */
+    struct PrefillCompactStateRegion
+    {
+        GraphNodeRef pool;
+        GraphNodeRef carry;
+    };
+
+    /** @brief The two projection producers and optional ordered compact state for one original compressor. */
+    struct DecodeCompressorRegion
+    {
+        GraphNodeRef kv;
+        GraphNodeRef score;
+        std::optional<PrefillCompactStateRegion> publication;
+    };
+
+    /** @brief Original CSA-only pre-attention producers and their indexer compressor. */
+    struct DecodeIndexerRegion
+    {
+        DecodeCompressorRegion compressor;
+        GraphNodeRef weights;
+        GraphNodeRef query;
+        GraphNodeRef queryFinish;
+    };
+
+    /** @brief Typed original roles for the window/HCA/CSA local compute region. */
+    struct DecodeIngressRegion
+    {
+        GraphNodeRef normalized;
+        GraphNodeRef queryA;
+        GraphNodeRef queryBottleneck;
+        GraphNodeRef queryB;
+        GraphNodeRef queryFinish;
+        GraphNodeRef rawKV;
+        GraphNodeRef rawFinish;
+        std::optional<DecodeCompressorRegion> compressor;
+        std::optional<DecodeIndexerRegion> indexer;
+    };
+
+    /**
+     * @brief Replace the original local pre-attention arithmetic with its one-grid CUDA body.
+     * @param graph Original cold participant-local attention graph, with all consumers already declared.
+     * @param rows Original ordinary decode position or prefill-prefix owner.
+     * @param region Exact original local projection and head roles.
+     * @throws std::invalid_argument If the graph contains a wrong stage, operand or external edge.
+     */
+    void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region);
+} // namespace llaminar2::deepseek4

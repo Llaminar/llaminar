@@ -31,6 +31,7 @@
 #include "kernels/KernelFactory.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
+#include "backends/cuda/CUDAGraphCapture.h"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -41,6 +42,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 using namespace llaminar2::deepseek4;
@@ -485,7 +487,7 @@ float warpProjection(WeightFormat format, const void *weight, int output, int wi
 } // namespace
 
 /**
- * @test The row-tiled grouped projection keeps the single-row warp arithmetic bit for bit.
+ * @test Retained row-tiled grouped projection replays the original lane order bit for bit.
  *
  * Regression: one warp per (row, output) re-read every weight row for every
  * prefill token; on the release model it took about 82% of prefill GPU time.
@@ -493,9 +495,11 @@ float warpProjection(WeightFormat format, const void *weight, int output, int wi
  * columns exercise partial row tiles, a partial output tile, live rows below
  * the admitted extent and (BF16/FP32) a width that is not a multiple of 32.
  */
-TEST_F(DeepSeekV4CUDAKernels, GroupedProjectionTilesKeepSingleRowArithmetic)
+TEST_F(DeepSeekV4CUDAKernels, GroupedProjectionTileArithmeticReplay)
 {
-    const int groups = 3, rank = 45, capacity = 40, live = 37;
+    const int groups = 3, rank = 45, capacity = 40;
+    int device = -1;
+    CUDA_OK(cudaGetDevice(&device));
     for (const auto format : {WeightFormat::Q8_0, WeightFormat::BF16, WeightFormat::FP32})
     {
         const int width = format == WeightFormat::Q8_0 ? 544 : 300;
@@ -533,27 +537,154 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedProjectionTilesKeepSingleRowArithmetic)
         DeviceBuffer<std::int32_t> dLive(1);
         upload(dX, x);
         upload(dW, weight);
-        upload(dLive, std::vector<std::int32_t>{live});
-        upload(dOut, std::vector<float>(static_cast<std::size_t>(capacity) * outputs, -3.0f));
+        llaminar2::CUDAGraphCapture capture(stream_, device);
+        ASSERT_TRUE(capture.beginCapture());
         gpu_->groupedProjection({{capacity, dLive.data}, groups, rank, width, format, dW.data, dX.data, dOut.data},
                                 stream_);
-        const auto out = download(dOut);
-        for (int r = 0; r < capacity; ++r)
+        ASSERT_TRUE(capture.endCapture());
+        ASSERT_TRUE(capture.instantiate());
+        std::vector<float> oracle(dOut.count);
+        for (int row = 0; row < capacity; ++row)
             for (std::size_t o = 0; o < outputs; ++o)
             {
-                const float got = out[static_cast<std::size_t>(r) * outputs + o];
-                if (r >= live)
-                {
-                    ASSERT_EQ(qat::bitsOf(got), qat::bitsOf(-3.0f)) << "row " << r << " beyond the live count was written";
-                    continue;
-                }
                 const int g = static_cast<int>(o) / rank;
-                const float expected = warpProjection(format, weight.data(), static_cast<int>(o), width,
-                    x.data() + (static_cast<std::size_t>(r) * groups + g) * width);
-                ASSERT_EQ(qat::bitsOf(got), qat::bitsOf(expected)) << "row " << r << " output " << o;
+                oracle[static_cast<std::size_t>(row) * outputs + o] =
+                    warpProjection(format, weight.data(), static_cast<int>(o), width,
+                        x.data() + (static_cast<std::size_t>(row) * groups + g) * width);
             }
+        const std::vector<float> guard(dOut.count, -3.0f);
+        for (int live : {37, 1, 0, 40, 17, 1})
+        {
+            SCOPED_TRACE(live);
+            upload(dLive, std::vector<std::int32_t>{live});
+            upload(dOut, guard);
+            ASSERT_TRUE(capture.launch());
+            const auto out = download(dOut);
+            for (int row = 0; row < capacity; ++row)
+                for (std::size_t o = 0; o < outputs; ++o)
+                {
+                    const auto index = static_cast<std::size_t>(row) * outputs + o;
+                    ASSERT_EQ(qat::bitsOf(out[index]), qat::bitsOf(row < live ? oracle[index] : guard[index]))
+                        << "row " << row << " output " << o;
+                }
+        }
     }
 }
+
+/**
+ * @test Replay the exact original ring and pool at completion, noncompletion and reuse.
+ * The split CUDA chain records the expected bytes; the fused CTA must leave
+ * unrelated slots and both physical guards untouched, without a deferred site.
+ */
+TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
+{
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    DeviceBuffer<std::int32_t> pos(1);
+    for (const auto g : {CompressorGeometry{4, 512, 16, CompressedStream::Attention, 64},
+                         CompressorGeometry{128, 512, 16, CompressedStream::Attention, 64},
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0}})
+    {
+        SCOPED_TRACE(g.ratio);
+        SCOPED_TRACE(static_cast<int>(g.stream));
+        const int width = g.projectionWidth();
+        const std::size_t stateWords = static_cast<std::size_t>(g.stateRows()) * width;
+        DeviceBuffer<float> kv(width), score(width), ape(g.ratio * width), gain(g.headDim),
+            stateKV(stateWords + 2), stateScore(stateWords + 2);
+        DeviceBuffer<std::uint8_t> pool(static_cast<std::size_t>(g.poolRows) * g.entryBytes() + 8);
+        upload(ape, randomVector(ape.count, 173));
+        upload(gain, randomVector(gain.count, 151));
+        const auto initialKV = randomVector(stateKV.count, 213), initialScore = randomVector(stateScore.count, 137);
+        const std::vector<std::uint8_t> initialPool(pool.count, 0xfau);
+        const RowExtent row{1, nullptr};
+        const auto rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+        const CompressorPoolArgs pooling{row, g, pos.data, kv.data, score.data, ape.data, stateKV.data + 1,
+            stateScore.data + 1, gain.data, 1e-6f, rope, pool.data + 4};
+        llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal);
+        ASSERT_TRUE(control.beginCapture());
+        gpu_->compressorPool(pooling, stream_);
+        gpu_->compressorStore({row, g, pos.data, kv.data, score.data, ape.data, stateKV.data + 1,
+            stateScore.data + 1}, stream_);
+        ASSERT_TRUE(control.endCapture());
+        ASSERT_TRUE(control.instantiate());
+        ASSERT_TRUE(candidate.beginCapture());
+        gpu_->compressorCommitSingleRow(pooling, stateKV.data + 1, stateScore.data + 1, stream_);
+        ASSERT_TRUE(candidate.endCapture());
+        std::size_t count = 0u;
+        CUDA_OK(cudaGraphGetNodes(candidate.graph(), nullptr, &count));
+        ASSERT_EQ(count, 1u);
+        cudaGraphNode_t node{};
+        CUDA_OK(cudaGraphGetNodes(candidate.graph(), &node, &count));
+        cudaKernelNodeParams params{};
+        CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+        EXPECT_EQ(params.gridDim.x, 1u);
+        EXPECT_EQ(params.gridDim.y, 1u);
+        EXPECT_EQ(params.gridDim.z, 1u);
+        ASSERT_TRUE(candidate.instantiate());
+        EXPECT_EQ(candidate.loweredLiveLaunchSiteCount(), 0u);
+        using State = std::tuple<std::vector<float>, std::vector<float>, std::vector<std::uint8_t>>;
+        const State frozen{initialKV, initialScore, initialPool};
+        const auto run = [&](auto &graph, const State &in) -> State {
+            upload(stateKV, std::get<0>(in));
+            upload(stateScore, std::get<1>(in));
+            upload(pool, std::get<2>(in));
+            EXPECT_TRUE(graph.launch());
+            return {download(stateKV), download(stateScore), download(pool)};
+        };
+        const auto byteEqual = [](const auto &a, const auto &b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a.front())) == 0;
+        };
+        for (const auto start : {0, g.ratio - 2, 2 * g.ratio - 2, g.ratio - 1})
+        {
+            State initial = frozen;
+            for (int p = start; p < start + 5; ++p)
+            {
+                SCOPED_TRACE(p);
+                upload(pos, std::vector<std::int32_t>{p});
+                upload(kv, randomVector(kv.count, 237 + p));
+                upload(score, randomVector(score.count, 167 + p));
+                const auto expected = run(control, initial);
+                const auto actual = run(candidate, initial);
+                EXPECT_TRUE(byteEqual(std::get<0>(expected), std::get<0>(actual)));
+                EXPECT_TRUE(byteEqual(std::get<1>(expected), std::get<1>(actual)));
+                EXPECT_EQ(std::get<2>(expected), std::get<2>(actual));
+                const auto carryBegin = 1u + static_cast<std::size_t>(p % g.stateRows()) * width;
+                const auto unchanged = [&](const auto &output, const auto &prior) {
+                    const auto end = carryBegin + width;
+                    EXPECT_EQ(std::memcmp(output.data(), prior.data(), carryBegin * sizeof(float)), 0);
+                    EXPECT_EQ(std::memcmp(output.data() + end, prior.data() + end,
+                        (output.size() - end) * sizeof(float)), 0);
+                };
+                unchanged(std::get<0>(actual), std::get<0>(initial));
+                unchanged(std::get<1>(actual), std::get<1>(initial));
+                const auto &after = std::get<2>(actual);
+                const auto &before = std::get<2>(initial);
+                const auto entry = 4u + static_cast<std::size_t>(p / g.ratio) * g.entryBytes();
+                if (p % g.ratio == g.ratio - 1)
+                {
+                    EXPECT_TRUE(std::equal(after.begin(), after.begin() + entry, before.begin()));
+                    const auto end = entry + g.entryBytes();
+                    EXPECT_TRUE(std::equal(after.begin() + end, after.end(), before.begin() + end));
+                }
+                else
+                    EXPECT_EQ(before, after);
+                initial = actual;
+            }
+        }
+        EXPECT_THROW(gpu_->compressorCommitSingleRow(pooling, stateScore.data + 1, stateKV.data + 1, stream_),
+            std::invalid_argument);
+    }
+}
+
+#include "DeepSeekV4DecodeOutputReplay.inc"
+#include "DeepSeekV4DecodeIngressReplay.inc"
+#include "DeepSeekV4PrefillTileReplay.inc"
+#include "DeepSeekV4PrefillProjectionWaveReplay.inc"
+#include "DeepSeekV4PrefillIngressReplay.inc"
+#include "DeepSeekV4NativeAttentionReplay.inc"
+#include "DeepSeekV4PrefillPostAttentionReplay.inc"
+#include "DeepSeekV4PackedExpertDecodeReplay.inc"
+#include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
 {
