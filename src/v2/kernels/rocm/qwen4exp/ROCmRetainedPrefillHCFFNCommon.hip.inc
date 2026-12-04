@@ -145,7 +145,8 @@
                 } sym;
             };
             int sIdx[kMoENumWaves][kMoETM];
-        } moe; // 21,248 B on gfx906 (KB=8, bank-conflict-free +16B stride), 20,992 B on gfx1100 <= 21,504 B
+            int wi;
+        } moe; // 21,264 B on gfx906 (KB=8, bank-conflict-free +16B stride), 21,008 B on gfx1100 <= 21,504 B
 #if defined(__GFX9__)
         struct
         {
@@ -176,6 +177,27 @@
                 alignas(16) std::uint16_t sOutW[4][kMoEDnTM][64];   // 12,288 B -> wave64 barrier-free 128B NT stores!
             };
         } moe_dn; // 17,376 B <= 21,504 B (supports TM=24 on C1 and TM=16 on C2!)
+#if defined(__GFX9__)
+        struct
+        {
+            union
+            {
+                struct
+                {
+                    struct MoEDn16SABlock
+                    {
+                        alignas(16) int4 a[kMoETM][2];
+                        alignas(16) int4 pad;
+                    };
+                    MoEDn16SABlock sA[kMoEKB];        // 2,640 B
+                    float2 sMeta[kMoEKB][kMoETM];     //   640 B
+                } comp;
+                alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (XOR-swizzled 0-conflict DualOut!)
+            } u;
+            int sSlot[kMoETM];
+            int ti;
+        } moe_dn2; // 16,464 B << 21,504 B (single-pass 512-col 2Col x TM16 Down!)
+#endif
         struct
         {
             int eid[kDeviceMoEMaxTopK];

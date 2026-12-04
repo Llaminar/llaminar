@@ -3704,11 +3704,12 @@ void native_quantised_q8_direct_kernel(
 }
 
 /**
- * @brief Balanced-prefetch BPT=1 Direct 64x64 Q8_0 prefill GEMM (MB=3 = 12 waves/CU on gfx906).
+ * @brief Balanced-prefetch BPT=2 Direct 64x64 Q8_0 prefill GEMM (MB=3 = 12 waves/CU on gfx906).
  *
- * Splits global prefetch evenly across all 256 threads (1 uint4/thread: 0..127 load A,
- * 128..255 load B; 9.7 KB LDS) so gfx906 stays at 84 VGPRs / 0B spills and hits 3 waves/SIMD
- * (20.8-22.2 TOPS cold HBM2) while preserving exact serial-M1 partition reduction order.
+ * Splits global prefetch evenly across all 256 threads (0..127 load 2x uint4 of A via saddr,
+ * 128..255 load 2x uint4 of B via saddr; 18,432 B LDS <= 21,504 B) with software-pipelined
+ * LDS av/bv double-buffering so gfx906 stays at 78 VGPRs / 0B spills and hits ~26.15 TOPS
+ * while preserving exact serial-M1 partition reduction order (0-ULP bit-exact).
  */
 #if defined(__GFX9__)
 __global__ __launch_bounds__(256, 3)
@@ -3737,52 +3738,112 @@ void native_quantised_q8_direct_64x64_b1_mb3_kernel(
     const int n_block = __builtin_amdgcn_readfirstlane(bx * NT);
     const int m_block = __builtin_amdgcn_readfirstlane(by * MT);
     if (m_block >= eff_M || n_block >= N) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    int m_base = (tid & 15) * 4, n_base = (tid >> 4) * 4;
-#if defined(__GFX9__)
-    {
-        const int wave = tid >> 6, lane = tid & 63;
-        n_base = ((wave & 1) * 8 + (lane & 7)) * 4;
-        m_base = ((wave >> 1) * 8 + (lane >> 3)) * 4;
-    }
-#endif
     const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
     const int bpp = __builtin_amdgcn_readfirstlane((bpr + serial_m1_kblocks - 1) / serial_m1_kblocks);
     if (bpr <= 0) return;
 
-    __shared__ __align__(16) int32_t sA[2][8][MT + 4];
-    __shared__ __align__(16) int32_t sB[2][8][NT + 4];
-    __shared__ __align__(16) float sAs[2][MT];
-    __shared__ __align__(16) float sBs[2][NT];
+    auto fresh_tid = []() __attribute__((always_inline)) -> int {
+        int t = static_cast<int>(threadIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__("" : "+v"(t));
+#endif
+        return t;
+    };
+    auto ld_u4 = [](const void *base, std::uint32_t off) __attribute__((always_inline)) -> uint4 {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        const u32x4 v = *reinterpret_cast<const u32x4 __attribute__((address_space(1))) *>(p + off);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *reinterpret_cast<const uint4 *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    };
+    auto ld_u32 = [](const void *base, std::uint32_t off) __attribute__((always_inline)) -> std::uint32_t {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return *reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(p + off);
+#else
+        return *reinterpret_cast<const std::uint32_t *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    };
+    auto ld_u16 = [](const void *base, std::uint32_t off) __attribute__((always_inline)) -> std::uint16_t {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        return *reinterpret_cast<const std::uint16_t __attribute__((address_space(1))) *>(p + off);
+#else
+        return *reinterpret_cast<const std::uint16_t *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+    };
 
-    const bool isB = (__builtin_amdgcn_readfirstlane(tid >= 128) != 0);
-    const int sub = tid & 127, idx64 = sub >> 1, half4 = sub & 1;
-    const uint32_t st_off = static_cast<uint32_t>(half4 * 4 * (MT + 4) + idx64);
-    const int g_lim = isB ? N : eff_M;
-    const int safe_g = min((isB ? n_block : m_block) + idx64, g_lim - 1);
-    const uint8_t* ptr_vec = isB
-        ? (d_payload + static_cast<size_t>(safe_g) * 32u + static_cast<size_t>(half4) * 16u)
-        : (reinterpret_cast<const uint8_t*>(d_A_int8) + static_cast<size_t>(safe_g) * K + static_cast<size_t>(half4) * 16u);
-    const uint32_t stride_vec = isB ? (static_cast<uint32_t>(N) * 32u) : 32u;
+    const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
+    const std::uint32_t uBpr = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(bpr));
+    const bool mFull = (m_block + MT <= eff_M);
+    const bool nFull = (n_block + NT <= N);
 
-    uint4 pref{}; uint32_t pref_sc = 0u;
-    auto issue = [&](int blk) __attribute__((always_inline)) {
-        pref = *reinterpret_cast<const uint4*>(ptr_vec);
-        ptr_vec += stride_vec;
-        if (st_off < 64u) {
-            if (isB) pref_sc = static_cast<uint32_t>(d_block_scales[static_cast<size_t>(blk) * N + safe_g]);
-            else pref_sc = __float_as_uint(d_scales_A_blockwise[static_cast<size_t>(safe_g) * bpr + blk]);
+    // 18,432 B <= 21,504 B (3 CTAs/CU on gfx906, 0 LDS bank conflicts on 16x4 int4 reads!)
+    __shared__ __align__(16) int4 sA[2][2][8][16];
+    __shared__ __align__(16) int4 sB[2][2][8][16];
+    __shared__ __align__(16) float4 sAs[2][2][16];
+    __shared__ __align__(16) float4 sBs[2][2][16];
+
+    uint4 p0{}, p1{};
+    std::uint32_t psc = 0u;
+    auto issue = [&](int blkBase) __attribute__((always_inline)) {
+        const int t = fresh_tid();
+        if (t < 128)
+        {
+            const int bp = t & 1, idx64 = t >> 1;
+            const int gb = min(blkBase + bp, bpr - 1);
+            const int gm = mFull ? (m_block + idx64) : min(m_block + idx64, eff_M - 1);
+            const std::uint32_t ab = static_cast<std::uint32_t>(gm) * uBpr + static_cast<std::uint32_t>(gb);
+            p0 = ld_u4(d_A_int8, ab * 32u);
+            p1 = ld_u4(d_A_int8, ab * 32u + 16u);
+            psc = ld_u32(d_scales_A_blockwise, ab * 4u);
+        }
+        else
+        {
+            const int lw = t - 128, bp = lw >> 6, idx64 = lw & 63;
+            const int gb = min(blkBase + bp, bpr - 1);
+            const int gn = nFull ? (n_block + idx64) : min(n_block + idx64, N - 1);
+            const std::uint32_t wb = static_cast<std::uint32_t>(gb) * uN + static_cast<std::uint32_t>(gn);
+            p0 = ld_u4(d_payload, wb * 32u);
+            p1 = ld_u4(d_payload, wb * 32u + 16u);
+            psc = static_cast<std::uint32_t>(ld_u16(d_block_scales, wb * 2u));
         }
     };
     auto stage = [&](int buf) __attribute__((always_inline)) {
-        int32_t* dst = (isB ? &sB[buf][0][0] : &sA[buf][0][0]) + st_off;
-        dst[0 * (MT + 4)] = static_cast<int32_t>(pref.x);
-        dst[1 * (MT + 4)] = static_cast<int32_t>(pref.y);
-        dst[2 * (MT + 4)] = static_cast<int32_t>(pref.z);
-        dst[3 * (MT + 4)] = static_cast<int32_t>(pref.w);
-        if (st_off < 64u) {
-            if (!isB) sAs[buf][st_off] = __uint_as_float(pref_sc);
-            else sBs[buf][st_off] = __half2float(__ushort_as_half(static_cast<uint16_t>(pref_sc)));
+        const int t = fresh_tid();
+        if (t < 128)
+        {
+            const int bp = t & 1, idx64 = t >> 1;
+            auto *sA32 = reinterpret_cast<std::int32_t (*)[64]>(sA[buf][bp]);
+            sA32[0][idx64] = static_cast<std::int32_t>(p0.x);
+            sA32[1][idx64] = static_cast<std::int32_t>(p0.y);
+            sA32[2][idx64] = static_cast<std::int32_t>(p0.z);
+            sA32[3][idx64] = static_cast<std::int32_t>(p0.w);
+            sA32[4][idx64] = static_cast<std::int32_t>(p1.x);
+            sA32[5][idx64] = static_cast<std::int32_t>(p1.y);
+            sA32[6][idx64] = static_cast<std::int32_t>(p1.z);
+            sA32[7][idx64] = static_cast<std::int32_t>(p1.w);
+            reinterpret_cast<float *>(sAs[buf][bp])[idx64] = __uint_as_float(psc);
+        }
+        else
+        {
+            const int lw = t - 128, bp = lw >> 6, idx64 = lw & 63;
+            auto *sB32 = reinterpret_cast<std::int32_t (*)[64]>(sB[buf][bp]);
+            sB32[0][idx64] = static_cast<std::int32_t>(p0.x);
+            sB32[1][idx64] = static_cast<std::int32_t>(p0.y);
+            sB32[2][idx64] = static_cast<std::int32_t>(p0.z);
+            sB32[3][idx64] = static_cast<std::int32_t>(p0.w);
+            sB32[4][idx64] = static_cast<std::int32_t>(p1.x);
+            sB32[5][idx64] = static_cast<std::int32_t>(p1.y);
+            sB32[6][idx64] = static_cast<std::int32_t>(p1.z);
+            sB32[7][idx64] = static_cast<std::int32_t>(p1.w);
+            reinterpret_cast<float *>(sBs[buf][bp])[idx64] = __half2float(__ushort_as_half(static_cast<std::uint16_t>(psc)));
         }
     };
 
@@ -3790,48 +3851,77 @@ void native_quantised_q8_direct_64x64_b1_mb3_kernel(
     issue(0); stage(0); __syncthreads();
     int cur = 0, part_cnt = 0;
     #pragma clang loop unroll(disable)
-    for (int blk = 0; blk < bpr; ++blk) {
-        const bool hasNext = (blk + 1 < bpr);
-        if (hasNext) issue(blk + 1);
-        int32_t d[4][4];
-        #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int4 av = *reinterpret_cast<const int4*>(&sA[cur][g][m_base]);
-            const int4 bv = *reinterpret_cast<const int4*>(&sB[cur][g][n_base]);
-            const int32_t a4[4] = {av.x, av.y, av.z, av.w}, b4[4] = {bv.x, bv.y, bv.z, bv.w};
+    for (int blk = 0; blk < bpr; blk += 2)
+    {
+        const bool hasNext = (blk + 2 < bpr);
+        if (hasNext) issue(blk + 2);
+        auto doSlot = [&](int s) __attribute__((always_inline)) {
+            if (blk + s >= bpr) return;
+            const int tc = fresh_tid();
+            const int mr4 = tc & 15;
+            const int nc4 = tc >> 4;
+            int4 av = sA[cur][s][0][mr4];
+            int4 bv = sB[cur][s][0][nc4];
+            float4 as4{}, bs4{};
+            std::int32_t d[4][4];
+            #pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                int4 an{}, bn{};
+                if (g < 7)
+                {
+                    an = sA[cur][s][g + 1][mr4];
+                    bn = sB[cur][s][g + 1][nc4];
+                }
+                else
+                {
+                    as4 = sAs[cur][s][mr4];
+                    bs4 = sBs[cur][s][nc4];
+                }
+                const std::int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                const std::int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        d[i][j] = (g == 0) ? ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
+                                           : ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
+                av = an;
+                bv = bn;
+            }
+            const float af[4] = {as4.x, as4.y, as4.z, as4.w};
+            const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
             #pragma unroll
             for (int i = 0; i < 4; ++i)
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    d[i][j] = (g == 0) ? ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
-                                       : ::llaminar2::rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
-        }
-        const float4 bs4 = *reinterpret_cast<const float4*>(&sBs[cur][n_base]);
-        const float bs[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float asi = sAs[cur][m_base + i];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                part_acc[i][j] = rocm_native_quantised_commit_single_scale_block(part_acc[i][j], d[i][j], bs[j], asi);
-        }
-        if (++part_cnt == bpp || blk + 1 == bpr) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
+                    part_acc[i][j] = rocm_native_quantised_commit_single_scale_block(part_acc[i][j], d[i][j], bf[j], af[i]);
+            if (++part_cnt == bpp || blk + s + 1 == bpr)
+            {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    reg_tot[i][j] = __fadd_rn(reg_tot[i][j], part_acc[i][j]);
-                    part_acc[i][j] = 0.0f;
-                }
-            part_cnt = 0;
-        }
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        reg_tot[i][j] = __fadd_rn(reg_tot[i][j], part_acc[i][j]);
+                        part_acc[i][j] = 0.0f;
+                    }
+                part_cnt = 0;
+            }
+        };
+        doSlot(0);
+        doSlot(1);
         if (hasNext) { cur ^= 1; stage(cur); __syncthreads(); }
     }
-    const bool mFull = (m_block + MT <= eff_M), nFull = (n_block + NT <= N);
+    const int to = fresh_tid();
+    const int m_base = (to & 15) * 4;
+    const int n_base = (to >> 4) * 4;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; ++i)
+    {
         const int gm = m_block + m_base + i;
-        if (mFull || gm < eff_M) {
+        if (mFull || gm < eff_M)
+        {
             if (nFull)
                 *reinterpret_cast<float4*>(d_output + static_cast<size_t>(gm) * N + n_block + n_base) =
                     make_float4(reg_tot[i][0], reg_tot[i][1], reg_tot[i][2], reg_tot[i][3]);
