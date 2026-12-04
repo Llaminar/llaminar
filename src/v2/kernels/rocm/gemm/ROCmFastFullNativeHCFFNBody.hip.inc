@@ -1039,10 +1039,11 @@ __device__ __forceinline__ FastBlockOperand<CB> fastPreloadBlockPtr(
     constexpr unsigned n4 = rem8 / 4u;
     constexpr unsigned rem4 = rem8 % 4u;
     unsigned widx = 0u;
+    constexpr bool kSingleInstrNt16 = NonTemporal && (n16 == 1u) && (n8 == 0u) && (n4 == 0u) && (rem4 == 0u);
     if constexpr (n16 > 0u) {
 #pragma unroll
         for (unsigned v = 0u; v < n16; ++v) {
-            const int4 data = NonTemporal
+            const int4 data = kSingleInstrNt16
                 ? full_hc_native::ntWeightRead<int4>(src + v * 16u)
                 : globalWeight<int4>(src + v * 16u);
             op.words[widx + 0u] = static_cast<std::uint32_t>(data.x);
@@ -1080,7 +1081,16 @@ __device__ __forceinline__ FastBlockOperand<CB> fastPreloadBlockPtr(
             }
         }
     } else {
-        if (metadata_layout == 0u && nativeQuantisedScalePlaneBytes(CB) == 2u) {
+        if constexpr (!::llaminar2::native_quantised_superblock::isSuperblockCoded(CB) &&
+                      nativeQuantisedScalePlaneBytes(CB) == 2u) {
+            // Direct per-block 16-bit metadata (Q4_0, IQ4_NL, Q5_0, Q8_0, Q2_0, etc.):
+            // eliminates runtime metadata_layout branch and keeps .text compact.
+            const std::uint32_t primary = globalWeight<std::uint16_t>(scales + lin);
+            std::uint32_t secondary = 0u;
+            if constexpr (Traits::requires_secondary_metadata)
+                secondary = globalWeight<std::uint16_t>(mins + lin);
+            op.scale_pair = primary | (secondary << 16);
+        } else if (metadata_layout == 0u && nativeQuantisedScalePlaneBytes(CB) == 2u) {
             const std::uint32_t primary = globalWeight<std::uint16_t>(scales + lin);
             std::uint32_t secondary = 0u;
             if constexpr (Traits::requires_secondary_metadata)
@@ -3070,9 +3080,9 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
     if constexpr (CompactFastPath && GateCB != kFastDynamicCodebook &&
                   !(GateCB == 5u && UpCB == 5u) && !AllowExpanded) {
         if (__builtin_expect(explicit_owners == 0u || cohorts != routes, 0)) __builtin_trap();
-        const unsigned first = (explicit_rank * F) / explicit_owners;
-        const unsigned last = ((explicit_rank + 1u) * F) / explicit_owners;
-        const unsigned count = last - first;
+        const unsigned first = waveUniform((explicit_rank * F) / explicit_owners);
+        const unsigned last = waveUniform(((explicit_rank + 1u) * F) / explicit_owners);
+        const unsigned count = waveUniform(last - first);
         if (count == 0u) return;
         const unsigned wave = waveUniform(tid >> 6);
         const unsigned lane = lane64();
@@ -3117,59 +3127,75 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
         const unsigned r_parts = waveUniform(rec.parts);
         const unsigned r_width = waveUniform(rec.partition_blocks);
         const std::uint8_t r_cb = waveUniform(rec.codebook);
-        float acc = 0.0f;
-        if (lc < count && waveUniform(rec.ready) && part_id < r_parts) {
-            const unsigned bf = part_id * r_width;
-            const unsigned bl = (bf < blocks) ? min(blocks, bf + r_width) : bf;
-            if constexpr (GateCB == UpCB) {
-                if (__builtin_expect(r_cb != GateCB, 0)) __builtin_trap();
-                if constexpr (kGridBytesG > 0u) {
-                    acc = use_lds_grid
-                        ? fastCompactPartitionPipelined<GateCB, true>(
-                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                            first + lc, F, bf, bl, q8_lds, iq_grid_lds)
-                        : fastCompactPartitionPipelined<GateCB, false>(
-                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                            first + lc, F, bf, bl, q8_lds, nullptr);
-                } else {
-                    acc = fastCompactPartitionPipelined<GateCB, false>(
-                        decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                        waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                        first + lc, F, bf, bl, q8_lds, nullptr);
-                }
-            } else {
-                if (r_cb == GateCB) {
-                    acc = fastCompactPartitionPipelined<GateCB, false>(
-                        decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                        waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                        first + lc, F, bf, bl, q8_lds, nullptr);
-                } else if (r_cb == UpCB) {
-                    acc = fastCompactPartitionPipelined<UpCB, false>(
-                        decoder, waveUniform(rec.payload), waveUniform(rec.scales),
-                        waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                        first + lc, F, bf, bl, q8_lds, nullptr);
-                } else {
-                    __builtin_trap();
-                }
-            }
-        }
         auto zb_lds = asLds<float>(panel_lds);
-        zb_lds[((is_up_wave ? 16u : 0u) + part_id) * 32u + lc] = acc;
         if (lane == 0u && (wave == 0u || wave == 8u))
             asLds<unsigned>(scratch.split_gate)[is_up_wave ? 1u : 0u] = r_parts;
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-        if (tid < count) {
-            const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
-            const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
-            float gf = 0.0f, uf = 0.0f;
-            for (unsigned p = 0u; p < g_p; ++p)
-                gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
-            for (unsigned p = 0u; p < u_p; ++p)
-                uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
-            asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + tid] =
-                decode_equivalent::swigluValue(gf, uf);
+
+#pragma unroll 1
+        for (unsigned tile_base = 0u; tile_base < count; tile_base = waveUniform(tile_base + 32u)) {
+            const unsigned u_tb = waveUniform(tile_base);
+            const unsigned tile_cnt = waveUniform(min(32u, count - u_tb));
+            float acc = 0.0f;
+            if (lc < tile_cnt && waveUniform(rec.ready) && part_id < r_parts) {
+                const unsigned bf = part_id * r_width;
+                const unsigned bl = (bf < blocks) ? min(blocks, bf + r_width) : bf;
+                const unsigned col = first + u_tb + lc;
+                if constexpr (GateCB == UpCB) {
+                    if (__builtin_expect(r_cb != GateCB, 0)) __builtin_trap();
+                    if constexpr (GateCB == 12u || GateCB == 14u || GateCB == 15u) {
+                        // CompactEligible guarantees avail_after_hidden >= 10496 >= 4096 + kGridBytesG (<=8192).
+                        if (__builtin_expect(!use_lds_grid, 0)) __builtin_trap();
+                        acc = fastCompactPartitionPipelined<GateCB, true>(
+                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                            col, F, bf, bl, q8_lds, iq_grid_lds);
+                    } else if constexpr (kGridBytesG > 0u) {
+                        acc = use_lds_grid
+                            ? fastCompactPartitionPipelined<GateCB, true>(
+                                decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                                waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                                col, F, bf, bl, q8_lds, iq_grid_lds)
+                            : fastCompactPartitionPipelined<GateCB, false>(
+                                decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                                waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                                col, F, bf, bl, q8_lds, nullptr);
+                    } else {
+                        acc = fastCompactPartitionPipelined<GateCB, false>(
+                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                            col, F, bf, bl, q8_lds, nullptr);
+                    }
+                } else {
+                    if (r_cb == GateCB) {
+                        acc = fastCompactPartitionPipelined<GateCB, false>(
+                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                            col, F, bf, bl, q8_lds, nullptr);
+                    } else if (r_cb == UpCB) {
+                        acc = fastCompactPartitionPipelined<UpCB, false>(
+                            decoder, waveUniform(rec.payload), waveUniform(rec.scales),
+                            waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                            col, F, bf, bl, q8_lds, nullptr);
+                    } else {
+                        __builtin_trap();
+                    }
+                }
+            }
+            zb_lds[((is_up_wave ? 16u : 0u) + part_id) * 32u + lc] = acc;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < tile_cnt) {
+                const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
+                const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
+                float gf = 0.0f, uf = 0.0f;
+                for (unsigned p = 0u; p < g_p; ++p)
+                    gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
+                for (unsigned p = 0u; p < u_p; ++p)
+                    uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
+                asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + u_tb + tid] =
+                    decode_equivalent::swigluValue(gf, uf);
+            }
+            if (u_tb + 32u < count)
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         }
         return;
     }
@@ -3210,31 +3236,39 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             waveUniform(LLAMINAR_FAST_SUFFIX_MASK(routed_gate)), H);
         const unsigned r_parts = waveUniform(rec.parts);
         const unsigned r_width = waveUniform(rec.partition_blocks);
-        float acc = 0.0f;
-        if (lc < count && waveUniform(rec.ready) && part_id < r_parts) {
-            const unsigned bf = part_id * r_width;
-            const unsigned bl = (bf < blocks) ? min(blocks, bf + r_width) : bf;
-            acc = fastPartitionDynamicLds(
-                waveUniform(rec.codebook), asLds<const FastIQTablesLds>(&scratch.iq_tables),
-                waveUniform(rec.payload), waveUniform(rec.scales),
-                waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
-                first + lc, F, bf, bl, q8_lds);
-        }
         auto zb_lds = asLds<float>(panel_lds);
-        zb_lds[((is_up_wave ? 16u : 0u) + part_id) * 32u + lc] = acc;
         if (lane == 0u && (wave == 0u || wave == 8u))
             asLds<unsigned>(scratch.split_gate)[is_up_wave ? 1u : 0u] = r_parts;
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-        if (tid < count) {
-            const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
-            const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
-            float gf = 0.0f, uf = 0.0f;
-            for (unsigned p = 0u; p < g_p; ++p)
-                gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
-            for (unsigned p = 0u; p < u_p; ++p)
-                uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
-            asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + tid] =
-                fastDynamicSwiglu(gf, uf);
+
+#pragma unroll 1
+        for (unsigned tile_base = 0u; tile_base < count; tile_base = waveUniform(tile_base + 32u)) {
+            const unsigned u_tb = waveUniform(tile_base);
+            const unsigned tile_cnt = waveUniform(min(32u, count - u_tb));
+            float acc = 0.0f;
+            if (lc < tile_cnt && waveUniform(rec.ready) && part_id < r_parts) {
+                const unsigned bf = part_id * r_width;
+                const unsigned bl = (bf < blocks) ? min(blocks, bf + r_width) : bf;
+                acc = fastPartitionDynamicLds(
+                    waveUniform(rec.codebook), asLds<const FastIQTablesLds>(&scratch.iq_tables),
+                    waveUniform(rec.payload), waveUniform(rec.scales),
+                    waveUniform(rec.mins), waveUniform(rec.emins), waveUniform(rec.metadata_layout),
+                    first + u_tb + lc, F, bf, bl, q8_lds);
+            }
+            zb_lds[((is_up_wave ? 16u : 0u) + part_id) * 32u + lc] = acc;
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (tid < tile_cnt) {
+                const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
+                const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
+                float gf = 0.0f, uf = 0.0f;
+                for (unsigned p = 0u; p < g_p; ++p)
+                    gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
+                for (unsigned p = 0u; p < u_p; ++p)
+                    uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
+                asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + u_tb + tid] =
+                    fastDynamicSwiglu(gf, uf);
+            }
+            if (u_tb + 32u < count)
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         }
         return;
     }
@@ -3966,7 +4000,10 @@ __device__ __forceinline__ void fastDownPhase(
                             const std::uint8_t mlay = lds_descs[r].metadata_layout;
                             const unsigned col = owned.begin + lc;
                             const std::size_t idx = std::size_t(b) * H + col;
-                            wv = full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes);
+                            // 16B Q4_K uses single-insn NT load; 20B Q5_K stays cached so wv+qhv share the 64B L2 line.
+                            wv = (DownCB == 5u)
+                                ? full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes)
+                                : globalWeight<int4>(pay + idx * kDownPayBytes);
                             if constexpr (DownCB == 7u)
                                 qhv = globalWeight<std::uint32_t>(pay + idx * kDownPayBytes + 16u);
                             else
@@ -4067,11 +4104,11 @@ __device__ __forceinline__ void fastDownPhase(
                     }
                 }
 
-                // Wave-rotated paired Q8_0 Shared Down (waves 2..8 start immediately after routed pass 1!).
+                // Reverse-wave paired Q8_0 Shared Down (waves 15..10 finish routed first -> balanced 2-pass CTA!).
                 const bool sh_rdy = waveUniform(lds_descs[routes].ready);
                 const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
                 const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
-                const unsigned sh_tid = (tid + 896u) & 1023u;
+                const unsigned sh_tid = tid ^ 960u;
                 const unsigned sh_pair = sh_tid >> 1;
                 const unsigned sh_hp = sh_tid & 1u;
 #pragma unroll 1
@@ -4542,11 +4579,11 @@ __device__ __forceinline__ void fastDownPhase(
                     }
                 }
 
-                // Wave-rotated Shared Down (overlaps with waves 0..1's final routed tasks!).
+                // Reverse-wave Shared Down (waves 15..10 finish routed first -> balanced 2-pass CTA!).
                 const bool sh_rdy = waveUniform(lds_descs[routes].ready);
                 const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
                 const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
-                const unsigned sh_tid = (tid + 896u) & 1023u;
+                const unsigned sh_tid = tid ^ 960u;
                 if constexpr (SharedCB == 19u) {
                     const unsigned sh_pair = sh_tid >> 1;
                     const unsigned sh_hp = sh_tid & 1u;
@@ -4984,7 +5021,7 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
             waveUniform((p1_S & 31u) == 0u && shared_tiles32 > 0u &&
                         LLAMINAR_FAST_SUFFIX_POLICY_MAX(shared_gate_policy) <= 16u &&
                         routes >= 2u && gdim >= 1u + shared_tiles32 + routes * 5u &&
-                        p1_F > 0u && p1_F <= 160u &&
+                        p1_F > 0u && p1_F <= 256u &&
                         2u * 16u * 32u * static_cast<unsigned>(sizeof(float)) <= avail_after_hidden);
         if constexpr (CompactFastPath) {
             if (__builtin_expect(!defer_ok, 0)) __builtin_trap();
@@ -5110,7 +5147,7 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
                 f_blocks > 0u && s_blocks > 0u && descs_bytes + terms_bytes <= avail_after_down_q8);
         }
         if constexpr (CompactFastPath) {
-            if (__builtin_expect(!descs_preloaded_ok || (values >> 2) > 640u, 0)) __builtin_trap();
+            if (__builtin_expect(!descs_preloaded_ok || (values >> 2) > 960u, 0)) __builtin_trap();
         }
         const bool descs_preloaded = CompactFastPath ? true : descs_preloaded_ok;
 
@@ -5121,14 +5158,18 @@ __global__ __launch_bounds__(1024, 1) void fastFullNativeHCFFNKernel(
             const unsigned wave = waveUniform(tid >> 6);
             if (wave < 5u) {
                 const unsigned n_quads = values >> 2;
-                if (CompactFastPath || __builtin_expect(n_quads <= 640u, 1)) {
+                if (CompactFastPath || __builtin_expect(n_quads <= 960u, 1)) {
                     const float4 v0 = (tid < n_quads) ? globalWeight<float4>(gate_partials4 + tid) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     const bool has1 = (tid + 320u < n_quads);
                     const float4 v1 = has1 ? globalWeight<float4>(gate_partials4 + tid + 320u) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    const unsigned passes = waveUniform((n_quads > 640u) ? 3u : 2u);
 #pragma unroll 1
-                    for (unsigned p = 0u; p < 2u; ++p) {
+                    for (unsigned p = 0u; p < passes; ++p) {
                         const unsigned q = tid + p * 320u;
-                        if (q < n_quads) fastQuantizeFourLds((p == 0u) ? v0 : v1, q, d_q8);
+                        if (q < n_quads) {
+                            const float4 val = (p == 0u) ? v0 : ((p == 1u) ? v1 : globalWeight<float4>(gate_partials4 + q));
+                            fastQuantizeFourLds(val, q, d_q8);
+                        }
                     }
                 } else if constexpr (!CompactFastPath) {
                     for (unsigned quad = tid; quad < n_quads; quad += 320u) {

@@ -306,12 +306,13 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
 {
     if (b_first >= b_last) return 0.0f;
     float acc = 0.0f;
-    if constexpr (CB == 19u) {
+    if constexpr (CB == 19u || CB == 17u) {
 #pragma unroll 1
         for (unsigned b = b_first; b < b_last; ++b) {
             const auto cur = fastPreloadBlockPtr<CB, false>(
                 payload, scales, mins, emins, metadata_layout, b, col, N, 0u);
-            acc = rocm_native_quantised_accumulate_rn(acc, fastBlockContribution<CB>(decoder, cur, q8_lds + b));
+            acc = rocm_native_quantised_accumulate_rn(
+                acc, fastBlockContributionOptimized<CB, UseLdsIQGrid>(decoder, cur, q8_lds + b, iq_grid_lds));
         }
     } else {
         auto op_cur = fastPreloadBlockPtr<CB, false>(

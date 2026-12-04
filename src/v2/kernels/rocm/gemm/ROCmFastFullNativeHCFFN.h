@@ -250,7 +250,7 @@ inline bool fastFullNativeHCFFNCompactEligible(
 
     if (H == 0u || H != static_cast<unsigned>(ffn.hidden_columns) || (H & 31u) != 0u || (H >> 2) > 640u)
         return false;
-    if (experts != 512u || routes < 2u || routes >= 16u || F == 0u || F > 160u || S == 0u || (S & 31u) != 0u)
+    if (experts != 512u || routes < 2u || routes >= 16u || F == 0u || F > 256u || S == 0u || (S & 31u) != 0u)
         return false;
     if (hc.down_weights.codebook_id != 19u || hc.down_weights.mins || hc.down_weights.emins ||
         hc.up.weights.codebook_id != 19u || hc.up.weights.mins || hc.up.weights.emins)
@@ -312,18 +312,18 @@ inline bool fastFullNativeHCFFNCompactEligible(
         2u * 16u * 32u * sizeof(float) > avail_after_hidden)
         return false;
 
-    // Suffix Phase 2 (Routed GateUp <=32 cols/CTA).
+    // Suffix Phase 2 (Routed GateUp <=64 cols/CTA in <=2 32-col tiles).
     const unsigned rt_ctas = grid - shared_tiles32 - 1u;
     const unsigned min_owners = rt_ctas / routes;
     if (min_owners == 0u)
         return false;
     const unsigned max_bal_cols = (F + min_owners - 1u) / min_owners;
-    if (max_bal_cols > 32u)
+    if (max_bal_cols > 64u)
         return false;
 
-    // Suffix Phase 3 (Activated Q8 <=640 quads + preloaded 16-wave parallel-fold Down).
+    // Suffix Phase 3 (Activated Q8 <=960 quads + preloaded 16-wave parallel-fold Down).
     const unsigned values = routes * F + S;
-    if (((values >> 2) & 7u) != 0u || (values >> 2) > 640u)
+    if (((values >> 2) & 7u) != 0u || (values >> 2) > 960u)
         return false;
     const unsigned down_q8_bytes = (values >> 5) * 48u;
     if (dynamic_bytes <= down_q8_bytes)
@@ -365,7 +365,8 @@ inline const void* selectFullNativeHCFFNCompactKernelFunction(
     {
         const bool is_q4_gate = (exec.routed_gate == (std::uint32_t{1} << 5u));
         if (!is_q4_gate || (args.suffix.ffn.hidden_columns == 2560 &&
-                            args.suffix.ffn.routed_gate_policy.maximum == 16u))
+                            args.suffix.ffn.routed_gate_policy.maximum == 16u &&
+                            args.suffix.ffn.routed_columns <= 160))
             return fn;
         return nullptr;
     }
@@ -373,7 +374,8 @@ inline const void* selectFullNativeHCFFNCompactKernelFunction(
     {
         const bool is_q4_gate = (exec.routed_gate == (std::uint32_t{1} << 5u));
         if (!is_q4_gate || (args.suffix.ffn.hidden_columns == 2560 &&
-                            args.suffix.ffn.routed_gate_policy.maximum == 16u))
+                            args.suffix.ffn.routed_gate_policy.maximum == 16u &&
+                            args.suffix.ffn.routed_columns <= 160))
             return fn;
         return nullptr;
     }
