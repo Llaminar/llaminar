@@ -2980,7 +2980,6 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
         const bool is_up_wave = waveUniform(wave >= 8u);
         const unsigned part_id = waveUniform(wave & 7u) * 2u + (lane >> 5);
         const unsigned lc = lane & 31u;
-        const unsigned safe_col = first + ((lc < count) ? lc : (count - 1u));
         const std::uint8_t* pay = waveUniform(is_up_wave ? pair.up.payload : pair.gate.payload);
         const std::uint16_t* sc = waveUniform(is_up_wave ? pair.up.scales : pair.gate.scales);
         const std::uint16_t* mn = waveUniform(is_up_wave ? pair.up.mins : pair.gate.mins);
@@ -2990,73 +2989,93 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
         const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(mlay));
         const unsigned bit_shift = waveUniform(nativeQuantisedLayoutCodeBitShift(mlay));
         const unsigned b0 = part_id * 5u;
-        const std::size_t e0 = std::size_t(b0) * F + safe_col;
-        const unsigned sb_idx0 = (b0 + sb_phase) >> 3;
-        const unsigned sb_idx4 = (b0 + 4u + sb_phase) >> 3;
-        const std::uint32_t sb_w0 = coded
-            ? globalWeight<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb_idx0) * F + safe_col)
-            : 0u;
-        const std::uint32_t sb_w1 = (coded && sb_idx4 != sb_idx0)
-            ? globalWeight<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb_idx4) * F + safe_col)
-            : sb_w0;
-        const auto load_q4_code = [&](unsigned k) -> std::uint32_t {
-            const std::size_t ek = e0 + std::size_t(k) * F;
-            if (coded) {
-                const std::size_t bit = std::size_t(bit_shift) + ek * 12u;
-                return globalWeightUnalignedU32(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
-            }
-            const std::uint32_t sv = globalWeight<std::uint16_t>(sc + ek);
-            const std::uint32_t mv = globalWeight<std::uint16_t>(mn + ek);
-            return sv | (mv << 16u);
-        };
-
-        // 3-in-flight peeled Q4_K Gate+Up (single route, zero spills!).
-        int4 w0 = globalWeight<int4>(pay + (e0 + 0u * F) * 16u);
-        std::uint32_t c0 = load_q4_code(0u);
-        int4 w1 = globalWeight<int4>(pay + (e0 + 1u * F) * 16u);
-        std::uint32_t c1 = load_q4_code(1u);
-        int4 w2 = globalWeight<int4>(pay + (e0 + 2u * F) * 16u);
-        std::uint32_t c2 = load_q4_code(2u);
 
         float acc = 0.0f;
-        const auto q4_step = [&](unsigned k, int4 w, std::uint32_t cword) {
-            const auto* q8_blk = q8_lds + (b0 + k);
-            const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
-            const int4 a0 = ldsLoadInt4(a128, 0u);
-            const int4 a1 = ldsLoadInt4(a128, 1u);
-            const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
-            int d = 0;
-            d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
-            d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
-            float sc_f, mn_f;
-            if (coded) {
-                const unsigned bit_off = (bit_shift + (static_cast<unsigned>((e0 + std::size_t(k) * F) & 1u) << 2u)) & 7u;
-                const std::uint32_t code12 = (cword >> bit_off) & 0xFFFu;
-                const std::uint32_t sb_w = (((b0 + k + sb_phase) >> 3) == sb_idx0) ? sb_w0 : sb_w1;
-                decodeCodedQ4K5KToFloat(code12, sb_w, sc_f, mn_f);
+        if (lc < count) {
+            const unsigned col = first + lc;
+            const std::size_t e0 = std::size_t(b0) * F + col;
+            if (__builtin_expect(coded, 1)) {
+                // Zero-clamp NT 16B Q4_K + branch-free 3-in-flight superblock-coded pipeline (vmcnt(4)).
+                const unsigned sb_idx0 = (b0 + sb_phase) >> 3;
+                const unsigned sb_idx4 = (b0 + 4u + sb_phase) >> 3;
+                const auto* mn32 = reinterpret_cast<const std::uint32_t*>(mn);
+                const auto* sc_u8 = reinterpret_cast<const std::uint8_t*>(sc);
+                const std::uint32_t sb_w0 = globalWeight<std::uint32_t>(mn32 + std::size_t(sb_idx0) * F + col);
+                const std::uint32_t sb_w1 = globalWeight<std::uint32_t>(mn32 + std::size_t(sb_idx4) * F + col);
+                const auto load_q4_code = [&](unsigned k) -> std::uint32_t {
+                    const std::size_t bit = std::size_t(bit_shift) + (e0 + std::size_t(k) * F) * 12u;
+                    return globalWeightUnalignedU32(sc_u8 + (bit >> 3));
+                };
+                int4 w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 0u * F) * 16u);
+                std::uint32_t c0 = load_q4_code(0u);
+                int4 w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 1u * F) * 16u);
+                std::uint32_t c1 = load_q4_code(1u);
+                int4 w2 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 2u * F) * 16u);
+                std::uint32_t c2 = load_q4_code(2u);
+
+                const auto q4_step_coded = [&](unsigned k, int4 w, std::uint32_t cword) {
+                    const auto* q8_blk = q8_lds + (b0 + k);
+                    const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+                    const int4 a0 = ldsLoadInt4(a128, 0u);
+                    const int4 a1 = ldsLoadInt4(a128, 1u);
+                    const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
+                    int d = 0;
+                    d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
+                    float sc_f, mn_f;
+                    const unsigned bit_off = (bit_shift + (static_cast<unsigned>((e0 + std::size_t(k) * F) & 1u) << 2u)) & 7u;
+                    const std::uint32_t code12 = (cword >> bit_off) & 0xFFFu;
+                    const std::uint32_t sb_w = (((b0 + k + sb_phase) >> 3) == sb_idx0) ? sb_w0 : sb_w1;
+                    decodeCodedQ4K5KToFloat(code12, sb_w, sc_f, mn_f);
+                    acc = rocm_native_quantised_commit_corrected_single_scale_block(
+                        acc, d, sc_f, static_cast<std::int32_t>(act_meta.y),
+                        mn_f, __builtin_bit_cast(float, act_meta.x));
+                };
+                q4_step_coded(0u, w0, c0);
+                w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 3u * F) * 16u);
+                c0 = load_q4_code(3u);
+                q4_step_coded(1u, w1, c1);
+                w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 4u * F) * 16u);
+                c1 = load_q4_code(4u);
+                q4_step_coded(2u, w2, c2);
+                q4_step_coded(3u, w0, c0);
+                q4_step_coded(4u, w1, c1);
             } else {
-                sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(cword)));
-                mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(cword >> 16u)));
+                // Compact per-block path (legacy/unit layouts) keeps .text small.
+#pragma unroll 1
+                for (unsigned k = 0u; k < 5u; ++k) {
+                    const std::size_t ek = e0 + std::size_t(k) * F;
+                    const int4 w = full_hc_native::ntWeightRead<int4>(pay + ek * 16u);
+                    const std::uint16_t sv = globalWeight<std::uint16_t>(sc + ek);
+                    const std::uint16_t mv = globalWeight<std::uint16_t>(mn + ek);
+                    const auto* q8_blk = q8_lds + (b0 + k);
+                    const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+                    const int4 a0 = ldsLoadInt4(a128, 0u);
+                    const int4 a1 = ldsLoadInt4(a128, 1u);
+                    const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
+                    int d = 0;
+                    d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
+                    d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
+                    acc = rocm_native_quantised_commit_corrected_single_scale_block(
+                        acc, d, __half2float(__ushort_as_half(sv)),
+                        static_cast<std::int32_t>(act_meta.y),
+                        __half2float(__ushort_as_half(mv)),
+                        __builtin_bit_cast(float, act_meta.x));
+                }
             }
-            acc = rocm_native_quantised_commit_corrected_single_scale_block(
-                acc, d, sc_f, static_cast<std::int32_t>(act_meta.y),
-                mn_f, __builtin_bit_cast(float, act_meta.x));
-        };
-        q4_step(0u, w0, c0);
-        w0 = globalWeight<int4>(pay + (e0 + 3u * F) * 16u);
-        c0 = load_q4_code(3u);
-        q4_step(1u, w1, c1);
-        w1 = globalWeight<int4>(pay + (e0 + 4u * F) * 16u);
-        c1 = load_q4_code(4u);
-        q4_step(2u, w2, c2);
-        q4_step(3u, w0, c0);
-        q4_step(4u, w1, c1);
+        }
 
         auto zb_lds = asLds<float>(panel_lds);
         zb_lds[((is_up_wave ? 16u : 0u) + part_id) * 32u + lc] = acc;
