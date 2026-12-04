@@ -147,8 +147,12 @@ bool compute_aq8kv(
             else
                 apply_rotation_transpose(context->for_layer(head_for_row(row)).rotation(), merged, destination);
         };
-        return executePartitionedAttention<NativeRow>(seq_len, n_heads, kv_len, D, tile,
-            causal, execution_policy, prepare, visible, score, accumulate, finalize);
+        // Same query-to-KV head mapping as head_for_row(), so shared spans
+        // are owned by exactly the rows that read them.
+        return executePartitionedAttention<NativeRow>(
+            planKVTraversal(n_heads, n_kv_heads, head_start, gqa_n_rep, kv_len,
+                sizeof(AttentionKeyQ8Block<D>), value_bytes),
+            seq_len, n_heads, kv_len, D, tile, causal, execution_policy, prepare, visible, score, accumulate, finalize);
     };
     const auto dimensions = [&]<typename ValueTensor>(const ValueTensor *values)
     {

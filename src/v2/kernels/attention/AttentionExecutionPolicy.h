@@ -17,6 +17,8 @@
 
 namespace llaminar2::attention
 {
+    /** CPU arithmetic span; both workspace admission and reduction preserve this boundary. */
+    inline constexpr int kCPUCanonicalAttentionSpanRows = 256;
     /** Immutable visibility of a captured attention transaction. */
     enum class AttentionVisibilityPolicy : std::uint8_t
     {

@@ -9118,6 +9118,14 @@ add_v2_test(V2_Unit_AttentionComputeStage
     MPI_PROCS 1
 )
 
+add_v2_test(V2_Integration_CPUFlashAttentionSharedSpanWorkspaceContract
+    COMMAND $<TARGET_FILE:v2_test_attention_compute_stage>
+            --gtest_filter=Test__AttentionComputeStage.CPUWorkspaceUsesExactParticipantGeometry
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Attention;Workspace"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFlashAttentionSharedSpanWorkspaceContract)
+
 # P2 stage-level pooled consumption (device-free): the production
 # AttentionComputeStage pooled path is byte-identical to the contiguous
 # control across a two-page pooled publication.
@@ -21754,7 +21762,9 @@ add_v2_test(V2_Perf_CPURoPEKernel
 )
 
 # Test: CPUFlashAttentionKernel mixed-precision tensor path (FP32 Q, Q8_1 K/V)
-add_executable(v2_integration_cpu_flash_attention_kernel integration/kernels/cpu/attention/Test__CPUFlashAttentionKernel.cpp)
+add_executable(v2_integration_cpu_flash_attention_kernel
+    integration/kernels/cpu/attention/Test__CPUFlashAttentionKernel.cpp
+    integration/kernels/cpu/attention/Test__CPUNative16TileArithmetic.cpp)
 target_link_libraries(v2_integration_cpu_flash_attention_kernel
     llaminar2_core
     GTest::gtest
@@ -21772,6 +21782,52 @@ add_v2_test(V2_Integration_GroupedVerifierRows_CPU_Attention_NonQ16NativeFormats
     MPI_PROCS 1
     NO_MODELS
 )
+
+add_v2_test(V2_Integration_CPUFlashAttentionSharedFP32SpanTailContract
+    COMMAND $<TARGET_FILE:v2_integration_cpu_flash_attention_kernel>
+            --gtest_filter=Test__CPUFlashAttentionKernel.SharedFP32SpanPreservesNonVectorAlignedHeadBytes
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;Attention;FP32;ByteExact"
+    MPI_PROCS 1
+    NO_MODELS
+    ENVIRONMENT "OMP_DYNAMIC=false;LLAMINAR_PERF_STATS_SUMMARY=1"
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFlashAttentionSharedFP32SpanTailContract)
+
+# Regression (slice 3.1): inlined copies of the shared FP16 traversal callbacks
+# contracted differently, so FP16 tail-width bytes depended on row chunking.
+add_v2_test(V2_Integration_CPUFlashAttentionSharedFloatingWorkerInvariance
+    COMMAND $<TARGET_FILE:v2_integration_cpu_flash_attention_kernel>
+            --gtest_filter=Test__CPUFlashAttentionKernel.SharedFloatingSpanBytesAreWorkerInvariantAtEveryWidth
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;Attention;FP16;ByteExact;Regression"
+    MPI_PROCS 1
+    NO_MODELS
+    ENVIRONMENT "OMP_DYNAMIC=false"
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUFlashAttentionSharedFloatingWorkerInvariance)
+
+# Regression (slice 3.1): accumulating the shared pre-widened FP16 value tile
+# through a float-typed accumulator changed the compiler's tail contraction and
+# FP16 bytes at non-16-multiple widths. The tile now covers full vector lanes
+# only and hands the tail to the native body; this pins native/tile equality.
+# One registration per runtime ISA: scalar always, then each native ISA cell of
+# the compiled envelope, so no ISA is selected where it is not compiled.
+foreach(V2_NATIVE16_TILE_CELL IN ITEMS SCALAR LISTS V2_CPU_NATIVE_ISA_CELLS)
+    if(V2_NATIVE16_TILE_CELL STREQUAL "SCALAR")
+        set(V2_NATIVE16_TILE_ISA scalar)
+    else()
+        v2_cpu_native_isa_runtime("${V2_NATIVE16_TILE_CELL}" V2_NATIVE16_TILE_ISA)
+    endif()
+    add_v2_test(V2_Integration_CPUNative16TileArithmeticContract_${V2_NATIVE16_TILE_CELL}
+        COMMAND $<TARGET_FILE:v2_integration_cpu_flash_attention_kernel>
+                --gtest_filter=CPUNative16TileArithmeticTest.*
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;${V2_NATIVE16_TILE_CELL};Attention;FP16;ByteExact;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        ENVIRONMENT "LLAMINAR_ISA_LEVEL=${V2_NATIVE16_TILE_ISA}"
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+        V2_Integration_CPUNative16TileArithmeticContract_${V2_NATIVE16_TILE_CELL})
+endforeach()
 
 # Actual AQ8 tensor/request entries must execute on each compiled native CPU ISA;
 # a leaf-only ARM pass cannot certify an adapter hidden in an x86-only section.

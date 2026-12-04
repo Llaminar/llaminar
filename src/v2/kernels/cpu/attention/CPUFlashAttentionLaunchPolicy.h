@@ -47,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace llaminar2::cpu::fa2_policy
 {
@@ -61,7 +62,7 @@ namespace llaminar2::cpu::fa2_policy
      * boundaries, and the ordered reducer can preserve one arithmetic contract
      * as physical core counts change.
      */
-    inline constexpr int kCanonicalContextPartitionRows = 256;
+    inline constexpr int kCanonicalContextPartitionRows = attention::kCPUCanonicalAttentionSpanRows;
 
     /**
      * Largest K/V tile compatible with one canonical arithmetic summary.
@@ -563,6 +564,289 @@ namespace llaminar2::cpu::fa2_policy
             return batch_size * query_rows <= limit / local_query_heads;
         }
     };
+
+    /** @brief Physical K/V reuse axis. Both use the same canonical span and reduction order. */
+    enum class CPUFA2KVTraversal : std::uint8_t
+    {
+        HeadGroup,
+        TokenRowSpan,
+    };
+
+    /** @brief Shape of one request's native KV traversal, independent of capacity and codec choice. */
+    struct CPUFA2KVTraversalGeometry
+    {
+        int query_heads = 0;
+        int kv_heads = 0;
+        int head_start = 0;
+        int query_heads_per_kv = 0;
+        int kv_rows = 0;
+        int workers = 0;
+        std::size_t native_key_head_bytes = 0;
+        std::size_t native_value_head_bytes = 0;
+        std::size_t private_l2_bytes = 0;
+    };
+
+    /** @brief Half-open local query-head interval associated with a canonical KV head. */
+    struct CPUFA2QueryHeadRange
+    {
+        int first = 0;
+        int end = 0;
+    };
+
+    /**
+     * @brief Preserve one query's original four-token arithmetic boundaries.
+     *
+     * Causal tails and sliding windows can give neighboring queries different
+     * starts. A shared producer may reuse a tile only at the original start
+     * of each row's four-token group. Treating a final incomplete group as
+     * zero-padded would change both its exp program and denominator fold.
+     */
+    struct CPUFA2VisibleTokenGroups
+    {
+        int first = 0;
+        int end = 0;
+
+        /** @return First scalar-tail position after all complete groups. */
+        [[nodiscard]] constexpr int tailBegin() const noexcept
+        {
+            return first + ((end - first) / 4) * 4;
+        }
+
+        /** @return Whether this exact native tile belongs to the original row arithmetic. */
+        [[nodiscard]] constexpr bool usesTileAt(int token) const noexcept
+        {
+            return token >= first && token < tailBegin() && (token - first) % 4 == 0;
+        }
+    };
+
+    /**
+     * @brief Traverse a KV head's span once in logical token order, sharing each needed tile.
+     * @param first Inclusive canonical token position.
+     * @param end Exclusive live token position.
+     * @param row_count Number of query rows associated with this KV head.
+     * @param visibility Returns each row's original visible interval within this span.
+     * @param loadTile Decode the next four source tokens once; returns borrowed or local operands.
+     * @param complete Consume the shared tile for one row at its original group boundary.
+     * @param tail Consume one scalar token in the row's original tail.
+     */
+    template <class Visibility, class LoadTile, class Complete, class Tail>
+    constexpr void visitCPUFA2VisibleTokenGroups(int first, int end, int row_count,
+        Visibility &&visibility, LoadTile &&loadTile, Complete &&complete, Tail &&tail)
+    {
+        (void)end;
+        /*
+         * Each callback has exactly one call site. Callers' arithmetic is
+         * contracted by the compiler, and two inlined copies of the same
+         * callback can contract differently, which made bytes depend on how
+         * rows were chunked (measured during slice 3.1). One site means every
+         * row executes the same compiled code whatever the row mix.
+         *
+         * The walk is event driven: each row keeps a cursor at its next
+         * operation (the start of its next complete group, or its next
+         * scalar tail token), and the visitor jumps to the smallest cursor.
+         * Each row therefore sees exactly its original sequence (groups in
+         * order, then tail tokens) at the cost of one cursor scan per event
+         * rather than one visibility test per token and row. The tile is
+         * loaded once per four-token group, at its first consumer, and stays
+         * borrowed while the remaining rows due at that token consume it.
+         * Rows are independent, so they are walked in bounded blocks.
+         */
+        constexpr int kBlockRows = 16;
+        constexpr int kDone = std::numeric_limits<int>::max();
+        using Tile = std::remove_cvref_t<decltype(loadTile(first))>;
+        for (int block = 0; block < row_count; block += kBlockRows)
+        {
+            const int rows = std::min(kBlockRows, row_count - block);
+            std::array<CPUFA2VisibleTokenGroups, kBlockRows> visible{};
+            std::array<int, kBlockRows> cursor{};
+            for (int row = 0; row < rows; ++row)
+            {
+                visible[row] = visibility(block + row);
+                cursor[row] = visible[row].first < visible[row].end ? visible[row].first : kDone;
+            }
+            for (;;)
+            {
+                int token = kDone;
+                for (int row = 0; row < rows; ++row) token = std::min(token, cursor[row]);
+                if (token == kDone) break;
+                Tile tile{};
+                bool loaded = false;
+                for (int row = 0; row < rows; ++row)
+                {
+                    if (cursor[row] != token) continue;
+                    const auto &groups = visible[row];
+                    if (token >= groups.tailBegin())
+                    {
+                        tail(block + row, token);
+                        cursor[row] = token + 1 < groups.end ? token + 1 : kDone;
+                        continue;
+                    }
+                    if (!loaded)
+                    {
+                        tile = loadTile(token);
+                        loaded = true;
+                    }
+                    complete(block + row, token, tile);
+                    cursor[row] = token + 4 < groups.end ? token + 4 : kDone;
+                }
+            }
+        }
+    }
+
+    /** @brief One producer owns a disjoint KV-head range and one canonical position range. */
+    struct CPUFA2KVTraversalItem
+    {
+        int first_head = 0;
+        int end_head = 0;
+        int first_token = 0;
+        int end_token = 0;
+        /// First of each KV head's local rows (`query_position * group + head`) owned by this item.
+        int first_row = 0;
+        /// Exclusive local-row bound; the default owns every row of each head.
+        int end_row = std::numeric_limits<int>::max();
+    };
+
+    /**
+     * @brief Split each KV head's rows only when spans and head groups cannot occupy the team.
+     * @param span_count Canonical 256-row spans of the invocation.
+     * @param head_groups Disjoint KV-head groups of the selected traversal.
+     * @param rows_per_head Live rows reading one KV head (query rows x its query heads).
+     * @param workers Physical workers in the team.
+     * @return Row chunks per KV head in `[1, rows_per_head]`, or zero for invalid input.
+     * @details A context wave item owns one span, one head group and one chunk of
+     * each head's rows. Whole-head items keep the most K/V reuse, so rows are split
+     * only when `span_count * head_groups` items cannot give every worker one, and
+     * then only as finely as needed to reach the worker count. Each row still
+     * produces one summary per span, merged in ascending span order, so the
+     * chunking changes worker ownership only, never arithmetic.
+     *
+     * Rows are split rather than spans because the canonical 256-row span
+     * boundaries define each summary and therefore the merge arithmetic;
+     * a finer flash-decode split would change result bytes. Every chunk still
+     * reads its span once for one or more rows, so traversal stays within
+     * "once per KV head or token row", and the split is applied only under
+     * low occupancy.
+     */
+    [[nodiscard]] inline constexpr int selectCPUFA2ContextRowChunks(
+        int span_count, int head_groups, int rows_per_head, int workers) noexcept
+    {
+        if (span_count <= 0 || head_groups <= 0 || rows_per_head <= 0 || workers <= 0) return 0;
+        const std::int64_t items = std::int64_t{span_count} * head_groups;
+        if (items >= workers) return 1;
+        return static_cast<int>(std::min<std::int64_t>(rows_per_head, (workers + items - 1) / items));
+    }
+
+    /// Maximum local query rows sharing one KV head's span in query-owned execution.
+    inline constexpr int kCPUFA2MaximumQueryRowChunk = 16;
+
+    /**
+     * @brief Choose how many local rows of one KV head a query-owned worker item carries.
+     * @param output_rows Live query positions times local query heads.
+     * @param workers Physical workers in the team.
+     * @return Rows per item in `[1, kCPUFA2MaximumQueryRowChunk]`, or zero for invalid input.
+     * @details Rows of one KV head that share an item read each canonical span once
+     * while it is cache-resident, rather than once per GQA query head. The chunk never
+     * reduces the number of items below the worker count, so sharing is not bought
+     * with idle workers. The bound keeps worker-local summaries small enough for the
+     * stack. Neither choice changes a row's canonical arithmetic.
+     */
+    [[nodiscard]] inline constexpr int selectCPUFA2QueryRowChunk(int output_rows, int workers) noexcept
+    {
+        if (output_rows <= 0 || workers <= 0) return 0;
+        return std::clamp(output_rows / workers, 1, kCPUFA2MaximumQueryRowChunk);
+    }
+
+    /** @brief Disjoint traversal items cover one KV head or all participating heads of a span. */
+    struct CPUFA2KVTraversalPlan
+    {
+        CPUFA2KVTraversal mode = CPUFA2KVTraversal::HeadGroup;
+        int span_count = 0;
+        int kv_rows = 0;
+        int first_kv_head = 0;
+        int kv_head_end = 0;
+        int head_group_width = 0;
+        int head_group_count = 0;
+        int local_query_heads = 0;
+        int query_head_start = 0;
+        int query_heads_per_kv = 0;
+
+        /** @return Whether this geometry can issue nonempty work items. */
+        [[nodiscard]] constexpr bool valid() const noexcept { return span_count > 0; }
+
+        /** @return Producer items in span-major order, without rounding away a live tail. */
+        [[nodiscard]] constexpr std::uint64_t itemCount() const noexcept
+        {
+            return static_cast<std::uint64_t>(span_count) * head_group_count;
+        }
+
+        /** @return Unique work owned by the producer, or an empty range for an invalid index. */
+        [[nodiscard]] constexpr CPUFA2KVTraversalItem item(std::uint64_t index) const noexcept
+        {
+            if (index >= itemCount()) return {};
+            const int span = static_cast<int>(index / head_group_count);
+            const int group = static_cast<int>(index % head_group_count);
+            const int first_head = first_kv_head + group * head_group_width;
+            const int first_token = span * kCanonicalContextPartitionRows;
+            return {first_head, first_head + head_group_width, first_token,
+                    first_token + std::min(kv_rows - first_token, kCanonicalContextPartitionRows)};
+        }
+
+        /** @return The local query heads carried by this KV head, including clipped TP edge groups. */
+        [[nodiscard]] constexpr CPUFA2QueryHeadRange queriesFor(int kv_head) const noexcept
+        {
+            if (kv_head < first_kv_head || kv_head >= kv_head_end) return {};
+            const auto first = std::int64_t{kv_head} * query_heads_per_kv - query_head_start;
+            const auto end = first + query_heads_per_kv;
+            return {static_cast<int>(std::max<std::int64_t>(0, first)),
+                    static_cast<int>(std::min<std::int64_t>(local_query_heads, end))};
+        }
+    };
+
+    /**
+     * @brief Choose traversal from native live bytes and independently schedulable spans.
+     * @param geometry Original participant mapping, live extent, native bytes, and observed worker/cache shape.
+     * @return Typed work shape, or empty for an unrepresentable or invalid head mapping.
+     * @details A span-wide task improves locality when the live row stream no longer
+     * fits in private L2 and the spans alone can occupy the team. Otherwise distinct
+     * KV groups are independent. If private L2 is not observable, use sixteen
+     * canonical spans as the initial long-context boundary. Neither selection
+     * changes arithmetic partitioning or opens a user-selectable execution mode.
+     */
+    [[nodiscard]] inline constexpr CPUFA2KVTraversalPlan selectCPUFA2KVTraversal(
+        const CPUFA2KVTraversalGeometry &geometry) noexcept
+    {
+        const auto &g = geometry;
+        if (g.query_heads <= 0 || g.kv_heads <= 0 || g.head_start < 0 ||
+            g.query_heads_per_kv <= 0 || g.kv_rows <= 0 || g.workers <= 0 ||
+            g.native_key_head_bytes == 0 || g.native_value_head_bytes == 0 ||
+            g.native_key_head_bytes > std::numeric_limits<std::size_t>::max() - g.native_value_head_bytes)
+            return {};
+        const auto last_query = std::int64_t{g.head_start} + g.query_heads - 1;
+        const auto last_kv = last_query / g.query_heads_per_kv;
+        if (last_kv >= g.kv_heads || last_query > std::numeric_limits<int>::max()) return {};
+        const auto first_kv = g.head_start / g.query_heads_per_kv;
+        const int heads = static_cast<int>(last_kv) - first_kv + 1;
+        const int spans = 1 + (g.kv_rows - 1) / kCanonicalContextPartitionRows;
+        const auto head_bytes = g.native_key_head_bytes + g.native_value_head_bytes;
+        // Compare by division so even the largest admitted live row extent
+        // cannot wrap an intermediate footprint estimate.
+        const bool streaming = g.private_l2_bytes > 0
+            ? static_cast<std::size_t>(g.kv_rows) > g.private_l2_bytes / head_bytes / heads
+            : spans >= 16;
+        const bool token_rows = heads > 1 && spans >= g.workers && streaming;
+        return {
+            .mode = token_rows ? CPUFA2KVTraversal::TokenRowSpan : CPUFA2KVTraversal::HeadGroup,
+            .span_count = spans,
+            .kv_rows = g.kv_rows,
+            .first_kv_head = first_kv,
+            .kv_head_end = static_cast<int>(last_kv) + 1,
+            .head_group_width = token_rows ? heads : 1,
+            .head_group_count = token_rows ? 1 : heads,
+            .local_query_heads = g.query_heads,
+            .query_head_start = g.head_start,
+            .query_heads_per_kv = g.query_heads_per_kv,
+        };
+    }
 
     /** Fully resolved CPU attention plan consumed by the kernel scheduler. */
     struct CPUFA2ParallelPlan

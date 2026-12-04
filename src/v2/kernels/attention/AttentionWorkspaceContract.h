@@ -4,8 +4,8 @@
  *
  * CPU, CUDA, ROCm, graph construction, and metadata-only memory admission all
  * consume this contract. It is the sole arithmetic owner for attention's
- * persistent partial summaries, device-owned replay parameters, and optional
- * FP32 K/V conversion pair. GPU callers may raise the partial-buffer floors to
+ * persistent partial summaries, CPU producer scores, device-owned replay
+ * parameters, and optional FP32 K/V conversion pair. GPU callers may raise the partial-buffer floors to
  * a backend-selected prefill envelope, but no caller may reproduce descriptor,
  * worker-partition, or request/context sizing rules independently.
  */
@@ -13,6 +13,7 @@
 #pragma once
 
 #include "AttentionDeviceParams.h"
+#include "AttentionExecutionPolicy.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 
 #include <algorithm>
@@ -30,6 +31,8 @@ namespace llaminar2::attention_workspace
     inline constexpr const char *kPartialM = "attn_partial_m";
     /** Stable split-attention log-sum-exp buffer name. */
     inline constexpr const char *kPartialL = "attn_partial_l";
+    /** CPU span scores retained from QK to shared value traversal. */
+    inline constexpr const char *kCPUCanonicalScores = "attn_cpu_canonical_scores";
     /** Stable device-owned replay-parameter buffer name. */
     inline constexpr const char *kDeviceParams = "attn_device_params";
     /** Stable FP32 key-conversion buffer name. */
@@ -215,10 +218,20 @@ namespace llaminar2::attention_workspace
      * @return Stable-name requirements consumed by the serial-family planner.
      * @throws std::invalid_argument when any required extent is non-positive.
      *
-     * A producer cohort contains at most one worker per local head before a
-     * second worker starts another K/V partition for that head. The ceiling
-     * division therefore gives the maximum producer slots for any head. The
-     * final slot is the deterministic ascending-order merge destination.
+     * The merge slot carries the deterministic ascending-order result. Scores
+     * belong only to producer slots, since reduction reads summaries and
+     * never needs the scores after the value pass finishes.
+     *
+     * Two wave shapes are admitted and the larger bounds each buffer:
+     * - every admitted row with `ceil(workers / heads)` producer slots, the
+     *   minimum width the canonical plan schedules for any row count;
+     * - a geometry-selected context wave of fewer than `workers` rows with
+     *   one producer slot per worker. A traversal item shares a canonical
+     *   span across all rows of its KV heads, so keeping every worker busy
+     *   needs `workers` spans in flight for those rows. Geometry selection
+     *   enters context ownership only below `workers` output rows of any
+     *   invocation, so this bound, `(workers - 1)` rows, is independent of
+     *   prompt length.
      */
     inline WorkspaceRequirements cpuParallelRequirements(
         const CPUParallelGeometry &geometry)
@@ -239,11 +252,16 @@ namespace llaminar2::attention_workspace
             static_cast<std::size_t>(geometry.worker_count);
         const std::size_t producer_slots =
             (workers + heads - 1u) / heads;
-        const std::size_t slots_per_row = producer_slots + 1u;
-        const std::size_t partial_slots = checkedProduct(
-            checkedProduct(rows, heads, "CPU query rows and heads"),
-            slots_per_row,
-            "CPU producer and merge slots");
+        const std::size_t admitted_rows =
+            checkedProduct(rows, heads, "CPU query rows and heads");
+        // Geometry-selected context ownership runs fewer than `workers`
+        // output rows of any invocation (prompt or verifier), each with up
+        // to one producer slot per worker. Pricing `workers - 1` rows keeps
+        // the bound independent of prompt length and of admitted rows.
+        const std::size_t wave_rows = workers - 1u;
+        const std::size_t partial_slots = std::max(
+            checkedProduct(admitted_rows, producer_slots + 1u, "CPU producer and merge slots"),
+            checkedProduct(wave_rows, workers + 1u, "CPU context wave slots"));
         const std::size_t padded_head_dim =
             (static_cast<std::size_t>(geometry.head_dim) + 15u) & ~15u;
         const std::size_t partial_output_bytes = checkedProduct(
@@ -265,6 +283,15 @@ namespace llaminar2::attention_workspace
             kPartialM, partial_summary_bytes, 64u, true);
         result.buffers.emplace_back(
             kPartialL, partial_summary_bytes, 64u, true);
+        // Slot zero holds merged output only. Scores are dead after each
+        // producer finishes its value pass, so only wave slots own them.
+        const auto producer_rows = std::max(
+            checkedProduct(admitted_rows, producer_slots, "CPU score producer rows"),
+            checkedProduct(wave_rows, workers, "CPU context wave score rows"));
+        const auto score_bytes = checkedProduct(
+            checkedProduct(producer_rows, attention::kCPUCanonicalAttentionSpanRows,
+                "CPU canonical scores"), sizeof(float), "CPU canonical score bytes");
+        result.buffers.emplace_back(kCPUCanonicalScores, score_bytes, 64u, true);
         return result;
     }
 

@@ -1073,6 +1073,15 @@ namespace
                                   expected.total_bytes_with_alignment());
                     }
                 }
+                // CPU workspace is independent of prompt length: query
+                // ownership uses worker storage, and geometry-selected context
+                // ownership never exceeds the admitted fewer-than-workers wave.
+                params.seq_len = 512;
+                AttentionComputeStage prompt_stage(params);
+                const auto prompt_actual = prompt_stage.getWorkspaceRequirements(512, global_heads, head_dim);
+                ASSERT_NE(prompt_actual.find(attention_workspace::kCPUCanonicalScores), nullptr);
+                EXPECT_EQ(prompt_actual.total_bytes_with_alignment(), expected.total_bytes_with_alignment());
+
                 // Generic tensor-width hints are not attention head dimensions.
                 EXPECT_EQ(stage.getWorkspaceRequirements(1, global_heads, global_heads * head_dim)
                               .total_bytes_with_alignment(),

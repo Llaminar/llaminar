@@ -1203,6 +1203,166 @@ TEST_F(Test__CPUFlashAttentionKernel, ComputeTensor_Decode_FP32Q_Q81KV_MatchesRe
     EXPECT_LE(max_diff, 1e-3f);
 }
 
+TEST_F(Test__CPUFlashAttentionKernel, SharedFP32SpanPreservesNonVectorAlignedHeadBytes)
+{
+    constexpr int heads = 4;
+    constexpr int kv_heads = 2;
+    // Widths past the last 16-lane vector exercise each fold of the FP32
+    // tail contract: an 8-coordinate product (72), a 4-coordinate product
+    // (68) and a scalar residue after both (67 = 64 + 3).
+    for (int width : {72, 68, 67})
+    // Keep a ragged final span in the short and streaming-sized histories.
+    for (int tokens : {1031, 8195})
+    {
+        FP32Tensor key({static_cast<std::size_t>(tokens), kv_heads * width});
+        FP32Tensor value({static_cast<std::size_t>(tokens), kv_heads * width});
+        const auto key_data = makeRandom(tokens * kv_heads * width, 85210);
+        const auto value_data = makeRandom(tokens * kv_heads * width, 85211);
+        std::copy(key_data.begin(), key_data.end(), key.mutable_data());
+        std::copy(value_data.begin(), value_data.end(), value.mutable_data());
+        for (int workers : {5, 8})
+        {
+            ScopedOpenMPThreadCount thread_count(workers);
+            for (int rows = 1; rows <= 4; ++rows)
+            {
+                ASSERT_TRUE(cpu::fa2_policy::selectCPUFA2ParallelPlan({
+                    .batch_size = 1, .query_rows = rows, .local_query_heads = heads,
+                    .kv_rows = tokens, .physical_workers = workers,
+                    .requested_axis = attention::AttentionPrefillParallelAxis::KeyValueContext,
+                }).usesContextParallelism());
+                FP32Tensor query({static_cast<std::size_t>(rows), heads * width});
+                const auto query_data = makeRandom(rows * heads * width, 85212);
+                std::copy(query_data.begin(), query_data.end(), query.mutable_data());
+                for (int window : {-1, 770})
+                {
+                    const bool observe_traversal = PerfStatsCollector::isDomainEnabled("kernel");
+                    if (observe_traversal) PerfStatsCollector::reset();
+                    expectPhysicalModesByteExact(query, key, value, rows, tokens, heads, kv_heads, width,
+                        "FP32 width=" + std::to_string(width) + " M=" + std::to_string(rows) + " workers=" + std::to_string(workers) +
+                        " tokens=" + std::to_string(tokens), {}, window);
+                    if (observe_traversal)
+                    {
+                        const auto records = PerfStatsCollector::snapshot({"kernel.cpu_fa2_shared_span_producers"});
+                        ASSERT_EQ(records.size(), 1u) << "Context execution must exercise the shared producer";
+                        EXPECT_EQ(records.front().tags.at("canonical_span_rows"), "256");
+                        // Check the production receipt, not just the requested
+                        // axis. Cache size and worker count may select different
+                        // ownership on different hosts for the same history.
+                        const auto traversal = cpu::fa2_policy::selectCPUFA2KVTraversal({
+                            .query_heads = heads, .kv_heads = kv_heads,
+                            .query_heads_per_kv = heads / kv_heads,
+                            .kv_rows = tokens, .workers = workers,
+                            .native_key_head_bytes = width * sizeof(float),
+                            .native_value_head_bytes = width * sizeof(float),
+                            .private_l2_bytes = cpu::fa2_policy::observedCPUFA2PolicyCache().private_l2_bytes,
+                        });
+                        ASSERT_TRUE(traversal.valid());
+                        // Rows of a KV head split only until every worker has an item.
+                        const int rows_per_head = rows * (heads / kv_heads);
+                        const int requested = cpu::fa2_policy::selectCPUFA2ContextRowChunks(
+                            traversal.span_count, traversal.head_group_count, rows_per_head, workers);
+                        ASSERT_GT(requested, 0);
+                        const int chunk_rows = (rows_per_head + requested - 1) / requested;
+                        const int chunks = (rows_per_head + chunk_rows - 1) / chunk_rows;
+                        EXPECT_EQ(records.front().tags.at("row_chunks"), std::to_string(chunks));
+                        EXPECT_DOUBLE_EQ(records.front().value,
+                            static_cast<double>(traversal.itemCount()) * chunks);
+                        EXPECT_EQ(records.front().tags.at("traversal"),
+                            traversal.mode == cpu::fa2_policy::CPUFA2KVTraversal::HeadGroup
+                                ? "head_group" : "token_row_span");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @test Floating K/V bytes do not depend on worker count or row batching.
+ *
+ * Regression (slice 3.1): the shared FP16 traversal visited a batch of rows
+ * through several inlined copies of the same score/value callbacks; GCC
+ * contracted the copies differently, so a two-row chunk (8 workers) and a
+ * mixed chunk (1-5 workers) of the same rows produced different bytes at widths
+ * 67/68. Worker count changes only chunking and physical mode, so every worker
+ * count and both modes must reproduce the single-worker bytes exactly. FP32
+ * and FP16 share K/V tiles through the visitor; BF16 takes the row-wise
+ * canonical producer under the same chunking.
+ */
+TEST_F(Test__CPUFlashAttentionKernel, SharedFloatingSpanBytesAreWorkerInvariantAtEveryWidth)
+{
+    constexpr int heads = 4;
+    constexpr int kv_heads = 2;
+    enum class Codec { FP32, FP16, BF16 };
+    for (const Codec codec : {Codec::FP32, Codec::FP16, Codec::BF16})
+    for (const int width : {64, 128, 72, 68, 67})
+        for (const int tokens : {1028, 16388})
+            for (const int rows : {1, 4})
+            {
+                const char *codec_name = codec == Codec::FP32 ? "FP32" : codec == Codec::FP16 ? "FP16" : "BF16";
+                const std::size_t kv_columns = static_cast<std::size_t>(kv_heads) * width;
+                const auto key_data = makeRandom(tokens * kv_columns, 86210 + width);
+                const auto value_data = makeRandom(tokens * kv_columns, 86211 + width);
+                const auto encode = [&](const std::vector<float> &source) {
+                    std::vector<std::uint16_t> bits(source.size());
+                    std::transform(source.begin(), source.end(), bits.begin(), [&](float element) {
+                        return codec == Codec::FP16 ? fp32_to_fp16(element) : simd::fp32_to_bf16(element);
+                    });
+                    return bits;
+                };
+                const std::vector<std::size_t> shape{static_cast<std::size_t>(tokens), kv_columns};
+                std::unique_ptr<ITensor> key, value;
+                if (codec == Codec::FP32)
+                {
+                    auto fp32_key = std::make_unique<FP32Tensor>(shape);
+                    auto fp32_value = std::make_unique<FP32Tensor>(shape);
+                    std::copy(key_data.begin(), key_data.end(), fp32_key->mutable_data());
+                    std::copy(value_data.begin(), value_data.end(), fp32_value->mutable_data());
+                    key = std::move(fp32_key);
+                    value = std::move(fp32_value);
+                }
+                else if (codec == Codec::FP16)
+                {
+                    key = std::make_unique<FP16Tensor>(shape, encode(key_data));
+                    value = std::make_unique<FP16Tensor>(shape, encode(value_data));
+                }
+                else
+                {
+                    key = std::make_unique<BF16Tensor>(shape, encode(key_data));
+                    value = std::make_unique<BF16Tensor>(shape, encode(value_data));
+                }
+                FP32Tensor query({static_cast<std::size_t>(rows), static_cast<std::size_t>(heads) * width});
+                const auto query_data = makeRandom(rows * heads * width, 86212 + width);
+                std::copy(query_data.begin(), query_data.end(), query.mutable_data());
+
+                std::vector<std::uint8_t> reference;
+                for (const int workers : {1, 2, 3, 4, 5, 6, 8, 16})
+                {
+                    ScopedOpenMPThreadCount thread_count(workers);
+                    CPUFlashAttentionKernelT<ActivationPrecision::FP32> kernel;
+                    const WorkspaceRequirements requirements = kernel.getWorkspaceRequirements(rows, heads, width);
+                    DeviceWorkspaceManager workspace(DeviceId::cpu(), requirements.total_bytes_with_alignment() + 4096);
+                    ASSERT_TRUE(workspace.allocate(requirements));
+                    kernel.bindWorkspace(&workspace);
+                    FP32Tensor output({static_cast<std::size_t>(rows), static_cast<std::size_t>(heads) * width});
+                    ASSERT_TRUE(kernel.compute_tensor(&query, key.get(), value.get(), &output, /*batch_size=*/1, rows, tokens,
+                        heads, kv_heads, width, /*causal=*/true, /*window_size=*/-1, /*workspace_scores=*/nullptr,
+                        /*workspace_mask=*/nullptr, /*mpi_ctx=*/nullptr, /*device_idx=*/-1, /*head_start=*/0,
+                        /*local_n_heads=*/-1, /*local_n_kv_heads=*/-1, /*gqa_n_rep=*/0, {}, {}));
+                    const auto *bytes = reinterpret_cast<const std::uint8_t *>(output.data());
+                    const std::size_t extent = static_cast<std::size_t>(rows) * heads * width * sizeof(float);
+                    if (reference.empty())
+                    {
+                        reference.assign(bytes, bytes + extent);
+                        continue;
+                    }
+                    ASSERT_EQ(std::memcmp(reference.data(), bytes, extent), 0)
+                        << codec_name << " width=" << width << " tokens=" << tokens << " M=" << rows
+                        << " workers=" << workers << " differs from one worker";
+                }
+            }
+}
+
 TEST_F(Test__CPUFlashAttentionKernel,
      PhysicalModesAndGroupedVerifierAreByteExactForEveryNonQ16NativeKVFormat)
 {

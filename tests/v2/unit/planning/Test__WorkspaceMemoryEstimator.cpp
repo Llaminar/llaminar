@@ -420,9 +420,12 @@ TEST(Test__WorkspaceMemoryEstimator, CPU_ReturnsZero)
  * @brief Reproduce the exact mixed LocalPP CPU workspace admission failure.
  *
  * The CPU stage retains sixteen verifier rows. With fourteen query heads and
- * the production 28-physical-core OpenMP team, each head owns two producer
- * slots plus one deterministic merge slot. Runtime and metadata preflight must
- * therefore publish the same 177,408-byte stable-name family.
+ * the production 28-physical-core OpenMP team, each admitted row owns two
+ * producer slots plus one deterministic merge slot. A geometry-selected
+ * context wave (fewer than 28 rows) instead holds one producer slot per
+ * worker, because a traversal item shares each span across all rows of its
+ * KV heads. Runtime and metadata preflight must publish the same family,
+ * sized by the larger wave for each buffer.
  */
 TEST(Test__WorkspaceMemoryEstimator,
      Qwen2CPUStageUsesCanonicalParallelAttentionContract)
@@ -465,7 +468,16 @@ TEST(Test__WorkspaceMemoryEstimator,
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialOutput), nullptr);
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialM), nullptr);
     ASSERT_NE(runtime_contract.find(attention_workspace::kPartialL), nullptr);
-    EXPECT_EQ(runtime_contract.total_bytes_with_alignment(), 177408u);
+    // Summaries: max(224 rows x 3 slots, 27 context rows x 29 slots) = 783.
+    const auto *numerators = runtime_contract.find(attention_workspace::kPartialOutput);
+    EXPECT_EQ(numerators->size_bytes, 783u * 64u * sizeof(float));
+    EXPECT_EQ(runtime_contract.find(attention_workspace::kPartialM)->size_bytes, 783u * sizeof(float));
+    // Scores: max(224 x 2 producers, 27 x 28 producers) = 756 rows x 256.
+    const auto *scores = runtime_contract.find(attention_workspace::kCPUCanonicalScores);
+    ASSERT_NE(scores, nullptr);
+    EXPECT_EQ(scores->size_bytes, 774144u);
+    // 200,448 + 2 x 3,136 (64-byte aligned 3,132) + 774,144.
+    EXPECT_EQ(runtime_contract.total_bytes_with_alignment(), 980864u);
     // The full-attention layers' RoPE borrows one set of CPU angle planes for
     // the graph's rows at the full head width; it coexists with attention.
     const auto rope_angles = cpu_rope_workspace::requirements({
