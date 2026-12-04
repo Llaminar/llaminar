@@ -2144,16 +2144,10 @@
                     {
                         if (g.metadata_layout != 0x80u || u.metadata_layout != 0x80u) { local_ok = false; break; }
                     }
-                    const std::uintptr_t gp = reinterpret_cast<std::uintptr_t>(g.payload);
-                    const std::uintptr_t up = reinterpret_cast<std::uintptr_t>(u.payload);
-                    const std::uint64_t dp = (gp <= up) ? (up - gp) : (gp - up);
-                    const std::uintptr_t gs = reinterpret_cast<std::uintptr_t>(g.scales);
-                    const std::uintptr_t us = reinterpret_cast<std::uintptr_t>(u.scales);
-                    const std::uint64_t ds = (gs && us) ? ((gs <= us) ? (us - gs) : (gs - us)) : 0ull;
-                    const std::uintptr_t gm = reinterpret_cast<std::uintptr_t>(g.mins);
-                    const std::uintptr_t um = reinterpret_cast<std::uintptr_t>(u.mins);
-                    const std::uint64_t dm = (gm && um) ? ((gm <= um) ? (um - gm) : (gm - um)) : 0ull;
-                    if (dp >= 0xE0000000ULL || ds >= 0xE0000000ULL || dm >= 0xE0000000ULL) { local_ok = false; break; }
+                    // Never branch on virtual-address distance between gate and up here:
+                    // switching SK4 vs non-SK4 on pointer spacing changes K-reduction tree order
+                    // across process runs. Tiles whose |up - gp| >= 0xE0000000ULL stay on the
+                    // exact same 4-way SK4 tree via the 64-bit pointer fetch path below.
                 }
             }
             if (tid_s == 0) smem.moe.wi = 1;
@@ -2228,26 +2222,31 @@
                     const DeviceNativeQuantisedMatrixDesc udesc = bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid];
 
                     // Compute wave-uniform min base pointers + SGPR deltas so p/s/m_delta take 0 live VGPRs across kb!
+                    // If gate/up pointers exceed 32-bit unsigned delta range, stay on the exact same 4-way SK4
+                    // reduction tree by reloading 64-bit pointers on the cold fallback branch (zero extra hot VGPRs).
                     const std::uintptr_t gp = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(gdesc.payload));
                     const std::uintptr_t up = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(udesc.payload));
+                    const std::uint64_t dp64 = (gp <= up) ? (up - gp) : (gp - up);
                     const uint8_t *wp_base = readfirstlanePtr(reinterpret_cast<const uint8_t *>((gp <= up) ? gp : up));
-                    const std::uint32_t dp_s = __builtin_amdgcn_readfirstlane(
-                        (gp <= up) ? static_cast<std::uint32_t>(up - gp) : static_cast<std::uint32_t>(gp - up));
+                    const std::uint32_t dp_s = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(dp64));
                     const bool p_up_hi = (gp <= up);
 
                     const std::uintptr_t gs = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(gdesc.scales));
                     const std::uintptr_t us = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(udesc.scales));
+                    const std::uint64_t ds64 = (gs && us) ? ((gs <= us) ? (us - gs) : (gs - us)) : 0ull;
                     const uint16_t *ws_base = readfirstlanePtr(reinterpret_cast<const uint16_t *>((gs <= us) ? gs : us));
-                    const std::uint32_t ds_s = __builtin_amdgcn_readfirstlane(
-                        (gs && us) ? ((gs <= us) ? static_cast<std::uint32_t>(us - gs) : static_cast<std::uint32_t>(gs - us)) : 0u);
+                    const std::uint32_t ds_s = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(ds64));
                     const bool s_up_hi = (gs <= us);
 
                     const std::uintptr_t gm = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(gdesc.mins));
                     const std::uintptr_t um = reinterpret_cast<std::uintptr_t>(readfirstlanePtr(udesc.mins));
+                    const std::uint64_t dm64 = (gm && um) ? ((gm <= um) ? (um - gm) : (gm - um)) : 0ull;
                     const uint16_t *wm_base = readfirstlanePtr(reinterpret_cast<const uint16_t *>((gm <= um) ? gm : um));
-                    const std::uint32_t dm_s = __builtin_amdgcn_readfirstlane(
-                        (gm && um) ? ((gm <= um) ? static_cast<std::uint32_t>(um - gm) : static_cast<std::uint32_t>(gm - um)) : 0u);
+                    const std::uint32_t dm_s = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(dm64));
                     const bool m_up_hi = (gm <= um);
+
+                    const bool u32_delta_ok = __builtin_amdgcn_readfirstlane(
+                        (dp64 < 0xE0000000ULL) && (ds64 < 0xE0000000ULL) && (dm64 < 0xE0000000ULL));
 
                     auto curPDelta = [&]() __attribute__((always_inline)) -> std::uint32_t {
                         return (is_up == p_up_hi) ? dp_s : 0u;
@@ -2258,6 +2257,26 @@
                     auto curMDelta = [&]() __attribute__((always_inline)) -> std::uint32_t {
                         return (is_up == m_up_hi) ? dm_s : 0u;
                     };
+                    auto fetchSK4Block = [&](std::uint32_t lin_arg, std::uint32_t blk_arg, FastWeightBlock<GateUpCB> &dst)
+                        __attribute__((always_inline)) {
+                        if (__builtin_expect(u32_delta_ok, 1))
+                        {
+                            fetchFastWeightBlockPtrsU32<GateUpCB, true, kCodedZ>(
+                                wp_base, ws_base, wm_base, kEffLay, lin_arg, blk_arg, uN, dst,
+                                curPDelta(), curSDelta(), curMDelta());
+                        }
+                        else
+                        {
+                            const DeviceNativeQuantisedMatrixDesc sel = is_up
+                                ? (bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid])
+                                : (bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid]);
+                            fetchFastWeightBlockPtrsU32<GateUpCB, true, kCodedZ>(
+                                sel.payload,
+                                static_cast<const uint16_t *>(sel.scales),
+                                static_cast<const uint16_t *>(sel.mins),
+                                kEffLay, lin_arg, blk_arg, uN, dst, 0u, 0u, 0u);
+                        }
+                    };
 
                     const int col = nc * 32 + l32;
                     float acc[kMoETM];
@@ -2265,9 +2284,7 @@
 
                     FastWeightBlock<GateUpCB> wcur{};
                     std::uint32_t lin = static_cast<std::uint32_t>(k_beg) * uN + static_cast<std::uint32_t>(col);
-                    fetchFastWeightBlockPtrsU32<GateUpCB, true, kCodedZ>(
-                        wp_base, ws_base, wm_base, kEffLay, lin, static_cast<std::uint32_t>(k_beg), uN, wcur,
-                        curPDelta(), curSDelta(), curMDelta());
+                    fetchSK4Block(lin, static_cast<std::uint32_t>(k_beg), wcur);
 
                     #pragma unroll 1
                     for (int b0 = k_beg; b0 < k_end; )
@@ -2278,7 +2295,18 @@
                         if constexpr (kCodedZ)
                         {
                             const std::uint32_t sb_idx = (static_cast<std::uint32_t>(b0) >> 3) * uN + static_cast<std::uint32_t>(col);
-                            hw_sb_word = loadFastSuperblockWord<GateUpCB, false>(wm_base, sb_idx, curMDelta());
+                            if (__builtin_expect(u32_delta_ok, 1))
+                            {
+                                hw_sb_word = loadFastSuperblockWord<GateUpCB, false>(wm_base, sb_idx, curMDelta());
+                            }
+                            else
+                            {
+                                const DeviceNativeQuantisedMatrixDesc sel = is_up
+                                    ? (bank_experts ? bank_experts[eid].up : inv.direct_up_descs[eid])
+                                    : (bank_experts ? bank_experts[eid].gate : inv.direct_gate_descs[eid]);
+                                hw_sb_word = loadFastSuperblockWord<GateUpCB, false>(
+                                    static_cast<const uint16_t *>(sel.mins), sb_idx, 0u);
+                            }
                         }
                         // Stage sA for b0..b0+kb_len sequentially (half peak VGPRs -> stays <= 84 VGPRs / 3 CTAs/CU!)
                         {
@@ -2349,14 +2377,12 @@
                             FastWeightBlock<GateUpCB> wnxt{};
                             if (b + 1 < k_end)
                             {
-                                fetchFastWeightBlockPtrsU32<GateUpCB, true, kCodedZ>(
-                                    wp_base, ws_base, wm_base, kEffLay, lin, static_cast<std::uint32_t>(b + 1), uN, wnxt,
-                                    curPDelta(), curSDelta(), curMDelta());
+                                fetchSK4Block(lin, static_cast<std::uint32_t>(b + 1), wnxt);
                             }
 
-                            if constexpr (GateUpCB == 5 || GateUpCB == 7 || GateUpCB == 19)
+                            if constexpr (GateUpCB == 5 || GateUpCB == 7 || GateUpCB == 19 || GateUpCB == 24)
                             {
-                                // 1-row-at-a-time dot4 saves 7 VGPRs for Q4_K/Q5_K/Q8_0 -> 0B spills & 3 CTAs/CU!
+                                // 1-row-at-a-time dot4 saves 7 VGPRs for Q4_K/Q5_K/Q8_0/IQ4_XS -> 0B spills & 3 CTAs/CU!
                                 auto runRow = [&](auto R) __attribute__((always_inline)) {
                                     constexpr int r = R.value;
                                     if (rows > r)
