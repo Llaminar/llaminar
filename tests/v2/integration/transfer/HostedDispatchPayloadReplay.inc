@@ -9,7 +9,12 @@
 
 namespace
 {
-    /** @brief Bind a native captured producer to actual source/consumer devices on the original MPI rank. */
+    /**
+     * @brief Restore the admitted placement for the recorded CUDA producer and CPU consumer.
+     * @param device CUDA continuation device observed on the original MPI rank.
+     * @param observed Original rank inventory, including host and local NUMA ownership.
+     * @return Placement sealed by the same authority classifier as production rank admission.
+     */
     MoERoutedExpertPlacementPlan originalHostedDispatchPlan(DeviceId device, const RankInventory &observed)
     {
         const auto rank = observed.rank;
@@ -27,6 +32,9 @@ namespace
             {.name="accelerator", .domain="accelerator", .priority=0},
             {.name="capacity", .domain="capacity", .priority=10, .fallback=true}};
         plan.placements = {{.layer=0, .routed_expert_tier={0,1,0,1}}};
+        // Replay starts after placement admission, before the retained producer
+        // binds its ticket arena. Physical proximity alone cannot authorize it.
+        plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
         return plan;
     }
 
@@ -47,6 +55,7 @@ namespace
         const auto rank = original.memory()->worldRank();
         const auto &observed = original.inventory()->ranks.at(rank);
         const auto plan = originalHostedDispatchPlan(device, observed);
+        ASSERT_EQ(plan.authority_execution, MoEOverlayAuthorityExecutionKind::HostResident);
         const auto topology = MoEOverlayHostedDispatchTopology::forRank(plan, rank);
         ASSERT_TRUE(topology);
         ASSERT_EQ(topology->cpu_members.size(), 1u);
