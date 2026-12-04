@@ -17644,6 +17644,12 @@ add_v2_test(V2_Integration_PrefixRestoredChainDiagnostics
     LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;MTP;Lifecycle;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixRestoredChainDiagnostics)
+add_v2_test(V2_Integration_MultimodalPrefixAtomicRestoreFrontier
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_prefill_flow>
+        --gtest_filter=Test__PrefixCachePrefillFlow.MultimodalTerminalBackoffRestoresWholeArchiveFrontier
+    LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;Multimodal;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MultimodalPrefixAtomicRestoreFrontier)
 
 # Reversible proposal arithmetic stays device-free and has no core/GPU dependency.
 add_executable(v2_test_mtp_reversible_proposal_gate

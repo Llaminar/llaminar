@@ -973,6 +973,26 @@ namespace llaminar2
                              << "); suffix prefill will recompute the remainder");
                 }
 
+                // A shortened logical hit may land inside an image, or the
+                // last retained archive block may end inside one. Resolve the
+                // actual block frontier before importing any runtime state.
+                while (!prompt_atomic_spans_.empty())
+                {
+                    int limit = common_hit.cached_tokens;
+                    for (const auto &[begin, end] : prompt_atomic_spans_)
+                        if (begin < limit && limit < end)
+                        {
+                            limit = begin;
+                            break;
+                        }
+                    if (stable_prefix_prefill_segment_tokens > 0 && !full_terminal_runtime_restorable)
+                        limit -= limit % stable_prefix_prefill_segment_tokens;
+                    if (limit == matched_tokens)
+                        break;
+                    matched_tokens = limit;
+                    common_hit = make_common_hit();
+                }
+
                 if (coordinates_original_pipeline_prefix)
                 {
                     // Lookup already clamped every original stage to one
