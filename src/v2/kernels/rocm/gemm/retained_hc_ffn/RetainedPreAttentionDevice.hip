@@ -270,9 +270,12 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                 }
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
-                float final_total = 0.0f;
+                float final_total = numeric::add(0.0f, part_acc);
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<1>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<2>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<3>(part_acc));
 #pragma unroll
-                for (int pi = 0; pi < 16; ++pi)
+                for (int pi = 4; pi < 16; ++pi)
                     final_total = numeric::add(final_total, __shfl(part_acc, pi, 16));
                 if (p == 0u) {
                     const unsigned column = cb + lc;
@@ -457,9 +460,12 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                 }
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
-                float final_total = 0.0f;
+                float final_total = numeric::add(0.0f, part_acc);
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<1>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<2>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<3>(part_acc));
 #pragma unroll
-                for (int pi = 0; pi < 16; ++pi)
+                for (int pi = 4; pi < 16; ++pi)
                     final_total = numeric::add(final_total, __shfl(part_acc, pi, 16));
                 if (p == 0u) {
                     const unsigned column = cb + lc;
@@ -509,7 +515,7 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
     constexpr unsigned parts = 16u;
     const unsigned step = (blocks + parts - 1u) / parts;
     const unsigned n_cols = static_cast<unsigned>(projection.weights.n);
-    const std::uint8_t* pay_base = projection.weights.payload;
+    const std::uint8_t* pay_base = llaminar2::rocm::full_hc_native::prefixWaveUniform(projection.weights.payload);
     const auto meta_planes = llaminar2::native_quantised_scale::metadataPlanes(projection.weights);
     using RawLdsInt4 = int __attribute__((ext_vector_type(4)));
     const auto* act_lds = (const PreAttnQ8Block48 __attribute__((opencl_local))*)(
@@ -529,27 +535,27 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        const auto load_q5k = [&](unsigned t, uint2& ql01, uint2& ql23, std::uint32_t& qh,
+        const auto load_q5k = [&](unsigned t, uint4& ql, std::uint32_t& qh,
                                   std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
             blk_out = blk;
             const unsigned col = cb + lc;
-            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
-            const std::uint8_t* src = pay_base + elem * 20u;
-            ql01 = native_global_weight_read<uint2>(src);
-            ql23 = native_global_weight_read<uint2>(src + 8u);
-            qh = native_global_weight_read<std::uint32_t>(src + 16u);
+            const unsigned elem = blk * n_cols + col;
+            const unsigned pay_off = elem * 20u;
+            ql = native_global_weight_read<uint4>(pay_base + pay_off);
+            qh = native_global_weight_read<std::uint32_t>(pay_base + pay_off + 16u);
             const auto meta = llaminar2::rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, n_cols);
             primary = meta.primary;
             secondary = meta.secondary;
         };
-        const auto consume_q5k = [&](unsigned t, unsigned blk, uint2 ql01, uint2 ql23, std::uint32_t qh,
+        const auto consume_q5k = [&](unsigned t, unsigned blk, uint4 ql, std::uint32_t qh,
                                      std::uint16_t primary, std::uint16_t secondary) {
             const auto* a128 = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(act_lds[blk].qs);
             const RawLdsInt4 a0 = a128[0];
             const RawLdsInt4 a1 = a128[1];
-            const std::uint32_t raws[4]{ql01.x, ql01.y, ql23.x, ql23.y};
+            const float act_scale = act_lds[blk].scale;
+            const std::uint32_t raws[4]{ql.x, ql.y, ql.z, ql.w};
             constexpr std::int32_t ones = 0x01010101;
             std::int32_t dot = 0, sum_a = 0;
 #pragma unroll
@@ -565,24 +571,30 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                 sum_a = llaminar2::rocm_integer_contract::signedDot4(a1[g], ones, sum_a);
             }
             terms_lds[t] = decoder.template native_quantised_block_contribution_from_reduced_terms_rn<7u>(
-                dot, 0, act_lds[blk].scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
+                dot, 0, act_scale, primary, secondary, 0u, sum_a, 0, 0, 0u, 0, 0, 0, 0);
         };
 
         if (tid < total_tasks) {
-            uint2 cur_ql01{}, cur_ql23{}, nxt_ql01{}, nxt_ql23{};
-            std::uint32_t cur_qh = 0u, nxt_qh = 0u;
-            std::uint16_t cur_p = 0u, cur_s = 0u, nxt_p = 0u, nxt_s = 0u;
-            unsigned blk_cur = 0u, blk_nxt = 0u;
-            load_q5k(tid, cur_ql01, cur_ql23, cur_qh, cur_p, cur_s, blk_cur);
+            uint4 ql_a{}, ql_b{};
+            std::uint32_t qh_a = 0u, qh_b = 0u;
+            std::uint16_t p_a = 0u, s_a = 0u, p_b = 0u, s_b = 0u;
+            unsigned blk_a = 0u, blk_b = 0u;
+            load_q5k(tid, ql_a, qh_a, p_a, s_a, blk_a);
             unsigned t = tid;
 #pragma unroll 1
-            for (; t + NT < total_tasks; t += NT) {
-                load_q5k(t + NT, nxt_ql01, nxt_ql23, nxt_qh, nxt_p, nxt_s, blk_nxt);
-                consume_q5k(t, blk_cur, cur_ql01, cur_ql23, cur_qh, cur_p, cur_s);
-                cur_ql01 = nxt_ql01; cur_ql23 = nxt_ql23; cur_qh = nxt_qh;
-                cur_p = nxt_p; cur_s = nxt_s; blk_cur = blk_nxt;
+            for (; t + 2u * NT < total_tasks; t += 2u * NT) {
+                load_q5k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
+                consume_q5k(t, blk_a, ql_a, qh_a, p_a, s_a);
+                load_q5k(t + 2u * NT, ql_a, qh_a, p_a, s_a, blk_a);
+                consume_q5k(t + NT, blk_b, ql_b, qh_b, p_b, s_b);
             }
-            consume_q5k(t, blk_cur, cur_ql01, cur_ql23, cur_qh, cur_p, cur_s);
+            if (t + NT < total_tasks) {
+                load_q5k(t + NT, ql_b, qh_b, p_b, s_b, blk_b);
+                consume_q5k(t, blk_a, ql_a, qh_a, p_a, s_a);
+                consume_q5k(t + NT, blk_b, ql_b, qh_b, p_b, s_b);
+            } else {
+                consume_q5k(t, blk_a, ql_a, qh_a, p_a, s_a);
+            }
         }
 
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -612,9 +624,12 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                 }
                 for (; b < bl; ++b)
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
-                float final_total = 0.0f;
+                float final_total = numeric::add(0.0f, part_acc);
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<1>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<2>(part_acc));
+                final_total = numeric::add(final_total, llaminar2::rocm::full_hc_native::prefixQuadLane<3>(part_acc));
 #pragma unroll
-                for (int pi = 0; pi < 16; ++pi)
+                for (int pi = 4; pi < 16; ++pi)
                     final_total = numeric::add(final_total, __shfl(part_acc, pi, 16));
                 if (p == 0u) {
                     const unsigned column = cb + lc;
