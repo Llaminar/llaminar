@@ -17,6 +17,7 @@
 #include "../../execution/moe/MoEOverlayReturnLayout.h"
 #include "../../execution/moe/MoEProjectionArenaGeometry.h"
 #include "../../execution/moe/MoEIntermediateShardArenaGeometry.h"
+#include "../../execution/moe/MoEOverlayHostedDispatchArena.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,7 +36,6 @@ namespace llaminar2
     class IMoERuntimeTable;
     class MappedHostTransferArena;
     class MoEOverlayDispatchTicketStorage;
-    class MoEOverlayHostedDispatchArena;
     class MoELocalExpertSerialBufferArena;
     class MoEExpertOwnerMap;
     class MoEOverlayCollectiveWorkspace;
@@ -371,6 +371,13 @@ namespace llaminar2
         mirroredLayerCheckpoints() const;
 
     protected:
+        /**
+         * @brief Admit the same ordinary CUDA host-ticket owner for attention and routed publication.
+         * @param device Exact continuation candidate; sibling devices do not borrow its directory.
+         * @return Original topology only for a sealed ordinary DeepSeek-V4 forward.
+         */
+        [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchTopologyForForward(DeviceId device) const;
+
         /**
          * @brief Declare original epoch storage before prepared-weight publication.
          * @param device Exact allocator owned by the admitted model context.
@@ -726,13 +733,13 @@ namespace llaminar2
 
         /**
          * @brief Retain the original serial hosted publication storage, only for the admitted CUDA root.
-         * @param device Exact graph publisher, not the physical hosting CPU.
-         * @param plan Canonical resolved overlay plan from startup.
+         * @param topology Certificate already consumed by forward selection and physical memory planning.
          * @param owners Original topology/CPU cohort source.
-         * @return Stable arena, or null when the original plan belongs to a different transport.
+         * @return Stable original arena, never the storage of a different transport or rank.
+         * @throws std::logic_error When the prepared store has lost the certified physical owner.
          */
         std::shared_ptr<const MoEOverlayHostedDispatchArena> hostedDispatchArenaForContinuation(
-            DeviceId device, const MoERoutedExpertPlacementPlan &plan, const MoEExpertOwnerMap &owners);
+            const MoEOverlayHostedDispatchTopology &topology, const MoEExpertOwnerMap &owners);
 
         /** One serial owner across layers and the ordinary graph family (never shared with MTP). */
         std::shared_ptr<const MoEOverlayHostedDispatchArena> moe_hosted_dispatch_arena_;

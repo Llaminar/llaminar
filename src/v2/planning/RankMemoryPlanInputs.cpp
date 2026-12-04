@@ -23,6 +23,7 @@
  */
 #include "planning/PlanningObservedResource.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "backends/NativeContextPreparation.h"
@@ -757,7 +758,8 @@ namespace llaminar2
                     query_programs);
                 // The ordinary rank planner sees only the native complete
                 // local owner. ExpertOverlay has its own typed inventory.
-                if (cfg.device.is_cuda() && profile.deepseek_v4 && cfg.batch_size == 1 &&
+                if (cfg.device.is_cuda() && profile.deepseek_v4 &&
+                    deepseek4::OrdinaryResidentRequest::from(cfg.batch_size, request.plan.runtime.mtp) &&
                     !graph_inventory.mtp_graph_owners.retainsGraphCapacity() && !request.plan.usesLocalTP() &&
                     !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() && !request.plan.usesPipelineParallel() &&
                     cfg.total_shards == 1 && cfg.first_layer == 0 &&

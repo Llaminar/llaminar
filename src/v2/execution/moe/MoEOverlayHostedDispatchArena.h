@@ -51,6 +51,9 @@ namespace llaminar2
         int row_capacity = 0;
         std::uint32_t members = 0;
 
+        /** @return Whether both graphs retain exactly the same layer, row and roster extents. */
+        bool operator==(const MoEOverlayHostedDispatchArenaGeometry &) const noexcept = default;
+
         /** @return Minimum immutable roster bytes for one original model layer. */
         [[nodiscard]] constexpr std::size_t rosterStride() const noexcept
         { return MoEOverlayHostedDispatchStorageLayout::forGeometry(members, 1).membership_bytes; }

@@ -13,12 +13,12 @@
 #include "planning/PlanningObservedResource.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "execution/moe/MoEOverlayActivationBatchInventory.h"
-#include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "utils/DebugEnv.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -313,9 +313,11 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
     // parent executable, not another native pool per layer. Its one live
     // post-attention handle replaces the standalone counted payload sites:
     // release, CPU acquire and canonical materialization are in-grid roles.
-    const bool ordinary_deepseek = request.model.deepseek_v4 && runtime.batch_size == 1 &&
-        !retainsMTPGraphCapacity(runtime.mtp) && !debugEnv().moe_expert_overlay.dense_transfer;
-    if (ordinary_deepseek && MoEOverlayHostedDispatchTopology::forRank(plan, request.rank_plan.rank))
+    const auto ordinary_deepseek = request.model.deepseek_v4
+        ? deepseek4::OrdinaryResidentRequest::from(request.graph_family.max_request_count, request.retained_mtp) : std::nullopt;
+    const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
+        ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
+    if (ordinary_deepseek && ordinary_deepseek->hostedTopology(plan, request.rank_plan.rank, request.inventory.world_size, transfer))
     {
         if (request.model.expert_used_count <= 0)
             throw std::invalid_argument("Hosted capture inventory requires a positive top-k");

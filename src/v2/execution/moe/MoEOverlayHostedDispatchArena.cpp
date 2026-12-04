@@ -10,6 +10,7 @@
 
 #include "MoEExpertOwnerMap.h"
 #include "MoEExpertShardCohort.h"
+#include "MoEOverlayHostServiceContract.h"
 #include "MoERoutedExpertPlacementPlan.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -28,8 +29,11 @@ namespace llaminar2
         if (rank < 0 || !plan.enabled || !plan.isTieredOverlay() ||
             plan.authority_execution != MoEOverlayAuthorityExecutionKind::HostResident)
             return std::nullopt;
-        const auto participants = MoEExpertOwnerMap::declaredParticipants(
+        const auto declared = MoEExpertOwnerMap::declaredParticipants(
             plan, {.reject_tensor_sharded_domains = false});
+        // Pre-quota plans still price the original roster. A complete frozen
+        // zero quota retires the same endpoint as the native parent envelope.
+        const auto participants = MoEOverlayHostServiceContract::admittedExpertParticipants(plan, declared);
         const auto root_id = std::max(0, plan.continuation_domain_spec.logical_root_participant);
         const auto root = std::find_if(participants.begin(), participants.end(),
             [&](const auto &member) { return member.participant_id == root_id; });

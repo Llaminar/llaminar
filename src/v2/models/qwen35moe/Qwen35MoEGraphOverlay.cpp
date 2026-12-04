@@ -518,6 +518,10 @@ namespace llaminar2
                         requiresSingleNativeExecutable(graph.nativeCaptureEnvelope()))
                         throw std::logic_error(
                             "Captured device-owned expert routing cannot create a host dispatch endpoint");
+                    const auto hosted = hostedDispatchTopologyForForward(device);
+                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || distributed_overlay ||
+                        !sparse_graph_contract.ownsDispatchAuthority() || !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope())))
+                        throw std::logic_error("DeepSeek-V4 admitted hosted continuation lost its original sparse ticket authority");
                     if (sparse_graph_contract.ownsDispatchAuthority() &&
                         device.is_gpu())
                     {
@@ -570,35 +574,26 @@ namespace llaminar2
                         // Original co-located CPU service needs the route records
                         // of each live token but hidden bytes only for rows it
                         // will compute. An MPI relay is a different consumer.
-                        if (config_.deepseek_v4 && device.is_cuda() && config_.max_request_count == 1 &&
-                            batch_size == 1 && !retainsMTPGraphCapacity(config_.mtp) && !mtp_sidecar_context &&
-                            !predictor && !distributed_overlay && !debugEnv().moe_expert_overlay.dense_transfer &&
-                            forward_input_construction_ &&
-                            modelForwardInput().execution_role == ForwardExecutionRole::MainInference &&
-                            executableForwardSubmissionIntent(modelForwardInput().graph_submission_intent) &&
-                            ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+                        if (hosted)
                         {
-                            if (const auto arena = hostedDispatchArenaForContinuation(device, *overlay_plan,
-                                    *owner_map_lifetime))
+                            if (!moe_runtime_table)
+                                throw std::logic_error("Original hosted dispatch has no device placement authority");
+                            const auto placement = moe_runtime_table->overlayRoutePlacementBinding(layer_idx);
+                            if (!placement.valid())
+                                throw std::logic_error("Original hosted dispatch cannot acquire its placement bank");
+                            const auto rows = modelExtensionRows(total_tokens, device);
+                            if (rows.liveRows)
                             {
-                                if (!moe_runtime_table)
-                                    throw std::logic_error("Original hosted dispatch has no device placement authority");
-                                const auto placement = moe_runtime_table->overlayRoutePlacementBinding(layer_idx);
-                                if (!placement.valid())
-                                    throw std::logic_error("Original hosted dispatch cannot acquire its placement bank");
-                                const auto rows = modelExtensionRows(total_tokens, device);
-                                if (rows.liveRows)
-                                {
-                                    const auto *count = std::get_if<Qwen4ExpNativeIntInput>(&rows.liveRows->value);
-                                    if (!count || count->owner != device || count->capacity != 1 || !count->data)
-                                        throw std::logic_error("Hosted dispatch lost the original device live-row scalar");
-                                    ticket_params.active_row_count_device = count->data;
-                                }
-                                else
-                                    ticket_params.active_row_count_device = nullptr;
-                                ticket_params.retained_hosted_dispatch = {placement, arena};
-                                owns_counted_hosted_dispatch = true;
+                                const auto *count = std::get_if<Qwen4ExpNativeIntInput>(&rows.liveRows->value);
+                                if (!count || count->owner != device || count->capacity != 1 || !count->data)
+                                    throw std::logic_error("Hosted dispatch lost the original device live-row scalar");
+                                ticket_params.active_row_count_device = count->data;
                             }
+                            else
+                                ticket_params.active_row_count_device = nullptr;
+                            ticket_params.retained_hosted_dispatch = {placement,
+                                hostedDispatchArenaForContinuation(*hosted, *owner_map_lifetime)};
+                            owns_counted_hosted_dispatch = true;
                         }
 
                         dispatch_ticket_publish_name =

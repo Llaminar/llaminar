@@ -30,7 +30,7 @@
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
-#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -1481,11 +1481,15 @@ namespace llaminar2
             // An ordinary colocated DeepSeek continuation owns one exclusive
             // directory shared between serial publisher stages, not per graph
             // bucket. The host part is a temporary cold roster upload only.
-            if (profile.deepseek_v4 && rank_plan.runtime.batch_size == 1 &&
-                !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
-                !debugEnv().moe_expert_overlay.dense_transfer)
+            if (const auto ordinary = profile.deepseek_v4 && family.max_mtp_draft_depth == 0 && family.mtp_source_layers.empty()
+                    ? deepseek4::OrdinaryResidentRequest::from(family.max_request_count, rank_plan.runtime.mtp) : std::nullopt)
             {
-                if (const auto hosted = MoEOverlayHostedDispatchTopology::forRank(overlay_plan, rank_plan.rank))
+                const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
+                    ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
+                if (!input.cluster_inventory)
+                    throw std::invalid_argument("DeepSeek-V4 hosted dispatch planning requires the original execution communicator");
+                if (const auto hosted = ordinary->hostedTopology(overlay_plan, rank_plan.rank,
+                        input.cluster_inventory->world_size, transfer))
                 {
                     const MoEOverlayHostedDispatchArenaGeometry outbound{
                         family.first_model_layer, family.main_layer_count,

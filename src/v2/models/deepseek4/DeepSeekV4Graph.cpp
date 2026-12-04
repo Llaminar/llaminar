@@ -33,8 +33,7 @@
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
-#include "../../execution/moe/MoEOverlayHostedDispatchArena.h"
-#include "../../utils/DebugEnv.h"
+#include "DeepSeekV4ResidentAdmission.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../memory/BufferArena.h"
@@ -470,7 +469,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             std::move(*ingress));
-    const bool resident_layer = ownsHostedPostSchedule(device) || declaresResidentLocalWholeExperts(device);
+    const bool resident_layer = hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
     if ((prefill_rows || decode_row) && resident_layer)
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
@@ -482,36 +481,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     return graph;
 }
 
-bool DeepSeekV4Graph::ownsHostedPostSchedule(DeviceId device) const
-{
-#ifdef HAVE_CUDA
-    if (!device.is_cuda() || !forward_input_construction_ || !config_.moe.routed_expert_plan ||
-        !config_.moe.overlay_mpi_ctx || debugEnv().moe_expert_overlay.dense_transfer)
-        return false;
-    const auto &input = modelForwardInput();
-    const auto &plan = *config_.moe.routed_expert_plan;
-    if (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
-        !executableForwardSubmissionIntent(input.graph_submission_intent) || retainsMTPGraphCapacity(config_.mtp))
-        return false;
-    const auto authority = MoEOverlayHostedDispatchTopology::forRank(plan, config_.moe.overlay_mpi_ctx->rank());
-    return authority && authority->source == device;
-#else
-    (void)device;
-    return false;
-#endif
-}
-
 bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 {
 #ifdef HAVE_CUDA
     if (!device.is_cuda() || !forward_input_construction_ || config_.moe.routed_expert_plan ||
         config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || (config_.tp_ctx && config_.tp_ctx->degree() != 1) ||
-        config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers() ||
-        retainsMTPGraphCapacity(config_.mtp))
+        config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers())
         return false;
-    const auto &input = modelForwardInput();
-    return input.execution_role == ForwardExecutionRole::MainInference && input.batch_size == 1 &&
-        executableForwardSubmissionIntent(input.graph_submission_intent);
+    const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+    return request && request->admits(modelForwardInput());
 #else
     (void)device;
     return false;
@@ -521,8 +499,10 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerComposition &layer)
 {
 #ifdef HAVE_CUDA
-    const bool hosted = ownsHostedPostSchedule(layer.device);
+    const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
     if (!hosted && !declaresResidentLocalWholeExperts(layer.device)) return;
+    if (hosted && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+        throw std::logic_error("DeepSeek-V4 admitted hosted layer has no original captured ticket boundary");
     const auto &input = modelForwardInput();
     const auto stageRows = modelExtensionRows(input.seq_len, layer.device);
     const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);

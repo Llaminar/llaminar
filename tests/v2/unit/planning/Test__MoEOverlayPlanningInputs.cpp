@@ -13,6 +13,7 @@
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/moe/MoEOverlayActivationChannelPlan.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
@@ -144,9 +145,36 @@ namespace llaminar2
         };
     }
 
-    /** @test Physical proximity alone cannot reserve the hosted CPU ticket. */
-    TEST(MoEOverlayMemoryPlanInputs, HostedDispatchRequiresSealedHostAuthority)
+    /** @test A single live row cannot borrow another request family's serial directory. */
+    TEST(MoEOverlayMemoryPlanInputs, HostedDispatchRequiresSealedOrdinaryAuthority)
     {
+        const MTPRuntimeConfig no_predictor{};
+        const auto admitted_family = deepseek4::OrdinaryResidentRequest::from(1, no_predictor);
+        ASSERT_TRUE(admitted_family);
+        for (const int held : {0, 2, 3, 8})
+            EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(held, no_predictor));
+        auto predictor = no_predictor;
+        predictor.enabled = true;
+        EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(1, predictor));
+        predictor.enabled = false;
+        predictor.graph_capacity_draft_tokens = 1;
+        EXPECT_FALSE(deepseek4::OrdinaryResidentRequest::from(1, predictor));
+        ForwardInput fwd{};
+        fwd.batch_size = 1;
+        fwd.execution_role = ForwardExecutionRole::MainInference;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::Execute;
+        EXPECT_TRUE(admitted_family->admits(fwd));
+        fwd.batch_size = 2;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+        fwd.batch_size = 1;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
+        EXPECT_TRUE(admitted_family->admits(fwd));
+        fwd.execution_role = ForwardExecutionRole::MTPCondition;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+        fwd.execution_role = ForwardExecutionRole::MainInference;
+        fwd.graph_submission_intent = ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        EXPECT_FALSE(admitted_family->admits(fwd));
+
         auto plan = topology(DeviceType::CUDA);
         plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
         auto &continuation = plan.domains.front();
@@ -163,15 +191,26 @@ namespace llaminar2
                                      MoEOverlayAuthorityExecutionKind::DeviceResident})
         {
             plan.authority_execution = authority;
-            EXPECT_FALSE(MoEOverlayHostedDispatchTopology::forRank(plan, 0).has_value());
+            EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
         }
         plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(plan);
-        const auto admitted = MoEOverlayHostedDispatchTopology::forRank(plan, 0);
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::DenseFullSequence));
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 2, MoEExpertTransferMode::SparseTokenRows));
+        const auto admitted = admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows);
         ASSERT_TRUE(admitted.has_value());
         EXPECT_EQ(admitted->source, DeviceId::cuda(0));
         EXPECT_EQ(admitted->world_rank, 0);
         EXPECT_EQ(admitted->cpu_members, (std::vector<std::int32_t>{1}));
-        EXPECT_FALSE(MoEOverlayHostedDispatchTopology::forRank(plan, 1).has_value());
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 1, 1, MoEExpertTransferMode::SparseTokenRows));
+        plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::LeastLoadedResident;
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
+        plan.domains.front().routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+        plan.first_model_layer = 0;
+        plan.placements = {{.layer = 0, .routed_expert_tier = {0}}};
+        plan.routed_tiers.back().resolved_live_experts_per_layer = {0};
+        EXPECT_FALSE(admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows));
+        plan.placements.front().routed_expert_tier = {1};
+        EXPECT_THROW((void)admitted_family->hostedTopology(plan, 0, 1, MoEExpertTransferMode::SparseTokenRows), std::logic_error);
     }
 
     /**
