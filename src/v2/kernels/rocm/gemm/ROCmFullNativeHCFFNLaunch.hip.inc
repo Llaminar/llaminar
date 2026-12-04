@@ -11,6 +11,11 @@
 #pragma once
 #include "ROCmFullNativeHCFFN.h"
 #include "ROCmFastFullNativeHCFFN.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <iomanip>
+#include <sstream>
 
 namespace llaminar2::rocm {
 /** @copydoc fullNativeHCFFNKernelFunction */
@@ -132,14 +137,32 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
         throw std::invalid_argument("Full native HC/FFN requires a declared HC grid policy");
     const unsigned grid=static_cast<unsigned>(std::min(useful,std::uint64_t(bound)));
     if(!grid)throw std::invalid_argument("Full native HC/FFN has no admitted useful resident grid");
+    const bool allow_compat_compact = isFastFullNativeHCFFNCompatFunction(function);
     if(uses_fast) {
-        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes,allow_compat_compact)) {
             auto compact_adm=NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
                 device,compact_fn,1024,dynamic_bytes,generation,NativeResidentLaunchPolicy::Ordinary);
             if(compact_adm.maximumGrid()>=grid) {
                 admission=std::move(compact_adm);
             }
         }
+    }
+    const bool hit_compat_layer = !uses_fast || isFastFullNativeHCFFNCompatFunction(admission.function());
+    if (hit_compat_layer) {
+        const auto& exec = args.suffix.ffn.execution;
+        std::ostringstream mask_oss;
+        mask_oss << std::hex << "0x" << exec.routed_gate << "/0x" << exec.routed_down
+                 << "/0x" << exec.shared_gate << "/0x" << exec.shared_down;
+        LOG_WARN("[ROCmFullNativeHCFFN] Slow compatibility-layer codebook dispatch on ROCm:"
+                 << device.ordinal << " (masks routed_gate/routed_down/shared_gate/shared_down="
+                 << mask_oss.str() << ", uses_fast=" << (uses_fast ? "true" : "false")
+                 << ", grid=" << grid << "). Add a specialized decode shard for production models.");
+        PerfStatsCollector::Tags tags;
+        tags.emplace("masks", mask_oss.str());
+        tags.emplace("path", uses_fast ? "compat_dynamic" : "generic_family");
+        PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
+            "ROCm:" + std::to_string(device.ordinal), std::move(tags));
     }
     args.prefix.hc.resident_grid=grid;args.suffix.ffn.resident_grid=grid;
     ResidentMoEFFNProgramEvidence evidence{.kind=ResidentMoEFFNLaunchKind::OrdinaryResident,.device=device,.generation=generation};
@@ -169,7 +192,8 @@ void launchFullNativeHCFFN(const PreparedMoEFFNProgram& program,const FullNative
         ? fastFullNativeHCFFNDynamicBytes(args,base_dynamic_bytes,hardware.lds_per_block-sizeof(FullNativeHCFFNShared))
         : base_dynamic_bytes;
     if(program.uses_fast_full_entry_) {
-        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+        const bool allow_compat_compact = isFastFullNativeHCFFNCompatFunction(expected_function);
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes,allow_compat_compact)) {
             if(program.evidence_.entries[0].function==compact_fn)
                 expected_function=compact_fn;
         }

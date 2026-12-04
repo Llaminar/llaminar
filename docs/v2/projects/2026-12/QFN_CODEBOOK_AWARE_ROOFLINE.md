@@ -28,24 +28,24 @@ Anchored directly to measurements on our 4xMI50 rig ([QFN_MI50_EMPIRICAL_COMPUTE
 | `IQ2_S` / `IQ2_XS` / `IQ2_XXS` | `10.25`–`8.25` | `66`–`74` + `4` `ds_b64` | `14` (`8 dot4 + 6 dual16`) | Heavy VALU + 2× scales |
 | `F32` / `BF16` | `128` / `64` | `0` / `32` (+`32` act) | `32` (`v_fma_f32`) | FP32 FMA (+HBM) |
 
-## 3. Calibrated `4xMI50 (4xROCm)` 90% Roofline Gates — All 14 QFN Quant Mixes
+## 3. Calibrated `4xMI50 (4xROCm)` 85% Roofline Gates — All 14 QFN Quant Mixes
 
-| Quant Mix | PF Roof (`595t`) | **PF 90% Gate** | PF Lim | M1 Roof | **M1 90% Gate** | M1 Lim | f7 Roof | **f7 90% Gate** |
+| Quant Mix | PF Roof (`595t`) | **PF 85% Gate** | PF Lim | M1 Roof | **M1 85% Gate** | M1 Lim | f7 Roof | **f7 85% Gate** |
 |---|---:|---:|---|---:|---:|---|---:|---:|
-| `BF16` | `410.9 ms` | **`456.5 ms`** | BF16-F | `8.97 ms` | **`9.96 ms`** | BF16-F | `22.37 ms` | **`24.85 ms`** |
-| `Q8_0` | `209.5 ms` | **`232.8 ms`** | HBM | `6.22 ms` | **`6.91 ms`** | HBM | `15.01 ms` | **`16.67 ms`** |
-| `UD-Q6_K_XL` | `203.7 ms` | **`226.3 ms`** | MIX | `6.09 ms` | **`6.76 ms`** | HBM | `14.24 ms` | **`15.82 ms`** |
-| `UD-Q5_K_XL` | `202.3 ms` | **`224.7 ms`** | MIX | `6.17 ms` | **`6.85 ms`** | MIX | `13.80 ms` | **`15.34 ms`** |
-| `UD-Q4_K_XL` | `192.4 ms` | **`213.8 ms`** | MIX | `5.94 ms` | **`6.60 ms`** | VALU | `12.94 ms` | **`14.38 ms`** |
-| `IQ4_NL` (local) | `196.8 ms` | **`218.7 ms`** | VALU | `6.31 ms` | **`7.01 ms`** | VALU | `12.67 ms` | **`14.07 ms`** |
-| `UD-IQ4_XS` | `205.8 ms` | **`228.7 ms`** | VALU | `6.07 ms` | **`6.75 ms`** | VALU | `12.96 ms` | **`14.40 ms`** |
-| `UD-Q3_K_XL` | `206.3 ms` | **`229.3 ms`** | VALU | `6.10 ms` | **`6.77 ms`** | VALU | `12.95 ms` | **`14.39 ms`** |
-| `UD-IQ3_XXS` | `210.1 ms` | **`233.4 ms`** | VALU | `6.06 ms` | **`6.74 ms`** | VALU | `12.85 ms` | **`14.28 ms`** |
-| `UD-Q2_K_XL` | `207.4 ms` | **`230.4 ms`** | VALU | `6.11 ms` | **`6.79 ms`** | VALU | `12.82 ms` | **`14.24 ms`** |
-| `UD-Q2_0` | `205.9 ms` | **`228.8 ms`** | VALU | `6.15 ms` | **`6.84 ms`** | VALU | `12.73 ms` | **`14.14 ms`** |
-| `UD-IQ2_XS` | `208.3 ms` | **`231.5 ms`** | VALU | `6.10 ms` | **`6.77 ms`** | VALU | `12.78 ms` | **`14.20 ms`** |
-| `UD-IQ1_M` | `206.0 ms` | **`228.9 ms`** | VALU | `6.16 ms` | **`6.84 ms`** | VALU | `12.74 ms` | **`14.15 ms`** |
-| `UD-IQ1_S` | `206.7 ms` | **`229.6 ms`** | VALU | `6.15 ms` | **`6.83 ms`** | VALU | `12.72 ms` | **`14.14 ms`** |
+| `BF16` | `410.9 ms` | **`483.4 ms`** | BF16-F | `8.97 ms` | **`10.55 ms`** | BF16-F | `22.37 ms` | **`26.31 ms`** |
+| `Q8_0` | `209.5 ms` | **`246.5 ms`** | HBM | `6.22 ms` | **`7.31 ms`** | HBM | `15.01 ms` | **`17.65 ms`** |
+| `UD-Q6_K_XL` | `203.7 ms` | **`239.6 ms`** | MIX | `6.09 ms` | **`7.16 ms`** | HBM | `14.24 ms` | **`16.75 ms`** |
+| `UD-Q5_K_XL` | `202.3 ms` | **`238.0 ms`** | MIX | `6.17 ms` | **`7.26 ms`** | MIX | `13.80 ms` | **`16.24 ms`** |
+| `UD-Q4_K_XL` | `192.4 ms` | **`226.3 ms`** | MIX | `5.94 ms` | **`6.99 ms`** | VALU | `12.94 ms` | **`15.23 ms`** |
+| `IQ4_NL` (local) | `196.8 ms` | **`231.5 ms`** | VALU | `6.31 ms` | **`7.42 ms`** | VALU | `12.67 ms` | **`14.90 ms`** |
+| `UD-IQ4_XS` | `205.8 ms` | **`242.2 ms`** | VALU | `6.07 ms` | **`7.14 ms`** | VALU | `12.96 ms` | **`15.25 ms`** |
+| `UD-Q3_K_XL` | `206.3 ms` | **`242.8 ms`** | VALU | `6.10 ms` | **`7.17 ms`** | VALU | `12.95 ms` | **`15.23 ms`** |
+| `UD-IQ3_XXS` | `210.1 ms` | **`247.1 ms`** | VALU | `6.06 ms` | **`7.13 ms`** | VALU | `12.85 ms` | **`15.12 ms`** |
+| `UD-Q2_K_XL` | `207.4 ms` | **`244.0 ms`** | VALU | `6.11 ms` | **`7.19 ms`** | VALU | `12.82 ms` | **`15.08 ms`** |
+| `UD-Q2_0` | `205.9 ms` | **`242.3 ms`** | VALU | `6.15 ms` | **`7.24 ms`** | VALU | `12.73 ms` | **`14.97 ms`** |
+| `UD-IQ2_XS` | `208.3 ms` | **`245.1 ms`** | VALU | `6.10 ms` | **`7.17 ms`** | VALU | `12.78 ms` | **`15.03 ms`** |
+| `UD-IQ1_M` | `206.0 ms` | **`242.4 ms`** | VALU | `6.16 ms` | **`7.25 ms`** | VALU | `12.74 ms` | **`14.98 ms`** |
+| `UD-IQ1_S` | `206.7 ms` | **`243.1 ms`** | VALU | `6.15 ms` | **`7.24 ms`** | VALU | `12.72 ms` | **`14.97 ms`** |
 
 ## 4. `UD-IQ4_XS` `s_memrealtime` Subphase Validation (`ab81e1460`)
 

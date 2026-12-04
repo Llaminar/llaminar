@@ -101,16 +101,36 @@ namespace llaminar2::rocm
     const void *fastMappedFFNSuffixShard1aFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
     /** @brief Lookup Shard 1b mapped suffix specializations (Q2_K/Q8_0 & mixed pairs). */
     const void *fastMappedFFNSuffixShard1bFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
-    /** @brief Lookup Shard 2 mapped suffix specializations (all IQ1/IQ2/IQ3 grids). */
+    /** @brief Lookup Shard IQa mapped suffix specializations (Unsloth IQ3_XXS/IQ4_XS mixed tuples). */
+    const void *fastMappedFFNSuffixShardIQaFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
+    /** @brief Lookup Shard IQb mapped suffix specializations (Unsloth IQ2_S/IQ3_S mixed tuples). */
+    const void *fastMappedFFNSuffixShardIQbFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
+    /** @brief Lookup Shard IQc mapped suffix specializations (Unsloth IQ2_XXS/IQ2_XS/Q2_0 & homogeneous IQ4_XS/MXFP4/Q2_0). */
+    const void *fastMappedFFNSuffixShardIQcFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
+    /** @brief Lookup Shard 2 mapped suffix specializations (homogeneous IQ1/IQ2/IQ3 grids). */
     const void *fastMappedFFNSuffixShard2Function(const ResidentMoEFFNExecutionMasks &execution) noexcept;
+    /** @brief Slow compatibility-layer mapped suffix dynamic all-codebook entry for unseen custom mixes. */
+    const void *fastMappedFFNSuffixCompatFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept;
+    /** @brief Return true iff @p fn is the slow compatibility-layer mapped suffix kernel. */
+    bool isFastMappedFFNSuffixCompatFunction(const void *fn) noexcept;
 
-    /** @brief Resolve the exact all-codebook sharded mapped FFN suffix kernel entry. */
-    inline const void *fastMappedFFNSuffixKernelFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept
+    /** @brief Resolve a compile-time specialized mapped FFN suffix kernel (nullptr if unspecialized). */
+    inline const void *fastMappedFFNSuffixSpecializedFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept
     {
         if (const void *fn = fastMappedFFNSuffixShard0Function(execution)) return fn;
         if (const void *fn = fastMappedFFNSuffixShard1aFunction(execution)) return fn;
         if (const void *fn = fastMappedFFNSuffixShard1bFunction(execution)) return fn;
+        if (const void *fn = fastMappedFFNSuffixShardIQaFunction(execution)) return fn;
+        if (const void *fn = fastMappedFFNSuffixShardIQbFunction(execution)) return fn;
+        if (const void *fn = fastMappedFFNSuffixShardIQcFunction(execution)) return fn;
         return fastMappedFFNSuffixShard2Function(execution);
+    }
+
+    /** @brief Resolve the exact all-codebook sharded mapped FFN suffix kernel entry (specialized first, compat last). */
+    inline const void *fastMappedFFNSuffixKernelFunction(const ResidentMoEFFNExecutionMasks &execution) noexcept
+    {
+        if (const void *fn = fastMappedFFNSuffixSpecializedFunction(execution)) return fn;
+        return fastMappedFFNSuffixCompatFunction(execution);
     }
 
     /**

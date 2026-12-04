@@ -19,35 +19,95 @@ namespace llaminar2::rocm {
 /** @brief Lookup primary and mixed production codebook pairs in Shard 0. */
 const void* fastFullNativeHCFFNShard0Function(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
-/** @brief Lookup L1I-compact primary Q4_K/Q5_K/Q8_0 pairs in Shard 0. */
+/** @brief Lookup L1I-compact primary Q4_K/Q5_K/Q6_K/Q8_0 pairs in Shard 0. */
 const void* fastFullNativeHCFFNShard0CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
 /** @brief Lookup homogeneous standard K-quant and legacy codebook pairs in Shard 1a. */
 const void* fastFullNativeHCFFNShard1aFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
+/** @brief Lookup L1I-compact homogeneous standard K-quant and legacy pairs in Shard 1a. */
+const void* fastFullNativeHCFFNShard1aCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
 /** @brief Lookup Q2_K/Q8_0 and mixed GGUF codebook pairs in Shard 1b. */
 const void* fastFullNativeHCFFNShard1bFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
-/** @brief Lookup L1I-compact homogeneous Q8_0 triple in Shard 1b. */
+/** @brief Lookup L1I-compact Q2_K/Q8_0 and mixed GGUF codebook pairs in Shard 1b. */
 const void* fastFullNativeHCFFNShard1bCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
-/** @brief Lookup IQ-grid codebook pairs in Shard 2. */
+/** @brief Lookup Unsloth IQ3_XXS/IQ4_XS mixed tuples (Q6_K/Q8_0 & Q8_0/Q8_0 shared) in Shard IQa. */
+const void* fastFullNativeHCFFNShardIQaFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup L1I-compact Unsloth IQ3_XXS/IQ4_XS mixed tuples in Shard IQa. */
+const void* fastFullNativeHCFFNShardIQaCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup Unsloth IQ2_S/IQ3_S mixed tuples in Shard IQb. */
+const void* fastFullNativeHCFFNShardIQbFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup L1I-compact Unsloth IQ2_S/IQ3_S mixed tuples in Shard IQb. */
+const void* fastFullNativeHCFFNShardIQbCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup Unsloth IQ2_XXS/IQ2_XS/Q2_0 mixed tuples, UD-IQ1_S mixed Gate/Up, and homogeneous IQ4_XS/MXFP4/Q2_0 in Shard IQc. */
+const void* fastFullNativeHCFFNShardIQcFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup L1I-compact Unsloth IQ2_XXS/IQ2_XS/Q2_0 & homogeneous IQ4_XS/MXFP4/Q2_0 in Shard IQc. */
+const void* fastFullNativeHCFFNShardIQcCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Lookup homogeneous IQ-grid codebook pairs in Shard 2. */
 const void* fastFullNativeHCFFNShard2Function(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
-/** @brief Lookup L1I-compact universal all-19-codebook entry in Shard 2. */
+/** @brief Lookup L1I-compact homogeneous IQ-grid codebook pairs in Shard 2. */
 const void* fastFullNativeHCFFNShard2CompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
 
+/** @brief Slow compatibility-layer dynamic all-codebook entry for unseen custom GGUF mixes. */
+const void* fastFullNativeHCFFNCompatFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Slow compatibility-layer L1I-compact dynamic all-codebook entry for unseen custom GGUF mixes. */
+const void* fastFullNativeHCFFNCompatCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept;
+
+/** @brief Return true iff @p fn is one of the slow compatibility-layer dynamic kernels. */
+bool isFastFullNativeHCFFNCompatFunction(const void* fn) noexcept;
+
 /**
- * @brief Resolve the exact sharded fast full HC/FFN kernel for sealed execution masks.
+ * @brief Resolve a compile-time specialized fast full HC/FFN kernel for sealed execution masks.
  * @param execution Immutable per-role physical codebook execution masks.
- * @return Compiled specialized kernel entry, or nullptr for arbitrary multi-codebook unions.
+ * @return Compiled specialized kernel entry, or nullptr if unspecialized.
  */
-inline const void* fastFullNativeHCFFNKernelFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
+inline const void* fastFullNativeHCFFNSpecializedFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
 {
     if (const void* fn = fastFullNativeHCFFNShard0Function(execution)) return fn;
     if (const void* fn = fastFullNativeHCFFNShard1aFunction(execution)) return fn;
     if (const void* fn = fastFullNativeHCFFNShard1bFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQaFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQbFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQcFunction(execution)) return fn;
     return fastFullNativeHCFFNShard2Function(execution);
+}
+
+/**
+ * @brief Resolve a compile-time specialized L1I-compact fast full HC/FFN kernel for sealed execution masks.
+ * @param execution Immutable per-role physical codebook execution masks.
+ * @return Compiled specialized compact kernel entry, or nullptr if unspecialized.
+ */
+inline const void* fastFullNativeHCFFNSpecializedCompactFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
+{
+    if (const void* fn = fastFullNativeHCFFNShard0CompactFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShard1aCompactFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShard1bCompactFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQaCompactFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQbCompactFunction(execution)) return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQcCompactFunction(execution)) return fn;
+    return fastFullNativeHCFFNShard2CompactFunction(execution);
+}
+
+/**
+ * @brief Resolve the exact sharded fast full HC/FFN kernel (specialized first, compat layer last).
+ * @param execution Immutable per-role physical codebook execution masks.
+ * @return Compiled specialized kernel entry, or compatibility-layer dynamic entry for unseen mixes.
+ */
+inline const void* fastFullNativeHCFFNKernelFunction(const ResidentMoEFFNExecutionMasks& execution) noexcept
+{
+    if (const void* fn = fastFullNativeHCFFNSpecializedFunction(execution)) return fn;
+    return fastFullNativeHCFFNCompatFunction(execution);
 }
 
 /**
@@ -285,12 +345,18 @@ inline bool fastFullNativeHCFFNCompactEligible(
 
 /**
  * @brief Select the L1I-compact fast full HC/FFN kernel when geometry and codebooks qualify.
- * @return Compact kernel pointer, or nullptr to stay on the general fast megakernel.
+ *
+ * Specialized kernels only upgrade to specialized compact kernels; the slow compatibility-layer
+ * compact entry is only returned when @p allow_compat is true (meaning no specialized kernel
+ * matched during primary selection).
+ *
+ * @return Compact kernel pointer, or nullptr to stay on the selected non-compact kernel.
  */
 inline const void* selectFullNativeHCFFNCompactKernelFunction(
     const FullNativeHCFFNArgs& args,
     unsigned grid,
-    std::size_t dynamic_bytes) noexcept
+    std::size_t dynamic_bytes,
+    bool allow_compat = false) noexcept
 {
     if (!fastFullNativeHCFFNCompactEligible(args, grid, dynamic_bytes))
         return nullptr;
@@ -303,9 +369,25 @@ inline const void* selectFullNativeHCFFNCompactKernelFunction(
             return fn;
         return nullptr;
     }
+    if (const void* fn = fastFullNativeHCFFNShard1aCompactFunction(exec))
+    {
+        const bool is_q4_gate = (exec.routed_gate == (std::uint32_t{1} << 5u));
+        if (!is_q4_gate || (args.suffix.ffn.hidden_columns == 2560 &&
+                            args.suffix.ffn.routed_gate_policy.maximum == 16u))
+            return fn;
+        return nullptr;
+    }
     if (const void* fn = fastFullNativeHCFFNShard1bCompactFunction(exec))
         return fn;
-    return fastFullNativeHCFFNShard2CompactFunction(exec);
+    if (const void* fn = fastFullNativeHCFFNShardIQaCompactFunction(exec))
+        return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQbCompactFunction(exec))
+        return fn;
+    if (const void* fn = fastFullNativeHCFFNShardIQcCompactFunction(exec))
+        return fn;
+    if (const void* fn = fastFullNativeHCFFNShard2CompactFunction(exec))
+        return fn;
+    return allow_compat ? fastFullNativeHCFFNCompatCompactFunction(exec) : nullptr;
 }
 
 } // namespace llaminar2::rocm

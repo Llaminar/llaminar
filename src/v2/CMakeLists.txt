@@ -838,6 +838,9 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1b.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQa.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQb.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQc.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard2.hip
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip

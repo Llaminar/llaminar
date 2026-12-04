@@ -9,8 +9,11 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -205,6 +208,22 @@ namespace llaminar2::rocm
         const void *suffix_fn = fastMappedFFNSuffixKernelFunction(suffix_args.execution);
         if (!suffix_fn)
             throw std::invalid_argument("ROCm mapped retained HC/FFN has no compiled fast suffix for execution masks");
+        if (isFastMappedFFNSuffixCompatFunction(suffix_fn))
+        {
+            const auto &exec = suffix_args.execution;
+            std::ostringstream mask_oss;
+            mask_oss << std::hex << "0x" << exec.routed_gate << "/0x" << exec.routed_down
+                     << "/0x" << exec.shared_gate << "/0x" << exec.shared_down;
+            LOG_WARN("[ROCmMappedRetainedHCFFN] Slow compatibility-layer codebook dispatch on ROCm:"
+                     << device.ordinal << " (masks routed_gate/routed_down/shared_gate/shared_down="
+                     << mask_oss.str() << "). Add a specialized decode shard for production models.");
+            PerfStatsCollector::Tags tags;
+            tags.emplace("masks", mask_oss.str());
+            tags.emplace("path", "mapped_compat_dynamic");
+            PerfStatsCollector::addCounter(
+                "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
+                "ROCm:" + std::to_string(device.ordinal), std::move(tags));
+        }
 
         const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
         const std::size_t static_lds_cap = std::max(

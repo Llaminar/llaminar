@@ -25,12 +25,14 @@ public:
         require(loader_.loadModel(path),"load original split GGUF for TP source slices");
         const auto gate=geometryOf(kRoutedNames[0]),up=geometryOf(kRoutedNames[1]);
         const auto down=geometryOf(kRoutedNames[2]);
+        const auto sh_gate=geometryOf(kSharedNames[0]),sh_up=geometryOf(kSharedNames[1]);
+        const auto sh_down=geometryOf(kSharedNames[2]);
         gate_=gate.original_type;
         down_=down.original_type;
-        require(gate_==up.original_type&&
-            ((gate_==TensorType::Q4_K&&(down_==TensorType::Q5_1||down_==TensorType::Q8_0))||
-             (gate_==TensorType::Q5_K&&down_==TensorType::Q8_0)),
-            "original supported QFN routed source tuple");
+        shared_gate_=sh_gate.original_type;
+        shared_down_=sh_down.original_type;
+        require(gate_==up.original_type && shared_gate_==sh_up.original_type,
+            "original supported QFN routed and shared source tuple");
         const auto& original=loader_.getModel();
         const auto profile=ModelMemoryProfile::fromGGUF(original);
         require(layer>=0&&layer<profile.mainLayerCount(),"original main layer coordinate");
@@ -58,13 +60,15 @@ public:
     /** @return Original source format identities used by the ordinary preparation owner. */
     int originalLayer() const noexcept {return layer_;}
 
-    /** @return The original gate, down and Q8 shared tuple for this model layer. */
-    SourceFormat format() const { return sourceFormat(gate_, down_); }
+    /** @return The original gate, down and shared tuple for this model layer. */
+    SourceFormat format() const { return sourceFormat(gate_, down_, shared_gate_, shared_down_); }
 
-    /** @brief Bind both real GGUF encodings to their canonical native test source factories.
+    /** @brief Bind real GGUF encodings to their canonical native test source factories.
      * @param gate_type Original routed gate/up dtype. @param down_type Original down dtype.
+     * @param shared_gate_type Original shared gate/up dtype. @param shared_down_type Original shared down dtype.
      * @return A source fixture with the same independent gate/up, down and shared encodings. */
-    static SourceFormat sourceFormat(TensorType gate_type, TensorType down_type)
+    static SourceFormat sourceFormat(TensorType gate_type, TensorType down_type,
+        TensorType shared_gate_type = TensorType::Q8_0, TensorType shared_down_type = TensorType::Q8_0)
     {
         const auto& entries=quantizedVerifierFormats();
         const auto pick=[&](TensorType type) {
@@ -73,9 +77,12 @@ public:
             return &*it;
         };
         const auto* gate=pick(gate_type);
+        const auto* sh_gate=pick(shared_gate_type);
+        const auto* sh_down=pick(shared_down_type);
         return {.name="QFN_TP_source_window",.type=gate_type,
             .identity=ExpertWeightFormat::nativeQuantised({gate->source_codebook_id,gate->source_is_superblock,true}),
-            .create=gate->create,.shared_quantized=pick(TensorType::Q8_0),.down_quantized=pick(down_type)};
+            .create=gate->create,.shared_quantized=sh_gate,.down_quantized=pick(down_type),
+            .shared_down_quantized=(shared_down_type == shared_gate_type) ? nullptr : sh_down};
     }
 
     /** @brief Copy unchanged declared natives to the test component's one-layer source. */
@@ -113,9 +120,9 @@ public:
         copy(kRoutedNames[0],gate_,{2560,640,512},512,start,width,0,2560);
         copy(kRoutedNames[1],gate_,{2560,640,512},512,start,width,0,2560);
         copy(kRoutedNames[2],down_,{640,2560,512},512,0,2560,start,width);
-        copy(kSharedNames[0],TensorType::Q8_0,{2560,640},1,shared,shared_width,0,2560);
-        copy(kSharedNames[1],TensorType::Q8_0,{2560,640},1,shared,shared_width,0,2560);
-        copy(kSharedNames[2],TensorType::Q8_0,{640,2560},1,0,2560,shared,shared_width);
+        copy(kSharedNames[0],shared_gate_,{2560,640},1,shared,shared_width,0,2560);
+        copy(kSharedNames[1],shared_gate_,{2560,640},1,shared,shared_width,0,2560);
+        copy(kSharedNames[2],shared_down_,{640,2560},1,0,2560,shared,shared_width);
         if(roles==RealRetainedWindowRoles::IncludingRouter) {
             copy(kSharedNames[3],TensorType::FP32,{2560},1,0,1,0,2560);
             copy(kSharedNames[4],TensorType::FP32,{2560,512},1,0,512,0,2560);
@@ -153,7 +160,7 @@ private:
 
     ModelLoader loader_; ///< Original on-disk model authority.
     int layer_,participant_;
-    TensorType gate_{},down_{};
+    TensorType gate_{},down_{},shared_gate_{TensorType::Q8_0},shared_down_{TensorType::Q8_0};
     MoEExpertProjectionOwnership::IntermediateInterval routed_{};
     int shared_width_{}; ///< Original shared output-channel assignment width.
     int shared_first_=0; ///< Original shared output-channel assignment offset.

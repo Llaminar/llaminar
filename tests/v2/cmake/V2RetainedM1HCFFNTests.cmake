@@ -45,6 +45,20 @@ if(TARGET v2_integration_rocm_routed_grid_layout)
     endif()
 endif()
 
+add_executable(v2_unit_rocm_fast_hcffn_codebook_dispatch
+    unit/moe/Test__ROCmFastHCFFNCodebookDispatch.cpp)
+if(TARGET v2_unit_rocm_fast_hcffn_codebook_dispatch)
+    target_link_libraries(v2_unit_rocm_fast_hcffn_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+    add_v2_test(V2_Unit_ROCmFastHCFFNCodebookDispatch
+        COMMAND $<TARGET_FILE:v2_unit_rocm_fast_hcffn_codebook_dispatch>
+        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Unit_ROCmFastHCFFNCodebookDispatch)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmFastHCFFNCodebookDispatch)
+    endif()
+endif()
+
 set(LLAMINAR_QFN_RETAINED_TP_GGUF "" CACHE FILEPATH
     "Optional local first QFN GGUF split for the canonical real-source TP1/2/4/8 replay")
 if(NOT LLAMINAR_QFN_RETAINED_TP_GGUF STREQUAL "" AND NOT EXISTS "${LLAMINAR_QFN_RETAINED_TP_GGUF}")
@@ -96,6 +110,16 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
     if(TEST V2_Integration_FullNativeHCFFN_RetainedClosed_ROCm)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_RetainedClosed_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 180
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
     endif()
 
     add_v2_test(V2_Integration_FullNativeHCFFN_GroupedQ8DownReplay_ROCm

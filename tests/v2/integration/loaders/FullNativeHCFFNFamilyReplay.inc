@@ -140,5 +140,65 @@ TEST_P(FullNativeHCFFNFamily,DISABLED_Events) {
 }
 INSTANTIATE_TEST_SUITE_P(OriginalSources,FullNativeHCFFNFamily,::testing::ValuesIn(fullNativeHCFFNFamilyCases()),
     [](const ::testing::TestParamInfo<FullNativeHCFFNFamilyCase>& info){return info.param.name;});
+
+/**
+ * @test Specialized CompactFastPath=true (F=160, S=160) Unsloth QFN mixed decode shards keep
+ *       exact bit-identical parity against canonical staged execution with zero compat fallbacks.
+ */
+TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
+    struct CompactCase {
+        FullNativeHCFFNFamilyCase recipe;
+        int routed_width;
+    };
+    const std::array<CompactCase, 4> cases{{
+        {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
+        {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
+    }};
+    for (const auto& entry : cases) {
+        const auto& recipe = entry.recipe;
+        const OriginalFFNFixtureGeometry compact_shape{
+            .hidden=2560, .routed=entry.routed_width, .shared=160, .experts=512, .top_k=10,
+            .router_source=OriginalFFNRouterSource::Dense,
+        };
+        const auto& gate = quantizedVerifierFormat(recipe.gate);
+        const auto& down = quantizedVerifierFormat(recipe.down);
+        const auto& shared = quantizedVerifierFormat(recipe.shared);
+        const auto& shared_down = recipe.shared_down ? quantizedVerifierFormat(recipe.shared_down) : shared;
+        requireQuantizedVerifierSourceShape(shared_down, compact_shape.hidden, compact_shape.shared);
+        requireQuantizedVerifierSourceShape(gate, compact_shape.routed, compact_shape.hidden);
+        requireQuantizedVerifierSourceShape(down, compact_shape.hidden, compact_shape.routed);
+        requireQuantizedVerifierSourceShape(shared, compact_shape.shared, compact_shape.hidden);
+        const auto sources = sourceFormats(OriginalSourceQualification::ResidentFFN);
+        const auto original = std::find_if(sources.begin(), sources.end(),
+            [&](const auto& s) { return s.type == gate.tensor_type; });
+        require(original != sources.end(), "compact Unsloth recipe retains original source factory");
+        auto source = *original;
+        source.name = recipe.name;
+        source.down_quantized = &down;
+        source.shared_quantized = &shared;
+        if (recipe.shared_down) source.shared_down_quantized = &shared_down;
+        source.expected_native_layout_groups = 0;
+
+        rocm::ResidentMoEFFNExecutionMasks exec{};
+        exec.routed_gate = std::uint32_t{1} << gate.device_execution_codebook_id;
+        exec.routed_down = std::uint32_t{1} << down.device_execution_codebook_id;
+        exec.shared_gate = std::uint32_t{1} << shared.device_execution_codebook_id;
+        exec.shared_down = std::uint32_t{1} << shared_down.device_execution_codebook_id;
+        require(rocm::fastFullNativeHCFFNSpecializedCompactFunction(exec) != nullptr &&
+                !rocm::isFastFullNativeHCFFNCompatFunction(rocm::fastFullNativeHCFFNKernelFunction(exec)),
+                "compact Unsloth recipe must resolve to a specialized non-compat compact kernel");
+
+        const char* requested = std::getenv("LLAMINAR_TEST_RETAINED_HC_FFN_PCI");
+        const std::array<std::string_view, 1> addresses{requested ? requested : ""};
+        originalRankLocalReplay(DeviceType::ROCm, 1, [&](const auto& devices) {
+            proveOriginalFinalization(devices, false, OriginalSourceQualification::FullNativeHCFFNFinal, &source,
+                LocalFFNProgram::Original, compact_shape, CastagnaPhaseObservation::Disabled,
+                FullProductionHCProbe::Disabled, FullProductionHCStorageReuse::Distinct, false,
+                FullProductionHCObservation::DemandedOnly);
+        }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
+    }
+}
 } // namespace
 } // namespace llaminar2::test
