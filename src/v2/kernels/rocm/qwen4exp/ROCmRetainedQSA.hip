@@ -658,24 +658,28 @@ namespace
                     unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
                     col_div.divmod(pair_id, blk0, lc0);
                     load_at(blk0, lc0, w0, sc0);
+                    unsigned t = pair_id;
+                    // Branch-free steady-state 2-in-flight loop: keeps w1/sc1 strictly in flight (vmcnt(2))
+                    // across consume_task(op0), avoiding SIInsertWaitcnts CFG-merge vmcnt(0) stalls.
 #pragma unroll 1
-                    for (unsigned t = pair_id; t < total_tasks; t += 2u * kHalfNT)
+                    for (; t + 2u * kHalfNT < total_tasks; t += 2u * kHalfNT)
                     {
-                        const bool has1 = (t + kHalfNT < total_tasks);
-                        if (has1)
-                        {
-                            step_blk_lc(blk0, lc0, blk1, lc1);
-                            load_at(blk1, lc1, w1, sc1);
-                        }
+                        step_blk_lc(blk0, lc0, blk1, lc1);
+                        load_at(blk1, lc1, w1, sc1);
                         consume_task(t, blk0, w0, sc0);
-                        if (t + 2u * kHalfNT < total_tasks)
-                        {
-                            step_blk_lc(blk1, lc1, blk0, lc0);
-                            load_at(blk0, lc0, w0, sc0);
-                        }
-                        if (has1)
-                            consume_task(t + kHalfNT, blk1, w1, sc1);
+                        step_blk_lc(blk1, lc1, blk0, lc0);
+                        load_at(blk0, lc0, w0, sc0);
+                        consume_task(t + kHalfNT, blk1, w1, sc1);
                     }
+                    const bool has1 = (t + kHalfNT < total_tasks);
+                    if (has1)
+                    {
+                        step_blk_lc(blk0, lc0, blk1, lc1);
+                        load_at(blk1, lc1, w1, sc1);
+                    }
+                    consume_task(t, blk0, w0, sc0);
+                    if (has1)
+                        consume_task(t + kHalfNT, blk1, w1, sc1);
                 }
                 else
                 {
@@ -874,7 +878,7 @@ namespace
         }
     }
 
-    /** @brief Zero-waste flat-task copy-free ping-pong NT Q6_K projection over contiguous [c_begin, c_end). */
+    /** @brief Zero-waste flat-task copy-free ping-pong cached Q6_K projection over contiguous [c_begin, c_end). */
     template <unsigned NT = kThreads, bool CompactPath = false, bool TwoWay = true>
     __device__ __forceinline__ void qsaCompleteFlatQ6K(
         const ROCmRetainedQSAProjection &proj,
@@ -896,6 +900,16 @@ namespace
         const unsigned n_cols = static_cast<unsigned>(proj.weights.n);
         const std::uint8_t *pay_base = proj.weights.payload;
         const auto meta_planes = native_quantised_scale::metadataPlanes(proj.weights);
+        const bool q6_byte_coded = meta_planes.coded() && (meta_planes.code_bit_shift == 0u);
+        const bool q6_fast_meta = q6_byte_coded || (!meta_planes.coded() && meta_planes.secondary != nullptr);
+        const std::uint16_t *p_base = q6_byte_coded
+            ? static_cast<const std::uint16_t *>(meta_planes.secondary)
+            : static_cast<const std::uint16_t *>(meta_planes.primary);
+        const std::uint16_t *s_base = q6_byte_coded
+            ? static_cast<const std::uint16_t *>(meta_planes.primary)
+            : static_cast<const std::uint16_t *>(meta_planes.secondary);
+        const unsigned p_shift = q6_byte_coded ? 3u : 0u;
+        const unsigned p_phase = q6_byte_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u;
         const auto *act_lds = (const QSAQ8Block48 __attribute__((opencl_local)) *)(
             (const unsigned char __attribute__((opencl_local)) *)activated);
         auto *terms_lds = (float __attribute__((opencl_local)) *)(
@@ -914,42 +928,102 @@ namespace
             const unsigned cols = min(max_chunk_cols, c_end - cb);
             const unsigned total_tasks = blocks * cols;
             const auto col_div = full_hc_native::PrefixFastDiv32::make(cols);
+            const unsigned q_step = NT / cols;
+            const unsigned r_step = NT - q_step * cols;
 
-            const auto load_q6k = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01,
-                                      std::uint16_t &p, std::uint16_t &s, unsigned &blk_out)
+            const auto step_blk_lc = [&](unsigned b, unsigned l, unsigned &bo, unsigned &lo)
             {
-                unsigned blk = 0u, lc = 0u;
-                col_div.divmod(t, blk, lc);
-                blk_out = blk;
+                bo = b + q_step;
+                lo = l + r_step;
+                if (lo >= cols)
+                {
+                    lo -= cols;
+                    ++bo;
+                }
+            };
+            const auto load_q6k_fast = [&](unsigned blk, unsigned lc, int4 &ql, uint2 &qh01,
+                                           std::uint16_t &p, std::uint16_t &s)
+            {
                 const unsigned col = cb + lc;
                 const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
                 const std::uint8_t *src = pay_base + elem * 24u;
-                ql01 = qsaGlobalRead<uint2>(src);
-                ql23 = qsaGlobalRead<uint2>(src + 8u);
+                ql = qsaGlobalRead<int4>(src);
                 qh01 = qsaGlobalRead<uint2>(src + 16u);
-                const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
-                p = meta.primary;
-                s = meta.secondary;
+                const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * n_cols + col;
+                p = qsaGlobalRead<std::uint16_t>(p_base + p_idx);
+                s = qsaGlobalRead<std::uint16_t>(s_base + elem);
             };
             if (tid < total_tasks)
             {
                 if constexpr (TwoWay)
                 {
-                    uint2 ql01_0{}, ql23_0{}, qh01_0{}, ql01_1{}, ql23_1{}, qh01_1{};
-                    std::uint16_t p0 = 0u, s0 = 0u, p1 = 0u, s1 = 0u;
-                    unsigned blk0 = 0u, blk1 = 0u;
-                    load_q6k(tid, ql01_0, ql23_0, qh01_0, p0, s0, blk0);
-#pragma unroll 1
-                    for (unsigned t = tid; t < total_tasks; t += 2u * NT)
+                    if (__builtin_expect(q6_fast_meta, 1))
                     {
+                        int4 ql_0{}, ql_1{};
+                        uint2 qh01_0{}, qh01_1{};
+                        std::uint16_t p0 = 0u, s0 = 0u, p1 = 0u, s1 = 0u;
+                        unsigned blk0 = 0u, lc0 = 0u, blk1 = 0u, lc1 = 0u;
+                        col_div.divmod(tid, blk0, lc0);
+                        load_q6k_fast(blk0, lc0, ql_0, qh01_0, p0, s0);
+                        unsigned t = tid;
+                        // Branch-free steady-state 2-in-flight loop: 4 cached loads/iter stay in flight (vmcnt(4)).
+#pragma unroll 1
+                        for (; t + 2u * NT < total_tasks; t += 2u * NT)
+                        {
+                            step_blk_lc(blk0, lc0, blk1, lc1);
+                            load_q6k_fast(blk1, lc1, ql_1, qh01_1, p1, s1);
+                            terms_lds[t] = qsaConsumeQ6KBlock(
+                                act_lds, blk0,
+                                make_uint2(static_cast<unsigned>(ql_0.x), static_cast<unsigned>(ql_0.y)),
+                                make_uint2(static_cast<unsigned>(ql_0.z), static_cast<unsigned>(ql_0.w)),
+                                qh01_0, p0, s0);
+                            step_blk_lc(blk1, lc1, blk0, lc0);
+                            load_q6k_fast(blk0, lc0, ql_0, qh01_0, p0, s0);
+                            terms_lds[t + NT] = qsaConsumeQ6KBlock(
+                                act_lds, blk1,
+                                make_uint2(static_cast<unsigned>(ql_1.x), static_cast<unsigned>(ql_1.y)),
+                                make_uint2(static_cast<unsigned>(ql_1.z), static_cast<unsigned>(ql_1.w)),
+                                qh01_1, p1, s1);
+                        }
                         const bool has1 = (t + NT < total_tasks);
                         if (has1)
-                            load_q6k(t + NT, ql01_1, ql23_1, qh01_1, p1, s1, blk1);
-                        terms_lds[t] = qsaConsumeQ6KBlock(act_lds, blk0, ql01_0, ql23_0, qh01_0, p0, s0);
-                        if (t + 2u * NT < total_tasks)
-                            load_q6k(t + 2u * NT, ql01_0, ql23_0, qh01_0, p0, s0, blk0);
+                        {
+                            step_blk_lc(blk0, lc0, blk1, lc1);
+                            load_q6k_fast(blk1, lc1, ql_1, qh01_1, p1, s1);
+                        }
+                        terms_lds[t] = qsaConsumeQ6KBlock(
+                            act_lds, blk0,
+                            make_uint2(static_cast<unsigned>(ql_0.x), static_cast<unsigned>(ql_0.y)),
+                            make_uint2(static_cast<unsigned>(ql_0.z), static_cast<unsigned>(ql_0.w)),
+                            qh01_0, p0, s0);
                         if (has1)
-                            terms_lds[t + NT] = qsaConsumeQ6KBlock(act_lds, blk1, ql01_1, ql23_1, qh01_1, p1, s1);
+                        {
+                            terms_lds[t + NT] = qsaConsumeQ6KBlock(
+                                act_lds, blk1,
+                                make_uint2(static_cast<unsigned>(ql_1.x), static_cast<unsigned>(ql_1.y)),
+                                make_uint2(static_cast<unsigned>(ql_1.z), static_cast<unsigned>(ql_1.w)),
+                                qh01_1, p1, s1);
+                        }
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (unsigned t = tid; t < total_tasks; t += NT)
+                        {
+                            unsigned blk = 0u, lc = 0u;
+                            col_div.divmod(t, blk, lc);
+                            const unsigned col = cb + lc;
+                            const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
+                            const std::uint8_t *src = pay_base + elem * 24u;
+                            const int4 ql = qsaGlobalRead<int4>(src);
+                            const uint2 qh01 = qsaGlobalRead<uint2>(src + 16u);
+                            const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+                            terms_lds[t] = qsaConsumeQ6KBlock(
+                                act_lds, blk,
+                                make_uint2(static_cast<unsigned>(ql.x), static_cast<unsigned>(ql.y)),
+                                make_uint2(static_cast<unsigned>(ql.z), static_cast<unsigned>(ql.w)),
+                                qh01, meta.primary, meta.secondary);
+                        }
                     }
                 }
                 else
@@ -957,11 +1031,31 @@ namespace
 #pragma unroll 1
                     for (unsigned t = tid; t < total_tasks; t += NT)
                     {
-                        uint2 ql01{}, ql23{}, qh01{};
+                        unsigned blk = 0u, lc = 0u;
+                        col_div.divmod(t, blk, lc);
+                        const unsigned col = cb + lc;
+                        const std::size_t elem = static_cast<std::size_t>(blk) * n_cols + col;
+                        const std::uint8_t *src = pay_base + elem * 24u;
+                        const int4 ql = qsaGlobalRead<int4>(src);
+                        const uint2 qh01 = qsaGlobalRead<uint2>(src + 16u);
                         std::uint16_t p = 0u, s = 0u;
-                        unsigned blk = 0u;
-                        load_q6k(t, ql01, ql23, qh01, p, s, blk);
-                        terms_lds[t] = qsaConsumeQ6KBlock(act_lds, blk, ql01, ql23, qh01, p, s);
+                        if (__builtin_expect(q6_fast_meta, 1))
+                        {
+                            const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * n_cols + col;
+                            p = qsaGlobalRead<std::uint16_t>(p_base + p_idx);
+                            s = qsaGlobalRead<std::uint16_t>(s_base + elem);
+                        }
+                        else
+                        {
+                            const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, n_cols);
+                            p = meta.primary;
+                            s = meta.secondary;
+                        }
+                        terms_lds[t] = qsaConsumeQ6KBlock(
+                            act_lds, blk,
+                            make_uint2(static_cast<unsigned>(ql.x), static_cast<unsigned>(ql.y)),
+                            make_uint2(static_cast<unsigned>(ql.z), static_cast<unsigned>(ql.w)),
+                            qh01, p, s);
                     }
                 }
             }
@@ -1351,35 +1445,28 @@ namespace
         const int fp = __builtin_amdgcn_readfirstlane(fold_parts);
         if constexpr (StorageParts == 33)
         {
-            if (tid < static_cast<unsigned>(fp))
+            // Single-wave 1-barrier exact max + parallel expf across all fp <= 33 partitions (eliminates
+            // extra __syncthreads() + 33-iter serial fmaxf loop + 2nd serial expf).
+            if (tid < 64u)
             {
-                shared.fold.cached_maximum[tid] = parts[tid].maximum;
-                shared.fold.cached_denominator[tid] = parts[tid].denominator;
-                if (p.observations)
+                const bool in_fp = (tid < static_cast<unsigned>(fp));
+                const float my_max = in_fp ? qsaGlobalRead<float>(&parts[tid].maximum) : -INFINITY;
+                const float my_den = in_fp ? qsaGlobalRead<float>(&parts[tid].denominator) : 0.0f;
+                if (in_fp)
                 {
-                    shared.fold.cached_keys[tid] = parts[tid].key_elements;
-                    shared.fold.cached_values[tid] = parts[tid].value_elements;
+                    shared.fold.cached_denominator[tid] = my_den;
+                    if (p.observations)
+                    {
+                        shared.fold.cached_keys[tid] = parts[tid].key_elements;
+                        shared.fold.cached_values[tid] = parts[tid].value_elements;
+                    }
                 }
-            }
-            __syncthreads();
-            if (tid < 32u)
-            {
-                float maximum = -INFINITY;
-#pragma unroll 1
-                for (int part = 0; part < fp; ++part)
-                    maximum = fmaxf(maximum, shared.fold.cached_maximum[part]);
-                if (tid < static_cast<unsigned>(fp))
-                {
-                    const float localDen = shared.fold.cached_denominator[tid];
-                    shared.fold.scales[tid] = (localDen == 0.0f) ? 0.0f : expf(shared.fold.cached_maximum[tid] - maximum);
-                }
-                if (fp == 33)
-                {
-                    const float partDen = shared.fold.cached_denominator[32];
-                    const float partScale = (partDen == 0.0f) ? 0.0f : expf(shared.fold.cached_maximum[32] - maximum);
-                    if (tid == 0u)
-                        shared.fold.scales[32] = partScale;
-                }
+                float maximum = my_max;
+#pragma unroll
+                for (int offset = 32; offset > 0; offset >>= 1)
+                    maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
+                if (in_fp)
+                    shared.fold.scales[tid] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
             }
         }
         else
@@ -1416,7 +1503,7 @@ namespace
                 }
             }
         }
-        __syncthreads();
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
 
         if (tid >= 256u)
             return make_float2(0.0f, 1.0f);
@@ -1424,40 +1511,50 @@ namespace
         float result = 0.0f;
         float localDenominator = 0.0f;
         int part = 0;
-        // Unconditional 4-way load-ahead of partial weighted values avoids 4 serial s_cbranch_vccnz + vmcnt(0)
-        // stalls while post-load masking preserves exact IEEE-754 zero semantics when pd == 0.0f!
-#pragma unroll 1
-        for (; part + 4 <= fp; part += 4)
+        // Software-pipelined 4-way load-ahead of partial weighted values: overlaps next 4 global reads
+        // with current 4 ascending fmafs while preserving exact IEEE-754 zero semantics when pd == 0.0f.
+        if (fp >= 4)
         {
-            const float pd0 = shared.fold.cached_denominator[part + 0];
-            const float pd1 = shared.fold.cached_denominator[part + 1];
-            const float pd2 = shared.fold.cached_denominator[part + 2];
-            const float pd3 = shared.fold.cached_denominator[part + 3];
-            float w0 = qsaGlobalRead<float>(&parts[part + 0].weighted[tid]);
-            float w1 = qsaGlobalRead<float>(&parts[part + 1].weighted[tid]);
-            float w2 = qsaGlobalRead<float>(&parts[part + 2].weighted[tid]);
-            float w3 = qsaGlobalRead<float>(&parts[part + 3].weighted[tid]);
-            const float ps0 = shared.fold.scales[part + 0];
-            const float ps1 = shared.fold.scales[part + 1];
-            const float ps2 = shared.fold.scales[part + 2];
-            const float ps3 = shared.fold.scales[part + 3];
-#if defined(__HIP_DEVICE_COMPILE__)
-            asm volatile("" : "+v"(w0), "+v"(w1), "+v"(w2), "+v"(w3));
-#endif
-            w0 = (pd0 == 0.0f) ? 0.0f : w0;
-            w1 = (pd1 == 0.0f) ? 0.0f : w1;
-            w2 = (pd2 == 0.0f) ? 0.0f : w2;
-            w3 = (pd3 == 0.0f) ? 0.0f : w3;
-            result = fmaf(w0, ps0, result);
-            result = fmaf(w1, ps1, result);
-            result = fmaf(w2, ps2, result);
-            result = fmaf(w3, ps3, result);
-            if constexpr (PerOutputDenominator)
+            float w0 = qsaGlobalRead<float>(&parts[0].weighted[tid]);
+            float w1 = qsaGlobalRead<float>(&parts[1].weighted[tid]);
+            float w2 = qsaGlobalRead<float>(&parts[2].weighted[tid]);
+            float w3 = qsaGlobalRead<float>(&parts[3].weighted[tid]);
+#pragma unroll 1
+            for (; part + 4 <= fp; part += 4)
             {
-                localDenominator = fmaf(pd0, ps0, localDenominator);
-                localDenominator = fmaf(pd1, ps1, localDenominator);
-                localDenominator = fmaf(pd2, ps2, localDenominator);
-                localDenominator = fmaf(pd3, ps3, localDenominator);
+                const float pd0 = shared.fold.cached_denominator[part + 0];
+                const float pd1 = shared.fold.cached_denominator[part + 1];
+                const float pd2 = shared.fold.cached_denominator[part + 2];
+                const float pd3 = shared.fold.cached_denominator[part + 3];
+                const float ps0 = shared.fold.scales[part + 0];
+                const float ps1 = shared.fold.scales[part + 1];
+                const float ps2 = shared.fold.scales[part + 2];
+                const float ps3 = shared.fold.scales[part + 3];
+                float nw0 = 0.0f, nw1 = 0.0f, nw2 = 0.0f, nw3 = 0.0f;
+                const bool has_next = (part + 8 <= fp);
+                if (has_next)
+                {
+                    nw0 = qsaGlobalRead<float>(&parts[part + 4].weighted[tid]);
+                    nw1 = qsaGlobalRead<float>(&parts[part + 5].weighted[tid]);
+                    nw2 = qsaGlobalRead<float>(&parts[part + 6].weighted[tid]);
+                    nw3 = qsaGlobalRead<float>(&parts[part + 7].weighted[tid]);
+                }
+                w0 = (pd0 == 0.0f) ? 0.0f : w0;
+                w1 = (pd1 == 0.0f) ? 0.0f : w1;
+                w2 = (pd2 == 0.0f) ? 0.0f : w2;
+                w3 = (pd3 == 0.0f) ? 0.0f : w3;
+                result = fmaf(w0, ps0, result);
+                result = fmaf(w1, ps1, result);
+                result = fmaf(w2, ps2, result);
+                result = fmaf(w3, ps3, result);
+                if constexpr (PerOutputDenominator)
+                {
+                    localDenominator = fmaf(pd0, ps0, localDenominator);
+                    localDenominator = fmaf(pd1, ps1, localDenominator);
+                    localDenominator = fmaf(pd2, ps2, localDenominator);
+                    localDenominator = fmaf(pd3, ps3, localDenominator);
+                }
+                w0 = nw0; w1 = nw1; w2 = nw2; w3 = nw3;
             }
         }
 #pragma unroll 1
@@ -1991,11 +2088,12 @@ namespace
 
         int4 wo_w0{}, wo_w1{}, wo_w2{}, wo_w3{};
         unsigned short wo_s0 = 0u, wo_s1 = 0u, wo_s2 = 0u, wo_s3 = 0u;
-        uint2 q6_ql01_0{}, q6_ql23_0{}, q6_qh01_0{}, q6_ql01_1{}, q6_ql23_1{}, q6_qh01_1{};
-        std::uint32_t q6_ps0 = 0u, q6_ps1 = 0u;
+        int4 q6_ql_0{}, q6_ql_1{};
+        uint2 q6_qh_0{}, q6_qh_1{};
+        std::uint16_t q6_p0 = 0u, q6_s0 = 0u, q6_p1 = 0u, q6_s1 = 0u;
 
         // =====================================================================
-        // Phase 0: Dedicated Wo CTAs issue NT Wo prefetch BEFORE Phase 0,
+        // Phase 0: Dedicated Wo CTAs issue Wo prefetch BEFORE Phase 0,
         //          overlapped with per-head fold + sigmoid gate + Q8 + commit!
         // =====================================================================
         if (prefetch_wo)
@@ -2027,8 +2125,18 @@ namespace
             {
                 const std::uint8_t *w_pay = inv.wo.weights.payload;
                 const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
+                const bool q6_byte_coded = meta_planes.coded() && (meta_planes.code_bit_shift == 0u);
+                const bool q6_fast_meta = q6_byte_coded || (!meta_planes.coded() && meta_planes.secondary != nullptr);
+                const std::uint16_t *p_base = q6_byte_coded
+                    ? static_cast<const std::uint16_t *>(meta_planes.secondary)
+                    : static_cast<const std::uint16_t *>(meta_planes.primary);
+                const std::uint16_t *s_base = q6_byte_coded
+                    ? static_cast<const std::uint16_t *>(meta_planes.primary)
+                    : static_cast<const std::uint16_t *>(meta_planes.secondary);
+                const unsigned p_shift = q6_byte_coded ? 3u : 0u;
+                const unsigned p_phase = q6_byte_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u;
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
-                const auto ld_q6 = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01, std::uint32_t &ps)
+                const auto ld_q6_fast = [&](unsigned t, int4 &ql, uint2 &qh, std::uint16_t &p, std::uint16_t &s)
                 {
                     if (t < wo_tasks)
                     {
@@ -2037,22 +2145,47 @@ namespace
                         const unsigned col = wo_c_begin + lc;
                         const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
                         const std::uint8_t *src = w_pay + e * 24u;
-                        ql01 = qsaGlobalRead<uint2>(src);
-                        ql23 = qsaGlobalRead<uint2>(src + 8u);
-                        qh01 = qsaGlobalRead<uint2>(src + 16u);
-                        const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, wo_n);
-                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
+                        ql = qsaGlobalRead<int4>(src);
+                        qh = qsaGlobalRead<uint2>(src + 16u);
+                        const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * wo_n + col;
+                        p = qsaGlobalRead<std::uint16_t>(p_base + p_idx);
+                        s = qsaGlobalRead<std::uint16_t>(s_base + e);
                     }
                 };
-                ld_q6(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
-                ld_q6(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1, q6_ps1);
+                if (__builtin_expect(q6_fast_meta, 1))
+                {
+                    // Zero arithmetic on p/s: BOTH bursts stay 100% in flight across post_grid.syncEx(false)!
+                    ld_q6_fast(tid, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
+                    ld_q6_fast(tid + kThreads, q6_ql_1, q6_qh_1, q6_p1, q6_s1);
+                }
+                else
+                {
+                    const auto ld_q6_gen = [&](unsigned t, int4 &ql, uint2 &qh, std::uint16_t &p, std::uint16_t &s)
+                    {
+                        if (t < wo_tasks)
+                        {
+                            unsigned blk, lc;
+                            col_div.divmod(t, blk, lc);
+                            const unsigned col = wo_c_begin + lc;
+                            const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
+                            const std::uint8_t *src = w_pay + e * 24u;
+                            ql = qsaGlobalRead<int4>(src);
+                            qh = qsaGlobalRead<uint2>(src + 16u);
+                            const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, wo_n);
+                            p = meta.primary;
+                            s = meta.secondary;
+                        }
+                    };
+                    ld_q6_gen(tid, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
+                    ld_q6_gen(tid + kThreads, q6_ql_1, q6_qh_1, q6_p1, q6_s1);
+                }
             }
             else if constexpr (kIsQ5K)
             {
                 const std::uint8_t *w_pay = inv.wo.weights.payload;
                 const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
-                const auto ld_q5 = [&](unsigned t, uint2 &ql01, uint2 &ql23, std::uint32_t &qh, std::uint32_t &ps)
+                const auto ld_q5 = [&](unsigned t, int4 &ql, std::uint32_t &qh, std::uint16_t &p, std::uint16_t &s)
                 {
                     if (t < wo_tasks)
                     {
@@ -2061,15 +2194,15 @@ namespace
                         const unsigned col = wo_c_begin + lc;
                         const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
                         const std::uint8_t *src = w_pay + e * 20u;
-                        ql01 = qsaGlobalRead<uint2>(src);
-                        ql23 = qsaGlobalRead<uint2>(src + 8u);
+                        ql = qsaGlobalRead<int4>(src);
                         qh = qsaGlobalRead<std::uint32_t>(src + 16u);
                         const auto meta = rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, wo_n);
-                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
+                        p = meta.primary;
+                        s = meta.secondary;
                     }
                 };
-                ld_q5(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
-                ld_q5(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1.x, q6_ps1);
+                ld_q5(tid, q6_ql_0, q6_qh_0.x, q6_p0, q6_s0);
+                ld_q5(tid + kThreads, q6_ql_1, q6_qh_1.x, q6_p1, q6_s1);
             }
         }
 
@@ -2089,6 +2222,9 @@ namespace
                     continue;
                 }
                 const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
+                // Prefetch fa_gate before the attention fold so it arrives concurrently with partial loads.
+                const unsigned elem = head * 256u + tid;
+                const float fa_gate_val = (tid < 256u) ? qsaGlobalRead<float>(&inv.fa_gate[elem]) : 0.0f;
                 int fold_parts = 8;
                 if constexpr (Parts == 33)
                 {
@@ -2111,8 +2247,7 @@ namespace
                 if (tid < 256u)
                 {
                     float result = folded.x / folded.y;
-                    const unsigned elem = head * 256u + tid;
-                    const float sig = 1.0f / (1.0f + expf(-inv.fa_gate[elem]));
+                    const float sig = 1.0f / (1.0f + expf(-fa_gate_val));
                     result = sig * result;
                     inv.attention.output[elem] = result;
 
@@ -2138,7 +2273,8 @@ namespace
                     if (sub == 0u)
                         dst.scale = scale;
                 }
-                llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+                if (head + num_ctas < n_q)
+                    llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
             }
 
             if (inv.has_commit && bid == (n_q % num_ctas))
@@ -2238,40 +2374,52 @@ namespace
                         }
                     }
                 };
+                const std::uint8_t *w_pay = inv.wo.weights.payload;
+                const unsigned short *w_sc = static_cast<const unsigned short *>(inv.wo.weights.scales);
+                const auto ld_tail = [&](unsigned t, int4 &wv, unsigned short &sv)
+                {
+                    unsigned blk, lc;
+                    col_div.divmod(t, blk, lc);
+                    const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
+                    wv = qsaNtWeightRead<int4>(w_pay + e * 32u + half_part * 16u);
+                    sv = (half_part == 0u) ? qsaGlobalRead<unsigned short>(w_sc + e) : 0u;
+                };
+                // Immediately issue tail burst 0 (tasks 2048..2559) right after consuming burst 0 so HBM2
+                // tail fetch overlaps completely with bursts 1, 2, 3!
+                const unsigned tail0 = pair_id + kQ8Bursts * kHalfPostThreads;
+                const bool has_tail0 = (tail0 < wo_tasks);
                 cons_wo(pair_id, wo_w0, wo_s0);
+                if (has_tail0)
+                    ld_tail(tail0, wo_w0, wo_s0);
                 cons_wo(pair_id + kHalfPostThreads, wo_w1, wo_s1);
+                const unsigned tail1 = tail0 + kHalfPostThreads;
+                const bool has_tail1 = (tail1 < wo_tasks);
+                if (has_tail1)
+                    ld_tail(tail1, wo_w1, wo_s1);
                 cons_wo(pair_id + 2u * kHalfPostThreads, wo_w2, wo_s2);
                 cons_wo(pair_id + 3u * kHalfPostThreads, wo_w3, wo_s3);
-                if (wo_tasks > kQ8Bursts * kHalfPostThreads)
+                if (has_tail0)
                 {
-                    const std::uint8_t *w_pay = inv.wo.weights.payload;
-                    const unsigned short *w_sc = static_cast<const unsigned short *>(inv.wo.weights.scales);
-                    const auto ld_tail = [&](unsigned t, int4 &wv, unsigned short &sv)
+                    cons_wo(tail0, wo_w0, wo_s0);
+                    if (has_tail1)
                     {
+                        cons_wo(tail1, wo_w1, wo_s1);
+                        unsigned t = tail1 + kHalfPostThreads;
                         if (t < wo_tasks)
                         {
-                            unsigned blk, lc;
-                            col_div.divmod(t, blk, lc);
-                            const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
-                            wv = qsaNtWeightRead<int4>(w_pay + e * 32u + half_part * 16u);
-                            sv = (half_part == 0u) ? qsaGlobalRead<unsigned short>(w_sc + e) : 0u;
-                        }
-                    };
-                    unsigned t = pair_id + kQ8Bursts * kHalfPostThreads;
-                    if (t < wo_tasks)
-                    {
-                        ld_tail(t, wo_w0, wo_s0);
+                            ld_tail(t, wo_w0, wo_s0);
 #pragma unroll 1
-                        for (; t < wo_tasks; t += 2u * kHalfPostThreads)
-                        {
-                            const bool has1 = (t + kHalfPostThreads < wo_tasks);
-                            if (has1)
-                                ld_tail(t + kHalfPostThreads, wo_w1, wo_s1);
-                            cons_wo(t, wo_w0, wo_s0);
-                            if (t + 2u * kHalfPostThreads < wo_tasks)
-                                ld_tail(t + 2u * kHalfPostThreads, wo_w0, wo_s0);
-                            if (has1)
-                                cons_wo(t + kHalfPostThreads, wo_w1, wo_s1);
+                            for (; t < wo_tasks; t += 2u * kHalfPostThreads)
+                            {
+                                const bool h1 = (t + kHalfPostThreads < wo_tasks);
+                                if (h1)
+                                    ld_tail(t + kHalfPostThreads, wo_w1, wo_s1);
+                                cons_wo(t, wo_w0, wo_s0);
+                                if (t + 2u * kHalfPostThreads < wo_tasks)
+                                    ld_tail(t + 2u * kHalfPostThreads, wo_w0, wo_s0);
+                                if (h1)
+                                    cons_wo(t + kHalfPostThreads, wo_w1, wo_s1);
+                            }
                         }
                     }
                 }
@@ -2297,41 +2445,69 @@ namespace
                 auto *terms_lds = (float __attribute__((opencl_local)) *)(
                     (unsigned char __attribute__((opencl_local)) *)wo_lds);
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
-                const auto cons_q6 = [&](unsigned t, uint2 ql01, uint2 ql23, uint2 qh01, std::uint32_t ps)
+                const auto cons_q6 = [&](unsigned t, int4 ql, uint2 qh, std::uint16_t p, std::uint16_t s)
                 {
                     if (t < wo_tasks)
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
                         terms_lds[t] = qsaConsumeQ6KBlock(
-                            act_lds, blk, ql01, ql23, qh01,
-                            static_cast<std::uint16_t>(ps & 0xFFFFu), static_cast<std::uint16_t>(ps >> 16));
+                            act_lds, blk,
+                            make_uint2(static_cast<unsigned>(ql.x), static_cast<unsigned>(ql.y)),
+                            make_uint2(static_cast<unsigned>(ql.z), static_cast<unsigned>(ql.w)),
+                            qh, p, s);
                     }
                 };
-                cons_q6(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
-                cons_q6(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1, q6_ps1);
-                if (wo_tasks > kQ6Bursts * kThreads)
+                const std::uint8_t *w_pay = inv.wo.weights.payload;
+                const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
+                const bool q6_byte_coded = meta_planes.coded() && (meta_planes.code_bit_shift == 0u);
+                const bool q6_fast_meta = q6_byte_coded || (!meta_planes.coded() && meta_planes.secondary != nullptr);
+                const std::uint16_t *p_base = q6_byte_coded
+                    ? static_cast<const std::uint16_t *>(meta_planes.secondary)
+                    : static_cast<const std::uint16_t *>(meta_planes.primary);
+                const std::uint16_t *s_base = q6_byte_coded
+                    ? static_cast<const std::uint16_t *>(meta_planes.primary)
+                    : static_cast<const std::uint16_t *>(meta_planes.secondary);
+                const unsigned p_shift = q6_byte_coded ? 3u : 0u;
+                const unsigned p_phase = q6_byte_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u;
+                const auto ld_q6_tail = [&](unsigned t, int4 &ql, uint2 &qh, std::uint16_t &p, std::uint16_t &s)
                 {
-                    const std::uint8_t *w_pay = inv.wo.weights.payload;
-                    const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
-                    const auto ld_q6_tail = [&](unsigned t, uint2 &ql01, uint2 &ql23, uint2 &qh01, std::uint32_t &ps)
+                    unsigned blk, lc;
+                    col_div.divmod(t, blk, lc);
+                    const unsigned col = wo_c_begin + lc;
+                    const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
+                    const std::uint8_t *src = w_pay + e * 24u;
+                    ql = qsaGlobalRead<int4>(src);
+                    qh = qsaGlobalRead<uint2>(src + 16u);
+                    if (__builtin_expect(q6_fast_meta, 1))
                     {
-                        unsigned blk, lc;
-                        col_div.divmod(t, blk, lc);
-                        const unsigned col = wo_c_begin + lc;
-                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
-                        const std::uint8_t *src = w_pay + e * 24u;
-                        ql01 = qsaGlobalRead<uint2>(src);
-                        ql23 = qsaGlobalRead<uint2>(src + 8u);
-                        qh01 = qsaGlobalRead<uint2>(src + 16u);
+                        const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * wo_n + col;
+                        p = qsaGlobalRead<std::uint16_t>(p_base + p_idx);
+                        s = qsaGlobalRead<std::uint16_t>(s_base + e);
+                    }
+                    else
+                    {
                         const auto meta = rocm_native_metadata::blockMetadata<8u>(meta_planes, blk, col, wo_n);
-                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
-                    };
+                        p = meta.primary;
+                        s = meta.secondary;
+                    }
+                };
+                // Immediately issue tail burst 0 (tasks 2048..3071) right after consuming burst 0 so HBM2
+                // tail fetch overlaps completely with consuming burst 1!
+                const unsigned q6_tail0 = tid + kQ6Bursts * kThreads;
+                const bool has_q6_tail0 = (q6_tail0 < wo_tasks);
+                cons_q6(tid, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
+                if (has_q6_tail0)
+                    ld_q6_tail(q6_tail0, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
+                cons_q6(tid + kThreads, q6_ql_1, q6_qh_1, q6_p1, q6_s1);
+                if (has_q6_tail0)
+                {
+                    cons_q6(q6_tail0, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
 #pragma unroll 1
-                    for (unsigned t = tid + kQ6Bursts * kThreads; t < wo_tasks; t += kThreads)
+                    for (unsigned t = q6_tail0 + kThreads; t < wo_tasks; t += kThreads)
                     {
-                        ld_q6_tail(t, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
-                        cons_q6(t, q6_ql01_0, q6_ql23_0, q6_qh01_0, q6_ps0);
+                        ld_q6_tail(t, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
+                        cons_q6(t, q6_ql_0, q6_qh_0, q6_p0, q6_s0);
                     }
                 }
                 llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
@@ -2356,41 +2532,43 @@ namespace
                 auto *terms_lds = (float __attribute__((opencl_local)) *)(
                     (unsigned char __attribute__((opencl_local)) *)wo_lds);
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
-                const auto cons_q5 = [&](unsigned t, uint2 ql01, uint2 ql23, std::uint32_t qh, std::uint32_t ps)
+                const auto cons_q5 = [&](unsigned t, int4 ql, std::uint32_t qh, std::uint16_t p, std::uint16_t s)
                 {
                     if (t < wo_tasks)
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
                         terms_lds[t] = qsaConsumeQ5KBlock(
-                            act_lds, blk, ql01, ql23, qh,
-                            static_cast<std::uint16_t>(ps & 0xFFFFu), static_cast<std::uint16_t>(ps >> 16));
+                            act_lds, blk,
+                            make_uint2(static_cast<unsigned>(ql.x), static_cast<unsigned>(ql.y)),
+                            make_uint2(static_cast<unsigned>(ql.z), static_cast<unsigned>(ql.w)),
+                            qh, p, s);
                     }
                 };
-                cons_q5(tid, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
-                cons_q5(tid + kThreads, q6_ql01_1, q6_ql23_1, q6_qh01_1.x, q6_ps1);
+                cons_q5(tid, q6_ql_0, q6_qh_0.x, q6_p0, q6_s0);
+                cons_q5(tid + kThreads, q6_ql_1, q6_qh_1.x, q6_p1, q6_s1);
                 if (wo_tasks > kQ6Bursts * kThreads)
                 {
                     const std::uint8_t *w_pay = inv.wo.weights.payload;
                     const auto meta_planes = native_quantised_scale::metadataPlanes(inv.wo.weights);
-                    const auto ld_q5_tail = [&](unsigned t, uint2 &ql01, uint2 &ql23, std::uint32_t &qh, std::uint32_t &ps)
+                    const auto ld_q5_tail = [&](unsigned t, int4 &ql, std::uint32_t &qh, std::uint16_t &p, std::uint16_t &s)
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
                         const unsigned col = wo_c_begin + lc;
                         const std::size_t e = static_cast<std::size_t>(blk) * wo_n + col;
                         const std::uint8_t *src = w_pay + e * 20u;
-                        ql01 = qsaGlobalRead<uint2>(src);
-                        ql23 = qsaGlobalRead<uint2>(src + 8u);
+                        ql = qsaGlobalRead<int4>(src);
                         qh = qsaGlobalRead<std::uint32_t>(src + 16u);
                         const auto meta = rocm_native_metadata::blockMetadata<7u>(meta_planes, blk, col, wo_n);
-                        ps = static_cast<std::uint32_t>(meta.primary) | (static_cast<std::uint32_t>(meta.secondary) << 16);
+                        p = meta.primary;
+                        s = meta.secondary;
                     };
 #pragma unroll 1
                     for (unsigned t = tid + kQ6Bursts * kThreads; t < wo_tasks; t += kThreads)
                     {
-                        ld_q5_tail(t, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
-                        cons_q5(t, q6_ql01_0, q6_ql23_0, q6_qh01_0.x, q6_ps0);
+                        ld_q5_tail(t, q6_ql_0, q6_qh_0.x, q6_p0, q6_s0);
+                        cons_q5(t, q6_ql_0, q6_qh_0.x, q6_p0, q6_s0);
                     }
                 }
                 llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
