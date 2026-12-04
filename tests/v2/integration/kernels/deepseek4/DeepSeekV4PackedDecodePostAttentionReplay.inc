@@ -4,12 +4,20 @@
  *
  * Distinct prepared expert triples make route-slot permutations observable.
  * Replay uses the original split-K routed functions and a separate shared
- * expert in packed, FP16, BF16 and FP32 encoding. This fixture does not
+ * expert in packed, FP16, BF16 and FP32 encoding. The packed roster reaches
+ * the original Q8_0 low-rank and native post-projection, comparing guarded
+ * intermediate K32 packing and terminal results. This fixture does not
  * certify the hosted CPU service.
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PackedDecodePostAttention.h"
 #include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
 
+/**
+ * @brief Drive the actual post-attention graph with dirty, repeated input frames.
+ * @param packedFormat Original prepared expert source name, not a physical decoder ID.
+ * @param intermediate Expert width for the original direct or split-K example.
+ * @param allFloatingRoles Also exercise mixed floating and packed expert roles with FP32 attention projection.
+ */
 void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles)
 {
     namespace backend = llaminar2::deepseek4::cuda;
@@ -36,10 +44,18 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     const auto span = []<class T>(DeviceBuffer<T> &b) { return std::span<T>{b.data, b.count}; };
-    DeviceBuffer<float> attention(width), residual(hc * width), trunk(hc * width + 2), low(groups * rank),
+    DeviceBuffer<float> attention(width), residual(hc * width), trunk(hc * width + 2), low(groups * rank + 2),
         lowWeight(groups * rank * (width / groups)), outWeight(width * groups * rank), mixWeight(mixWidth * hc * width),
         wo(width), mixes(mixWidth), normalized(width), attnPost(hc), attnComb(hc * hc), ffnPost(hc), ffnComb(hc * hc),
         gain(width), mixScale(3), mixBase(mixWidth), logits(experts), ids(topK), weights(topK), bias(experts);
+    const auto packedBlocks = groups * rank * (width / groups / 32);
+    DeviceBuffer<std::uint8_t> lowWeightQ8(packedBlocks * math::kQ8BlockBytes);
+    constexpr int lowRankWidth = groups * rank;
+    constexpr std::size_t packGuard = 16;
+    DeviceBuffer<std::int8_t> projectionCodes(lowRankWidth + 2 * packGuard);
+    DeviceBuffer<float> projectionScales(lowRankWidth / 32 + 2), projectionPartials(width * (lowRankWidth / 32));
+    const auto projectionRows = span(projectionCodes).subspan(packGuard, lowRankWidth);
+    const auto projectionNorms = span(projectionScales).subspan(1, lowRankWidth / 32);
     DeviceBuffer<std::uint16_t> routerGate(experts * width);
     DeviceBuffer<std::int8_t> hiddenCodes(width), swigluCodes(topK * intermediate), sharedCodes(intermediate);
     DeviceBuffer<float> hiddenScales(width / 32), swigluScales(topK * intermediate / 32), sharedScales(intermediate / 32),
@@ -52,8 +68,50 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
     DeviceBuffer<const float *> aRefs(1), bRefs(1);
     DeviceBuffer<float *> cRefs(1);
 
-    upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
-    upload(outWeight, randomVector(outWeight.count, 3252u, 0.07f));
+    if (allFloatingRoles)
+        upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
+    else
+    {
+        // Replay the actual resident post with the real Q8_0 low-rank role,
+        // not only the standalone output owner. K512 exercises four exact
+        // K128 stripes, even/odd sources and two bank retirements. Some
+        // scales deliberately widen from subnormal or signed-zero half bits.
+        std::vector<std::uint8_t> packed(lowWeightQ8.count);
+        for (std::size_t block = 0; block < static_cast<std::size_t>(packedBlocks); ++block)
+        {
+            auto *const payload = packed.data() + block * math::kQ8BlockBytes;
+            constexpr std::array<std::uint16_t, 4> scales{0x1400u, 0x9400u, 0x0001u, 0x8000u};
+            // Vary the scale by output/stripe as well as native K32 block.
+            const auto scale = scales[(block ^ (block >> 2u) ^ (block >> 7u)) % scales.size()];
+            payload[0] = static_cast<std::uint8_t>(scale);
+            payload[1] = static_cast<std::uint8_t>(scale >> 8u);
+            for (std::size_t i = 2; i < math::kQ8BlockBytes; ++i)
+                payload[i] = static_cast<std::uint8_t>(block * 7u + i * 21u);
+        }
+        upload(lowWeightQ8, packed);
+    }
+    backend::DecodeProjectionWeights projectionWeights = Weight{Weight::Encoding::FP32, outWeight.data, width, lowRankWidth};
+    std::unique_ptr<llaminar2::TensorBase> projectionSource;
+    llaminar2::test::GpuPreparedGemm preparedProjection{};
+    std::unique_ptr<CUDAGemvContext, decltype(&cudaGemvContext_destroy)> gemv(nullptr, cudaGemvContext_destroy);
+    if (allFloatingRoles)
+        upload(outWeight, randomVector(outWeight.count, 3252u, 0.07f));
+    else
+    {
+        const auto sources = llaminar2::test::quantizedVerifierFormats();
+        const auto format = std::find_if(sources.begin(), sources.end(), [](const auto &f) {
+            return f.tensor_type == llaminar2::TensorType::Q8_0;
+        });
+        ASSERT_NE(format, sources.end());
+        projectionSource = format->create({static_cast<std::size_t>(width), lowRankWidth}, 3252u);
+        preparedProjection = llaminar2::test::makeGpuPreparedGemm(projectionSource.get(), device, "dsv4.qfn.decode.post.wo_b");
+        DeviceNativeQuantisedMatrixDesc original;
+        ASSERT_TRUE(preparedProjection.kernel->inspectPreparedNativeQuantisedMatrixDesc(original));
+        projectionWeights = backend::NativeDecodeProjection{original};
+        gemv.reset(cudaGemvContext_create(ordinal));
+        ASSERT_TRUE(gemv);
+        cudaGemvContext_bindWorkspace(gemv.get(), projectionPartials.data, projectionPartials.count * sizeof(float));
+    }
     upload(mixWeight, randomVector(mixWeight.count, 9417u, 0.04f));
     upload(gain, std::vector<float>(width, 0.9375f));
     upload(mixScale, std::vector<float>{0.25f, 0.5f, 0.375f});
@@ -105,8 +163,10 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         .mixes = mixes.data, .scale = mixScale.data, .base = mixBase.data, .gain = gain.data,
         .output = normalized.data, .post = ffnPost.data, .comb = ffnComb.data};
     const HCWriteArgs terminal{extent, hc, width, combined.data + 1, ffnPost.data, ffnComb.data, trunk.data + 1, trunk.data + 1};
-    const GroupedProjectionArgs grouped{extent, groups, rank, width / groups, WeightFormat::FP32,
-        lowWeight.data, attention.data, low.data};
+    const GroupedProjectionArgs grouped{extent, groups, rank, width / groups,
+        allFloatingRoles ? WeightFormat::FP32 : WeightFormat::Q8_0,
+        allFloatingRoles ? static_cast<const void *>(lowWeight.data) : static_cast<const void *>(lowWeightQ8.data),
+        attention.data, low.data + 1};
     // The asymmetric floating expert tests a one-column subgroup tail
     // and a partial final input partition without changing packed K32 geometry.
     constexpr int floatingIntermediate = 769;
@@ -195,7 +255,9 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
                 span(shared).subspan(1, width)};
         }
         const backend::PackedDecodePostAttentionBinding binding{
-            .attention = {grouped, Weight{Weight::Encoding::FP32, outWeight.data, width, groups * rank}, wo.data, attentionHC, {}, {}},
+            .attention = {grouped, projectionWeights, wo.data, attentionHC,
+                allFloatingRoles ? std::span<std::int8_t>{} : projectionRows,
+                allFloatingRoles ? std::span<float>{} : projectionNorms},
             .ffnMix = {Weight{Weight::Encoding::FP32, mixWeight.data, mixWidth, hc * width}, mixes.data, mixWidth},
             .ffnRead = read,
             .router = {.gate = span(routerGate), .experts = experts, .topK = topK, .selectionBias = bias.data,
@@ -252,10 +314,11 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         };
         const std::array observed{&low, &wo, &mixes, &normalized, &ffnPost, &ffnComb, &logits, &ids, &weights,
             &canonical, &routed, &shared, &combined, &trunk, &hiddenScales, &swigluScales, &sharedScales,
-            &floatingGate, &floatingUp, &routedGate, &routedUp};
+            &floatingGate, &floatingUp, &routedGate, &routedUp, &projectionScales};
         const auto reset = [&] {
             for (auto *b : observed) upload(*b, std::vector<float>(b->count, guard));
-            for (auto *b : {&hiddenCodes, &swigluCodes, &sharedCodes}) upload(*b, std::vector<std::int8_t>(b->count, -128));
+            for (auto *b : {&hiddenCodes, &swigluCodes, &sharedCodes, &projectionCodes})
+                upload(*b, std::vector<std::int8_t>(b->count, -128));
             upload(owners, std::vector<int>(topK, -919));
             upload(runtime, originalRuntime);
         };
@@ -267,7 +330,19 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             upload(bias, frame == 1 ? std::vector{1.5f, 0.125f, -0.75f} : std::vector{-0.75f, 0.125f, 1.5f});
             reset();
             gpu_->groupedProjection(grouped, stream_);
-            ASSERT_NO_FATAL_FAILURE(project(low.data, outWeight.data, wo.data, width, groups * rank));
+            if (const auto *native = std::get_if<backend::NativeDecodeProjection>(&projectionWeights))
+            {
+                // The original standalone quantization + canonical M1
+                // partition arithmetic is independent of the fused owner.
+                const auto &w = native->weights;
+                ASSERT_TRUE(cudaQuantGemm_quantizeActivationsBlockwise(grouped.output, projectionRows.data(),
+                    projectionNorms.data(), 1, lowRankWidth, ordinal, stream_));
+                ASSERT_TRUE(cudaNativeQuantisedGemvTuned_fp32_withPolicy(projectionRows.data(), w.payload,
+                    llaminar2::native_quantised_scale::metadataPlanes(w), wo.data, projectionNorms.data(),
+                    width, lowRankWidth, 1.0f, 0.0f, nullptr, nullptr, w.codebook_id, w.arithmeticPolicyCodebookId(),
+                    ordinal, stream_, gemv.get(), nullptr));
+            }
+            else ASSERT_NO_FATAL_FAILURE(project(grouped.output, outWeight.data, wo.data, width, lowRankWidth));
             gpu_->hcWrite(attentionHC, stream_);
             ASSERT_NO_FATAL_FAILURE(project(trunk.data + 1, mixWeight.data, mixes.data, mixWidth, hc * width));
             gpu_->hcRead(read, stream_);
@@ -332,14 +407,23 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             gpu_->hcWrite(terminal, stream_);
             std::vector<std::vector<float>> reference;
             for (auto *b : observed) reference.push_back(download(*b));
-            const auto swi = download(swigluCodes), unweighted = download(sharedCodes);
+            const auto swi = download(swigluCodes), unweighted = download(sharedCodes), outputPack = download(projectionCodes);
             reset();
             ASSERT_TRUE(graph.launch());
             for (std::size_t i = 0; i < observed.size(); ++i)
             {
                 const auto v = download(*observed[i]);
                 EXPECT_EQ(std::memcmp(v.data(), reference[i].data(), v.size() * sizeof(float)), 0) << "observed bank " << i;
+                if (observed[i] == &low || observed[i] == &projectionScales)
+                {
+                    EXPECT_EQ(v.front(), guard);
+                    EXPECT_EQ(v.back(), guard);
+                }
             }
+            const auto actualPack = download(projectionCodes);
+            EXPECT_EQ(actualPack, outputPack);
+            EXPECT_TRUE(std::all_of(actualPack.begin(), actualPack.begin() + packGuard, [](auto code) { return code == -128; }));
+            EXPECT_TRUE(std::all_of(actualPack.end() - packGuard, actualPack.end(), [](auto code) { return code == -128; }));
             const auto expectedHidden = floatingRoutes ? std::vector<std::int8_t>(hiddenCodes.count, -128) : hidden;
             EXPECT_EQ(download(hiddenCodes), expectedHidden);
             EXPECT_EQ(download(swigluCodes), swi);
