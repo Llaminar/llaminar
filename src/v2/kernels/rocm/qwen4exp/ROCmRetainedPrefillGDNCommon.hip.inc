@@ -687,8 +687,8 @@ namespace
             if (__builtin_amdgcn_readfirstlane(static_cast<int>(W.codebook_id)) == 8)
             {
                 if constexpr (ShortChunk)
-                    prefill_fast_q6k::phaseQ6KGemm32x32K4(
-                        &smem, A, As, W, C, M, N, K, SK, tile_begin, tile_end, total_m_stride);
+                    prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                        &smem, A, As, W, C, nullptr, M, N, K, SK, tile_begin, tile_end, total_m_stride);
                 else
                     prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                         &smem, A, As, W, C, nullptr, M, N, K, SK, tile_begin, tile_end, total_m_stride);
@@ -1791,8 +1791,9 @@ namespace
         (void)decoder;
 #endif
 
-        // ShortChunk fast path: Q8_0 32x32 4-branch (2x tiles = 240 on M=83, 10 barriers vs 20,
-        // zero sMix LDS, 16-lane butterfly Q8_0 over exact 32-col block, 0B spills, 0-ULP exact!)
+#if !defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) || !LLAMINAR_PREFILL_GDN_ENABLE_Q6K
+        // ShortChunk fast path (Q8Only unrolled 4-branch): 240 tiles on M=83, 10 barriers vs 20, zero sMix LDS!
+        // Q6Fast / General skip rolled 1-branch hc_up4 and use unified 2-branch 32x64 (faster & smaller codegen).
         if constexpr (ShortChunk)
         {
             constexpr int Rows = 32, Cols = 32, Words = 8;
@@ -2022,6 +2023,7 @@ namespace
             }
             return true;
         }
+#endif
 
         // Fast Q8_0 32x64 2-branch fused HC_Up + ResidualRead + Q8_0 (0B spills, 0-ULP exact!)
         constexpr int Rows = 32, Cols = 64, Words = 8;
@@ -3853,8 +3855,9 @@ namespace
             auto *mixed_q8 = reinterpret_cast<int8_t *>(sp(kOffMixedQ8));
             auto *mixed_scales = reinterpret_cast<float *>(sp(kOffMixedScales));
             const int mTiles = q8MTiles<ShortChunk>(live_rows);
-            const int qkv_tiles = mTiles * q8NTiles<ShortChunk>(inv.w_qkv.n);
-            const int z_tiles = mTiles * q8NTiles<ShortChunk>(inv.w_z.n);
+            const bool q6_short = (Mode == detail::GDNKernelMode::Q6Fast && ShortChunk);
+            const int qkv_tiles = mTiles * (q6_short ? ((inv.w_qkv.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_qkv.n));
+            const int z_tiles = mTiles * (q6_short ? ((inv.w_z.n + 63) >> 6) : q8NTiles<ShortChunk>(inv.w_z.n));
             GDNDecoder decoder = makeGDNDecoder(inv.iq_tables);
             if constexpr (Mode == detail::GDNKernelMode::Q8Only)
             {
@@ -3875,9 +3878,9 @@ namespace
                     const int tb = (pi == 0) ? 0 : qkv_tiles;
                     const int te = (pi == 0) ? qkv_tiles : (qkv_tiles + z_tiles);
                     if constexpr (ShortChunk)
-                        prefill_fast_q6k::phaseQ6KGemm32x32K4(
+                        prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
                             &smem, mixed_q8, mixed_scales, op.quantised,
-                            dst, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                            dst, nullptr, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
                     else
                         prefill_fast_q6k::phaseQ6KGemm64x64<false>(
                             &smem, mixed_q8, mixed_scales, op.quantised,

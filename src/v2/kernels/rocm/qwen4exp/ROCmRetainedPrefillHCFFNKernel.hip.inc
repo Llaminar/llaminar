@@ -509,11 +509,24 @@
                     reinterpret_cast<float *>(sp(kOffRouterPartials)));
             }
 
-            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
+            bool sh_q6k_short = false;
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
+            if constexpr (!GeneralCodebooks && ShortChunk)
+            {
+                static_assert((offsetof(DeviceNativeQuantisedMatrixDesc, codebook_id) % 4u) == 0u);
+                std::uint32_t g_word = 0u, u_word = 0u;
+                std::memcpy(&g_word, &inv.shared_gate.quantised.codebook_id, sizeof(g_word));
+                std::memcpy(&u_word, &inv.shared_up.quantised.codebook_id, sizeof(u_word));
+                const std::uint32_t g_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(g_word))) & 0xFFu;
+                const std::uint32_t u_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(u_word))) & 0xFFu;
+                sh_q6k_short = (g_cb == 8u && u_cb == 8u);
+            }
+#endif
+            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5, inv.shared_intermediate, sh_q6k_short);
             if constexpr (!GeneralCodebooks)
             {
-                const int per_proj_tiles = __builtin_amdgcn_readfirstlane(
-                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.shared_intermediate) * sh_sk);
+                const int m_tiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
+                int tile_cursor = router_tiles;
                 #pragma unroll 1
                 for (int pass = 0; pass < 2; ++pass)
                 {
@@ -521,8 +534,6 @@
                     auto *mixed_scales = reinterpret_cast<const float *>(sp(kOffMixedScales));
                     const auto &w = (pass == 0) ? inv.shared_gate.quantised : inv.shared_up.quantised;
                     float *out_p = reinterpret_cast<float *>(sp(pass == 0 ? kOffSharedGatePartials : kOffSharedUpPartials));
-                    const int tb = router_tiles + pass * per_proj_tiles;
-                    const int te = tb + per_proj_tiles;
 #if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
                     static_assert((offsetof(DeviceNativeQuantisedMatrixDesc, codebook_id) % 4u) == 0u);
                     std::uint32_t cb_word = 0u;
@@ -530,9 +541,14 @@
                     const std::uint32_t w_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(cb_word))) & 0xFFu;
                     if (w_cb == 8u)
                     {
+                        const int n_tiles = __builtin_amdgcn_readfirstlane((inv.shared_intermediate + 63) >> 6);
+                        const int proj_tiles = __builtin_amdgcn_readfirstlane(m_tiles * n_tiles * sh_sk);
+                        const int tb = tile_cursor;
+                        const int te = tb + proj_tiles;
+                        tile_cursor = te;
                         if constexpr (ShortChunk)
-                            prefill_fast_q6k::phaseQ6KGemm32x32K4(
-                                &smem, mixed_q8, mixed_scales, w, out_p,
+                            prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                                &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
                                 live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
                         else
                             prefill_fast_q6k::phaseQ6KGemm64x64<false>(
@@ -542,6 +558,11 @@
                     else
 #endif
                     {
+                        const int n_tiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.shared_intermediate));
+                        const int proj_tiles = __builtin_amdgcn_readfirstlane(m_tiles * n_tiles * sh_sk);
+                        const int tb = tile_cursor;
+                        const int te = tb + proj_tiles;
+                        tile_cursor = te;
                         phaseQ8GemmDispatch<ShortChunk>(smem, mixed_q8, mixed_scales, w, out_p,
                             live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
                     }
@@ -586,7 +607,19 @@
                 reinterpret_cast<std::int32_t *>(sp(kOffExpertCounts)),
                 shared_gate_sc, gdot_partials, p3_fused);
 
-            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5);
+            bool sh_q6k_short = false;
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
+            if constexpr (!GeneralCodebooks && ShortChunk)
+            {
+                std::uint32_t g_word = 0u, u_word = 0u;
+                std::memcpy(&g_word, &inv.shared_gate.quantised.codebook_id, sizeof(g_word));
+                std::memcpy(&u_word, &inv.shared_up.quantised.codebook_id, sizeof(u_word));
+                const std::uint32_t g_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(g_word))) & 0xFFu;
+                const std::uint32_t u_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(u_word))) & 0xFFu;
+                sh_q6k_short = (g_cb == 8u && u_cb == 8u);
+            }
+#endif
+            const int sh_sk = selectSharedGateUpSplitK(live_rows, inv.hidden >> 5, inv.shared_intermediate, sh_q6k_short);
             phase6aSharedSwiGLUQ8(
                 inv,
                 reinterpret_cast<const float *>(sp(kOffSharedGatePartials)),

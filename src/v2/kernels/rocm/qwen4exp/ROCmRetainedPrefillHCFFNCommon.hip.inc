@@ -170,7 +170,11 @@
             int sSlot[kMoEDnTM];
             float sW[kMoEDnTM];
             int ti;
-            alignas(16) std::uint16_t sOut[kMoEDnTM][kThreads]; // 12,288 B -> 128-bit coalesced uint4 NT rp_h stores!
+            union
+            {
+                alignas(16) std::uint16_t sOut[kMoEDnTM][kThreads]; // 12,288 B -> legacy CTA transpose
+                alignas(16) std::uint16_t sOutW[4][kMoEDnTM][64];   // 12,288 B -> wave64 barrier-free 128B NT stores!
+            };
         } moe_dn; // 17,376 B <= 21,504 B (supports TM=24 on C1 and TM=16 on C2!)
         struct
         {
@@ -183,8 +187,8 @@
 #if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
     static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm64x64Shared),
                   "PrefillHCFFNShared must overlay Q6KGemm64x64Shared");
-    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x32K4Shared),
-                  "PrefillHCFFNShared must overlay Q6KGemm32x32K4Shared");
+    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
+                  "PrefillHCFFNShared must overlay Q6KGemm32x64K2Shared");
 #endif
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
     static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_universal::UniversalGemmShared),

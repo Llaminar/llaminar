@@ -374,7 +374,7 @@ namespace
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q6K) && LLAMINAR_PREFILL_GDN_ENABLE_Q6K
     static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_q6k::Q6KGemm64x64Shared),
                   "PrefillGDNShared must overlay Q6KGemm64x64Shared");
-    static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x32K4Shared),
+    static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
                   "PrefillGDNShared must overlay Q6KGemm32x32K4Shared");
 #endif
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL

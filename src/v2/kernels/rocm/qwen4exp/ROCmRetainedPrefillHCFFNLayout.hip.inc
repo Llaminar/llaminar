@@ -111,8 +111,8 @@ namespace
 
     __host__ __device__ __forceinline__ int selectRouterSplitK(int live_rows, int k_tiles, bool q8_short = false) noexcept
     {
-        // C1 (M=512): rsk=3 (192 tiles) + ssk=3 (144 tiles on TP4 Fs=160) = 336 tiles <= 360 (exact 2 waves, 27 blks/tile!).
-        // C2 (M<=128, q8_short): rsk=2 (96 tiles) + ssk=2 (60 tiles) = 156 tiles <= 180 (1 SINGLE WAVE, 2x less P4b reduction!).
+        // C1 (M=512): rsk=3 (192 tiles) + ssk=3 (144 tiles for Fs=160) = 336 tiles <= 360 (exact 2 waves).
+        // C2 (M<=128, q8_short): rsk=2 (96 tiles) + ssk=2 Q8 (60 tiles) / ssk=4 Q6_K (72 tiles) <= 168 <= 180 (1 SINGLE WAVE!).
         int sk = 3;
         if (live_rows <= 128) sk = q8_short ? 2 : 7;
         else if (live_rows <= 256) sk = 5;
@@ -120,9 +120,28 @@ namespace
         return sk;
     }
 
-    __host__ __device__ __forceinline__ int selectSharedGateUpSplitK(int live_rows, int k_blocks) noexcept
+    __host__ __device__ __forceinline__ int selectSharedGateUpSplitK(
+        int live_rows, int k_blocks, int n_cols = 160, bool q6k_short = false) noexcept
     {
-        int sk = (live_rows <= 128) ? 2 : ((live_rows <= 256) ? 5 : 3);
+        int sk = 3;
+        if (live_rows <= 128)
+        {
+            if (q6k_short)
+            {
+                // 32x64K2 (BN=64): sk=2 gives 36 tiles -> router(96) + shared(36) = 132 <= 180 (1 wave!)
+                // while halving phase6aSharedSwiGLUQ8 split-K partial reads vs sk=4!
+                const int n_tiles = (n_cols + 63) >> 6;
+                sk = (n_tiles <= 6) ? 2 : 1;
+            }
+            else
+            {
+                sk = (n_cols <= 320) ? 2 : 1;
+            }
+        }
+        else if (live_rows <= 256)
+        {
+            sk = 5;
+        }
         if (sk > k_blocks) sk = (k_blocks > 0) ? k_blocks : 1;
         return sk;
     }
