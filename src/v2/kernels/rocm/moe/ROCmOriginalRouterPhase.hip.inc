@@ -1294,62 +1294,96 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     bool use_raw_logits = false;
     float inv_sum = 1.0f;
     if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512) {
-        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k <= 15 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 256u, 1)) {
-            // Single-path 2-barrier ZERO-TRUNCATION 4-wave float2 register TopK for 512 experts:
-            // - Full 32-bit orderedRouteKey32 (0.00% false exact_softmax fallbacks!)
-            // - Staggered exit times across cohorts 0..9 (2.7..6.5 us) prevent HBM2 GateUp burst collisions!
-            // - 2 barriers total (down from 4), zero 512-thread reverse scan, ~1.5 KB compact .text, 0-ULP exact.
+        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k <= 15 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 64u, 1)) {
+            // Single-wave 1-barrier ZERO-TRUNCATION float4x2 register TopK for 512 experts:
+            // - 2 coalesced global_load_dwordx4 loads (2048 B from L2), zero LDS intermediate array
+            // - Half the waveMaxU32 passes (sel_ext vs 2*sel_ext) and 1 workgroupJoin (down from 2)
+            // - Exact smallest-ID tie-breaking via split lo(0..255) / hi(256..511) ballots (zero tie loop)
+            // - Full 32-bit orderedRouteKey32 (0.00% false exact_softmax fallbacks), 0-ULP bit-exact.
             const unsigned u_tid = selector_thread;
-            const unsigned u_wave = u_tid >> 6;
-            const unsigned u_lane = u_tid & 63u;
             const int sel_ext = (top_k + 1 < 512) ? (top_k + 1) : 512;
-            auto* lds_k = reinterpret_cast<unsigned*>(expert_probs); // [0..63] keys, [64..127] ids, [128..131] bad
-            auto* lds_id = lds_k + 64u;
-            if (u_wave < 4u) {
+            if (u_tid < 64u) {
+                const unsigned u_lane = u_tid;
+                float4 v_lo{}, v_hi{};
 #if defined(__HIP_DEVICE_COMPILE__)
-                const auto* g2 = reinterpret_cast<const float2 __attribute__((address_space(1)))*>(
+                using f4_a4 = float __attribute__((ext_vector_type(4), aligned(4)));
+                const auto* g4 = reinterpret_cast<const f4_a4 __attribute__((address_space(1)))*>(
                     reinterpret_cast<std::uintptr_t>(logits));
-                const float2 v2 = g2[u_tid];
+                const f4_a4 lo4 = g4[u_lane];
+                const f4_a4 hi4 = g4[64u + u_lane];
+                v_lo = make_float4(lo4[0], lo4[1], lo4[2], lo4[3]);
+                v_hi = make_float4(hi4[0], hi4[1], hi4[2], hi4[3]);
 #else
-                const float2 v2 = reinterpret_cast<const float2*>(logits)[u_tid];
+                const unsigned lo_base = u_lane << 2;
+                v_lo = make_float4(logits[lo_base], logits[lo_base + 1u], logits[lo_base + 2u], logits[lo_base + 3u]);
+                const unsigned hi_base = 256u + lo_base;
+                v_hi = make_float4(logits[hi_base], logits[hi_base + 1u], logits[hi_base + 2u], logits[hi_base + 3u]);
 #endif
-                const bool is_bad = ((__builtin_bit_cast(unsigned, v2.x) & 0x7f800000u) == 0x7f800000u) ||
-                                    ((__builtin_bit_cast(unsigned, v2.y) & 0x7f800000u) == 0x7f800000u);
-                if (u_lane == 0u) lds_k[128u + u_wave] = (__ballot(is_bad) != 0ull) ? 1u : 0u;
-                unsigned k0 = orderedRouteKey32(v2.x);
-                unsigned k1 = orderedRouteKey32(v2.y);
-                const unsigned out_base = u_wave * static_cast<unsigned>(sel_ext);
-#pragma unroll 1
-                for (int s = 0; s < sel_ext; ++s) {
-                    const unsigned lt = (k0 >= k1) ? k0 : k1;
-                    const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(lt));
-                    const uint64_t mask = __ballot(lt == best);
-                    const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
-                    const unsigned win_sub = static_cast<unsigned>(
-                        __builtin_amdgcn_readlane(static_cast<int>((k0 >= k1) ? 0u : 1u), static_cast<int>(win_lane)));
-                    if (u_lane == 0u) {
-                        lds_k[out_base + static_cast<unsigned>(s)] = best;
-                        lds_id[out_base + static_cast<unsigned>(s)] = ((u_wave << 7) | (win_lane << 1) | win_sub);
-                    }
-                    if (s + 1 < sel_ext && u_lane == win_lane) {
-                        if (win_sub == 0u) k0 = 0u; else k1 = 0u;
-                    }
-                }
-            }
-            workgroupJoin<JoinMemory>();
-            if (u_wave == 0u) {
-                const unsigned total = 4u * static_cast<unsigned>(sel_ext);
-                bool ok = (__ballot(u_lane < 4u && lds_k[128u + u_lane] != 0u) == 0ull);
-                unsigned k = (u_lane < total) ? lds_k[u_lane] : 0u;
-                const unsigned my_id = (u_lane < total) ? lds_id[u_lane] : 512u;
+                const unsigned b0 = __builtin_bit_cast(unsigned, v_lo.x);
+                const unsigned b1 = __builtin_bit_cast(unsigned, v_lo.y);
+                const unsigned b2 = __builtin_bit_cast(unsigned, v_lo.z);
+                const unsigned b3 = __builtin_bit_cast(unsigned, v_lo.w);
+                const unsigned b4 = __builtin_bit_cast(unsigned, v_hi.x);
+                const unsigned b5 = __builtin_bit_cast(unsigned, v_hi.y);
+                const unsigned b6 = __builtin_bit_cast(unsigned, v_hi.z);
+                const unsigned b7 = __builtin_bit_cast(unsigned, v_hi.w);
+                const bool is_bad =
+                    ((b0 & 0x7f800000u) == 0x7f800000u) || ((b1 & 0x7f800000u) == 0x7f800000u) ||
+                    ((b2 & 0x7f800000u) == 0x7f800000u) || ((b3 & 0x7f800000u) == 0x7f800000u) ||
+                    ((b4 & 0x7f800000u) == 0x7f800000u) || ((b5 & 0x7f800000u) == 0x7f800000u) ||
+                    ((b6 & 0x7f800000u) == 0x7f800000u) || ((b7 & 0x7f800000u) == 0x7f800000u);
+                bool ok = (__ballot(is_bad) == 0ull);
                 if (__builtin_expect(ok, 1)) {
+                    unsigned k0 = orderedRouteKey32(v_lo.x);
+                    unsigned k1 = orderedRouteKey32(v_lo.y);
+                    unsigned k2 = orderedRouteKey32(v_lo.z);
+                    unsigned k3 = orderedRouteKey32(v_lo.w);
+                    unsigned k4 = orderedRouteKey32(v_hi.x);
+                    unsigned k5 = orderedRouteKey32(v_hi.y);
+                    unsigned k6 = orderedRouteKey32(v_hi.z);
+                    unsigned k7 = orderedRouteKey32(v_hi.w);
+
+                    unsigned top_lo = 0u, sub_lo = 0u;
+                    unsigned top_hi = 0u, sub_hi = 0u;
+                    const auto updateLo = [&]() {
+                        const unsigned m01 = (k0 >= k1) ? k0 : k1;
+                        const unsigned s01 = (k0 >= k1) ? 0u : 1u;
+                        const unsigned m23 = (k2 >= k3) ? k2 : k3;
+                        const unsigned s23 = (k2 >= k3) ? 2u : 3u;
+                        top_lo = (m01 >= m23) ? m01 : m23;
+                        sub_lo = (m01 >= m23) ? s01 : s23;
+                    };
+                    const auto updateHi = [&]() {
+                        const unsigned m45 = (k4 >= k5) ? k4 : k5;
+                        const unsigned s45 = (k4 >= k5) ? 0u : 1u;
+                        const unsigned m67 = (k6 >= k7) ? k6 : k7;
+                        const unsigned s67 = (k6 >= k7) ? 2u : 3u;
+                        top_hi = (m45 >= m67) ? m45 : m67;
+                        sub_hi = (m45 >= m67) ? s45 : s67;
+                    };
+                    updateLo();
+                    updateHi();
+                    unsigned lane_top = (top_lo >= top_hi) ? top_lo : top_hi;
+
                     float top0_val = 0.0f, prev_val = 0.0f;
 #pragma unroll 1
                     for (int slot = 0; slot < sel_ext; ++slot) {
-                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(k));
-                        const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(__ballot(k == best)));
-                        const unsigned winner = static_cast<unsigned>(
-                            __builtin_amdgcn_readlane(static_cast<int>(my_id), static_cast<int>(win_lane)));
+                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(lane_top));
+                        const uint64_t mask_lo = __ballot(top_lo == best);
+                        const bool from_lo = (mask_lo != 0ull);
+                        unsigned win_lane, win_sub, winner;
+                        if (from_lo) {
+                            win_lane = static_cast<unsigned>(__builtin_ctzll(mask_lo));
+                            win_sub = static_cast<unsigned>(
+                                __builtin_amdgcn_readlane(static_cast<int>(sub_lo), static_cast<int>(win_lane)));
+                            winner = (win_lane << 2) | win_sub;
+                        } else {
+                            const uint64_t mask_hi = __ballot(top_hi == best);
+                            win_lane = static_cast<unsigned>(__builtin_ctzll(mask_hi));
+                            win_sub = static_cast<unsigned>(
+                                __builtin_amdgcn_readlane(static_cast<int>(sub_hi), static_cast<int>(win_lane)));
+                            winner = 256u | (win_lane << 2) | win_sub;
+                        }
                         if (u_lane == 0u) {
                             const float value = orderedRouteKey32ToFloat(best);
                             if (slot < top_k) scratch.selected_ids[slot] = static_cast<int>(winner);
@@ -1361,7 +1395,22 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
                             }
                             prev_val = value;
                         }
-                        if (slot + 1 < sel_ext && u_lane == win_lane) k = 0u;
+                        if (slot + 1 < sel_ext && u_lane == win_lane) {
+                            if (from_lo) {
+                                k0 = (win_sub == 0u) ? 0u : k0;
+                                k1 = (win_sub == 1u) ? 0u : k1;
+                                k2 = (win_sub == 2u) ? 0u : k2;
+                                k3 = (win_sub == 3u) ? 0u : k3;
+                                updateLo();
+                            } else {
+                                k4 = (win_sub == 0u) ? 0u : k4;
+                                k5 = (win_sub == 1u) ? 0u : k5;
+                                k6 = (win_sub == 2u) ? 0u : k6;
+                                k7 = (win_sub == 3u) ? 0u : k7;
+                                updateHi();
+                            }
+                            lane_top = (top_lo >= top_hi) ? top_lo : top_hi;
+                        }
                     }
                 }
                 if (u_lane == 0u) shared_sum[0] = ok ? 1.0f : 0.0f;
