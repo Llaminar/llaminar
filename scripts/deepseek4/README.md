@@ -1,8 +1,9 @@
 # DeepSeek-V4 bring-up tooling
 
-Model-free helpers for DeepSeek-V4 (Flash / Flash-Vision-Exp) parity work.
-None of these run in CI; they produce the tiny checkpoint and oracle dumps the
-parity tests consume.
+DeepSeek-V4 (Flash / Flash-Vision-Exp) bring-up and regression tools. The
+optional generators produce the tiny checkpoint and oracle dumps used by the
+parity tests. The real-image regression requires an admitted CUDA device,
+explicit checkpoint and original fixture.
 
 | File | Purpose |
 |---|---|
@@ -10,6 +11,32 @@ parity tests consume.
 | `llamacpp_dump.cpp` | llama.cpp oracle: prefill + greedy decode, writing selected graph tensors (regex on ggml node names) and last-row logits as `.npy`. |
 | `compare_reference_llamacpp.py` | Compares `python/reference/deepseek4.py` against a llama.cpp dump (per-step logits, per-layer prefill stages). |
 | `gguf_remote_types.py` | Lists tensor types of remote GGUF shards with HTTP range reads only (no download). |
+
+## Real CUDA image-prefix extension regression
+
+Run this focused test with the normal CUDA Release runtime on a GPU that can
+admit the four-shard `UD-IQ3_XXS` checkpoint. Use the `final-messages.json` and
+`mirror.png` files from the PR #71 Vision extension evidence (their exact
+hashes, the checkpoint shards and the BF16 projector are pinned by the test).
+The test verifies those inputs locally; it does not fetch models or fixtures.
+
+```bash
+python3 scripts/deepseek4/test_vision_prefix_extension.py \
+  --runtime /build/Release/llaminar2 \
+  --model /models/UD-IQ3_XXS/DeepSeek-V4-Flash-Vision-Exp-UD-IQ3_XXS-00001-of-00004.gguf \
+  --mmproj /models/mmproj-BF16.gguf \
+  --messages /fixture/final-messages.json --mirror /fixture/mirror.png \
+  --device 0 --ports 18871 18872 --output /fresh/vision-extension
+```
+
+Use a reserved CUDA endpoint and two distinct loopback ports. The two
+sequential servers have independent, fresh persistence roots beneath the
+output directory. They compare cold 318-token prefill with a 208-token device-hot restore
+and 110-token extension, including exact greedy choices past the previously
+observed tenth-token divergence. The warm lifetime also checks a repeated
+same-image hit and a mirrored-image miss. Both servers must retire physical
+CUDA allocations to zero. This explicit real-model test is not a model-free
+preflight check, logits comparison, or RAM/disk qualification.
 
 ## Tiny model recipe
 
