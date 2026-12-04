@@ -532,17 +532,28 @@
                 uint32_t m_lo, m_hi;
                 __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_lo) : "s"(0x00204081u), "v"(h_lo));
                 __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_hi) : "s"(0x00204081u), "v"(h_hi));
+                if constexpr (CB == 6)
+                {
+                    // Q5_0 signed [-16..+15]: bit4==0 -> lo|0xF0, bit4==1 -> lo|0x00 via 1-cycle v_perm_b32 + v_and_or_b32!
+                    // Saves 24 VALU ops per Q5_0 block (no <<4, no +0x70707070, no ^0x80808080)!
+                    uint32_t hi_mask_lo, hi_mask_hi;
+                    __asm__("v_perm_b32 %0, 0, %1, %2" : "=v"(hi_mask_lo) : "s"(0x000000F0u), "v"(m_lo & 0x01010101u));
+                    __asm__("v_perm_b32 %0, 0, %1, %2" : "=v"(hi_mask_hi) : "s"(0x000000F0u), "v"(m_hi & 0x01010101u));
+                    w[g] = static_cast<int32_t>(lo | hi_mask_lo);
+                    w[g + 4] = static_cast<int32_t>(hi | hi_mask_hi);
+                    continue;
+                }
                 uint32_t u_lo = lo | ((m_lo & 0x01010101u) << 4);
                 uint32_t u_hi = hi | ((m_hi & 0x01010101u) << 4);
 #else
                 uint32_t u_lo = lo | ((h_lo * 0x02040810u) & 0x10101010u);
                 uint32_t u_hi = hi | ((h_hi * 0x02040810u) & 0x10101010u);
-#endif
                 if constexpr (CB == 6)
                 {
                     u_lo = (u_lo + 0x70707070u) ^ 0x80808080u;
                     u_hi = (u_hi + 0x70707070u) ^ 0x80808080u;
                 }
+#endif
                 w[g] = static_cast<int32_t>(u_lo);
                 w[g + 4] = static_cast<int32_t>(u_hi);
             }
@@ -563,35 +574,32 @@
         {
             const std::uint32_t idx_lo = raw.p0.x;
             const std::uint32_t idx_hi = raw.p0.y;
+            // Issue first 4 LDS/L1 gathers up front so odd-parity sign prep hides their latency!
+            std::uint32_t g0[4], g1[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const std::uint32_t idx = (idx_lo >> (g * 8)) & 0xFFu;
+                g0[g] = Iq3GridInLDS ? iq3xxs_grid[idx] : loadSAddrU32(iq3xxs_grid, idx * 4u);
+            }
             const std::uint32_t low = raw.p0.z & 0x7F7F7F7Fu;
             std::uint32_t parity = low ^ (low >> 4u);
             parity ^= parity >> 2u;
             parity ^= parity >> 1u;
             const std::uint32_t signs32 = low | ((parity & 0x01010101u) << 7u);
+            // Issue next 4 gathers BEFORE applying signs to g0[0..3] so 16 VALU cycles hide g1[0..3] LDS latency!
             #pragma unroll
             for (int g = 0; g < 4; ++g)
             {
-                const std::uint32_t idx = (idx_lo >> (g * 8)) & 0xFFu;
-                const std::uint32_t grid4 = Iq3GridInLDS
-                    ? iq3xxs_grid[idx]
-                    : loadSAddrU32(iq3xxs_grid, idx * 4u);
-                const std::uint32_t nibble = (signs32 >> (g * 4)) & 0xFu;
-                w[g] = static_cast<int32_t>(fastIQApplySigns4(grid4, nibble));
+                const std::uint32_t idx = (idx_hi >> (g * 8)) & 0xFFu;
+                g1[g] = Iq3GridInLDS ? iq3xxs_grid[idx] : loadSAddrU32(iq3xxs_grid, idx * 4u);
             }
-#if defined(__HIP_DEVICE_COMPILE__)
-            if constexpr (Iq3GridInLDS)
-                __asm__ volatile("" : "+v"(w[0]), "+v"(w[1]), "+v"(w[2]), "+v"(w[3]));
-#endif
             #pragma unroll
-            for (int g = 4; g < 8; ++g)
-            {
-                const std::uint32_t idx = (idx_hi >> ((g - 4) * 8)) & 0xFFu;
-                const std::uint32_t grid4 = Iq3GridInLDS
-                    ? iq3xxs_grid[idx]
-                    : loadSAddrU32(iq3xxs_grid, idx * 4u);
-                const std::uint32_t nibble = (signs32 >> (g * 4)) & 0xFu;
-                w[g] = static_cast<int32_t>(fastIQApplySigns4(grid4, nibble));
-            }
+            for (int g = 0; g < 4; ++g)
+                w[g] = static_cast<int32_t>(fastIQApplySigns4(g0[g], (signs32 >> (g * 4)) & 0xFu));
+            #pragma unroll
+            for (int g = 0; g < 4; ++g)
+                w[g + 4] = static_cast<int32_t>(fastIQApplySigns4(g1[g], (signs32 >> ((g + 4) * 4)) & 0xFu));
         }
         else if constexpr (CB == 13)
         {
@@ -599,15 +607,21 @@
             const std::uint32_t qh_s012 = raw.p0.y;
             const std::uint32_t qh_byte = qh_s012 & 0xFFu;
             const std::uint32_t s3 = raw.p0.z & 0xFFu;
+            // Batch all 4 L1-TEX iq2s_grid gathers up front so they overlap in flight instead of serializing vmcnt(0)!
+            uint2 grid8[4];
             #pragma unroll
             for (int l = 0; l < 4; ++l)
             {
                 const std::uint32_t idx =
                     ((idx_lo >> (l * 8)) & 0xFFu) | (((qh_byte >> (2 * l)) & 3u) << 8u);
-                const uint2 grid8 = loadSAddrU2(iq2s_grid, idx * 8u);
+                grid8[l] = loadSAddrU2(iq2s_grid, idx * 8u);
+            }
+            #pragma unroll
+            for (int l = 0; l < 4; ++l)
+            {
                 const std::uint32_t signs = (l < 3) ? ((qh_s012 >> ((l + 1) * 8)) & 0xFFu) : s3;
-                w[l * 2] = static_cast<int32_t>(fastIQApplySigns4<false>(grid8.x, signs & 0xFu));
-                w[l * 2 + 1] = static_cast<int32_t>(fastIQApplySigns4<false>(grid8.y, signs >> 4u));
+                w[l * 2] = static_cast<int32_t>(fastIQApplySigns4<false>(grid8[l].x, signs & 0xFu));
+                w[l * 2 + 1] = static_cast<int32_t>(fastIQApplySigns4<false>(grid8[l].y, signs >> 4u));
             }
         }
         else if constexpr (CB == 26)
@@ -642,6 +656,21 @@
             w[6] = static_cast<int32_t>(raw.p1.z); w[7] = static_cast<int32_t>(raw.p1.w);
             wf_mn = 0.0f;
         }
+    }
+
+    __device__ __forceinline__ uint2 loadSAddrU2Align4(const void *base, std::uint32_t off) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using u32x2_a4 = std::uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(base));
+        const u32x2_a4 v = *reinterpret_cast<const u32x2_a4 __attribute__((address_space(1))) *>(p + off);
+        return make_uint2(v[0], v[1]);
+#else
+        uint2 v{};
+        std::memcpy(&v, static_cast<const std::uint8_t *>(base) + off, sizeof(v));
+        return v;
+#endif
     }
 
     template <int CB, bool NT = false, bool UniformLayout = true, bool MetaNT = false>
@@ -732,13 +761,11 @@
         else if constexpr (CB == 12)
         {
             (void)mins; (void)blk; (void)uN;
-            // IQ3_XXS (12B/block stride): adjacent lanes share 64B cache lines -> L1-cached 3x U32;
+            // IQ3_XXS (12B/block stride): 4B-aligned U2 + U32 (2 VMEM loads instead of 3, zero +4 offset add);
             // SuperblockCoded carries its 4-bit code inside payload bit 7 -> ZERO scales plane load!
             const std::uint32_t off_p = (lin << 3u) + (lin << 2u);
-            raw.p0 = make_uint4(
-                loadSAddrU32(payload, off_p),
-                loadSAddrU32(payload, off_p + 4u),
-                loadSAddrU32(payload, off_p + 8u), 0u);
+            const uint2 p01 = loadSAddrU2Align4(payload, off_p);
+            raw.p0 = make_uint4(p01.x, p01.y, loadSAddrU32(payload, off_p + 8u), 0u);
             const std::uint8_t layout = UniformLayout
                 ? static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(metadata_layout))
                 : metadata_layout;
