@@ -146,6 +146,19 @@
             };
             int sIdx[kMoENumWaves][kMoETM];
         } moe; // 21,248 B on gfx906 (KB=8, bank-conflict-free +16B stride), 20,992 B on gfx1100 <= 21,504 B
+#if defined(__GFX9__)
+        struct
+        {
+            struct MoESABlock {
+                alignas(16) int4 a[kMoETM][2];
+                alignas(16) int4 pad; // 33*16B = 528B -> zero bank conflicts on kb=lane&3 staging!
+            };
+            MoESABlock sA[kMoENumWaves][4];        // 8,448 B (KB=4 -> 2,112 B/wave)
+            float sScale[kMoENumWaves][4][kMoETM]; // 1,024 B
+            alignas(16) uint2 sGrid[1024];         // 8,192 B (full IQ2_S / IQ2_XS / IQ2_XXS LUT in LDS!)
+            int sIdx[kMoENumWaves][kMoETM];        //   256 B
+        } moe_iq2s; // 17,920 B <= 21,504 B
+#endif
         struct
         {
             struct MoEDnSABlock {
@@ -157,7 +170,8 @@
             int sSlot[kMoEDnTM];
             float sW[kMoEDnTM];
             int ti;
-        } moe_dn; // 5,076 B (<< 21,504 B; supports TM=24 on C1 and TM=16 on C2!)
+            alignas(16) std::uint16_t sOut[kMoEDnTM][kThreads]; // 12,288 B -> 128-bit coalesced uint4 NT rp_h stores!
+        } moe_dn; // 17,376 B <= 21,504 B (supports TM=24 on C1 and TM=16 on C2!)
         struct
         {
             int eid[kDeviceMoEMaxTopK];
