@@ -7,7 +7,17 @@
  * write either bank. Deliberately distinguish the packed and current-key
  * representations so accidental reuse of the ordinary chunk reader is visible.
  */
+#include "backends/BackendManager.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4CPUVerifierBankStage.h"
+#include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
+#include "memory/BufferArena.h"
+#include "memory/CPUTensorStorageDeclaration.h"
+#include "memory/GraphArenaStorageLayout.h"
+#include "planning/PhysicalMemoryAuthority.h"
+#include "tensors/TensorFactory.h"
+#include "tensors/Tensors.h"
+#include "utils/MPIContext.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
@@ -302,5 +312,112 @@ TEST(DeepSeekV4CPUVerifierIndexer, StableVisibleTopKMatchesSerial)
     checkIndexer(17, 7, 1);
     checkIndexer(39, 13, 3);
     checkIndexer(245, 9, 7);
+}
+
+TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAndReusesOriginalFrontier)
+{
+    using B = BufferId;
+    using Stage = DeepSeekV4CPUVerifierBankStage;
+    constexpr int maxRows = 4;
+    const auto device = DeviceId::cpu();
+    const auto entry = static_cast<std::size_t>(kFormat.entryBytes());
+    const auto spec = [&](B id, std::size_t rows, std::size_t width, BufferTensorType type) -> GraphArenaStorageEntry {
+        return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT, .shape = {rows, width}, .tensor_type = type, .device = device}};
+    };
+    using T = BufferTensorType;
+    const std::array entries{spec(B::DSV4_Q, maxRows, kHeads * kDim, T::FP32), spec(B::K_PROJ, maxRows, kDim, T::FP32),
+        spec(B::LOGITS, 1, kHeads, T::FP32), spec(B::DSV4_ATTN, maxRows, kHeads * kDim, T::FP32),
+        spec(B::DSV4_RAW_RING, kWindow, entry / sizeof(std::int32_t), T::INT32),
+        spec(B::DSPARK_VERIFY_PENDING_RAW, maxRows, entry / sizeof(std::int32_t), T::INT32)};
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
+    PhysicalMemoryPlanBuilder plan;
+    constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
+    for (const auto &root : entries)
+        plan.add(resource, owner, CPUTensorStorageDeclaration::fromDescriptor(root.descriptor, owner).physicalBytes());
+    auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    initCPUBackend(-1);
+    MPIContext mpi(0, 1);
+    TensorFactory factory(mpi);
+    BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
+    for (const auto &root : entries) ASSERT_TRUE(arena.registerBuffer(root.id, root.descriptor));
+    ASSERT_TRUE(arena.allocate());
+    const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    const auto upload = [&](B id, std::span<const std::byte> bytes) {
+        ASSERT_EQ(bytes.size(), tensor(id).size_bytes());
+        std::memcpy(tensor(id).raw_mutable_data(), bytes.data(), bytes.size());
+        arena.markWritten(id, device, nullptr);
+    };
+    upload(B::LOGITS, std::as_bytes(std::span(kSinks)));
+    const auto f = [&](B id) { return Qwen4ExpFloatBinding(tensor(id), id); };
+    const auto i = [&](B id) { return Qwen4ExpIntBinding(tensor(id), id); };
+    const auto q = f(B::DSV4_Q), kv = f(B::K_PROJ), out = f(B::DSV4_ATTN);
+    const auto raw = i(B::DSV4_RAW_RING), pending = i(B::DSPARK_VERIFY_PENDING_RAW);
+    const auto rope = RopePolicy::make(kFormat.ropeDim, 10000.f, 0, 1.f, 32.f, 1.f);
+    const auto kernels = createCPUDeepSeekV4Kernels();
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    const auto context = IDeviceContext::create(device, 1);
+    ASSERT_NE(context, nullptr);
+    std::int32_t frontier = 0;
+    for (const int rows : {maxRows, 1})
+    {
+        const Stage::Frame frame{rows, kContext, kWindow, {device, &frontier, 1}};
+        ComputeGraph graph;
+        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{kFormat, kv, {tensor(B::DSV4_RAW_RING), B::DSPARK_VERIFY_PENDING_RAW}}),
+            std::invalid_argument);
+        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{kFormat, kv, raw}), std::invalid_argument);
+        graph.addNode("pack", std::make_unique<Stage>(device, arena, frame, Stage::PackRaw{kFormat, kv, pending}), device);
+        auto attend = std::make_unique<Stage>(device, arena, frame, Stage::Attend{kHeads, 0, 0, kFormat, kScale, rope,
+            q, kv, Qwen4ExpImmutableWeightBinding(tensor(B::LOGITS)), raw, rows > 1 ? std::optional(pending) : std::nullopt,
+            std::nullopt, std::nullopt, out});
+        EXPECT_EQ(std::ranges::any_of(attend->bufferContract().inputs, [](const auto &input) { return input.id == B::DSPARK_VERIFY_PENDING_RAW; }),
+            rows > 1);
+        const auto key = attend->graphCaptureVariantSignature();
+        auto *observed = attend.get();
+        graph.addNode("attention", std::move(attend), device);
+        graph.addDependency("attention", "pack");
+        graph.setTerminalNode("attention");
+        std::vector<std::uint8_t> ring(kWindow * entry), packed(maxRows * entry, 0xa5);
+        std::vector<float> qValues(maxRows * kHeads * kDim), kValues(maxRows * kDim), expected(qValues.size(), 197.f);
+        std::array<float, kDim> scratch{};
+        for (const int start : {13, 0, 13})
+        {
+            SCOPED_TRACE(start);
+            frontier = start;
+            std::ranges::fill(ring, 0x7f);
+            std::ranges::fill(packed, 0xa5);
+            std::ranges::fill(expected, 197.f);
+            fill(qValues, 51975u + start);
+            fill(kValues, 10175u + start);
+            for (int p = 0; p < start; ++p)
+            {
+                fill(scratch, 1031u + p);
+                store(*kernels, p, kWindow, scratch.data(), ring.data());
+            }
+            upload(B::DSV4_Q, std::as_bytes(std::span(qValues)));
+            upload(B::K_PROJ, std::as_bytes(std::span(kValues)));
+            upload(B::DSV4_RAW_RING, std::as_bytes(std::span(ring)));
+            upload(B::DSPARK_VERIFY_PENDING_RAW, std::as_bytes(std::span(packed)));
+            upload(B::DSV4_ATTN, std::as_bytes(std::span(expected)));
+            ASSERT_TRUE(executor.execute(graph, context.get()));
+            EXPECT_EQ(frontier, start);
+            EXPECT_EQ(observed->graphCaptureVariantSignature(), key);
+            EXPECT_EQ(std::memcmp(tensor(B::DSV4_RAW_RING).raw_data(), ring.data(), ring.size()), 0);
+            for (int r = 0; r < rows; ++r)
+            {
+                const std::int32_t position = start + r;
+                const auto *kvRow = kValues.data() + r * kDim;
+                kernels->sparseAttention({.extent = {.rows = 1}, .heads = kHeads, .format = kFormat, .window = kWindow,
+                    .ratio = 0, .topK = 0, .access = CompressedAccess::None, .scale = kScale, .rope = rope, .positions = &position,
+                    .query = qValues.data() + r * kHeads * kDim, .chunkKV = kvRow, .rawRing = ring.data(), .pool = nullptr,
+                    .selected = nullptr, .sinks = kSinks.data(), .output = expected.data() + r * kHeads * kDim}, nullptr);
+                store(*kernels, position, kWindow, kvRow, ring.data());
+                store(*kernels, 0, 1, kvRow, packed.data() + r * entry);
+            }
+            EXPECT_EQ(std::memcmp(tensor(B::DSPARK_VERIFY_PENDING_RAW).raw_data(), packed.data(), packed.size()), 0);
+            EXPECT_EQ(std::memcmp(tensor(B::DSV4_ATTN).raw_data(), expected.data(), expected.size() * sizeof(float)), 0);
+        }
+    }
 }
 } // namespace llaminar2::test

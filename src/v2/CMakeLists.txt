@@ -2120,6 +2120,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/deepseek4/DeepSeekV4Kernels.cpp
     kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4CPUVerifierBankStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp

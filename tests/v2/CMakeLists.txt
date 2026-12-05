@@ -10436,8 +10436,14 @@ add_v2_test(V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
         --gtest_filter=DeepSeekV4CPUVerifierIndexer.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV4CPUVerifierBankStageContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
+        --gtest_filter=DeepSeekV4CPUVerifierBankStageContract.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
-    V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract)
+    V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
+    V2_Integration_DeepSeekV4CPUVerifierBankStageContract)
 
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
