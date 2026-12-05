@@ -196,14 +196,23 @@ __global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
     executeHCReadRow(a, row, scratch);
 }
 
+/** @brief Compile away the optional ordered HC lane observation in ordinary execution. */
+struct IgnoreHCOutputLane
+{
+    /** @brief Discard a published lane without generating extra code. */
+    __device__ __forceinline__ void operator()(int, float) const {}
+};
+
 /**
  * @brief Apply the original ordered HC write to one complete projection column.
  * @param a Original trunk and coefficient views, also admitting exact in-place publication.
  * @param r Live request row owned by this output task.
  * @param d Physical hidden column owned by the task.
  * @param block Fully reduced, rounded FP32 output column before any HC arithmetic.
+ * @param observe Inline observer of each original published lane in arithmetic order.
  */
-__device__ __forceinline__ void publishHCColumn(const HCWriteArgs &a, std::size_t r, int d, float block)
+template<class ObserveLane = IgnoreHCOutputLane>
+__device__ __forceinline__ void publishHCColumn(const HCWriteArgs &a, std::size_t r, int d, float block, ObserveLane &&observe = {})
 {
     const int hc = a.hc;
     const auto stride = static_cast<std::size_t>(a.hidden);
@@ -226,6 +235,7 @@ __device__ __forceinline__ void publishHCColumn(const HCWriteArgs &a, std::size_
         if (hc > 2) y = fmaf(comb[2 * hc + k], x2, y);
         if (hc > 3) y = fmaf(comb[3 * hc + k], x3, y);
         a.output[base + static_cast<std::size_t>(k) * stride + d] = y;
+        observe(k, y);
     }
 }
 

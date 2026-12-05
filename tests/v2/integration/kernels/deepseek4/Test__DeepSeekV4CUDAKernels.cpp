@@ -691,6 +691,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4NativeAttentionReplay.inc"
 #include "DeepSeekV4PrefillPostAttentionReplay.inc"
 #include "DeepSeekV4CountedHCReplay.inc"
+#include "DeepSeekV4DSparkHCTapeReplay.inc"
 #include "DeepSeekV4PackedDecodePostAttentionReplay.inc"
 
 TEST_F(DeepSeekV4CUDAKernels, SparseAttentionMatchesCPUAndChunking)
