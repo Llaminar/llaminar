@@ -19,6 +19,9 @@ class MetadataCache final : public IKVCache
 {
 public:
     int first=1,count=1;
+    int layers=1;
+    int unexpected_payload_layer=0;
+    bool frontier_only=false;
     /** @copydoc IKVCache::k_precision */
     ActivationPrecision k_precision()const override{return ActivationPrecision::FP32;}
     /** @copydoc IKVCache::get_cached_tokens */
@@ -26,14 +29,17 @@ public:
     /** @copydoc IKVCache::max_seq_len */
     int max_seq_len()const override{return 64;}
     /** @copydoc IKVCache::n_layers */
-    int n_layers()const override{return 1;}
+    int n_layers()const override{return layers;}
     /** @copydoc IKVCache::local_n_kv_heads */
     int local_n_kv_heads()const override{return count;}
     /** @copydoc IKVCache::kv_head_start */
     int kv_head_start()const override{return first;}
     /** @copydoc IKVCache::logicalBlockLayout */
-    KVCacheLogicalBlockLayout logicalBlockLayout(int,int)const override
-    {return {.local_kv_heads=count,.kv_head_start=first,.head_dim=4,.k_bytes=16,.v_bytes=16};}
+    KVCacheLogicalBlockLayout logicalBlockLayout(int layer,int)const override
+    {
+        if (frontier_only && layer!=unexpected_payload_layer) return {};
+        return {.local_kv_heads=count,.kv_head_start=first,.head_dim=4,.k_bytes=16,.v_bytes=16};
+    }
     /** @copydoc IKVCache::get_kv */
     bool get_kv(int,int,ITensor **,ITensor **,int * =nullptr)override{throw std::logic_error("payload read forbidden");}
     /** @copydoc IKVCache::get_kv */
@@ -48,6 +54,31 @@ public:
     bool resetLayerSequenceState(int,int,const StateResetContext &)override{return false;}
     /** @copydoc IKVCache::resetLayerState */
     bool resetLayerState(int,const StateResetContext &)override{return false;}
+};
+/** @brief Bound model-bank identity; the observer must not read or execute its payload. */
+class MetadataBanks final : public ICacheAuxiliaryState
+{
+public:
+    MetadataBanks(const IKVCache &cache,DeviceId device):cache_(cache),device_(device){}
+    const IKVCache &cache()const noexcept override{return cache_;}
+    void initialize(void *)override{}
+    void requireReady(void *)const override{executionForbidden();}
+    CacheAuxiliaryStateKind kind()const noexcept override{return CacheAuxiliaryStateKind::DeepSeekV4;}
+    DeviceId device()const noexcept override{return device_;}
+    std::size_t checkpointCapacity(int)const override{executionForbidden();}
+    std::size_t blockArchiveBytes(CacheAuxiliaryBlockRange)const override{executionForbidden();}
+    void reset(CacheAuxiliaryResetRange,void *)override{executionForbidden();}
+    void captureCheckpoint(int,CacheAuxiliaryMemory,void *)const override{executionForbidden();}
+    void restoreCheckpoint(int,CacheAuxiliaryMemory,void *)override{executionForbidden();}
+    std::size_t endpointArchiveBytes(int,int)const override{executionForbidden();}
+    void exportEndpoint(int,int,CacheAuxiliaryMemory,void *)const override{executionForbidden();}
+    void importEndpoint(int,int,CacheAuxiliaryMemory,void *)override{executionForbidden();}
+    void exportBlock(CacheAuxiliaryBlockRange,CacheAuxiliaryMemory,void *)const override{executionForbidden();}
+    void importBlock(CacheAuxiliaryBlockRange,CacheAuxiliaryMemory,void *)override{executionForbidden();}
+private:
+    [[noreturn]] static void executionForbidden(){throw std::logic_error("model-bank execution forbidden");}
+    const IKVCache &cache_;
+    DeviceId device_;
 };
 /** @return Actual pure canonical nonordinal assignment plus local graph coordinates. */
 GraphConfig config()
@@ -103,6 +134,32 @@ TEST(QueryKVGeometryObservation, CacheTupleRequiresGeometryAndLeaseWithoutLiveRe
     EXPECT_EQ(tags.at("kv_materialized_bytes"),"128");EXPECT_EQ(tags.at("per_instance_replay_proven"),"false");
     cache.first=0;EXPECT_THROW(query_kv_geometry::cacheTags(graph,device,cache,owner),std::invalid_argument);
     cache.first=1;graph.tp_config=std::make_shared<TensorParallelConfig>(TensorParallelConfig::equalSplit(4,24,2,640,248320));
+    EXPECT_THROW(query_kv_geometry::cacheTags(graph,device,cache,owner),std::invalid_argument);
+}
+/** @test Model banks retain a PMA-bound frontier without manufacturing a canonical KV slab. */
+TEST(QueryKVGeometryObservation, ModelBanksRequireOwnedFrontierWithoutAnyCachePayload)
+{
+    auto graph=config();
+    graph.attention_state_owner=AttentionStateOwner::ModelBanks;
+    const auto device=DeviceId::rocm(11);
+    PhysicalMemoryAuthority owner(admission(device),0);
+    MetadataCache cache;
+    cache.frontier_only=true;
+    cache.layers=2;
+    cache.unexpected_payload_layer=-1;
+    cache.bindPhysicalMemoryLease(std::make_shared<PhysicalMemoryAllocationLease>(
+        owner.claimNewAllocation(device,PhysicalMemoryOwner::KVCache,128)));
+    EXPECT_THROW(query_kv_geometry::cacheTags(graph,device,cache,owner),std::invalid_argument);
+    cache.attachAuxiliaryState(std::make_unique<MetadataBanks>(cache,device),nullptr);
+    const auto tags=query_kv_geometry::cacheTags(graph,device,cache,owner);
+    EXPECT_EQ(tags.at("attention_state_owner"),"ModelBanks");
+    EXPECT_EQ(tags.at("cache_first"),"1");
+    EXPECT_EQ(tags.at("payload_count"),"0");
+    EXPECT_EQ(tags.at("kv_materialized_bytes"),"128");
+    cache.unexpected_payload_layer=1;
+    EXPECT_THROW(query_kv_geometry::cacheTags(graph,device,cache,owner),std::invalid_argument);
+    cache.unexpected_payload_layer=-1;
+    cache.first=0;
     EXPECT_THROW(query_kv_geometry::cacheTags(graph,device,cache,owner),std::invalid_argument);
 }
 } // namespace llaminar2::test
