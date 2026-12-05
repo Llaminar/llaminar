@@ -10343,6 +10343,30 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkManifestContract
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkManifestContract)
 
+set(DSV4_DSPARK_VERIFY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek4/fixtures/deepseek_v4_dspark_verification_replay.json")
+set(DSV4_DSPARK_VERIFY_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4DSparkVerificationReplay.generated.h")
+add_custom_command(OUTPUT "${DSV4_DSPARK_VERIFY_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${DSV4_DSPARK_VERIFY_TRACE}
+        -DHEADER_OUTPUT=${DSV4_DSPARK_VERIFY_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv4
+        -DSYMBOL=kDSparkVerificationReplay
+        -DSOURCE_URL=scripts/deepseek4/record_dspark_verification.py
+        -DLICENSE=AGPL-3.0
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS "${DSV4_DSPARK_VERIFY_TRACE}" ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek4_dspark_verification_replay
+    unit/models/deepseek4/Test__DeepSeekV4DSparkVerificationReplay.cpp "${DSV4_DSPARK_VERIFY_HEADER}")
+target_include_directories(v2_test_deepseek4_dspark_verification_replay PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures" ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek4_dspark_verification_replay PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4DSparkVerificationReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_verification_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkVerificationReplay)
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
