@@ -46,6 +46,7 @@
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
@@ -1369,11 +1370,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (cfg.concurrent_workspace_owners == 0u)
             throw std::invalid_argument(
                 "Memory planning requires a positive workspace-owner count");
-        if (cfg.dspark_cpu_workspace && (!cfg.device.is_cpu() || cfg.mtp_enabled ||
-            cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph ||
-            cfg.routed_expert_compact_buffer_lifetime != RoutedExpertCompactBufferLifetime::PerLayerGraphOwned ||
-            cfg.cpu_serial_expert_storage || cfg.concurrent_workspace_owners != 1u))
-            throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace cannot price a foreign graph owner or native predictor family");
+        if (cfg.dspark_cpu)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one original rank-local compute owner");
+            cfg.dspark_cpu->requireOriginal(profile, cfg);
+        }
         // CPU source windows have only host backing and were authenticated
         // above against the original common source declaration. GPU upload rings
         // retain their paired device/pinned-host contract.
@@ -2342,6 +2344,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 profile,
                 continuationActivationGeometry(profile,cfg,ngram_lookup),
                 cfg.device);
+            if (const auto &paired = cfg.dspark_cpu)
+            {
+                if (paired->workspace()->targetWidth() > activation_seq)
+                    throw std::invalid_argument("DeepSeek-V4 DSpark CPU target width exceeds its original activation arena");
+                activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
+                    "DeepSeek-V4 DSpark CPU canonical activation roots");
+            }
 
             /*
              * A continuation endpoint may also own routed experts. Its compact
@@ -2497,7 +2506,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .qfn_fa_output_activation = cfg.qfn_fa_output_activation,
                     .qfn_gdn_qkv_activation = cfg.qfn_gdn_qkv_activation,
                     .weight_components = weight_components,
-                    .dspark_cpu_workspace = cfg.dspark_cpu_workspace,
+                    .dspark_cpu_workspace = cfg.dspark_cpu ? cfg.dspark_cpu->workspace() : nullptr,
                 });
         }
         else
@@ -2565,7 +2574,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 
         // A paired serial plan already coalesces these typed roots with the
         // draft. Ordinary continuations and routed endpoints still price theirs here.
-        bool ordinary_cpu_grouped_roots_charged = static_cast<bool>(cfg.dspark_cpu_workspace);
+        bool ordinary_cpu_grouped_roots_charged = static_cast<bool>(cfg.dspark_cpu);
         if(cfg.device.is_cpu() && cfg.cpu_serial_expert_storage)
         {
             const auto &declaration=*cfg.cpu_serial_expert_storage;
@@ -2862,10 +2871,17 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.device.is_gpu()
                     ? cfg.weight_load_staging.device_bytes
                     : native_weight_source_staging_bytes);
-        DeviceMemoryPlan dev_plan(
-            bom_builder.build(), max_seq, activation_seq);
-
-        appendPhysicalPlan(result, std::move(dev_plan));
+        auto owned_bom = bom_builder.build();
+        if (const auto &paired = cfg.dspark_cpu)
+        {
+            // Price the entire original pair before any fit decision. Only
+            // loader staging is serial; both prepared sets remain live.
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+        }
+        appendPhysicalPlan(result, DeviceMemoryPlan(owned_bom, max_seq, activation_seq));
         // Fold the complete source-certified host/device contribution through
         // the existing physical merger before any optional capacity is sized.
         // ParentTerminal is test infrastructure and is deliberately absent.

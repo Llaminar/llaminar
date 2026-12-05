@@ -20,6 +20,7 @@
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -111,20 +112,21 @@ void compareOriginalForward(const std::filesystem::path &path)
     ASSERT_TRUE(manifest);
     const DeepSeekV4Config target(model->model());
     const DSparkDraftHeadPolicy draftLaw{.topK = 5, .topP = 1.f, .temperature = 1.f};
-    const DSparkCPUCanonicalStorage canonical(*manifest, target, device, contextLimit, width, draftLaw.topK, 4);
+    const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(model->model()), target.layers());
+    const auto cold = DSparkCPUColdExecutionRequirements::declare(model->concreteLoader(), metadata, placement,
+        contextLimit, width, {.proposalSupport = draftLaw.topK, .targetSupport = 4});
+    const auto &canonical = cold->arena();
     const auto &exact = canonical.target();
     const auto added = canonical.entries();
     const auto wasAdded = [&](B id) { return std::ranges::any_of(added, [=](const auto &entry) { return entry.id == id; }); };
-    const auto draftPlan = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
-    const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
+    const auto &draftPlan = cold->weights();
     auto bom = draftPlan.extendColdPlan(base->plan(), placement, placement);
     constexpr auto storage = PhysicalMemoryOwner::ActivationArena;
     bom.add(resource->resource(), storage, canonical.activationBytes());
     // The detached replay is a distinct workspace actor from the ordinary
     // runner. Admit its exact serial family via the production planner, not a
     // duplicate of the target-only estimate or an oversized budget.
-    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(model->model()), target.layers());
-    const auto serialPlan = DSparkCPUWorkspacePlan::declare(model->concreteLoader(), metadata.tensorIndex(), width, device, contextLimit);
     EXPECT_THROW((void)DSparkCPUWorkspacePlan::declare(model->concreteLoader(), metadata.tensorIndex(), 0, device, contextLimit),
         std::invalid_argument);
     auto foreign = ModelMemoryProfile::fromGGUF(model->model());
@@ -134,7 +136,7 @@ void compareOriginalForward(const std::filesystem::path &path)
         std::invalid_argument);
     DevicePlanConfig input;
     input.source_tensor_index = metadata.tensorIndex();
-    input.dspark_cpu_workspace = serialPlan;
+    input.dspark_cpu = cold;
     input.world_rank = rank;
     input.device = device;
     input.device_total_bytes = resource->resource().total_bytes;
@@ -145,8 +147,18 @@ void compareOriginalForward(const std::filesystem::path &path)
     input.activation_seq_len = prefixRows;
     const auto serialBOM = MemoryPlanner::plan(metadata.memoryProfile(), {input});
     ASSERT_EQ(serialBOM.devices.size(), 1u);
+    const auto &pairedBOM = serialBOM.devices.front().bom();
+    ASSERT_EQ(pairedBOM.bytes(PhysicalMemoryOwner::AdditionalModelWeights), draftPlan.retainedBytes());
     const auto serialWorkspaceBytes = serialBOM.devices.front().workspace_bytes();
     ASSERT_GT(serialWorkspaceBytes, 0u);
+    auto ordinaryInput = input;
+    ordinaryInput.dspark_cpu.reset();
+    const auto ordinaryBOM = MemoryPlanner::plan(metadata.memoryProfile(), {ordinaryInput});
+    const auto &unpairedBOM = ordinaryBOM.devices.front().bom();
+    ASSERT_EQ(pairedBOM.bytes(storage) - unpairedBOM.bytes(storage), canonical.activationBytes());
+    ASSERT_EQ(pairedBOM.bytes(PhysicalMemoryOwner::PrimaryModelWeights), unpairedBOM.bytes(PhysicalMemoryOwner::PrimaryModelWeights));
+    ASSERT_EQ(pairedBOM.bytes(PhysicalMemoryOwner::WeightLoadStaging),
+        std::max(unpairedBOM.bytes(PhysicalMemoryOwner::WeightLoadStaging), draftPlan.hostStagingBytes()));
     ++input.max_seq_len;
     EXPECT_THROW((void)MemoryPlanner::plan(metadata.memoryProfile(), {input}), std::invalid_argument);
     bom.add(resource->resource(), PhysicalMemoryOwner::ExecutionWorkspace, serialWorkspaceBytes);
