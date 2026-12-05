@@ -217,12 +217,86 @@ void rocmQwenSparseSnapshotPrior(const QwenSparsePriorSnapshot& p,void* rawStrea
     requireStream(stream);validateQwenSparsePriorSnapshot(p);
     rocm_sparse_detail::snapshotPrior<<<1,128,0,stream>>>(p);checkLaunch();
 }
+namespace
+{
+struct QwenSparsePartialCommitBatchPacket
+{
+    int count;
+    QwenSparsePartialCommit entries[16];
+};
+
+__global__ __launch_bounds__(128, 2)
+void commitPartialBatched(QwenSparsePartialCommitBatchPacket pkt)
+{
+    const int idx = static_cast<int>(blockIdx.x);
+    if (idx >= pkt.count)
+        return;
+    const QwenSparsePartialCommit p = pkt.entries[idx];
+    const auto r = rocm_sparse_detail::replay(
+        p.replay,
+        p.acceptance.candidates().rowsPerRequest(),
+        p.transaction_prior ? p.token_capacity : 0x7fffffff);
+    rocm_sparse_detail::require(
+        !p.transaction_prior || p.transaction_prior->row_capacity == p.acceptance.candidates().rowsPerRequest());
+    const int accepted = p.acceptance.resolveNative(0);
+    rocm_sparse_detail::require(accepted >= 0 && accepted <= r.live_rows);
+    if (r.live_rows == 0 || (accepted == 0 && !p.transaction_prior))
+        return;
+    const int total = r.prefix_tokens + accepted;
+    const int begin = total / 4 * 4;
+    const int d = static_cast<int>(threadIdx.x);
+    float values[3];
+    for (int member = 0; member < total % 4; ++member)
+    {
+        const int token = begin + member;
+        values[member] = token < r.prefix_tokens
+            ? p.prior_partial[std::size_t(token - (r.prefix_tokens / 4) * 4) * 128 + d]
+            : p.raw_keys[std::size_t(token - r.prefix_tokens) * 128 + d];
+    }
+    __syncthreads();
+    for (int member = 0; member < total % 4; ++member)
+        p.partial_keys[member * 128 + d] = values[member];
+    if (d == 0 && p.work_counters.bound())
+        rocm_sparse_detail::require(addNativeCounter64(
+            p.work_counters.metric(QwenSparseWorkCounter::AcceptedPayload),
+            std::uint64_t(total % 4) * 128 * sizeof(float)));
+}
+} // namespace
+
 void rocmQwenSparseCommitPartial(const QwenSparsePartialCommit &p, hipStream_t stream)
 {
     requireStream(stream);
     validateQwenSparsePartialCommit(p);
     rocm_sparse_detail::commitPartial<<<1, 128, 0, stream>>>(p);
     checkLaunch();
+}
+void rocmQwenSparseCommitPartialBatched(const QwenSparsePartialCommit *params, std::size_t count, hipStream_t stream)
+{
+    requireStream(stream);
+    if (count == 0)
+        return;
+    if (!params)
+        throw std::invalid_argument("ROCm Qwen sparse batched commitPartial received null entries");
+    if (count == 1)
+    {
+        rocmQwenSparseCommitPartial(params[0], stream);
+        return;
+    }
+    for (std::size_t base = 0; base < count; base += 16)
+    {
+        const std::size_t n = std::min<std::size_t>(count - base, 16);
+        const QwenSparsePartialCommit &p0 = params[base];
+        QwenSparsePartialCommitBatchPacket pkt{
+            static_cast<int>(n),
+            {p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0, p0}};
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            validateQwenSparsePartialCommit(params[base + i]);
+            pkt.entries[i] = params[base + i];
+        }
+        commitPartialBatched<<<static_cast<unsigned>(n), 128, 0, stream>>>(pkt);
+        checkLaunch();
+    }
 }
 namespace
 {

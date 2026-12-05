@@ -177,10 +177,9 @@ constexpr int native_quantised_verifier_rows_per_tile(int m, int base_waves = 0,
         return NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE;
     if (m <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
         return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
-    // Use 8-row tiles when DirectOutput (kb == 1) already saturates the GPU
-    // (>= 8 waves/CU on 60 CUs, e.g. LM_HEAD: 438 -> 265 us, 1.65x faster!).
-    // Split-K / smaller-N projections keep 4-row tiles for higher wave occupancy.
-    if (kb == 1 && base_waves >= 480)
+    // Use 8-row tiles whenever the column/K grid already saturates the GPU
+    // (>= 8 waves/CU on 60 CUs, e.g. LM_HEAD & PLE_VAL), reading weights ONCE for M<=8!
+    if (base_waves >= 480)
         return NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE;
     return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
 }
@@ -1221,34 +1220,41 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         static_cast<int>(arithmetic_policy_codebook_id));
 
     /*
-     * When M exceeds the fixed small-M partial-scratch capacity (e.g. shifted
-     * MTP prefill projections with M=512..2048 or deeper verifier capacities),
-     * fold all serial-M1 K partitions in-kernel in a single launch instead of
-     * emitting dozens of tiled producer/reducer pairs.
+     * Fold all serial-M1 K partitions in-kernel in a single zero-partial launch
+     * both when M exceeds the fixed small-M partial-scratch capacity AND when
+     * grid_n >= 180 already saturates all 60 CUs (e.g. LMHead grid_n=970,
+     * PLE_key grid_n=200), using up to 8-row weight reuse across M=2..16!
      */
-    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity &&
+    if ((M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity || (kb > 1 && grid_n >= 180)) &&
         !wmma && !publication && !hc_down_long_k)
     {
-        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
-        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
-            rows, FUSED_ROWS, grid_n, target_total_waves);
-        const auto row_work = llaminar2::projectionWorkForLaunch(M, row_range);
-        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
-            const auto submit = [&]<bool Fold>() {
-                hipLaunchKernelGGL(
-                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_fused_kb_kernel_t<
-                        TN, FUSED_ROWS, FMT, HasWork, Fold>),
-                    dim3(grid_n, 1, fused_row_groups), dim3(THREADS, 1, 1), 0,
-                    static_cast<hipStream_t>(stream),
-                    d_A_int8, d_payload, d_meta, d_C_fp32,
-                    d_scale_A_blockwise, d_sum_A_blockwise,
-                    N, K, kb, rows, row_work, destination_fold);
-            };
-            if (destination_fold.isIdentity())
-                submit.template operator()<false>();
-            else
-                submit.template operator()<true>();
-        });
+        const auto launch_fused = [&]<int FusedRows>() {
+            const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                rows, FusedRows, grid_n, target_total_waves);
+            const auto row_work = llaminar2::projectionWorkForLaunch(M, row_range);
+            llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                const auto submit = [&]<bool Fold>() {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(gemv_native_quantised_small_m_fused_kb_kernel_t<
+                            TN, FusedRows, FMT, HasWork, Fold>),
+                        dim3(grid_n, 1, fused_row_groups), dim3(THREADS, 1, 1), 0,
+                        static_cast<hipStream_t>(stream),
+                        d_A_int8, d_payload, d_meta, d_C_fp32,
+                        d_scale_A_blockwise, d_sum_A_blockwise,
+                        N, K, kb, rows, row_work, destination_fold);
+                };
+                if (destination_fold.isIdentity())
+                    submit.template operator()<false>();
+                else
+                    submit.template operator()<true>();
+            });
+        };
+        if (M <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE>();
+        else if (M <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE>();
+        else
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
         hipError_t err = hipGetLastError();
         if (err != hipSuccess)
         {
@@ -1583,20 +1589,27 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
         true,
         num_projections);
 
-    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity && !wmma)
+    if ((M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity || (kb > 1 && args.total_grid_n >= 180)) && !wmma)
     {
-        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
-        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
-            args.rows, FUSED_ROWS, args.total_grid_n, target_total_waves);
-        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
-            hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_fused_kb_kernel_t<
-                    TN, FUSED_ROWS, FMT, HasWork>),
-                dim3(args.total_grid_n, 1, fused_row_groups),
-                dim3(THREADS, 1, 1), 0,
-                static_cast<hipStream_t>(stream),
-                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
-        });
+        const auto launch_fused = [&]<int FusedRows>() {
+            const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                args.rows, FusedRows, args.total_grid_n, target_total_waves);
+            llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_fused_kb_kernel_t<
+                        TN, FusedRows, FMT, HasWork>),
+                    dim3(args.total_grid_n, 1, fused_row_groups),
+                    dim3(THREADS, 1, 1), 0,
+                    static_cast<hipStream_t>(stream),
+                    d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
+            });
+        };
+        if (M <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE>();
+        else if (M <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE>();
+        else
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
         hipError_t err = hipGetLastError();
         if (err != hipSuccess)
         {

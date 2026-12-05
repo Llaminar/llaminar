@@ -15,6 +15,8 @@
 #include "MTPSpecStatePublisher.h"
 
 #include "../compute_stages/IComputeStage.h"
+#include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
+#include "../compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "../local_execution/graph/ComputeGraph.h"
 #include "../../utils/OpenMPUtils.h"
 #include "../../utils/PerfStatsCollector.h"
@@ -738,8 +740,40 @@ namespace llaminar2
         result.request_id = shape.request_id;
         result.accepted_count = 0;
 
+        std::vector<bool> handled(state_stages.size(), false);
+        if (device.is_rocm())
+        {
+            // First verify no null stage entries exist (preserves strict error reporting)
+            for (size_t i = 0; i < state_stages.size(); ++i)
+            {
+                if (state_stages[i] == nullptr)
+                {
+                    std::ostringstream msg;
+                    msg << "device-indexed MTP spec-state publication received null stage at index "
+                        << i;
+                    return devicePublicationFailure(shape, msg.str());
+                }
+            }
+            if (!tryBatchPublishROCmGroupedVerifierGDNStages(
+                    state_stages, device_verifier_restore_row, stream, handled, result.restored_stage_count))
+            {
+                return devicePublicationFailure(
+                    shape,
+                    "device-indexed MTP spec-state publication failed batched ROCm GDN restore");
+            }
+            if (!tryBatchPublishROCmGroupedVerifierQSAStages(
+                    state_stages, device_verifier_restore_row, stream, handled, result.restored_stage_count))
+            {
+                return devicePublicationFailure(
+                    shape,
+                    "device-indexed MTP spec-state publication failed batched ROCm QSA restore");
+            }
+        }
+
         for (size_t i = 0; i < state_stages.size(); ++i)
         {
+            if (handled[i])
+                continue;
             IComputeStage *stage = state_stages[i];
             if (stage == nullptr)
             {

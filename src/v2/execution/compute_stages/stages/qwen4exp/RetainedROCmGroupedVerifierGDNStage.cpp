@@ -327,6 +327,43 @@ namespace
             return true;
         }
 
+        bool extractBatchedPublishEntry(
+            std::span<const int> device_row_index_view,
+            void *stream,
+            void *&native_stream_out,
+            ROCmBatchedShortConvRestoreEntry &conv_entry,
+            int &conv_rows,
+            int &conv_state_size,
+            int &conv_dev,
+            std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> &gdn_input,
+            bool &gdn_qualified_default,
+            int &gdn_dev)
+        {
+            if (!deviceVerifierStateMetadataCovers(device_row_index_view, 1, 1) ||
+                !admission_ || !retained_rec_ || !conv_slots_ || !stream)
+                return false;
+            const auto execution = gpuExecutionForVerifierPublication(stream);
+            native_stream_out = execution.nativeStream();
+            auto *conv_kernel = dynamic_cast<ROCmShortConvolution *>(decl_.conv.kernel);
+            if (!conv_kernel)
+                return false;
+            const int state_sz = decl_.conv.channels * (decl_.conv.kernel_size - 1);
+            conv_kernel->bindVerifierStateCaptureWorkspace(
+                static_cast<float *>(conv_slots_->data()),
+                decl_.row_capacity,
+                state_sz);
+            if (!conv_kernel->extractVerifierStateCapturePublishEntry(
+                    conv_entry, conv_rows, conv_state_size, conv_dev))
+                return false;
+            const auto &geom = decl_.rec.gpu_retained_workspace->geometry();
+            if (geom.requests() != 1)
+                return false;
+            const auto selection = gdn::GDNDenseAcceptedSelection::ownRequestFlattenedRows(
+                geom, device_row_index_view.data(), device_row_index_view.size());
+            return ROCmGatedDeltaNet::extractPreparedAcceptedPrefixInput(
+                retained_rec_.get(), selection, gdn_input, gdn_qualified_default, gdn_dev);
+        }
+
         StageBufferContract bufferContract() const override
         {
             StageBufferContract c;
@@ -1235,6 +1272,99 @@ bool lowerRetainedROCmGroupedVerifierGDN(
     return true;
 }
 
+bool tryBatchPublishROCmGroupedVerifierGDNStages(
+    const std::vector<IComputeStage *> &stages,
+    std::span<const int> device_row_index,
+    void *stream,
+    std::vector<bool> &handled,
+    int &restored_count)
+{
+    if (!stream || !deviceVerifierStateMetadataCovers(device_row_index, 1, 1))
+        return true;
+
+    std::vector<std::size_t> indices;
+    std::vector<ROCmBatchedShortConvRestoreEntry> conv_entries;
+    std::vector<gdn::GDNDenseCompactAcceptedPrefixInput> gdn_inputs;
+    indices.reserve(stages.size());
+    conv_entries.reserve(stages.size());
+    gdn_inputs.reserve(stages.size());
+
+    void *native_stream = nullptr;
+    int first_conv_rows = 0;
+    int first_conv_state_size = 0;
+    int first_conv_dev = -1;
+    bool first_gdn_qualified = false;
+    int first_gdn_dev = -1;
+
+    for (std::size_t i = 0; i < stages.size(); ++i)
+    {
+        if (handled[i] || stages[i] == nullptr)
+            continue;
+        auto *gdn_stage = dynamic_cast<RetainedROCmGroupedVerifierGDNStage *>(stages[i]);
+        if (!gdn_stage || !gdn_stage->hasVerifierStateCapture())
+            continue;
+        void *ns = nullptr;
+        ROCmBatchedShortConvRestoreEntry ce{};
+        int c_rows = 0, c_sz = 0, c_dev = -1, g_dev = -1;
+        std::optional<gdn::GDNDenseCompactAcceptedPrefixInput> gi;
+        bool g_qual = false;
+        if (!gdn_stage->extractBatchedPublishEntry(
+                device_row_index, stream, ns, ce, c_rows, c_sz, c_dev, gi, g_qual, g_dev) ||
+            !gi.has_value())
+            continue;
+        if (indices.empty())
+        {
+            native_stream = ns;
+            first_conv_rows = c_rows;
+            first_conv_state_size = c_sz;
+            first_conv_dev = c_dev;
+            first_gdn_qualified = g_qual;
+            first_gdn_dev = g_dev;
+        }
+        else if (ns != native_stream || c_rows != first_conv_rows ||
+                 c_sz != first_conv_state_size || c_dev != first_conv_dev ||
+                 g_qual != first_gdn_qualified || g_dev != first_gdn_dev)
+        {
+            continue;
+        }
+        indices.push_back(i);
+        conv_entries.push_back(ce);
+        gdn_inputs.push_back(*gi);
+    }
+
+    if (indices.size() < 2)
+        return true;
+
+    if (!rocmGDN_gpu_publish_capture_row_batched(
+            conv_entries.data(),
+            static_cast<int>(conv_entries.size()),
+            device_row_index.data(),
+            first_conv_rows,
+            first_conv_state_size,
+            first_conv_dev,
+            native_stream))
+    {
+        LOG_ERROR("[RetainedROCmGroupedVerifierGDN] Batched ShortConv1d publication failed");
+        return false;
+    }
+
+    rocmGDN_gpu_set_device(first_gdn_dev);
+    if (!gdn::launchROCmDenseCompactAcceptedPrefixBatched(
+            gdn_inputs.data(), gdn_inputs.size(), native_stream, first_gdn_qualified))
+    {
+        LOG_ERROR("[RetainedROCmGroupedVerifierGDN] Batched GDN recurrence publication failed");
+        return false;
+    }
+
+    for (std::size_t idx : indices)
+    {
+        handled[idx] = true;
+        ++restored_count;
+        stages[idx]->clearVerifierStateCaptureBindingAfterPublication();
+    }
+    return true;
+}
+
 } // namespace llaminar2
 #else
 namespace llaminar2
@@ -1242,6 +1372,15 @@ namespace llaminar2
 bool lowerRetainedROCmGroupedVerifierGDN(ComputeGraph &, const std::string &, const std::string &)
 {
     return false;
+}
+bool tryBatchPublishROCmGroupedVerifierGDNStages(
+    const std::vector<IComputeStage *> &,
+    std::span<const int>,
+    void *,
+    std::vector<bool> &,
+    int &)
+{
+    return true;
 }
 } // namespace llaminar2
 #endif

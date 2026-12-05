@@ -33,6 +33,7 @@
 #include "kernels/IKVCache.h"
 #include "kernels/common/AcceptedRequestPrefixes.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "kernels/rocm/attention/ROCmQwenSparseAttention.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
@@ -491,6 +492,63 @@ namespace
                 native_stream);
             execution.publish(a.priorPartial.tensor);
             return true;
+        }
+
+        bool extractBatchedCommitPartial(
+            std::span<const int> row_view,
+            void *stream,
+            void *&native_stream_out,
+            std::optional<qwen4exp::QwenSparsePartialCommit> &commit_out)
+        {
+            if (!deviceVerifierStateMetadataCovers(row_view, 1, 1) ||
+                !decl_.retain_candidates_stage || !qsa_kernels_ || !stream)
+                return false;
+            const auto &ret_stage = *decl_.retain_candidates_stage;
+            const auto &a = std::get<QwenSparseAttentionStage::RetainCandidates>(ret_stage.operation);
+            if (a.requestCount != 1)
+                return false;
+            if (a.terminalCounters)
+                a.terminalCounters->requireRequest(device(), a.requestIndex);
+
+            auto execution = gpuExecutionForVerifierPublication(stream);
+            native_stream_out = execution.nativeStream();
+            execution.requirePreparedInput(ret_stage.replay.tensor);
+            execution.requirePreparedInput(a.retainedRawKey.tensor);
+            execution.requirePreparedOutput(a.priorPartial.tensor);
+
+            auto ptrAt = [](const auto &binding) -> void * {
+                return static_cast<std::byte *>(binding.tensor->gpu_data_ptr()) + binding.byteOffset;
+            };
+            const auto *replay = static_cast<const qwen4exp::QwenSparseReplay *>(ptrAt(ret_stage.replay));
+            const auto *original = a.transactionPrior.storage.tensor
+                ? static_cast<const qwen4exp::QwenSparseTransactionPrior *>(ptrAt(a.transactionPrior.storage))
+                : nullptr;
+            const auto origins = a.verifierOrigins.words()
+                ? RequestRowOrigins::nativeWords(
+                      a.verifierOrigins.words() + static_cast<std::size_t>(a.requestIndex) * a.verifierOrigins.wordStride())
+                : RequestRowOrigins::fixedStride(a.verifierOrigins.resolveNative(a.requestIndex), 1);
+
+            commit_out.emplace(qwen4exp::QwenSparsePartialCommit{
+                replay,
+                original ? original->partial : static_cast<const float *>(ptrAt(a.priorPartial)),
+                static_cast<const float *>(ptrAt(a.retainedRawKey)),
+                AcceptedRequestPrefixes::fromFlatRows(
+                    DeviceRequestRowRanges::deviceCounted(1, ret_stage.rowCapacity, &replay->live_rows),
+                    row_view.data(), origins),
+                static_cast<float *>(ptrAt(a.priorPartial)),
+                original,
+                ret_stage.tokenCapacity,
+                a.terminalCounters ? a.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{}});
+            return true;
+        }
+
+        void publishBatchedCommitOutput(void *stream)
+        {
+            if (!decl_.retain_candidates_stage || !stream)
+                return;
+            const auto &a = std::get<QwenSparseAttentionStage::RetainCandidates>(decl_.retain_candidates_stage->operation);
+            auto execution = gpuExecutionForVerifierPublication(stream);
+            execution.publish(a.priorPartial.tensor);
         }
 
         StageBufferContract bufferContract() const override
@@ -1738,6 +1796,69 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
     return pre_lowered || post_lowered;
 }
 
+bool tryBatchPublishROCmGroupedVerifierQSAStages(
+    const std::vector<IComputeStage *> &stages,
+    std::span<const int> device_row_index,
+    void *stream,
+    std::vector<bool> &handled,
+    int &restored_count)
+{
+    if (!stream || !deviceVerifierStateMetadataCovers(device_row_index, 1, 1))
+        return true;
+
+    std::vector<std::size_t> indices;
+    std::vector<RetainedROCmGroupedVerifierQSAPreStage *> qsa_stages;
+    std::vector<qwen4exp::QwenSparsePartialCommit> commits;
+    indices.reserve(stages.size());
+    qsa_stages.reserve(stages.size());
+    commits.reserve(stages.size());
+
+    void *native_stream = nullptr;
+    for (std::size_t i = 0; i < stages.size(); ++i)
+    {
+        if (handled[i] || stages[i] == nullptr)
+            continue;
+        auto *qsa = dynamic_cast<RetainedROCmGroupedVerifierQSAPreStage *>(stages[i]);
+        if (!qsa || !qsa->hasVerifierStateCapture())
+            continue;
+        void *ns = nullptr;
+        std::optional<qwen4exp::QwenSparsePartialCommit> commit;
+        if (!qsa->extractBatchedCommitPartial(device_row_index, stream, ns, commit) ||
+            !commit.has_value())
+            continue;
+        if (indices.empty())
+            native_stream = ns;
+        else if (ns != native_stream)
+            continue;
+        indices.push_back(i);
+        qsa_stages.push_back(qsa);
+        commits.push_back(*commit);
+    }
+
+    if (indices.size() < 2)
+        return true;
+
+    try
+    {
+        qwen4exp::rocmQwenSparseCommitPartialBatched(
+            commits.data(), commits.size(), static_cast<hipStream_t>(native_stream));
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR("[RetainedROCmGroupedVerifierQSA] Batched commitPartial failed: " << e.what());
+        return false;
+    }
+
+    for (std::size_t k = 0; k < indices.size(); ++k)
+    {
+        qsa_stages[k]->publishBatchedCommitOutput(stream);
+        handled[indices[k]] = true;
+        ++restored_count;
+        stages[indices[k]]->clearVerifierStateCaptureBindingAfterPublication();
+    }
+    return true;
+}
+
 } // namespace llaminar2
 #else
 namespace llaminar2
@@ -1749,6 +1870,15 @@ bool lowerRetainedROCmGroupedVerifierQSA(ComputeGraph &, const std::string &, co
 bool lowerRetainedROCmGroupedVerifierDenseFA(ComputeGraph &, const std::string &, const std::string &)
 {
     return false;
+}
+bool tryBatchPublishROCmGroupedVerifierQSAStages(
+    const std::vector<IComputeStage *> &,
+    std::span<const int>,
+    void *,
+    std::vector<bool> &,
+    int &)
+{
+    return true;
 }
 } // namespace llaminar2
 #endif

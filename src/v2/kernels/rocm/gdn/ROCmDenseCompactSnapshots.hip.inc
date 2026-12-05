@@ -259,6 +259,84 @@ void rocm_gdn_dense_compact_accepted_prefix_kernel_vector4(
         if (mirror) *reinterpret_cast<float4 *>(mirror + index) = state;
     }
 }
+
+struct ROCmBatchedGDNLayerRestoreEntry
+{
+    const float *storage;
+    float *destination_state;
+    float *mirror_state;
+    std::uint64_t generation;
+};
+
+struct ROCmBatchedGDNLayerRestorePacket
+{
+    llaminar2::gdn::GDNDenseCompactGeometry geometry;
+    llaminar2::GDNRecurrenceStateLayout layout;
+    llaminar2::gdn::GDNDenseCompactArithmetic arithmetic;
+    llaminar2::gdn::GDNDenseAcceptedSelection selection;
+    int count;
+    ROCmBatchedGDNLayerRestoreEntry entries[36];
+};
+
+/** @brief Publish up to 36 same-geometry QFN ValueMajor GDN layers in ONE kernel launch! */
+__global__ __launch_bounds__(128)
+void rocm_gdn_dense_compact_accepted_prefix_batched_vector4(ROCmBatchedGDNLayerRestorePacket pkt)
+{
+    using namespace llaminar2::gdn;
+    constexpr int heads = 12, key_width = 128, value_width = 128;
+    constexpr int matrix = key_width * value_width, tile_elements = 2048;
+    const int layer = static_cast<int>(blockIdx.x) / heads;
+    if (layer >= pkt.count)
+        return;
+    const int head_idx = static_cast<int>(blockIdx.x) - layer * heads;
+    const auto &e = pkt.entries[layer];
+    const auto &g = pkt.geometry;
+    const int observed = __builtin_amdgcn_readfirstlane(*pkt.selection.data());
+    const int live = int(__float_as_uint(e.storage[g.published_rows_word]));
+    if (threadIdx.x < heads)
+    {
+        const auto head = rocm_dense_compact_publication(
+            e.storage + std::size_t(threadIdx.x) * g.headStrideFloats());
+        if (!g.validPublication(head, e.generation, pkt.layout, pkt.arithmetic) ||
+            head.published_rows != unsigned(live)) __builtin_trap();
+    }
+    GDNDenseAcceptedSelectionResult action;
+    if (!pkt.selection.resolveObserved(0, live, observed, action)) __builtin_trap();
+    __syncthreads();
+    if (action.action() == GDNDenseAcceptedSelectionAction::NoOp) return;
+
+    GDNDenseCompactSelection selection{};
+    if (!g.selectForLiveRows(live, int(action.acceptedCount()), selection)) __builtin_trap();
+    const auto *source = e.storage + std::size_t(head_idx) * g.headStrideFloats();
+    const auto *base = source + g.checkpointOffsetFloats() +
+        selection.checkpoint * g.checkpointStrideFloats();
+    auto *dst = e.destination_state + std::size_t(head_idx) * matrix;
+    auto *mirror = e.mirror_state;
+    if (mirror) mirror += std::size_t(head_idx) * matrix;
+    const auto begin = blockIdx.y * tile_elements + 4 * threadIdx.x;
+    const auto limit = (blockIdx.y + 1) * tile_elements;
+    const auto first = selection.first_record;
+    const auto last = first + selection.update_count;
+    for (auto index = begin; index < limit; index += 4 * blockDim.x)
+    {
+        const int key = int(index % key_width);
+        const int value = int(index / key_width);
+        float4 state = *reinterpret_cast<const float4 *>(base + index);
+        for (auto row = first; row < last; ++row)
+        {
+            const float *record = source + g.recordsOffsetFloats() + row * g.recordStrideFloats();
+            const float decay = record[key_width + value_width];
+            const float delta = record[key_width + value];
+            const float4 keys = *reinterpret_cast<const float4 *>(record + key);
+            state.x = rocm_dense_compact_apply(state.x, decay, delta, keys.x);
+            state.y = rocm_dense_compact_apply(state.y, decay, delta, keys.y);
+            state.z = rocm_dense_compact_apply(state.z, decay, delta, keys.z);
+            state.w = rocm_dense_compact_apply(state.w, decay, delta, keys.w);
+        }
+        *reinterpret_cast<float4 *>(dst + index) = state;
+        if (mirror) *reinterpret_cast<float4 *>(mirror + index) = state;
+    }
+}
 } // namespace
 
 namespace llaminar2::gdn
@@ -344,7 +422,7 @@ bool launchROCmDenseCompactAcceptedPrefixWithPolicy(const GDNDenseCompactAccepte
     const auto address = reinterpret_cast<std::uintptr_t>(p.destination_state) |
         reinterpret_cast<std::uintptr_t>(p.request_zero_mirror.destination());
     if (g.requests() == 1 && g.heads() == 12 && g.keyWidth() == 128 && g.valueWidth() == 128 &&
-        g.rowsPerRequest() >= 2 && g.rowsPerRequest() <= 8 &&
+        g.rowsPerRequest() >= 2 && g.rowsPerRequest() <= 16 &&
         g.retentionProgram().mode == GDNDenseRetentionMode::ExactCorrections &&
         p.transaction.layout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous &&
         address % alignof(float4) == 0 && qfnGroupedGDNAcceptedVectorExperiment(qualified_default))
@@ -359,5 +437,91 @@ bool launchROCmDenseCompactAcceptedPrefixWithPolicy(const GDNDenseCompactAccepte
         dim3(g.requests() * g.heads(), static_cast<unsigned>(tiles)), dim3(256), 0,
         static_cast<hipStream_t>(stream), p);
     return hipGetLastError() == hipSuccess;
+}
+
+bool launchROCmDenseCompactAcceptedPrefixBatched(
+    const GDNDenseCompactAcceptedPrefixInput *inputs, std::size_t count,
+    void *stream, bool qualified_default)
+{
+    if (reinterpret_cast<std::uintptr_t>(stream) <= 2 || (count > 0 && !inputs))
+        return false;
+    if (count == 0)
+        return true;
+    if (count == 1)
+        return launchROCmDenseCompactAcceptedPrefixWithPolicy(inputs[0], stream, qualified_default);
+
+    bool use_vec4 = qualified_default;
+    if (use_vec4)
+    {
+        int ordinal = -1;
+        if (hipStreamGetDevice(static_cast<hipStream_t>(stream), &ordinal) != hipSuccess)
+            return false;
+        const auto &hardware = rocmHardwareMetadata().at(ordinal);
+        use_vec4 = hardware.native_wave_width == 64 && hardware.compute_units == 60 &&
+            (hardware.isa_target == "gfx906" || hardware.isa_target.starts_with("gfx906:"));
+    }
+    use_vec4 = use_vec4 && qfnGroupedGDNAcceptedVectorExperiment(use_vec4);
+
+    const auto &g0 = inputs[0].transaction.geometry;
+    bool batch_ok = use_vec4 &&
+        g0.requests() == 1 && g0.heads() == 12 && g0.keyWidth() == 128 && g0.valueWidth() == 128 &&
+        g0.rowsPerRequest() >= 2 && g0.rowsPerRequest() <= 16 &&
+        g0.retentionProgram().mode == GDNDenseRetentionMode::ExactCorrections &&
+        inputs[0].transaction.layout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous;
+    if (batch_ok)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto &p = inputs[i];
+            if (!validROCmDenseCompactAcceptedPrefixStorage(p))
+                return false;
+            const auto addr = reinterpret_cast<std::uintptr_t>(p.destination_state) |
+                reinterpret_cast<std::uintptr_t>(p.request_zero_mirror.destination());
+            if (!(p.transaction.geometry == g0) ||
+                p.transaction.layout != inputs[0].transaction.layout ||
+                p.transaction.arithmetic != inputs[0].transaction.arithmetic ||
+                p.selection.data() != inputs[0].selection.data() ||
+                p.selection.kind() != inputs[0].selection.kind() ||
+                (addr % alignof(float4)) != 0)
+            {
+                batch_ok = false;
+                break;
+            }
+        }
+    }
+    if (!batch_ok)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+            if (!launchROCmDenseCompactAcceptedPrefixWithPolicy(inputs[i], stream, qualified_default))
+                return false;
+        return true;
+    }
+
+    for (std::size_t off = 0; off < count; off += 36u)
+    {
+        const int n = static_cast<int>((count - off < 36u) ? (count - off) : 36u);
+        ROCmBatchedGDNLayerRestorePacket pkt{
+            g0,
+            inputs[0].transaction.layout,
+            inputs[0].transaction.arithmetic,
+            inputs[0].selection,
+            n,
+            {}};
+        for (int j = 0; j < n; ++j)
+        {
+            const auto &p = inputs[off + static_cast<std::size_t>(j)];
+            pkt.entries[j] = {
+                p.transaction.storage,
+                p.destination_state,
+                p.request_zero_mirror.destination(),
+                p.transaction.generation};
+        }
+        hipLaunchKernelGGL(rocm_gdn_dense_compact_accepted_prefix_batched_vector4,
+            dim3(static_cast<unsigned>(n * 12), 8u), dim3(128u), 0,
+            static_cast<hipStream_t>(stream), pkt);
+        if (hipGetLastError() != hipSuccess)
+            return false;
+    }
+    return true;
 }
 } // namespace llaminar2::gdn

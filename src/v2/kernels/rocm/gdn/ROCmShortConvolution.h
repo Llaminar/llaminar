@@ -83,6 +83,20 @@ extern "C"
     void rocmGDN_gpu_memcpy_d2h(float *host_dst, const float *device_src, size_t count);
     void rocmGDN_gpu_memcpy_d2h_async(float *host_dst, const float *device_src, size_t count, void *stream);
     void rocmGDN_gpu_set_device(int ordinal);
+    struct ROCmBatchedShortConvRestoreEntry
+    {
+        float *live_state = nullptr;
+        float *request_zero_state = nullptr;
+        const float *capture = nullptr;
+    };
+    bool rocmGDN_gpu_publish_capture_row_batched(
+        const ROCmBatchedShortConvRestoreEntry *entries,
+        int count,
+        const int *device_row_index,
+        int rows,
+        int state_size,
+        int device_idx,
+        void *stream);
     bool rocmGDN_gpu_publish_capture_row_from_device_index(
         float *live_state,
         float *request_zero_state,
@@ -197,6 +211,23 @@ namespace llaminar2
                 live_state,
                 verifier_state_capture_size_,
                 stream);
+        }
+
+        bool extractVerifierStateCapturePublishEntry(
+            ROCmBatchedShortConvRestoreEntry &entry,
+            int &rows,
+            int &state_size,
+            int &device_ordinal)
+        {
+            float *live_state = stateForSize(verifier_state_capture_size_);
+            if (!live_state || !request_state_bank_ || !verifier_state_capture_ ||
+                verifier_state_capture_rows_ <= 0 || verifier_state_capture_size_ <= 0)
+                return false;
+            entry = {live_state, request_state_bank_, verifier_state_capture_};
+            rows = verifier_state_capture_rows_;
+            state_size = verifier_state_capture_size_;
+            device_ordinal = device_ordinal_;
+            return true;
         }
 
         bool restoreVerifierStateCaptureRowFromDeviceIndex(
