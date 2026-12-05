@@ -32,9 +32,8 @@ namespace
             (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
              inv.hc.injection.quantised.codebook_id == 19) &&
             (!inv.has_qsa_indexer ||
-             ((inv.qsa_key.encoding != WeightEncoding::NativeQuantised || inv.qsa_key.quantised.codebook_id == 19) &&
-              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised ||
-               inv.qsa_query.quantised.codebook_id == 19)));
+             (inv.qsa_key.encoding != WeightEncoding::NativeQuantised &&
+              (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised)));
         const int hcd = inv.hc.hc_down.quantised.codebook_id;
         const int hcu = inv.hc.hc_up.quantised.codebook_id;
         const int q = inv.wq.quantised.codebook_id;

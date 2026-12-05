@@ -202,28 +202,24 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         // Step 0: Exact prepareReplay + snapshotPrior on CTA 0 (runs even for live == 0!)
         //         Skipped for Dense FA (MTP predictor) when has_qsa_indexer == false.
         // =====================================================================
-        int prefix = 0;
-        int ring_head = 0;
-        int cap = 1;
-        if (inv.has_qsa_indexer)
+        if (inv.has_qsa_indexer && blockIdx.x == 0u)
         {
-            prefix = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
-            ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
-            cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-            if (blockIdx.x == 0u)
+            const int prefix0 = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
+            const int ring_head0 = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+            const int cap0 = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
             {
                 const int first_pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
-                if (ring_head < 0 || ring_head >= cap || prefix < 0 || prefix > cap ||
+                if (ring_head0 < 0 || ring_head0 >= cap0 || prefix0 < 0 || prefix0 > cap0 ||
                     live < 0 || live > inv.row_capacity ||
-                    static_cast<long long>(prefix) + live > cap ||
-                    first_pos < prefix ||
+                    static_cast<long long>(prefix0) + live > cap0 ||
+                    first_pos < prefix0 ||
                     static_cast<long long>(first_pos) + live > 0x7fffffffLL)
                 {
                     __builtin_trap();
                 }
-                const int origin = (ring_head >= prefix) ? (ring_head - prefix) : (ring_head - prefix + cap);
+                const int origin = (ring_head0 >= prefix0) ? (ring_head0 - prefix0) : (ring_head0 - prefix0 + cap0);
                 if (tid == 0)
-                    *inv.replay_out = {prefix, live, first_pos - prefix};
+                    *inv.replay_out = {prefix0, live, first_pos - prefix0};
                 if (tid < inv.row_capacity)
                 {
                     if (tid >= live)
@@ -234,12 +230,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     {
                         if (inv.position_ids_device && inv.position_ids_device[tid] != first_pos + tid)
                             __builtin_trap();
-                        inv.row_params_out[tid] = {prefix + tid + 1, cap, first_pos + tid, 0, origin, cap};
+                        inv.row_params_out[tid] = {prefix0 + tid + 1, cap0, first_pos + tid, 0, origin, cap0};
                     }
                 }
                 if (inv.has_snapshot_prior)
                 {
-                    const int prior_rows = live ? (prefix % 4) : 0;
+                    const int prior_rows = live ? (prefix0 % 4) : 0;
                     if (tid < 128)
                     {
                         for (int r = 0; r < prior_rows; ++r)
@@ -247,7 +243,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     }
                     if (tid == 0)
                     {
-                        inv.transaction_prior->replay = {prefix, live, first_pos - prefix};
+                        inv.transaction_prior->replay = {prefix0, live, first_pos - prefix0};
                         inv.transaction_prior->row_capacity = inv.row_capacity;
                         *inv.prior_traffic = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
                         addWorkCounterChecked(
@@ -282,29 +278,30 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             inv.hc, hc_sc, live, decoder, shared.fold, barrier_phase);
 
         // =====================================================================
-        // Phase 4: Packed Single-Wave Wq + Wk + Wv + qsa_key + qsa_query (152 tiles!)
-        //          1.00x HBM2 weight read, LDS-staged Q8, HoistedSuperblock, zero idle CUs!
+        // Phase 4: True 1-Wave 32-Col Wq/Wk/Wv (112 tiles) + 10-Col 8-Row BF16 qsa_key/query (65 tiles)
+        //          Total = 177 <= 180 tiles (ONE single wave on 60 CUs, true 1.00x HBM2!)
         // =====================================================================
         const int H = inv.hc.hidden;
         const int q_stride = inv.local_q_heads * 256;
         const int kv_stride = inv.local_kv_heads * 256;
+        bool p4_wrote = true;
 
         if constexpr (HcCB >= 0 && QkvCB >= 0)
         {
-            const int t_q = (inv.wq.n + 15) >> 4;
-            const int t_k = (kv_stride + 15) >> 4;
-            const int t_v = (kv_stride + 15) >> 4;
+            const int t_q = (inv.wq.n + 31) >> 5;
+            const int t_k = (kv_stride + 31) >> 5;
+            const int t_v = (kv_stride + 31) >> 5;
             const int t_qkv = t_q + t_k + t_v;
             const bool run_key = inv.has_qsa_indexer;
             const bool run_query =
                 inv.has_qsa_indexer && inv.has_query_proj &&
                 (!inv.query_ranking_only_guard ||
-                 (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
-            const bool key_is_q = run_key && (inv.qsa_key.encoding == WeightEncoding::NativeQuantised);
-            const bool qry_is_q = run_query && (inv.qsa_query.encoding == WeightEncoding::NativeQuantised);
-            const int t_key_f = (run_key && !key_is_q) ? ((128 + 4) / 5) : 0;   // 5 cols/task -> 26 tasks
-            const int t_qry_f = (run_query && !qry_is_q) ? ((512 + 4) / 5) : 0; // 5 cols/task -> 103 tasks (224+129=353<=360: 2 waves!)
+                 (__builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) + live >
+                  qwen4exp::QwenSparseFirstRankingLogicalRow));
+            const int t_key_f = run_key ? ((128 + 9) / 10) : 0;   // 10 cols/task -> 13 tasks
+            const int t_qry_f = run_query ? ((512 + 9) / 10) : 0; // 10 cols/task -> 52 tasks (112+65=177<=180: 1 wave!)
             const int t_total = t_qkv + t_key_f + t_qry_f;
+            p4_wrote = (static_cast<int>(blockIdx.x) < t_total);
 
             for (int tile = static_cast<int>(blockIdx.x); tile < t_total; tile += static_cast<int>(grid_size))
             {
@@ -312,46 +309,36 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 {
                     const bool is_q = (tile < t_q);
                     const bool is_k = (!is_q && tile < t_q + t_k);
-                    const auto &op = is_q ? inv.wq : (is_k ? inv.wk : inv.wv);
                     const int n_cols = is_q ? inv.wq.n : kv_stride;
-                    const int col_base = (is_q ? tile : (is_k ? (tile - t_q) : (tile - t_q - t_k))) << 4;
+                    const fast_cb::UniformMatrixPlanes up = is_q
+                        ? fast_cb::hoistUniformPlanes(inv.wq.quantised, static_cast<std::uint32_t>(n_cols))
+                        : (is_k ? fast_cb::hoistUniformPlanes(inv.wk.quantised, static_cast<std::uint32_t>(n_cols))
+                                : fast_cb::hoistUniformPlanes(inv.wv.quantised, static_cast<std::uint32_t>(n_cols)));
+                    const int q_kparts = is_q ? inv.wq.k_partitions
+                                              : (is_k ? inv.wk.k_partitions : inv.wv.k_partitions);
+                    const int col_base = (is_q ? tile : (is_k ? (tile - t_q) : (tile - t_q - t_k))) << 5;
                     const QSAQkvStore st{
                         is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
                         inv.fa_gate_out,
                         is_q ? q_stride : kv_stride,
                         is_q};
-                    orderedQuantisedProj1xWeight16Tile<QkvCB, false, 512>(
-                        op.quantised, op.k_partitions, live, col_base, n_cols, H,
+                    orderedQuantisedProj1xWeight32TilePlanes<QkvCB, false, 512, false>(
+                        up, q_kparts, live, col_base, n_cols, H,
                         hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold, st);
                 }
                 else
                 {
                     const bool is_key = (tile < t_qkv + t_key_f);
-                    const auto &op = is_key ? inv.qsa_key : inv.qsa_query;
+                    const void *w_ptr = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
+                    const WeightEncoding enc = is_key ? inv.qsa_key.encoding : inv.qsa_query.encoding;
+                    const bool fp16_rne = is_key ? inv.qsa_key.fp16_rne_activation : inv.qsa_query.fp16_rne_activation;
                     float *dst = is_key ? inv.raw_key_out : inv.query_out;
                     const int n_cols = is_key ? 128 : 512;
                     const int local_t = is_key ? (tile - t_qkv) : (tile - t_qkv - t_key_f);
-                    const int c0 = local_t * 5;
-                    const int c1 = (c0 + 5 < n_cols) ? (c0 + 5) : n_cols;
-                    for (int c = c0; c < c1; ++c)
-                        floatingProj1ColAllRows(op, c, live, inv.hc.mixed_out, dst, shared.fold, tid);
-                }
-            }
-            if (__builtin_expect(key_is_q || qry_is_q, 0))
-            {
-                const int t_kq = key_is_q ? ((128 + 15) >> 4) : 0;
-                const int t_qq = qry_is_q ? ((512 + 15) >> 4) : 0;
-                for (int tile = static_cast<int>(blockIdx.x); tile < t_kq + t_qq; tile += static_cast<int>(grid_size))
-                {
-                    const bool is_key = (tile < t_kq);
-                    const auto &op = is_key ? inv.qsa_key : inv.qsa_query;
-                    float *dst = is_key ? inv.raw_key_out : inv.query_out;
-                    const int n_cols = is_key ? 128 : 512;
-                    const int local_t = is_key ? tile : (tile - t_kq);
-                    orderedQuantisedProj1xWeight16Tile<HcCB, false, 512>(
-                        op.quantised, op.k_partitions, live, local_t << 4, n_cols, H,
-                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-                        DirectRowMajorStore{dst, n_cols});
+                    const int c0 = local_t * 10;
+                    const int c1 = (c0 + 10 < n_cols) ? (c0 + 10) : n_cols;
+                    floatingProjColsAllRows8Raw(
+                        w_ptr, enc, fp16_rne, H, n_cols, c0, c1, live, inv.hc.mixed_out, dst, shared.fold, tid);
                 }
             }
         }
@@ -386,7 +373,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
                 const bool run_query = inv.has_query_proj &&
                                        (!inv.query_ranking_only_guard ||
-                                        (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
+                                        (__builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) + live >
+                                         qwen4exp::QwenSparseFirstRankingLogicalRow));
                 if (run_query)
                 {
                     if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
@@ -403,7 +391,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 }
             }
         }
-        gridBarrier(hc_sc.bar, grid_size, barrier_phase);
+        gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
         // Phase 5: Q/K RMSNorm + 64-dim RoPE + Verifier FP16 KV Append (NO ring advance)
@@ -438,6 +426,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     std::size_t kv_off = 0u;
                     if (write_kv)
                     {
+                        const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+                        const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
                         const int slot = (ring_head + row) % cap;
                         kv_off =
                             static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
@@ -534,11 +524,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     quantizeBlock32Exact(gated, attn_q8, attn_meta, elem, static_cast<std::size_t>(blk));
                 }
             }
+            gridBarrierEx(bar, grid_size, barrier_phase,
+                          static_cast<int>(blockIdx.x) < ((total_blocks + sg_count - 1) / sg_count));
         }
-        gridBarrier(bar, grid_size, barrier_phase);
 
         rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
-        orderedQuantisedProj1xWeight16<WoCB, false, 384>(
+        orderedQuantisedProj32L2Paired<WoCB, false, 384>(
             inv.wo.quantised, inv.wo.k_partitions, live, inv.hidden, inv.feature_dim,
             attn_q8, attn_meta, decoder, lds_fold,
             DirectRowMajorStore{inv.attn_proj_out, inv.hidden});

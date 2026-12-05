@@ -19,37 +19,42 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 {
     using namespace grouped_verifier;
 
-    /** @brief Exact ordered 8-segment quarter dot (32 lanes/vi, state[4]) matching scalar M1 GDN bit-for-bit. */
-    __device__ __forceinline__ float gdnOrderedQuarterDot4(
-        const float (&state)[4],
-        float4 v4,
+    /** @brief Exact ordered 4-segment quarter dot (16 lanes/vi, state[8]) matching scalar M1 GDN bit-for-bit. */
+    __device__ __forceinline__ float gdnOrderedQuarterDot8(
+        const float (&state)[8],
+        float4 v0,
+        float4 v1,
         int segment,
         int quarter) noexcept
     {
         float accumulator = 0.0f;
-#pragma unroll 1
-        for (int owner = 0; owner < 8; ++owner)
+#pragma unroll
+        for (int owner = 0; owner < 4; ++owner)
         {
             if (segment == owner)
             {
-                accumulator = fmaf(state[0], v4.x, accumulator);
-                accumulator = fmaf(state[1], v4.y, accumulator);
-                accumulator = fmaf(state[2], v4.z, accumulator);
-                accumulator = fmaf(state[3], v4.w, accumulator);
+                accumulator = fmaf(state[0], v0.x, accumulator);
+                accumulator = fmaf(state[1], v0.y, accumulator);
+                accumulator = fmaf(state[2], v0.z, accumulator);
+                accumulator = fmaf(state[3], v0.w, accumulator);
+                accumulator = fmaf(state[4], v1.x, accumulator);
+                accumulator = fmaf(state[5], v1.y, accumulator);
+                accumulator = fmaf(state[6], v1.z, accumulator);
+                accumulator = fmaf(state[7], v1.w, accumulator);
             }
-            if (owner < 7)
-                accumulator = __shfl(accumulator, quarter * 8 + owner, 32);
+            if (owner < 3)
+                accumulator = __shfl(accumulator, quarter * 4 + owner, 16);
         }
         return accumulator;
     }
 
-    /** @brief Exact ascending 0..3 quarter fold (32 lanes/vi) matching scalar M1 GDN recurrence. */
-    __device__ __forceinline__ float gdnOrderedQuarterFold32(float quarter_value) noexcept
+    /** @brief Exact ascending 0..3 quarter fold (16 lanes/vi) matching scalar M1 GDN recurrence. */
+    __device__ __forceinline__ float gdnOrderedQuarterFold16(float quarter_value) noexcept
     {
         float total = 0.0f;
 #pragma unroll
         for (int quarter = 0; quarter < 4; ++quarter)
-            total += __shfl(quarter_value, quarter * 8 + 7, 32);
+            total += __shfl(quarter_value, quarter * 4 + 3, 16);
         return total;
     }
 
@@ -189,17 +194,19 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             inv.hc, hc_sc, live, decoder, shared.fold, barrier_phase);
 
         // =====================================================================
-        // Phase 4: Packed Single-Wave GDN Projections (QKV + Z + alpha + beta)
-        //          1.00x HBM2 weight read, LDS-staged Q8, HoistedSuperblock, 144 tiles!
+        // Phase 4: True 1-Wave 32-Col GDN Projections (QKV=80 + Z=48 + a/b=24 = 152 <= 180 tiles!)
+        //          True 1.00x HBM2 weight read, parallel 2D LDS Q8, HoistedSuperblock, 8-row FP16RNE!
         // =====================================================================
         const int H = inv.hc.hidden;
         const int n_qkv = inv.w_qkv.n;
+        bool p4_wrote = true;
         if constexpr (HcCB >= 0 && QkvCB >= 0)
         {
-            const int t_qkv = (n_qkv + 15) >> 4;
-            const int t_z = (n_z + 15) >> 4;
+            const int t_qkv = (n_qkv + 31) >> 5;
+            const int t_z = (n_z + 31) >> 5;
             const int t_q = t_qkv + t_z;
             const int t_total = t_q + 2 * n_v;
+            p4_wrote = (static_cast<int>(blockIdx.x) < t_total);
             for (int tile = static_cast<int>(blockIdx.x); tile < t_total; tile += static_cast<int>(grid_size))
             {
                 if (tile < t_q)
@@ -208,8 +215,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const auto &op = is_qkv ? inv.w_qkv : inv.w_z;
                     float *dst = is_qkv ? inv.qkv_out : inv.z_out;
                     const int n_cols = is_qkv ? n_qkv : n_z;
-                    const int col_base = (is_qkv ? tile : (tile - t_qkv)) << 4;
-                    orderedQuantisedProj1xWeight16Tile<QkvCB, false, 512>(
+                    const int col_base = (is_qkv ? tile : (tile - t_qkv)) << 5;
+                    orderedQuantisedProj1xWeight32Tile<QkvCB, false, 512>(
                         op.quantised, op.k_partitions, live, col_base, n_cols, H,
                         hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
                         DirectRowMajorStore{dst, n_cols});
@@ -220,7 +227,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const auto &op_ab = is_a ? inv.w_a : inv.w_b;
                     float *dst_ab = is_a ? inv.a_out : inv.b_out;
                     const int col_ab = is_a ? (tile - t_q) : (tile - t_q - n_v);
-                    floatingProj1ColAllRows(op_ab, col_ab, live, inv.hc.mixed_out, dst_ab, shared.fold, tid);
+                    floatingProjColsAllRows8(op_ab, col_ab, col_ab + 1, live, inv.hc.mixed_out, dst_ab, shared.fold, tid);
                 }
             }
         }
@@ -258,11 +265,12 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 floatingProjMultiRow(inv.w_b, live, inv.hc.mixed_out, inv.b_out, shared.fold);
             }
         }
-        gridBarrier(hc_sc.bar, grid_size, barrier_phase);
+        gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, p4_wrote);
 
         // =====================================================================
         // Phase 5: Causal ShortConv1d (k=4, 40 CTAs x 1 Wave64) + SiLU + snapshots
         // =====================================================================
+        const int conv_ctas = (n_qkv + 63) >> 6;
         if (tid < 64)
         {
             const int total_ch = n_qkv;
@@ -309,10 +317,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 }
             }
         }
-        gridBarrier(hc_sc.bar, grid_size, barrier_phase);
+        gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, static_cast<int>(blockIdx.x) < conv_ctas);
 
         // =====================================================================
-        // Phase 6a: 128-CTA ValueMajor GDN Recurrence (state[4], zero barriers in row loop!)
+        // Phase 6a: 1-Wave 96-CTA ValueMajor GDN Recurrence (16 vi/CTA x 16 lanes/vi, state[8]!)
+        //           Fits in ONE wave (96 <= 180 CTAs vs 192 = 2 waves) + 3 shuffles/qtr (vs 7)!
         // =====================================================================
         {
             const std::size_t head_stride_floats = inv.compact_transaction.geometry.headStrideFloats();
@@ -327,20 +336,20 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool full_snapshots = isFullSnapshotRetention(ret_prog, live, tx_rows_cap);
             const bool retain_rec = !full_snapshots;
             const int key_span = n_k * 128;
-            const int total_chunks = n_v * 16; // 16 chunks/head x 8 vi/chunk x 32 lanes/vi = 256 threads
-            const int group_lane = tid & 31;
-            const int local_vi = tid >> 5;
-            const int key_begin = group_lane * 4;
-            const int segment = group_lane & 7;
-            const int quarter = group_lane >> 3;
+            const int total_chunks = n_v * 8; // 8 chunks/head x 16 vi/chunk x 16 lanes/vi = 256 threads (96 CTAs!)
+            const int group_lane = tid & 15;
+            const int local_vi = tid >> 4;
+            const int key_begin = group_lane * 8;
+            const int segment = group_lane & 3;
+            const int quarter = group_lane >> 2;
 
             for (int chunk_idx = static_cast<int>(blockIdx.x);
                  chunk_idx < total_chunks;
                  chunk_idx += static_cast<int>(grid_size))
             {
-                const int h = chunk_idx >> 4;
-                const int chunk = chunk_idx & 15;
-                const int vi = chunk * 8 + local_vi;
+                const int h = chunk_idx >> 3;
+                const int chunk = chunk_idx & 7;
+                const int vi = chunk * 16 + local_vi;
                 int src_h = h + inv.global_v_offset;
                 src_h %= n_k;
                 if (src_h < 0) src_h += n_k;
@@ -352,15 +361,22 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                         (static_cast<std::size_t>(h) * 128u + static_cast<std::size_t>(vi)) * 128u +
                                         static_cast<std::size_t>(key_begin);
 
-                float state[4];
+                float state[8];
                 {
                     const uint4 s0u = fast_cb::loadG4<false>(init_ptr);
+                    const uint4 s1u = fast_cb::loadG4<false>(init_ptr + 4);
                     const float4 s0 = make_float4(
                         __uint_as_float(s0u.x), __uint_as_float(s0u.y),
                         __uint_as_float(s0u.z), __uint_as_float(s0u.w));
+                    const float4 s1 = make_float4(
+                        __uint_as_float(s1u.x), __uint_as_float(s1u.y),
+                        __uint_as_float(s1u.z), __uint_as_float(s1u.w));
                     state[0] = s0.x; state[1] = s0.y; state[2] = s0.z; state[3] = s0.w;
+                    state[4] = s1.x; state[5] = s1.y; state[6] = s1.z; state[7] = s1.w;
                     // Publish immutable cp0 (initial state before row 0) directly from registers.
-                    *reinterpret_cast<float4 *>(compact_head + cp_offset_floats + mat_off) = s0;
+                    auto *cp0_4 = reinterpret_cast<float4 *>(compact_head + cp_offset_floats + mat_off);
+                    cp0_4[0] = s0;
+                    cp0_4[1] = s1;
                 }
 
                 for (int r_base = 0; r_base < live; r_base += 8)
@@ -486,8 +502,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const int row = r_base + r;
                         const float decay = shared.rec.decay[r];
                         const float beta = shared.rec.beta[r];
-                        const float4 k4 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[r] + key_begin);
-                        const float4 q4 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[r] + key_begin);
+                        const float4 k4_0 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[r] + key_begin);
+                        const float4 k4_1 = *reinterpret_cast<const float4 *>(shared.rec.k_rows[r] + key_begin + 4);
+                        const float4 q4_0 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[r] + key_begin);
+                        const float4 q4_1 = *reinterpret_cast<const float4 *>(shared.rec.q_rows[r] + key_begin + 4);
                         const float v_val = __uint_as_float(fast_cb::loadG32<false>(
                             inv.gdn_recurrence_in + static_cast<std::size_t>(row) * static_cast<std::size_t>(n_qkv) + v_base_off));
 
@@ -498,9 +516,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             state[1] = state[1] * decay;
                             state[2] = state[2] * decay;
                             state[3] = state[3] * decay;
+                            state[4] = state[4] * decay;
+                            state[5] = state[5] * decay;
+                            state[6] = state[6] * decay;
+                            state[7] = state[7] * decay;
                         }
-                        const float kv_dot = gdnOrderedQuarterFold32(
-                            gdnOrderedQuarterDot4(state, k4, segment, quarter));
+                        const float kv_dot = gdnOrderedQuarterFold16(
+                            gdnOrderedQuarterDot8(state, k4_0, k4_1, segment, quarter));
                         const float delta = (v_val - kv_dot) * beta;
                         if (retain_rec && group_lane == 0)
                         {
@@ -512,13 +534,17 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         // Delta-first FMA update matching rocm_dense_compact_apply bit-for-bit
                         {
 #pragma clang fp contract(off)
-                            state[0] = fmaf(delta, k4.x, state[0]);
-                            state[1] = fmaf(delta, k4.y, state[1]);
-                            state[2] = fmaf(delta, k4.z, state[2]);
-                            state[3] = fmaf(delta, k4.w, state[3]);
+                            state[0] = fmaf(delta, k4_0.x, state[0]);
+                            state[1] = fmaf(delta, k4_0.y, state[1]);
+                            state[2] = fmaf(delta, k4_0.z, state[2]);
+                            state[3] = fmaf(delta, k4_0.w, state[3]);
+                            state[4] = fmaf(delta, k4_1.x, state[4]);
+                            state[5] = fmaf(delta, k4_1.y, state[5]);
+                            state[6] = fmaf(delta, k4_1.z, state[6]);
+                            state[7] = fmaf(delta, k4_1.w, state[7]);
                         }
-                        const float out_val = gdnOrderedQuarterFold32(
-                            gdnOrderedQuarterDot4(state, q4, segment, quarter));
+                        const float out_val = gdnOrderedQuarterFold16(
+                            gdnOrderedQuarterDot8(state, q4_0, q4_1, segment, quarter));
                         if (group_lane == 0)
                         {
                             inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(n_z) + out_base_off] = out_val;
@@ -533,8 +559,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             const std::size_t cp_slot = full_snapshots
                                 ? static_cast<std::size_t>(completed)
                                 : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                            float *cp_ptr = compact_head + cp_offset_floats + cp_slot * cp_stride_floats + mat_off;
-                            *reinterpret_cast<float4 *>(cp_ptr) = make_float4(state[0], state[1], state[2], state[3]);
+                            auto *cp_ptr4 = reinterpret_cast<float4 *>(
+                                compact_head + cp_offset_floats + cp_slot * cp_stride_floats + mat_off);
+                            cp_ptr4[0] = make_float4(state[0], state[1], state[2], state[3]);
+                            cp_ptr4[1] = make_float4(state[4], state[5], state[6], state[7]);
                         }
                     }
                     if (r_base + 8 < live)
@@ -559,11 +587,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 if (chunk_idx + static_cast<int>(grid_size) < total_chunks)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
+            gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, static_cast<int>(blockIdx.x) < total_chunks);
         }
-        gridBarrier(hc_sc.bar, grid_size, barrier_phase);
 
         // =====================================================================
-        // Phase 6b: 2-Head/CTA Exact 0-ULP GatedRMSNorm + 4B-Packed SingleQ8 (32 CTAs, 256 active threads!)
+        // Phase 6b: 2-Head/CTA Exact 0-ULP GatedRMSNorm + 4B-Packed SingleQ8 (48 CTAs, 256 active threads!)
         // =====================================================================
         const std::size_t m_cap = static_cast<std::size_t>(inv.row_capacity);
         auto *raw_scratch = static_cast<std::uint8_t *>(inv.scratch);
@@ -638,13 +666,13 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 if (pair + static_cast<int>(grid_size) < total_pairs)
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
+            gridBarrierEx(hc_sc.bar, grid_size, barrier_phase, static_cast<int>(blockIdx.x) < total_pairs);
         }
-        gridBarrier(hc_sc.bar, grid_size, barrier_phase);
 
         // =====================================================================
-        // Phase 7: 1.00x-Weight-Read Exact Serial-M1 ssm_out [H, N_z] -> attn_proj_out [live, H]
+        // Phase 7: L2-Paired 160-CTA 32-Col 1-Shot-LDS ssm_out [H, N_z] -> attn_proj_out [live, H]
         // =====================================================================
-        orderedQuantisedProj1xWeight16<OutCB, false, 512>(
+        orderedQuantisedProj32L2Paired<OutCB, false, 512>(
             inv.w_out.quantised, inv.w_out.k_partitions, live, H, n_z,
             gdn_out_q8, gdn_out_meta, decoder, shared.fold,
             DirectRowMajorStore{inv.attn_proj_out, H});
