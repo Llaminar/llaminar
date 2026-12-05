@@ -787,6 +787,223 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
     }
 }
 
+/**
+ * @brief Single-launch decode-equivalent body folding serial-M1 K partitions in-kernel.
+ *
+ * Used when M exceeds the fixed small-M partial-scratch capacity (for example,
+ * shifted MTP prefill projections with M=512..2048 or deeper verifier sweeps).
+ * Preserves the exact ascending-KB serial-M1 FP32 accumulation order with zero
+ * intermediate global partial buffers and a single GPU graph compute node.
+ */
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool WithBias, bool Fold>
+__device__ __forceinline__ void gemv_native_quantised_small_m_fused_kb_body(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMProjection projection,
+    unsigned K,
+    unsigned kblocks,
+    unsigned active_m,
+    unsigned row_base,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+    static_assert(NATIVE_QUANTISEDGroupedMoESupported<FMT>::value,
+                  "fused-KB small-M native-quantised requires a supported format");
+    const unsigned N = projection.n;
+    const unsigned n_base = projection.column_base;
+    __builtin_assume(N > 0);
+    __builtin_assume(K > 0);
+    __builtin_assume(kblocks > 0);
+    const unsigned blocks_per_row = K / 32;
+    const unsigned b_per = (blocks_per_row + kblocks - 1) / kblocks;
+
+    float resolved_bias = 0.0f;
+    if constexpr (WithBias)
+    {
+        if (projection.bias)
+            resolved_bias = projection.bias[min(n_base, N - 1)];
+    }
+
+    const unsigned n = min(n_base, N - 1);
+    const uint8_t* payload_base = projection.payload;
+    const auto meta = projection.meta;
+
+    float total[ROWS_PER_TILE];
+    #pragma unroll
+    for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+        total[tile_row] = 0.0f;
+
+    #pragma unroll 1
+    for (unsigned kb = 0; kb < kblocks; ++kb)
+    {
+        const unsigned b_start = kb * b_per;
+        const unsigned b_end = min(b_start + b_per, blocks_per_row);
+        float part[ROWS_PER_TILE];
+        #pragma unroll
+        for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+            part[tile_row] = 0.0f;
+
+        for (unsigned b = b_start; b < b_end; ++b)
+        {
+            int32_t packed_groups[8];
+            const auto address = ::llaminar2::rocm_native_metadata::blockAddress(meta, b, n, N);
+            const uint8_t* payload = payload_base + address.linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+            moe_decode_native_quantised_groups<FMT>(payload, packed_groups);
+            const auto words = native_quantised_block_words<FMT>(meta, address);
+
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+            {
+                const unsigned row = row_base + tile_row;
+                if (row >= active_m)
+                    continue;
+                native_quantised_small_m_accumulate_row<FMT>(
+                    part[tile_row], d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise,
+                    row, K, blocks_per_row, b, packed_groups, payload, words);
+            }
+        }
+
+        if (kblocks == 1)
+        {
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+                total[tile_row] = part[tile_row];
+        }
+        else
+        {
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+                total[tile_row] = rocm_native_quantised_accumulate_rn(total[tile_row], part[tile_row]);
+        }
+    }
+
+    if (n_base < N)
+    {
+        float* out_base = projection.output;
+        #pragma unroll
+        for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+        {
+            const unsigned row = row_base + tile_row;
+            if (row >= active_m)
+                continue;
+            const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+            float value = total[tile_row];
+            if constexpr (WithBias)
+                value = value + resolved_bias;
+            if constexpr (Fold)
+                value = destination_fold.applyUpdate(value, out_base, out_idx, static_cast<int>(n_base));
+            out_base[out_idx] = value;
+        }
+    }
+}
+
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool HasWork, bool Fold>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N, int K, int kblocks,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const NativeQuantisedSmallMProjection projection{
+        static_cast<unsigned>(N),
+        blockIdx.x * TILE_N + threadIdx.x,
+        d_payload,
+        d_meta,
+        nullptr,
+        d_C_fp32,
+        nullptr};
+    while (rowWork.next(row_first, active_m))
+    {
+        gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, FMT, false, Fold>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection,
+            static_cast<unsigned>(K), static_cast<unsigned>(kblocks),
+            static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), destination_fold);
+    }
+}
+
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool HasWork>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_batched_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMBatchedArgs args,
+    int K,
+    int kblocks)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(args.work, args.rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const int proj = native_quantised_batched_projection_for_tile(args, blockIdx.x);
+    const auto projection = native_quantised_resolve_small_m_projection<TILE_N, 1, NativeQuantisedVerifierPublication::DirectOutput>(
+        args, proj, args.rows.physicalRows());
+    while (rowWork.next(row_first, active_m))
+    {
+        gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, FMT, true, false>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection,
+            static_cast<unsigned>(K), static_cast<unsigned>(kblocks),
+            static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), {});
+    }
+}
+
+template <int TILE_N, int ROWS_PER_TILE, bool HasWork>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_batched_mixed_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMBatchedArgs args,
+    int K,
+    int kblocks)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(args.work, args.rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const int proj = native_quantised_batched_projection_for_tile(args, blockIdx.x);
+    const auto projection = native_quantised_resolve_small_m_projection<TILE_N, 1, NativeQuantisedVerifierPublication::DirectOutput>(
+        args, proj, args.rows.physicalRows());
+    const auto codebook = static_cast<NativeQuantisedFormat>(
+        __builtin_amdgcn_readfirstlane(static_cast<int>(args.codebook[proj])));
+    while (rowWork.next(row_first, active_m))
+    {
+        switch (codebook)
+        {
+#define LLAMINAR_FUSED_KB_MIXED_CASE(ID) \
+        case ID: \
+            gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, ID, true, false>( \
+                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, \
+                static_cast<unsigned>(K), static_cast<unsigned>(kblocks), \
+                static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), {}); \
+            break
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q4_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ4_NL);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ4_XS_SOURCE);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_MXFP4);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q4_1);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q5_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q5_1);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q6_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q3_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q2_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ3_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ3_XXS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_XS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_XXS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ1_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ1_M);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q8_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q2_0);
+#undef LLAMINAR_FUSED_KB_MIXED_CASE
+        default:
+            break;
+        }
+    }
+}
+
 // ============================================================================
 // C API: Launch wrappers
 // ============================================================================
@@ -1002,6 +1219,46 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         false,
         1,
         static_cast<int>(arithmetic_policy_codebook_id));
+
+    /*
+     * When M exceeds the fixed small-M partial-scratch capacity (e.g. shifted
+     * MTP prefill projections with M=512..2048 or deeper verifier capacities),
+     * fold all serial-M1 K partitions in-kernel in a single launch instead of
+     * emitting dozens of tiled producer/reducer pairs.
+     */
+    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity &&
+        !wmma && !publication && !hc_down_long_k)
+    {
+        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+            rows, FUSED_ROWS, grid_n, target_total_waves);
+        const auto row_work = llaminar2::projectionWorkForLaunch(M, row_range);
+        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+            const auto submit = [&]<bool Fold>() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_fused_kb_kernel_t<
+                        TN, FUSED_ROWS, FMT, HasWork, Fold>),
+                    dim3(grid_n, 1, fused_row_groups), dim3(THREADS, 1, 1), 0,
+                    static_cast<hipStream_t>(stream),
+                    d_A_int8, d_payload, d_meta, d_C_fp32,
+                    d_scale_A_blockwise, d_sum_A_blockwise,
+                    N, K, kb, rows, row_work, destination_fold);
+            };
+            if (destination_fold.isIdentity())
+                submit.template operator()<false>();
+            else
+                submit.template operator()<true>();
+        });
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_fp32] fused-KB launch failed: %s (M=%d N=%d K=%d kb=%d codebook=%u)\n",
+                    hipGetErrorString(err), M, N, K, kb, static_cast<unsigned>(FMT));
+            return false;
+        }
+        return true;
+    }
 
     /*
      * Partials are a reusable fixed-row tile, not a semantic M limit. Wider
@@ -1325,6 +1582,31 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
         target_waves_per_cu,
         true,
         num_projections);
+
+    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity && !wmma)
+    {
+        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+            args.rows, FUSED_ROWS, args.total_grid_n, target_total_waves);
+        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_fused_kb_kernel_t<
+                    TN, FUSED_ROWS, FMT, HasWork>),
+                dim3(args.total_grid_n, 1, fused_row_groups),
+                dim3(THREADS, 1, 1), 0,
+                static_cast<hipStream_t>(stream),
+                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
+        });
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_batched_fp32] fused-KB launch failed: %s (M=%d K=%d kb=%d projections=%d codebook=%u)\n",
+                    hipGetErrorString(err), M, K, kb, num_projections, static_cast<unsigned>(FMT));
+            return false;
+        }
+        return true;
+    }
 
     const int workspace_tile_rows = min(
         M,
@@ -1689,6 +1971,31 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
         target_waves_per_cu,
         true,
         num_projections);
+
+    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity && !wmma)
+    {
+        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+            args.rows, FUSED_ROWS, args.total_grid_n, target_total_waves);
+        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_mixed_fused_kb_kernel_t<
+                    TN, FUSED_ROWS, HasWork>),
+                dim3(args.total_grid_n, 1, fused_row_groups),
+                dim3(THREADS, 1, 1), 0,
+                static_cast<hipStream_t>(stream),
+                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
+        });
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] fused-KB launch failed: %s (M=%d K=%d kb=%d projections=%d)\n",
+                    hipGetErrorString(err), M, K, kb, num_projections);
+            return false;
+        }
+        return true;
+    }
 
     const int workspace_tile_rows = min(
         M,
