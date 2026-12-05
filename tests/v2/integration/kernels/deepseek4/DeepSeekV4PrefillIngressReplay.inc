@@ -201,8 +201,11 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         // The fixed-format operators are the arithmetic oracle, not the legacy
         // shape-selected cuBLAS FP32 path. Every positive frame borrows a true
         // recorded row prefix at its original positions; empty is no work.
+        // Cover native floating row-tile tails (1, 2, 3, 7) and a full eight-row tile,
+        // following a deliberately poisoned/reused large activation bank.
         for (const auto [rows, seed, start] : {std::tuple{19, 349, 3}, {7, 351, 2052}, {0, 0, 0},
-                                               {1, 352, 2176}, {19, 349, 3}, {0, 0, 0}, {8, 353, 4092}})
+                                               {1, 352, 2176}, {19, 349, 3}, {2, 355, 4103},
+                                               {0, 0, 0}, {8, 353, 4092}})
         {
             SCOPED_TRACE(rows);
             const auto record = randomVector(trunk.count, seed, 0.23f);

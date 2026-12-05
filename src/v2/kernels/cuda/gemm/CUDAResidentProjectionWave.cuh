@@ -26,6 +26,12 @@ namespace llaminar2::cuda::resident_projection
 
     constexpr unsigned kResidentProjectionThreads = bk::ResidentBK64Geometry::threads;
     constexpr unsigned kResidentProjectionWarps = kResidentProjectionThreads / 32u;
+    /** @brief Live FP32 input rows that share each staged K tile of a native floating projection. */
+    constexpr unsigned kResidentFloatingRows = 8u;
+    /** @brief Output columns of one floating tile: every warp of the CTA owns exactly one. */
+    constexpr unsigned kResidentFloatingColumns = kResidentProjectionWarps;
+    /** @brief Original K-chain partitions carried by one lane (original threads L, L+32, ..., L+224). */
+    constexpr unsigned kResidentFloatingLaneParts = kResidentProjectionThreads / 32u;
     static_assert(kResidentProjectionThreads == fp::kOriginalBlockThreads);
 
     /** @brief Borrowed arena bank for the active wave; lifetime is bounded by the surrounding grid joins. */
@@ -35,8 +41,10 @@ namespace llaminar2::cuda::resident_projection
     union ResidentProjectionScratch
     {
         bk::ResidentBK64Scratch packed;
-        float floating[kResidentProjectionThreads];
+        float floating[kResidentFloatingRows][kResidentProjectionThreads];
     };
+    // The floating tile borrows the packed tile's bytes; no resident program grows its CTA scratch.
+    static_assert(sizeof(ResidentProjectionScratch) == sizeof(bk::ResidentBK64Scratch));
 
     /** @brief Four legal representations of an original prepared output. */
     enum class ResidentProjectionEncoding : std::uint8_t { Packed, F32, F16, BF16 };
@@ -81,7 +89,8 @@ namespace llaminar2::cuda::resident_projection
         if (p.kind == ResidentProjectionEncoding::Packed)
             return bk::residentBK64Tiles(rows, bk::ResidentBK64Geometry::rows) *
                 bk::residentBK64Tiles(p.columns, bk::ResidentBK64Geometry::columns);
-        return rows * p.columns;
+        return bk::residentBK64Tiles(rows, kResidentFloatingRows) *
+            bk::residentBK64Tiles(p.columns, kResidentFloatingColumns);
     }
 
     /** @return Live task count whose wider role limits a useful resident launch. */
@@ -94,16 +103,78 @@ namespace llaminar2::cuda::resident_projection
         return work > packCTAs ? work : packCTAs;
     }
 
-    /** @brief One native floating projection column, with the original input expression and reduction tree. */
+    /**
+     * @brief Publish one tile of up to eight live rows by eight columns of a native floating projection.
+     * @tparam Format Native persistent weight encoding; the FP32 expansion is exact.
+     * @tparam Input Callable returning the original FP32 activation at (row, k).
+     * @param p Original prepared weight and FP32 destination.
+     * @param input Original input expression, evaluated once per live (row, k) of the tile.
+     * @param reduction Positive original K.
+     * @param firstRow First live row of the tile. @param liveRows Live rows in [1, 8].
+     * @param firstColumn First output column of the tile; columns at or beyond N are not owned.
+     * @param tile CTA-exclusive staging for the current 256-wide K step of the live rows.
+     * @details Arithmetic is that of fp::originalBlockDot for every cell. Lane L of a
+     * warp carries the eight K chains of original threads L, L+32, ..., L+224, each
+     * visiting K with stride 256 in ascending order with one fused multiply-add per
+     * term. Its register reduction reproduces original strides 128, 64 and 32, and the
+     * warp shuffle reproduces strides 16 to 1. Staging changes which thread fetches an
+     * activation, never which chain consumes it: each activation is fetched once per
+     * tile instead of once per column, and each weight once per tile instead of once
+     * per row. A K tail skips the absent term rather than adding a padded zero.
+     *
+     * All 256 threads enter and meet both barriers of every K step, including warps
+     * beyond the last column. Inactive rows are neither read nor published; their
+     * staged zero and unused chains never reach an output. No barrier follows the
+     * publication: the last K step already joined every reader of the tile.
+     */
     template<fp::NativeWeight Format, class Input>
-    __device__ __forceinline__ void publishResidentFloatingColumn(const ResidentProjection &p, Input input,
-        unsigned reduction, unsigned column, unsigned r, float (&scratch)[kResidentProjectionThreads])
+    __device__ __forceinline__ void publishResidentFloatingTile(const ResidentProjection &p, Input input,
+        unsigned reduction, unsigned firstRow, unsigned liveRows, unsigned firstColumn,
+        float (&tile)[kResidentFloatingRows][kResidentProjectionThreads])
     {
+        const unsigned thread = threadIdx.x, lane = thread & 31u;
+        const unsigned column = firstColumn + thread / 32u;
+        const bool owns = column < p.columns;
         const auto weight = static_cast<std::size_t>(column) * reduction;
-        const float value = fp::originalBlockDot(static_cast<int>(reduction),
-            [&](int k) { return input(r, k); }, [&](int k) { return fp::readWeight<Format>(p.floating, weight + k); }, scratch);
-        if (!threadIdx.x) p.output[static_cast<std::size_t>(r) * p.columns + column] = value;
-        __syncthreads();
+        float chains[kResidentFloatingRows][kResidentFloatingLaneParts] = {};
+        for (unsigned start = 0u; start < reduction; start += kResidentProjectionThreads)
+        {
+            const unsigned k = start + thread;
+#pragma unroll
+            for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+                tile[r][thread] = r < liveRows && k < reduction ? input(firstRow + r, k) : 0.0f;
+            __syncthreads();
+            if (owns)
+            {
+#pragma unroll
+                for (unsigned part = 0u; part < kResidentFloatingLaneParts; ++part)
+                {
+                    const unsigned staged = lane + part * 32u;
+                    if (start + staged < reduction)
+                    {
+                        const float w = fp::readWeight<Format>(p.floating, weight + start + staged);
+#pragma unroll
+                        for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+                            chains[r][part] += tile[r][staged] * w;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (!owns) return;
+#pragma unroll
+        for (unsigned r = 0u; r < kResidentFloatingRows; ++r)
+        {
+            if (r >= liveRows) break;
+            // Original pairings: (L, L+128), (L+64, L+192), (L+32, L+160), (L+96, L+224).
+            const float low = (chains[r][0] + chains[r][4]) + (chains[r][2] + chains[r][6]);
+            const float high = (chains[r][1] + chains[r][5]) + (chains[r][3] + chains[r][7]);
+            float result = low + high;
+#pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1)
+                result += __shfl_down_sync(0xffffffffu, result, stride);
+            if (!lane) p.output[static_cast<std::size_t>(firstRow + r) * p.columns + column] = result;
+        }
     }
 
     /** @brief Publish original dense projections with an already joined K32 bank when packed. */
@@ -129,12 +200,16 @@ namespace llaminar2::cuda::resident_projection
                 }
                 else
                 {
-                    const auto row = tile / p.columns, col = tile % p.columns;
+                    const auto cols = bk::residentBK64Tiles(p.columns, kResidentFloatingColumns);
+                    const unsigned firstRow = tile / cols * kResidentFloatingRows;
+                    const unsigned firstColumn = tile % cols * kResidentFloatingColumns;
+                    const unsigned remaining = rows - firstRow;
+                    const unsigned liveRows = remaining < kResidentFloatingRows ? remaining : kResidentFloatingRows;
                     switch (p.kind)
                     {
-                    case ResidentProjectionEncoding::F32: publishResidentFloatingColumn<fp::NativeWeight::FP32>(p, input, wave.reduction, col, row, scratch.floating); break;
-                    case ResidentProjectionEncoding::F16: publishResidentFloatingColumn<fp::NativeWeight::FP16>(p, input, wave.reduction, col, row, scratch.floating); break;
-                    case ResidentProjectionEncoding::BF16: publishResidentFloatingColumn<fp::NativeWeight::BF16>(p, input, wave.reduction, col, row, scratch.floating); break;
+                    case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
+                    case ResidentProjectionEncoding::F16: publishResidentFloatingTile<fp::NativeWeight::FP16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
+                    case ResidentProjectionEncoding::BF16: publishResidentFloatingTile<fp::NativeWeight::BF16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     default: __trap();
                     }
                 }

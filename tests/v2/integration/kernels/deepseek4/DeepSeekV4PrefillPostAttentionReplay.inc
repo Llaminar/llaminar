@@ -55,6 +55,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     const std::vector<float> guardedTape(hcTape.count, guard);
     DeviceBuffer<float> lowWeight(groups * rank * groupWidth), outWeight(width * groups * rank),
         mixWeight(mixWidth * hc * width);
+    DeviceBuffer<std::uint16_t> outWeightBF16(outWeight.count), mixWeightBF16(mixWeight.count);
     constexpr unsigned q8BlockBytes = 34, q8ValuesPerBlock = 32;
     DeviceBuffer<std::uint8_t> lowWeightQ8(groups * rank * (groupWidth / q8ValuesPerBlock) * q8BlockBytes);
     DeviceBuffer<float> low(capacity * groups * rank), wo(capacity * width), mixes(capacity * mixWidth),
@@ -101,8 +102,17 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             packed[2 + v] = static_cast<std::uint8_t>(131u * block + 13u * v + 217u);
     }
     upload(lowWeightQ8, recordedQ8);
-    upload(outWeight, randomVector(outWeight.count, 3252u, 0.07f));
-    upload(mixWeight, randomVector(mixWeight.count, 9417u, 0.04f));
+    const auto uploadBoth = [&](DeviceBuffer<float> &fp32, DeviceBuffer<std::uint16_t> &bf16,
+                                unsigned seed, float scale) {
+        const auto values = randomVector(fp32.count, seed, scale);
+        std::vector<std::uint16_t> words;
+        words.reserve(values.size());
+        for (const float v : values) words.push_back(static_cast<std::uint16_t>(qat::bitsOf(v) >> 16));
+        upload(fp32, values);
+        upload(bf16, words);
+    };
+    uploadBoth(outWeight, outWeightBF16, 3252u, 0.07f);
+    uploadBoth(mixWeight, mixWeightBF16, 9417u, 0.04f);
     upload(gain, std::vector<float>(width, 0.9375f));
     upload(mixScale, std::vector<float>{0.25f, 0.5f, 0.375f});
     upload(mixBase, randomVector(mixBase.count, 4146u, 0.18f));
@@ -263,12 +273,17 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             attention.data, low.data};
         expectedDemand.assign(demandBanks.count, {});
         upload(demandBanks, expectedDemand);
+        // The BF16 case also uses physical BF16 weights in the resident output
+        // and FFN HC projection waves. Retain the standalone fixed-M oracle.
+        const bool bf16Wave = routeFormat == Format::BF16;
+        const Weight outputProjection{bf16Wave ? Weight::Encoding::BF16 : Weight::Encoding::FP32,
+            bf16Wave ? static_cast<const void *>(outWeightBF16.data) : outWeight.data, width, groups * rank};
+        const Weight mixProjection{bf16Wave ? Weight::Encoding::BF16 : Weight::Encoding::FP32,
+            bf16Wave ? static_cast<const void *>(mixWeightBF16.data) : mixWeight.data, mixWidth, hc * width};
         const backend::PackedPrefillPostAttentionBinding binding{
             .rows = rows,
-            .attention = backend::DecodeOutputBinding{grouped,
-                Weight{Weight::Encoding::FP32, outWeight.data, width, groups * rank}, wo.data,
-                attentionHC, {}, {}},
-            .ffnMix = {Weight{Weight::Encoding::FP32, mixWeight.data, mixWidth, hc * width}, mixes.data, mixWidth},
+            .attention = backend::DecodeOutputBinding{grouped, outputProjection, wo.data, attentionHC, {}, {}},
+            .ffnMix = {mixProjection, mixes.data, mixWidth},
             .ffnRead = read,
             .router = {.gate = span(routerGate), .experts = experts, .topK = topK, .selectionBias = bias.data,
                 .routeScale = routeScale, .logits = span(logits), .ids = span(ids), .weights = span(weights)},
@@ -377,12 +392,16 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         ASSERT_TRUE(suffixGraph.instantiate());
         EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
 
-        const auto projectFP32 = [&](const float *a, const float *b, float *c, int m, int n, int k) {
-            const float *hostA[]{a}, *hostB[]{b};
+        const auto projectFloating = [&](const float *a, const Weight &b, float *c, int m, int n, int k) {
+            const float *hostA[]{a}, *hostB[]{static_cast<const float *>(b.weights)};
             float *hostC[]{c};
             ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
                 hostA, hostB, hostC, 1, ordinal, stream_));
-            ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, m, n, k, 1, ordinal, stream_));
+            if (b.encoding == Weight::Encoding::BF16)
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                    m, n, k, 1, 1, ordinal, stream_));
+            else
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data, m, n, k, 1, ordinal, stream_));
         };
         const auto denseProject = [&](const DeviceNativeQuantisedMatrixDesc &w, float *out, int active) {
             ASSERT_TRUE(cudaNativeQuantisedPrefill_fp32_withPolicy(sharedCodes.data, w.payload,
@@ -431,9 +450,9 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 // oracle may observe intermediate device values to build its plan.
                 const RowExtent fixed{active, nullptr};
                 auto ga = grouped; ga.extent = fixed; gpu_->groupedProjection(ga, stream_);
-                ASSERT_NO_FATAL_FAILURE(projectFP32(low.data, outWeight.data, wo.data, active, width, groups * rank));
+                ASSERT_NO_FATAL_FAILURE(projectFloating(low.data, outputProjection, wo.data, active, width, groups * rank));
                 auto ah = attentionHC; ah.extent = fixed; gpu_->hcWrite(ah, stream_);
-                ASSERT_NO_FATAL_FAILURE(projectFP32(layerTrunk.data, mixWeight.data, mixes.data, active, mixWidth, hc * width));
+                ASSERT_NO_FATAL_FAILURE(projectFloating(layerTrunk.data, mixProjection, mixes.data, active, mixWidth, hc * width));
                 auto rh = read; rh.extent = fixed; gpu_->hcRead(rh, stream_);
                 ASSERT_TRUE(cudaMoE_route_logits_bf16(normalized.data, routerGate.data, logits.data, active, width, experts, ordinal, stream_));
                 ASSERT_TRUE(cudaMoE_scored_router_logit_transform(logits.data, active, experts, topK, bias.data,
