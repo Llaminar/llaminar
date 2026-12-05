@@ -859,12 +859,15 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
     static_assert(Parts==8 || Parts==33,"Closed FP16 partition program");
     if constexpr (Parts == 33 && !Transform)
     {
-        // 1024-thread (16-wave) single-burst K0+K1 / V0+V1 + bank-conflict-free XOR-swizzled
-        // ds_read_b128 schedule for post-rotary virtual-33 attention:
-        // - Every 16 KB K/V panel (1024 uint4 vectors) loads in ONE coalesced global_load_dwordx4/thread
-        // - K0+K1 issued together (K1 overlaps QK0), V0+V1 issued together (overlaps QK1+softmax)
-        // - Swizzle cv ^ (token & 7) eliminates 4-way LDS bank conflicts on all 32 QK ds_read_b128s
-        // - Preserves 100% bit-exact 0-ULP fdot2/softmax/hfma2/online-rescale/xor32 arithmetic!
+        // 1024-thread (16-wave, full 4 waves/SIMD on GFX9) 3-barrier 32 KB staged
+        // schedule for post-rotary virtual-33 attention:
+        // - Keeps all 16 waves/CU (2x HBM2 MSHRs, only 2 uint4 loads/thread for K and V)
+        // - Stages ALL 32 KB of K (K0+K1) and ALL 32 KB of V (V0+V1) in tile4[2048],
+        //   cutting barriers from 7 -> 3 on allVisible (8 -> 4 on sparse !allVisible)
+        // - Issues V0+V1 immediately after Barrier #1 so 100% of V HBM2 latency hides
+        //   behind BOTH QK0 AND QK1 AND Softmax (2x longer overlap window)
+        // - Uses AS1 float2 stores on partial.weighted & metadata, fixes dead-branch LDS
+        // - Preserves 100% bit-exact 0-ULP fdot2/softmax/hfma2/online-rescale/xor32!
         constexpr int GroupHeads = 6;
         const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
         const int row = int(blockIdx.x);
@@ -921,27 +924,39 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             return *reinterpret_cast<const SparseHalfVector*>(ptr);
 #endif
         };
+        auto writeF2 = [] __device__ (float* ptr, float x, float y) __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            using RawF2 = float __attribute__((ext_vector_type(2)));
+            auto* dst = reinterpret_cast<RawF2 __attribute__((address_space(1)))*>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+            *dst = RawF2{x, y};
+#else
+            ptr[0] = x;
+            ptr[1] = y;
+#endif
+        };
 
+        // 36,864 B total LDS (fits comfortably in 64 KB CU LDS for 1024-thread 1 CTA/CU).
         __shared__ __align__(16) half2 queries[GroupHeads][128];
-        __shared__ __align__(16) SparseHalfVector tile4[1024];
+        __shared__ __align__(16) SparseHalfVector tile4[2048];
         __shared__ __align__(16) half probabilities[GroupHeads][64];
         __shared__ __align__(16) int phys_rows[64];
 
-        // Load L2-hot query vectors FIRST on waves 0..5 so K0/K1 loads never stall query publication.
-        if (wave < 6u)
+        // Start L2-hot query loads FIRST on waves 0..5 so K0/K1 overlap Q conversion.
+        float q0x = 0.0f, q0y = 0.0f, q1x = 0.0f, q1y = 0.0f;
+        if (owned)
         {
-#pragma unroll
-            for (int part = 0; part < 2; ++part)
-            {
-                const unsigned pair = lane + static_cast<unsigned>(part) * 64u;
-                half2 q = __float2half2_rn(0.0f);
-                if (owned)
-                {
-                    const auto* source = p.query + (std::size_t(row) * p.query_heads + head) * 256u + pair * 2u;
-                    q = __floats2half2_rn(source[0] * 0.0625f, source[1] * 0.0625f);
-                }
-                queries[wave][pair] = q;
-            }
+#if defined(__HIP_DEVICE_COMPILE__)
+            const auto* q_head = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                reinterpret_cast<std::uintptr_t>(
+                    p.query + (std::size_t(row) * p.query_heads + head) * 256u));
+#else
+            const float* q_head = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
+#endif
+            q0x = q_head[lane * 2u + 0u];
+            q0y = q_head[lane * 2u + 1u];
+            q1x = q_head[(lane + 64u) * 2u + 0u];
+            q1y = q_head[(lane + 64u) * 2u + 1u];
         }
 
         // Validate membership & resolve physical ring rows once per token (tid < 64).
@@ -951,9 +966,11 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             if (allVisible)
                 require(logical == first + int(tid));
             else
+            {
                 require(logical >= 0 && logical < visible &&
                     (first + int(tid) == 0 || logical > indices[first + int(tid) - 1]));
-            phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
+                phys_rows[tid] = detail::physicalRow(logical, origin, capacity);
+            }
         }
 
         const unsigned k_tok = tid >> 4;
@@ -967,14 +984,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
         if (allVisible)
         {
             // Identity addressing: zero wait for phys_rows[]! Issue K0 + K1 in one 1024-thread burst!
-            if (count == 64)
-            {
-                const int phys = detail::physicalRow(first + int(k_tok), origin, capacity);
-                const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
-                k0_raw = readG4(ptr);
-                k1_raw = readG4(ptr + 256u);
-            }
-            else if (int(k_tok) < count)
+            if (count == 64 || int(k_tok) < count)
             {
                 const int phys = detail::physicalRow(first + int(k_tok), origin, capacity);
                 const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
@@ -985,14 +995,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
         else
         {
             ldsJoin(); // Wait for sparse phys_rows[0..count-1] publication.
-            if (count == 64)
-            {
-                const int phys = phys_rows[k_tok];
-                const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
-                k0_raw = readG4(ptr);
-                k1_raw = readG4(ptr + 256u);
-            }
-            else if (int(k_tok) < count)
+            if (count == 64 || int(k_tok) < count)
             {
                 const int phys = phys_rows[k_tok];
                 const unsigned char* ptr = k_base + std::size_t(phys) * k_stride;
@@ -1001,36 +1004,20 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             }
         }
 
-        tile4[k_lds_idx] = k0_raw;
-        ldsJoin();
-
-        // QK0: 16 bank-conflict-free ds_read_b128s in exact pair=0..63 fdot2 order (K1 stays in flight!).
-        float score = 0.0f;
-        const unsigned k_xor = lane & 7u;
-        if (owned)
+        // Publish L2-hot Q while K0/K1 return, then publish ALL 32 KB of K before Barrier #1!
+        if (wave < 6u)
         {
-            const half2* q_row = queries[wave];
-#pragma unroll
-            for (unsigned cv = 0u; cv < 16u; ++cv)
-            {
-                const SparseHalfVector kv = tile4[(lane << 4) | (cv ^ k_xor)];
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 0u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 1u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 2u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
-                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 3u]),
-                    __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
-            }
+            const half2 q0 = owned ? __floats2half2_rn(q0x * 0.0625f, q0y * 0.0625f) : __float2half2_rn(0.0f);
+            const half2 q1 = owned ? __floats2half2_rn(q1x * 0.0625f, q1y * 0.0625f) : __float2half2_rn(0.0f);
+            queries[wave][lane] = q0;
+            queries[wave][lane + 64u] = q1;
         }
+        tile4[k_lds_idx] = k0_raw;
+        tile4[1024u + k_lds_idx] = k1_raw;
         ldsJoin();
 
-        // Publish K1 (already resident in registers) into XOR-swizzled tile4.
-        tile4[k_lds_idx] = k1_raw;
-        ldsJoin();
-
-        // Issue BOTH V0 (tokens 0..31) and V1 (tokens 32..63) in ONE 1024-thread burst overlapped with QK1 + softmax!
+        // Immediately issue BOTH V0 (tokens 0..31) and V1 (tokens 32..63) across all 1024 threads
+        // so 100% of V HBM2 latency overlaps BOTH QK0 AND QK1 AND Softmax!
         const unsigned v_tok = tid >> 5;
         const unsigned v_cv = tid & 31u;
         const unsigned char* v_base = static_cast<const unsigned char*>(p.kv.values.data) +
@@ -1058,15 +1045,18 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             }
         }
 
-        // QK1 + Softmax (exact 0-ULP pair=64..127 fdot2 + expf + 1/128 scale).
+        // Complete QK0 + QK1 + Softmax in ONE continuous barrier-free pass!
         float tileMaximum = 0.0f, tileDenominator = 0.0f;
         if (owned)
         {
-            const half2* q_row = queries[wave] + 64u;
+            float score = 0.0f;
+            const unsigned k_xor = lane & 7u;
+            const unsigned k_row_base = lane << 4;
+            const half2* q_row = queries[wave];
 #pragma unroll
             for (unsigned cv = 0u; cv < 16u; ++cv)
             {
-                const SparseHalfVector kv = tile4[(lane << 4) | (cv ^ k_xor)];
+                const SparseHalfVector kv = tile4[k_row_base | (cv ^ k_xor)];
                 score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 0u]),
                     __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
                 score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 1u]),
@@ -1074,6 +1064,20 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
                 score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 2u]),
                     __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
                 score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row[cv * 4u + 3u]),
+                    __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
+            }
+            const half2* q_row1 = q_row + 64u;
+#pragma unroll
+            for (unsigned cv = 0u; cv < 16u; ++cv)
+            {
+                const SparseHalfVector kv = tile4[1024u + (k_row_base | (cv ^ k_xor))];
+                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 0u]),
+                    __builtin_bit_cast(NativePair, kv.pairs[0]), score, false);
+                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 1u]),
+                    __builtin_bit_cast(NativePair, kv.pairs[1]), score, false);
+                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 2u]),
+                    __builtin_bit_cast(NativePair, kv.pairs[2]), score, false);
+                score = __builtin_amdgcn_fdot2(__builtin_bit_cast(NativePair, q_row1[cv * 4u + 3u]),
                     __builtin_bit_cast(NativePair, kv.pairs[3]), score, false);
             }
             if (int(lane) >= count) score = -INFINITY;
@@ -1089,15 +1093,18 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
                 tileDenominator += __shfl_xor(tileDenominator, distance, 64);
             tileDenominator *= 0x1p-7f;
         }
+        // Barrier #2: retire K readers and publish probabilities before overwriting tile4.
         ldsJoin();
 
-        // Publish V0 -> PV0 -> Publish V1 -> PV1 (128-bit LDS reads, exact half2 FMA order!).
+        // Publish ALL 32 KB of V (V0 in [0..1023], V1 in [1024..2047]) before final Barrier #3!
         tile4[tid] = v0_raw;
+        tile4[1024u + tid] = v1_raw;
         ldsJoin();
 
-        half2 weighted[4];
+        // Complete PV0 + PV1 + Online Rescale + Parity Merge + Vectorized Stores (ZERO further barriers!).
         if (owned)
         {
+            half2 weighted[4];
 #pragma unroll
             for (auto& value : weighted) value = __float2half2_rn(0.0f);
             const unsigned lane32 = lane & 31u;
@@ -1105,7 +1112,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             if (count == 64)
             {
 #pragma unroll 4
-                for (unsigned t = 0u; t < 16u; ++t)
+                for (unsigned t = 0u; t < 32u; ++t)
                 {
                     const unsigned sel = (t << 1) | parity;
                     const half2 prob = __half2half2(probabilities[wave][sel]);
@@ -1119,50 +1126,11 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             else
             {
 #pragma unroll 2
-                for (unsigned t = 0u; t < 16u; ++t)
+                for (unsigned t = 0u; t < 32u; ++t)
                 {
                     const unsigned sel = (t << 1) | parity;
                     if (int(sel) >= count) continue;
                     const half2 prob = __half2half2(probabilities[wave][sel]);
-                    const SparseHalfVector vv = tile4[(sel << 5) | lane32];
-                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
-                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
-                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
-                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
-                }
-            }
-        }
-        ldsJoin();
-
-        tile4[tid] = v1_raw;
-        ldsJoin();
-
-        if (owned)
-        {
-            const unsigned lane32 = lane & 31u;
-            const unsigned parity = lane >> 5;
-            if (count == 64)
-            {
-#pragma unroll 4
-                for (unsigned t = 0u; t < 16u; ++t)
-                {
-                    const unsigned sel = (t << 1) | parity;
-                    const half2 prob = __half2half2(probabilities[wave][32u + sel]);
-                    const SparseHalfVector vv = tile4[(sel << 5) | lane32];
-                    weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
-                    weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
-                    weighted[2] = __hfma2(prob, vv.pairs[2], weighted[2]);
-                    weighted[3] = __hfma2(prob, vv.pairs[3], weighted[3]);
-                }
-            }
-            else
-            {
-#pragma unroll 2
-                for (unsigned t = 0u; t < 16u; ++t)
-                {
-                    const unsigned sel = (t << 1) | parity;
-                    if (32 + int(sel) >= count) continue;
-                    const half2 prob = __half2half2(probabilities[wave][32u + sel]);
                     const SparseHalfVector vv = tile4[(sel << 5) | lane32];
                     weighted[0] = __hfma2(prob, vv.pairs[0], weighted[0]);
                     weighted[1] = __hfma2(prob, vv.pairs[1], weighted[1]);
@@ -1187,6 +1155,10 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
             denominator = fmaf(denominator, previousScale, tileDenominator * tileScale);
             maximum = nextMaximum;
 
+            static_assert(offsetof(QwenSparseAttentionPartial, weighted) % 8u == 0u &&
+                          sizeof(QwenSparseAttentionPartial) % 8u == 0u,
+                          "QwenSparseAttentionPartial::weighted must be 8-byte aligned");
+            auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
 #pragma unroll
             for (int coordinate = 0; coordinate < 4; ++coordinate)
             {
@@ -1194,23 +1166,22 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
                 const float otherY = __shfl_xor(totals[coordinate].y, 32, 64);
                 if (lane < 32u)
                 {
-                    auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
-                    partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u] = totals[coordinate].x + otherX;
-                    partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u + 1u] = totals[coordinate].y + otherY;
+                    writeF2(&partial.weighted[(lane * 4u + static_cast<unsigned>(coordinate)) * 2u],
+                            totals[coordinate].x + otherX,
+                            totals[coordinate].y + otherY);
                 }
             }
             if (lane == 0u)
             {
-                auto& partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
-                partial.maximum = maximum;
-                partial.denominator = denominator;
+                writeF2(&partial.maximum, maximum, denominator);
                 const bool firstConsumer = group + int(wave) == max(group, p.query_head_start);
                 partial.key_elements = firstConsumer ? count * 256 : 0;
                 partial.value_elements = firstConsumer ? count * 256 : 0;
             }
         }
-        return;
     }
+    else
+    {
     // Each wave retains one original head's arithmetic. Canonical six-head
     // groups divide each 12-head KV interval, so the phase33 program shares
     // each native panel across six head slots without crossing a KV owner.
@@ -1445,6 +1416,7 @@ void selectedAttentionFP16Tiles(QwenSparseAttention p)
         // rotary halves. The old scalar reader loaded64 partner coordinates again.
         partial.key_elements = firstConsumer ? consumed * 256 : 0;
         partial.value_elements = firstConsumer ? consumed * 256 : 0;
+    }
     }
 }
 
