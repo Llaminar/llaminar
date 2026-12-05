@@ -41,6 +41,8 @@
 #include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.h"
 #endif
 #include <algorithm>
@@ -103,6 +105,32 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         return;
     }
+#ifdef HAVE_ROCM
+    if (composition.device.is_rocm() &&
+        input.execution_phase == ForwardExecutionPhase::Decode &&
+        input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        bool lowered_pre = false;
+        if (isGDNLayer(composition.layer))
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierGDN(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                composition.input_boundary);
+        }
+        else
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierQSA(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_",
+                composition.input_boundary);
+        }
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        return;
+    }
+#endif
     if(input.execution_phase!=ForwardExecutionPhase::Decode ||
        (input.execution_role!=ForwardExecutionRole::MainInference &&
         input.execution_role!=ForwardExecutionRole::MTPCondition) ||

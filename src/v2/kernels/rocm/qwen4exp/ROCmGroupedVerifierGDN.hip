@@ -1,0 +1,137 @@
+/**
+ * @file ROCmGroupedVerifierGDN.hip
+ * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier GDN megakernel.
+ */
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
+
+namespace llaminar2::rocm::grouped_verifier_gdn
+{
+namespace detail
+{
+    const void *getGDNVerifierKernelShardQ8(int qkv, int out) noexcept;
+    const void *getGDNVerifierKernelShardQ5(int qkv, int out) noexcept;
+    const void *getGDNVerifierKernelShardQ4(int qkv, int out) noexcept;
+    const void *getGDNVerifierKernelShardGen() noexcept;
+} // namespace detail
+
+namespace
+{
+    using namespace grouped_verifier;
+
+    const void *selectGroupedVerifierGDNKernel(
+        const GroupedVerifierGDNInvocation &inv, bool &needs_iq) noexcept
+    {
+        needs_iq = false;
+        const bool aux_floating =
+            inv.hc.injection.encoding != WeightEncoding::NativeQuantised &&
+            inv.w_a.encoding != WeightEncoding::NativeQuantised &&
+            inv.w_b.encoding != WeightEncoding::NativeQuantised;
+        const int hc_d = inv.hc.hc_down.quantised.codebook_id;
+        const int hc_u = inv.hc.hc_up.quantised.codebook_id;
+        const int qkv = inv.w_qkv.quantised.codebook_id;
+        const int z = inv.w_z.quantised.codebook_id;
+        const int out = inv.w_out.quantised.codebook_id;
+        if (aux_floating && hc_d == 19 && hc_u == 19 && qkv == z)
+        {
+            if (const void *fn = detail::getGDNVerifierKernelShardQ8(qkv, out)) return fn;
+            if (const void *fn = detail::getGDNVerifierKernelShardQ5(qkv, out)) return fn;
+            if (const void *fn = detail::getGDNVerifierKernelShardQ4(qkv, out)) return fn;
+        }
+        needs_iq = true;
+        return detail::getGDNVerifierKernelShardGen();
+    }
+} // namespace
+
+std::size_t groupedVerifierGDNScratchBytes(
+    int row_capacity, int hidden, int low_rank, int n_v_heads) noexcept
+{
+    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    const std::size_t n_z = static_cast<std::size_t>(n_v_heads > 0 ? n_v_heads : 1) * 128u;
+    std::size_t off = hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+    off += align64(m * n_z * sizeof(std::int8_t));
+    off += align64(m * (n_z / 32u) * sizeof(float2));
+    return off;
+}
+
+hipError_t prepareROCmGroupedVerifierGDN(
+    const GroupedVerifierGDNInvocation &invocation,
+    int device_ordinal,
+    GroupedVerifierGDNAdmission &admission) noexcept
+{
+    if (device_ordinal < 0 || invocation.row_capacity < 1 || invocation.row_capacity > kMaxRows ||
+        invocation.hc.hidden <= 0 || (invocation.hc.hidden % 64) != 0 ||
+        invocation.hc.low_rank <= 0 || (invocation.hc.low_rank % 32) != 0 ||
+        invocation.n_v_heads <= 0 || invocation.n_k_heads <= 0 ||
+        !invocation.scratch ||
+        invocation.scratch_bytes < groupedVerifierGDNScratchBytes(
+            invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank, invocation.n_v_heads))
+    {
+        return hipErrorInvalidValue;
+    }
+
+    bool needs_iq = false;
+    const void *fn = selectGroupedVerifierGDNKernel(invocation, needs_iq);
+    if (!fn)
+        return hipErrorInvalidDeviceFunction;
+
+    int prev_device = -1;
+    (void)hipGetDevice(&prev_device);
+    hipError_t st = hipSetDevice(device_ordinal);
+    if (st != hipSuccess)
+        return st;
+
+    int cu_count = 0;
+    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    int max_blocks_per_cu = 0;
+    if (st == hipSuccess && cu_count > 0)
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+    if (prev_device >= 0 && prev_device != device_ordinal)
+        (void)hipSetDevice(prev_device);
+    if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
+        return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
+
+    GroupedVerifierGDNInvocation bound = invocation;
+    if (needs_iq)
+    {
+        if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
+            return hipErrorInvalidValue;
+    }
+
+    const unsigned resident = static_cast<unsigned>(cu_count) *
+                              static_cast<unsigned>(std::min(max_blocks_per_cu, 2));
+    admission.invocation = bound;
+    admission.function = fn;
+    admission.grid_blocks = std::max(1u, resident);
+    admission.block_threads = static_cast<unsigned>(kThreads);
+    admission.device_ordinal = device_ordinal;
+    return hipSuccess;
+}
+
+hipError_t launchROCmGroupedVerifierGDN(
+    const GroupedVerifierGDNAdmission &admission,
+    hipStream_t stream) noexcept
+{
+    if (!admission.function || admission.grid_blocks == 0u ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+    {
+        return hipErrorInvalidValue;
+    }
+    GroupedVerifierGDNInvocation inv = admission.invocation;
+    void *args[] = {&inv};
+    return hipLaunchKernel(
+        admission.function,
+        dim3(admission.grid_blocks, 1u, 1u),
+        dim3(admission.block_threads, 1u, 1u),
+        args,
+        0u,
+        stream);
+}
+
+} // namespace llaminar2::rocm::grouped_verifier_gdn

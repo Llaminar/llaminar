@@ -1,0 +1,158 @@
+/**
+ * @file ROCmGroupedVerifierQSA.h
+ * @brief Persistent cooperative per-layer ROCm Grouped MTP Verifier QSA Pre- & Post-Attention
+ *        megakernel ABIs.
+ *
+ * Collapses each sparse-attention grouped verifier layer around the standalone
+ * `qsa_indexer` and `selectedAttentionFP16Tiles` stages:
+ *   - Pre-Attention (1 launch): optional prev HC write + BranchRMSNorm + inj +
+ *     HC down/up TwoTermQ8 + ResidualRead + QSA prepareReplay + snapshotPrior +
+ *     Wq(direct Q/fa_gate split)/Wk/Wv + qsa_key/query + QK RMSNorm + 64-dim RoPE +
+ *     speculative FP16 KV append (no ring advance) + retainCandidates.
+ *   - Post-Attention (1 launch): exact sigmoid fa_gate + SingleQ8 + Wo projection.
+ *
+ * Preserves 0-ULP serial-M1 equivalence across all 19 NativeQuantised codebooks
+ * plus FP16/BF16/FP32 indexer/injection weights.
+ */
+#pragma once
+
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
+#include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/qwen4exp/QwenSparseAttention.h"
+#include "kernels/qwen4exp/QwenSparseReplay.h"
+
+#include <hip/hip_runtime_api.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace llaminar2::rocm::grouped_verifier_qsa
+{
+    using grouped_verifier::VerifierHCPrefixArgs;
+    using grouped_verifier::VerifierMatrixOperand;
+    using grouped_verifier::WeightEncoding;
+
+    /** @brief Complete immutable grouped verifier QSA Pre-Attention invocation. */
+    struct GroupedVerifierQSAPreInvocation
+    {
+        // Active geometry & live row count authority
+        int row_capacity = 0;
+        const std::int32_t *live_rows = nullptr;
+
+        // Phases 1-3: HC Prefix
+        VerifierHCPrefixArgs hc{};
+
+        // QSA Replay & SnapshotPrior (executed before KV append / indexer)
+        const std::int32_t *d_cached_tokens = nullptr;
+        const std::int32_t *d_ring_head = nullptr;
+        const std::int32_t *position_ids_device = nullptr;
+        int first_position = 0;
+        int kv_token_capacity = 0;
+        qwen4exp::QwenSparseReplay *replay_out = nullptr;
+        attention::AttentionDeviceParams *row_params_out = nullptr;
+
+        bool has_snapshot_prior = false;
+        const float *accepted_partial = nullptr; ///< [4, 128]
+        qwen4exp::QwenSparseTransactionPrior *transaction_prior = nullptr;
+        qwen4exp::QwenSparsePriorTraffic *prior_traffic = nullptr;
+        qwen4exp::QwenSparseWorkCounterRow prior_work_counters{};
+
+        // Phase 4: QKV + Indexer Key/Query projections
+        VerifierMatrixOperand wq{};
+        VerifierMatrixOperand wk{};
+        VerifierMatrixOperand wv{};
+        VerifierMatrixOperand qsa_key{};
+        VerifierMatrixOperand qsa_query{};
+        bool has_query_proj = false;
+        bool query_ranking_only_guard = false;
+        float *Q_out = nullptr;        ///< [M, local_q_heads * 256]
+        float *fa_gate_out = nullptr;  ///< [M, local_q_heads * 256]
+        float *K_out = nullptr;        ///< [M, local_kv_heads * 256]
+        float *V_out = nullptr;        ///< [M, local_kv_heads * 256]
+        float *raw_key_out = nullptr;  ///< [M, 128]
+        float *query_out = nullptr;    ///< [M, 512]
+
+        // Phase 5: Q/K RMSNorm + 64-dim RoPE + Speculative FP16 KV append (no ring advance)
+        const float *q_norm_gamma = nullptr;
+        const float *k_norm_gamma = nullptr;
+        float qk_norm_eps = 1e-6f;
+        int local_q_heads = 0;
+        int local_kv_heads = 0;
+        int rotary_dim = 64;
+        float rope_neg_log_theta = 0.0f;
+        bool skip_k_rope = false;
+        void *kv_keys_data = nullptr;
+        void *kv_values_data = nullptr;
+        std::size_t kv_token_stride_bytes = 0;
+        std::size_t kv_head_stride_bytes = 0;
+
+        // RetainCandidates (copies live * 128 raw_key floats to retained_raw_key_out)
+        bool has_retain_candidates = false;
+        float *retained_raw_key_out = nullptr;
+        std::uint64_t *retained_copied_bytes = nullptr;
+        qwen4exp::QwenSparseWorkCounterRow retain_work_counters{};
+
+        // Workspace scratch & IQ tables
+        void *scratch = nullptr;
+        std::size_t scratch_bytes = 0;
+        NativeEmbeddingIQTables iq_tables{};
+    };
+
+    /** @brief Complete immutable grouped verifier QSA Post-Attention invocation. */
+    struct GroupedVerifierQSAPostInvocation
+    {
+        int row_capacity = 0;
+        const std::int32_t *live_rows = nullptr;
+        int hidden = 2560;
+        int feature_dim = 0; ///< local_q_heads * 256
+        float *attn_in_out = nullptr; ///< [M, feature_dim] (gated in-place)
+        const float *fa_gate = nullptr; ///< [M, feature_dim]
+        VerifierMatrixOperand wo{}; ///< [H, feature_dim]
+        float *attn_proj_out = nullptr; ///< [M, H]
+        void *scratch = nullptr;
+        std::size_t scratch_bytes = 0;
+        NativeEmbeddingIQTables iq_tables{};
+    };
+
+    struct GroupedVerifierQSAPreAdmission
+    {
+        GroupedVerifierQSAPreInvocation invocation{};
+        const void *function = nullptr;
+        unsigned grid_blocks = 0;
+        unsigned block_threads = 256;
+        int device_ordinal = -1;
+    };
+
+    struct GroupedVerifierQSAPostAdmission
+    {
+        GroupedVerifierQSAPostInvocation invocation{};
+        const void *function = nullptr;
+        unsigned grid_blocks = 0;
+        unsigned block_threads = 256;
+        int device_ordinal = -1;
+    };
+
+    [[nodiscard]] std::size_t groupedVerifierQSAPreScratchBytes(
+        int row_capacity, int hidden, int low_rank) noexcept;
+
+    [[nodiscard]] std::size_t groupedVerifierQSAPostScratchBytes(
+        int row_capacity, int feature_dim) noexcept;
+
+    [[nodiscard]] hipError_t prepareROCmGroupedVerifierQSAPre(
+        const GroupedVerifierQSAPreInvocation &invocation,
+        int device_ordinal,
+        GroupedVerifierQSAPreAdmission &admission) noexcept;
+
+    [[nodiscard]] hipError_t launchROCmGroupedVerifierQSAPre(
+        const GroupedVerifierQSAPreAdmission &admission,
+        hipStream_t stream) noexcept;
+
+    [[nodiscard]] hipError_t prepareROCmGroupedVerifierQSAPost(
+        const GroupedVerifierQSAPostInvocation &invocation,
+        int device_ordinal,
+        GroupedVerifierQSAPostAdmission &admission) noexcept;
+
+    [[nodiscard]] hipError_t launchROCmGroupedVerifierQSAPost(
+        const GroupedVerifierQSAPostAdmission &admission,
+        hipStream_t stream) noexcept;
+
+} // namespace llaminar2::rocm::grouped_verifier_qsa
