@@ -4,9 +4,13 @@
  */
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "planning/PlanningModelMetadata.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <stdexcept>
@@ -85,6 +89,93 @@ GGUFModel draftDirectory(GGUFModel &target)
     stage("ffn_gate_shexp", {64,32}); stage("ffn_up_shexp", {64,32}); stage("ffn_down_shexp", {32,64});
     return draft;
 }
+
+/** @brief Serialize only the tiny contract's metadata and sparse logical payload. */
+class PairFiles final
+{
+public:
+    /** @param foreign Make the sidecar tokenizer disagree with the target. */
+    explicit PairFiles(bool foreign = false)
+    {
+        char scratch[] = "/tmp/llaminar-dspark-pair-XXXXXX";
+        const auto *created = ::mkdtemp(scratch);
+        if (!created) throw std::runtime_error("Failed to create DSpark pair fixture directory");
+        root_ = created;
+        try
+        {
+            auto main = deepSeekV4MetadataFixture();
+            auto draft = draftDirectory(main);
+            if (foreign) draft.metadata.at("tokenizer.ggml.tokens").string_array_value[0] = "foreign";
+            write(target(), main);
+            write(sidecar(), draft);
+        }
+        catch (...) { retire(); throw; }
+    }
+    /** @brief Retire only the fixture's own files. */
+    ~PairFiles() { retire(); }
+    PairFiles(const PairFiles &) = delete;
+    PairFiles &operator=(const PairFiles &) = delete;
+    /** @return Original target path. */
+    std::string target() const { return (root_ / "target.gguf").string(); }
+    /** @return Explicit dflash sidecar path. */
+    std::string sidecar() const { return (root_ / "draft.gguf").string(); }
+
+private:
+    /** @brief Remove the per-test artifact directory. */
+    void retire() noexcept { std::error_code ignored; std::filesystem::remove_all(root_, ignored); }
+    /** @brief Encode one naturally sized little-endian fixture scalar. */
+    template<class T> static void scalar(std::ostream &out, T value)
+    { out.write(reinterpret_cast<const char *>(&value), sizeof(value)); }
+    /** @brief Encode a GGUF length-prefixed string. */
+    static void string(std::ostream &out, std::string_view value)
+    { scalar(out, uint64_t(value.size())); out.write(value.data(), value.size()); }
+    /** @brief Write the data layout the actual loader parses, reversing normalized 2D shapes exactly once. */
+    static void write(const std::string &path, const GGUFModel &model)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write("GGUF", 4);
+        scalar(out, uint32_t(3));
+        scalar(out, uint64_t(model.tensors.size()));
+        scalar(out, uint64_t(model.metadata.size() + 1));
+        string(out, "general.architecture");
+        scalar(out, uint32_t(GGUFValueType::STRING));
+        string(out, model.architecture);
+        for (const auto &[name, value] : model.metadata)
+        {
+            string(out, name);
+            scalar(out, uint32_t(value.type));
+            if (value.type == GGUFValueType::ARRAY)
+            {
+                scalar(out, uint32_t(value.array_element_type.value()));
+                scalar(out, value.array_length);
+                if (value.array_element_type == GGUFValueType::STRING)
+                {
+                    for (const auto &token : value.string_array_value) string(out, token);
+                    continue;
+                }
+            }
+            out.write(reinterpret_cast<const char *>(value.data.data()), value.data.size());
+        }
+        const auto align = [](uint64_t n) { return (n + 31) / 32 * 32; };
+        uint64_t extent = 0;
+        for (const auto &tensor : model.tensors)
+        {
+            string(out, tensor.name);
+            scalar(out, uint32_t(tensor.dimensions.size()));
+            auto dimensions = tensor.dimensions;
+            if (dimensions.size() == 2) std::ranges::reverse(dimensions);
+            for (const auto width : dimensions) scalar(out, width);
+            scalar(out, uint32_t(tensor.type));
+            extent = align(extent);
+            scalar(out, extent);
+            extent += tensor.size_bytes;
+        }
+        out.seekp(align(uint64_t(out.tellp())) + extent - 1);
+        out.put(0);
+        if (!out) throw std::runtime_error("Failed to write DSpark pair fixture");
+    }
+    std::filesystem::path root_;
+};
 }
 
 TEST(DeepSeekV4DSparkManifestContract, SharesVocabularyButNotPaddingOrWeightOwnership)
@@ -115,5 +206,66 @@ TEST(DeepSeekV4DSparkManifestContract, RejectsInvalidCaptureBoundariesAndTensorE
     --draft.findTensor("blk.0.attn_kv.weight")->size_bytes;
     EXPECT_THROW(DeepSeekV4DSparkManifest(target, draft), std::invalid_argument);
     EXPECT_THROW(DeepSeekV4DSparkManifest(target, target), std::invalid_argument);
+}
+
+TEST(DeepSeekV4DSparkSourceBinding, KeepsDuplicateBlockNamesAndActivePayloadInSeparateSources)
+{
+    const PairFiles pair;
+    ModelLoader main;
+    main.setUseMmap(true);
+    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+    ASSERT_TRUE(main.loadModel(pair.target()));
+    const auto count = main.tensorCount();
+    const auto *original = main.tensorInfo("blk.0.attn_kv.weight");
+    ASSERT_NE(original, nullptr);
+    const SharedPredictorGGUFSource requested(pair.sidecar());
+    main.bindSharedPredictor(requested, SharedPredictorMaterialization::Active);
+    ASSERT_NE(main.dsparkManifest(), nullptr);
+    EXPECT_EQ(main.predictorManifest(), nullptr);
+    EXPECT_EQ(main.tensorCount(), count);
+    EXPECT_FALSE(main.hasTensor("fc.weight"));
+    EXPECT_EQ(main.tensorInfo("blk.0.attn_kv.weight"), original);
+    ASSERT_TRUE(main.getMmapRegion(original));
+    EXPECT_EQ(main.getMmapRegion(original)->path(), pair.target());
+    auto &draft = main.requireActiveDSparkSource();
+    EXPECT_EQ(main.ggufPredictorDirectory(), nullptr);
+    EXPECT_EQ(draft.getModel().architecture, "dflash");
+    EXPECT_THROW(PlanningModelMetadata::fromLoader(main), std::invalid_argument);
+    const auto *separate = draft.tensorInfo("blk.0.attn_kv.weight");
+    ASSERT_NE(separate, nullptr);
+    ASSERT_TRUE(draft.getMmapRegion(separate));
+    EXPECT_EQ(draft.getMmapRegion(separate)->path(), pair.sidecar());
+    EXPECT_EQ(main.artifactPaths(), (std::vector{pair.target(), pair.sidecar()}));
+    ASSERT_TRUE(main.dsparkArtifactIdentity());
+    EXPECT_EQ(main.dsparkArtifactIdentity()->size(), 64u);
+    EXPECT_NO_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Active));
+    EXPECT_THROW(main.bindSharedPredictor(requested, SharedPredictorMaterialization::Active), std::logic_error);
+    EXPECT_THROW(main.loadModel(pair.target()), std::logic_error);
+}
+
+TEST(DeepSeekV4DSparkSourceBinding, FailedPairDoesNotPublishAndInactiveHasNoPayload)
+{
+    const PairFiles good;
+    const PairFiles bad(true);
+    ModelLoader main;
+    main.setUseMmap(true);
+    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+    ASSERT_TRUE(main.loadModel(good.target()));
+    const auto targetPlanning = PlanningModelMetadata::fromLoader(main).serialize();
+    const SharedPredictorGGUFSource foreign(bad.sidecar());
+    EXPECT_THROW(main.bindSharedPredictor(foreign, SharedPredictorMaterialization::Inactive), std::invalid_argument);
+    EXPECT_EQ(main.dsparkManifest(), nullptr);
+    EXPECT_FALSE(main.dsparkArtifactIdentity());
+    EXPECT_EQ(main.artifactPaths(), std::vector{good.target()});
+    const SharedPredictorGGUFSource requested(good.sidecar());
+    main.bindSharedPredictor(requested, SharedPredictorMaterialization::Inactive);
+    ASSERT_NE(main.dsparkManifest(), nullptr);
+    EXPECT_EQ(main.ggufPredictorDirectory(), nullptr);
+    EXPECT_EQ(main.predictorManifest(), nullptr);
+    EXPECT_EQ(PlanningModelMetadata::fromLoader(main).serialize(), targetPlanning);
+    ASSERT_TRUE(main.dsparkArtifactIdentity());
+    EXPECT_NO_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Inactive));
+    EXPECT_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Active), std::invalid_argument);
+    EXPECT_THROW(main.requireActiveDSparkSource(), std::logic_error);
 }
 }
