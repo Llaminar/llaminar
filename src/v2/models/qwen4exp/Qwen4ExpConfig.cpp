@@ -157,11 +157,13 @@ namespace llaminar2
                     const auto *source = model.findTensor(name);
                     return source && source->type == format;
                 }));
-            retained_m1_hc_ffn_sources_.push_back(layer < main_layers_ &&
-                hasQwen4ExpRetainedM1HCFFNSources(layer, [&](const std::string &name, GGUFTensorType format) {
+            const bool has_m1_hc_ffn_sources = hasQwen4ExpRetainedM1HCFFNSources(
+                layer, [&](const std::string &name, GGUFTensorType format) {
                     const auto *source = model.findTensor(name);
                     return source && source->type == format;
-                }));
+                });
+            retained_m1_hc_ffn_sources_.push_back(layer < main_layers_ && has_m1_hc_ffn_sources);
+            retained_m1_hc_ffn_predictor_sources_.push_back(layer >= main_layers_ && has_m1_hc_ffn_sources);
             if (sparse)
             {
                 const std::string prefix = "blk." + std::to_string(layer) + ".indexer.";

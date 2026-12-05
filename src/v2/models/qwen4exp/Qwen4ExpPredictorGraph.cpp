@@ -10,6 +10,7 @@
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
@@ -133,7 +134,17 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     graph.merge(std::move(ffn), attention_ready);
 #ifdef HAVE_ROCM
     if (device.is_rocm())
-        (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
+    {
+        const bool use_retained_m1 = qfnRetainedM1HCFFNEnabled(
+            config_.moe.routed_expert_plan &&
+            config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            config_.flash_next->hasRetainedM1HCFFNPredictorSources(source.sourceLayer()));
+        if (use_retained_m1)
+            lowerRetainedM1HCFFNMainInference(graph, attention_ready);
+        else
+            (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
+    }
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
