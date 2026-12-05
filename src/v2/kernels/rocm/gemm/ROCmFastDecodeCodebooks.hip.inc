@@ -345,35 +345,21 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
                 op.scale_pair = std::uint32_t(sb_d) | (std::uint32_t(code6) << 16);
                 return fastBlockContributionOptimized<24u, false>(decoder, op, q8_lds + bk, nullptr);
             };
-            int4 w0{}, w1{}, w2{};
-            std::uint16_t c0 = 0u, c1 = 0u, c2 = 0u;
-            if (__builtin_expect((b_last - b_first) == 5u, 1)) {
-                // Unrolled 3-in-flight 5-block pipeline (vmcnt(4), zero loop/epilogue vmcnt(0) stalls!).
-                load_iq4xs(b_first + 0u, w0, c0);
-                load_iq4xs(b_first + 1u, w1, c1);
-                load_iq4xs(b_first + 2u, w2, c2);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 0u, w0, c0));
-                load_iq4xs(b_first + 3u, w0, c0);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 1u, w1, c1));
-                load_iq4xs(b_first + 4u, w1, c1);
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 2u, w2, c2));
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 3u, w0, c0));
-                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b_first + 4u, w1, c1));
-            } else {
-                load_iq4xs(b_first, w0, c0);
-                unsigned b = b_first;
+            int4 w0{}, w1{};
+            std::uint16_t c0 = 0u, c1 = 0u;
+            load_iq4xs(b_first, w0, c0);
+            unsigned b = b_first;
 #pragma unroll 1
-                for (; b + 2u < b_last; b += 2u) {
-                    load_iq4xs(b + 1u, w1, c1);
-                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b, w0, c0));
-                    load_iq4xs(b + 2u, w0, c0);
-                    acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
-                }
-                const bool has1 = (b + 1u < b_last);
-                if (has1) load_iq4xs(b + 1u, w1, c1);
+            for (; b + 2u < b_last; b += 2u) {
+                load_iq4xs(b + 1u, w1, c1);
                 acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b, w0, c0));
-                if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
+                load_iq4xs(b + 2u, w0, c0);
+                acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
             }
+            const bool has1 = (b + 1u < b_last);
+            if (has1) load_iq4xs(b + 1u, w1, c1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b, w0, c0));
+            if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_iq4xs(b + 1u, w1, c1));
         } else {
 #pragma unroll 1
             for (unsigned b = b_first; b < b_last; ++b) {
@@ -440,8 +426,9 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
             const std::uint16_t sb_d1 = globalWeight<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col);
             const auto load_iq3xxs = [&](unsigned bk, uint2& idx, std::uint32_t& sgn) {
                 const std::uint8_t* src = payload + (std::size_t(bk) * N + col) * 12u;
-                idx = globalWeight<uint2>(src);
-                sgn = globalWeight<std::uint32_t>(src + 8u);
+                idx.x = full_hc_native::ntWeightRead<std::uint32_t>(src);
+                idx.y = full_hc_native::ntWeightRead<std::uint32_t>(src + 4u);
+                sgn = full_hc_native::ntWeightRead<std::uint32_t>(src + 8u);
             };
             const auto consume_iq3xxs = [&](unsigned bk, uint2 idx, std::uint32_t sgn) -> float {
                 const std::uint32_t code4 = ((sgn >> 7) & 1u) | (((sgn >> 15) & 1u) << 1) |
@@ -761,24 +748,20 @@ __device__ __forceinline__ bool fastDownPeeledCodedQ4K5K(
     const bool wave_has_sh = waveUniform(sh_overlapped && (wave >= 2u) && (((wave - 2u) << 5) < shared_tasks));
     const bool has2 = wave_has2 && (tid + 2048u < routed_tasks);
     const bool has_sh = wave_has_sh && (sh_pair < shared_tasks);
-    unsigned sh_sb = 0u, sh_lc = 0u;
+    // Keep consume_coded(it1) inside each uniform wave branch with branch-free clamped prefetch so
+    // SIInsertWaitcnts keeps Pass 2 (vmcnt(4)) and Shared Q8_0 (vmcnt(2)) in flight during Pass 1!
     if (wave_has2) {
-        if (has2) {
-            step_il(it1, lc1, it2, lc2);
-            load_coded(it2, lc2, w0, qh0, s0, m0, sh0);
-        }
-    } else if (wave_has_sh) {
-        if (has_sh) {
-            div_col.divmod(sh_pair, sh_sb, sh_lc);
-            const std::size_t sidx = std::size_t(sh_sb) * H + (owned_begin + sh_lc);
-            w0 = full_hc_native::ntWeightRead<int4>(sh_pay + sidx * 32u + sh_hp * 16u);
-            s0 = (sh_hp == 0u) ? globalWeight<std::uint16_t>(sh_sc + sidx) : 0u;
-        }
-    }
-    consume_coded(tid + 1024u, it1, w1, qh1, s1, m1, sh1);
-    if (wave_has2) {
+        step_il(it1, lc1, it2, lc2);
+        load_coded(has2 ? it2 : it1, has2 ? lc2 : lc1, w0, qh0, s0, m0, sh0);
+        consume_coded(tid + 1024u, it1, w1, qh1, s1, m1, sh1);
         if (has2) consume_coded(tid + 2048u, it2, w0, qh0, s0, m0, sh0);
     } else if (wave_has_sh) {
+        unsigned sh_sb = 0u, sh_lc = 0u;
+        div_col.divmod(has_sh ? sh_pair : 0u, sh_sb, sh_lc);
+        const std::size_t sidx = std::size_t(sh_sb) * H + (owned_begin + sh_lc);
+        w0 = full_hc_native::ntWeightRead<int4>(sh_pay + sidx * 32u + sh_hp * 16u);
+        s0 = globalWeight<std::uint16_t>(sh_sc + sidx);
+        consume_coded(tid + 1024u, it1, w1, qh1, s1, m1, sh1);
         if (has_sh) {
             const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>((q8_lds + routed_items + sh_sb)->codes);
             const int4 av = ldsLoadInt4(a128, sh_hp);
@@ -795,6 +778,8 @@ __device__ __forceinline__ bool fastDownPeeledCodedQ4K5K(
                         static_cast<std::uint16_t>(s0), 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
             }
         }
+    } else {
+        consume_coded(tid + 1024u, it1, w1, qh1, s1, m1, sh1);
     }
     return sh_overlapped;
 }
@@ -858,26 +843,18 @@ __device__ __forceinline__ bool fastDownPeeledGeneric(
         const bool sh_overlapped = waveUniform(sh_rdy && shared_tasks <= 448u && routed_tasks <= 2176u);
         const bool wave_has_sh = waveUniform(sh_overlapped && (wave >= 2u) && (((wave - 2u) << 5) < shared_tasks));
         const bool has_sh = wave_has_sh && (sh_pair_ov < shared_tasks);
-        unsigned sh_sb = 0u, sh_lc = 0u;
-        int4 sh_w{};
-        std::uint16_t sh_sv = 0u;
         if (wave_has2) {
-            if (has2) {
-                step_il(it1, lc1, it2, lc2);
-                load_fast_op(it2, lc2, op0);
-            }
-        } else if (wave_has_sh) {
-            if (has_sh) {
-                div_col.divmod(sh_pair_ov, sh_sb, sh_lc);
-                const std::size_t sidx = std::size_t(sh_sb) * H + (owned_begin + sh_lc);
-                sh_w = full_hc_native::ntWeightRead<int4>(sh_pay + sidx * 32u + sh_hp_ov * 16u);
-                sh_sv = (sh_hp_ov == 0u) ? globalWeight<std::uint16_t>(sh_sc + sidx) : 0u;
-            }
-        }
-        consume_fast_op(tid + 1024u, it1, op1);
-        if (wave_has2) {
+            step_il(it1, lc1, it2, lc2);
+            load_fast_op(has2 ? it2 : it1, has2 ? lc2 : lc1, op0);
+            consume_fast_op(tid + 1024u, it1, op1);
             if (has2) consume_fast_op(tid + 2048u, it2, op0);
         } else if (wave_has_sh) {
+            unsigned sh_sb = 0u, sh_lc = 0u;
+            div_col.divmod(has_sh ? sh_pair_ov : 0u, sh_sb, sh_lc);
+            const std::size_t sidx = std::size_t(sh_sb) * H + (owned_begin + sh_lc);
+            const int4 sh_w = full_hc_native::ntWeightRead<int4>(sh_pay + sidx * 32u + sh_hp_ov * 16u);
+            const std::uint16_t sh_sv = globalWeight<std::uint16_t>(sh_sc + sidx);
+            consume_fast_op(tid + 1024u, it1, op1);
             if (has_sh) {
                 const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>((q8_lds + routed_items + sh_sb)->codes);
                 const int4 av = ldsLoadInt4(a128, sh_hp_ov);
@@ -893,15 +870,19 @@ __device__ __forceinline__ bool fastDownPeeledGeneric(
                             full_d, 0, (q8_lds + routed_items + sh_sb)->scale, sh_sv, 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0);
                 }
             }
+        } else {
+            consume_fast_op(tid + 1024u, it1, op1);
         }
         return sh_overlapped;
     } else {
-        if (wave_has2 && has2) {
+        if (wave_has2) {
             step_il(it1, lc1, it2, lc2);
-            load_fast_op(it2, lc2, op0);
+            load_fast_op(has2 ? it2 : it1, has2 ? lc2 : lc1, op0);
+            consume_fast_op(tid + 1024u, it1, op1);
+            if (has2) consume_fast_op(tid + 2048u, it2, op0);
+        } else {
+            consume_fast_op(tid + 1024u, it1, op1);
         }
-        consume_fast_op(tid + 1024u, it1, op1);
-        if (wave_has2 && has2) consume_fast_op(tid + 2048u, it2, op0);
         return false;
     }
 }
