@@ -11,10 +11,12 @@
  */
 #include "utils/DeepSeekV4TensorParallelFixture.h"
 #include "backends/BackendManager.h"
+#include "backends/cuda/CUDAGraphCapture.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
+#include "kernels/cuda/moe/CUDAShardedFFNFold.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "loaders/GPUVramPreflight.h"
 #include "loaders/PreparedWeightStore.h"
@@ -394,4 +396,73 @@ TEST(DeepSeekV4CUDAShardReplay, FlashWidthOriginalProjectionsOnOnePhysicalGPU)
             for (int participant = 1; participant < kDegree; ++participant) reduced += partials[participant][row*4096+c];
             ASSERT_NEAR(reduced,originalDot(row,c,0,0,8192),4e-5f) << row << ',' << c;
         }
+}
+
+/** @test The native fold preserves FP32 route order and skips stale physical suffixes on replay. */
+TEST(DeepSeekV4CUDAShardReplay, UngatedSharedFoldUsesExactLiveRows)
+{
+    const auto device = DeviceId::cuda(0);
+    checkCUDA(cudaSetDevice(0), "select original fold device");
+    ASSERT_NE(getBackendFor(device), nullptr);
+    ReplayStream stream;
+    constexpr int capacity = 9, hidden = 259, top_k = 3;
+    constexpr float guard = -22031.f;
+    constexpr std::size_t elements = capacity * hidden;
+    FP32Tensor routes({capacity * top_k, hidden}, DeviceId::cpu());
+    FP32Tensor shared({capacity, hidden}, DeviceId::cpu());
+    FP32Tensor routed({capacity, hidden}, DeviceId::cpu());
+    FP32Tensor combined({capacity, hidden}, DeviceId::cpu());
+    const auto source = routes.mutable_data();
+    const auto shared_source = shared.mutable_data();
+    for (int r = 0; r < capacity; ++r)
+        for (int h = 0; h < hidden; ++h)
+        {
+            // Slot 1 rounds away in the first addition for odd columns.
+            // Regrouping slots or bringing shared into the reduction changes this result.
+            source[(r * top_k + 0) * hidden + h] = 0x1p24f;
+            source[(r * top_k + 1) * hidden + h] = h % 2 ? 1.f : 2.f;
+            source[(r * top_k + 2) * hidden + h] = -0x1p24f;
+            shared_source[r * hidden + h] = float(r + h % 4) + 0.25f;
+        }
+    std::fill_n(routed.mutable_data(), elements, guard);
+    std::fill_n(combined.mutable_data(), elements, guard);
+    for (auto *tensor : std::array{&routes, &shared, &routed, &combined})
+        TransferEngine::prepareDeviceInput(tensor, device, stream.handle);
+    INT32Tensor live({1}, std::vector<std::int32_t>{0});
+    TransferEngine::prepareDeviceInput(&live, device, stream.handle);
+    auto *count = static_cast<std::int32_t *>(live.gpu_data_ptr());
+    ASSERT_NE(count, nullptr);
+    const cuda::moe::UngatedShardFold args{DeviceRowRange::deviceCounted(capacity, count), hidden, top_k,
+        static_cast<const float *>(routes.gpu_data_ptr()), static_cast<const float *>(shared.gpu_data_ptr()),
+        static_cast<float *>(routed.gpu_data_ptr()), static_cast<float *>(combined.gpu_data_ptr())};
+    ASSERT_FALSE(cuda::moe::launchUngatedShardFold(args, nullptr));
+    CUDAGraphCapture graph(stream.handle, 0);
+    ASSERT_TRUE(graph.beginCapture());
+    ASSERT_TRUE(cuda::moe::launchUngatedShardFold(args, stream.handle));
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_EQ(graph.computeNodeCount(), 2u);
+    ASSERT_TRUE(graph.instantiate());
+    EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
+    const std::vector<float> guards(elements, guard);
+    std::vector<float> actual_routed(elements), actual_combined(elements);
+    for (const int active : {capacity, 3, 0, 1, capacity})
+    {
+        SCOPED_TRACE(active);
+        for (float *dst : {args.routed, args.combined})
+            checkCUDA(cudaMemcpyAsync(dst, guards.data(), elements * sizeof(float), cudaMemcpyHostToDevice, stream.handle),
+                "restore inactive guard rows");
+        checkCUDA(cudaMemcpyAsync(count, &active, sizeof(active), cudaMemcpyHostToDevice, stream.handle), "publish original live count");
+        ASSERT_TRUE(graph.launch());
+        checkCUDA(cudaMemcpyAsync(actual_routed.data(), args.routed, elements * sizeof(float), cudaMemcpyDeviceToHost, stream.handle), "observe routed fold");
+        checkCUDA(cudaMemcpyAsync(actual_combined.data(), args.combined, elements * sizeof(float), cudaMemcpyDeviceToHost, stream.handle), "observe local combined fold");
+        checkCUDA(cudaStreamSynchronize(stream.handle), "observe original stream complete");
+        for (int r = 0; r < capacity; ++r)
+            for (int h = 0; h < hidden; ++h)
+            {
+                const auto i = r * hidden + h;
+                const float fold = h % 2 ? 0.f : 2.f;
+                EXPECT_EQ(actual_routed[i], r < active ? fold : guard);
+                EXPECT_EQ(actual_combined[i], r < active ? shared_source[i] + fold : guard);
+            }
+    }
 }

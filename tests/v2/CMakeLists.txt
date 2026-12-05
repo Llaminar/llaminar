@@ -1130,10 +1130,20 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_deepseek4_cuda_shard_replay PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4ShardReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_shard_replay>
+            --gtest_filter=DeepSeekV4CUDAShardReplay.FlashWidthOriginalProjectionsOnOnePhysicalGPU
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;TP;GraphCapture;Replay;PhysicalMemoryAuthority;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ShardReplay)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4UngatedSharedFoldReplay
+            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_shard_replay>
+                --gtest_filter=DeepSeekV4CUDAShardReplay.UngatedSharedFoldUsesExactLiveRows
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;TP;GraphCapture;Replay;Regression"
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4UngatedSharedFoldReplay)
+    endif()
     # CUDA replay of the compact-KV kernels against the CPU bundle (byte-exact
     # QAT/packing incl. subnormals under fast-math FTZ, bit-identical indexer
     # scores, bounded-scratch selection) and the captured production stages

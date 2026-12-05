@@ -5,6 +5,10 @@
 #include "CUDAMoEDecodeRouterBody.cuh"
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
 #include "CUDAOriginalFloatingExpertDot.cuh"
+#include "CUDAShardedFFNFold.h"
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
+
+#include <limits>
 
 namespace
 {
@@ -1157,6 +1161,29 @@ namespace
             static_cast<size_t>(n)] = sum;
     }
 
+    /** @brief Fold original route slots in order and add the shared partial in the same pass. */
+    __global__ void ungatedShardFoldKernel(llaminar2::cuda::moe::UngatedShardFold a, unsigned column_tiles)
+    {
+        const auto row = blockIdx.x / column_tiles;
+        const auto column = (blockIdx.x % column_tiles) * blockDim.x + threadIdx.x;
+        if (column >= static_cast<unsigned>(a.hidden)) return;
+        const auto out = std::size_t(row) * a.hidden + column;
+        const auto sum = llaminar2::device_ordered_route_fold::sum(
+            a.routes + std::size_t(row) * a.top_k * a.hidden + column, a.hidden, a.top_k);
+        a.routed[out] = sum;
+        a.combined[out] = __fadd_rn(a.shared[out], sum);
+    }
+
+#if CUDART_VERSION >= 13000
+    /** @brief The original count controls launch extent; zero live rows disable the fold. */
+    __global__ void selectUngatedShardFoldGrid(cudaGraphDeviceNode_t handle, llaminar2::DeviceRowRange rows,
+        unsigned column_tiles)
+    {
+        const auto blocks = static_cast<unsigned>(rows.activeRows()) * column_tiles;
+        if (blocks && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
+        if (cudaGraphKernelNodeSetEnabled(handle, blocks != 0u) != cudaSuccess) __trap();
+    }
+#endif
 } // namespace
 
 #include "CUDAResidentPackedExpertDecode.inc"
@@ -1970,6 +1997,39 @@ namespace
 
 namespace llaminar2::cuda::moe
 {
+    bool launchUngatedShardFold(UngatedShardFold args, void *stream)
+    {
+        const auto native = static_cast<cudaStream_t>(stream);
+        if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+            args.hidden <= 0 || args.top_k <= 0 || !args.routes || !args.shared || !args.routed || !args.combined)
+            return false;
+        constexpr unsigned threads = 256;
+        auto tiles = (static_cast<unsigned>(args.hidden) + threads - 1) / threads;
+        const auto rows = static_cast<unsigned>(args.rows.physicalRows());
+        if (rows > static_cast<unsigned>(std::numeric_limits<int>::max()) / tiles) return false;
+        if (!args.rows.countOwner())
+        {
+            ungatedShardFoldKernel<<<rows * tiles, threads, 0, native>>>(args, tiles);
+            return finishLaunch("ungated FFN shard fold");
+        }
+#if CUDART_VERSION >= 13000
+        cudaGraphDeviceNode_t handle{};
+        void *control_args[]{&handle, &args.rows, &tiles};
+        void *work_args[]{&args, &tiles};
+        cudaKernelNodeParams control{}, work{};
+        control.func = reinterpret_cast<void *>(selectUngatedShardFoldGrid);
+        control.gridDim = control.blockDim = dim3(1);
+        control.kernelParams = control_args;
+        work.func = reinterpret_cast<void *>(ungatedShardFoldKernel);
+        work.gridDim = dim3(1); // Must be updated before every native submission.
+        work.blockDim = dim3(threads);
+        work.kernelParams = work_args;
+        return appendCUDADeferredKernelLaunch(native, control, std::size(control_args), work) == cudaSuccess;
+#else
+        return false;
+#endif
+    }
+
     /** @copydoc RetainedGroupedFFNProgram::prepare */
     RetainedGroupedFFNProgram RetainedGroupedFFNProgram::prepare(DeviceId device,
         RetainedGroupedFFNRange range, void* stream, uint64_t generation)

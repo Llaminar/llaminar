@@ -194,6 +194,9 @@ namespace llaminar2
     /** @brief Frozen local execution composition, independent of the final native collective. */
     enum class MoEIntermediateShardFFNExecution { Staged, ResidentCandidate };
 
+    /** @brief Model-owned shared contribution arithmetic, independent of SwiGLU inside the expert. */
+    enum class MoEIntermediateShardSharedContribution { ReplicatedSigmoidGate, Ungated };
+
     /** @brief Existing shared producer and the one explicitly ordered final FFN collective. */
     struct MoEIntermediateShardFFNFinalization
     {
@@ -203,7 +206,9 @@ namespace llaminar2
         const TensorParallelConfig *shared_partition = nullptr; ///< Original dense/shared TP assignment; absent only for an original SingleDevice full source.
         MoEIntermediateShardTensorBinding local_combined; ///< Distinct admitted FP32 H bank, reduced in place.
         TPAllreduceStage::Params final_sum; ///< Original transport/sidebands; must declare CanonicalRankOrder and FP32.
-        std::string prefix; ///< Unique graph identity for the local gate-add and final sum.
+        std::string prefix; ///< Unique graph identity for the local combine and final sum.
+        MoEIntermediateShardSharedContribution shared_contribution =
+            MoEIntermediateShardSharedContribution::ReplicatedSigmoidGate;
     };
 
     /** @brief Complete FFN publication only after the declared native ordered sum. */

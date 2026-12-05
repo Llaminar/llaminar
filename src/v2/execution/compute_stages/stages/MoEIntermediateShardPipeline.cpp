@@ -46,6 +46,7 @@
 #include "transfer/TransferEngine.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/moe/CUDARetainedHCFFN.h"
+#include "kernels/cuda/moe/CUDAShardedFFNFold.h"
 #endif
 #ifdef HAVE_ROCM
 #include "kernels/rocm/moe/ROCmMoEKernel.h"
@@ -550,13 +551,26 @@ namespace
         }
     };
 
+    /** @brief Additional original local operands when the model adds a shared partial without a sigmoid. */
+    struct UngatedSharedFold
+    {
+        MoEIntermediateShardTensorBinding shared;
+        MoEIntermediateShardTensorBinding combined;
+    };
+
     /** @brief Thin production compute leaf, with no private scratch or collective authority. */
     class Stage final : public IComputeStage, public IWorkspaceConsumer
     {
     public:
         /** @brief Freeze one phase of the source-authenticated local transaction. */
-        Stage(std::shared_ptr<Binding> binding, Phase phase, std::string name)
-            : IComputeStage(binding->device()), binding_(std::move(binding)), phase_(phase), name_(std::move(name)) {}
+        Stage(std::shared_ptr<Binding> binding, Phase phase, std::string name,
+            std::optional<UngatedSharedFold> ungated = std::nullopt)
+            : IComputeStage(binding->device()), binding_(std::move(binding)), phase_(phase), name_(std::move(name)),
+              ungated_(std::move(ungated))
+        {
+            if (ungated_ && (phase_ != Phase::Fold || !device().is_cuda() || binding_->directRoutedPublish()))
+                throw std::invalid_argument("Ungated shared fold requires the CUDA original route-slot producer");
+        }
         /** @return Exact original cold binding, for lossless final FFN lowering only. */
         const std::shared_ptr<Binding> &binding() const noexcept { return binding_; }
         /** @return The immutable local phase authenticated by the finalizer. */
@@ -569,7 +583,12 @@ namespace
         std::uint64_t graphCaptureVariantSignature() const override
         {
             binding_->validatePreparedStorage();
-            const auto value = (binding_->signature ^ std::uint64_t(phase_)) * kFNV1a64Prime;
+            auto value = (binding_->signature ^ std::uint64_t(phase_)) * kFNV1a64Prime;
+            if (ungated_)
+            {
+                value = (value ^ reinterpret_cast<std::uintptr_t>(ungated_->shared.tensor->gpu_data_ptr())) * kFNV1a64Prime;
+                value = (value ^ reinterpret_cast<std::uintptr_t>(ungated_->combined.tensor->gpu_data_ptr())) * kFNV1a64Prime;
+            }
             return value ? value : 1;
         }
         /** @return Only the original GPU backend can execute this participant. */
@@ -608,7 +627,27 @@ namespace
             execution.requirePreparedOutput(output().tensor);
             if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 execution.requirePreparedOutput(binding_->params.output.tensor);
-            if (!binding_->execute(phase_, execution.nativeStream())) return false;
+            if (ungated_)
+            {
+#ifdef HAVE_CUDA
+                binding_->validatePreparedStorage();
+                const auto &p = binding_->params;
+                execution.requirePreparedInput(ungated_->shared.tensor);
+                execution.requirePreparedOutput(ungated_->combined.tensor);
+                if (!cuda::moe::launchUngatedShardFold({
+                        p.live_rows.value_or(DeviceRowRange::fullyActive(p.rows)),
+                        static_cast<int>(binding_->original.modelColumns()), p.top_k,
+                        static_cast<const float *>(p.route_partials.tensor->gpu_data_ptr()),
+                        static_cast<const float *>(ungated_->shared.tensor->gpu_data_ptr()),
+                        static_cast<float *>(p.output.tensor->gpu_data_ptr()),
+                        static_cast<float *>(ungated_->combined.tensor->gpu_data_ptr())}, execution.nativeStream()))
+                    throw std::runtime_error("CUDA original ungated shared/routed FFN fold could not record live work");
+                execution.publish(ungated_->combined.tensor);
+#else
+                throw std::logic_error("CUDA ungated shared/routed FFN fold was not compiled");
+#endif
+            }
+            else if (!binding_->execute(phase_, execution.nativeStream())) return false;
             if (phase_ == Phase::Fold)
                 PerfStatsCollector::addCounter("moe_intermediate_shard",
                     binding_->directRoutedPublish() ? "local_route_fold_published" : "local_route_fold_enqueued", 1.0,
@@ -629,6 +668,7 @@ namespace
             // publishes routed coherence. Both stages keep their original DAG.
             if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 contract.addOutput(binding_->params.output.id);
+            if (ungated_) contract.addInput(ungated_->shared.id).addOutput(ungated_->combined.id);
             return contract.addOutput(output().id);
         }
         /** @return External tensor shape/type declarations; no storage is allocated here. */
@@ -639,6 +679,11 @@ namespace
             for (const auto &input : inputs()) requirements.addInput("fragment_input_" + std::to_string(index++),
                 input.tensor->shape(), toBufferTensorType(input.tensor->native_type()));
             requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
+            if (ungated_)
+            {
+                requirements.addInput("ungated_shared", ungated_->shared.tensor->shape(), BufferTensorType::FP32);
+                requirements.addOutput("local_combined", ungated_->combined.tensor->shape(), BufferTensorType::FP32);
+            }
             if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 requirements.addOutput("fragment_early_routed", binding_->params.output.tensor->shape(), BufferTensorType::FP32);
             return requirements;
@@ -684,6 +729,7 @@ namespace
         const std::shared_ptr<Binding> binding_;
         const Phase phase_;
         const std::string name_;
+        const std::optional<UngatedSharedFold> ungated_;
         const std::array<MoEIntermediateShardTensorBinding, 3> compute_inputs_{
             binding_->params.hidden, binding_->params.routing_indices, binding_->params.routing_weights};
         const std::array<MoEIntermediateShardTensorBinding, 1> fold_inputs_{binding_->params.route_partials};
@@ -825,6 +871,9 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
     if(finalization.execution!=MoEIntermediateShardFFNExecution::Staged &&
        finalization.execution!=MoEIntermediateShardFFNExecution::ResidentCandidate)
         throw std::invalid_argument("Unknown intermediate-shard FFN execution policy");
+    const bool ungated = finalization.shared_contribution == MoEIntermediateShardSharedContribution::Ungated;
+    if (!ungated && finalization.shared_contribution != MoEIntermediateShardSharedContribution::ReplicatedSigmoidGate)
+        throw std::invalid_argument("Unknown intermediate-shard shared contribution policy");
     const auto *routed_node = graph.getNode(routed.producer);
     const auto *fold = routed_node ? dynamic_cast<const Stage *>(routed_node->stage.get()) : nullptr;
     if (!fold || fold->phase() != Phase::Fold)
@@ -880,7 +929,13 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
     finalization.shared_weights->validateForGraph();
     const auto *gate_input = finalization.shared_weights->optionalLayerForDevice(
         binding->layer, "ffn_gate_inp_shexp.weight", binding->device());
-    if (!gate_input || !gate_input->immutable || !gate_input->tensor_owner ||
+    if (ungated)
+    {
+        if (gate_input || !binding->device().is_cuda() || binding->directRoutedPublish() ||
+            finalization.execution != MoEIntermediateShardFFNExecution::Staged)
+            throw std::invalid_argument("Ungated FFN requires an original CUDA route-slot source with no shared input gate");
+    }
+    else if (!gate_input || !gate_input->immutable || !gate_input->tensor_owner ||
         gate_input->tensor_owner.get() != gate_input->tensor || gate_input->identity.model_id != p.family->model() ||
         gate_input->identity.role != WeightRole::SharedExpertInputGate ||
         gate_input->identity.tp_rank_or_device_index != int(member) ||
@@ -889,7 +944,7 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
         gate_input->slice.row_count != std::size_t(routed.model_columns) || gate_input->slice.col_count != 1 ||
         gate_input->slice.expert_start || gate_input->slice.expert_count || !gate_input->slice.expert_ids.empty())
         throw std::invalid_argument("Final FFN requires the original replicated shared input-gate binding");
-    auto *shared_gate = gate_input->tensor;
+    auto *shared_gate = gate_input ? gate_input->tensor : nullptr;
     const auto scope = "Final FFN layer=" + std::to_string(binding->layer) +
         " device=" + binding->device().toString() + " member=" + std::to_string(member) +
         " original_participant=" + std::to_string(cohort.participants()[member].participant_id);
@@ -996,10 +1051,10 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
 
     auto *combined = dynamic_cast<TensorBase *>(finalization.local_combined.tensor);
     const auto elements = std::size_t(p.rows) * h;
-    if (!shared_gate || shared_gate->native_type() != TensorType::FP32 ||
-        shared_gate->numel() != h || !combined || combined->native_type() != TensorType::FP32 ||
-        combined->numel() < elements || s.output->native_type() != TensorType::FP32 || s.output->numel() < elements)
-        throw std::invalid_argument("Final FFN requires the prepared FP32 H gate and admitted FP32 shared/combined banks");
+    if ((!ungated && (!shared_gate || shared_gate->native_type() != TensorType::FP32 || shared_gate->numel() != h)) ||
+        !combined || combined->native_type() != TensorType::FP32 || combined->numel() < elements ||
+        s.output->native_type() != TensorType::FP32 || s.output->numel() < elements)
+        throw std::invalid_argument("Final FFN requires admitted FP32 shared/combined banks and the declared gate policy");
     const std::array arenas{p.hidden, p.routing_indices, p.routing_weights, p.route_partials, p.output,
         MoEIntermediateShardTensorBinding{s.output, s.output_buffer_id}, finalization.local_combined};
     for (std::size_t i = 0; i < arenas.size(); ++i)
@@ -1008,10 +1063,11 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
                 (arenas[i].tensor->gpu_data_ptr() && arenas[i].tensor->gpu_data_ptr() == arenas[j].tensor->gpu_data_ptr()))
                 throw std::invalid_argument("Final FFN requires distinct original routed, shared and combined arena roles");
 
-    for (const auto &arena : arenas)
-        if (shared_gate == arena.tensor || (shared_gate->gpu_data_ptr() &&
-            shared_gate->gpu_data_ptr() == arena.tensor->gpu_data_ptr()))
-            throw std::invalid_argument("Final FFN gate weight cannot alias mutable activation storage");
+    if (shared_gate)
+        for (const auto &arena : arenas)
+            if (shared_gate == arena.tensor || (shared_gate->gpu_data_ptr() &&
+                shared_gate->gpu_data_ptr() == arena.tensor->gpu_data_ptr()))
+                throw std::invalid_argument("Final FFN gate weight cannot alias mutable activation storage");
     auto sum = std::move(finalization.final_sum);
     auto *tp = dynamic_cast<ILocalTPContext *>(sum.tp_ctx);
     if (!tp || sum.device_id != binding->device() || tp->degree() != int(cohort.participants().size()) ||
@@ -1045,6 +1101,28 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
     if ((!sum.stage_name.empty() && sum.stage_name != sum_name) || graph.getNode(gate_name) || graph.getNode(sum_name))
         throw std::logic_error("Final FFN node identity already exists or differs from the declared sum");
     sum.stage_name = sum_name;
+    if (ungated)
+    {
+        const auto compute_name = p.prefix + "local_fragment_compute";
+        const auto *node = graph.getNode(compute_name);
+        const auto *compute = node ? dynamic_cast<const Stage *>(node->stage.get()) : nullptr;
+        if (!compute || compute->binding() != binding || compute->phase() != Phase::Compute ||
+            !graph.hasDependency(routed.producer, compute_name) ||
+            graph.hasPath(routed.producer, finalization.shared_ffn_node) ||
+            graph.hasPath(finalization.shared_ffn_node, compute_name))
+            throw std::logic_error("Ungated FFN requires ordered original routed scratch, shared scratch, and fold roles");
+        auto sum_stage = std::make_unique<TPAllreduceStage>(std::move(sum));
+        auto combine = std::make_unique<Stage>(binding, Phase::Fold, routed.producer,
+            UngatedSharedFold{{s.output, s.output_buffer_id}, finalization.local_combined});
+        // Compute and shared may reuse scratch. Delay the original ordered
+        // fold, not the routed projection, and consume shared in that same pass.
+        graph.replaceClosedLocalRegion({routed.producer}, routed.producer, std::move(combine));
+        graph.addTypedDependency(finalization.shared_ffn_node, compute_name, GraphDependencyKind::ScratchOrder);
+        graph.addTypedDependency(routed.producer, finalization.shared_ffn_node);
+        graph.addNode(sum_name, std::move(sum_stage), binding->device());
+        graph.addTypedDependency(sum_name, routed.producer);
+        return {sum_name, finalization.local_combined, p.family, p.live_rows, p.rows, routed.model_columns, p.phase};
+    }
     SharedExpertGateStage::Params epilogue;
     epilogue.device_id = binding->device(); epilogue.input = s.input; epilogue.gate_inp = shared_gate;
     epilogue.shared_output = s.output; epilogue.routed_residual = dynamic_cast<TensorBase *>(p.output.tensor);

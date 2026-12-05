@@ -2778,11 +2778,15 @@ namespace llaminar2
         const auto shared_node = prefix + "shared_expert_ffn";
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);
         graph.addDependency(shared_node, norm);
-        // Routed and shared stages borrow the admitted gate/up scratch in
-        // sequence unless the scratchless ROCm dual-Q8 concurrent side-lane path is active.
-        if (!rocm_concurrent_dual_q8_shared)
+        // DeepSeek has a shared SwiGLU FFN, but no additional learned sigmoid.
+        // Its finalizer places shared scratch after routed compute and folds
+        // both partials together before the same explicit native FP32 sum.
+        const bool ungated = config_.deepseek_v4 && !config_.moe.shared_expert_gate;
+        if (!ungated && !rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
+        if (ungated)
+            finish.shared_contribution = MoEIntermediateShardSharedContribution::Ungated;
         if(config_.flash_next && !mtp && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
             (config_.qfn_resident_ffn_candidate || qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan && config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
