@@ -121,14 +121,4 @@ private:
     std::size_t retained_bytes_, host_staging_bytes_, device_staging_bytes_;
 };
 
-/**
- * @brief Resolve one native draft binding without consulting the target or mutable source cache.
- * @param frozen Complete sidecar weight set returned from materialization.
- * @param source Manifest-owned original draft descriptor.
- * @param layer Exact layer ordinal, or -1 for global.
- * @param device Exact graph participant to which the binding belongs.
- * @return Immutable original binding from the sidecar's frozen namespace.
- */
-const WeightBinding &requireDSparkDraftWeight(const FrozenModelWeightSet &frozen, const DSparkWeightSource &source,
-                                              int layer, DeviceId device);
 } // namespace llaminar2::deepseek4

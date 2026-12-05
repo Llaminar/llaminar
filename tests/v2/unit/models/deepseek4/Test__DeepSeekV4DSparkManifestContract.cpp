@@ -425,11 +425,16 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparesAndRetiresOnlyTheOriginalCPUSidecar)
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), 0u);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, staging), joined.find(allocator)->bytes(staging));
-        const auto &fc = requireDSparkDraftWeight(sidecar.frozen(), quote.manifest().global(DSparkGlobalWeight::MainProjection), -1, device);
+        const auto &fc = sidecar.global(DSparkGlobalWeight::MainProjection);
         ASSERT_TRUE(fc.prepared);
-        EXPECT_NE(sidecar.manager().preparedWeightStore()->gemmKernel(*fc.prepared), nullptr);
-        EXPECT_THROW(requireDSparkDraftWeight(sidecar.frozen(), quote.manifest().global(DSparkGlobalWeight::TargetEmbedding), -1, device),
-            std::invalid_argument);
+        EXPECT_EQ(fc.identity.model_id, quote.weightPlan().strategy().model_id);
+        EXPECT_NE(fc.identity.model_id, targetId);
+        auto &gemm = sidecar.globalGemm(DSparkGlobalWeight::MainProjection);
+        EXPECT_EQ(&sidecar.globalGemm(DSparkGlobalWeight::MainProjection), &gemm);
+        EXPECT_EQ(sidecar.stage(0, DSparkStageWeight::KV).identity.canonical_name, "blk.0.attn_kv.weight");
+        EXPECT_THROW(sidecar.stage(quote.manifest().stages(), DSparkStageWeight::KV), std::out_of_range);
+        EXPECT_THROW(sidecar.global(DSparkGlobalWeight::TargetEmbedding), std::invalid_argument);
+        EXPECT_THROW(sidecar.globalGemm(DSparkGlobalWeight::MainNorm), std::invalid_argument);
     }
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);

@@ -14,12 +14,20 @@
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/WeightManager.h"
 
+#include <string_view>
+
 namespace llaminar2::deepseek4
 {
 /** @brief Keep the complete draft freeze and its original loader/manager alive through graph retirement. */
 class DeepSeekV4DSparkPreparedSidecar final
 {
 public:
+    DeepSeekV4DSparkPreparedSidecar(const DeepSeekV4DSparkPreparedSidecar &) = delete;
+    DeepSeekV4DSparkPreparedSidecar &operator=(const DeepSeekV4DSparkPreparedSidecar &) = delete;
+    DeepSeekV4DSparkPreparedSidecar(DeepSeekV4DSparkPreparedSidecar &&) noexcept = default;
+    // Replacing a live owner member-by-member could retire the loader before its borrowers.
+    DeepSeekV4DSparkPreparedSidecar &operator=(DeepSeekV4DSparkPreparedSidecar &&) = delete;
+
     /**
      * @brief Materialize the already admitted active pair after ordinary staging retirement.
      * @param target Original target and sealed draft loader lifetime.
@@ -50,22 +58,75 @@ public:
         auto frozen = draft->materialize(quote.weightPlan());
         if (!draft->prepareWeightsForDevice(frozen, device, /*include_expert_jobs=*/true))
             throw std::runtime_error("DeepSeek-V4 DSpark native paired weight preparation failed");
-        return DeepSeekV4DSparkPreparedSidecar(std::move(target), std::move(draft), std::move(frozen));
+        return DeepSeekV4DSparkPreparedSidecar(std::move(target), std::move(draft), std::move(frozen), device);
     }
 
-    /** @return Original frozen draft bindings; target vocabulary tables are absent. */
-    const FrozenModelWeightSet &frozen() const noexcept { return frozen_; }
-    /** @return Original draft consumer lookup and expert preparation owner. */
-    WeightManager &manager() const noexcept { return *manager_; }
+    /**
+     * @brief Borrow an original sidecar global operand for this owner's lifetime.
+     * @param role Manifested draft role; target vocabulary roles are rejected.
+     * @return Immutable binding from this owner's exact device and namespace.
+     */
+    const WeightBinding &global(DSparkGlobalWeight role) const
+    {
+        return resolve(target_->concreteLoader().dsparkManifest()->global(role), -1);
+    }
+
+    /**
+     * @brief Borrow an original sidecar layer operand for this owner's lifetime.
+     * @param layer Exact manifested draft stage ordinal.
+     * @param role Role within that stage.
+     * @return Immutable binding from this owner's exact device and namespace.
+     */
+    const WeightBinding &stage(std::size_t layer, DSparkStageWeight role) const
+    {
+        const auto &source = target_->concreteLoader().dsparkManifest()->stage(layer, role);
+        return resolve(source, static_cast<int>(layer));
+    }
+
+    /**
+     * @brief Borrow a prepared global GEMM from this owner, never from an external prepared ref.
+     * @param role Manifested global draft projection role.
+     * @return Original prepared kernel, valid only while this owner lives.
+     * @throws std::invalid_argument For a role that does not own a prepared GEMM.
+     */
+    ITensorGemm &globalGemm(DSparkGlobalWeight role) const
+    {
+        const auto &binding = global(role);
+        auto *kernel = binding.prepared ? manager_->preparedWeightStore()->gemmKernel(*binding.prepared) : nullptr;
+        if (!kernel)
+            throw std::invalid_argument("DeepSeek-V4 DSpark: draft role has no original prepared GEMM");
+        return *kernel;
+    }
 
 private:
+    /** @brief Resolve only this owner's declared source and exact execution device. */
+    const WeightBinding &resolve(const DSparkWeightSource &source, int layer) const
+    {
+        if (source.file != DSparkFile::Draft)
+            throw std::invalid_argument("DeepSeek-V4 DSpark: a target role is not a prepared draft operand");
+        const auto &name = source.tensor.name;
+        std::string_view lookup = name;
+        if (layer >= 0)
+        {
+            const auto prefix = "blk." + std::to_string(layer) + ".";
+            if (!lookup.starts_with(prefix))
+                throw std::invalid_argument("DeepSeek-V4 DSpark: wrong draft layer source scope");
+            lookup.remove_prefix(prefix.size());
+        }
+        const auto *binding = frozen_.optionalLayerForDevice(layer, std::string(lookup), device_);
+        if (!binding || !binding->immutable || binding->identity.canonical_name != name || !binding->tensor)
+            throw std::invalid_argument("DeepSeek-V4 DSpark: missing exact native binding " + name);
+        return *binding;
+    }
+
     /** @brief Declare lifetime ordering: frozen leases, manager, then original loader retire. */
     DeepSeekV4DSparkPreparedSidecar(std::shared_ptr<ModelContext> target, std::unique_ptr<WeightManager> manager,
-        FrozenModelWeightSet frozen)
-        : target_(std::move(target)), manager_(std::move(manager)), frozen_(std::move(frozen)) {}
+        FrozenModelWeightSet frozen, DeviceId device)
+        : target_(std::move(target)), manager_(std::move(manager)), frozen_(std::move(frozen)), device_(device) {}
 
-    std::shared_ptr<ModelContext> target_;
+    std::shared_ptr<const ModelContext> target_;
     std::unique_ptr<WeightManager> manager_;
     FrozenModelWeightSet frozen_;
+    DeviceId device_;
 };
 } // namespace llaminar2::deepseek4

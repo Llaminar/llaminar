@@ -408,23 +408,4 @@ PhysicalMemoryPlanBuilder DSparkPairedWeightRequirements::extendColdPlan(const P
 }
 
 
-const WeightBinding &requireDSparkDraftWeight(const FrozenModelWeightSet &frozen, const DSparkWeightSource &source,
-                                              int layer, DeviceId device)
-{
-    if (source.file != DSparkFile::Draft || layer < -1)
-        throw std::invalid_argument("DeepSeek-V4 DSpark: cannot resolve a foreign source against its draft weight set");
-    const auto &name = source.tensor.name;
-    std::string lookup = name;
-    if (layer >= 0)
-    {
-        const auto prefix = "blk." + std::to_string(layer) + ".";
-        if (!name.starts_with(prefix))
-            throw std::invalid_argument("DeepSeek-V4 DSpark: wrong draft layer source scope");
-        lookup = name.substr(prefix.size());
-    }
-    const auto *r = frozen.optionalLayerForDevice(layer, lookup, device);
-    if (!r || !r->immutable || r->identity.canonical_name != name || !r->tensor)
-        throw std::invalid_argument("DeepSeek-V4 DSpark: missing exact native binding " + name);
-    return *r;
-}
 } // namespace llaminar2::deepseek4
