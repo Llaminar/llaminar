@@ -14,12 +14,14 @@
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/runner/OrchestrationRunner.h"
+#include "kernels/cpu/sampling/CPUSamplerPrimitives.h"
 #include "loaders/ModelContext.h"
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
 #include "utils/MPISessionOwner.h"
@@ -101,18 +103,16 @@ void compareOriginalForward(const std::filesystem::path &path)
     std::shared_ptr<const DeepSeekV4DSparkManifest> manifest(model, model->concreteLoader().dsparkManifest());
     ASSERT_TRUE(manifest);
     const DeepSeekV4Config target(model->model());
-    const DSparkCPUExactTargetStorage exact(*manifest, target, device, contextLimit, width);
-    std::vector<GraphArenaStorageEntry> added(exact.pending()->entries().begin(), exact.pending()->entries().end());
-    added.insert(added.end(), exact.operands().begin(), exact.operands().end());
-    const auto pairedRoots = makeDSparkCPUPairedContextWorkspace(*manifest, device);
-    added.insert(added.end(), pairedRoots.begin(), pairedRoots.end());
+    const DSparkDraftHeadPolicy draftLaw{.topK = 5, .topP = 1.f, .temperature = 1.f};
+    const DSparkCPUCanonicalStorage canonical(*manifest, target, device, contextLimit, width, draftLaw.topK, 4);
+    const auto &exact = canonical.target();
+    const auto added = canonical.entries();
     const auto wasAdded = [&](B id) { return std::ranges::any_of(added, [=](const auto &entry) { return entry.id == id; }); };
     const auto draftPlan = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
     const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
     auto bom = draftPlan.extendColdPlan(base->plan(), placement, placement);
     constexpr auto storage = PhysicalMemoryOwner::ActivationArena;
-    for (const auto &entry : added)
-        bom.add(resource->resource(), storage, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, storage).physicalBytes());
+    bom.add(resource->resource(), storage, canonical.activationBytes());
     // The test's serial oracle and exact leaves bind a separate serial-family
     // workspace while the original runner retains its own ordinary capacity.
     const auto originalWorkspaceBytes = resource->bytes(PhysicalMemoryOwner::ExecutionWorkspace);
@@ -146,7 +146,7 @@ void compareOriginalForward(const std::filesystem::path &path)
         if (root && !root->is_view() && root->transferStorageOwner() == root)
             ASSERT_TRUE(arena.registerExternalBuffer(id, root->shared_from_this())) << bufferIdName(id);
     });
-    for (const auto &entry : added) ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
+    canonical.registerIn(arena);
     ASSERT_TRUE(arena.allocate());
     auto &config = ordinary->graphBuilder()->config();
     DeepSeekV4Graph serial(config, mpi);
@@ -167,6 +167,13 @@ void compareOriginalForward(const std::filesystem::path &path)
     serial.sealCPUPairedPrefill(sidecar);
     EXPECT_THROW(serial.sealCPUPairedPrefill(sidecar), std::invalid_argument);
     DSparkCPUExactTargetFamily family(serial, *cache, exact);
+    DeepSeekV4Graph prepared(config, mpi);
+    prepared.setModelContext(model);
+    prepared.setWeightBindings(makeModelWeightBindings(*ordinary->frozenWeightSet(), device));
+    prepared.setPreparedWeightStore(ordinary->preparedWeightStore());
+    prepared.setArena(&arena);
+    prepared.setBuffers(serial.buffers());
+    DSparkCPUGeneration generation(canonical, prepared, *cache, *ordinary->frozenWeightSet(), sidecar, draftLaw, pma);
     ASSERT_EQ(family.leaves().size(), width);
     EXPECT_THROW((void)family.leaf(0), std::invalid_argument);
     EXPECT_THROW((void)family.leaf(width + 1), std::invalid_argument);
@@ -198,6 +205,7 @@ void compareOriginalForward(const std::filesystem::path &path)
     using W = WorkspaceGraphParticipantRole;
     std::vector<WorkspaceGraphParticipant> graphs{{.graph = &m1, .role = W::Decode}, {.graph = &singleContext, .role = W::Prefill}};
     acceptedState.appendWorkspaceParticipants(graphs);
+    generation.appendWorkspaceParticipants(graphs);
     for (int rows = 1; rows < width; ++rows) graphs.push_back({.graph = &family.leaf(rows), .role = W::GroupedVerifier});
     WorkspaceAllocator allocator(pma);
     constexpr int suffixRows = 2;
@@ -302,6 +310,9 @@ void compareOriginalForward(const std::filesystem::path &path)
     ASSERT_NO_FATAL_FAILURE(comparePrefill(largePrefill, 0, prefixRows));
     ASSERT_TRUE(cache->importModelStateFrontier(0, prefixRows, nullptr));
     ASSERT_NO_FATAL_FAILURE(comparePrefill(smallPrefill, prefixRows, suffixRows));
+    const auto prefilledBanks = snapshot();
+    const auto terminalLogitsBytes = rootBytes(B::LOGITS);
+    const std::vector firstLogits(terminalLogitsBytes.begin(), terminalLogitsBytes.end());
     for (const auto id : durable) writeGuard(id, 0);
     ASSERT_TRUE(cache->importModelStateFrontier(0, 0, nullptr));
     for (int p = 0; p < frontier; ++p)
@@ -360,6 +371,111 @@ void compareOriginalForward(const std::filesystem::path &path)
         if (accepted > 0) EXPECT_NE(committed.back(), initial.back()) << "actual draft ring must change";
         else EXPECT_EQ(committed, initial);
     }
+
+    const auto restart = [&] {
+        generation.reset();
+        restore(prefilledBanks);
+        std::memcpy(mutableRaw(B::LOGITS), firstLogits.data(), firstLogits.size());
+        arena.markWritten(B::LOGITS, device, nullptr);
+        ASSERT_TRUE(cache->importModelStateFrontier(0, prefillRows, nullptr));
+    };
+    const auto forceInput = [&](int token, int position) {
+        tokens[0] = token;
+        positions[0] = position;
+        arena.markWritten(tokensRole, device, nullptr);
+        arena.markWritten(positionsRole, device, nullptr);
+    };
+    constexpr int outputs = 6;
+    const DSparkCPUGenerationRequest greedy{.sampling = DSparkCPUGreedyRequest{}, .comparisons = 2, .seed = 42, .stops = {}};
+    for (bool split : {false, true})
+    {
+        SCOPED_TRACE(split);
+        ASSERT_NO_FATAL_FAILURE(restart());
+        std::int32_t position = prefillRows;
+        generation.admit(greedy);
+        EXPECT_THROW(generation.admit(greedy), std::invalid_argument);
+        std::vector<std::int32_t> generated;
+        int attempted = 0;
+        if (split)
+        {
+            const auto one = generation.decode(executor, *context, position, DecodeStepBudget::window(2));
+            ASSERT_TRUE(one.paused);
+            ASSERT_EQ(one.tokens.size(), 2u);
+            generated.assign(one.tokens.begin(), one.tokens.end());
+            attempted = one.attempted;
+        }
+        const auto final = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(split ? 4 : outputs));
+        EXPECT_FALSE(final.paused);
+        EXPECT_FALSE(final.stopped);
+        generated.insert(generated.end(), final.tokens.begin(), final.tokens.end());
+        ASSERT_EQ(generated.size(), outputs);
+        EXPECT_GT(attempted + final.attempted, 0);
+        const auto actualBanks = snapshot();
+        const auto committed = position - prefillRows;
+        ASSERT_GE(committed, outputs - 1);
+        ASSERT_LE(committed, outputs);
+        EXPECT_THROW((void)generation.decode(executor, *context, position, DecodeStepBudget::window(1)), std::invalid_argument);
+        ASSERT_NO_FATAL_FAILURE(restart());
+        for (int row = 0; row < outputs; ++row)
+        {
+            int expected = -1;
+            float value = 0.f;
+            ASSERT_EQ(cpu_sampling::select_topk(static_cast<const float *>(arena.getTensor(B::LOGITS)->raw_data()),
+                target.vocab(), 1, &value, &expected), 1);
+            EXPECT_EQ(generated[row], expected);
+            if (row < committed)
+            {
+                forceInput(expected, prefillRows + row);
+                ASSERT_TRUE(executor.execute(m1, context.get()));
+                ASSERT_TRUE(executor.execute(singleContext, context.get()));
+                ASSERT_TRUE(cache->importModelStateFrontier(0, prefillRows + row + 1, nullptr));
+            }
+        }
+        EXPECT_EQ(actualBanks, snapshot());
+    }
+
+    const DSparkCPUGenerationRequest stochastic{.sampling = DSparkCPUCompactRequest{4, 0.94f, 0.8f},
+        .comparisons = 2, .seed = 42, .stops = {}};
+    std::vector<std::int32_t> seeded;
+    Snapshot seededBanks;
+    for (int pass : {0, 1})
+    {
+        ASSERT_NO_FATAL_FAILURE(restart());
+        std::int32_t position = prefillRows;
+        generation.admit(stochastic);
+        const auto observed = generation.decode(executor, *context, position, DecodeStepBudget::hardLimit(outputs));
+        ASSERT_EQ(observed.tokens.size(), outputs);
+        EXPECT_GT(observed.attempted, 0);
+        EXPECT_GT(observed.verifierRows, 0);
+        if (pass == 0)
+        {
+            seeded.assign(observed.tokens.begin(), observed.tokens.end());
+            seededBanks = snapshot();
+        }
+        else
+        {
+            EXPECT_TRUE(std::ranges::equal(observed.tokens, seeded));
+            EXPECT_EQ(snapshot(), seededBanks);
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(restart());
+    const std::int32_t authored = prompt.front(), stop = prompt.back();
+    std::int32_t position = prefillRows;
+    auto forced = greedy;
+    forced.stops = {&stop, 1};
+    generation.admit(forced);
+    EXPECT_EQ(generation.force(executor, *context, position, authored), DSparkCPUForcedOutput::PendingInput);
+    EXPECT_EQ(position, prefillRows);
+    EXPECT_EQ(snapshot(), prefilledBanks);
+    EXPECT_EQ(generation.force(executor, *context, position, stop), DSparkCPUForcedOutput::Stopped);
+    EXPECT_EQ(position, prefillRows + 1);
+    const auto forceBanks = snapshot();
+    ASSERT_NO_FATAL_FAILURE(restart());
+    forceInput(authored, prefillRows);
+    ASSERT_TRUE(executor.execute(m1, context.get()));
+    ASSERT_TRUE(executor.execute(singleContext, context.get()));
+    EXPECT_EQ(forceBanks, snapshot());
 }
 } // namespace
 
