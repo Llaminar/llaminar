@@ -10539,6 +10539,22 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
         V2_Integration_DeepSeekV4CPUPairedSSDLifecycle)
 endif()
 
+set(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY "" CACHE PATH
+    "Read-only authenticated real CPU DSpark sources and text/Vision prompt observations")
+if(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY)
+    add_executable(v2_test_deepseek4_dspark_real_cpu_public
+        integration/models/deepseek4/Test__DeepSeekV4DSparkRealCPUPublic.cpp)
+    target_link_libraries(v2_test_deepseek4_dspark_real_cpu_public PRIVATE llaminar2_core GTest::gtest)
+    foreach(phase IN ITEMS Text Vision)
+        add_v2_test(V2_Integration_DeepSeekV4DSparkRealCPUPublic${phase}
+            COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_real_cpu_public>
+                --gtest_filter=DeepSeekV4DSparkRealCPUPublic${phase}.TargetOnlyAndPairedRAMRequestLifecycle
+            LABELS "V2;Integration;CPU;DeepSeekV4;MTP;RealModel;PrefixCache;Lifecycle"
+            ENVIRONMENT "LLAMINAR_DSPARK_REAL_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1;LLAMINAR_PERF_STATS_FILTER=dspark,prefix_cache"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 1800)
+    endforeach()
+endif()
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
