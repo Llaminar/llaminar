@@ -105,6 +105,9 @@ namespace llaminar2
         bool operator==(const DSparkPlanningPair &) const = default;
     };
 
+    /** @brief Which caller may receive a separately authenticated DSpark capability descriptor. */
+    enum class PlanningPairPublication : std::uint8_t { RecurrentOnly, IncludeDSparkCapability };
+
     /** @brief Validated, serializable planning geometry with no execution state. */
     class PlanningModelMetadata final
     {
@@ -180,7 +183,8 @@ namespace llaminar2
     public:
         /** @brief Parse one real GGUF (including split metadata), failing on invalid input. */
         explicit PlanningModelSource(const std::string &model_path,
-            const std::optional<SharedPredictorGGUFSource> &predictor = {});
+            const std::optional<SharedPredictorGGUFSource> &predictor = {},
+            PlanningPairPublication publication = PlanningPairPublication::RecurrentOnly);
         /** @brief Retire the metadata loader before its factory and MPI context. */
         ~PlanningModelSource();
         /** @brief Move stable ownership without relocating a loader's borrowed factory. */
@@ -233,7 +237,8 @@ namespace llaminar2
      * @return Complete descriptor; unreadable or invalid GGUF is a hard error.
      */
     PlanningModelMetadata readPlanningModelMetadata(const std::string &model_path,
-        const std::optional<SharedPredictorGGUFSource> &predictor = {});
+        const std::optional<SharedPredictorGGUFSource> &predictor = {},
+        PlanningPairPublication publication = PlanningPairPublication::RecurrentOnly);
 
     struct GGUFModel;
     /**

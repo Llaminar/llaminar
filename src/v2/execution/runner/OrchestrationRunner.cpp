@@ -53,6 +53,8 @@
 
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 
 namespace llaminar2
 {
@@ -1429,6 +1431,7 @@ namespace llaminar2
                 pending_exclusive_model_retirement.reset();
             }
         }
+        dspark_cpu_requirements_.reset();
         model_ctx_.reset();
 
         if (exports_reusable_model_context)
@@ -1622,7 +1625,8 @@ namespace llaminar2
         try
         {
             planning_model_metadata_.emplace(exchangePlanningModelMetadata(mpi_ctx_, [&] {
-                return readPlanningModelMetadata(config_.model_path, config_.shared_predictor);
+                return readPlanningModelMetadata(config_.model_path, config_.shared_predictor,
+                    PlanningPairPublication::IncludeDSparkCapability);
             }));
         }
         catch (const std::exception &error)
@@ -1841,7 +1845,7 @@ namespace llaminar2
         weight_config.weight_precision = WeightPrecision::NATIVE;
         weight_config.use_mmap = config_.use_mmap;
         weight_config.shared_predictor = config_.shared_predictor;
-        weight_config.predictor_materialization = retainsMTPGraphCapacity(config_.mtp)
+        weight_config.predictor_materialization = plan_.dspark_block || retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
 
         /*
@@ -2777,6 +2781,22 @@ namespace llaminar2
             // Runtime admission: local backend contexts and hardware metadata exist.
             .local_runtime_device_policy = true,
         });
+
+        if (const auto &block = plan_.dspark_block)
+        {
+            if (device_configs.size() != 1 || imported_model_context_reuse_authority_ || dspark_cpu_requirements_ ||
+                snapshot_capture_setup_.enabled())
+                return setError("DeepSeek-V4 DSpark CPU requires its one fresh original continuation without diagnostic graph variants");
+            auto &input = device_configs.front();
+            const auto &metadata = planningModelMetadata();
+            const auto original = PhysicalMemoryAllocatorIdentity{input.world_rank, input.device};
+            dspark_cpu_requirements_ = deepseek4::DSparkCPUColdExecutionRequirements::declare(model_ctx_->concreteLoader(),
+                metadata, original, block->contextLimit(), block->retainedRows(),
+                {.proposalSupport = std::min(5, profile.vocab_size),
+                 .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
+            input.source_tensor_index = metadata.tensorIndex();
+            input.dspark_cpu = dspark_cpu_requirements_;
+        }
 
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
         // declarations precede quotas; actual CPU0 map/object/pthread birth is
@@ -3725,6 +3745,8 @@ namespace llaminar2
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
+        if (plan_.dspark_block)
+            return setError("DeepSeek-V4 DSpark CPU cold admission is complete; public request dispatch is not installed");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();
         std::string device_source = "default (CPU)";

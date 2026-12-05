@@ -10509,8 +10509,14 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
         LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Lifecycle;Regression"
         ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
+    add_v2_test(V2_Integration_DeepSeekV4CPUPairedRankAdmission
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
+            --gtest_filter=DeepSeekV4CPUPairedRankAdmission.PublicApplySealsOriginalPairOnlyWhenActive
+        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Admission;Regression"
+        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUExactTargetForwardReplay
-        V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle)
+        V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle V2_Integration_DeepSeekV4CPUPairedRankAdmission)
 endif()
 
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")

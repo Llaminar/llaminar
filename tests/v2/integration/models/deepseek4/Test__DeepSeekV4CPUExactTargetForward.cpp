@@ -20,6 +20,7 @@
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
@@ -636,7 +637,61 @@ void checkPairedFactory(const std::filesystem::path &path)
     EXPECT_EQ(pma->claimedBytes(device, draftOwner, fresh), 0u);
     EXPECT_EQ(pma->claimedBytes(device, workspaceOwner, fresh), 0u);
 }
+/** @brief Exercise public apply parsing, distributed metadata, and the original rank admission before graph allocation. */
+void checkPublicColdAdmission(const std::filesystem::path &path)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    initCPUBackend(-1);
+    const auto request = [&](bool active, const char *depth) {
+        std::vector<std::string> arguments{"dspark-cpu-rank-cold", "-m", (path / "target.gguf").string(),
+            "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+            "--device", "cpu:0", "--no-prefix-cache", "--moe-residency-maintenance", "off",
+            active ? "--mtp" : "--no-mtp", "--mtp-depth-policy", depth, "--mtp-draft-tokens", "2"};
+        std::vector<char *> argv;
+        for (auto &arg : arguments) argv.push_back(arg.data());
+        auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        publishOrchestrationStartupPolicy(cfg);
+        return cfg;
+    };
+    std::array<std::size_t, 2> activations{};
+    for (bool paired : {false, true})
+    {
+        OrchestrationRunner runner(request(paired, "fixed"), createExecutionPlanBuilder());
+        ASSERT_TRUE(runner.initializeForDryRun()) << runner.lastError();
+        const auto &execution = runner.executionPlan();
+        ASSERT_EQ(static_cast<bool>(execution.dspark_block), paired);
+        EXPECT_FALSE(retainsMTPGraphCapacity(execution.runtime.mtp));
+        const auto pma = runner.physicalMemoryAuthority();
+        ASSERT_TRUE(pma && pma->admission());
+        const auto device = DeviceId::cpu();
+        const auto *planned = pma->admission()->plan().find({pma->worldRank(), device});
+        ASSERT_NE(planned, nullptr);
+        const auto weightBytes = planned->bytes(PhysicalMemoryOwner::AdditionalModelWeights);
+        EXPECT_EQ(weightBytes > 0, paired);
+        EXPECT_EQ(pma->claimedBytes(device, PhysicalMemoryOwner::AdditionalModelWeights,
+            PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+        activations[paired ? 1 : 0] = planned->bytes(PhysicalMemoryOwner::ActivationArena);
+        if (paired)
+        {
+            EXPECT_EQ(execution.dspark_block->comparisons(), 2);
+            EXPECT_EQ(execution.dspark_block->retainedRows(), 3);
+            EXPECT_EQ(execution.dspark_block->contextLimit(), 256);
+        }
+        runner.shutdown();
+    }
+    EXPECT_GT(activations[1], activations[0]);
+    OrchestrationRunner unsupported(request(true, "dynamic"), createExecutionPlanBuilder());
+    EXPECT_FALSE(unsupported.initializeForDryRun());
+    EXPECT_NE(unsupported.lastError().find("DSpark requires fixed depth"), std::string::npos);
+}
 } // namespace
+
+TEST(DeepSeekV4CPUPairedRankAdmission, PublicApplySealsOriginalPairOnlyWhenActive)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    ASSERT_TRUE(path && *path) << "This paired rank admission requires its authenticated fixture directory";
+    checkPublicColdAdmission(path);
+}
 
 TEST(DeepSeekV4CPUPairedFactoryLifecycle, OriginalRunnerSealsAndRetiresPairedProgram)
 {

@@ -17,6 +17,7 @@
 #include "planning/RankMemoryPlanInputs.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
@@ -417,6 +418,43 @@ namespace llaminar2
         : config_(std::move(config)), rank_plan_(std::move(rank_plan)),
           overlay_execution_(std::move(overlay_execution)), overlay_origin_(origin) {}
 
+    /** @brief Compile fixed DSpark only on its original explicitly placed CPU target; leave NextN to its own resolver. */
+    static std::shared_ptr<const deepseek4::DSparkBlockPlan> resolveCPUDSparkBlock(
+        OrchestrationConfig &config, const DSparkPlanningPair &pair, int worldSize)
+    {
+        if (!config.shared_predictor)
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires the original explicit --mtp-model pair");
+        const auto authored = config.mtp;
+        if (config.mtp_activation_policy == MTPActivationPolicy::Disabled)
+        {
+            if (authored.graph_capacity_draft_tokens != 0)
+                throw std::invalid_argument("DeepSeek-V4 --no-mtp cannot retain a DSpark execution graph");
+            config.mtp = {};
+            return nullptr;
+        }
+        if (worldSize != 1 || !config.device_for_this_rank || !config.device_for_this_rank->isCPU() ||
+            config.cpu_global_tp_all_local || config.planning_mode == OrchestrationPlanningMode::Automatic ||
+            !config.device_map.empty() || config.usesNamedDomains() || config.tp_degree != 1 ||
+            config.tp_local_degree != 1 || config.tp_global_degree != 1 || config.pp_degree != 1 ||
+            !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan ||
+            config.batch_size != 1 || authored.max_request_batch != 1)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one explicit CPU NUMA continuation without TP, PP or ExpertOverlay");
+        if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off || config.prefix_cache.enabled)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU cold admission currently requires --moe-residency-maintenance off and --no-prefix-cache");
+        if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
+            (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
+             authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||
+            authored.sidecar_dense_policy != MTPSidecarDensePolicy::ReplicatedPerParticipant)
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires fixed depth and the original whole-vocabulary predictor pair");
+        const auto retained = authored.graph_capacity_draft_tokens != 0 ? authored.graph_capacity_draft_tokens : authored.draft_tokens;
+        auto block = deepseek4::DSparkBlockPlan::fixed(config.max_seq_len, static_cast<int>(pair.contextLimit),
+            static_cast<int>(pair.blockRows), static_cast<int>(pair.window), authored.draft_tokens, retained, authored.verify_mode);
+        // Clear only the learned-layer capacity projection. The distinct block
+        // remains active in the rank and all weights/cache/factory quotes use it.
+        config.mtp = {};
+        return std::make_shared<const deepseek4::DSparkBlockPlan>(std::move(block));
+    }
+
     ResolvedRankOrchestration ResolvedRankOrchestration::resolve(
         const OrchestrationConfig &requested, const PlanningModelMetadata &model,
         const ClusterInventory &inventory, IExecutionPlanBuilder &builder, int rank,
@@ -432,7 +470,11 @@ namespace llaminar2
                 throw std::invalid_argument("Rank orchestration requires exact inventory membership");
 
         auto config = requested;
-        resolveMTPStartupPolicy(config, model.memoryProfile());
+        std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark;
+        if (const auto &pair = model.dsparkPair())
+            dspark = resolveCPUDSparkBlock(config, *pair, inventory.world_size);
+        else
+            resolveMTPStartupPolicy(config, model.memoryProfile());
         const auto geometry = model.executionModelConfig();
         bindOverlay(config, inventory, MoEExpertOverlayPlanInstallOrigin::UserDeclaredDomains,
             model.memoryProfile(), true);
@@ -670,6 +712,10 @@ namespace llaminar2
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(
                 bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment));
         }
+        if (dspark && (!rank_plan.primary_device.isCPU() || rank_plan.usesLocalTP() || rank_plan.usesGlobalTP() ||
+            rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution || !rank_plan.has_embedding || !rank_plan.has_lm_head))
+            throw std::logic_error("DeepSeek-V4 DSpark cold quote lost its original single CPU continuation");
+        rank_plan.dspark_block = std::move(dspark);
         requireValid(rank_plan.validate(), "Plan validation failed");
         return ResolvedRankOrchestration(std::move(config), std::move(rank_plan),
                                          std::move(overlay_execution), authority.disposition);
