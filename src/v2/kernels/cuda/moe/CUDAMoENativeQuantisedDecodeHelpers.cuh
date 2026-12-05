@@ -292,6 +292,25 @@ namespace
         return true;
     }
     static_assert(moe_iq2_independent_sign_selectors_are_canonical());
+    /** @brief Verify all 256 Q2_0 packed bytes expand identically via PRMT LUT {0xff, 0x00, 0x01, 0x02}. */
+    consteval bool moe_q2_0_prmt_is_canonical()
+    {
+        constexpr uint8_t kTable[4] = {0xffu, 0x00u, 0x01u, 0x02u};
+        for (uint32_t byte = 0; byte < 256; ++byte)
+        {
+            const uint32_t pairs = (byte | (byte << 4)) & 0x0f0fu;
+            const uint32_t selectors = (pairs | (pairs << 2)) & 0x3333u;
+            uint32_t via_prmt = 0;
+            for (int lane = 0; lane < 4; ++lane)
+                via_prmt |= uint32_t{kTable[(selectors >> (4 * lane)) & 3u]} << (8 * lane);
+            const uint32_t u = (byte & 0x03u) | ((byte & 0x0Cu) << 6) | ((byte & 0x30u) << 12) | ((byte & 0xC0u) << 18);
+            const uint32_t expected = (u + 0x7F7F7F7Fu) ^ 0x80808080u;
+            if (via_prmt != expected)
+                return false;
+        }
+        return true;
+    }
+    static_assert(moe_q2_0_prmt_is_canonical());
 #endif
 
     /**
@@ -300,10 +319,9 @@ namespace
      * @tparam Order Dot schedule that owns this packet.
      * @tparam SharedIQ3 Read the canonical IQ3 table prepared by this Down CTA.
      * @tparam SignSchedule IQ2's prepared-selector arithmetic schedule.
-     * @param payload Address of one prepared packet. Q2_K and Q6_K packets
-     *        and IQ2_XXS start on eight-byte boundaries. Q3_K, Q5_0 and
-     *        IQ3_XXS start on four-byte boundaries.
-     *        IQ1 packets start on two-byte boundaries.
+     * @param payload Address of one prepared packet. Q2_K, Q2_0, Q6_K and IQ2_XXS
+     *        start on eight-byte boundaries. Q3_K, Q5_0 and IQ3_XXS start on
+     *        four-byte boundaries. IQ1 packets start on two-byte boundaries.
      * @param groups Decoded operands in the original DP4A order.
      * @param iq3_table Shared canonical IQ3 words when the CTA owns their copy.
      */
@@ -321,7 +339,7 @@ namespace
         };
         using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
         static_assert(!SharedIQ3 || (Order == NativeMoEDotOrder::VerifierWideGrid && Traits::is_iq3_grid));
-        if constexpr (Order == NativeMoEDotOrder::VerifierWideGrid && Traits::is_iq1_grid)
+        if constexpr (Traits::is_iq1_grid)
         {
             const auto *words = reinterpret_cast<const uint16_t *>(payload);
             const uint32_t low_indices = uint32_t{words[0]} | (uint32_t{words[1]} << 16);
@@ -345,7 +363,8 @@ namespace
                 groups[group * 2 + 1] = expand(ternary >> 8);
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierWideGrid && Traits::is_iq2_grid)
+        else if constexpr (CodebookId == native_formats::IQ2_XXS.codebook_id ||
+                           (Order == NativeMoEDotOrder::VerifierWideGrid && Traits::is_iq2_grid))
         {
             constexpr bool kLowOnly = CodebookId == native_formats::IQ2_XXS.codebook_id;
             constexpr unsigned kHighBits = CodebookId == native_formats::IQ2_S.codebook_id ? 2u : 1u;
@@ -426,8 +445,7 @@ namespace
                         grid, (packet.signs >> (4 * group)) & 0xfu));
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierWideGrid &&
-                           CodebookId == native_formats::IQ3_XXS.codebook_id)
+        else if constexpr (CodebookId == native_formats::IQ3_XXS.codebook_id)
         {
             // Twelve-byte packets have three aligned words. The first two
             // contain the indices and the last contains eight sign nibbles.
@@ -454,33 +472,23 @@ namespace
                         grid, (signs >> (4 * group)) & 0x0fu));
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierK32 &&
-                           CodebookId == native_formats::IQ2_XXS.codebook_id)
+        else if constexpr (CodebookId == llaminar2::kNativeQuantisedQ2_0Codebook)
         {
-            // Each half of the aligned packet supplies four independent bytes.
-            const uint2 packet = *reinterpret_cast<const uint2 *>(payload);
-            const uint32_t low_signs = packet.y & 0x7f7f7f7fu;
-            uint32_t parity = low_signs ^ (low_signs >> 4);
-            parity ^= (parity >> 2);
-            parity ^= (parity >> 1);
-            const uint32_t signs_word = low_signs | ((parity & 0x01010101u) << 7);
+            // Eight-byte aligned Q2_0 packet -> one uint2 load + PRMT {-1, 0, +1, +2}.
+            const uint2 weights = *reinterpret_cast<const uint2 *>(payload);
+            const auto expand_q2_0 = [](uint32_t byte) {
+                const uint32_t pairs = (byte | (byte << 4)) & 0x0f0fu;
+                const uint32_t selectors = (pairs | (pairs << 2)) & 0x3333u;
+                return static_cast<int32_t>(__byte_perm(0x020100ffu, 0u, selectors));
+            };
 #pragma unroll
             for (int group = 0; group < 4; ++group)
             {
-                const uint32_t index = (packet.x >> (8 * group)) & 0xffu;
-                const uint32_t signs = signs_word >> (8 * group);
-                const uint64_t grid = __ldg(
-                    llaminar2::cuda_native_quantised::d_iq2xxs_grid + index);
-                groups[group * 2] = static_cast<int32_t>(
-                    llaminar2::cuda_native_quantised::iq_apply_signs_4(
-                        static_cast<uint32_t>(grid), signs & 0x0fu));
-                groups[group * 2 + 1] = static_cast<int32_t>(
-                    llaminar2::cuda_native_quantised::iq_apply_signs_4(
-                        static_cast<uint32_t>(grid >> 32), (signs >> 4) & 0x0fu));
+                groups[group] = expand_q2_0((weights.x >> (8 * group)) & 0xffu);
+                groups[group + 4] = expand_q2_0((weights.y >> (8 * group)) & 0xffu);
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierK32 &&
-                           CodebookId == native_formats::Q2_K.codebook_id)
+        else if constexpr (CodebookId == native_formats::Q2_K.codebook_id)
         {
             const uint2 weights = *reinterpret_cast<const uint2 *>(payload);
 #pragma unroll
@@ -490,8 +498,7 @@ namespace
                 groups[group + 4] = static_cast<int32_t>((weights.y >> (2 * group)) & 0x03030303u);
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierK32 &&
-                           CodebookId == native_formats::Q3_K.codebook_id)
+        else if constexpr (CodebookId == native_formats::Q3_K.codebook_id)
         {
             const auto *words = reinterpret_cast<const uint32_t *>(payload);
             // The missing high bit makes a centered Q3 weight negative.
@@ -510,8 +517,7 @@ namespace
                 }
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierK32 &&
-                           CodebookId == native_formats::Q5_0.codebook_id)
+        else if constexpr (CodebookId == native_formats::Q5_0.codebook_id)
         {
             const auto *words = reinterpret_cast<const uint32_t *>(payload);
             const uint32_t negative = ~words[4];
@@ -525,8 +531,7 @@ namespace
                     negative_bytes(negative >> (4 * (group + 4)), 0xf0u));
             }
         }
-        else if constexpr (Order == NativeMoEDotOrder::VerifierK32 &&
-                           CodebookId == native_formats::Q6_K.codebook_id)
+        else if constexpr (CodebookId == native_formats::Q6_K.codebook_id)
         {
             const auto *words = reinterpret_cast<const uint2 *>(payload);
             const uint2 first = words[0];
@@ -619,17 +624,11 @@ namespace
                                       Order == NativeMoEDotOrder::VerifierWideGrid));
         const auto sum_quantised_word = [](int32_t packed) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-            if constexpr ((Order == NativeMoEDotOrder::VerifierWideGrid && Traits::is_iq1_grid) ||
-                          (Order == NativeMoEDotOrder::VerifierK32 &&
-                           (CodebookId == native_formats::Q4_1.codebook_id ||
-                            CodebookId == native_formats::Q2_K.codebook_id)))
-            {
-                // The signed dot against four ones is the exact byte sum.
-                return __dp4a(packed, 0x01010101, 0);
-            }
-            else
+            // The signed dot against four ones is the exact byte sum for every int32_t.
+            return __dp4a(packed, 0x01010101, 0);
+#else
+            return llaminar2::cuda_native_quantised::sum_packed_i8(packed);
 #endif
-                return llaminar2::cuda_native_quantised::sum_packed_i8(packed);
         };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
@@ -657,8 +656,7 @@ namespace
                     dot_lo + dot_hi, 0, scale_a, words.primary, words.secondary,
                     0u, sum_lo + sum_hi, sum_lo, sum_hi, 0u, 0, 0, 0, 0);
         }
-        else if constexpr (Order != NativeMoEDotOrder::PartitionPartial &&
-                      CodebookId == native_formats::Q5_1.codebook_id)
+        else if constexpr (CodebookId == native_formats::Q5_1.codebook_id)
         {
             constexpr int32_t kSignedByteOnes = 0x01010101;
             int dot_lo = 0;
@@ -709,8 +707,16 @@ namespace
             {
                 dot_lo = __dp4a(a_vals[group], packed_groups[group], dot_lo);
                 dot_hi = __dp4a(a_vals[group + 4], packed_groups[group + 4], dot_hi);
-                sum_lo += sum_quantised_word(a_vals[group]);
-                sum_hi += sum_quantised_word(a_vals[group + 4]);
+                if constexpr (Traits::is_dual_scale_asym)
+                {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+                    sum_lo = __dp4a(a_vals[group], 0x01010101, sum_lo);
+                    sum_hi = __dp4a(a_vals[group + 4], 0x01010101, sum_hi);
+#else
+                    sum_lo += sum_quantised_word(a_vals[group]);
+                    sum_hi += sum_quantised_word(a_vals[group + 4]);
+#endif
+                }
             }
 
             if constexpr (SharedIQ1MCorrection)
@@ -770,7 +776,14 @@ namespace
             for (int group = 0; group < 8; ++group)
             {
                 dot = __dp4a(a_vals[group], packed_groups[group], dot);
-                sum_a += sum_quantised_word(a_vals[group]);
+                if constexpr (Traits::is_asymmetric)
+                {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+                    sum_a = __dp4a(a_vals[group], 0x01010101, sum_a);
+#else
+                    sum_a += sum_quantised_word(a_vals[group]);
+#endif
+                }
             }
 
             return llaminar2::cuda_native_quantised::
@@ -1001,19 +1014,8 @@ namespace
             const int32_t *a4 = reinterpret_cast<const int32_t *>(A_int8 + block_idx * 32);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
             // Original Q8 rows and their K32 packets are 16-byte aligned.
-            // Materialize both halves in registers for the measured readers.
+            // Materialize both halves via 128-bit vector loads for all codebooks.
             int32_t activation_words[8];
-            if constexpr (Order == NativeMoEDotOrder::VerifierWideGrid ||
-                          (OrderedK32 &&
-                           (CodebookId == native_formats::Q5_1.codebook_id ||
-                            CodebookId == native_formats::Q6_K.codebook_id ||
-                            CodebookId == native_formats::Q3_K.codebook_id ||
-                            CodebookId == native_formats::Q2_K.codebook_id ||
-                            CodebookId == native_formats::IQ3_S.codebook_id ||
-                            CodebookId == native_formats::IQ3_XXS.codebook_id ||
-                            CodebookId == native_formats::IQ2_S.codebook_id ||
-                            CodebookId == native_formats::IQ2_XS.codebook_id ||
-                            CodebookId == native_formats::IQ1_S.codebook_id)))
             {
                 const auto *packed = reinterpret_cast<const int4 *>(a4);
                 const int4 lo = packed[0];

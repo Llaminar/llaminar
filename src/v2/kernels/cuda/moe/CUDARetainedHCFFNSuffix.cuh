@@ -24,86 +24,32 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
         return tick;
     }
 
-    /** @brief General all-18-codebook Gate/Up packet helper (inlined ONLY in the 0xFFu dynamic entry -> STACK:0). */
-    template<int Packets = 1>
-    static __device__ __forceinline__ void retainedSuffixSharedGateUpGeneral(
-        const DeviceNativeQuantisedMatrixDesc& gate_desc,
-        const DeviceNativeQuantisedMatrixDesc& up_desc,
-        const int8_t* hidden_codes,
-        const float* hidden_scales,
+    /** @brief General all-19-codebook single-matrix K32 helper (inlined ONLY in 0xFFu dynamic entry -> STACK:0). */
+    static __device__ __forceinline__ float retainedSuffixSingleMatrixGeneral(
+        const DeviceNativeQuantisedMatrixDesc& desc,
         int column,
-        int first_packet,
-        float& gate,
-        float& up)
-    {
-        using namespace llaminar2::cuda::moe;
-        constexpr auto order = NativeMoEDotOrder::VerifierK32;
-        if (gate_desc.codebook_id == up_desc.codebook_id)
-        {
-            switch (gate_desc.codebook_id)
-            {
-            case 0:  native_quantised_gate_up_fixed_partition<0,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 4:  native_quantised_gate_up_fixed_partition<4,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 5:  native_quantised_gate_up_fixed_partition<5,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 6:  native_quantised_gate_up_fixed_partition<6,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 7:  native_quantised_gate_up_fixed_partition<7,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 8:  native_quantised_gate_up_fixed_partition<8,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 9:  native_quantised_gate_up_fixed_partition<9,  0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 10: native_quantised_gate_up_fixed_partition<10, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 11: native_quantised_gate_up_fixed_partition<11, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 12: native_quantised_gate_up_fixed_partition<12, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 13: native_quantised_gate_up_fixed_partition<13, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 14: native_quantised_gate_up_fixed_partition<14, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 15: native_quantised_gate_up_fixed_partition<15, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 16: native_quantised_gate_up_fixed_partition<16, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 17: native_quantised_gate_up_fixed_partition<17, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case 19: native_quantised_gate_up_fixed_partition<19, 0, Packets, order>(gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up); return;
-            case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
-                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook, 0, Packets, order>(
-                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
-                return;
-            case llaminar2::kNativeQuantisedMXFP4Codebook:
-                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedMXFP4Codebook, 0, Packets, order>(
-                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
-                return;
-            case llaminar2::kNativeQuantisedQ2_0Codebook:
-                native_quantised_gate_up_fixed_partition<llaminar2::kNativeQuantisedQ2_0Codebook, 0, Packets, order>(
-                    gate_desc, up_desc, hidden_codes, hidden_scales, column, first_packet, gate, up);
-                return;
-            default:
-                __trap();
-            }
-        }
-        gate = native_quantised_dot_desc_range_dynamic<order>(
-            gate_desc, column, hidden_codes, hidden_scales, gate_desc.n, gate_desc.k,
-            first_packet, first_packet + Packets);
-        up = native_quantised_dot_desc_range_dynamic<order>(
-            up_desc, column, hidden_codes, hidden_scales, up_desc.n, up_desc.k,
-            first_packet, first_packet + Packets);
-    }
-
-    /** @brief General all-18-codebook Down partition helper (inlined ONLY in the 0xFFu dynamic entry -> STACK:0). */
-    static __device__ __forceinline__ float retainedSuffixSharedDownGeneral(
-        const DeviceNativeQuantisedMatrixDesc& down_desc,
-        int column,
-        const int8_t* down_codes,
-        const float* down_scales,
-        int hidden,
+        const int8_t* codes,
+        const float* scales,
+        int n,
         int b_start,
         int b_end)
     {
-        return native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::PartitionPartial>(
-            down_desc, column, down_codes, down_scales, hidden, down_desc.k, b_start, b_end);
+        return native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::VerifierWideGrid>(
+            desc, column, codes, scales, n, desc.k, b_start, b_end);
     }
 
 #if CUDART_VERSION >= 12080
     /**
-     * @brief High-occupancy 10-warp split-K Gate/Up + exact ordered SwiGLU Q8 publication.
+     * @brief High-occupancy 10-warp split-Gate/Up + single-barrier double-buffered SwiGLU Q8 kernel.
      *
-     * Each CTA owns 2 canonical partitions x 5 K32 blocks = 10 warps (320 threads),
-     * evaluating all 10 K32 blocks in parallel across warps (5x higher SM occupancy than
-     * 64-thread CTAs while keeping 8 split-K atomics/packet and exact ascending VerifierK32
-     * `__fadd_rn` order). Works for arbitrary 32-aligned local widths across all 18 codebooks.
+     * Each CTA owns 2 canonical partitions x 5 K32 blocks = 10 warps (320 threads). Within each
+     * warp, lanes 0..15 evaluate Gate and lanes 16..31 evaluate Up for the same 16 contiguous
+     * output columns (100% L1-broadcast activation reuse, 16 guaranteed-live tasks per 32-column
+     * SwiGLU packet -> 160 guaranteed-live CTAs = 2x SM occupancy with zero idle CTAs when
+     * local_count == 0, and half the per-thread register pressure). Double-buffered shared partials
+     * cut synchronization from 3 barriers/task to 1 barrier/task so warps 1..9 overlap the next
+     * task's GDDR6X weight loads with warp 0's split-K publication and SwiGLU quantization.
+     * Preserves exact ascending VerifierWideGrid `__fadd_rn` order across all 19 codebooks.
      */
     template<uint8_t GateCodebook>
     __global__ __launch_bounds__(
@@ -113,7 +59,8 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
     {
         using namespace llaminar2::cuda::moe;
         constexpr bool kDynamic = (GateCodebook == kRetainedSuffixDynamicCodebook);
-        constexpr auto SharedCodebook = native_formats::Q8_0.codebook_id;
+        constexpr auto Q8Codebook = native_formats::Q8_0.codebook_id;
+        constexpr auto Q6Codebook = native_formats::Q6_K.codebook_id;
         constexpr auto IQ4XS = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
         constexpr bool is_iq4_family =
             !kDynamic &&
@@ -122,112 +69,131 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
         constexpr int partitions = llaminar2::CUDAMoEBatchInvariantPolicy::gate_up_k_partitions;
         constexpr int packets = kQFNDecodeGateUpPackets;
         static_assert(packets == 5, "10-warp SuffixGateUp maps 2 partitions x 5 K32 blocks");
-        constexpr auto order = NativeMoEDotOrder::VerifierK32;
+        constexpr auto order = NativeMoEDotOrder::VerifierWideGrid;
 
         const unsigned warp = threadIdx.x >> 5;
         const unsigned lane = threadIdx.x & 31u;
         const unsigned part_in_cta = warp >= 5u ? 1u : 0u;
         const unsigned k_in_part = warp - part_in_cta * 5u;
+        const bool is_up = lane >= 16u;
+        const unsigned half_lane = lane & 15u;
         const unsigned routed_width = static_cast<unsigned>(args.routed_width);
         const unsigned routed_packets = routed_width / 32u;
-        const unsigned shared_packets = static_cast<unsigned>(args.shared.gate.n / 32);
+        const unsigned shared_width = static_cast<unsigned>(args.shared.gate.n);
+        const unsigned shared_packets = shared_width / 32u;
         const unsigned local_count = static_cast<unsigned>(args.route_order[0]);
         const unsigned total_routed_packets = local_count * routed_packets;
         const unsigned total_packets = total_routed_packets + shared_packets;
 
         const bool resident_loop = args.suffix_resident_loop != 0u;
+        // Dynamically coarsen split-K when local_count provides enough half-packets to fill the
+        // grid: cuts barriers, __threadfence(), and suffix_done atomics 2x-4x while issuing 2-4
+        // consecutive K-partition pairs per warp in scalar registers (zero local-memory traffic)
+        // with zero idle CTAs even when local_count == 0.
+        unsigned pairs_per_task = 1u;
+        if (resident_loop)
+        {
+            if (total_packets * 4u >= gridDim.x)
+                pairs_per_task = 4u;      // 2 K-splits x 2 col-halves = 4 subtasks/packet
+            else if (total_packets * 8u >= gridDim.x)
+                pairs_per_task = 2u;      // 4 K-splits x 2 col-halves = 8 subtasks/packet
+        }
+        const unsigned k_splits_dyn = retained_suffix_gate_up_k_splits / pairs_per_task;
+        const unsigned subtasks_per_packet = k_splits_dyn * 2u;
         const unsigned total_tasks = resident_loop
-            ? total_packets * retained_suffix_gate_up_k_splits
+            ? total_packets * subtasks_per_packet
             : 1u;
         const unsigned task_begin = resident_loop ? blockIdx.x : 0u;
         const unsigned task_stride = resident_loop ? gridDim.x : 1u;
 
-        __shared__ float blk_g[2][packets][32];
-        __shared__ float blk_u[2][packets][32];
+        // [2][8 partitions (up to 4 pairs)][5 K-blocks][32 lanes] = 10,240 B SMEM (fits 3-4 CTAs/SM).
+        __shared__ float blk_gu[2][8][packets][32];
 
         if (args.profile_ns && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
             args.profile_ns[7] = suffixRouteClock();
 
-        for (unsigned task = task_begin; task < total_tasks; task += task_stride)
+        unsigned buf = 0u;
+        for (unsigned task = task_begin; task < total_tasks; task += task_stride, buf ^= 1u)
         {
-            const unsigned split = resident_loop ? (task & (retained_suffix_gate_up_k_splits - 1u)) : blockIdx.x;
-            const unsigned packet_id = resident_loop ? (task / retained_suffix_gate_up_k_splits) : blockIdx.y;
-            const unsigned part = split * 2u + part_in_cta;
-            const int k_packet = static_cast<int>(part * packets + k_in_part);
+            const unsigned sub_task = resident_loop ? (task & (subtasks_per_packet - 1u)) : blockIdx.x;
+            const unsigned split_group = sub_task >> 1;
+            const unsigned col_half = sub_task & 1u;
+            const unsigned packet_id = resident_loop ? (task / subtasks_per_packet) : blockIdx.y;
 
             const bool is_shared = packet_id >= total_routed_packets;
             const unsigned expert_idx = is_shared ? local_count : (packet_id / routed_packets);
             const unsigned pkt = is_shared ? (packet_id - total_routed_packets) : (packet_id % routed_packets);
-            const unsigned column = pkt * 32u + lane;
+            const int column = static_cast<int>(pkt * 32u + col_half * 16u + half_lane);
+            const int width = static_cast<int>(is_shared ? shared_width : routed_width);
 
-            float g1 = 0.0f, u1 = 0.0f;
-            if constexpr (kDynamic)
-            {
-                const auto& g_desc = is_shared ? args.shared.gate : args.selected[expert_idx].gate;
-                const auto& u_desc = is_shared ? args.shared.up : args.selected[expert_idx].up;
-                retainedSuffixSharedGateUpGeneral<1>(
-                    g_desc, u_desc, args.hidden_codes, args.hidden_scales,
-                    static_cast<int>(column), k_packet, g1, u1);
-            }
-            else if (is_shared)
-            {
-                native_quantised_gate_up_fixed_partition<SharedCodebook, 0, 1, order>(
-                    args.shared.gate, args.shared.up, args.hidden_codes, args.hidden_scales,
-                    static_cast<int>(column), k_packet, g1, u1);
-            }
-            else if constexpr (is_iq4_family)
-            {
-                const auto& g_desc = args.selected[expert_idx].gate;
-                const auto& u_desc = args.selected[expert_idx].up;
-                if (g_desc.codebook_id == GateCodebook && u_desc.codebook_id == GateCodebook)
+            const auto& desc = is_shared
+                ? (is_up ? args.shared.up : args.shared.gate)
+                : (is_up ? args.selected[expert_idx].up : args.selected[expert_idx].gate);
+
+            const unsigned split_begin = split_group * pairs_per_task;
+            const unsigned out_col = (is_up ? 32u : 0u) + col_half * 16u + half_lane;
+
+            auto eval_k_block = [&](int k_packet) __attribute__((always_inline)) -> float {
+                if constexpr (kDynamic)
                 {
-                    native_quantised_gate_up_fixed_partition<GateCodebook, 0, 1, order>(
-                        g_desc, u_desc, args.hidden_codes, args.hidden_scales,
-                        static_cast<int>(column), k_packet, g1, u1);
+                    return retainedSuffixSingleMatrixGeneral(
+                        desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
+                }
+                else if (is_shared)
+                {
+                    if (desc.codebook_id == Q8Codebook)
+                        return native_quantised_dot_admitted_range<Q8Codebook, order, 0, 1>(
+                            desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
+                    return native_quantised_dot_admitted_range<Q6Codebook, order, 0, 1>(
+                        desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
+                }
+                else if constexpr (is_iq4_family)
+                {
+                    if (desc.codebook_id == GateCodebook)
+                        return native_quantised_dot_admitted_range<GateCodebook, order, 0, 1>(
+                            desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
+                    constexpr uint8_t OtherIQ4 = (GateCodebook == IQ4XS)
+                        ? native_formats::IQ4_NL.codebook_id : IQ4XS;
+                    return native_quantised_dot_admitted_range<OtherIQ4, order, 0, 1>(
+                        desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
                 }
                 else
                 {
-                    constexpr uint8_t OtherIQ4 = (GateCodebook == IQ4XS)
-                        ? native_formats::IQ4_NL.codebook_id : IQ4XS;
-                    native_quantised_gate_up_fixed_partition<OtherIQ4, 0, 1, order>(
-                        g_desc, u_desc, args.hidden_codes, args.hidden_scales,
-                        static_cast<int>(column), k_packet, g1, u1);
+                    return native_quantised_dot_admitted_range<GateCodebook, order, 0, 1>(
+                        desc, column, args.hidden_codes, args.hidden_scales, width, k_packet, k_packet + 1);
                 }
-            }
-            else
-            {
-                native_quantised_gate_up_fixed_partition<GateCodebook, 0, 1, order>(
-                    args.selected[expert_idx].gate, args.selected[expert_idx].up,
-                    args.hidden_codes, args.hidden_scales,
-                    static_cast<int>(column), k_packet, g1, u1);
-            }
+            };
 
-            blk_g[part_in_cta][k_in_part][lane] = g1;
-            blk_u[part_in_cta][k_in_part][lane] = u1;
-            __syncthreads();
-
-            if (warp < 2u)
+            // Evaluate all pairs_per_task K-blocks directly into double-buffered SMEM (zero
+            // local-memory arrays -> STL+LDL=0) and collapse all pairs behind ONE __syncthreads().
+            const unsigned base_k = (split_begin * 2u + part_in_cta) * packets + k_in_part;
+            const unsigned num_parts = pairs_per_task * 2u;
+#pragma unroll 1
+            for (unsigned pair_i = 0u; pair_i < pairs_per_task; ++pair_i)
             {
-                float gate = 0.0f, up = 0.0f;
-#pragma unroll
-                for (int k = 0; k < packets; ++k)
-                {
-                    gate = __fadd_rn(gate, blk_g[warp][k][lane]);
-                    up = __fadd_rn(up, blk_u[warp][k][lane]);
-                }
-                const unsigned out_part = split * 2u + warp;
-                const std::size_t base = (static_cast<std::size_t>(packet_id) * partitions + out_part) * 64u;
-                args.suffix_partials[base + lane] = gate;
-                args.suffix_partials[base + 32u + lane] = up;
-                __threadfence();
+                const float val = eval_k_block(static_cast<int>(base_k + pair_i * (2u * packets)));
+                blk_gu[buf][pair_i * 2u + part_in_cta][k_in_part][lane] = val;
             }
             __syncthreads();
 
             if (warp == 0u)
             {
+                const unsigned part_base = split_begin * 2u;
+#pragma unroll 1
+                for (unsigned p_cta = 0u; p_cta < num_parts; ++p_cta)
+                {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < packets; ++k)
+                        sum = __fadd_rn(sum, blk_gu[buf][p_cta][k][lane]);
+                    const unsigned out_part = part_base + p_cta;
+                    const std::size_t base = (static_cast<std::size_t>(packet_id) * partitions + out_part) * 64u;
+                    args.suffix_partials[base + out_col] = sum;
+                }
+                __threadfence();
                 unsigned completed = (lane == 0u) ? atomicAdd(args.suffix_done + packet_id, 1u) : 0u;
                 completed = __shfl_sync(0xffffffffu, completed, 0);
-                if (completed == retained_suffix_gate_up_k_splits - 1u)
+                if (completed == subtasks_per_packet - 1u)
                 {
                     float sum_gate = 0.0f, sum_up = 0.0f;
                     const float* packet_partials = args.suffix_partials + static_cast<std::size_t>(packet_id) * partitions * 64u;
@@ -247,17 +213,16 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                             static_cast<unsigned long long>(suffixRouteClock()));
                 }
             }
-            if (resident_loop && task + task_stride < total_tasks)
-                __syncthreads();
         }
     }
 
     /**
      * @brief High-occupancy 16-column cooperative Down + remote-slot zeroing for arbitrary widths.
      *
-     * Grid is `(hidden / 16, local_count + 1)` (or `(hidden / 16, 1)` in resident-loop mode) with
-     * `160` threads = `10` half-warps x `16` contiguous columns (2x higher CTA/SM occupancy than
-     * 32-column CTAs, 1 partition per half-warp for width 320 and 640 with zero inner loop).
+     * Grid is `(hidden / 16, 1)` in resident-loop mode with `160` threads = `10` half-warps x `16`
+     * contiguous columns. Double-buffered `block_vals[2]` cuts per-expert barriers from 2 to 1 so
+     * half-warps 1..9 overlap the next expert's GDDR6X loads with half-warp 0's fold and store.
+     * Uses VerifierWideGrid fast sm_86 decoders across all 19 codebooks (N = hidden % 32 == 0).
      */
     template<uint8_t DownCodebook>
     __global__ __launch_bounds__(
@@ -267,7 +232,8 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
     {
         using namespace llaminar2::cuda::moe;
         constexpr bool kDynamic = (DownCodebook == kRetainedSuffixDynamicCodebook);
-        constexpr auto SharedCodebook = native_formats::Q8_0.codebook_id;
+        constexpr auto Q8Codebook = native_formats::Q8_0.codebook_id;
+        constexpr auto Q6Codebook = native_formats::Q6_K.codebook_id;
         constexpr auto IQ4XS = llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook;
         constexpr bool is_iq4_family =
             !kDynamic &&
@@ -275,6 +241,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
              DownCodebook == IQ4XS);
         constexpr int hidden = kQFNDecodeGateUpK;
         constexpr int kPartitions = llaminar2::CUDAMoEBatchInvariantPolicy::down_k_partitions;
+        constexpr auto order = NativeMoEDotOrder::VerifierWideGrid;
 
         const unsigned half_warp = threadIdx.x >> 4; // 0..9
         const unsigned half_lane = threadIdx.x & 15u; // 0..15
@@ -286,80 +253,111 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
         const int expert_begin = resident_loop ? 0 : static_cast<int>(blockIdx.y);
         const int expert_end = resident_loop ? (local_count + 1) : (expert_begin + 1);
 
-        __shared__ float block_vals[kPartitions][16];
-        for (int expert_idx = expert_begin; expert_idx < expert_end; ++expert_idx)
-        {
-            const bool is_shared = expert_idx == local_count;
-            const int width = is_shared ? args.shared.down.k : args.routed_width;
+        // [2 double-buf][2 batched routed experts][16 partitions][16 cols] = 4,096 B SMEM.
+        __shared__ float block_vals[2][2][kPartitions][16];
+        unsigned buf = 0u;
+        auto eval_routed_expert = [&](int e_idx, unsigned slot_in_buf) __attribute__((always_inline)) {
+            const int width = args.routed_width;
             const int blocks = width / 32;
             const int blocks_per_part = (blocks + kPartitions - 1) / kPartitions;
             const int active_parts = (blocks + blocks_per_part - 1) / blocks_per_part;
-
+            const auto* codes = args.routed_workspace.down_codes + static_cast<std::size_t>(e_idx) * width;
+            const auto* scales = args.routed_workspace.down_scales + static_cast<std::size_t>(e_idx) * blocks;
+            const auto& down_desc = args.selected[e_idx].down;
             if constexpr (kDynamic)
             {
-                const auto& down_desc = is_shared ? args.shared.down : args.selected[expert_idx].down;
-                const auto* codes = is_shared
-                    ? args.shared_workspace.down_codes
-                    : args.routed_workspace.down_codes + static_cast<std::size_t>(expert_idx) * width;
-                const auto* scales = is_shared
-                    ? args.shared_workspace.down_scales
-                    : args.routed_workspace.down_scales + static_cast<std::size_t>(expert_idx) * blocks;
                 for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                 {
                     const int b_start = p * blocks_per_part;
                     const int b_end = min(blocks, b_start + blocks_per_part);
-                    block_vals[p][half_lane] = retainedSuffixSharedDownGeneral(
+                    block_vals[buf][slot_in_buf][p][half_lane] = retainedSuffixSingleMatrixGeneral(
                         down_desc, column, codes, scales, hidden, b_start, b_end);
                 }
             }
-            else if (is_shared)
+            else if constexpr (is_iq4_family)
             {
+                const bool matches_primary = down_desc.codebook_id == DownCodebook;
+                constexpr uint8_t OtherIQ4 = (DownCodebook == IQ4XS)
+                    ? native_formats::IQ4_NL.codebook_id : IQ4XS;
                 for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                 {
                     const int b_start = p * blocks_per_part;
                     const int b_end = min(blocks, b_start + blocks_per_part);
-                    block_vals[p][half_lane] = native_quantised_dot_admitted_range<SharedCodebook,
-                        NativeMoEDotOrder::PartitionPartial, 0, 1>(args.shared.down, column,
-                        args.shared_workspace.down_codes, args.shared_workspace.down_scales, hidden, b_start, b_end);
+                    block_vals[buf][slot_in_buf][p][half_lane] = matches_primary
+                        ? native_quantised_dot_admitted_range<DownCodebook, order, 0, 1>(
+                              down_desc, column, codes, scales, hidden, b_start, b_end)
+                        : native_quantised_dot_admitted_range<OtherIQ4, order, 0, 1>(
+                              down_desc, column, codes, scales, hidden, b_start, b_end);
                 }
             }
             else
             {
-                const auto* codes = args.routed_workspace.down_codes + static_cast<std::size_t>(expert_idx) * width;
-                const auto* scales = args.routed_workspace.down_scales + static_cast<std::size_t>(expert_idx) * blocks;
-                const auto& down_desc = args.selected[expert_idx].down;
-                if constexpr (is_iq4_family)
+                for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                 {
-                    const bool matches_primary = down_desc.codebook_id == DownCodebook;
-                    constexpr uint8_t OtherIQ4 = (DownCodebook == IQ4XS)
-                        ? native_formats::IQ4_NL.codebook_id : IQ4XS;
+                    const int b_start = p * blocks_per_part;
+                    const int b_end = min(blocks, b_start + blocks_per_part);
+                    block_vals[buf][slot_in_buf][p][half_lane] = native_quantised_dot_admitted_range<DownCodebook,
+                        order, 0, 1>(down_desc, column, codes, scales, hidden, b_start, b_end);
+                }
+            }
+        };
+
+        auto publish_routed_expert = [&](int e_idx, unsigned slot_in_buf) __attribute__((always_inline)) {
+            const int blocks = args.routed_width / 32;
+            const int blocks_per_part = (blocks + kPartitions - 1) / kPartitions;
+            const int active_parts = (blocks + blocks_per_part - 1) / blocks_per_part;
+            float contribution = 0.0f;
+            for (int p = 0; p < active_parts; ++p)
+                contribution = moe_accumulate_rn(contribution, block_vals[buf][slot_in_buf][p][half_lane]);
+            const bool direct_k32 =
+                args.router.local_policy == llaminar2::RoutedExpertRowExecutionPolicy::IntermediateShardLocal &&
+                blocks == 10;
+            if (!direct_k32 && active_parts < kPartitions)
+                contribution = moe_accumulate_rn(contribution, 0.0f);
+            const int slot = args.route_order[kRetainedRouteCounts + e_idx];
+            const bool weight_routes = args.route_publication == RetainedM1RoutePublication::Preweighted;
+            const auto* runtime = reinterpret_cast<const DeviceMoELayerRuntimeView*>(args.router.runtime);
+            args.routed_contributions[slot * hidden + column] = weight_routes
+                ? moe_weight_route_rn(runtime->topk_weights[slot], contribution) : contribution;
+        };
+
+        int expert_idx = expert_begin;
+        while (expert_idx < expert_end)
+        {
+            const bool is_shared = expert_idx == local_count;
+            if (is_shared)
+            {
+                const int width = args.shared.down.k;
+                const int blocks = width / 32;
+                const int blocks_per_part = (blocks + kPartitions - 1) / kPartitions;
+                const int active_parts = (blocks + blocks_per_part - 1) / blocks_per_part;
+                if constexpr (kDynamic)
+                {
                     for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                     {
                         const int b_start = p * blocks_per_part;
                         const int b_end = min(blocks, b_start + blocks_per_part);
-                        block_vals[p][half_lane] = matches_primary
-                            ? native_quantised_dot_admitted_range<DownCodebook, NativeMoEDotOrder::PartitionPartial, 0, 1>(
-                                  down_desc, column, codes, scales, hidden, b_start, b_end)
-                            : native_quantised_dot_admitted_range<OtherIQ4, NativeMoEDotOrder::PartitionPartial, 0, 1>(
-                                  down_desc, column, codes, scales, hidden, b_start, b_end);
+                        block_vals[buf][0][p][half_lane] = retainedSuffixSingleMatrixGeneral(
+                            args.shared.down, column, args.shared_workspace.down_codes,
+                            args.shared_workspace.down_scales, hidden, b_start, b_end);
                     }
                 }
                 else
                 {
+                    const bool shared_q8 = args.shared.down.codebook_id == Q8Codebook;
                     for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                     {
                         const int b_start = p * blocks_per_part;
                         const int b_end = min(blocks, b_start + blocks_per_part);
-                        block_vals[p][half_lane] = native_quantised_dot_admitted_range<DownCodebook,
-                            NativeMoEDotOrder::PartitionPartial, 0, 1>(down_desc, column,
-                            codes, scales, hidden, b_start, b_end);
+                        block_vals[buf][0][p][half_lane] = shared_q8
+                            ? native_quantised_dot_admitted_range<Q8Codebook, order, 0, 1>(args.shared.down, column,
+                                  args.shared_workspace.down_codes, args.shared_workspace.down_scales, hidden, b_start, b_end)
+                            : native_quantised_dot_admitted_range<Q6Codebook, order, 0, 1>(args.shared.down, column,
+                                  args.shared_workspace.down_codes, args.shared_workspace.down_scales, hidden, b_start, b_end);
                     }
                 }
-            }
-            __syncthreads();
+                __syncthreads();
 
-            if (is_shared)
-            {
                 const int remote_count = args.router.top_k - local_count;
                 for (int r = static_cast<int>(half_warp); r < remote_count; r += 10)
                 {
@@ -370,8 +368,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                 {
                     float raw = 0.0f;
                     for (int p = 0; p < active_parts; ++p)
-                        raw = moe_accumulate_rn(raw, block_vals[p][half_lane]);
-                    // Match empty tail partitions in k_partitions=16 for exact signed-zero preservation.
+                        raw = moe_accumulate_rn(raw, block_vals[buf][0][p][half_lane]);
                     if (active_parts < kPartitions)
                         raw = moe_accumulate_rn(raw, 0.0f);
                     const bool gate_shared = args.shared_publication == RetainedM1SharedPublication::GatedComplete;
@@ -379,25 +376,26 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                     args.shared_contribution[column] = gate_shared
                         ? llaminar2::device_fp32_contract::multiply(shared_factor, raw) : raw;
                 }
+                ++expert_idx;
+                buf ^= 1u;
+                continue;
             }
-            else if (half_warp == 0u)
-            {
-                float contribution = 0.0f;
-                for (int p = 0; p < active_parts; ++p)
-                    contribution = moe_accumulate_rn(contribution, block_vals[p][half_lane]);
-                const bool direct_k32 =
-                    args.router.local_policy == llaminar2::RoutedExpertRowExecutionPolicy::IntermediateShardLocal &&
-                    blocks == 10;
-                if (!direct_k32 && active_parts < kPartitions)
-                    contribution = moe_accumulate_rn(contribution, 0.0f);
-                const int slot = args.route_order[kRetainedRouteCounts + expert_idx];
-                const bool weight_routes = args.route_publication == RetainedM1RoutePublication::Preweighted;
-                const auto* runtime = reinterpret_cast<const DeviceMoELayerRuntimeView*>(args.router.runtime);
-                args.routed_contributions[slot * hidden + column] = weight_routes
-                    ? moe_weight_route_rn(runtime->topk_weights[slot], contribution) : contribution;
-            }
-            if (resident_loop && expert_idx + 1 < expert_end)
-                __syncthreads();
+
+            // Batch 2 routed experts behind 1 barrier to double per-warp GDDR6X MLP and halve
+            // __syncthreads() traffic while half-warps 0 and 1 publish both slots concurrently.
+            const bool has_second = (expert_idx + 1 < expert_end) && (expert_idx + 1 < local_count);
+            eval_routed_expert(expert_idx, 0u);
+            if (has_second)
+                eval_routed_expert(expert_idx + 1, 1u);
+            __syncthreads();
+
+            if (half_warp == 0u)
+                publish_routed_expert(expert_idx, 0u);
+            else if (has_second && half_warp == 1u)
+                publish_routed_expert(expert_idx + 1, 1u);
+
+            expert_idx += has_second ? 2 : 1;
+            buf ^= 1u;
         }
         if (args.profile_ns && threadIdx.x == 0u)
             atomicMax(reinterpret_cast<unsigned long long*>(args.profile_ns + 10),
