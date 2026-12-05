@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkWeightPlan.h"
 #include "planning/PlanningModelMetadata.h"
 #include <gtest/gtest.h>
@@ -378,5 +379,59 @@ TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLoc
         EXPECT_THROW((void)paired.extendColdPlan(joined, allocator, hostId), std::invalid_argument);
         EXPECT_THROW((void)paired.extendColdPlan(target, allocator, otherId), std::invalid_argument);
     }
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, PreparesAndRetiresOnlyTheOriginalCPUSidecar)
+{
+    using namespace deepseek4;
+    const PairFiles pair;
+    ModelContextConfig config;
+    config.shared_predictor.emplace(pair.sidecar());
+    config.predictor_materialization = SharedPredictorMaterialization::Active;
+    config.payload_access_pattern = ModelPayloadAccessPattern::SparseSelection;
+    auto model = ModelContext::create(pair.target(), config);
+    ASSERT_TRUE(model);
+    const auto device = DeviceId::cpu();
+    const auto quote = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
+    constexpr size_t capacity = 1u << 28;
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = capacity, .admission_available_bytes = capacity};
+    const PhysicalMemoryAllocatorIdentity allocator{resource.world_rank, device};
+    constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
+    constexpr auto retained = PhysicalMemoryOwner::AdditionalModelWeights;
+    constexpr auto staging = PhysicalMemoryOwner::WeightLoadStaging;
+    const auto baseline = PhysicalMemoryPlanBuilder{}.add(resource, primary, 4096).add(resource, staging, 4096).build();
+    const auto joined = quote.extendColdPlan(baseline, allocator, allocator).build();
+    const auto memory = std::make_shared<PhysicalMemoryAuthority>(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(joined), 0);
+    const auto ordinary = model->concreteWeightManager();
+    ASSERT_NE(ordinary, nullptr);
+    ordinary->installPhysicalMemoryAuthority(memory);
+    EXPECT_THROW((void)DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory), std::logic_error);
+    EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
+
+    const ModelContextId targetId{356};
+    WeightPlan target({.mode = WeightInferenceMode::SingleDevice, .model_id = targetId, .devices = {device}}, primary);
+    target.add(WeightRequirement{.canonical_name = "output_norm.weight", .source_name = "output_norm.weight",
+        .role = WeightRole::DeepSeekV4Operator, .target_device = device, .lookup_device = device,
+        .host_policy = WeightHostPolicy::RequiredForCPUExecution, .expected_prepared_kind = PreparedWeightKind::CPUResidentTensor});
+    ordinary->setPreparedWeightStore(std::make_shared<PreparedWeightStore>(targetId));
+    const auto mainWeights = ordinary->materialize(target);
+    ASSERT_TRUE(ordinary->prepareWeightsForDevice(mainWeights, device, false));
+    const auto targetRemaining = memory->remainingAdmittedNewAllocationBytes(device, primary);
+    EXPECT_LT(targetRemaining, 4096u);
+    {
+        const auto sidecar = DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory);
+        EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
+        EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), 0u);
+        EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, staging), joined.find(allocator)->bytes(staging));
+        const auto &fc = requireDSparkDraftWeight(sidecar.frozen(), quote.manifest().global(DSparkGlobalWeight::MainProjection), -1, device);
+        ASSERT_TRUE(fc.prepared);
+        EXPECT_NE(sidecar.manager().preparedWeightStore()->gemmKernel(*fc.prepared), nullptr);
+        EXPECT_THROW(requireDSparkDraftWeight(sidecar.frozen(), quote.manifest().global(DSparkGlobalWeight::TargetEmbedding), -1, device),
+            std::invalid_argument);
+    }
+    EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
+    EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
 }
 }
