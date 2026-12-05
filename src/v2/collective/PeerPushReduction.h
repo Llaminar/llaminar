@@ -99,14 +99,16 @@ namespace llaminar2
      * fitting H=2,560 hidden-state allreduces into a single CTA with zero idle threads,
      * halving remote PCIe release flag atomics and eliminating inter-CTA straggler tail
      * skew while keeping exact ascending rank order. Single-shot FP32 allgathers
-     * (`launchROCmPeerPushAllGatherFP32`) share the EXACT same Mode 2 (+5) epoch and
-     * 5,120-byte block ownership boundary (320 threads x 4 FP32 = 1,280 floats/block),
-     * eliminating both cross-GPU Mode 1 <-> Mode 2 transition barriers on every decode
-     * token (on `lm_head_allgather` and the next token's `embedding_allreduce`) and
-     * reducing `lm_head_allgather` blocks by 20% (61 -> 49). Because
-     * `ceil(elements / 1280) <= ceil(elements / 1024)` and
+     * (`launchROCmPeerPushAllGatherFP32`) launch with Mode 1 geometry
+     * (`PeerPushLayout::blocksFor(capacity_elements)` x 256 threads) and adapt
+     * dynamically on device to whichever epoch lane is active (`Mode 1 +0` when
+     * lossless FP32 allreduces are active, or `Mode 2 +5` with 1,280 floats/block
+     * when FP16 / FP32-via-FP16 allreduces are active), eliminating both cross-GPU
+     * Mode 1 <-> Mode 2 transition barriers on every decode token (`lm_head_allgather`
+     * and the next token's `embedding_allreduce`) across BOTH FP32 and FP16 decode
+     * modes. Because `ceil(elements / 1280) <= ceil(elements / 1024)` and
      * `ceil(elements / 2560) <= ceil(elements / 1024)`, every admitted layout owns
-     * sufficient flag lanes for Mode 2.
+     * sufficient flag lanes for both Mode 1 and Mode 2.
      *
      * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) stay in Mode 1
      * (`PeerPushLayout::blocksFor`, 256 threads x 4 floats = 1,024 elements/block).

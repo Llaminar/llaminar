@@ -2537,14 +2537,16 @@ namespace llaminar2
          * `P <= 4` (zero `flat_*` stores), and overlapped uncached inbox reads.
          */
         /**
-         * @brief Mode 2 (+5) 1-shot bit-exact FP32 allgather into rank-major output (`output[p * cap + i]`).
+         * @brief Adaptive Mode 1 (+0) / Mode 2 (+5) 1-shot bit-exact FP32 allgather into rank-major output.
          *
-         * Shares Mode 2's exact 5,120-byte/block inbox ownership boundary (320 threads x 4 FP32 =
-         * 1,280 floats/block == 2,560 FP16/block) and +5 epoch counter with decode FP16/FP32ViaFP16
-         * allreduces, eliminating both cross-GPU Mode 1 <-> Mode 2 transition barriers on every decode
-         * token while cutting block/flag counts by 20% (61 -> 49 for 62,080 logits).
+         * Dynamically selects the active decode collective mode on device in one uncached RTT
+         * (`m1_blk0_ep >= m2_blk0_ep` -> Mode 1 1,024 floats/block; else Mode 2 1,280 floats/block).
+         * Because whichever mode wins only increments its own block-0 epoch, the selection predicate
+         * is monotonically self-reinforcing across all blocks and ranks with zero inter-block race.
+         * Eliminates BOTH cross-GPU Mode 1 <-> Mode 2 transition barriers on every decode token for
+         * BOTH lossless FP32 decode (Mode 1) and FP16 / FP32ViaFP16 decode (Mode 2).
          */
-        __global__ __launch_bounds__(rocmPeerPushSmallThreads)
+        __global__ __launch_bounds__(PeerPushLayout::threads)
         void peerPushAllGather1ShotFP32Kernel(PeerPushBinding binding,
             const std::uint32_t *__restrict__ input, std::uint32_t *__restrict__ output,
             const std::int32_t *__restrict__ live_rows, std::size_t rows, std::size_t columns,
@@ -2555,6 +2557,7 @@ namespace llaminar2
             const int r = binding.rank;
             const auto own = binding.endpoints[r];
             const auto flag_index = (std::size_t(r) * layout.blocks + blockIdx.x) * layout.flag_stride;
+            const std::size_t own_blk0_line = std::size_t(r) * layout.blocks * layout.flag_stride;
             const int live = live_rows ? *live_rows : int(rows);
             if (live < 0 || std::size_t(live) > rows)
             {
@@ -2562,19 +2565,30 @@ namespace llaminar2
             }
             const std::size_t capacity_elements = rows * columns;
             const std::size_t live_elements = std::size_t(live) * columns;
-            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushAllGatherMode2ElementsPerBlock;
-            const std::size_t count = first < live_elements
-                ? min(rocmPeerPushAllGatherMode2ElementsPerBlock, live_elements - first) : 0u;
-            const std::size_t vectors = count / 4u;
             const bool in_aligned16 = (reinterpret_cast<std::uintptr_t>(input) & 15u) == 0u;
             const bool out_aligned16 = ((reinterpret_cast<std::uintptr_t>(output) & 15u) == 0u) &&
                                        ((capacity_elements & 3u) == 0u);
 
             __shared__ float *cached_inboxes[kCachedPeerLimit];
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
+            __shared__ PeerPushEpochState s_ep;
+            __shared__ int s_use_mode1;
             __shared__ int shared_aborted;
 
-            const std::uint64_t flag_word = prefetchMode2EpochWord(binding, own, flag_index);
+            // Issue all 7 uncached Mode 1 + Mode 2 epoch words in parallel on wave-0 lanes 0..6 FIRST.
+            std::uint64_t flag_word = 0u;
+            if (threadIdx.x < 7u)
+            {
+                std::size_t off = 0u;
+                if (threadIdx.x == 0u) off = flag_index + 0u;
+                else if (threadIdx.x == 1u) off = flag_index + 7u;
+                else if (threadIdx.x == 2u) off = own_blk0_line + 1u;
+                else if (threadIdx.x == 3u) off = own_blk0_line + 5u;
+                else if (threadIdx.x == 4u) off = own_blk0_line + 0u;
+                else if (threadIdx.x == 5u) off = flag_index + 5u;
+                else off = flag_index + 6u;
+                flag_word = loadUncachedInbox(own.flags + off);
+            }
 
             const bool fast_p4 = (P <= 4);
             std::uint32_t *p1_inbox = nullptr, *p2_inbox = nullptr, *p3_inbox = nullptr;
@@ -2601,30 +2615,120 @@ namespace llaminar2
                 populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
             }
 
+            // Overlapped speculative Mode-1 input prefetch (always in-bounds, reused directly on Mode 1).
+            const std::size_t first_m1 = std::size_t(blockIdx.x) * PeerPushLayout::elements_per_block;
+            const std::size_t count_m1 = first_m1 < live_elements
+                ? min(PeerPushLayout::elements_per_block, live_elements - first_m1) : 0u;
+            const std::size_t vectors_m1 = count_m1 / 4u;
             UInt4 own_vec{0u, 0u, 0u, 0u};
+            UInt4 own_vec1{0u, 0u, 0u, 0u};
             std::uint32_t own_scalar = 0u;
-            if (threadIdx.x < vectors)
-                own_vec = loadUInt4Aligned(input + first + 4u * threadIdx.x, in_aligned16);
-            if (4u * vectors + threadIdx.x < count)
-                own_scalar = input[first + 4u * vectors + threadIdx.x];
+            if (threadIdx.x < vectors_m1)
+                own_vec = loadUInt4Aligned(input + first_m1 + 4u * threadIdx.x, in_aligned16);
+            if (4u * vectors_m1 + threadIdx.x < count_m1)
+                own_scalar = input[first_m1 + 4u * vectors_m1 + threadIdx.x];
 
-            std::uint64_t epoch = 0u;
-            bool did_transition = false;
-            if (mode2FinishEpoch(binding, own, flag_index, flag_word, fast_p4,
-                    cached_flags, shared_aborted, epoch, did_transition))
+            if (threadIdx.x < 8u)
+            {
+                const std::uint64_t m1_prev = __shfl(flag_word, 0, 8);
+                const std::uint64_t m1_last = __shfl(flag_word, 1, 8);
+                const std::uint64_t m3_ep = __shfl(flag_word, 2, 8);
+                const std::uint64_t m2_blk0 = __shfl(flag_word, 3, 8);
+                const std::uint64_t m1_blk0 = __shfl(flag_word, 4, 8);
+                const std::uint64_t m2_prev = __shfl(flag_word, 5, 8);
+                const std::uint64_t m2_last = __shfl(flag_word, 6, 8);
+                if (threadIdx.x == 0u)
+                {
+                    const bool m1_active = (m1_blk0 >= m2_blk0);
+                    const std::uint64_t prev_ep = m1_active ? m1_prev : m2_prev;
+                    const std::uint64_t last_other = m1_active ? m1_last : m2_last;
+                    const std::uint64_t cur_other = m1_active ? (m3_ep + m2_blk0) : (m3_ep + m1_blk0);
+                    if (prev_ep + 1u == 0u || prev_ep + 2u == 0u)
+                        __builtin_trap();
+                    s_use_mode1 = m1_active ? 1 : 0;
+                    s_ep.epoch = prev_ep + 1u;
+                    s_ep.cur_other = cur_other;
+                    s_ep.did_transition = (cur_other != last_other) ? 1 : 0;
+                }
+            }
+            ldsOnlyBarrier();
+
+            const bool use_mode1 = (s_use_mode1 != 0);
+            const std::size_t ag_mode2_blocks = rocmPeerPushAllGather1ShotBlocksFor(capacity_elements);
+            if (!use_mode1 && blockIdx.x >= ag_mode2_blocks)
                 return;
+
+            const std::size_t ep_off = use_mode1 ? 0u : 5u;
+            const std::size_t last_other_off = use_mode1 ? 7u : 6u;
+            const std::size_t active_blocks = use_mode1 ? std::size_t(gridDim.x) : ag_mode2_blocks;
+            const std::size_t first = use_mode1
+                ? first_m1
+                : (std::size_t(blockIdx.x) * rocmPeerPushAllGatherMode2ElementsPerBlock);
+            const std::size_t count = use_mode1
+                ? count_m1
+                : (first < live_elements ? min(rocmPeerPushAllGatherMode2ElementsPerBlock, live_elements - first) : 0u);
+            const std::size_t vectors = count / 4u;
+
+            if (!use_mode1)
+            {
+                if (threadIdx.x < vectors)
+                    own_vec = loadUInt4Aligned(input + first + 4u * threadIdx.x, in_aligned16);
+                if (threadIdx.x + PeerPushLayout::threads < vectors)
+                    own_vec1 = loadUInt4Aligned(input + first + 4u * (threadIdx.x + PeerPushLayout::threads), in_aligned16);
+                if (4u * vectors + threadIdx.x < count)
+                    own_scalar = input[first + 4u * vectors + threadIdx.x];
+            }
+
+            std::uint64_t epoch = s_ep.epoch;
+            const bool did_transition = (s_ep.did_transition != 0);
+            if (__builtin_expect(did_transition, 0))
+            {
+                const std::uint64_t enter_ep = epoch;
+                if (fast_p4)
+                {
+                    if (static_cast<int>(threadIdx.x) < P)
+                        releaseGlobalEpoch(my_release_flag + flag_index + ep_off, enter_ep);
+                }
+                else if (P <= kCachedPeerLimit)
+                {
+                    if (static_cast<int>(threadIdx.x) < P)
+                        releaseGlobalEpoch(cached_flags[threadIdx.x] + flag_index + ep_off, enter_ep);
+                }
+                else
+                {
+                    for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                        releaseGlobalEpoch(binding.endpoints[peer].flags + flag_index + ep_off, enter_ep);
+                }
+                bool tr_aborted = false;
+                for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
+                {
+                    if (peer != r)
+                    {
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride + ep_off;
+                        if (waitPeerEpochSystem(own.flags + index, enter_ep, binding.abort))
+                        {
+                            tr_aborted = true;
+                            break;
+                        }
+                    }
+                }
+                if (blockJoinAbort(tr_aborted, P, shared_aborted))
+                    return;
+                if (threadIdx.x == 0u)
+                    storeGlobalVolatile(own.flags + flag_index + last_other_off, s_ep.cur_other);
+                epoch = enter_ep + 1u;
+            }
 
             const std::size_t slot = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
             const std::size_t send_offset = slot + std::size_t(r) * layout.bank_elements + first;
 
-            if (threadIdx.x < vectors)
-            {
-                const std::size_t vec_off = send_offset + 4u * threadIdx.x;
+            auto pushVec = [&](std::size_t vec_idx, const UInt4 &v) __attribute__((always_inline)) {
+                const std::size_t vec_off = send_offset + 4u * vec_idx;
                 if (fast_p4)
                 {
-                    storeGlobal<UInt4>(p1_inbox + vec_off, own_vec);
-                    if (P > 2) storeGlobal<UInt4>(p2_inbox + vec_off, own_vec);
-                    if (P > 3) storeGlobal<UInt4>(p3_inbox + vec_off, own_vec);
+                    storeGlobal<UInt4>(p1_inbox + vec_off, v);
+                    if (P > 2) storeGlobal<UInt4>(p2_inbox + vec_off, v);
+                    if (P > 3) storeGlobal<UInt4>(p3_inbox + vec_off, v);
                 }
                 else if (P <= kCachedPeerLimit)
                 {
@@ -2632,7 +2736,7 @@ namespace llaminar2
                     for (int s = 1; s < P; ++s)
                     {
                         const int peer = (r + s < P) ? (r + s) : (r + s - P);
-                        storeGlobal<UInt4>(reinterpret_cast<std::uint32_t *>(cached_inboxes[peer]) + vec_off, own_vec);
+                        storeGlobal<UInt4>(reinterpret_cast<std::uint32_t *>(cached_inboxes[peer]) + vec_off, v);
                     }
                 }
                 else
@@ -2641,10 +2745,15 @@ namespace llaminar2
                     for (int s = 1; s < P; ++s)
                     {
                         const int peer = (r + s < P) ? (r + s) : (r + s - P);
-                        storeGlobal<UInt4>(reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox) + vec_off, own_vec);
+                        storeGlobal<UInt4>(reinterpret_cast<std::uint32_t *>(binding.endpoints[peer].inbox) + vec_off, v);
                     }
                 }
-            }
+            };
+
+            if (threadIdx.x < vectors)
+                pushVec(threadIdx.x, own_vec);
+            if (!use_mode1 && threadIdx.x + PeerPushLayout::threads < vectors)
+                pushVec(threadIdx.x + PeerPushLayout::threads, own_vec1);
             if (4u * vectors + threadIdx.x < count)
             {
                 const auto i = 4u * vectors + threadIdx.x;
@@ -2667,23 +2776,25 @@ namespace llaminar2
             if (fast_p4)
             {
                 if (static_cast<int>(threadIdx.x) < P)
-                    releaseGlobalEpoch(my_release_flag + flag_index + 5u, epoch);
+                    releaseGlobalEpoch(my_release_flag + flag_index + ep_off, epoch);
             }
             else if (P <= kCachedPeerLimit)
             {
                 if (static_cast<int>(threadIdx.x) < P)
-                    releaseGlobalEpoch(cached_flags[threadIdx.x] + flag_index + 5u, epoch);
+                    releaseGlobalEpoch(cached_flags[threadIdx.x] + flag_index + ep_off, epoch);
             }
             else
             {
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
-                    releaseGlobalEpoch(binding.endpoints[peer].flags + flag_index + 5u, epoch);
+                    releaseGlobalEpoch(binding.endpoints[peer].flags + flag_index + ep_off, epoch);
             }
 
             // Overlap own-shard write to rank-major output with peer flag arrival.
             const std::size_t own_out_base = std::size_t(r) * capacity_elements + first;
             if (threadIdx.x < vectors)
                 storeUInt4Aligned(output + own_out_base + 4u * threadIdx.x, own_vec, out_aligned16);
+            if (!use_mode1 && threadIdx.x + PeerPushLayout::threads < vectors)
+                storeUInt4Aligned(output + own_out_base + 4u * (threadIdx.x + PeerPushLayout::threads), own_vec1, out_aligned16);
             if (4u * vectors + threadIdx.x < count)
             {
                 const auto i = 4u * vectors + threadIdx.x;
@@ -2695,7 +2806,7 @@ namespace llaminar2
             {
                 if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
                 {
-                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride + 5u;
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride + ep_off;
                     aborted = waitPeerEpochSystem(own.flags + index, epoch, binding.abort);
                 }
             }
@@ -2704,7 +2815,7 @@ namespace llaminar2
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                     if (peer != r)
                     {
-                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride + 5u;
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride + ep_off;
                         if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
                         {
                             aborted = true;
@@ -2715,9 +2826,8 @@ namespace llaminar2
             if (blockJoinAbort(aborted, P, shared_aborted)) return;
 
             const auto *own_in = reinterpret_cast<const std::uint32_t *>(own.inbox) + slot + first;
-            if (threadIdx.x < vectors)
-            {
-                const std::size_t off4 = 4u * threadIdx.x;
+            auto recvVec = [&](std::size_t vec_idx) __attribute__((always_inline)) {
+                const std::size_t off4 = 4u * vec_idx;
                 if (P <= 4)
                 {
                     const int p1 = (r + 1 < P) ? (r + 1) : (r + 1 - P);
@@ -2743,7 +2853,11 @@ namespace llaminar2
                         storeUInt4Aligned(output + std::size_t(p) * capacity_elements + first + off4, val, out_aligned16);
                     }
                 }
-            }
+            };
+            if (threadIdx.x < vectors)
+                recvVec(threadIdx.x);
+            if (!use_mode1 && threadIdx.x + PeerPushLayout::threads < vectors)
+                recvVec(threadIdx.x + PeerPushLayout::threads);
             if (4u * vectors + threadIdx.x < count)
             {
                 const auto i = 4u * vectors + threadIdx.x;
@@ -2759,7 +2873,7 @@ namespace llaminar2
                 if (payload_bytes)
                     atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(float) * std::size_t(P - 1)));
                 if (metadata_bytes)
-                    atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * gridDim.x * sizeof(std::uint64_t) * std::size_t(P - 1)));
+                    atomicAdd(metadata_bytes, static_cast<unsigned long long>((did_transition ? 2u : 1u) * active_blocks * sizeof(std::uint64_t) * std::size_t(P - 1)));
             }
         }
 
@@ -3048,7 +3162,7 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp16, peerPushFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fused, peerPushFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_stream, peerPushStreamingRSAGFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag1, peerPushAllGather1ShotFP32Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag1, peerPushAllGather1ShotFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag_stream, peerPushStreamingAllGatherFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fp16, peerPushSmallFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fused, peerPushSmallFP32ViaFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
@@ -3067,12 +3181,8 @@ namespace llaminar2
         int effective_per_cu = per_cu;
         if (per_cu_fp16 < effective_per_cu) effective_per_cu = per_cu_fp16;
         if (per_cu_fused < effective_per_cu) effective_per_cu = per_cu_fused;
-        // Mode 2 1-shot AllGather uses 1,280 floats/block (= 5/4 of Mode 1's 1,024), so
-        // `ag_blocks = ceil(4 * mode1_blocks / 5) <= per_cu_ag1 * cus` whenever
-        // `mode1_blocks <= (per_cu_ag1 * cus * 5) / 4`.
-        const std::size_t mode1_cap = std::size_t(effective_per_cu) * cus;
-        const std::size_t ag1_equiv_cap = (std::size_t(per_cu_ag1) * cus * 5u) / 4u;
-        capacity = mode1_cap < ag1_equiv_cap ? mode1_cap : ag1_equiv_cap;
+        if (per_cu_ag1 < effective_per_cu) effective_per_cu = per_cu_ag1;
+        capacity = std::size_t(effective_per_cu) * cus;
         return true;
     }
 
@@ -3244,11 +3354,11 @@ namespace llaminar2
         if (a > UINTPTR_MAX - send_bytes || b > UINTPTR_MAX - recv_bytes ||
             (a < b + recv_bytes && b < a + send_bytes)) return false;
 
-        const std::size_t ag_blocks = rocmPeerPushAllGather1ShotBlocksFor(capacity_elements);
-        if (capacity_elements <= binding.layout.bank_elements && ag_blocks <= binding.layout.blocks)
+        const std::size_t ag_blocks_m1 = PeerPushLayout::blocksFor(capacity_elements);
+        if (capacity_elements <= binding.layout.bank_elements && ag_blocks_m1 <= binding.layout.blocks)
         {
-            hipLaunchKernelGGL(peerPushAllGather1ShotFP32Kernel, dim3(ag_blocks),
-                dim3(rocmPeerPushSmallThreads), 0, static_cast<hipStream_t>(stream),
+            hipLaunchKernelGGL(peerPushAllGather1ShotFP32Kernel, dim3(ag_blocks_m1),
+                dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
                 binding, reinterpret_cast<const std::uint32_t *>(input), reinterpret_cast<std::uint32_t *>(output),
                 live_rows, rows, columns, payload_bytes, metadata_bytes);
             return hipGetLastError() == hipSuccess;
