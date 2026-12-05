@@ -944,21 +944,19 @@ TEST_F(DeepSeekV4CUDAKernels, SparseAttentionSplitDecodeMatchesCPU)
     const int groups = (heads + 15) / 16;
     DeviceBuffer<float> dPartial(static_cast<std::size_t>(groups) * kDeepSeekV4SparseAttentionChunks *
                                      16 * (2 + dim));
-    const auto m = [&]() {
-        SparseAttentionArgs a = args(RowExtent{2, dLive.data}, nullptr, 1);
-        a.positions = dPos.data;
-        a.output = dOut.data;
-        return a;
+    // Host-pointer arguments above are CPU-only. Every CUDA operand must
+    // refer to the device fixture, including the otherwise immutable sinks.
+    const auto deviceArgs = [&](RowExtent extent, float *partial, int chunks) {
+        return SparseAttentionArgs{extent, heads, format, window, ratio, topK, CompressedAccess::Selected,
+                                   scale, rope, dPos.data, dQ.data, dKV.data, dRing.data, dPool.data, dSelected.data,
+                                   dSinks.data, dOut.data, partial, chunks, nullptr, ImageSentinelIds{}};
     };
     const auto gpuOne = [&]() {
-        gpu_->sparseAttention(m(), stream_);
+        gpu_->sparseAttention(deviceArgs(RowExtent{2, dLive.data}, nullptr, 1), stream_);
         return download(dOut);
     };
     const auto s = [&]() {
-        SparseAttentionArgs a = args(RowExtent{1, nullptr}, dPartial.data, kDeepSeekV4SparseAttentionChunks);
-        a.positions = dPos.data;
-        a.output = dOut.data;
-        return a;
+        return deviceArgs(RowExtent{1, nullptr}, dPartial.data, kDeepSeekV4SparseAttentionChunks);
     };
     const auto gpuSplit = [&]() {
         gpu_->sparseAttention(s(), stream_);
