@@ -28,6 +28,8 @@
  */
 #include "DeepSeekV4Graph.h"
 #include "DeepSeekV4DSparkCPUTargetCapture.h"
+#include "DeepSeekV4DSparkCPUAcceptedState.h"
+#include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "loaders/ModelContext.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
 #include "DeepSeekV4AuxiliaryState.h"
@@ -146,6 +148,23 @@ void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
     cpu_capture_.emplace<CaptureManifest>(std::move(manifest));
 }
 
+void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+    if (!sidecar || !arena_ || !arena_->isAllocated() || config_.deepseek_v4_cpu_verifier ||
+        config_.default_device != sidecar->device() || config_.max_seq_len > sidecar->manifest().contextLimit())
+        throw std::invalid_argument("DeepSeek-V4 CPU paired prefill requires its original admitted ordinary target");
+    for (const auto &entry : deepseek4::makeDSparkCPUPairedContextWorkspace(sidecar->manifest(), sidecar->device()))
+    {
+        const auto *root = dynamic_cast<const TensorBase *>(arena_->getTensor(entry.id));
+        const auto type = entry.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
+        if (!root || root->home_device() != sidecar->device() || root->transferStorageOwner() != root || !root->raw_data() ||
+            root->native_type() != type || root->shape() != entry.descriptor.shape)
+            throw std::invalid_argument("DeepSeek-V4 CPU paired prefill lacks its exact prepared context root");
+    }
+    sealCPUTargetCapture(CaptureManifest(sidecar, &sidecar->manifest()));
+    cpu_prefill_sidecar_ = std::move(sidecar);
+}
+
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
     const bool grouped = input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
@@ -162,8 +181,31 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
          !input.token_ids || !input.position_ids || input.device_state_publication_stream ||
          !input.kv_cache || input.rehydrate_prefix_runtime_on_device))
         throw std::invalid_argument("DeepSeek-V4 CPU verifier forward needs exact explicit rows and its original committed cache");
+    const bool pairedPrefill = cpu_prefill_sidecar_ && input.execution_phase == ForwardExecutionPhase::Prefill;
+    if (pairedPrefill &&
+        (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
+         input.device != config_.default_device || input.seq_len <= 0 || input.seq_len > config_.max_seq_len ||
+         (input.real_seq_len > 0 && input.real_seq_len != input.seq_len) ||
+         (input.bucket_seq_len > 0 && input.bucket_seq_len != input.seq_len) ||
+         input.position_policy != ForwardPositionPolicy::ExplicitRows || !input.position_ids || input.position_ids_device ||
+         input.sequence_lengths || input.sequence_lengths_device || input.device_state_publication_stream))
+        throw std::invalid_argument("DeepSeek-V4 CPU paired prefill requires the original exact, unpadded host position rows");
     if (std::holds_alternative<std::monostate>(cpu_capture_)) cpu_capture_.emplace<UnpairedDefinitionStarted>();
-    return Qwen35MoEGraph::buildForwardGraph(input, output);
+    auto graph = Qwen35MoEGraph::buildForwardGraph(input, output);
+    if (pairedPrefill)
+    {
+        // The normal terminal already depends on both selected HC producers.
+        // Only the same source position suffix may enter the paired draft ring.
+        using B = BufferId;
+        const auto root = [&](B role) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena_->getTensor(role)); };
+        deepseek4::appendDSparkCPUCommittedPrefillSuffix(graph, cpu_prefill_sidecar_, input.seq_len,
+            {{root(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
+             {root(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
+             {root(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+             Qwen4ExpNativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
+             {root(B::DSPARK_RING), B::DSPARK_RING}});
+    }
+    return graph;
 }
 
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)

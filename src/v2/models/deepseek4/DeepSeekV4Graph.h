@@ -28,7 +28,7 @@
 
 namespace llaminar2
 {
-namespace deepseek4 { class DeepSeekV4DSparkManifest; class DSparkCPUExactTargetFamily; }
+namespace deepseek4 { class DeepSeekV4DSparkManifest; class DeepSeekV4DSparkPreparedSidecar; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) graph builder. */
@@ -49,6 +49,13 @@ public:
      * only records the tape producer; it does not select or enable a runner policy.
      */
     void sealCPUTargetCapture(std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest> manifest);
+    /**
+     * @brief Seal the ordinary CPU prefill's original draft-context publication before any forward is built.
+     * @param sidecar Exact prepared draft source on this original admitted target participant and arena.
+     * @details This binds the manifested tape plus FC/KV and ring actors. The request owner still owns placement,
+     * prefill geometry, and frontier publication. It cannot be applied to a tentative verifier builder.
+     */
+    void sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
     /**
      * @brief Build the requested forward only after validating the exact verifier leaf contract.
      * @param input Original forward scope, including the borrowed committed cache for verification.
@@ -118,5 +125,6 @@ private:
     struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
     using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest> cpu_capture_;
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_; ///< Only an admitted ordinary target binds the joined prefill.
 };
 } // namespace llaminar2

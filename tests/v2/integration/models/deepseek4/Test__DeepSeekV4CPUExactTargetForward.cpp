@@ -35,6 +35,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <string_view>
 
 namespace llaminar2::test
@@ -163,7 +164,8 @@ void compareOriginalForward(const std::filesystem::path &path)
     ASSERT_TRUE(serialBuffers.layer_buffers.get(B::MOE_EXPERT_INDICES));
     ASSERT_TRUE(serialBuffers.layer_buffers.get(B::MOE_EXPERT_WEIGHTS));
     serial.setBuffers(serialBuffers);
-    serial.sealCPUTargetCapture(manifest);
+    serial.sealCPUPairedPrefill(sidecar);
+    EXPECT_THROW(serial.sealCPUPairedPrefill(sidecar), std::invalid_argument);
     DSparkCPUExactTargetFamily family(serial, *cache, exact);
     ASSERT_EQ(family.leaves().size(), width);
     EXPECT_THROW((void)family.leaf(0), std::invalid_argument);
@@ -198,8 +200,36 @@ void compareOriginalForward(const std::filesystem::path &path)
     acceptedState.appendWorkspaceParticipants(graphs);
     for (int rows = 1; rows < width; ++rows) graphs.push_back({.graph = &family.leaf(rows), .role = W::GroupedVerifier});
     WorkspaceAllocator allocator(pma);
+    constexpr int suffixRows = 2;
+    const int prefillRows = static_cast<int>(prompt.size());
+    const int prefixRows = prefillRows - suffixRows;
+    ASSERT_GT(prefixRows, manifest->window());
+    std::vector<std::int32_t> prefillPositions(prefillRows);
+    std::iota(prefillPositions.begin(), prefillPositions.end(), 0);
+    const auto prefillInput = [&](int start, int count) {
+        ForwardInput f;
+        f.device = device;
+        f.kv_cache = cache;
+        f.execution_phase = ForwardExecutionPhase::Prefill;
+        f.seq_len = count;
+        f.token_offset = start;
+        f.position_offset = start;
+        f.token_ids = prompt.data() + start;
+        f.position_ids = prefillPositions.data() + start;
+        return f;
+    };
+    auto largeInput = prefillInput(0, prefixRows);
+    auto padded = largeInput;
+    padded.real_seq_len = prefixRows - 1;
+    EXPECT_THROW((void)serial.buildForwardGraph(padded, out), std::invalid_argument);
+    auto largePrefill = serial.buildForwardGraph(largeInput, out);
+    auto smallPrefill = serial.buildForwardGraph(prefillInput(prefixRows, suffixRows), out);
+    EXPECT_TRUE(largePrefill.terminalNode().starts_with("dspark.prefill_context"));
+    EXPECT_TRUE(smallPrefill.terminalNode().starts_with("dspark.prefill_context"));
+    graphs.push_back({.graph = &largePrefill, .role = W::Prefill});
+    graphs.push_back({.graph = &smallPrefill, .role = W::Prefill});
     ASSERT_TRUE(allocator.allocateForGraphFamily(family.leaf(width), W::GroupedVerifier, graphs,
-        {.max_seq_len = width, .serial_family_max_rows = width, .serial_family_max_compact_rows = width,
+        {.max_seq_len = prefixRows, .serial_family_max_rows = prefixRows, .serial_family_max_compact_rows = width,
          .n_heads = target.heads(), .head_dim = target.headDim(), .d_model = target.hidden(), .vocab_size = target.vocab(),
          .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
     auto context = IDeviceContext::create(device, 1);
@@ -239,6 +269,39 @@ void compareOriginalForward(const std::filesystem::path &path)
             arena.markWritten(durable[i], device, nullptr);
         }
     };
+    const auto rowTape = static_cast<std::size_t>(manifest->captureWidth()) * sizeof(float);
+    const auto packedRing = [&](std::span<const std::byte> bytes) {
+        std::memcpy(mutableRaw(B::DSPARK_RING), bytes.data(), bytes.size());
+        arena.markWritten(B::DSPARK_RING, device, nullptr);
+    };
+    // Two actual prefill graphs share fixed roots. Replay only their captured
+    // suffix through the singleton diagnostic context; no target recomputation
+    // or dry-run substitutes for the production prefill publication.
+    const auto comparePrefill = [&](ComputeGraph &graph, int begin, int count) {
+        const auto initialRing = snapshot().back();
+        writeGuard(tapeRole, 0xa5);
+        ASSERT_TRUE(executor.execute(graph, context.get()));
+        const auto actualRing = snapshot().back();
+        ASSERT_NE(actualRing, initialRing);
+        const auto bytes = rootBytes(tapeRole);
+        const std::vector tape(bytes.begin(), bytes.end());
+        const int surviving = std::min(count, manifest->window());
+        ASSERT_TRUE(std::ranges::all_of(bytes.subspan(surviving * rowTape), [](std::byte b) { return b == std::byte{0xa5}; }));
+        packedRing(initialRing);
+        for (int row = 0; row < surviving; ++row)
+        {
+            bind(begin + count - surviving + row, 1);
+            std::memcpy(mutableRaw(tapeRole), tape.data() + row * rowTape, rowTape);
+            arena.markWritten(tapeRole, device, nullptr);
+            ASSERT_TRUE(executor.execute(singleContext, context.get()));
+        }
+        EXPECT_EQ(snapshot().back(), actualRing) << "prefill must publish only its surviving exact position suffix";
+    };
+    for (const auto id : durable) writeGuard(id, 0);
+    ASSERT_TRUE(cache->importModelStateFrontier(0, 0, nullptr));
+    ASSERT_NO_FATAL_FAILURE(comparePrefill(largePrefill, 0, prefixRows));
+    ASSERT_TRUE(cache->importModelStateFrontier(0, prefixRows, nullptr));
+    ASSERT_NO_FATAL_FAILURE(comparePrefill(smallPrefill, prefixRows, suffixRows));
     for (const auto id : durable) writeGuard(id, 0);
     ASSERT_TRUE(cache->importModelStateFrontier(0, 0, nullptr));
     for (int p = 0; p < frontier; ++p)
@@ -251,7 +314,6 @@ void compareOriginalForward(const std::filesystem::path &path)
     const auto initial = snapshot();
     ASSERT_TRUE(std::ranges::any_of(initial.back(), [](std::byte b) { return b != std::byte{}; }));
     const auto rowLogits = static_cast<std::size_t>(target.vocab()) * sizeof(float);
-    const auto rowTape = static_cast<std::size_t>(manifest->captureWidth()) * sizeof(float);
     for (const auto &[live, accept] : std::array{std::pair{width, width}, std::pair{1, 0}, std::pair{2, 1}, std::pair{width, 2}})
     {
         SCOPED_TRACE("grouped width " + std::to_string(live) + " committed " + std::to_string(accept));
