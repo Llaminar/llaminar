@@ -553,6 +553,10 @@ public:
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels();
 /** @brief Construct the CUDA bundle outside captured execution. */
 std::unique_ptr<IDeepSeekV4Kernels> createCUDADeepSeekV4Kernels();
+#ifdef HAVE_ROCM
+/** @brief Construct the HIP bundle outside captured execution. */
+std::unique_ptr<IDeepSeekV4Kernels> createROCmDeepSeekV4Kernels();
+#endif
 
 /** @brief Diagnostic used whenever a ROCm participant is requested. */
 inline constexpr const char *kROCmUnimplemented = "DeepSeek V4: ROCm unimplemented";

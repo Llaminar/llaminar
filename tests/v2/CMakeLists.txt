@@ -1287,6 +1287,53 @@ if(HAVE_CUDA)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4WidePlainNorm)
 endif()
 
+if(HAVE_ROCM)
+    # ROCm replay of the DeepSeek-V4 corpus against the CPU bundle (byte-exact
+    # QAT/packing, bit-identical indexer scores, grouped projection including
+    # live-count guards) and the headNormRope arithmetic contract. GPU work
+    # runs on the caller's exact non-default HIP stream; the same binary is
+    # compiled for gfx906 (wave64) and gfx1100 (wave32).
+    add_executable(v2_test_deepseek4_rocm_kernels
+        integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4Kernels.cpp
+        integration/kernels/rocm/deepseek4/Test__ROCmDeepSeekV4HeadNormRope.cpp)
+    target_link_libraries(v2_test_deepseek4_rocm_kernels PRIVATE llaminar2_core GTest::gtest_main hip::host)
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4KernelCorpus
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
+            --gtest_filter=ROCmDeepSeekV4Kernels.*-ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay:ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic:ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4KernelCorpus)
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4FloatingDecodeOutputReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
+            --gtest_filter=ROCmDeepSeekV4Kernels.FloatingDecodeOutputAndHCReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;GraphCapture;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4FloatingDecodeOutputReplay)
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4GroupedProjectionArithmetic
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
+            --gtest_filter=ROCmDeepSeekV4Kernels.GroupedProjectionTilesKeepSingleRowArithmetic
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;Arithmetic;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4GroupedProjectionArithmetic)
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4IndexerScoreReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
+            --gtest_filter=ROCmDeepSeekV4Kernels.IndexerScoresAndStableShortlistReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;ByteExact;GraphCapture;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4IndexerScoreReplay)
+    add_v2_test(V2_Integration_ROCm_DeepSeekV4HeadNormRope
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_rocm_kernels>
+            --gtest_filter=ROCmDeepSeekV4HeadNormRope.*
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;DeepSeekV4;Arithmetic;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCm_DeepSeekV4HeadNormRope)
+endif()
+
 # OCP MXFP4 (GGUF type 39): exact decode, NativeQuantised packing and CPU projection.
 add_executable(v2_test_mxfp4_tensor unit/tensors/Test__MXFP4Tensor.cpp)
 target_link_libraries(v2_test_mxfp4_tensor PRIVATE llaminar2_core GTest::gtest_main)

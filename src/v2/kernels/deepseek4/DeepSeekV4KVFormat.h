@@ -119,17 +119,25 @@ namespace qat
 /** @brief Reinterpret FP32 bits. */
 DSV4_KV_HD std::uint32_t bitsOf(float value)
 {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(std::uint32_t, value);
+#else
     std::uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
+#endif
 }
 
 /** @brief Reinterpret bits as FP32. */
 DSV4_KV_HD float floatOf(std::uint32_t bits)
 {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+#endif
 }
 
 /**

@@ -90,18 +90,26 @@ DSV4_HD float halfToFloat(std::uint16_t h)
         bits = sign | 0x7F800000u | (mantissa << 13);
     else
         bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
+#endif
 }
 
 /** @brief BF16 payload to float. */
 DSV4_HD float bf16ToFloat(std::uint16_t v)
 {
     const std::uint32_t bits = static_cast<std::uint32_t>(v) << 16;
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return __builtin_bit_cast(float, bits);
+#else
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
+#endif
 }
 
 /** @brief Bytes of one Q8_0 block (fp16 scale + 32 int8). */

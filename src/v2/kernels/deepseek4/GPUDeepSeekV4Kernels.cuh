@@ -58,6 +58,36 @@
 #define DSV4_BACKEND_NAMESPACE cuda_detail
 #define DSV4_SHFL_DOWN(v, s) __shfl_down_sync(0xffffffffu, v, s)
 #define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffu, v, s)
+#define DSV4_SHFL(v, s) __shfl_sync(0xffffffffu, v, s)
+#elif defined(DSV4_HIP)
+#include <hip/hip_runtime.h>
+#include "kernels/rocm/common/ROCmSignedDot4.h"
+#define DSV4_NATIVE_STREAM hipStream_t
+#define DSV4_NATIVE_ERROR hipError_t
+#define DSV4_GET_ERROR hipGetLastError
+#define DSV4_ERROR_STRING hipGetErrorString
+#define DSV4_SUCCESS hipSuccess
+#define DSV4_DEFAULT_STREAM hipStreamLegacy
+#define DSV4_THREAD_STREAM hipStreamPerThread
+#define DSV4_FACTORY createROCmDeepSeekV4Kernels
+#define DSV4_IMPLEMENTATION ROCmDeepSeekV4Kernels
+#define DSV4_BACKEND_NAMESPACE rocm_detail
+/*
+ * Wave-width handling: gfx906 executes 64-lane waves, gfx1100 defaults to
+ * 32-lane waves. Every DSV4 kernel keeps its arithmetic subgroup at 32 lanes;
+ * HIP implements the requested width as a lane-relative subgroup, and HIP
+ * requires a 64-bit mask (implicit promotion of a smaller integer is an
+ * error), so the full-lane mask is 64-bit and the width is pinned to 32.
+ */
+#define DSV4_SHFL_DOWN(v, s) __shfl_down_sync(0xffffffffffffffffull, v, s, 32)
+#define DSV4_SHFL_XOR(v, s) __shfl_xor_sync(0xffffffffffffffffull, v, s, 32)
+#define DSV4_SHFL(v, s) __shfl_sync(0xffffffffffffffffull, v, s, 32)
+/** @brief HIP equivalent of CUDA's __vsub4 (no cross-byte borrow). */
+__device__ __forceinline__ std::uint32_t __vsub4(std::uint32_t a, std::uint32_t b)
+{
+    const auto low = ((a & 0x7f7f7f7fu) | 0x80808080u) - (b & 0x7f7f7f7fu);
+    return low ^ ((a ^ ~b) & 0x80808080u);
+}
 #else
 #error "Compile DeepSeek-V4 GPU primitives through a native backend translation unit"
 #endif
@@ -69,7 +99,14 @@ namespace DSV4_BACKEND_NAMESPACE
 inline constexpr unsigned kThreads = 256;
 inline constexpr unsigned kWarps = kThreads / 32;
 
-__device__ inline void invalidDeviceState() { __trap(); }
+__device__ inline void invalidDeviceState()
+{
+#if defined(DSV4_HIP)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
 
 __device__ inline int liveRows(RowExtent extent)
 {
@@ -114,6 +151,16 @@ __device__ inline float warpSum(float value)
  */
 __device__ __forceinline__ float originalRMSInverse(float sum, int width, float epsilon)
 {
+#if defined(DSV4_HIP)
+    // HIP pins the same sequence: approx (fast, FTZ-style) division followed by
+    // the approx rsqrt; HIP compiles __fdividef to the AMD fast-division path
+    // and v_rsq_f32 is the approx reciprocal square root.
+    float ms = __fdividef(sum, static_cast<float>(width));
+    ms += epsilon;
+    float inverse;
+    asm("v_rsq_f32 %0, %1;" : "=v"(inverse) : "v"(ms));
+    return inverse;
+#else
     float inverse;
     asm("{\n\t"
         ".reg .f32 ms;\n\t"
@@ -122,6 +169,7 @@ __device__ __forceinline__ float originalRMSInverse(float sum, int width, float 
         "rsqrt.approx.ftz.f32 %0, ms;\n\t"
         "}" : "=f"(inverse) : "f"(sum), "f"(static_cast<float>(width)), "f"(epsilon));
     return inverse;
+#endif
 }
 
 // --------------------------------------------------------------------------- hyper-connections
@@ -684,16 +732,54 @@ inline std::size_t indexerScoreSharedBytes(int heads, int headDim)
 
 /**
  * @brief Tensor-core D += A * B for one m16n8k32 signed int8 tile with int32 accumulation.
- * @details CUDA-only (sm_80+) PTX. Fragment ownership (g = lane / 4,
- * t = lane % 4): A rows g and g + 8, bytes 4t..4t + 3 (+ 16); B column g,
- * rows 4t..4t + 3 (+ 16); C rows g and g + 8, columns 2t and 2t + 1.
+ * @details CUDA uses IMMA; HIP uses native signed dot4 on packed fragments.
+ * Within each 32-lane subgroup, g = lane / 4 and t = lane % 4.
+ * A owns rows g and g + 8, bytes 4t..4t + 3 (+16); B owns column g,
+ * rows 4t..4t + 3 (+16); C owns rows g and g + 8, columns 2t and 2t + 1.
  */
 __device__ inline void mmaS8(int (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
 {
+#if defined(DSV4_HIP)
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int aRow = lane & ~3;
+    const int bColumn = (lane & 3) * 8;
+    using ::llaminar2::rocm_integer_contract::signedDot4;
+    // A packed word has exactly four bytes. Gather the eight words from the
+    // lanes that actually own them; two 32-lane groups in a wave64 must not
+    // share fragment storage. The int32 dot is exact throughout this K32 tile.
+    // Keep the lane-gather loop rolled: unrolling all four independent score
+    // tiles exposes too many simultaneous packed operands to register allocation.
+#pragma unroll 1
+    for (int k = 0; k < 4; ++k)
+    {
+        const auto al = static_cast<int>(DSV4_SHFL(a[0], aRow + k));
+        const auto ah = static_cast<int>(DSV4_SHFL(a[1], aRow + k));
+        const auto x = static_cast<int>(DSV4_SHFL(b0, bColumn + k));
+        const auto y = static_cast<int>(DSV4_SHFL(b0, bColumn + 4 + k));
+        c[0] = signedDot4(al, x, c[0]);
+        c[1] = signedDot4(al, y, c[1]);
+        c[2] = signedDot4(ah, x, c[2]);
+        c[3] = signedDot4(ah, y, c[3]);
+    }
+#pragma unroll 1
+    for (int k = 0; k < 4; ++k)
+    {
+        const auto al = static_cast<int>(DSV4_SHFL(a[2], aRow + k));
+        const auto ah = static_cast<int>(DSV4_SHFL(a[3], aRow + k));
+        const auto x = static_cast<int>(DSV4_SHFL(b1, bColumn + k));
+        const auto y = static_cast<int>(DSV4_SHFL(b1, bColumn + 4 + k));
+        c[0] = signedDot4(al, x, c[0]);
+        c[1] = signedDot4(al, y, c[1]);
+        c[2] = signedDot4(ah, x, c[2]);
+        c[3] = signedDot4(ah, y, c[3]);
+    }
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
         "{%0, %1, %2, %3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+
+#endif
 }
 
 /**
@@ -750,8 +836,16 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
     {
         const int h = hb / blocks, blk = hb % blocks;
         const float v = h < a.heads ? q[static_cast<std::size_t>(h) * dim + blk * kFP4BlockSize + lane] : 0.0f;
+#if defined(DSV4_HIP)
+        int classMax = static_cast<int>(qat::indexerExponentClass(v));
+#pragma unroll
+        for (int stride = 16; stride > 0; stride /= 2)
+            classMax = max(classMax, static_cast<int>(DSV4_SHFL_XOR(classMax, stride)));
+        const int maxClass = classMax;
+#else
         const int maxClass =
             static_cast<int>(__reduce_max_sync(0xffffffffu, static_cast<unsigned>(qat::indexerExponentClass(v))));
+#endif
         const int b = qat::indexerQueryBasis(maxClass);
         int integer = 0;
         if (!qat::indexerQueryInteger(v, b, integer)) invalidDeviceState();
@@ -1000,10 +1094,50 @@ static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 red
  */
 __device__ inline void mmaBF16(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
 {
+#if defined(DSV4_HIP)
+    /*
+     * HIP scalar fragment (gfx906 has no matrix instructions; gfx1100 WMMA is
+     * API-incompatible with the CUDA PTX). Products of the exact BF16 terms
+     * are exact in FP32; the K = 16 accumulation below is a fixed ascending
+     * FP32 order, matching the contract of the sparse-attention oracle
+     * (products exact, sums FP32 accumulations; the suite compares within the
+     * CPU tolerance). Fragment ownership is the CUDA m16n8k16 layout.
+     */
+    __shared__ std::uint16_t afrag[16][16];
+    __shared__ std::uint16_t bfrag[16][8];
+    const int g = static_cast<int>(threadIdx.x) % 32 / 4;
+    const int t = static_cast<int>(threadIdx.x) % 32 % 4;
+    for (int i = 0; i < 4; ++i)
+    {
+        const int row = g + 8 * (i & 1);
+        const int base = 2 * t + 8 * (i >> 1);
+        const std::uint32_t packed = a[i];
+        afrag[row][base] = static_cast<std::uint16_t>(packed & 0xFFFFu);
+        afrag[row][base + 1] = static_cast<std::uint16_t>(packed >> 16);
+    }
+    const int col = g;
+    for (int k = 0; k < 2; ++k)
+    {
+        bfrag[2 * t + k][col] = static_cast<std::uint16_t>(b0 >> (16 * k));
+        bfrag[2 * t + 8 + k][col] = static_cast<std::uint16_t>(b1 >> (16 * k));
+    }
+    __syncthreads();
+    for (int i = 0; i < 4; ++i)
+    {
+        const int row = g + 8 * (i & 1);
+        float sum = 0.0f;
+        for (int k = 0; k < 16; ++k)
+            sum = __fadd_rn(sum, __fmul_rn(qat::decodeBF16(afrag[row][k]), qat::decodeBF16(bfrag[k][col])));
+        c[i] = sum;
+    }
+    __syncthreads();
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
         "{%0, %1, %2, %3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+
+#endif
 }
 
 /**
@@ -1248,9 +1382,9 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs 
                 }
                 else
                 {
-                    const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                    const int keyKind = DSV4_SHFL(kind, jj);
                     const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
-                        __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                        DSV4_SHFL(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
                     if (keyKind != 0 && d < dim)
                     {
                         float v0, v1;
@@ -1594,7 +1728,7 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
                 const void *keySource;
                 if constexpr (fixed)
                 {
-                    const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
+                    const int keySlot = DSV4_SHFL(slot, jj);
                     keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
                     keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
                         ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
@@ -1602,9 +1736,9 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
                 }
                 else
                 {
-                    keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                    keyKind = DSV4_SHFL(kind, jj);
                     keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
-                        __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                        DSV4_SHFL(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
                 }
                 const int d = slice0 + 2 * lane;
                 std::uint32_t pair = 0u;

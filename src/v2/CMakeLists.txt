@@ -845,6 +845,7 @@ if(HAVE_ROCM)
         kernels/rocm/repack/ROCmExpertTierWeightKernels.hip  # ExpertOverlay GPU/CPU stream conversion
         # Profiling utilities
         utils/ROCmKernelProfiler.hip                         # ROCm/HIP event-based kernel profiling
+        kernels/rocm/deepseek4/ROCmDeepSeekV4Kernels.hip     # DeepSeek-V4 native megakernel programs (HIP)
     )
     
     # ROCm enumeration and backend must be compiled with hipcc to use HIP runtime
