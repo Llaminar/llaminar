@@ -2328,7 +2328,7 @@ __device__ __forceinline__ void fastSharedGateUpTile32(
                 d = rocm_integer_contract::signedDot4(aq.y, w_cur.y, d);
                 d = rocm_integer_contract::signedDot4(aq.z, w_cur.z, d);
                 d = rocm_integer_contract::signedDot4(aq.w, w_cur.w, d);
-                const int full = d + __shfl_xor(d, 1, 64);
+                const int full = full_hc_native::prefixPairSumXor1(d);
                 if (half_part == 0u) {
                     const float ws = __half2float(__ushort_as_half(s_cur));
                     const float contrib = device_native_quantised_contract::singleScaleBlock(full, ws, q8_lds[b].scale);
@@ -2344,7 +2344,7 @@ __device__ __forceinline__ void fastSharedGateUpTile32(
                 d = rocm_integer_contract::signedDot4(aq.y, w_cur.y, d);
                 d = rocm_integer_contract::signedDot4(aq.z, w_cur.z, d);
                 d = rocm_integer_contract::signedDot4(aq.w, w_cur.w, d);
-                const int full = d + __shfl_xor(d, 1, 64);
+                const int full = full_hc_native::prefixPairSumXor1(d);
                 if (half_part == 0u) {
                     const float ws = __half2float(__ushort_as_half(s_cur));
                     const float contrib = device_native_quantised_contract::singleScaleBlock(full, ws, q8_lds[b].scale);
@@ -2606,19 +2606,41 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
     }
 
     // Issue L2-hot hidden4 load FIRST (vmcnt FIFO slot 0), THEN issue <=3 cold HBM2 1024B-burst
-    // router weight loads (slots 1..3), so fastQuantizeFourLds only waits on L2-hot hidden4 (vmcnt(3)!)
-    // and runs 100% concurrently while router weights stream from HBM2!
-    const bool single_hidden_pass = CompactFastPath ? true : waveUniform((H >> 2) <= 1024u);
+    // non-temporal router weight loads (slots 1..3). Because total_q4 = nl * 320 >= 320 is always a
+    // multiple of 64 in CompactFastPath, unconditional clamped rw0 & rw1 plus wave-uniform rw2 keep
+    // ZERO CFG splits between h_val0 -> rw0 -> rw1 -> fastQuantizeFourLds -> st_rw(0), guaranteeing
+    // SIInsertWaitcnts emits vmcnt(2) before fastQuantizeFourLds and vmcnt(1) before st_rw(0)!
+    const unsigned h_quads = H >> 2;
+    const bool single_hidden_pass = CompactFastPath ? true : waveUniform(h_quads <= 1024u);
+    const unsigned wave_base_tid = waveUniform(wave << 6);
+    const bool wave_h = waveUniform(wave_base_tid < h_quads);
+    const bool wave_rw0 = waveUniform(wave_base_tid < total_q4);
+    const bool wave_rw1 = waveUniform(wave_base_tid + 1024u < total_q4);
+    const bool wave_rw2 = waveUniform(wave_base_tid + 2048u < total_q4);
     float4 h_val0{};
-    if (single_hidden_pass && tid < (H >> 2))
+    if constexpr (CompactFastPath) {
+        if (wave_h) {
+            const unsigned h_idx = ((h_quads & 63u) == 0u || tid < h_quads) ? tid : 0u;
+            h_val0 = globalWeight<float4>(hidden4 + h_idx);
+        }
+    } else if (single_hidden_pass && tid < h_quads) {
         h_val0 = globalWeight<float4>(hidden4 + tid);
+    }
 
     int4 rw0{}, rw1{}, rw2{};
     if (use_1b_4simd_router) {
         const auto* w_base4 = reinterpret_cast<const int4*>(w32_all + std::size_t(router_rows.begin) * u_pairs);
-        if (tid < total_q4) rw0 = globalWeight<int4>(w_base4 + tid);
-        if (tid + 1024u < total_q4) rw1 = globalWeight<int4>(w_base4 + tid + 1024u);
-        if (tid + 2048u < total_q4) rw2 = globalWeight<int4>(w_base4 + tid + 2048u);
+        if constexpr (CompactFastPath) {
+            const unsigned idx0 = wave_rw0 ? tid : 0u;
+            const unsigned idx1 = wave_rw1 ? (tid + 1024u) : 0u;
+            rw0 = full_hc_native::ntWeightRead<int4>(w_base4 + idx0);
+            rw1 = full_hc_native::ntWeightRead<int4>(w_base4 + idx1);
+            if (wave_rw2) rw2 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 2048u);
+        } else {
+            if (tid < total_q4) rw0 = full_hc_native::ntWeightRead<int4>(w_base4 + tid);
+            if (tid + 1024u < total_q4) rw1 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 1024u);
+            if (tid + 2048u < total_q4) rw2 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 2048u);
+        }
     }
 
     const auto store_h2_quad = [&](unsigned quad, float4 val) {
@@ -2639,27 +2661,25 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
         ldsStoreHalf2(h2_lds, h2_idx + 1u, make_half2(__float2half_rn(val.z), __float2half_rn(val.w)));
     };
     if constexpr (CompactFastPath) {
-        if (tid < (H >> 2)) store_h2_quad(tid, h_val0);
+        if (wave_h && ((h_quads & 63u) == 0u || tid < h_quads)) store_h2_quad(tid, h_val0);
     } else {
 #pragma unroll 1
-        for (unsigned quad = tid; quad < (H >> 2); quad += 1024u) {
+        for (unsigned quad = tid; quad < h_quads; quad += 1024u) {
             const float4 val = (single_hidden_pass && quad == tid) ? h_val0 : globalWeight<float4>(hidden4 + quad);
             store_h2_quad(quad, val);
         }
     }
-    // Overlap 4-bank SharedInputGate across idle waves 11..14 on bid == gdim-1 (1 parallel pass, 0 router stall!).
-    if (overlap_sh_gate && wave >= 11u && wave < 15u) {
+    const auto run_overlap_sh_gate = [&]() {
         const unsigned bank = wave - 11u;
         const auto* a = reinterpret_cast<const float4*>(hidden_ptr);
         const auto* b = reinterpret_cast<const float4*>(waveUniform(LLAMINAR_FAST_FFN_FIELD(shared_input_gate)));
-        const unsigned quads = H >> 2;
         float sum = 0.0f;
         unsigned i = lane + bank * 64u;
-        if (i < quads) {
+        if (i < h_quads) {
             float4 ac = globalWeight<float4>(a + i);
             float4 bc = globalWeight<float4>(b + i);
 #pragma unroll 1
-            for (; i + 256u < quads; i += 256u) {
+            for (; i + 256u < h_quads; i += 256u) {
                 const float4 an = globalWeight<float4>(a + i + 256u);
                 const float4 bn = globalWeight<float4>(b + i + 256u);
                 sum += ac.x * bc.x + ac.y * bc.y + ac.z * bc.z + ac.w * bc.w;
@@ -2669,31 +2689,40 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
         }
         sum = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum);
         if (lane == 0u) asLds<float>(scratch.split_gate)[bank] = sum;
+    };
+    if constexpr (!CompactFastPath) {
+        if (!use_1b_4simd_router && overlap_sh_gate && wave >= 11u && wave < 15u) run_overlap_sh_gate();
     }
     if (use_1b_4simd_router) {
         auto lds_w = reinterpret_cast<LdsPtr<RawInt4>>(
             reinterpret_cast<LdsPtr<unsigned char>>(h2_lds) + h2_bytes_pad);
-        const auto st_rw = [&](unsigned idx, int4 wv) {
-            if (idx < total_q4) {
-                unsigned ep = 0u, j = 0u;
-                if constexpr (CompactFastPath) {
-                    ep = (idx * 3277u) >> 17; j = idx - ep * 40u;
-                } else {
-                    if (is_part40) { ep = (idx * 3277u) >> 17; j = idx - ep * 40u; }
-                    else div_pq4.divmod(idx, ep, j);
-                }
-                ldsStoreInt4(lds_w, ep * part_stride + j, wv);
+        const auto st_rw_uncond = [&](unsigned idx, int4 wv) {
+            unsigned ep = 0u, j = 0u;
+            if constexpr (CompactFastPath) {
+                ep = (idx * 3277u) >> 17; j = idx - ep * 40u;
+            } else {
+                if (is_part40) { ep = (idx * 3277u) >> 17; j = idx - ep * 40u; }
+                else div_pq4.divmod(idx, ep, j);
             }
+            ldsStoreInt4(lds_w, ep * part_stride + j, wv);
         };
-        st_rw(tid, rw0);
-        st_rw(tid + 1024u, rw1);
-        st_rw(tid + 2048u, rw2);
+        if constexpr (CompactFastPath) {
+            if (wave_rw0) st_rw_uncond(tid, rw0);
+            if (wave_rw1) st_rw_uncond(tid + 1024u, rw1);
+            if (wave_rw2) st_rw_uncond(tid + 2048u, rw2);
+        } else {
+            if (tid < total_q4) st_rw_uncond(tid, rw0);
+            if (tid + 1024u < total_q4) st_rw_uncond(tid + 1024u, rw1);
+            if (tid + 2048u < total_q4) st_rw_uncond(tid + 2048u, rw2);
+        }
     }
     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-    if (overlap_sh_gate && wave == 15u) {
-        const float seed = (lane < 4u) ? asLds<const float>(scratch.split_gate)[lane] : 0.0f;
-        const float value = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(seed);
-        if (lane == 0u) asGlobal(LLAMINAR_FAST_FFN_FIELD(down_partials))[0] = value;
+    if constexpr (!CompactFastPath) {
+        if (!use_1b_4simd_router && overlap_sh_gate && wave == 15u) {
+            const float seed = (lane < 4u) ? asLds<const float>(scratch.split_gate)[lane] : 0.0f;
+            const float value = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(seed);
+            if (lane == 0u) asGlobal(LLAMINAR_FAST_FFN_FIELD(down_partials))[0] = value;
+        }
     }
 
     float* router_logits_out = waveUniform(LLAMINAR_FAST_ROUTER_FIELD(router_logits));
@@ -2750,6 +2779,8 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
                 const float val = router_native::router_fp16_reduce_kparts8(acc);
                 if ((lane & 7u) == 0u && (lane >> 3) < cnt)
                     asGlobal(router_logits_out)[router_rows.begin + e_start + (lane >> 3)] = val;
+            } else if (overlap_sh_gate && wave >= 11u && wave < 15u) {
+                run_overlap_sh_gate();
             } else if (wave == 15u) {
                 {
                     auto* rt = reinterpret_cast<DeviceMoELayerRuntimeView*>(LLAMINAR_FAST_FFN_FIELD(runtime));
@@ -2762,6 +2793,14 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
                             hidden_ptr, LLAMINAR_FAST_FFN_FIELD(shared_input_gate), H, lane);
                         if (lane == 0u) asGlobal(LLAMINAR_FAST_FFN_FIELD(down_partials))[0] = value;
                     }
+                }
+            }
+            if (overlap_sh_gate) {
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                if (wave == 15u) {
+                    const float seed = (lane < 4u) ? asLds<const float>(scratch.split_gate)[lane] : 0.0f;
+                    const float value = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(seed);
+                    if (lane == 0u) asGlobal(LLAMINAR_FAST_FFN_FIELD(down_partials))[0] = value;
                 }
             }
         } else if constexpr (!CompactFastPath) {
@@ -3991,7 +4030,7 @@ __device__ __forceinline__ void fastDownPhase(
                                 d = rocm_integer_contract::signedDot4(av.z, wv.z, d);
                                 d = rocm_integer_contract::signedDot4(av.w, wv.w, d);
                             }
-                            const int full_d = d + __shfl_xor(d, 1, 64);
+                            const int full_d = full_hc_native::prefixPairSumXor1(d);
                             if (hp == 0u) {
                                 lds_terms[t] = rdy
                                     ? decoder.template native_quantised_block_contribution_from_reduced_terms_rn<19u>(
@@ -4144,7 +4183,7 @@ __device__ __forceinline__ void fastDownPhase(
                         d = rocm_integer_contract::signedDot4(av.z, wv.z, d);
                         d = rocm_integer_contract::signedDot4(av.w, wv.w, d);
                     }
-                    const int full_d = d + __shfl_xor(d, 1, 64);
+                    const int full_d = full_hc_native::prefixPairSumXor1(d);
                     if (sh_hp == 0u) {
                         lds_terms[routed_tasks + st] = sh_rdy
                             ? decoder.template native_quantised_block_contribution_from_reduced_terms_rn<19u>(
@@ -4558,7 +4597,7 @@ __device__ __forceinline__ void fastDownPhase(
                                 d = rocm_integer_contract::signedDot4(av.z, wv.z, d);
                                 d = rocm_integer_contract::signedDot4(av.w, wv.w, d);
                             }
-                            const int full_d = d + __shfl_xor(d, 1, 64);
+                            const int full_d = full_hc_native::prefixPairSumXor1(d);
                             if (hp == 0u) {
                                 lds_terms[t] = rdy
                                     ? decoder.template native_quantised_block_contribution_from_reduced_terms_rn<19u>(
@@ -4620,7 +4659,7 @@ __device__ __forceinline__ void fastDownPhase(
                             d = rocm_integer_contract::signedDot4(av.z, wv.z, d);
                             d = rocm_integer_contract::signedDot4(av.w, wv.w, d);
                         }
-                        const int full_d = d + __shfl_xor(d, 1, 64);
+                        const int full_d = full_hc_native::prefixPairSumXor1(d);
                         if (sh_hp == 0u) {
                             lds_terms[routed_tasks + st] = sh_rdy
                                 ? decoder.template native_quantised_block_contribution_from_reduced_terms_rn<19u>(
