@@ -207,7 +207,8 @@ struct ROCmGroupedVerifierHCFFNDeclaration
 };
 
 /** @brief Persistent cooperative per-layer ROCm Grouped Verifier HC+Router+Shared+Routed MoE stage. */
-class ROCmRetainedGroupedVerifierHCFFNStage final : public IComputeStage, public IWorkspaceConsumer
+class ROCmRetainedGroupedVerifierHCFFNStage final
+    : public IComputeStage, public IWorkspaceConsumer, public IGraphOutputDemand
 {
 public:
     explicit ROCmRetainedGroupedVerifierHCFFNStage(ROCmGroupedVerifierHCFFNDeclaration decl)
@@ -344,6 +345,93 @@ public:
     bool hasWorkspace() const override { return workspace_ != nullptr; }
     DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
 
+    std::optional<StageDumpInfo> coldSnapshotPublicationDeclaration() const override
+    {
+        auto info = buildDumpInfoImpl();
+        const int M = decl_.binding->params.rows;
+        const int H = static_cast<int>(decl_.binding->original.modelColumns());
+        if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+            info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated, M, decl_.low_rank);
+        if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
+            info.addOutput("hc_read_logits", up_t, M, 4 * H);
+        if (auto *routed_t = dynamic_cast<TensorBase *>(decl_.binding->params.output.tensor))
+            info.addOutput("routed_out", routed_t, M, H);
+        if (decl_.shared.output)
+            info.addOutput("shared_output", decl_.shared.output, M, H);
+        if (decl_.shared.gate_scratch)
+            info.addOutput("shared_gate", decl_.shared.gate_scratch, M, decl_.shared.intermediate);
+        if (decl_.shared.up_scratch)
+            info.addOutput("shared_up", decl_.shared.up_scratch, M, decl_.shared.intermediate);
+        return info;
+    }
+
+    void sealGraphOutputDemand(
+        const ComputeGraph &graph,
+        const BufferArena &arena,
+        std::span<const std::string> selected,
+        std::uint64_t snapshot_epoch) override
+    {
+        const auto &order = graph.getExecutionOrder();
+        const auto prod = std::find_if(order.begin(), order.end(),
+            [&](const std::string &n) { return graph.getNode(n)->stage.get() == this; });
+        if (prod == order.end())
+            throw std::logic_error("ROCmRetainedGroupedVerifierHCFFN missing producer node in graph");
+        if (output_seal_ && (output_seal_->first != graph.topologyGeneration() || output_seal_->second != snapshot_epoch))
+            throw std::logic_error("ROCmRetainedGroupedVerifierHCFFN output demand generation changed");
+        std::vector<FullNativeHCFFNOutputBinding> candidates;
+        auto addCand = [&](FullNativeHCFFNOutputRole role, const TensorBase *t, BufferId id) {
+            if (!t || !t->transferStorageOwner() || arena.getTensor(id) != t || t->size_bytes() == 0)
+                return;
+            for (const auto &c : candidates)
+                if (c.tensor->transferStorageOwner() == t->transferStorageOwner())
+                    return;
+            candidates.push_back({role, *prod, t, id, 0, t->size_bytes()});
+        };
+        if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+            addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
+                    decl_.hc_up.hc_residual_down->buffer);
+        if (decl_.hc_up.c_buffer_id)
+            addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
+        addCand(FullNativeHCFFNOutputRole::Routed, dynamic_cast<const TensorBase *>(decl_.binding->params.output.tensor),
+                decl_.binding->params.output.id);
+        addCand(FullNativeHCFFNOutputRole::Shared, decl_.shared.output, decl_.shared.output_buffer_id);
+        if (decl_.shared.gate_scratch)
+            addCand(FullNativeHCFFNOutputRole::SharedGate, decl_.shared.gate_scratch, decl_.shared.gate_scratch_buffer_id);
+        if (decl_.shared.up_scratch)
+            addCand(FullNativeHCFFNOutputRole::SharedUp, decl_.shared.up_scratch, decl_.shared.up_scratch_buffer_id);
+
+        auto obs = FullNativeHCFFNOutputDemand::none();
+        auto hasCand = [&](FullNativeHCFFNOutputRole r) {
+            return std::any_of(candidates.begin(), candidates.end(), [&](const auto &c) { return c.role == r; });
+        };
+        for (const auto &s : selected)
+        {
+            if (s == "hc_activated_down" && hasCand(FullNativeHCFFNOutputRole::HCActivated))
+                obs = obs.with(FullNativeHCFFNOutputRole::HCActivated);
+            else if (s == "hc_read_logits" && hasCand(FullNativeHCFFNOutputRole::HCUp))
+                obs = obs.with(FullNativeHCFFNOutputRole::HCUp);
+            else if (s == "routed_out" && hasCand(FullNativeHCFFNOutputRole::Routed))
+                obs = obs.with(FullNativeHCFFNOutputRole::Routed);
+            else if (s == "shared_output" && hasCand(FullNativeHCFFNOutputRole::Shared))
+                obs = obs.with(FullNativeHCFFNOutputRole::Shared);
+            else if (s == "shared_gate" && hasCand(FullNativeHCFFNOutputRole::SharedGate))
+                obs = obs.with(FullNativeHCFFNOutputRole::SharedGate);
+            else if (s == "shared_up" && hasCand(FullNativeHCFFNOutputRole::SharedUp))
+                obs = obs.with(FullNativeHCFFNOutputRole::SharedUp);
+        }
+        auto resolved = resolveFullNativeHCFFNOutputDemand(graph, arena, *prod, candidates, obs);
+        // Any role omitted from candidates (e.g. aliased storage) remains published conservatively.
+        for (auto r : {FullNativeHCFFNOutputRole::HCActivated, FullNativeHCFFNOutputRole::HCUp,
+                       FullNativeHCFFNOutputRole::Routed, FullNativeHCFFNOutputRole::Shared,
+                       FullNativeHCFFNOutputRole::SharedGate, FullNativeHCFFNOutputRole::SharedUp})
+        {
+            if (!hasCand(r))
+                resolved = resolved.with(r);
+        }
+        output_demand_ = resolved;
+        output_seal_ = std::pair{graph.topologyGeneration(), snapshot_epoch};
+    }
+
     bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
     {
         if (!ctx || ctx->deviceId() != device() || !workspace_ ||
@@ -424,10 +512,13 @@ public:
                 4 * H, decl_.low_rank, false, true, inv.hc.hc_up))
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export HC operands");
         inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
-        inv.hc.activated_down_out = (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-            ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-            : inv.hc.raw_down_out;
+        inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
+            ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                   ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                   : inv.hc.raw_down_out)
+            : nullptr;
         inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
+        inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
         inv.hc.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
         const auto rtype = decl_.router.gate_weights->native_type();
@@ -452,11 +543,12 @@ public:
                 H, decl_.shared.intermediate, false, false, inv.shared_down, true))
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export shared expert operands");
         inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.shared_gate_inp));
-        inv.shared_gate_scratch = decl_.shared.gate_scratch
+        inv.shared_gate_scratch = (decl_.shared.gate_scratch && output_demand_.contains(FullNativeHCFFNOutputRole::SharedGate))
             ? static_cast<float *>(decl_.shared.gate_scratch->gpu_data_ptr()) : nullptr;
-        inv.shared_up_scratch = decl_.shared.up_scratch
+        inv.shared_up_scratch = (decl_.shared.up_scratch && output_demand_.contains(FullNativeHCFFNOutputRole::SharedUp))
             ? static_cast<float *>(decl_.shared.up_scratch->gpu_data_ptr()) : nullptr;
-        inv.shared_output = static_cast<float *>(decl_.shared.output->gpu_data_ptr());
+        inv.shared_output = output_demand_.contains(FullNativeHCFFNOutputRole::Shared)
+            ? static_cast<float *>(decl_.shared.output->gpu_data_ptr()) : nullptr;
 
         inv.runtime_layer = p.runtime->deviceLayerState(decl_.binding->layer);
         if (!inv.runtime_layer)
@@ -481,7 +573,8 @@ public:
         inv.routed_down_codebook_mask = dn_mask;
 
         inv.route_partials = static_cast<float *>(dynamic_cast<TensorBase *>(p.route_partials.tensor)->gpu_data_ptr());
-        inv.routed_out = static_cast<float *>(dynamic_cast<TensorBase *>(p.output.tensor)->gpu_data_ptr());
+        inv.routed_out = output_demand_.contains(FullNativeHCFFNOutputRole::Routed)
+            ? static_cast<float *>(dynamic_cast<TensorBase *>(p.output.tensor)->gpu_data_ptr()) : nullptr;
         inv.combined_out = static_cast<float *>(decl_.combined_output->gpu_data_ptr());
         inv.scratch = scratch_->data();
         inv.scratch_bytes = scratch_bytes;
@@ -531,6 +624,7 @@ public:
         mix(static_cast<std::uint64_t>(decl_.injection.has_value()));
         mix(reinterpret_cast<std::uintptr_t>(decl_.combined_output));
         mix(reinterpret_cast<std::uintptr_t>(decl_.shared_gate_inp));
+        mix(static_cast<std::uint64_t>(output_demand_.bits()));
         if (admission_)
         {
             mix(reinterpret_cast<std::uintptr_t>(admission_->function));
@@ -595,6 +689,8 @@ private:
     std::shared_ptr<const WorkspaceBufferLease> scratch_;
     void *prepared_stream_ = nullptr;
     std::uint64_t workspace_id_ = 0;
+    FullNativeHCFFNOutputDemand output_demand_ = FullNativeHCFFNOutputDemand::all();
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> output_seal_;
     std::optional<verifier_hc_ffn::GroupedVerifierHCFFNAdmission> admission_;
 };
 

@@ -14,6 +14,8 @@
 #ifdef HAVE_ROCM
 #include "backends/ExplicitGPUStream.h"
 #include "execution/compute_stages/IComputeStage.h"
+#include "execution/compute_stages/IGraphOutputDemand.h"
+#include "execution/compute_stages/stages/FullNativeHCFFNOutputDemandResolver.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/compute_stages/stages/AttentionOutputGateStage.h"
 #include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
@@ -310,7 +312,8 @@ namespace
         std::optional<GEMMStage::Params> query_proj;
     };
 
-    class RetainedROCmGroupedVerifierQSAPreStage final : public IComputeStage, public IWorkspaceConsumer
+    class RetainedROCmGroupedVerifierQSAPreStage final
+        : public IComputeStage, public IWorkspaceConsumer, public IGraphOutputDemand
     {
     public:
         explicit RetainedROCmGroupedVerifierQSAPreStage(GroupedVerifierQSAPreDecl decl)
@@ -641,10 +644,13 @@ namespace
                     "RetainedROCmGroupedVerifierQSAPre unsupported hc_up");
             }
             inv.hc.raw_down_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_down.C)->gpu_data_ptr());
-            inv.hc.activated_down_out = (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
-                ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
-                : inv.hc.raw_down_out;
+            inv.hc.activated_down_out = output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)
+                ? ((decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                       ? static_cast<float *>(decl_.hc_up.hc_residual_down->activated->gpu_data_ptr())
+                       : inv.hc.raw_down_out)
+                : nullptr;
             inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
+            inv.hc.optional_read_logits_omittable = !output_demand_.contains(FullNativeHCFFNOutputRole::HCUp);
             inv.hc.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
             {
@@ -805,6 +811,7 @@ namespace
             mix(static_cast<uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<uint64_t>(decl_.snapshot_prior_stage.has_value()));
             mix(static_cast<uint64_t>(decl_.retain_candidates_stage.has_value()));
+            mix(static_cast<uint64_t>(output_demand_.bits()));
             if (admission_)
             {
                 validateStorage(stream_);
@@ -818,6 +825,64 @@ namespace
                 for (const auto &out : outputs_) mix(reinterpret_cast<std::uintptr_t>(out.tensor->gpu_data_ptr()));
             }
             return sig;
+        }
+
+        std::optional<StageDumpInfo> coldSnapshotPublicationDeclaration() const override
+        {
+            StageDumpInfo info;
+            if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                info.addOutput("hc_activated_down", decl_.hc_up.hc_residual_down->activated,
+                               static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(decl_.low_rank));
+            if (auto *up_t = dynamic_cast<TensorBase *>(decl_.hc_up.C))
+                info.addOutput("hc_read_logits", up_t,
+                               static_cast<std::size_t>(decl_.row_capacity), static_cast<std::size_t>(4 * decl_.hidden));
+            if (auto *q_t = dynamic_cast<TensorBase *>(decl_.split.output_q))
+                info.addOutput("q_out", q_t, static_cast<std::size_t>(decl_.row_capacity), q_t->cols());
+            return info;
+        }
+
+        void sealGraphOutputDemand(
+            const ComputeGraph &graph,
+            const BufferArena &arena,
+            std::span<const std::string> selected,
+            std::uint64_t snapshot_epoch) override
+        {
+            const auto &order = graph.getExecutionOrder();
+            const auto prod = std::find_if(order.begin(), order.end(),
+                [&](const std::string &n) { return graph.getNode(n)->stage.get() == this; });
+            require(prod != order.end(), "RetainedROCmGroupedVerifierQSAPre missing producer node in graph");
+            require(!output_seal_ || (output_seal_->first == graph.topologyGeneration() && output_seal_->second == snapshot_epoch),
+                "RetainedROCmGroupedVerifierQSAPre output demand generation changed");
+            std::vector<FullNativeHCFFNOutputBinding> candidates;
+            auto addCand = [&](FullNativeHCFFNOutputRole role, const TensorBase *t, BufferId id) {
+                if (!t || !t->transferStorageOwner() || arena.getTensor(id) != t || t->size_bytes() == 0)
+                    return;
+                for (const auto &c : candidates)
+                    if (c.tensor->transferStorageOwner() == t->transferStorageOwner())
+                        return;
+                candidates.push_back({role, *prod, t, id, 0, t->size_bytes()});
+            };
+            if (decl_.hc_up.hc_residual_down && decl_.hc_up.hc_residual_down->activated)
+                addCand(FullNativeHCFFNOutputRole::HCActivated, decl_.hc_up.hc_residual_down->activated,
+                        decl_.hc_up.hc_residual_down->buffer);
+            if (decl_.hc_up.c_buffer_id)
+                addCand(FullNativeHCFFNOutputRole::HCUp, dynamic_cast<const TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id);
+            auto obs = FullNativeHCFFNOutputDemand::none();
+            auto hasCand = [&](FullNativeHCFFNOutputRole r) {
+                return std::any_of(candidates.begin(), candidates.end(), [&](const auto &c) { return c.role == r; });
+            };
+            for (const auto &s : selected)
+            {
+                if (s == "hc_activated_down" && hasCand(FullNativeHCFFNOutputRole::HCActivated))
+                    obs = obs.with(FullNativeHCFFNOutputRole::HCActivated);
+                else if (s == "hc_read_logits" && hasCand(FullNativeHCFFNOutputRole::HCUp))
+                    obs = obs.with(FullNativeHCFFNOutputRole::HCUp);
+            }
+            auto resolved = resolveFullNativeHCFFNOutputDemand(graph, arena, *prod, candidates, obs);
+            for (auto r : {FullNativeHCFFNOutputRole::HCActivated, FullNativeHCFFNOutputRole::HCUp})
+                if (!hasCand(r)) resolved = resolved.with(r);
+            output_demand_ = resolved;
+            output_seal_ = std::pair{graph.topologyGeneration(), snapshot_epoch};
         }
 
         StageDumpInfo buildDumpInfoImpl() const override
@@ -863,6 +928,8 @@ namespace
         std::uint64_t workspace_id_ = 0;
         void *stream_ = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> scratch_;
+        FullNativeHCFFNOutputDemand output_demand_ = FullNativeHCFFNOutputDemand::all();
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> output_seal_;
         std::optional<native::GroupedVerifierQSAPreAdmission> admission_;
     };
 

@@ -98,6 +98,11 @@ hipError_t prepareROCmGroupedVerifierGDN(
         return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
 
     GroupedVerifierGDNInvocation bound = invocation;
+    if (bound.hc.optional_read_logits_omittable && fn != detail::getGDNVerifierKernelShardGen() &&
+        bound.hc.hc_up.quantised.codebook_id == 19 && (bound.hc.low_rank >> 5) <= 10)
+    {
+        bound.hc.read_logits_out = nullptr;
+    }
     if (needs_iq)
     {
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
