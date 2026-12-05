@@ -32,6 +32,7 @@
  */
 #pragma once
 #include "DeepSeekV4Kernels.h"
+#include "DeepSeekV4DSparkKernels.h"
 #include "DeepSeekV4Math.h"
 #include "kernels/common/WindowAttentionSplitWork.h"
 
@@ -1048,24 +1049,37 @@ __device__ inline std::uint16_t exactKeyBF16(float value, bool chunk)
  * already-updated native extent exactly; only the standalone adapter accepts
  * an externally padded grid. Each row consumes only its visible key span.
  */
-template<bool NativeLive = false>
-__global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentionArgs a)
+template<bool NativeLive = false, class AttentionArgs = SparseAttentionArgs>
+__global__ __launch_bounds__(kThreads) void sparseAttentionKernel(AttentionArgs a)
 {
+    constexpr bool draftBlock = std::is_same_v<AttentionArgs, DSparkBlockAttentionArgs>;
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int r = static_cast<int>(blockIdx.x) / groups;
     const int h0 = (static_cast<int>(blockIdx.x) % groups) * kAttentionHeadTile;
-    const int live = liveRows(a.extent);
-    if constexpr (NativeLive)
+    int live;
+    if constexpr (draftBlock)
+        live = a.blockRows;
+    else
     {
-        if (gridDim.x != static_cast<unsigned>(live) * groups || r >= live) invalidDeviceState();
+        live = liveRows(a.extent);
+        if constexpr (NativeLive)
+        {
+            if (gridDim.x != static_cast<unsigned>(live) * groups || r >= live) invalidDeviceState();
+        }
+        else if (r >= live) return;
     }
-    else if (r >= live) return;
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, t = lane % 4;
-    const int start = contiguousStart(a.positions, r);
+    int start;
+    if constexpr (draftBlock)
+    {
+        start = a.positions[0];
+        if (start < 0 || start > INT_MAX - (live - 1) || a.positions[r] != start + r) invalidDeviceState();
+    }
+    else start = contiguousStart(a.positions, r);
     const int pos = start + r;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int slice0 = warp * kAttentionSliceDims;
@@ -1080,6 +1094,16 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
     // Query A fragments of this warp's slice, split once into exact BF16 terms.
     constexpr int kSteps = kAttentionSliceDims / 16;
     std::uint32_t qf[kSteps][kAttentionSplitTerms][4];
+    // Keep eight least-significant draft query fragments in bank-striped
+    // shared storage rather than spilling the key-address and softmax state.
+    // The target instantiation retains its original register and shared ABI.
+    constexpr int firstTailStep = kSteps / 2;
+    std::uint32_t *tail = nullptr;
+    if constexpr (draftBlock)
+    {
+        __shared__ std::uint32_t tailFragments[(kSteps - firstTailStep) * 4 * kThreads];
+        tail = tailFragments;
+    }
 #pragma unroll
     for (int ks = 0; ks < kSteps; ++ks)
 #pragma unroll
@@ -1097,18 +1121,37 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
             std::uint32_t terms[kAttentionSplitTerms];
             splitBF16(x0, x1, terms);
 #pragma unroll
-            for (int k = 0; k < kAttentionSplitTerms; ++k) qf[ks][k][i] = terms[k];
+            for (int k = 0; k < kAttentionSplitTerms; ++k)
+            {
+                if constexpr (draftBlock)
+                    if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
+                    {
+                        tail[((ks - firstTailStep) * 4 + i) * kThreads + threadIdx.x] = terms[k];
+                        continue;
+                    }
+                qf[ks][k][i] = terms[k];
+            }
         }
 
-    // Image spans widen the raw window to the whole span (both directions).
-    const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
-    const int rawFirst = max(0, pos - max(a.window - 1, span.left));
-    const int rawCount = pos + span.right - rawFirst + 1;
-    int compCount = 0;
-    if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
-    else if (a.access == CompressedAccess::Selected)
-        compCount = NativeLive ? min(a.topK, (pos + 1) / a.ratio) : a.topK;
-    const int total = rawCount + compCount;
+    int rawFirst = 0, rawCount, total;
+    if constexpr (draftBlock)
+    {
+        // Every query sees the same physical context followed by all block
+        // rows; the query's absolute position only affects RoPE.
+        rawCount = min(start, a.window);
+        total = rawCount + live;
+    }
+    else
+    {
+        // Image spans widen the target raw window to the whole span.
+        const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
+        rawFirst = max(0, pos - max(a.window - 1, span.left));
+        rawCount = pos + span.right - rawFirst + 1;
+        int compCount = 0;
+        if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
+        else if (a.access == CompressedAccess::Selected) compCount = NativeLive ? min(a.topK, (pos + 1) / a.ratio) : a.topK;
+        total = rawCount + compCount;
+    }
 
     // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
     const int si = static_cast<int>(threadIdx.x) / kAttentionKeyTile;
@@ -1127,7 +1170,9 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
         int kind = 0;
         const void *source = nullptr;
         const int kt = k0 + (lane & (kAttentionKeyTile - 1));
-        if (kt < rawCount)
+        if constexpr (draftBlock)
+            kind = kt < total ? 1 : 0; // softmax validity; key addresses are warp-uniform
+        else if (kt < rawCount)
         {
             const int p = rawFirst + kt;
             kind = p >= start ? 1 : 2;
@@ -1151,28 +1196,57 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
         {
             for (int jj = 0; jj < kAttentionKeyTile; ++jj)
             {
-                const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
-                const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
-                    __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
                 const int d = slice0 + 2 * lane;
                 std::uint32_t pair = 0u;
-                if (keyKind != 0 && d < dim)
+                if constexpr (draftBlock)
                 {
-                    float v0, v1;
-                    if (keyKind == 1)
+                    // A fixed physical-order draft tile has no gather map. Each
+                    // warp can address the same key directly, avoiding target's
+                    // per-lane source pointers and their shuffle/live ranges.
+                    const int index = k0 + jj;
+                    if (index < total && d < dim)
                     {
-                        const float *chunkKey = static_cast<const float *>(keySource);
-                        v0 = chunkKey[d];
-                        v1 = chunkKey[d + 1];
+                        const bool pending = index >= rawCount;
+                        float x, y;
+                        if (pending)
+                        {
+                            const auto *v = a.blockKV + static_cast<std::size_t>(index - rawCount) * dim + d;
+                            x = v[0];
+                            y = v[1];
+                        }
+                        else
+                        {
+                            const auto *entry = a.ring + static_cast<std::size_t>(index) * entryBytes;
+                            x = qat::decodeKVChannel(a.format, entry, d);
+                            y = qat::decodeKVChannel(a.format, entry, d + 1);
+                        }
+                        pair = static_cast<std::uint32_t>(exactKeyBF16(x, pending)) |
+                               (static_cast<std::uint32_t>(exactKeyBF16(y, pending)) << 16);
                     }
-                    else
+                }
+                else
+                {
+                    const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                    const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                        __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                    if (keyKind != 0 && d < dim)
                     {
-                        const auto *entry = static_cast<const std::uint8_t *>(keySource);
-                        v0 = qat::decodeKVChannel(a.format, entry, d);
-                        v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                        float v0, v1;
+                        if (keyKind == 1)
+                        {
+                            const float *chunkKey = static_cast<const float *>(keySource);
+                            v0 = chunkKey[d];
+                            v1 = chunkKey[d + 1];
+                        }
+                        else
+                        {
+                            const auto *entry = static_cast<const std::uint8_t *>(keySource);
+                            v0 = qat::decodeKVChannel(a.format, entry, d);
+                            v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                        }
+                        pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
+                               (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
                     }
-                    pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
-                           (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
                 }
                 reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
             }
@@ -1193,7 +1267,20 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionKernel(SparseAttentio
                 {
                     const std::uint32_t b0 = row[ks * 8 + t], b1 = row[ks * 8 + 4 + t];
 #pragma unroll
-                    for (int k = 0; k < kAttentionSplitTerms; ++k) mmaBF16(s[nt], qf[ks][k], b0, b1);
+                    for (int k = 0; k < kAttentionSplitTerms; ++k)
+                    {
+                        if constexpr (draftBlock)
+                            if (k == kAttentionSplitTerms - 1 && ks >= firstTailStep)
+                            {
+                                std::uint32_t fragment[4];
+#pragma unroll
+                                for (int i = 0; i < 4; ++i)
+                                    fragment[i] = tail[((ks - firstTailStep) * 4 + i) * kThreads + threadIdx.x];
+                                mmaBF16(s[nt], fragment, b0, b1);
+                                continue;
+                            }
+                        mmaBF16(s[nt], qf[ks][k], b0, b1);
+                    }
                 }
             }
             *reinterpret_cast<float2 *>(&partial[warp][g][nt * 8 + 2 * t]) = make_float2(s[nt][0], s[nt][1]);
@@ -2165,4 +2252,22 @@ std::unique_ptr<IDeepSeekV4Kernels> DSV4_FACTORY()
 {
     return std::make_unique<DSV4_BACKEND_NAMESPACE::DSV4_IMPLEMENTATION>();
 }
+#if defined(DSV4_CUDA)
+void runCUDADeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, void *stream)
+{
+    using namespace DSV4_BACKEND_NAMESPACE;
+    const auto native = explicitStream(stream);
+    require(a.positions && a.query && a.blockKV && a.ring && a.sinks && a.output &&
+            a.output != a.query && a.output != a.blockKV && std::isfinite(a.scale) && a.scale > 0.0f &&
+            a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.headDim % 2 == 0 &&
+            a.format.ropeDim == a.rope.ropeDim && a.blockRows > 0 && a.heads > 0 && a.window > 0 &&
+            a.heads <= INT_MAX - (kAttentionHeadTile - 1) &&
+            a.window <= INT_MAX - (kAttentionKeyTile - 1) - a.blockRows, "DSpark block attention operands or geometry");
+    const std::size_t groups = (static_cast<std::size_t>(a.heads) + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    require(groups <= static_cast<std::size_t>(INT_MAX / a.blockRows), "DSpark block attention grid exceeds device indexing");
+    sparseAttentionKernel<false, DSparkBlockAttentionArgs>
+        <<<grid(groups * a.blockRows, 1), kThreads, 0, native>>>(a);
+    checkLaunch("DSparkBlockAttention");
+}
+#endif
 } // namespace llaminar2::deepseek4

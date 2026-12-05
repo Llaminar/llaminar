@@ -42,6 +42,19 @@ struct DSparkBlockAttentionArgs
  * @throws std::invalid_argument If the work geometry, position span or live scratch extent is invalid.
  */
 void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &args, std::span<float> decodedContext);
+
+#ifdef HAVE_CUDA
+/**
+ * @brief Record one tensor-core launch for the exact noncausal proposal block width.
+ * @param args Immutable packed ring, tentative keys and queries, and disjoint output on the same device.
+ * @param exactStream Non-null native stream owning those inputs and the output publication.
+ * @throws std::invalid_argument If the stream, operands or admitted launch geometry are invalid.
+ * @details The kernel consumes only min(frontier, window) committed keys at replay. It
+ * uses the target's BF16-fragment arithmetic without the target's causal/CSA selection law.
+ */
+void runCUDADeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &args, void *exactStream);
+#endif
+
 /** @brief Exact committed/tentative HC tape write for one manifested layer. */
 struct DSparkHCCaptureArgs
 {
