@@ -7,6 +7,7 @@
  */
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
 #include "../../../utils/DeepSeekV4DSparkDecisionReplay.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerification.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
 
@@ -295,4 +296,77 @@ TEST(DeepSeekV4DSparkVerificationReplay, AcceptedPrefixAndSeededBonusShareOneDec
     EXPECT_GT(pausedCorrections, 0);
 }
 
+/** @test Independent survival/cost decisions, inclusive intervals, and budget tails. */
+TEST(DeepSeekV4DSparkDepthSelectionReplay, PricedConfidenceAndExactTargetWidth)
+{
+    const auto full = Json::parse(dsv4::kDSparkVerificationReplay);
+    const auto &trace = full.at("depth_selection");
+    ASSERT_EQ(trace.at("schema"), "llaminar.deepseek4.dspark.depth_selection.v2");
+    const int context = trace.at("context"), draftContext = trace.at("draft_context");
+    const int eos = full.at("eos"), vocab = full.at("vocab");
+    const auto prices = trace.at("costs_ns").get<std::vector<std::uint64_t>>();
+    ASSERT_GE(prices.size(), 2u);
+    const int width = static_cast<int>(prices.size()) - 1;
+    std::vector<std::int32_t> proposals;
+    for (const auto &row : full.at("rows")) proposals.push_back(row.at("proposal"));
+    ASSERT_EQ(proposals.size(), static_cast<std::size_t>(width));
+    std::vector<DSparkDepthBand> bands;
+    for (const auto &row : trace.at("bands"))
+    {
+        ASSERT_EQ(row.size(), 3u);
+        bands.push_back({row.at(0), row.at(1), row.at(2)});
+    }
+    const DSparkVerificationPrice price{prices.data(), static_cast<int>(prices.size())};
+    std::vector<bool> visited(prices.size());
+    for (const auto &entry : trace.at("scenarios"))
+    {
+        SCOPED_TRACE(entry.at("name").get<std::string>());
+        const auto confidence = entry.at("confidence").get<std::vector<float>>();
+        ASSERT_EQ(confidence.size(), static_cast<std::size_t>(width));
+        const int cap = dsparkScheduledDepth(bands.data(), static_cast<int>(bands.size()), entry.at("active"), width);
+        const int frontier = entry.at("frontier");
+        const auto visibility = entry.at("carried").get<bool>() ? DSparkAnchorVisibility::AlreadyEmitted
+                                                               : DSparkAnchorVisibility::PendingOutput;
+        const DSparkVerificationDepthInput live{width, cap, context - frontier, entry.at("outputs"),
+            visibility, entry.at("anchor").get<int>() == eos, draftContext - frontier};
+        const auto adaptive = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live, confidence.data(), price);
+        ASSERT_TRUE(adaptive.valid());
+        EXPECT_EQ(adaptive.targetInputRows(), entry.at("expected_adaptive"));
+        visited.at(adaptive.proposals) = true;
+        const auto fixed = chooseDSparkVerificationDepth(DSparkVerificationDepthMode::Fixed, live, nullptr, {});
+        ASSERT_TRUE(fixed.valid());
+        EXPECT_EQ(fixed.targetInputRows(), entry.at("expected_fixed"));
+        const int anchor = entry.at("anchor");
+        for (const auto &[selection, expected] : {std::pair{fixed, entry.at("expected_fixed").get<int>()},
+                                                std::pair{adaptive, entry.at("expected_adaptive").get<int>()}})
+        {
+            ASSERT_GT(expected, 0);
+            ASSERT_LE(expected, width + 1);
+            auto input = proposals;
+            std::fill(input.begin() + expected - 1, input.end(), -431);
+            std::vector<std::int32_t> tokens(width + 3, -513), positions(width + 3, -173);
+            auto expectedTokens = tokens, expectedPositions = positions;
+            expectedTokens[1] = anchor;
+            std::copy_n(proposals.begin(), expected - 1, expectedTokens.begin() + 2);
+            for (int r = 0; r < expected; ++r) expectedPositions[r + 1] = frontier + r;
+            const DSparkTargetInputRows rows{expected == 1 ? nullptr : input.data(), tokens.data() + 1, positions.data() + 1, width + 1};
+            EXPECT_TRUE(publishDSparkTargetInputRows(selection, frontier, anchor, context, vocab, rows));
+            EXPECT_EQ(tokens, expectedTokens);
+            EXPECT_EQ(positions, expectedPositions);
+            if (expected > 1)
+            {
+                input[expected - 2] = vocab;
+                EXPECT_FALSE(publishDSparkTargetInputRows(selection, frontier, anchor, context, vocab, rows));
+                EXPECT_EQ(tokens, expectedTokens);
+                EXPECT_EQ(positions, expectedPositions);
+            }
+        }
+        EXPECT_FALSE(chooseDSparkVerificationDepth(DSparkVerificationDepthMode::ConfidenceCost, live,
+                                                   confidence.data(), {}).valid());
+    }
+    for (const bool seen : visited) EXPECT_TRUE(seen);
+    auto gap = bands;
+    ++gap.at(1).firstBatch;
+    EXPECT_EQ(dsparkScheduledDepth(gap.data(), static_cast<int>(gap.size()), 1, width), -1);
+}
 } // namespace llaminar2::test
