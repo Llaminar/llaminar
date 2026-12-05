@@ -940,12 +940,14 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   unsigned d_lb0123=0u,d_p_min=0u;
   unsigned d_c_begin=0u,d_cols_all=0u;
   bool did_early_prefetch=false;
+  float4 def_p4{},def_n4{};
 
   if(bid<4u) {
    if constexpr (CompactFastPath) {
     // Unified M=1 row-authority fast path: issue gain/residual/block loads FIRST and overlap
     // the wave-uniform scalar gate load + expf/div and optional liveRows scalar read so bid 0..3
-    // never stall before issuing HBM2 loads!
+    // never stall before issuing HBM2 loads! Defer the 20 KB residual+norm.output global writes
+    // to Phase 2 (overlapped with bid 4..59 HC_Down!) so Bar1 drains only 2.8 KB Q8 codes/scales!
     auto post_lds=arena_lds+256u;
     auto post_lds4=prefixAsLds<PrefixRawFloat4>(post_lds);
     const bool has_res=prefixWaveUniform(prefix.write.residual!=nullptr);
@@ -954,7 +956,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     const float* gain_p=a.norm.gain+base;
     const float* src_p=(has_res?prefix.write.residual:a.norm.input)+base;
     const float* blk_p=prefix.write.block;
-    float* out_p=prefix.write.output+base;
     float4 my_g4{},my_p4{},my_b4{};
     if(tid<quads) {
      my_g4=weightRead<float4>(gain_p+4u*tid);
@@ -972,15 +973,9 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        my_p4.y=qwen4exp::branch_norm_native::residualValue(my_p4.y,gate,my_b4.y);
        my_p4.z=qwen4exp::branch_norm_native::residualValue(my_p4.z,gate,my_b4.z);
        my_p4.w=qwen4exp::branch_norm_native::residualValue(my_p4.w,gate,my_b4.w);
-       // Store to LDS BEFORE global_store_dwordx4 so ds_write_b128 never stalls on vmcnt(0)
-       // and the residual global store runs 100% overlapped with the RMSNorm reduction!
-       prefixLdsStoreFloat4(post_lds4,tid,my_p4);
-       PrefixRawFloat4 ro;
-       ro[0]=my_p4.x;ro[1]=my_p4.y;ro[2]=my_p4.z;ro[3]=my_p4.w;
-       reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(out_p))[tid]=ro;
-      } else {
-       prefixLdsStoreFloat4(post_lds4,tid,my_p4);
       }
+      prefixLdsStoreFloat4(post_lds4,tid,my_p4);
+      def_p4=my_p4;
      }
      workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
      if(__builtin_expect(H==2560u,1)) {
@@ -1062,9 +1057,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
       val.y=normalizedElement(my_p4.y,inverse,my_g4.y,OriginalNormalizedProducts{});
       val.z=normalizedElement(my_p4.z,inverse,my_g4.z,OriginalNormalizedProducts{});
       val.w=normalizedElement(my_p4.w,inverse,my_g4.w,OriginalNormalizedProducts{});
-      PrefixRawFloat4 out4;
-      out4[0]=val.x;out4[1]=val.y;out4[2]=val.z;out4[3]=val.w;
-      reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=out4;
+      def_n4=val;
       signed char* codes=a.input_codes+base;
       float* scales=a.input_scales+std::size_t(bid)*(H>>5);
       prefixNormQ8Four(val,reinterpret_cast<signed char*>(prefixAsGlobal(codes)+(tid>>3)*32u),
@@ -1319,8 +1312,13 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   }
   // NoDrainBar1: only bid < 4 wrote global memory before Bar1 (in CompactFastPath, only waves
   // covering tid < quads wrote global memory); bid >= 4 only issued read-only prefetches.
-  const bool drain_b0=CompactFastPath?(bid<4u&&tid<(((H>>2)+63u)&~63u)):(bid<4u);
-  grid.syncEx(drain_b0);
+  const unsigned wave_id=prefixWaveUniform(tid>>6);
+  const unsigned quad_waves=prefixWaveUniform(((H>>2)+63u)>>6);
+  unsigned d0_u=CompactFastPath?((bid<4u&&wave_id<quad_waves)?1u:0u):((bid<4u)?1u:0u);
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d0_u));
+#endif
+  grid.syncEx(d0_u!=0u);
 
   // Phase 2: Injection on bid < 4; Split-P (CompactFastPath) or M5d ColDown on bid >= 4.
   const unsigned total_parts=prefixWaveUniform(unsigned(a.partitions));
@@ -1328,8 +1326,19 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   if constexpr (CompactFastPath) {
    const unsigned down_per=down_blocks>>4;
    if(bid<4u) {
-    if(__builtin_expect(compact_active_row,1)&&a.injection.weights&&a.injection.rows.activeRows()!=0)
-     prefixCompactInjection256(a,arena);
+    // Phase 2 on bid 0..3: flush deferred 20 KB residual+norm.output writes from Phase 1 registers
+    // 100% overlapped with bid 4..59's 2.80 us HC_Down! Injection moves to Phase 3 (zero Bar2 stall!).
+    if(__builtin_expect(compact_active_row,1)&&tid<(H>>2)) {
+     const auto base=std::size_t(bid)*H;
+     if(prefixWaveUniform(prefix.write.residual!=nullptr)) {
+      PrefixRawFloat4 ro;
+      ro[0]=def_p4.x;ro[1]=def_p4.y;ro[2]=def_p4.z;ro[3]=def_p4.w;
+      reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(prefix.write.output)+base)[tid]=ro;
+     }
+     PrefixRawFloat4 no;
+     no[0]=def_n4.x;no[1]=def_n4.y;no[2]=def_n4.z;no[3]=def_n4.w;
+     reinterpret_cast<PrefixGlobalPtr<PrefixRawFloat4>>(prefixAsGlobal(a.norm.output)+base)[tid]=no;
+    }
     selective_b1=true;
    } else if(__builtin_expect(compact_active_row,1)&&d_cols_all>0u) {
     const unsigned pc_begin=d_c_begin;
@@ -1597,21 +1606,31 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     down(a,slow_owner,slow_panel,Packet{},Packet{},false,arena,words);
    }
   }
-  const bool drain_b1=selective_b1?((bid<4u)?(tid<64u):(tid<128u)):true;
-  grid.syncEx(drain_b1); // All down_partials/raw_down ready; input_codes/scales may now become the shorter up banks.
+  unsigned d1_u=CompactFastPath
+   ?((bid<4u)?((wave_id<quad_waves)?1u:0u):(selective_b1?((wave_id<2u)?1u:0u):1u))
+   :(selective_b1?((bid<4u)?((wave_id==0u)?1u:0u):((wave_id<2u)?1u:0u)):1u);
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d1_u));
+#endif
+  grid.syncEx(d1_u!=0u); // All down_partials/raw_down AND norm.output/write.output ready before Phase 3!
  }
 
- // Phase 3: Publication + Coalesced PairUp + CoalNV Mix (CompactFastPath) / General Up2P (!CompactFastPath).
+ // Phase 3: Injection on bid 0..3 overlapped with 56-CTA PairUp + CoalNV Mix on bid 4..gdim-1!
  if constexpr (CompactFastPath) {
   const unsigned up_groups=prefixWaveUniform(unsigned(a.up.weights.blocks_per_row));
   unsigned up_first=0u,up_end=0u;
-  prefixPartitionRangeCompact(bid,H,gdim,up_first,up_end);
+  if(bid>=4u)
+   prefixPartitionRangeCompact(bid-4u,H,gdim-4u,up_first,up_end);
   const unsigned up_n=up_end-up_first;
   const unsigned up_cols=4u*up_n;
   const unsigned up_tasks=up_groups*up_cols;
 
   if(__builtin_expect(compact_active_row,1)) {
-   // Wave-rebalanced overlap:
+   if(bid<4u) {
+    if(a.injection.weights&&a.injection.rows.activeRows()!=0)
+     prefixCompactInjection256(a,arena);
+   } else {
+   // Wave-rebalanced overlap on 56 HC_Up CTAs (45..46 cols/CTA -> <=1840 tasks, 100% 4-burst!):
    // - Waves 0..5 own Pass 3 of PairUp (t=pair+1536) and hit ld_pair at cycle 0.
    // - Waves 6..8 (disjoint from Pass 3 and publication) load L2-hot norm.output -> lds_nv BEFORE ld_pair.
    // - Waves 11..15 (disjoint from Pass 3) load L2-hot down_partials[0..15] and fold raw_val BEFORE ld_pair,
@@ -1679,11 +1698,11 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
    up_b0123=(b0&0xFFu)|((b1&0xFFu)<<8)|((b2&0xFFu)<<16)|((b3&0xFFu)<<24);
 
    if(is_pub) {
-    if(bid==0u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
+    if(bid==4u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
     prefixCompactHCDownPublish(raw_val,local,pub_tid);
    }
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-   if(__builtin_expect(bid==0u,0)) {
+   if(__builtin_expect(bid==4u,0)) {
     if(tid<R) {
      prefixAsGlobal(a.publication.primary)[tid]=local.primary[tid];
      prefixAsGlobal(a.publication.residual)[tid]=local.residual[tid];
@@ -1798,9 +1817,15 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     mixed=fmaf(sg3,n3,mixed);
     prefixAsGlobal(a.mixed)[up_first+ch]=mixed*0.25f;
    }
+   }
   }
-  const bool drain_b2=(bid==0u)?true:((up_cols<=320u)?(tid<up_cols):true);
-  grid.syncEx(drain_b2);
+  const unsigned w2_id=prefixWaveUniform(tid>>6);
+  const unsigned up_waves=prefixWaveUniform((up_cols+63u)>>6);
+  unsigned d2_u=(bid<4u)?((w2_id==0u)?1u:0u):((bid==4u)?1u:((up_cols<=320u)?((w2_id<up_waves)?1u:0u):1u));
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("":"+s"(d2_u));
+#endif
+  grid.syncEx(d2_u!=0u);
  } else {
   const bool publish=prefixWaveUniform(a.publication.rows.activeRows()!=0);
   const bool up_active=prefixWaveUniform(

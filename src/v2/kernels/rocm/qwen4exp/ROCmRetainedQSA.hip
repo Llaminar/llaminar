@@ -2725,7 +2725,7 @@ namespace
             (down_per * total_parts == down_blocks) &&
             (down_per * max_pc_count <= 2048u) &&
             (max_blk_cnt * 9u + down_per * max_pc_count <= words);
-        const unsigned max_up_n = (kHidden + grid - 1u) / grid;
+        const unsigned max_up_n = (kHidden + dn_gdim - 1u) / dn_gdim;
         const auto pub_id = hc.publication.rows.captureIdentity();
         const auto up_id = hc.up.rows.captureIdentity();
         const bool unified_m1_rows =

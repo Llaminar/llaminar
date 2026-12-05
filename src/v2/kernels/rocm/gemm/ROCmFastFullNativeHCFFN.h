@@ -279,9 +279,9 @@ inline bool fastFullNativeHCFFNCompactEligible(
     if (down_per * max_pc_count > 2048u || max_blk_cnt * 9u + down_per * max_pc_count > words)
         return false;
 
-    // Prefix Phase 3 (Coalesced PairUp + CoalNV) single-panel <=2048-task guarantee across all CTAs.
-    const unsigned max_up_n = (H + grid - 1u) / grid;
-    const unsigned min_up_n = H / grid;
+    // Prefix Phase 3 (Injection on bid 0..3 overlapped with 56-CTA PairUp + CoalNV) <=2048-task guarantee.
+    const unsigned max_up_n = (H + dn_gdim - 1u) / dn_gdim;
+    const unsigned min_up_n = H / dn_gdim;
     if (min_up_n == 0u || max_up_n > 256u || up_groups >= 256u ||
         words < 8u * up_groups * max_up_n + 4u * max_up_n ||
         4u * max_up_n * up_groups > 2048u)
