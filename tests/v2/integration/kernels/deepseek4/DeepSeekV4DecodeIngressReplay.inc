@@ -127,10 +127,17 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
                 {projected(IndexKV, hidden), projected(IndexScore, hidden)}, projected(IndexWeights, hidden),
                 projected(IndexQuery, rank), {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
                     ActivationQuant::HadamardFP4, positions.data, ptr(IndexQuery)}};
+        DeviceBuffer<float> reducedFFN(hidden);
+        if (ratio == 4)
+        {
+            upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
+            inv.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+        }
         const auto candidateProgram = backend::DecodeIngressProgram::prepare(device, inv, 9u,
             llaminar2::NativeCoResidencyReservation::none());
         llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal);
         ASSERT_TRUE(control.beginCapture());
+        if (inv.priorFFN) gpu_->hcWrite(*inv.priorFFN, stream_);
         ASSERT_NO_FATAL_FAILURE(project(inv.mixes, trunk.data, hc * hidden));
         gpu_->hcRead(inv.read, stream_);
         ASSERT_NO_FATAL_FAILURE(project(inv.queryA, ptr(Normalized), hidden));
@@ -179,6 +186,13 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
                 upload(positions, std::vector<std::int32_t>{pos});
                 for (auto &bank : banks)
                     upload(*bank, std::vector<float>(bank->count, -911.125f));
+                if (inv.priorFFN)
+                    for (auto region : {Post, Comb})
+                    {
+                        auto data = std::vector<float>(banks[region]->count, -911.125f);
+                        std::fill(data.begin() + 1, data.end() - 1, 0.25f);
+                        upload(*banks[region], data);
+                    }
                 EXPECT_TRUE(graph.launch());
                 std::array<std::vector<float>, RegionCount> out;
                 for (unsigned i = 0u; i < RegionCount; ++i) out[i] = download(*banks[i]);

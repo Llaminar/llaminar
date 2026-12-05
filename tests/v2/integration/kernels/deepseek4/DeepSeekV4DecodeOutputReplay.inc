@@ -43,6 +43,16 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
     DeviceBuffer<std::uint8_t> aQ8(k * (width / 32) * math::kQ8BlockBytes), pack(packBytes + 2 * guard);
     DeviceBuffer<const float *> aRefs(1), bRefs(1);
     DeviceBuffer<float *> cRefs(1);
+    constexpr int rawWindow = 11;
+    const PackedKVEntryFormat rawFormat{128, 64};
+    DeviceBuffer<float> rawKV(rawFormat.headDim);
+    DeviceBuffer<std::int32_t> rawPos(1);
+    DeviceBuffer<std::uint8_t> rawRing(rawWindow * rawFormat.entryBytes() + 16);
+    const std::vector<std::uint8_t> rawGuard(rawRing.count, 0xD6);
+    auto kv = randomVector(rawKV.count, 856, 0.125f);
+    qat::apply(ActivationQuant::FP8NopeBF16Rope, kv.data(), rawFormat.headDim, rawFormat.ropeDim);
+    upload(rawKV, kv);
+    const RawStoreArgs raw{row, rawFormat, rawWindow, rawPos.data, rawKV.data, rawRing.data + 8};
     const auto aF = randomVector(aFloat.count, 814, 0.075f);
     const auto bF = randomVector(bFloat.count, 836, 0.05f);
     const auto coefficients = randomVector(comb.count, 924, 0.25f);
@@ -86,7 +96,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         ASSERT_GT(program.blocks(), 0u);
         EXPECT_THROW(program.record(stream_, 8u), std::logic_error);
         const backend::AttentionOutputPartialBinding partialBinding{a, weights,
-            {binding.projection, n}, n, binding.codes, binding.scales};
+            {binding.projection, n}, n, binding.codes, binding.scales, raw};
         const auto partialProgram = backend::DecodeOutputProgram::preparePartial(device, partialBinding, 7u,
             llaminar2::NativeCoResidencyReservation::none());
         auto invalid = partialBinding;
@@ -123,6 +133,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
                     d.encoding == Encoding::BF16 ? 1 : 0, ordinal, stream_));
         }
         gpu_->hcWrite(write, stream_);
+        gpu_->rawStore(raw, stream_);
         ASSERT_TRUE(control.endCapture());
         ASSERT_TRUE(candidate.beginCapture());
         program.record(stream_, 7u);
@@ -158,12 +169,17 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
                 upload(projection, projectionGuard);
                 upload(trunk, initial);
                 upload(pack, packGuard);
+                upload(rawPos, std::vector<std::int32_t>{seed});
+                upload(rawRing, rawGuard);
                 EXPECT_TRUE(graph.launch());
-                return std::tuple{download(low), download(projection), download(trunk), download(pack)};
+                return std::tuple{download(low), download(projection), download(trunk), download(pack), download(rawRing)};
             };
-            const auto [lowA, projectionA, trunkA, packA] = replay(control);
-            const auto [lowB, projectionB, trunkB, packB] = replay(candidate);
-            const auto [lowPartial, projectionPartial, trunkPartial, packPartial] = replay(partialOnly);
+            const auto [lowA, projectionA, trunkA, packA, rawA] = replay(control);
+            const auto [lowB, projectionB, trunkB, packB, rawB] = replay(candidate);
+            const auto [lowPartial, projectionPartial, trunkPartial, packPartial, rawPartial] = replay(partialOnly);
+            EXPECT_EQ(rawB, rawGuard);
+            EXPECT_NE(rawA, rawGuard);
+            EXPECT_EQ(rawPartial, rawA);
             const auto bytesMatch = [](const auto &lhs, const auto &rhs) {
                 return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(lhs.front())) == 0;
             };
