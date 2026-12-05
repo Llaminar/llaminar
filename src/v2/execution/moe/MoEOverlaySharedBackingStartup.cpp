@@ -120,6 +120,15 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
     std::string failure;
     try {root=MPISessionOwner::sharedDirectory();if(!root)failure="Owned shared backing requires llaminar_mpi_session around external mpirun";}
     catch(const std::exception &error) {failure=error.what();}
+    // A single owning rank never exchanges a file name or maps across
+    // processes. Use its anonymous shared inode directly, not the named
+    // inter-rank mount (which may have a much smaller independent quota).
+    if(participants.size()==1u) {
+        if(!failure.empty())throw std::runtime_error(failure);
+        if(!root || context.rank()!=creator || participants.front()!=creator)
+            throw std::logic_error("Rank-local shared backing requires its exact original creator");
+        return root->createRankLocalMemory(basename,bytes);
+    }
     MPISessionOwner::SharedFile file;
     Declaration declaration;
     declaration.kind=static_cast<std::uint64_t>(epoch.kind);declaration.node=epoch.node_namespace;

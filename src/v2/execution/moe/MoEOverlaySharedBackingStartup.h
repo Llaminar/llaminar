@@ -46,7 +46,7 @@ namespace llaminar2 {
         };
     }
     /**
-     * @brief Create/open only after Created/Failed, exact ACK and Commit/Abort complete.
+     * @brief Create rank-local sealed memory, or publish an inter-rank file through exact ACK and Commit/Abort.
      * @param context Existing selected startup namespace; requests use its actual MPI interface.
      * @param epoch Complete immutable channel/fabric epoch, never a mutable execution decision.
      * @param creator Original designated source/leader in context rank coordinates.

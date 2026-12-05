@@ -47,6 +47,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/vfs.h>
@@ -1213,6 +1214,33 @@ namespace
         file->original={actual.st_dev,actual.st_ino,actual.st_uid};
         return SharedFile(std::move(file));
     }
+    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::createRankLocalMemory(
+        const std::string &label, std::uint64_t bytes) const
+    {
+        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate rank-local backing");
+        state_->requireName(label);
+        if(!bytes || bytes>static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+            throw std::invalid_argument("Rank-local shared memory extent exceeds native off_t");
+        auto file=std::make_unique<SharedFile::State>();
+        file->directory=state_;
+        file->path="memfd:"+label;
+        // Unlike named tmpfs, this inode is never opened by another MPI rank.
+        // Do not fault pages here: the mapping's original PMA/NUMA owner will
+        // place each range before a driver pins it.
+        file->unlinked=true;
+        file->descriptor=::memfd_create(label.c_str(),MFD_CLOEXEC|MFD_ALLOW_SEALING);
+        if(file->descriptor<0)throw std::system_error(errno,std::generic_category(),"cannot create exact rank-local shared backing");
+        if(::ftruncate(file->descriptor,static_cast<off_t>(bytes))!=0 ||
+           ::fcntl(file->descriptor,F_ADD_SEALS,F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)!=0)
+            throw std::system_error(errno,std::generic_category(),"cannot size/seal exact rank-local shared backing");
+        struct stat actual{};
+        if(::fstat(file->descriptor,&actual)!=0 || !S_ISREG(actual.st_mode) || actual.st_uid!=::geteuid() || actual.st_nlink!=0)
+            throw std::runtime_error("Rank-local shared backing did not retain an anonymous regular inode");
+        file->original={actual.st_dev,actual.st_ino,actual.st_uid};
+        SharedFile result(std::move(file));
+        result.requireExtent(bytes);
+        return result;
+    }
     MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::openExisting(const std::string &basename, SharedIdentity creator,
         std::uint64_t expected_bytes) const
     {
@@ -1262,8 +1290,8 @@ namespace
     void MPISessionOwner::SharedFile::unlink()
     {
         if(!state_)throw std::logic_error("Moved owned shared backing cannot retire a name");
+        if(state_->unlinked)return; // Retired named backing or an originally anonymous inode.
         state_->directory->requireName(state_->basename);
-        if(state_->unlinked)return;
         struct stat original{},current{};
         if(::fstat(state_->descriptor,&original)!=0 ||
            SharedIdentity{original.st_dev,original.st_ino,original.st_uid}!=state_->original)

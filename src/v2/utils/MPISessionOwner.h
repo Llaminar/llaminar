@@ -52,6 +52,14 @@ namespace llaminar2
              * Separate launches may share one ancestor without sharing a rankfile name.
              */
             [[nodiscard]] SharedFile createUnique(const std::string &prefix) const;
+            /**
+             * @brief Create sealed, unnamed memory backing for one process only.
+             * @details The original session is authenticated, but no name or
+             * mount quota is needed when all consumers share a rank address space.
+             * The caller's admitted NUMA first-touch policy still owns the pages.
+             */
+            [[nodiscard]] SharedFile createRankLocalMemory(const std::string &label,
+                                                            std::uint64_t bytes) const;
             /** @brief Open an existing exact basename without following a symlink. */
             [[nodiscard]] SharedFile openExisting(const std::string &basename, SharedIdentity creator,
                                                   std::uint64_t expected_bytes) const;
