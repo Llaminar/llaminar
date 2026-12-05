@@ -91,6 +91,7 @@ void DSparkCPUExactTargetStorage::requireMaterialized(const BufferArena &arena) 
 
 DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &original, IKVCache &cache,
     const DSparkCPUExactTargetStorage &storage)
+    : cache_(cache)
 {
     const auto &active = original.config_;
     const auto device = active.default_device;
@@ -120,7 +121,8 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     auto buffers = original.buffers_;
     buffers.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
     verifier_->setBuffers(buffers);
-    verifier_->sealCPUTargetCapture(*capture);
+    manifest_ = *capture;
+    verifier_->sealCPUTargetCapture(manifest_);
 
     const auto input = [&](BufferId id) { return dynamic_cast<const INT32Tensor &>(*arena.getTensor(id)).typed_data(); };
     const auto *tokens = input(BufferId::MTP_VERIFIER_INPUT_TOKENS);

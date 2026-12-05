@@ -17,6 +17,7 @@
 #include "loaders/ModelContext.h"
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
@@ -47,7 +48,7 @@ constexpr auto positionsRole = B::MTP_VERIFIER_POSITION_IDS;
 constexpr auto logitsRole = B::ALL_POSITION_LOGITS;
 constexpr auto tapeRole = B::DSPARK_CONTEXT_CAPTURE;
 constexpr std::array durable{B::DSV4_RAW_RING, B::DSV4_COMP_POOL, B::DSV4_IDX_POOL,
-    B::DSV4_COMP_RING_KV, B::DSV4_COMP_RING_SCORE, B::DSV4_IDX_RING_KV, B::DSV4_IDX_RING_SCORE};
+    B::DSV4_COMP_RING_KV, B::DSV4_COMP_RING_SCORE, B::DSV4_IDX_RING_KV, B::DSV4_IDX_RING_SCORE, B::DSPARK_RING};
 
 /** @brief Compare native target leaves at one recorded history and exact acceptance widths. */
 void compareOriginalForward(const std::filesystem::path &path)
@@ -102,9 +103,12 @@ void compareOriginalForward(const std::filesystem::path &path)
     const DSparkCPUExactTargetStorage exact(*manifest, target, device, contextLimit, width);
     std::vector<GraphArenaStorageEntry> added(exact.pending()->entries().begin(), exact.pending()->entries().end());
     added.insert(added.end(), exact.operands().begin(), exact.operands().end());
-    added.push_back(makeDSparkCommittedContextWorkspace(*manifest, device).front());
+    const auto pairedRoots = makeDSparkCPUPairedContextWorkspace(*manifest, device);
+    added.insert(added.end(), pairedRoots.begin(), pairedRoots.end());
     const auto wasAdded = [&](B id) { return std::ranges::any_of(added, [=](const auto &entry) { return entry.id == id; }); };
-    auto bom = PhysicalMemoryPlanBuilder(base->plan());
+    const auto draftPlan = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
+    const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
+    auto bom = draftPlan.extendColdPlan(base->plan(), placement, placement);
     constexpr auto storage = PhysicalMemoryOwner::ActivationArena;
     for (const auto &entry : added)
         bom.add(resource->resource(), storage, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, storage).physicalBytes());
@@ -129,6 +133,8 @@ void compareOriginalForward(const std::filesystem::path &path)
     auto *original = dynamic_cast<DeepSeekV4Graph *>(ordinary->graphBuilder());
     ASSERT_TRUE(original && original->arena());
     ASSERT_TRUE(ordinary->frozenWeightSet() && ordinary->preparedWeightStore());
+    auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
+        DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, draftPlan, device, pma));
 
     // Diagnostic arena imports the original root objects, not a byte copy or
     // second bank owner. Only the exact verifier additions consume new bytes.
@@ -176,12 +182,20 @@ void compareOriginalForward(const std::filesystem::path &path)
     auto m1 = serial.buildForwardGraph(f, out);
     EXPECT_FALSE(m1.terminalNode().empty());
     std::int32_t first = frontier, evaluated = 0, accepted = 0;
-    ComputeGraph banks;
-    banks.addNode("accepted", DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(arena, *exact.pending(), *cache,
-        {.owner = device, .originalFrontier = &first, .executedRows = &evaluated, .acceptedRows = &accepted}), device);
-    banks.setTerminalNode("accepted");
+    DSparkCPUAcceptedState acceptedState(family,
+        {.owner = device, .originalFrontier = &first, .executedRows = &evaluated, .acceptedRows = &accepted}, sidecar);
+    // Diagnostic singleton draft-context oracle reads only the row committed by
+    // the unchanged singleton target and does not invoke the paired join.
+    const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    const DSparkContextAppendArena singletonOperands{{tensor(tapeRole), tapeRole},
+        {tensor(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED}, {tensor(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+        {tensor(positionsRole), positionsRole}, {tensor(B::DSPARK_RING), B::DSPARK_RING}};
+    ComputeGraph singleContext;
+    singleContext.setTerminalNode(DSparkCPUCommittedContextGraph::append(singleContext, std::nullopt, "fixture.singleton_context",
+        sidecar, 1, singletonOperands));
     using W = WorkspaceGraphParticipantRole;
-    std::vector<WorkspaceGraphParticipant> graphs{{.graph = &m1, .role = W::Decode}, {.graph = &banks, .role = W::GroupedVerifier}};
+    std::vector<WorkspaceGraphParticipant> graphs{{.graph = &m1, .role = W::Decode}, {.graph = &singleContext, .role = W::Prefill}};
+    acceptedState.appendWorkspaceParticipants(graphs);
     for (int rows = 1; rows < width; ++rows) graphs.push_back({.graph = &family.leaf(rows), .role = W::GroupedVerifier});
     WorkspaceAllocator allocator(pma);
     ASSERT_TRUE(allocator.allocateForGraphFamily(family.leaf(width), W::GroupedVerifier, graphs,
@@ -231,9 +245,11 @@ void compareOriginalForward(const std::filesystem::path &path)
     {
         bind(p, 1);
         ASSERT_TRUE(executor.execute(m1, context.get()));
+        ASSERT_TRUE(executor.execute(singleContext, context.get()));
         ASSERT_TRUE(cache->importModelStateFrontier(0, p + 1, nullptr));
     }
     const auto initial = snapshot();
+    ASSERT_TRUE(std::ranges::any_of(initial.back(), [](std::byte b) { return b != std::byte{}; }));
     const auto rowLogits = static_cast<std::size_t>(target.vocab()) * sizeof(float);
     const auto rowTape = static_cast<std::size_t>(manifest->captureWidth()) * sizeof(float);
     for (const auto &[live, accept] : std::array{std::pair{width, width}, std::pair{1, 0}, std::pair{2, 1}, std::pair{width, 2}})
@@ -251,8 +267,18 @@ void compareOriginalForward(const std::filesystem::path &path)
         EXPECT_EQ(first, frontier); // CPU model-state cache deliberately has no per-layer frontier.
         EXPECT_TRUE(std::ranges::all_of(logits.subspan(live * rowLogits), [](std::byte b) { return b == std::byte{0xa5}; }));
         EXPECT_TRUE(std::ranges::all_of(tape.subspan(live * rowTape), [](std::byte b) { return b == std::byte{0xa5}; }));
-        evaluated = live; accepted = accept;
-        ASSERT_TRUE(executor.execute(banks, context.get()));
+        evaluated = live; accepted = live + 1;
+        EXPECT_THROW(acceptedState.publish(executor, *context), std::invalid_argument);
+        EXPECT_EQ(snapshot(), initial);
+        accepted = accept;
+        if (accepted > 0)
+        {
+            ++positions[0];
+            EXPECT_THROW(acceptedState.publish(executor, *context), std::invalid_argument);
+            EXPECT_EQ(snapshot(), initial);
+            bind(frontier, live);
+        }
+        ASSERT_NO_THROW(acceptedState.publish(executor, *context));
         const auto committed = snapshot();
         EXPECT_EQ(first, frontier);
         EXPECT_EQ(cache->get_cached_tokens(0), 0);
@@ -264,10 +290,13 @@ void compareOriginalForward(const std::filesystem::path &path)
             ASSERT_TRUE(executor.execute(m1, context.get()));
             EXPECT_EQ(std::memcmp(groupedLogits.data() + row * rowLogits, rootBytes(B::LOGITS).data(), rowLogits), 0);
             EXPECT_EQ(std::memcmp(groupedTape.data() + row * rowTape, rootBytes(tapeRole).data(), rowTape), 0);
+            ASSERT_TRUE(executor.execute(singleContext, context.get()));
             ASSERT_TRUE(cache->importModelStateFrontier(0, frontier + row + 1, nullptr));
             if (row + 1 == accept) serialAccepted = snapshot();
         }
         EXPECT_EQ(committed, serialAccepted);
+        if (accepted > 0) EXPECT_NE(committed.back(), initial.back()) << "actual draft ring must change";
+        else EXPECT_EQ(committed, initial);
     }
 }
 } // namespace

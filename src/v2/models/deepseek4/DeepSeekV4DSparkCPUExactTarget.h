@@ -74,6 +74,9 @@ public:
     [[nodiscard]] std::span<ComputeGraph> leaves() noexcept { return leaves_; }
 
 private:
+    friend class DSparkCPUAcceptedState; ///< Accepted publication may borrow only these exact original bindings.
+    IKVCache &cache_;
+    std::shared_ptr<const DeepSeekV4DSparkManifest> manifest_;
     std::unique_ptr<DeepSeekV4Graph> verifier_;
     std::vector<ComputeGraph> leaves_;
 };
