@@ -54,7 +54,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         dOut(dQ.count + 2 * outGuard), dIdxQ(indexQuery.size()), dWeights(capacity * idxHeads), dScores(scoreRows * poolRows + 2),
         dPartial(deepSeekV4SparseAttentionPartialElements(heads, width) + 2);
     DeviceBuffer<std::uint8_t> dPool(poolSeed.size()), dRaw(ringSeed.size()), dIdx(idxSeed.size());
-    DeviceBuffer<std::int32_t> dSelected(capacity * topK + 2), dPositions(capacity), dLive(3);
+    DeviceBuffer<std::int32_t> dSelected(capacity * topK + 2), dPositions(capacity), dLive(3), dTokens(capacity);
     upload(dQ, randomVector(dQ.count, 906, 0.3f)); upload(dKV, kv);
     upload(dSinks, randomVector(dSinks.count, 907, 0.1f)); upload(dIdxQ, indexQuery);
     upload(dWeights, randomVector(dWeights.count, 908, 0.2f));
@@ -63,9 +63,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     constexpr std::int32_t guard = 117527;
     for (const bool decode : {false, true})
     for (const int ratio : {0, 128, 4})
+    for (const bool projectionOwnsRaw : {false, true})
     {
+        if (!decode && projectionOwnsRaw) continue;
         SCOPED_TRACE(decode);
         SCOPED_TRACE(ratio);
+        SCOPED_TRACE(projectionOwnsRaw);
         const auto count = decode ? llaminar2::DeviceRowRange::fullyActive(1)
             : llaminar2::DeviceRowRange::deviceCounted(capacity, dLive.data + 1);
         const RowExtent e{count.physicalRows(), count.countOwner()};
@@ -77,6 +80,17 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 decode ? dPartial.data + 1 : nullptr, decode ? kDeepSeekV4SparseAttentionChunks : 1},
             {e, kvFormat, window, dPositions.data, dKV.data, dRaw.data + 16},
             std::nullopt, decode ? backend::NativeAttentionPhase::FixedDecodePosition : backend::NativeAttentionPhase::CountedPrefill};
+        if (decode)
+        {
+            // A sentinel in the only admitted row must not extend attention
+            // to a dormant row, even when its matching END is present there.
+            binding.attention.tokens = dTokens.data;
+            binding.attention.imageIds = {1000, 5};
+            auto tokens = std::vector<std::int32_t>(capacity, 1004);
+            tokens[0] = 1000;
+            upload(dTokens, tokens);
+            if (projectionOwnsRaw) binding.phase = backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw;
+        }
         if (ratio == 4)
             binding.indexer = IndexerTopKArgs{e, idxHeads, idxFormat, ratio, topK, poolRows, scoreRows,
                 dPositions.data, dIdxQ.data, dWeights.data, 1.f / 64.f, dIdx.data, dScores.data + 1, dSelected.data + 1};
@@ -123,7 +137,8 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
                 }
                 auto a = binding.attention; auto raw = binding.raw;
                 a.extent = raw.extent = {rows, nullptr};
-                gpu_->sparseAttention(a, stream_); gpu_->rawStore(raw, stream_);
+                gpu_->sparseAttention(a, stream_);
+                if (!projectionOwnsRaw) gpu_->rawStore(raw, stream_);
                 ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess) << "standalone attention oracle";
             }
             const auto out = download(dOut);

@@ -175,15 +175,19 @@ namespace
             grid.sync();
         }
         const auto chunks = backend::sparseDecodeSplitWork(a.attention).activeChunks(start, backend::kAttentionKeyTile);
+        // Admission sealed one row and a non-null split bank. The partition
+        // and merge share this checked position and identical live prefix,
+        // rather than repeating generic row selection inside the MMA body.
+        const backend::ResidentSparseDecodeRow row{static_cast<int>(start), static_cast<int>(chunks)};
         for (auto task = blockIdx.x; task < a.groups * chunks; task += gridDim.x)
         {
-            backend::publishSparseAttentionPartition<true>(a.attention, 0, static_cast<int>(task % a.groups),
+            backend::publishSparseAttentionPartition<true, Selected>(a.attention, row, static_cast<int>(task % a.groups),
                 static_cast<int>(task / a.groups), *reinterpret_cast<backend::SparsePartitionScratch *>(scratch));
             __syncthreads();
         }
         grid.sync(); // The ordered combine reads only this position's issued partitions.
         for (auto group = blockIdx.x; group < a.groups; group += gridDim.x)
-            backend::combineSparseAttentionGroup<true>(a.attention, 0, static_cast<int>(group));
+            backend::combineSparseAttentionGroup<true>(a.attention, row, static_cast<int>(group));
         if constexpr (PublishesRaw)
         {
             grid.sync();

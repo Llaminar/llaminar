@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #if defined(DSV4_CUDA)
 #include <cuda_runtime.h>
@@ -1306,22 +1307,53 @@ struct alignas(16) SparsePartitionScratch
     float rowScale[kAttentionHeadTile];
 };
 
-/** @brief Keep the original partition plan; graph geometry chooses the live (head group, split) owners. */
-template<bool Compact>
-__device__ __forceinline__ void publishSparseAttentionPartition(const SparseAttentionArgs &a, int r, int group,
+/** @brief Fixed row and issued split count from the admitted resident decode invocation. */
+struct ResidentSparseDecodeRow
+{
+    int position; ///< Original device-owned absolute position, already checked.
+    int activeChunks; ///< Exactly the published ascending prefix of split partials.
+};
+
+/**
+ * @brief Keep the original partition plan; graph geometry chooses the live (head group, split) owners.
+ * @tparam Compact When true, prune only the known empty suffix of original splits.
+ * @tparam ResidentSelected The admitted fixed-row CSA shortlist owner.
+ * @tparam Row The ordinary row index or the checked resident singleton decode authority.
+ * @param a Original query, key, sink and partial views.
+ * @param row Row index or fixed decode position, never a body-local replacement position.
+ * @param group Original contiguous head tile.
+ * @param chunkIndex Original split destination, even when later splits are absent.
+ * @param scratch CTA-exclusive temporary storage.
+ */
+template<bool Compact, bool ResidentSelected = false, class Row>
+__device__ __forceinline__ void publishSparseAttentionPartition(const SparseAttentionArgs &a, Row row, int group,
     int chunkIndex, SparsePartitionScratch &scratch)
 {
+    constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
+    static_assert(fixed ? Compact : std::is_same_v<Row, int>);
+    int r = 0;
+    int start;
+    int live;
+    if constexpr (fixed)
+    {
+        start = row.position;
+        live = 1;
+    }
+    else
+    {
+        r = row;
+        live = liveRows(a.extent);
+        if (r >= live) return;
+        start = contiguousStart(a.positions, r);
+    }
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
+    const int chunks = fixed ? kDeepSeekV4SparseAttentionChunks : a.keyChunks > 0 ? a.keyChunks : 1;
     const int h0 = group * kAttentionHeadTile;
-    const int live = liveRows(a.extent);
-    if (r >= live) return;
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, t = lane % 4;
-    const int start = contiguousStart(a.positions, r);
     const int pos = start + r;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int slice0 = warp * kAttentionSliceDims;
@@ -1356,13 +1388,17 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
             for (int k = 0; k < kAttentionSplitTerms; ++k) qf[ks][k][i] = terms[k];
         }
 
-    // Image spans widen the raw window to the whole span (both directions).
-    const auto span = imageSpanExtent(a.tokens, live, r, a.imageIds);
+    // An admitted singleton has no adjacent row to extend an image span.
+    // Leave the original bidirectional prefill scan on the general entry.
+    const auto span = fixed ? ImageSpanExtent{} : imageSpanExtent(a.tokens, live, r, a.imageIds);
     const int rawFirst = max(0, pos - max(a.window - 1, span.left));
     const int rawCount = pos + span.right - rawFirst + 1;
-    int compCount = 0;
-    if (a.access == CompressedAccess::All) compCount = (pos + 1) / a.ratio;
-    else if (a.access == CompressedAccess::Selected) compCount = a.topK;
+    // Native admission selects a distinct shortlist owner. Avoid carrying an
+    // alternate HCA count or key-source address through its fixed MMA body.
+    static_assert(!ResidentSelected || fixed);
+    const bool usesShortlist = fixed ? ResidentSelected : a.access == CompressedAccess::Selected;
+    const int compCount = usesShortlist ? a.topK :
+        a.access == CompressedAccess::All ? (pos + 1) / a.ratio : 0;
     const int total = rawCount + compCount;
 
     // Softmax ownership: thread (head i, key j) of the 16 x 16 score tile.
@@ -1386,8 +1422,11 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
     const int nominalTiles = (total + kAttentionKeyTile - 1) / kAttentionKeyTile;
     const int perChunk = (nominalTiles + chunks - 1) / chunks;
     const int firstTile = chunkIndex * perChunk;
-    const int liveKeys = Compact && a.access == CompressedAccess::Selected
+    const int liveKeys = Compact && usesShortlist
         ? rawCount + min(a.topK, (pos + 1) / a.ratio) : total;
+    const auto compactBlock = [&](int block) {
+        return usesShortlist ? a.selected[static_cast<std::size_t>(r) * a.topK + block] : block;
+    };
     const int liveTiles = (liveKeys + kAttentionKeyTile - 1) / kAttentionKeyTile;
     const int lastTile = min(firstTile + perChunk, liveTiles);
     for (int tile = firstTile; tile < lastTile; ++tile)
@@ -1397,21 +1436,42 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
         int kind = 0;
         const void *source = nullptr;
         const int kt = k0 + (lane & (kAttentionKeyTile - 1));
-        if (kt < rawCount)
+        int slot = INT_MIN;
+        if constexpr (fixed)
         {
-            const int p = rawFirst + kt;
-            kind = p >= start ? 1 : 2;
-            source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
-                                : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
-        }
-        else if (kt < total)
-        {
-            int block = kt - rawCount;
-            if (a.access == CompressedAccess::Selected) block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
-            if (block >= 0)
+            // Fixed M1 has exactly one FP32 key. Broadcast one signed slot
+            // instead of a source tag and 64-bit address across the MMA tile.
+            // Raw slots are [0, window); the pool extent or shortlist owner
+            // bounds compact slots. Neither uses the reserved endpoints.
+            if (kt < rawCount)
             {
-                kind = 2;
-                source = a.pool + static_cast<std::size_t>(block) * entryBytes;
+                const int p = rawFirst + kt;
+                slot = p == start ? INT_MAX : ~(p % a.window);
+            }
+            else if (kt < total)
+            {
+                const int block = compactBlock(kt - rawCount);
+                if (block >= 0) slot = block;
+            }
+            kind = slot != INT_MIN; // The softmax only needs the original valid-key bit.
+        }
+        else
+        {
+            if (kt < rawCount)
+            {
+                const int p = rawFirst + kt;
+                kind = p >= start ? 1 : 2;
+                source = p >= start ? static_cast<const void *>(a.chunkKV + static_cast<std::size_t>(p - start) * dim)
+                                    : static_cast<const void *>(a.rawRing + static_cast<std::size_t>(p % a.window) * entryBytes);
+            }
+            else if (kt < total)
+            {
+                const int block = compactBlock(kt - rawCount);
+                if (block >= 0)
+                {
+                    kind = 2;
+                    source = a.pool + static_cast<std::size_t>(block) * entryBytes;
+                }
             }
         }
         // (1) Decode this warp's slice of the 16 keys; absent keys are zero so
@@ -1421,9 +1481,22 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
         {
             for (int jj = 0; jj < kAttentionKeyTile; ++jj)
             {
-                const int keyKind = __shfl_sync(0xffffffffu, kind, jj);
-                const auto keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
-                    __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                int keyKind;
+                const void *keySource;
+                if constexpr (fixed)
+                {
+                    const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
+                    keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
+                    keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
+                        ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
+                        : a.pool + static_cast<std::size_t>(keySlot) * entryBytes;
+                }
+                else
+                {
+                    keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                    keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                        __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
+                }
                 const int d = slice0 + 2 * lane;
                 std::uint32_t pair = 0u;
                 if (keyKind != 0 && d < dim)
@@ -1532,13 +1605,13 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const SparseAtte
     __syncthreads();
     if (sj == 0) rowScale[si] = l;
     __syncthreads();
-    if (a.keyChunks > 1)
+    if (fixed || a.keyChunks > 1)
     {
         // Split decode: publish this chunk's online-softmax partials. The 16
         // threads of a head agree on (m, l); one writes them and every slice
         // thread stores its two head rows of the o accumulator. Region =
         // [m:16][l:16][o: 16 heads x headDim] of chunk c in ascending order.
-        if (a.partial)
+        if (fixed || a.partial)
         {
             const int regionSize = kAttentionHeadTile * (2 + dim);
             float *chunkBase = a.partial +
@@ -1623,19 +1696,27 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
  * by the two-phase max/merge, within the documented CPU tolerance; replays
  * are deterministic because the chunk order is fixed.
  */
-template<bool Compact>
-__device__ __forceinline__ void combineSparseAttentionGroup(const SparseAttentionArgs &a, int r, int group)
+template<bool Compact, class Row>
+__device__ __forceinline__ void combineSparseAttentionGroup(const SparseAttentionArgs &a, Row row, int group)
 {
+    constexpr bool fixed = std::is_same_v<Row, ResidentSparseDecodeRow>;
+    static_assert(fixed ? Compact : std::is_same_v<Row, int>);
+    int r = 0;
+    int produced;
+    if constexpr (fixed)
+        produced = row.activeChunks;
+    else
+    {
+        r = row;
+        if (r >= liveRows(a.extent) || !a.partial || a.keyChunks < 1) return;
+        // Untouched suffix scratch belongs to no producer in this replay.
+        produced = Compact ? static_cast<int>(sparseDecodeSplitWork(a).activeChunks(
+            static_cast<unsigned>(a.positions[0]), kAttentionKeyTile)) : a.keyChunks;
+    }
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int live = liveRows(a.extent);
-    if (r >= live || !a.partial || a.keyChunks < 1) return;
     const int dim = a.format.headDim;
     const int nope = dim - a.rope.ropeDim;
-    const int chunks = a.keyChunks;
-    // Untouched suffix scratch belongs to no producer in this graph replay.
-    // The ordered combine reads only this position's issued partitions.
-    const int produced = Compact ? static_cast<int>(sparseDecodeSplitWork(a).activeChunks(
-        static_cast<unsigned>(a.positions[0]), kAttentionKeyTile)) : chunks;
+    const int chunks = fixed ? kDeepSeekV4SparseAttentionChunks : a.keyChunks;
     const int regionSize = kAttentionHeadTile * (2 + dim);
     const float *base = a.partial + static_cast<std::size_t>((r * groups + group) * chunks) * regionSize;
     const int si = static_cast<int>(threadIdx.x) / kAttentionHeadTile;
@@ -1662,7 +1743,10 @@ __device__ __forceinline__ void combineSparseAttentionGroup(const SparseAttentio
         if (!Compact || c < produced) denom += base[static_cast<std::size_t>(c) * regionSize + kAttentionHeadTile + si] * e[c];
     const int h = group * kAttentionHeadTile + si;
     if (h >= a.heads) return;
-    const int pos = contiguousStart(a.positions, r) + r;
+    const int pos = [&] {
+        if constexpr (fixed) return row.position;
+        else return contiguousStart(a.positions, r) + r;
+    }();
     float *out = a.output + (static_cast<std::size_t>(r) * a.heads + h) * dim;
     int d = first;
     for (; d + 1 < last; d += 2)
