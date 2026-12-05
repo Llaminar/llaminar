@@ -563,34 +563,52 @@ TEST_F(ROCmDeepSeekV4Kernels, SparseAttentionMonolithicAndChunkedMatchCPU)
     }
 }
 
-TEST_F(ROCmDeepSeekV4Kernels, ImageSpanMergeAndZeroBankMatchCPU)
+/** @test Replay in-place image replacement; text and unmapped sentinel rows must keep their embeddings. */
+TEST_F(ROCmDeepSeekV4Kernels, ImageMergePreservesUnmappedRowsReplay)
 {
-    const int rows = 4, width = 32, bankRows = 3, mapRows = 6;
-    ImageSentinelIds ids{0, 4};
-    std::vector<std::int32_t> tokens{0, 1, 2, 5};
-    std::vector<std::int32_t> pos{0, 1, 2, 5};
+    constexpr int rows = 5, width = 32, bankRows = 3, mapRows = 8;
+    constexpr ImageSentinelIds ids{100, 5};
+    const std::vector<std::int32_t> tokens{100, 101, 102, 104, 105};
+    const std::vector<std::int32_t> pos{2, 3, 4, 5, 6};
+    const std::vector<std::int32_t> map{0, 0, 0, 1, 3, 2, 1, 0};
     std::vector<float> bank(bankRows * width);
-    for (auto &v : bank) v = 0.01f * static_cast<float>(&v - bank.data());
-    std::vector<std::int32_t> map{0, 1, 2, 0, 0, 3};
-    std::vector<float> cpuOut(rows * width, 0.0f);
-    cpu_->imageMerge({{rows, nullptr}, width, bankRows, mapRows, ids, tokens.data(), pos.data(), bank.data(), map.data(),
-                      cpuOut.data()}, nullptr);
+    for (std::size_t i = 0; i < bank.size(); ++i) bank[i] = static_cast<float>(i + 1) / 16.0f;
+
     DeviceBuffer<std::int32_t> dTokens(rows), dPos(rows), dMap(mapRows);
     DeviceBuffer<float> dBank(bank.size()), dOut(rows * width);
-    upload(dTokens, tokens);
-    upload(dPos, pos);
-    upload(dMap, map);
-    upload(dBank, bank);
-    gpu_->imageMerge({{rows, nullptr}, width, bankRows, mapRows, ids, dTokens.data, dPos.data, dBank.data,
-                      dMap.data, dOut.data}, stream_);
+    const ImageMergeArgs gpuArgs{{rows, nullptr}, width, bankRows, mapRows, ids, upload(dTokens, tokens),
+        upload(dPos, pos), upload(dBank, bank), upload(dMap, map), dOut.data};
     HIP_OK(hipStreamSynchronize(stream_));
-    EXPECT_EQ(download(dOut), cpuOut);
+    CapturedGraph captured;
+    HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+    gpu_->imageMerge(gpuArgs, stream_);
+    HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
+    HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
 
-    std::vector<std::int32_t> words(256, 0x7F7F7F7F);
+    for (const float initial : {-7.0f, -11.0f})
+    {
+        const std::vector<float> embeddings(rows * width, initial);
+        auto expected = embeddings;
+        // The trace names bank rows 0, 2, 1 in that order. Row 0 has no
+        // mapping; row 4 is text even though its position has a mapping.
+        std::copy_n(bank.begin(), width, expected.begin() + width);
+        std::copy_n(bank.begin() + 2 * width, width, expected.begin() + 2 * width);
+        std::copy_n(bank.begin() + width, width, expected.begin() + 3 * width);
+        auto cpuOut = embeddings;
+        cpu_->imageMerge({{rows, nullptr}, width, bankRows, mapRows, ids, tokens.data(), pos.data(), bank.data(),
+                          map.data(), cpuOut.data()}, nullptr);
+        ASSERT_EQ(cpuOut, expected);
+        upload(dOut, embeddings);
+        HIP_OK(hipGraphLaunch(captured.exec, stream_));
+        EXPECT_EQ(download(dOut), expected);
+    }
+}
+
+TEST_F(ROCmDeepSeekV4Kernels, ZeroBankClearsWords)
+{
+    const std::vector<std::int32_t> words(256, 0x7F7F7F7F);
     DeviceBuffer<std::int32_t> dWords(words.size());
-    hipMemcpy(dWords.data, words.data(), words.size() * sizeof(std::int32_t), hipMemcpyHostToDevice);
-    gpu_->zeroBank(dWords.data, words.size() * sizeof(std::int32_t), stream_);
-    HIP_OK(hipStreamSynchronize(stream_));
+    gpu_->zeroBank(upload(dWords, words), words.size() * sizeof(std::int32_t), stream_);
     EXPECT_EQ(download(dWords), std::vector<std::int32_t>(words.size(), 0));
 }
 
