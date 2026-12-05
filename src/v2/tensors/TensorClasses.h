@@ -2072,6 +2072,9 @@ namespace llaminar2
         /** @brief Original immutable raw GPU weight and the PMA lease for its actual allocation. */
         struct AccountedRawGPUWeight;
         std::shared_ptr<const AccountedRawGPUWeight> accounted_raw_gpu_weight_;
+        /** @brief Non-migrating mutable device activation and its exact original PMA claim. */
+        struct AccountedGPUActivation;
+        std::shared_ptr<const AccountedGPUActivation> accounted_gpu_activation_;
         std::optional<DeviceId> gpu_device_;      // Which GPU device (nullopt = not on GPU)
         void *device_completion_event_ = nullptr; // Exact event for completion_event_protection_.
         std::optional<DeviceId> event_device_;    // Device where device_completion_event_ was created.
@@ -2584,6 +2587,7 @@ namespace llaminar2
 
     private:
         friend class FP32StorageReshape; ///< Construct shape metadata without another allocation.
+        friend class TransferEngine; ///< Only a cold native source can construct an accounted device root.
         /** Tag selecting shape-only construction before mapped allocation. */
         struct MappedStorageConstructionTag final
         {
@@ -3478,6 +3482,7 @@ namespace llaminar2
         struct DeviceOnlyStorageTag final {};
         /** @brief Source-owned PMA root factory alone supplies this checked GPU-only constructor. */
         INT32Tensor(const std::vector<size_t> &shape, DeviceId device, DeviceOnlyStorageTag);
+        friend class TransferEngine; ///< Cold source-owned native root materialization only.
         bool device_only_ = false; ///< Root has no native host bytes or diagnostic dequantized mirror.
 
         std::vector<size_t> shape_;

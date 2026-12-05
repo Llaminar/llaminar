@@ -30,6 +30,7 @@
 #include "backends/DeviceId.h"
 #include "backends/IBackend.h"
 #include "tensors/CoherenceState.h"
+#include "tensors/TensorType.h"
 #include "transfer/TransferMethod.h"
 
 // Forward declarations
@@ -2726,6 +2727,25 @@ namespace llaminar2
          */
         void admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
             PhysicalMemoryOwner owner, void *exactStream);
+
+        /**
+         * @brief Allocate one exact device-only activation root, zero and event-publish it on its original setup stream.
+         * @param shape Complete native root shape; positive dimensions with representable byte extent.
+         * @param type Original FP32 activation or INT32 packed/control storage type.
+         * @param original Native context permit with the admitted ActivationArena bill.
+         * @param exactStream Original worker setup stream. Must be called on that worker before capture.
+         * @return Immutable storage placement with mutable device contents and no host backing.
+         */
+        [[nodiscard]] std::shared_ptr<TensorBase> admitGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream);
+
+        /**
+         * @brief Authenticate a borrowed live activation against its original PMA and exact device.
+         * @param tensor Already admitted native root, not a logical view.
+         * @param memory Original physical authority, never a parallel receipt.
+         * @param device Exact device that owns the activation.
+         */
+        void requireGPUActivationRoot(const TensorBase &tensor, const PhysicalMemoryAuthority &memory, DeviceId device) const;
 
         /// Download tensor data from device to host.
         /// Updates TensorCoherenceState appropriately.

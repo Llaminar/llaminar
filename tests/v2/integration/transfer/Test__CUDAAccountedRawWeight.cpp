@@ -1,6 +1,6 @@
 /**
  * @file Test__CUDAAccountedRawWeight.cpp
- * @brief Native immutable weight storage publication and physical retirement.
+ * @brief Native GPU root claims, setup publication and physical retirement.
  *
  * This test observes the actual CUDA bytes only at the setup/terminal test
  * boundary; serving never copies these immutable weights back to the host.
@@ -39,9 +39,66 @@ struct OriginalContextRetirement
         catch (...) { std::terminate(); }
     }
 };
-} // namespace
+/** @brief Exercise one mutable GPU-only root shape with the exact source-owned lease. */
+void verifyActivationRoots(const PreparedGPUContextUsePermit &original, IBackend &backend, void *stream)
+{
+    const auto device = original.device();
+    const auto &memory = original.memory();
+    constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
+    constexpr auto allocation = PhysicalMemoryMaterializationKind::NewAllocation;
+    constexpr std::size_t cells = 15, bytes = cells * sizeof(std::uint32_t);
+    auto &transfer = TransferEngine::instance();
+    EXPECT_THROW((void)transfer.admitGPUActivationRoot({3,5}, TensorType::FP32, original, stream), std::invalid_argument);
+    EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
+    original.worker()->submitAndWait([&] {
+        EXPECT_THROW((void)transfer.admitGPUActivationRoot({3,5}, TensorType::FP32, original, nullptr), std::invalid_argument);
+        EXPECT_THROW((void)transfer.admitGPUActivationRoot({0,5}, TensorType::FP32, original, stream), std::invalid_argument);
+        EXPECT_THROW((void)transfer.admitGPUActivationRoot({3,5}, TensorType::BF16, original, stream), std::invalid_argument);
+        EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
+        for (const auto kind : {TensorType::FP32, TensorType::INT32})
+        {
+            auto tensor = transfer.admitGPUActivationRoot({3,5}, kind, original, stream);
+            ASSERT_TRUE(tensor && tensor->gpu_data_ptr());
+            EXPECT_EQ(tensor->native_type(), kind);
+            EXPECT_EQ(tensor->size_bytes(), bytes);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            EXPECT_THROW((void)transfer.admitGPUActivationRoot({1}, kind, original, stream), std::exception);
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            EXPECT_THROW(transfer.requireGPUActivationRoot(*tensor, *memory, DeviceId::cuda(1)), std::invalid_argument);
+            EXPECT_THROW(transfer.allocateDeviceStorage(tensor.get(), DeviceId::cuda(1)), std::invalid_argument);
+            EXPECT_THROW(tensor->releaseDeviceMemory(), std::invalid_argument);
+            EXPECT_FALSE(transfer.transferActivation(tensor.get(), DeviceId::cpu()).success);
+            EXPECT_FALSE(transfer.download(tensor.get()).success);
+            EXPECT_FALSE(tensor->hostValid());
+            transfer.requireGPUActivationRoot(*tensor, *memory, device);
+            transfer.requireDeviceInput(tensor.get(), device, stream);
+            std::array<std::uint32_t, cells> observed{};
+            const auto observe = [&] {
+                ASSERT_TRUE(backend.deviceToHostOnStream(observed.data(), tensor->gpu_data_ptr(), bytes, device.ordinal, stream));
+                ASSERT_TRUE(backend.synchronizeStream(stream, device.ordinal));
+            };
+            observed.fill(~std::uint32_t{0});
+            ASSERT_NO_FATAL_FAILURE(observe());
+            EXPECT_EQ(observed, (std::array<std::uint32_t, cells>{}));
+            // A device-only placement does not make the contents immutable.
+            transfer.requireDeviceOutput(tensor.get(), device, stream);
+            ASSERT_TRUE(backend.memset(tensor->gpu_data_ptr(), 0x3e, bytes, device.ordinal, stream));
+            transfer.publishDeviceWrite(tensor.get(), device, stream);
+            ASSERT_NO_FATAL_FAILURE(observe());
+            std::array<std::uint32_t, cells> expected;
+            expected.fill(0x3e3e3e3eu);
+            EXPECT_EQ(observed, expected);
+            auto borrower = tensor;
+            tensor.reset();
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
+            borrower.reset();
+            EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
+        }
+    });
+}
 
-TEST(CUDAAccountedRawWeightLifecycle, ExactBytesAndLeaseRetireWithOriginalTensor)
+/** @brief Exercise the original qualified CUDA context; select one independent storage contract. */
+void verifyStorageOwner(bool activation)
 {
     const auto device = DeviceId::cuda(0);
     auto &discovery = DeviceManager::instance();
@@ -70,12 +127,18 @@ TEST(CUDAAccountedRawWeightLifecycle, ExactBytesAndLeaseRetireWithOriginalTensor
         const auto original = preparation->acquire(device);
         preparation->freezeForPlanning();
         PhysicalMemoryPlanBuilder plan(preparation->mandatoryBOM());
-        plan.add(preparation->originalResource(device), owner, sizeof(expected));
+        plan.add(preparation->originalResource(device), activation ? PhysicalMemoryOwner::ActivationArena : owner,
+            activation ? 15u * sizeof(std::uint32_t) : sizeof(expected));
         preparation->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
         retirement.admitted = true;
         const auto &memory = original.memory();
         const auto &worker = original.worker();
         void *stream = ExplicitGPUStream(worker->defaultStream()).get();
+        if (activation)
+        {
+            ASSERT_NO_FATAL_FAILURE(verifyActivationRoots(original, *backend, stream));
+            return;
+        }
         {
             FP32Tensor weight({expected.size()}, device);
             auto *data = weight.mutable_data();
@@ -107,5 +170,18 @@ TEST(CUDAAccountedRawWeightLifecycle, ExactBytesAndLeaseRetireWithOriginalTensor
         }
         EXPECT_EQ(memory->claimedBytes(device, owner, allocation), 0u);
     }
+}
+} // namespace
+
+/** @test Raw native weights cannot mutate or release outside the original storage lifetime. */
+TEST(CUDAAccountedRawWeightLifecycle, ExactBytesAndLeaseRetireWithOriginalTensor)
+{
+    verifyStorageOwner(false);
+}
+
+/** @test Both exact device-only shapes are physically claimed, writable and non-migrating. */
+TEST(CUDAAccountedActivationRootLifecycle, SetupPublicationAndLastBorrowRetireExactBytes)
+{
+    verifyStorageOwner(true);
 }
 } // namespace llaminar2::test

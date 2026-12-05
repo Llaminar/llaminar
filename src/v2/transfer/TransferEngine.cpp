@@ -4429,6 +4429,64 @@ namespace llaminar2
         }
     }
 
+    /** @brief The allocation claim stays on the tensor until native free, not in an arena shadow ledger. */
+    struct TensorBase::AccountedGPUActivation
+    {
+        DeviceId device;
+        std::shared_ptr<PhysicalMemoryAuthority> memory;
+        PhysicalMemoryAllocationLease lease;
+    };
+
+    std::shared_ptr<TensorBase> TransferEngine::admitGPUActivationRoot(const std::vector<std::size_t> &shape,
+        TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream)
+    {
+        const auto device = original.device();
+        const auto &memory = original.memory();
+        const auto &worker = original.worker();
+        original.requireWorker(worker);
+        if (!device.is_gpu() || !memory || reinterpret_cast<std::uintptr_t>(exactStream) <= 2u || isGraphCaptureActive() ||
+            !worker->ownsCurrentThread() || worker->defaultStream() != exactStream || shape.empty() ||
+            (type != TensorType::FP32 && type != TensorType::INT32))
+            throw std::invalid_argument("GPU activation admission requires a supported root and the original worker/setup stream");
+        // Both admitted scalar types are physical four-byte values. Compute the
+        // checked extent before either the PMA claim or the native allocation.
+        static_assert(sizeof(float) == sizeof(std::int32_t));
+        std::size_t bytes = sizeof(float);
+        for (const auto dimension : shape)
+        {
+            if (!dimension || dimension > std::numeric_limits<std::size_t>::max() / bytes)
+                throw std::invalid_argument("GPU activation admission has an empty or overflowing extent");
+            bytes *= dimension;
+        }
+        auto lease = memory->claimNewAllocation(device, PhysicalMemoryOwner::ActivationArena, bytes);
+        auto root = type == TensorType::FP32
+            ? std::shared_ptr<TensorBase>(new FP32Tensor(shape, device, FP32Tensor::MappedStorageConstructionTag{}))
+            : std::shared_ptr<TensorBase>(new INT32Tensor(shape, device, INT32Tensor::DeviceOnlyStorageTag{}));
+        if (root->byte_size() != bytes || root->raw_host_data_ptr() != nullptr)
+            throw std::logic_error("GPU activation shape constructed a different extent or a host shadow");
+        root->setGpuOnly();
+        root->accounted_gpu_activation_ = std::make_shared<const TensorBase::AccountedGPUActivation>(
+            TensorBase::AccountedGPUActivation{device, memory, std::move(lease)});
+        prepareDeviceOutput(root.get(), device, exactStream);
+        auto *const backend = root->resolveBackend(device);
+        if (!backend || !backend->memset(root->gpu_data_ptr(), 0, bytes, device.ordinal, exactStream))
+            throw std::runtime_error("Failed to initialize the admitted GPU activation root on its original setup stream");
+        publishDeviceWrite(root.get(), device, exactStream);
+        return root;
+    }
+
+    void TransferEngine::requireGPUActivationRoot(const TensorBase &tensor, const PhysicalMemoryAuthority &memory,
+        DeviceId device) const
+    {
+        std::lock_guard lock(tensor.coherence_mutex_);
+        const auto &owner = tensor.accounted_gpu_activation_;
+        if (!owner || owner->device != device || owner->memory.get() != &memory ||
+            owner->lease.owner() != PhysicalMemoryOwner::ActivationArena || owner->lease.bytes() != tensor.byte_size() ||
+            tensor.transferStorageOwner() != &tensor || tensor.home_device() != device || tensor.gpu_device_ != device ||
+            !tensor.gpu_data_ptr_ || tensor.raw_host_data_ptr() != nullptr)
+            throw std::invalid_argument("GPU activation storage is not the original physical root and allocation claim");
+    }
+
     TransferResult TransferEngine::download(TensorBase *tensor)
     {
         if (!tensor)
@@ -4464,6 +4522,9 @@ namespace llaminar2
                 TransferMethod::NOOP,
                 "tensor has no canonical transfer-storage owner");
         }
+
+        if (tensor->accounted_gpu_activation_ && target_device != tensor->home_device())
+            return TransferResult::fail(TransferMethod::NOOP, "An accounted device activation cannot migrate its physical ownership");
 
         /*
          * Select the actual authoritative source. The authoritative copy may
@@ -5610,6 +5671,8 @@ namespace llaminar2
                 TransferMethod::NOOP,
                 "tensor has no canonical transfer-storage owner");
         }
+        if (tensor->accounted_gpu_activation_)
+            return TransferResult::fail(TransferMethod::NOOP, "An accounted device activation cannot materialize host storage");
 
         // ===== ZERO-COPY MAPPED MEMORY PATH =====
         if (tensor->is_mapped_)

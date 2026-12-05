@@ -12712,7 +12712,14 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;Transfer;PMA;Lifetime;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_AccountedRawWeightLifecycle)
+    add_v2_test(V2_Integration_CUDA_AccountedActivationRootLifecycle
+        COMMAND $<TARGET_FILE:v2_test_cuda_accounted_raw_weight>
+            --gtest_filter=CUDAAccountedActivationRootLifecycle.SetupPublicationAndLastBorrowRetireExactBytes
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;Transfer;PMA;Lifecycle;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_AccountedRawWeightLifecycle
+        V2_Integration_CUDA_AccountedActivationRootLifecycle)
 endif()
 
 # Test: CUDA Tensor Transfer (Phase 1 - GPU upload/download via TensorBase::ensureOnDevice)

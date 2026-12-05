@@ -171,8 +171,9 @@ namespace llaminar2
         }
         secondary_device_buffers_.clear();
 
-        // Free GPU memory before retiring an immutable weight's physical claim.
-        if (accounted_raw_gpu_weight_ && gpu_data_ptr_ && !gpu_device_.has_value()) std::terminate();
+        // Native allocation retirement must precede release of the original physical claim.
+        const bool accounted = accounted_raw_gpu_weight_ || accounted_gpu_activation_;
+        if (accounted && gpu_data_ptr_ && !gpu_device_.has_value()) std::terminate();
         if (gpu_data_ptr_ && gpu_device_.has_value())
         {
             IBackend *backend = resolveBackend(*gpu_device_);
@@ -192,11 +193,12 @@ namespace llaminar2
 
                 backend->free(gpu_data_ptr_, backend_device_id);
             }
-            else if (accounted_raw_gpu_weight_) std::terminate();
+            else if (accounted) std::terminate();
             gpu_data_ptr_ = nullptr;
             applyCoherenceOp_(CoherenceOp::RELEASE_DEVICE); // GPU memory freed
         }
         accounted_raw_gpu_weight_.reset();
+        accounted_gpu_activation_.reset();
 
         // Phase 10: TensorBase destructor NEVER touches global KernelFactory state.
         // Cleanup of KernelFactory registries is the exclusive responsibility of
@@ -883,6 +885,7 @@ namespace llaminar2
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
         requireMutableRawStorage_();
+        if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation has no host writer");
 
         /*
          * mutable_data()/raw_mutable_data() reuse the host allocation.  If its
@@ -920,6 +923,7 @@ namespace llaminar2
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
         requireMutableRawStorage_();
+        if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation has no host writer");
 
         /*
          * A queued H2D copy still reads the host allocation even though both
@@ -996,6 +1000,8 @@ namespace llaminar2
     {
         std::lock_guard<std::mutex> lock(coherence_mutex_);
         requireMutableRawStorage_();
+        if (accounted_gpu_activation_ && target_device != home_device())
+            throw std::invalid_argument("An accounted device activation cannot change its original device");
 
         // CPU devices: host memory is the device, no allocation needed
         if (!target_device.is_gpu())
@@ -1384,6 +1390,7 @@ namespace llaminar2
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
             requireMutableRawStorage_();
+            if (accounted_gpu_activation_) throw std::invalid_argument("An accounted device activation retires only with its native root");
         }
         // Structural views never own an allocation to release. In particular,
         // a base-qualified call must not silently succeed on dormant view fields.
@@ -1772,6 +1779,8 @@ namespace llaminar2
 
     void *TensorBase::getOrAllocateDeviceBuffer(DeviceId device)
     {
+        if (accounted_gpu_activation_ && device != home_device())
+            throw std::invalid_argument("An accounted device activation cannot allocate storage on a second device");
         // Check if this is the current primary device
         if (gpu_device_.has_value() && *gpu_device_ == device)
         {
