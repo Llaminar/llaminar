@@ -2798,6 +2798,29 @@ namespace
                 }
 #endif
             }
+            else if constexpr (Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast)
+            {
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+                constexpr int kCB = (Mode == detail::QSAKernelMode::Q5Fast) ? 7 : 5;
+                #pragma unroll 1
+                for (int pi = 0; pi < 3; ++pi)
+                {
+                    const auto &op = (pi == 0) ? inv.wq : ((pi == 1) ? inv.wk : inv.wv);
+                    float *dst = (pi == 0) ? inv.Q : ((pi == 1) ? inv.K : inv.V);
+                    float *gate = (pi == 0) ? inv.fa_gate : nullptr;
+                    const int tb = (pi == 0) ? 0 : ((pi == 1) ? q_tiles : (q_tiles + k_tiles));
+                    const int te = (pi == 0) ? q_tiles : ((pi == 1) ? (q_tiles + k_tiles) : (q_tiles + k_tiles + v_tiles));
+                    if constexpr (ShortChunk)
+                        prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
+                            &smem, mixed_q8, mixed_scales, op.quantised,
+                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                    else
+                        prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
+                            &smem, mixed_q8, mixed_scales, op.quantised,
+                            dst, gate, live_rows, op.n, inv.hidden, 1, tb, te, inv.row_capacity);
+                }
+#endif
+            }
             else
             {
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
@@ -3017,6 +3040,14 @@ namespace
                 (Mode == detail::QSAKernelMode::Q6Fast && ShortChunk),
                 prefill_fast_q6k::Q6KGemm32x64K2Shared,
                 PrefillQSAShared>>;
+#elif defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+        using PostSmem = std::conditional_t<
+            (Mode == detail::QSAKernelMode::Q8Only && ShortChunk),
+            PrefillQSAPostShortShared,
+            std::conditional_t<
+                ((Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast) && ShortChunk),
+                prefill_fast_dense::DenseGemm32x64K2Shared,
+                PrefillQSAShared>>;
 #else
         using PostSmem = std::conditional_t<(Mode == detail::QSAKernelMode::Q8Only && ShortChunk), PrefillQSAPostShortShared, PrefillQSAShared>;
 #endif
@@ -3082,6 +3113,21 @@ namespace
                     dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
             else
                 prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                    &smem, attn_q8, attn_scales, inv.wo.quantised,
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+#endif
+        }
+        else if constexpr (Mode == detail::QSAKernelMode::Q5Fast || Mode == detail::QSAKernelMode::Q4Fast)
+        {
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+            constexpr int kCB = (Mode == detail::QSAKernelMode::Q5Fast) ? 7 : 5;
+            const int tiles = q8MTiles<ShortChunk>(live_rows) * ((inv.hidden + 63) >> 6) * sk;
+            if constexpr (ShortChunk)
+                prefill_fast_dense::phaseFastDenseGemm32x64K2<kCB, false>(
+                    &smem, attn_q8, attn_scales, inv.wo.quantised,
+                    dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
+            else
+                prefill_fast_dense::phaseFastDenseGemm64x64<kCB, false>(
                     &smem, attn_q8, attn_scales, inv.wo.quantised,
                     dst, nullptr, live_rows, inv.hidden, inv.feature_dim, sk, 0, tiles, inv.row_capacity);
 #endif

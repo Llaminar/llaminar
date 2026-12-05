@@ -140,8 +140,12 @@
             union {
                 float2 sMeta[kMoENumWaves][kMoEGUKB][kMoETM];
                 struct {
-                    float sScale[kMoENumWaves][kMoEGUKB][kMoETM]; // 2,048 B (symmetric GateUpCB needs no A_sum!)
-                    alignas(16) std::uint32_t sIq3Grid[256];      // 1,024 B (IQ3_XXS LUT in LDS -> zero L1 TEX / vmcnt stall!)
+                    float sScale[kMoENumWaves][kMoEGUKB][kMoETM]; // 2,048 B (symmetric/DualSym GateUpCB needs no A_sum!)
+                    union {
+                        alignas(16) std::uint32_t sIq3Grid[256];  // 1,024 B (IQ3_XXS LUT / Q6_K sQhLut in LDS!)
+                        alignas(16) std::uint32_t sIq3sGrid[512]; // 2,048 B (IQ3_S 512-entry LUT in LDS!)
+                        alignas(16) uint2 sIq2xxsGrid[256];       // 2,048 B (IQ2_XXS 256-entry LUT in LDS!)
+                    };
                 } sym;
             };
             int sIdx[kMoENumWaves][kMoETM];
@@ -211,6 +215,13 @@
                   "PrefillHCFFNShared must overlay Q6KGemm64x64Shared");
     static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
                   "PrefillHCFFNShared must overlay Q6KGemm32x64K2Shared");
+#endif
+#if (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) || \
+    (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC)
+    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_dense::DenseGemm64x64Shared),
+                  "PrefillHCFFNShared must overlay DenseGemm64x64Shared");
+    static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_fast_dense::DenseGemm32x64K2Shared),
+                  "PrefillHCFFNShared must overlay DenseGemm32x64K2Shared");
 #endif
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
     static_assert(sizeof(PrefillHCFFNShared) >= sizeof(prefill_universal::UniversalGemmShared),
@@ -907,6 +918,24 @@
 #else
         (void)decoder;
 #endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+        if constexpr (!GeneralCodebooks)
+        {
+            if (__builtin_amdgcn_readfirstlane(W.codebook_id) == 4)
+            {
+                const int mTiles = __builtin_amdgcn_readfirstlane(ShortChunk ? ((M + 31) >> 5) : ((M + 63) >> 6));
+                const int nTiles = __builtin_amdgcn_readfirstlane((N + 63) >> 6);
+                const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles * SK);
+                if constexpr (ShortChunk)
+                    prefill_fast_dense::phaseFastDenseGemm32x64K2<4, false>(
+                        &smem, A, As, W, C, nullptr, M, N, K, SK, tile_begin, tile_begin + totalTiles, total_m_stride);
+                else
+                    prefill_fast_dense::phaseFastDenseGemm64x64<4, false>(
+                        &smem, A, As, W, C, nullptr, M, N, K, SK, tile_begin, tile_begin + totalTiles, total_m_stride);
+                return;
+            }
+        }
+#endif
         const int totalTiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(M) * q8NTiles<ShortChunk>(N) * SK);
         phaseQ8GemmDispatch<ShortChunk>(
             smem, A, As, W, C, M, N, K, SK, tile_begin, tile_begin + totalTiles, total_m_stride);
@@ -936,7 +965,7 @@
         const bool do_inj_fp32 = (inv.hc_injection.encoding == WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
         const float *w_inj = do_inj_fp32 ? static_cast<const float *>(inv.hc_injection.floating_weights) : nullptr;
         const int total_tasks = live_rows * 4;
-        const bool fast_2row = (H <= 3072 && (H % 64) == 0 && live_rows >= 2);
+        const bool fast_2row = SkipNormStore && (H <= 3072 && (H % 64) == 0 && live_rows >= 2);
         const bool fast_reg = (H <= 3072 && (H % 64) == 0);
 
 #if defined(__GFX9__)
@@ -1753,6 +1782,23 @@
         }
 #else
         (void)decoder;
+#endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+        if constexpr (!GeneralCodebooks)
+        {
+            if (__builtin_amdgcn_readfirstlane(inv.hc_up.quantised.codebook_id) == 4)
+            {
+                const auto *sb = static_cast<const std::uint8_t *>(inv.scratch);
+                const auto *pBase = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[kOffDownP]);
+                const auto *pScBase = reinterpret_cast<const float *>(sb + inv.scratch_off[kOffDownPs]);
+                const auto *rBase = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[kOffDownR]);
+                const auto *rScBase = reinterpret_cast<const float *>(sb + inv.scratch_off[kOffDownRs]);
+                prefill_fast_dense::phaseFastIQ4NLHCUp32x64(
+                    &smem, pBase, pScBase, rBase, rScBase,
+                    inv.hc_up.quantised, inv.hc_read_logits_out, live_rows, N4, bpr);
+                return false;
+            }
+        }
 #endif
 
         // ShortChunk fast path: Q8_0 32x32 4-branch (2x tiles = 240 on M=83, 10 barriers vs 20, zero sMix LDS!)

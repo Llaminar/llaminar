@@ -3,6 +3,13 @@
  * @brief Dispatch, scratch sizing, admission, and router Q8 quantizer for the
  *        sharded ROCm persistent prefill HC+FFN megakernel.
  */
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <atomic>
+#include <cstdio>
+#include <string>
+
 #include "ROCmRetainedPrefillHCFFNLayout.hip.inc"
 } // namespace
 
@@ -15,6 +22,22 @@ const void *prefillHCFFNShardIQaFunction(
 const void *prefillHCFFNShardIQbFunction(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardIQcFunction(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardQ6Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQdFunction(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQ2Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardHomA1Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardHomA2Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardHomB1Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardHomB2Function(
+    bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
+const void *prefillHCFFNShardIQ1Function(
     bool short_chunk, std::uint64_t gu_mask, std::uint64_t dn_mask) noexcept;
 const void *prefillHCFFNShardGenFunction(bool short_chunk) noexcept;
 
@@ -175,47 +198,107 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     if (!rocmNativeEmbeddingIQTableView(device, &sealed.iq_tables))
         return hipErrorInvalidValue;
 
-    const bool dense_core_q8 =
-        sealed.hc_down.quantised.codebook_id == 19 &&
-        sealed.hc_up.quantised.codebook_id == 19 &&
-        sealed.shared_down.quantised.codebook_id == 19 &&
-        sealed.hc_injection.encoding != WeightEncoding::NativeQuantised &&
-        (sealed.router_weights.encoding != WeightEncoding::NativeQuantised ||
-         sealed.router_weights.quantised.codebook_id == 19);
-    const bool shared_gu_q8 =
-        sealed.shared_gate.quantised.codebook_id == 19 &&
-        sealed.shared_up.quantised.codebook_id == 19;
-    const bool shared_gu_q8_or_q6 =
-        (sealed.shared_gate.quantised.codebook_id == 19 || sealed.shared_gate.quantised.codebook_id == 8) &&
-        (sealed.shared_up.quantised.codebook_id == 19 || sealed.shared_up.quantised.codebook_id == 8);
-
     const bool short_chunk = (sealed.row_capacity <= 128);
     const std::uint64_t gu_mask = sealed.routed_gate_up_codebook_mask;
     const std::uint64_t dn_mask = sealed.routed_down_codebook_mask;
+    const PrefillHCFFNCodebookShard shard = selectPrefillHCFFNCodebookShard(
+        sealed.hc_down.quantised.codebook_id,
+        sealed.hc_up.quantised.codebook_id,
+        sealed.shared_gate.quantised.codebook_id,
+        sealed.shared_up.quantised.codebook_id,
+        sealed.shared_down.quantised.codebook_id,
+        gu_mask,
+        dn_mask,
+        sealed.hc_injection.encoding == WeightEncoding::NativeQuantised,
+        sealed.router_weights.encoding == WeightEncoding::NativeQuantised,
+        sealed.router_weights.encoding == WeightEncoding::NativeQuantised
+            ? sealed.router_weights.quantised.codebook_id
+            : 19);
+
     const void *fn = nullptr;
-    bool general = true;
-    if (dense_core_q8 && shared_gu_q8)
+    switch (shard)
     {
+    case PrefillHCFFNCodebookShard::ShardQ45a:
         fn = prefillHCFFNShardQ45aFunction(short_chunk, gu_mask, dn_mask);
-        if (!fn)
-            fn = prefillHCFFNShardQ45bFunction(short_chunk, gu_mask, dn_mask);
-    }
-    if (!fn && dense_core_q8 && shared_gu_q8_or_q6)
-    {
+        break;
+    case PrefillHCFFNCodebookShard::ShardQ45b:
+        fn = prefillHCFFNShardQ45bFunction(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQa:
         fn = prefillHCFFNShardIQaFunction(short_chunk, gu_mask, dn_mask);
-        if (!fn)
-            fn = prefillHCFFNShardIQbFunction(short_chunk, gu_mask, dn_mask);
-        if (!fn)
-            fn = prefillHCFFNShardIQcFunction(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQb:
+        fn = prefillHCFFNShardIQbFunction(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQc:
+        fn = prefillHCFFNShardIQcFunction(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardQ6:
+        fn = prefillHCFFNShardQ6Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQd:
+        fn = prefillHCFFNShardIQdFunction(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQ2:
+        fn = prefillHCFFNShardIQ2Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardHomA1:
+        fn = prefillHCFFNShardHomA1Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardHomA2:
+        fn = prefillHCFFNShardHomA2Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardHomB1:
+        fn = prefillHCFFNShardHomB1Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardHomB2:
+        fn = prefillHCFFNShardHomB2Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::ShardIQ1:
+        fn = prefillHCFFNShardIQ1Function(short_chunk, gu_mask, dn_mask);
+        break;
+    case PrefillHCFFNCodebookShard::GeneralCompat:
+        break;
     }
-    if (fn)
-    {
-        general = false;
-    }
-    else
+
+    const bool general = (fn == nullptr) || isPrefillHCFFNCompatShard(shard);
+    if (general)
     {
         fn = prefillHCFFNShardGenFunction(short_chunk);
-        general = true;
+        static std::atomic<bool> warned_hcffn_compat{false};
+        if (!warned_hcffn_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN(
+                "ROCmRetainedPrefillHCFFN: entering guarded ShardGen compatibility path "
+                "(hc_down_cb=" + std::to_string(sealed.hc_down.quantised.codebook_id) +
+                ", hc_up_cb=" + std::to_string(sealed.hc_up.quantised.codebook_id) +
+                ", sh_gate_cb=" + std::to_string(sealed.shared_gate.quantised.codebook_id) +
+                ", sh_up_cb=" + std::to_string(sealed.shared_up.quantised.codebook_id) +
+                ", sh_down_cb=" + std::to_string(sealed.shared_down.quantised.codebook_id) +
+                ", gu_mask=0x" + [&]() {
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(gu_mask));
+                    return std::string(buf);
+                }() +
+                ", dn_mask=0x" + [&]() {
+                    char buf[24];
+                    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(dn_mask));
+                    return std::string(buf);
+                }() +
+                "). Add a compile-time specialized prefill HCFFN shard for production performance.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("hc_down_cb", std::to_string(sealed.hc_down.quantised.codebook_id));
+        tags.emplace("hc_up_cb", std::to_string(sealed.hc_up.quantised.codebook_id));
+        tags.emplace("sh_gate_cb", std::to_string(sealed.shared_gate.quantised.codebook_id));
+        tags.emplace("sh_down_cb", std::to_string(sealed.shared_down.quantised.codebook_id));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_prefill_hcffn_compat_codebook_dispatches",
+            1.0,
+            "prepare",
+            "ROCm:" + std::to_string(device),
+            std::move(tags));
     }
 
     int prev_dev = -1;
@@ -239,6 +322,7 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
             admission.device = device;
             admission.grid = static_cast<unsigned>(max_grid);
             admission.general_codebooks = general;
+            admission.shard = general ? PrefillHCFFNCodebookShard::GeneralCompat : shard;
         }
         else if (st == hipSuccess)
         {

@@ -34,10 +34,16 @@
 #include "kernels/common/NativeQuantisedScaleLoad.h"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
 #include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "tensors/NativeQuantisedIQ3SScale.h"
+#include "tensors/NativeQuantisedQ6Scale.h"
 #include "tensors/NativeQuantisedScalePlane.h"
 #include "tensors/NativeQuantisedSuperblockMetadata.h"
 #if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q6K
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastQ6K.cuh"
+#endif
+#if (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) || \
+    (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC)
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastDense.cuh"
 #endif
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"

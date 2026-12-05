@@ -6,13 +6,21 @@
  * Kernel specializations are compiled in isolated parallel shards:
  *   - ROCmRetainedPrefillQSAShardQ8.hip  : 3/4-CTA/CU Q8_0 fast path (0B spills)
  *   - ROCmRetainedPrefillQSAShardQ6.hip  : 3-CTA/CU Q6_K + Q8_0 fast path (0B spills)
- *   - ROCmRetainedPrefillQSAShardGen.hip : All-19-codebook universal path (0B spills)
+ *   - ROCmRetainedPrefillQSAShardQ5.hip  : 3-CTA/CU Q5_K + Q8_0 fast path (0B spills)
+ *   - ROCmRetainedPrefillQSAShardQ4.hip  : 3-CTA/CU Q4_K + Q8_0 fast path (0B spills)
+ *   - ROCmRetainedPrefillQSAShardGen.hip : Guarded all-19-codebook compat path (0B spills)
  */
 #define LLAMINAR_PREFILL_QSA_ENABLE_Q6K 0
+#define LLAMINAR_PREFILL_QSA_ENABLE_Q45K 0
 #define LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL 0
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSALayout.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <atomic>
+#include <string>
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
 
@@ -45,11 +53,6 @@ namespace
     bool isQ8Fast(const MatrixOperand &op) noexcept
     {
         return op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19;
-    }
-
-    bool isQ6Fast(const MatrixOperand &op) noexcept
-    {
-        return op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 8;
     }
 } // namespace
 
@@ -126,23 +129,58 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
 
     const bool inj_fast_ok = (bound.injection.encoding == WeightEncoding::Absent ||
                               bound.injection.encoding == WeightEncoding::FP32);
-    const bool q8_fast = inj_fast_ok && isQ8Fast(bound.hc_down) && isQ8Fast(bound.hc_up) &&
-        isQ8Fast(bound.wq) && isQ8Fast(bound.wk) && isQ8Fast(bound.wv) &&
-        (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key)) &&
-        (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));
-    const bool q6_fast = !q8_fast && inj_fast_ok && isQ8Fast(bound.hc_down) && isQ8Fast(bound.hc_up) &&
-        isQ6Fast(bound.wq) && isQ6Fast(bound.wk) && isQ6Fast(bound.wv) &&
-        (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key)) &&
-        (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));
-    const bool is_general = (!q8_fast && !q6_fast);
+    const bool key_fast_ok = (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key));
+    const bool query_fast_ok = (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));
+    const PrefillQSAPreCodebookMode pre_mode = selectPrefillQSAPreCodebookMode(
+        bound.hc_down.quantised.codebook_id,
+        bound.hc_up.quantised.codebook_id,
+        bound.wq.quantised.codebook_id,
+        bound.wk.quantised.codebook_id,
+        bound.wv.quantised.codebook_id,
+        key_fast_ok, query_fast_ok, inj_fast_ok);
+    const bool is_general = isPrefillQSAPreCompatCodebookMode(pre_mode);
 
-    if (is_general && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
-        return hipErrorInvalidValue;
+    if (is_general)
+    {
+        static std::atomic<bool> warned_pre_compat{false};
+        if (!warned_pre_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[ROCmRetainedPrefillQSA] Slow compatibility-layer Pre-Attention codebook dispatch on ROCm:"
+                     << device << " (hc_down/hc_up/wq/wk/wv="
+                     << int(bound.hc_down.quantised.codebook_id) << "/"
+                     << int(bound.hc_up.quantised.codebook_id) << "/"
+                     << int(bound.wq.quantised.codebook_id) << "/"
+                     << int(bound.wk.quantised.codebook_id) << "/"
+                     << int(bound.wv.quantised.codebook_id)
+                     << "). Add a specialized prefill QSA Pre shard for production models.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks",
+            std::to_string(int(bound.hc_down.quantised.codebook_id)) + "/" +
+            std::to_string(int(bound.hc_up.quantised.codebook_id)) + "/" +
+            std::to_string(int(bound.wq.quantised.codebook_id)) + "/" +
+            std::to_string(int(bound.wk.quantised.codebook_id)) + "/" +
+            std::to_string(int(bound.wv.quantised.codebook_id)));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_prefill_qsa_compat_codebook_dispatches", 1.0, "prepare_pre",
+            "ROCm:" + std::to_string(device), std::move(tags));
+        if (!rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
+            return hipErrorInvalidValue;
+    }
 
     const bool short_chunk = (bound.row_capacity <= 128);
-    const void *fn = q8_fast
-        ? detail::getQSAPreKernelFnQ8(short_chunk)
-        : (q6_fast ? detail::getQSAPreKernelFnQ6(short_chunk) : detail::getQSAPreKernelFnGen(short_chunk));
+    const void *fn = nullptr;
+    switch (pre_mode)
+    {
+    case PrefillQSAPreCodebookMode::Q8Only: fn = detail::getQSAPreKernelFnQ8(short_chunk); break;
+    case PrefillQSAPreCodebookMode::Q6Fast: fn = detail::getQSAPreKernelFnQ6(short_chunk); break;
+    case PrefillQSAPreCodebookMode::Q5Fast: fn = detail::getQSAPreKernelFnQ5(short_chunk); break;
+    case PrefillQSAPreCodebookMode::Q4Fast: fn = detail::getQSAPreKernelFnQ4(short_chunk); break;
+    case PrefillQSAPreCodebookMode::GeneralCompat:
+    default:                                fn = detail::getQSAPreKernelFnGen(short_chunk); break;
+    }
+    if (!fn)
+        return hipErrorInvalidValue;
 
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);
@@ -206,16 +244,39 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     bound.scratch_off[kPostOffAttnScales] = static_cast<std::uint32_t>(L.attn_scales_off);
     bound.scratch_off[kPostOffWoPartials] = static_cast<std::uint32_t>(L.wo_partials_off);
 
-    const bool q8_fast = isQ8Fast(bound.wo);
-    const bool q6_fast = isQ6Fast(bound.wo);
-    const bool is_general = (!q8_fast && !q6_fast);
-    if (is_general && !rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
-        return hipErrorInvalidValue;
+    const PrefillQSAPostCodebookMode post_mode = selectPrefillQSAPostCodebookMode(bound.wo.quantised.codebook_id);
+    const bool is_general = isPrefillQSAPostCompatCodebookMode(post_mode);
+    if (is_general)
+    {
+        static std::atomic<bool> warned_post_compat{false};
+        if (!warned_post_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[ROCmRetainedPrefillQSA] Slow compatibility-layer Post-Attention codebook dispatch on ROCm:"
+                     << device << " (wo=" << int(bound.wo.quantised.codebook_id)
+                     << "). Add a specialized prefill QSA Post shard for production models.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebook", std::to_string(int(bound.wo.quantised.codebook_id)));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_prefill_qsa_compat_codebook_dispatches", 1.0, "prepare_post",
+            "ROCm:" + std::to_string(device), std::move(tags));
+        if (!rocmNativeEmbeddingIQTableView(device, &bound.iq_tables))
+            return hipErrorInvalidValue;
+    }
 
     const bool short_chunk = (bound.row_capacity <= 128);
-    const void *fn = q8_fast
-        ? detail::getQSAPostKernelFnQ8(short_chunk)
-        : (q6_fast ? detail::getQSAPostKernelFnQ6(short_chunk) : detail::getQSAPostKernelFnGen(short_chunk));
+    const void *fn = nullptr;
+    switch (post_mode)
+    {
+    case PrefillQSAPostCodebookMode::Q8Only: fn = detail::getQSAPostKernelFnQ8(short_chunk); break;
+    case PrefillQSAPostCodebookMode::Q6Fast: fn = detail::getQSAPostKernelFnQ6(short_chunk); break;
+    case PrefillQSAPostCodebookMode::Q5Fast: fn = detail::getQSAPostKernelFnQ5(short_chunk); break;
+    case PrefillQSAPostCodebookMode::Q4Fast: fn = detail::getQSAPostKernelFnQ4(short_chunk); break;
+    case PrefillQSAPostCodebookMode::GeneralCompat:
+    default:                                 fn = detail::getQSAPostKernelFnGen(short_chunk); break;
+    }
+    if (!fn)
+        return hipErrorInvalidValue;
 
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);

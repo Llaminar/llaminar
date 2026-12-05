@@ -822,10 +822,16 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6Out.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
@@ -833,6 +839,14 @@ if(HAVE_ROCM)
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQa.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQb.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQd.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip

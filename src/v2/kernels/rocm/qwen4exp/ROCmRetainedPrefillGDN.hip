@@ -4,15 +4,25 @@
  *        Pre-Attention Full GDN Prefill megakernel.
  *
  * Kernel specializations are compiled in isolated parallel shards:
- *   - ROCmRetainedPrefillGDNShardQ8.hip  : 3-CTA/CU Q8_0 fast path (0B spills)
- *   - ROCmRetainedPrefillGDNShardQ6.hip  : 3-CTA/CU Q6_K + Q8_0 fast path (0B spills)
- *   - ROCmRetainedPrefillGDNShardGen.hip : All-19-codebook universal path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ8.hip    : 3-CTA/CU Q8_0 fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ6.hip    : 3-CTA/CU Q6_K + Q8_0 fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ6Out.hip : 3-CTA/CU Q6_K/Q8_0 + Q6_K out fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ5.hip    : 3-CTA/CU Q5_K + Q8_0/Q5_K out fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ65.hip   : 3-CTA/CU Q6_K + Q5_K out fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardQ4.hip    : 3-CTA/CU Q4_K + Q8_0/Q4_K out fast path (0B spills)
+ *   - ROCmRetainedPrefillGDNShardGen.hip   : Guarded all-19-codebook compat path (0B spills)
  */
 #define LLAMINAR_PREFILL_GDN_ENABLE_Q6K 0
+#define LLAMINAR_PREFILL_GDN_ENABLE_Q45K 0
 #define LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL 0
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNLayout.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <atomic>
+#include <string>
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
 
@@ -20,16 +30,6 @@ namespace llaminar2::rocm::retained_prefill_gdn
 {
 namespace
 {
-    bool isQ8Fast(const PrefillProjectionOperand &op) noexcept
-    {
-        return op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 19;
-    }
-
-    bool isQ6Fast(const PrefillProjectionOperand &op) noexcept
-    {
-        return op.encoding == WeightEncoding::NativeQuantised && op.quantised.codebook_id == 8;
-    }
-
     bool isSupportedQuantised(const PrefillProjectionOperand &op) noexcept
     {
         if (op.encoding != WeightEncoding::NativeQuantised || !op.quantised.payload || !op.quantised.scales)
@@ -39,6 +39,24 @@ namespace
                cb == kNativeQuantisedIQ4XSSourceScaleCodebook ||
                cb == kNativeQuantisedMXFP4Codebook ||
                cb == kNativeQuantisedQ2_0Codebook;
+    }
+
+    const void *resolveGDNKernelFn(PrefillGDNCodebookMode mode, bool short_chunk) noexcept
+    {
+        switch (mode)
+        {
+        case PrefillGDNCodebookMode::Q8Only: return detail::getGDNKernelFnQ8(short_chunk);
+        case PrefillGDNCodebookMode::Q6_Q8:  return detail::getGDNKernelFnQ6(short_chunk);
+        case PrefillGDNCodebookMode::Q6_Q6:
+        case PrefillGDNCodebookMode::Q8_Q6:  return detail::getGDNKernelFnQ6Out(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q5_Q8:
+        case PrefillGDNCodebookMode::Q5_Q5:  return detail::getGDNKernelFnQ5(mode, short_chunk);
+        case PrefillGDNCodebookMode::Q6_Q5:  return detail::getGDNKernelFnQ65(short_chunk);
+        case PrefillGDNCodebookMode::Q4_Q8:
+        case PrefillGDNCodebookMode::Q4_Q4:  return detail::getGDNKernelFnQ4(mode, short_chunk);
+        case PrefillGDNCodebookMode::GeneralCompat:
+        default:                             return detail::getGDNKernelFnGen(short_chunk);
+        }
     }
 } // namespace
 
@@ -103,18 +121,44 @@ hipError_t prepareROCmRetainedPrefillGDN(
          invocation.injection.encoding == WeightEncoding::FP32) &&
         invocation.w_a.encoding != WeightEncoding::NativeQuantised &&
         invocation.w_b.encoding != WeightEncoding::NativeQuantised;
-    const bool q8_only = common_fast_ok &&
-        isQ8Fast(invocation.hc_down) && isQ8Fast(invocation.hc_up) &&
-        isQ8Fast(invocation.w_qkv) && isQ8Fast(invocation.w_z) && isQ8Fast(invocation.ssm_out);
-    const bool q6_fast = !q8_only && common_fast_ok &&
-        isQ8Fast(invocation.hc_down) && isQ8Fast(invocation.hc_up) &&
-        isQ6Fast(invocation.w_qkv) && isQ6Fast(invocation.w_z) && isQ8Fast(invocation.ssm_out);
-    const bool is_general = (!q8_only && !q6_fast);
+    const PrefillGDNCodebookMode cb_mode = selectPrefillGDNCodebookMode(
+        invocation.hc_down.quantised.codebook_id,
+        invocation.hc_up.quantised.codebook_id,
+        invocation.w_qkv.quantised.codebook_id,
+        invocation.w_z.quantised.codebook_id,
+        invocation.ssm_out.quantised.codebook_id,
+        common_fast_ok);
+    const bool is_general = isPrefillGDNCompatCodebookMode(cb_mode);
+    if (is_general)
+    {
+        static std::atomic<bool> warned_compat{false};
+        if (!warned_compat.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[ROCmRetainedPrefillGDN] Slow compatibility-layer codebook dispatch on ROCm:"
+                     << device << " (codebooks hc_down/hc_up/qkv/z/ssm_out="
+                     << int(invocation.hc_down.quantised.codebook_id) << "/"
+                     << int(invocation.hc_up.quantised.codebook_id) << "/"
+                     << int(invocation.w_qkv.quantised.codebook_id) << "/"
+                     << int(invocation.w_z.quantised.codebook_id) << "/"
+                     << int(invocation.ssm_out.quantised.codebook_id)
+                     << "). Add a specialized prefill GDN shard for production models.");
+        }
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks",
+            std::to_string(int(invocation.hc_down.quantised.codebook_id)) + "/" +
+            std::to_string(int(invocation.hc_up.quantised.codebook_id)) + "/" +
+            std::to_string(int(invocation.w_qkv.quantised.codebook_id)) + "/" +
+            std::to_string(int(invocation.w_z.quantised.codebook_id)) + "/" +
+            std::to_string(int(invocation.ssm_out.quantised.codebook_id)));
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_prefill_gdn_compat_codebook_dispatches", 1.0, "prepare",
+            "ROCm:" + std::to_string(device), std::move(tags));
+    }
 
     const bool short_chunk = (invocation.row_capacity <= 128);
-    const void *fn = q8_only
-        ? detail::getGDNKernelFnQ8(short_chunk)
-        : (q6_fast ? detail::getGDNKernelFnQ6(short_chunk) : detail::getGDNKernelFnGen(short_chunk));
+    const void *fn = resolveGDNKernelFn(cb_mode, short_chunk);
+    if (!fn)
+        return hipErrorInvalidValue;
 
     int prev_device = -1;
     (void)hipGetDevice(&prev_device);

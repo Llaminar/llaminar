@@ -46,6 +46,80 @@ namespace llaminar2::rocm::retained_prefill_qsa
         FP32 = 4,
     };
 
+    /**
+     * @brief Compile-time codebook specialization for ROCm persistent prefill QSA Pre-Attention.
+     *
+     * Covers every quantized Unsloth QFN QSA Pre codebook (Q8_0, Q6_K) plus Q5_K/Q4_K
+     * with dedicated 3-CTA/CU zero-spill specializations; `GeneralCompat` is an explicit
+     * slow compatibility layer only.
+     */
+    enum class PrefillQSAPreCodebookMode : std::uint8_t
+    {
+        Q8Only = 0,
+        Q6Fast,
+        Q5Fast,
+        Q4Fast,
+        GeneralCompat,
+    };
+
+    /** @brief Classify (hc_down, hc_up, wq, wk, wv) codebooks into a specialized or compat prefill QSA Pre mode. */
+    [[nodiscard]] constexpr PrefillQSAPreCodebookMode selectPrefillQSAPreCodebookMode(
+        std::uint8_t hc_down_cb,
+        std::uint8_t hc_up_cb,
+        std::uint8_t wq_cb,
+        std::uint8_t wk_cb,
+        std::uint8_t wv_cb,
+        bool key_fast_ok = true,
+        bool query_fast_ok = true,
+        bool inj_fast_ok = true) noexcept
+    {
+        if (!inj_fast_ok || !key_fast_ok || !query_fast_ok ||
+            hc_down_cb != 19u || hc_up_cb != 19u || wq_cb != wk_cb || wq_cb != wv_cb)
+            return PrefillQSAPreCodebookMode::GeneralCompat;
+        if (wq_cb == 19u) return PrefillQSAPreCodebookMode::Q8Only;
+        if (wq_cb == 8u)  return PrefillQSAPreCodebookMode::Q6Fast;
+        if (wq_cb == 7u)  return PrefillQSAPreCodebookMode::Q5Fast;
+        if (wq_cb == 5u)  return PrefillQSAPreCodebookMode::Q4Fast;
+        return PrefillQSAPreCodebookMode::GeneralCompat;
+    }
+
+    /** @brief Return whether @p mode uses the explicit slow all-19 compatibility layer. */
+    [[nodiscard]] constexpr bool isPrefillQSAPreCompatCodebookMode(PrefillQSAPreCodebookMode mode) noexcept
+    {
+        return mode == PrefillQSAPreCodebookMode::GeneralCompat;
+    }
+
+    /**
+     * @brief Compile-time codebook specialization for ROCm persistent prefill QSA Post-Attention (Wo).
+     *
+     * Covers every quantized Unsloth QFN Wo codebook (Q8_0, Q6_K, Q5_K in UD-IQ1_S) plus Q4_K.
+     */
+    enum class PrefillQSAPostCodebookMode : std::uint8_t
+    {
+        Q8Only = 0,
+        Q6Fast,
+        Q5Fast,
+        Q4Fast,
+        GeneralCompat,
+    };
+
+    /** @brief Classify Wo codebook into a specialized or compat prefill QSA Post mode. */
+    [[nodiscard]] constexpr PrefillQSAPostCodebookMode selectPrefillQSAPostCodebookMode(
+        std::uint8_t wo_cb) noexcept
+    {
+        if (wo_cb == 19u) return PrefillQSAPostCodebookMode::Q8Only;
+        if (wo_cb == 8u)  return PrefillQSAPostCodebookMode::Q6Fast;
+        if (wo_cb == 7u)  return PrefillQSAPostCodebookMode::Q5Fast;
+        if (wo_cb == 5u)  return PrefillQSAPostCodebookMode::Q4Fast;
+        return PrefillQSAPostCodebookMode::GeneralCompat;
+    }
+
+    /** @brief Return whether @p mode uses the explicit slow all-19 compatibility layer. */
+    [[nodiscard]] constexpr bool isPrefillQSAPostCompatCodebookMode(PrefillQSAPostCodebookMode mode) noexcept
+    {
+        return mode == PrefillQSAPostCodebookMode::GeneralCompat;
+    }
+
     /** @brief Immutable weight matrix operand (all 18 NativeQuantised codebooks or FP16/BF16/FP32). */
     struct MatrixOperand
     {

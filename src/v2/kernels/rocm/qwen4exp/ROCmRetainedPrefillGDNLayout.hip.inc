@@ -25,6 +25,10 @@
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastQ6K.cuh"
 #endif
 
+#if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q45K) && LLAMINAR_PREFILL_GDN_ENABLE_Q45K
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastDense.cuh"
+#endif
+
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
@@ -44,10 +48,21 @@ namespace detail
         Q8Only = 0,
         Q6Fast = 1,
         General = 2,
+        Q6_Q6 = 3,
+        Q8_Q6 = 4,
+        Q5_Q8 = 5,
+        Q5_Q5 = 6,
+        Q6_Q5 = 7,
+        Q4_Q8 = 8,
+        Q4_Q4 = 9,
     };
 
     const void *getGDNKernelFnQ8(bool short_chunk) noexcept;
     const void *getGDNKernelFnQ6(bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ5(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ65(bool short_chunk) noexcept;
+    const void *getGDNKernelFnQ4(PrefillGDNCodebookMode mode, bool short_chunk) noexcept;
     const void *getGDNKernelFnGen(bool short_chunk) noexcept;
 } // namespace detail
 
@@ -376,6 +391,12 @@ namespace
                   "PrefillGDNShared must overlay Q6KGemm64x64Shared");
     static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
                   "PrefillGDNShared must overlay Q6KGemm32x32K4Shared");
+#endif
+#if defined(LLAMINAR_PREFILL_GDN_ENABLE_Q45K) && LLAMINAR_PREFILL_GDN_ENABLE_Q45K
+    static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_dense::DenseGemm64x64Shared),
+                  "PrefillGDNShared must overlay DenseGemm64x64Shared");
+    static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_fast_dense::DenseGemm32x64K2Shared),
+                  "PrefillGDNShared must overlay DenseGemm32x64K2Shared");
 #endif
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL
     static_assert(sizeof(PrefillGDNShared) >= sizeof(prefill_universal::UniversalGemmShared),

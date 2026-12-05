@@ -372,11 +372,17 @@
         auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.row_capacity) * 16u;
         auto *shared_gate_sc = reinterpret_cast<float *>(sp(kOffSharedGateSc));
         auto *gdot_partials = shared_gate_sc + static_cast<std::size_t>(inv.row_capacity);
-        const bool use_fused_p3 = (!GeneralCodebooks || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
+        constexpr bool kAllowIQ4NLHC =
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+            (!GeneralCodebooks && GateUpCB == 4 && DownCB == 4);
+#else
+            false;
+#endif
+        const bool use_fused_p3 = ((!GeneralCodebooks && !kAllowIQ4NLHC) || inv.hc_up.quantised.codebook_id == 19) && ((inv.hidden & 63) == 0);
         const bool need_norm_fp32 = !use_fused_p3 ||
             (GeneralCodebooks && inv.hc_injection.encoding != WeightEncoding::Absent &&
              inv.hc_injection.encoding != WeightEncoding::FP32 && inv.hc_injection_out != nullptr);
-        phase1HCWriteNormQ8Inj<ShortChunk, !GeneralCodebooks>(
+        phase1HCWriteNormQ8Inj<ShortChunk, (!GeneralCodebooks && !kAllowIQ4NLHC)>(
             inv, smem, live_rows,
             reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
             reinterpret_cast<float *>(sp(kOffNormScales)),
@@ -557,6 +563,58 @@
                     }
                     else
 #endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K
+                    if (w_cb == 7u || w_cb == 5u)
+                    {
+                        const int n_tiles = __builtin_amdgcn_readfirstlane((inv.shared_intermediate + 63) >> 6);
+                        const int proj_tiles = __builtin_amdgcn_readfirstlane(m_tiles * n_tiles * sh_sk);
+                        const int tb = tile_cursor;
+                        const int te = tb + proj_tiles;
+                        tile_cursor = te;
+                        if (w_cb == 7u)
+                        {
+                            if constexpr (ShortChunk)
+                                prefill_fast_dense::phaseFastDenseGemm32x64K2<7, false>(
+                                    &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                            else
+                                prefill_fast_dense::phaseFastDenseGemm64x64<7, false>(
+                                    &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                        }
+                        else
+                        {
+                            if constexpr (ShortChunk)
+                                prefill_fast_dense::phaseFastDenseGemm32x64K2<5, false>(
+                                    &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                            else
+                                prefill_fast_dense::phaseFastDenseGemm64x64<5, false>(
+                                    &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                    live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                        }
+                    }
+                    else
+#endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+                    if (kAllowIQ4NLHC && w_cb == 4u)
+                    {
+                        const int n_tiles = __builtin_amdgcn_readfirstlane((inv.shared_intermediate + 63) >> 6);
+                        const int proj_tiles = __builtin_amdgcn_readfirstlane(m_tiles * n_tiles * sh_sk);
+                        const int tb = tile_cursor;
+                        const int te = tb + proj_tiles;
+                        tile_cursor = te;
+                        if constexpr (ShortChunk)
+                            prefill_fast_dense::phaseFastDenseGemm32x64K2<4, false>(
+                                &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                        else
+                            prefill_fast_dense::phaseFastDenseGemm64x64<4, false>(
+                                &smem, mixed_q8, mixed_scales, w, out_p, nullptr,
+                                live_rows, inv.shared_intermediate, inv.hidden, sh_sk, tb, te, inv.row_capacity);
+                    }
+                    else
+#endif
                     {
                         const int n_tiles = __builtin_amdgcn_readfirstlane(q8NTiles<ShortChunk>(inv.shared_intermediate));
                         const int proj_tiles = __builtin_amdgcn_readfirstlane(m_tiles * n_tiles * sh_sk);
@@ -642,15 +700,90 @@
         {
             if constexpr (!GeneralCodebooks)
             {
-                const int sh_dn_tiles = __builtin_amdgcn_readfirstlane(
-                    q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden));
-                phaseQ8GemmDispatch<ShortChunk>(
-                    smem,
-                    reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8)),
-                    reinterpret_cast<const float *>(sp(kOffSharedActScales)),
-                    inv.shared_down.quantised,
-                    inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate,
-                    1, 1, 1 + sh_dn_tiles, inv.row_capacity);
+                auto *sh_act_q8 = reinterpret_cast<const int8_t *>(sp(kOffSharedActQ8));
+                auto *sh_act_sc = reinterpret_cast<const float *>(sp(kOffSharedActScales));
+#if (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_SHARED_DN_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_SHARED_DN_Q6K) || \
+    (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) || \
+    (defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC)
+                std::uint32_t sd_word = 0u;
+                std::memcpy(&sd_word, &inv.shared_down.quantised.codebook_id, sizeof(sd_word));
+                const std::uint32_t sd_cb = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(sd_word))) & 0xFFu;
+                const int sd_m_tiles = __builtin_amdgcn_readfirstlane(q8MTiles<ShortChunk>(live_rows));
+                const int sd_n64_tiles = __builtin_amdgcn_readfirstlane((inv.hidden + 63) >> 6);
+                const int sd_64_tiles = __builtin_amdgcn_readfirstlane(sd_m_tiles * sd_n64_tiles);
+#endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_SHARED_DN_Q6K) && LLAMINAR_PREFILL_HCFFN_ENABLE_SHARED_DN_Q6K
+                if (sd_cb == 8u)
+                {
+                    if constexpr (ShortChunk)
+                        prefill_fast_q6k::phaseQ6KGemm32x64K2<false>(
+                            &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                            inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                            1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                    else
+                        prefill_fast_q6k::phaseQ6KGemm64x64<false>(
+                            &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                            inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                            1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                }
+                else
+#endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K) && LLAMINAR_PREFILL_HCFFN_ENABLE_Q45K
+                if (sd_cb == 7u || sd_cb == 5u)
+                {
+                    if (sd_cb == 7u)
+                    {
+                        if constexpr (ShortChunk)
+                            prefill_fast_dense::phaseFastDenseGemm32x64K2<7, false>(
+                                &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                                inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                                1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                        else
+                            prefill_fast_dense::phaseFastDenseGemm64x64<7, false>(
+                                &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                                inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                                1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                    }
+                    else
+                    {
+                        if constexpr (ShortChunk)
+                            prefill_fast_dense::phaseFastDenseGemm32x64K2<5, false>(
+                                &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                                inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                                1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                        else
+                            prefill_fast_dense::phaseFastDenseGemm64x64<5, false>(
+                                &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                                inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                                1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                    }
+                }
+                else
+#endif
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+                if (kAllowIQ4NLHC && sd_cb == 4u)
+                {
+                    if constexpr (ShortChunk)
+                        prefill_fast_dense::phaseFastDenseGemm32x64K2<4, false>(
+                            &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                            inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                            1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                    else
+                        prefill_fast_dense::phaseFastDenseGemm64x64<4, false>(
+                            &smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                            inv.shared_output, nullptr, live_rows, inv.hidden, inv.shared_intermediate,
+                            1, 1, 1 + sd_64_tiles, inv.row_capacity);
+                }
+                else
+#endif
+                {
+                    const int sh_dn_tiles = __builtin_amdgcn_readfirstlane(
+                        q8MTiles<ShortChunk>(live_rows) * q8NTiles<ShortChunk>(inv.hidden));
+                    phaseQ8GemmDispatch<ShortChunk>(
+                        smem, sh_act_q8, sh_act_sc, inv.shared_down.quantised,
+                        inv.shared_output, live_rows, inv.hidden, inv.shared_intermediate,
+                        1, 1, 1 + sh_dn_tiles, inv.row_capacity);
+                }
             }
             else
             {
@@ -683,6 +816,13 @@
             PrefillDecoder decoder(inv.iq_tables);
             p6_fused_act = phase6bRoutedGateUpGen<ShortChunk>(
                 inv, smem, decoder, bank_experts, ctrl[2]);
+#elif defined(LLAMINAR_PREFILL_HCFFN_ENABLE_EXTRA_MOE) && LLAMINAR_PREFILL_HCFFN_ENABLE_EXTRA_MOE
+            if constexpr (GateUpCB == -1)
+                p6_fused_act = phase6bRoutedGateUpMixed13_15<ShortChunk>(inv, smem, bank_experts, ctrl[2]);
+            else if constexpr (GateUpCB == 10 || GateUpCB == 17)
+                p6_fused_act = phase6bRoutedGateUpSpecial<ShortChunk, GateUpCB>(inv, smem, bank_experts, ctrl[2]);
+            else
+                p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB>(inv, smem, bank_experts, ctrl[2]);
 #else
             p6_fused_act = phase6bRoutedGateUpFast<ShortChunk, GateUpCB>(
                 inv, smem, bank_experts, ctrl[2]);
@@ -718,6 +858,11 @@
             PrefillDecoder decoder(inv.iq_tables);
             phase8RoutedDownGen<ShortChunk>(
                 inv, smem, decoder, bank_experts, ctrl[2], ctrl[4]);
+#elif defined(LLAMINAR_PREFILL_HCFFN_ENABLE_EXTRA_MOE) && LLAMINAR_PREFILL_HCFFN_ENABLE_EXTRA_MOE
+            if constexpr (DownCB == 10 || DownCB == 17)
+                phase8RoutedDownSpecial<ShortChunk, DownCB>(inv, smem, bank_experts, ctrl[2], ctrl[4]);
+            else
+                phase8RoutedDownFast<ShortChunk, DownCB>(inv, smem, bank_experts, ctrl[2], ctrl[4]);
 #else
             phase8RoutedDownFast<ShortChunk, DownCB>(
                 inv, smem, bank_experts, ctrl[2], ctrl[4]);

@@ -37,6 +37,56 @@ namespace llaminar2::rocm::retained_prefill_gdn
         FP32
     };
 
+    /**
+     * @brief Compile-time codebook specialization for ROCm persistent prefill GDN megakernels.
+     *
+     * Covers every quantized Unsloth QFN (w_qkv/w_z, ssm_out) codebook combination plus
+     * Q4_K dense pairs with dedicated 3-CTA/CU zero-spill specializations; `GeneralCompat`
+     * is an explicit slow compatibility layer only.
+     */
+    enum class PrefillGDNCodebookMode : std::uint8_t
+    {
+        Q8Only = 0,
+        Q6_Q8,
+        Q6_Q6,
+        Q8_Q6,
+        Q5_Q8,
+        Q5_Q5,
+        Q6_Q5,
+        Q4_Q8,
+        Q4_Q4,
+        GeneralCompat,
+    };
+
+    /** @brief Classify (hc_down, hc_up, w_qkv, w_z, ssm_out) codebooks into a specialized or compat prefill GDN mode. */
+    [[nodiscard]] constexpr PrefillGDNCodebookMode selectPrefillGDNCodebookMode(
+        std::uint8_t hc_down_cb,
+        std::uint8_t hc_up_cb,
+        std::uint8_t qkv_cb,
+        std::uint8_t z_cb,
+        std::uint8_t ssm_out_cb,
+        bool common_fast_ok = true) noexcept
+    {
+        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u || qkv_cb != z_cb)
+            return PrefillGDNCodebookMode::GeneralCompat;
+        if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;
+        if (qkv_cb == 8u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q6_Q8;
+        if (qkv_cb == 8u  && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q6_Q6;
+        if (qkv_cb == 19u && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q8_Q6;
+        if (qkv_cb == 7u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5_Q8;
+        if (qkv_cb == 7u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5_Q5;
+        if (qkv_cb == 8u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q6_Q5;
+        if (qkv_cb == 5u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q4_Q8;
+        if (qkv_cb == 5u  && ssm_out_cb == 5u)  return PrefillGDNCodebookMode::Q4_Q4;
+        return PrefillGDNCodebookMode::GeneralCompat;
+    }
+
+    /** @brief Return whether @p mode uses the explicit slow all-19 compatibility layer. */
+    [[nodiscard]] constexpr bool isPrefillGDNCompatCodebookMode(PrefillGDNCodebookMode mode) noexcept
+    {
+        return mode == PrefillGDNCodebookMode::GeneralCompat;
+    }
+
     /** @brief Immutable prepared projection operand borrowed for one prefill megakernel phase. */
     struct PrefillProjectionOperand
     {

@@ -1,0 +1,25 @@
+/**
+ * @file ROCmRetainedPrefillGDNShardQ6Out.hip
+ * @brief Fast 3-CTA/CU Q6_K/Q8_0 + Q6_K ssm_out shard for ROCm persistent prefill GDN megakernel
+ *        (covers UD-IQ3_XXS 35L Q6_K/Q6_K + 1L Q8_0/Q6_K).
+ */
+#define LLAMINAR_PREFILL_GDN_ENABLE_Q6K 1
+#define LLAMINAR_PREFILL_GDN_ENABLE_Q45K 0
+#define LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL 0
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNCommon.hip.inc"
+
+namespace llaminar2::rocm::retained_prefill_gdn::detail
+{
+const void *getGDNKernelFnQ6Out(PrefillGDNCodebookMode mode, bool short_chunk) noexcept
+{
+    if (mode == PrefillGDNCodebookMode::Q6_Q6)
+        return short_chunk
+            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, true>)
+            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q6_Q6, false>);
+    if (mode == PrefillGDNCodebookMode::Q8_Q6)
+        return short_chunk
+            ? reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, true>)
+            : reinterpret_cast<const void *>(&rocmRetainedPrefillGDNKernel<GDNKernelMode::Q8_Q6, false>);
+    return nullptr;
+}
+} // namespace llaminar2::rocm::retained_prefill_gdn::detail

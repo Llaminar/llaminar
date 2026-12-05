@@ -23,6 +23,10 @@
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastQ6K.cuh"
 #endif
 
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillFastDense.cuh"
+#endif
+
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
@@ -40,13 +44,19 @@ namespace detail
         Q8Only = 0,
         Q6Fast = 1,
         General = 2,
+        Q5Fast = 3,
+        Q4Fast = 4,
     };
 
     const void *getQSAPreKernelFnQ8(bool short_chunk) noexcept;
     const void *getQSAPreKernelFnQ6(bool short_chunk) noexcept;
+    const void *getQSAPreKernelFnQ5(bool short_chunk) noexcept;
+    const void *getQSAPreKernelFnQ4(bool short_chunk) noexcept;
     const void *getQSAPreKernelFnGen(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ8(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnQ6(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnQ5(bool short_chunk) noexcept;
+    const void *getQSAPostKernelFnQ4(bool short_chunk) noexcept;
     const void *getQSAPostKernelFnGen(bool short_chunk) noexcept;
 } // namespace detail
 
@@ -318,6 +328,12 @@ namespace
                   "PrefillQSAShared must overlay Q6KGemm64x64Shared");
     static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_fast_q6k::Q6KGemm32x64K2Shared),
                   "PrefillQSAShared must overlay Q6KGemm32x64K2Shared");
+#endif
+#if defined(LLAMINAR_PREFILL_QSA_ENABLE_Q45K) && LLAMINAR_PREFILL_QSA_ENABLE_Q45K
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_fast_dense::DenseGemm64x64Shared),
+                  "PrefillQSAShared must overlay DenseGemm64x64Shared");
+    static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_fast_dense::DenseGemm32x64K2Shared),
+                  "PrefillQSAShared must overlay DenseGemm32x64K2Shared");
 #endif
 #if defined(LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_QSA_ENABLE_UNIVERSAL
     static_assert(sizeof(PrefillQSAShared) >= sizeof(prefill_universal::UniversalGemmShared),
