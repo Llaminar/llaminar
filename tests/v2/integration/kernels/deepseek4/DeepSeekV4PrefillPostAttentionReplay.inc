@@ -388,7 +388,10 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         for (const auto [active, seed, writer] : {RecordedRowPrefix{19, 541u, history::makeHistogramWriterState(0, true)},
                 {7, 547u, history::makeHistogramWriterState(0, false)}, {0, 0u, history::makeHistogramWriterState(1, true)},
                 {1, 551u, history::makeHistogramWriterState(1, true)}, {2, 557u, history::makeHistogramWriterState(1, true)},
-                {4, 563u, history::makeHistogramWriterState(0, true)}, {19, 541u, history::makeHistogramWriterState(0, true)}})
+                {4, 563u, history::makeHistogramWriterState(0, true)},
+                // topK=2: exactly one route warp, then a two-lane second warp.
+                {16, 569u, history::makeHistogramWriterState(0, true)}, {17, 571u, history::makeHistogramWriterState(0, true)},
+                {19, 541u, history::makeHistogramWriterState(0, true)}})
         {
             SCOPED_TRACE(active);
             upload(demandWriter, std::vector{writer});

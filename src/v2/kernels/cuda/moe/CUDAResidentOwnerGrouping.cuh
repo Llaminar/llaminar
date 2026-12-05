@@ -43,6 +43,17 @@ namespace llaminar2
             MoEGroupedPlanDemand demand; ///< Original ordinary-prefill counter publication or None.
         };
 
+        namespace detail
+        {
+            /**
+             * @brief Lane-only body of resetResidentOwnerCounts; may return a diverged warp.
+             * @param a Original runtime and grouping planes.
+             * @param rows Exact active prefix.
+             * @warning Only the force-inlined parent wrapper may call this relocatable ABI.
+             */
+            __device__ void resetResidentOwnerCountsLanes(const ResidentOwnerGrouping &a, unsigned rows);
+        }
+
         /**
          * @brief Stage the original live route binding and clear its expert counts.
          * @param a Original router/runtime/descriptor owners and admitted dimensions.
@@ -50,7 +61,25 @@ namespace llaminar2
          * @pre All lanes of uniform 256-thread CTAs in one cooperative parent participate.
          * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
-        __device__ void resetResidentOwnerCounts(const ResidentOwnerGrouping &a, unsigned rows);
+        __device__ __forceinline__ void resetResidentOwnerCounts(const ResidentOwnerGrouping &a, unsigned rows)
+        {
+            detail::resetResidentOwnerCountsLanes(a, rows);
+            // Reconverge in the parent before its first aligned grid barrier.
+            // Keep the warp join outside the relocatable frame: SM8x spills
+            // when the externally linked function owns both the work and join.
+            __syncwarp();
+        }
+
+        namespace detail
+        {
+            /**
+             * @brief Lane-only body of countResidentOwnerRoutes; may return a diverged warp.
+             * @param a Original runtime and grouping planes.
+             * @param rows Exact active prefix.
+             * @warning Only the force-inlined parent wrapper may call this relocatable ABI.
+             */
+            __device__ void countResidentOwnerRoutesLanes(const ResidentOwnerGrouping &a, unsigned rows);
+        }
 
         /**
          * @brief Publish each live route and count its local expert demand.
@@ -59,7 +88,14 @@ namespace llaminar2
          * @pre Counts have globally joined; runtime execution-bank ownership is unchanged.
          * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
-        __device__ void countResidentOwnerRoutes(const ResidentOwnerGrouping &a, unsigned rows);
+        __device__ __forceinline__ void countResidentOwnerRoutes(const ResidentOwnerGrouping &a, unsigned rows)
+        {
+            detail::countResidentOwnerRoutesLanes(a, rows);
+            // Lanes with no slots must wait here before the parent joins its counts.
+            // Keep the warp join outside the relocatable frame: SM8x spills
+            // when the externally linked function owns both the work and join.
+            __syncwarp();
+        }
 
         /**
          * @brief Publish original descriptors consumed by one positive-count expert.

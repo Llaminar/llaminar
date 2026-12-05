@@ -35,6 +35,16 @@ namespace llaminar2
             DeviceMoEWeightFormat expectedFormat = DeviceMoEWeightFormat::NativeQuantised; ///< Cold-proven original projection family.
         };
 
+        namespace detail
+        {
+            /**
+             * @brief Lane-only body of publishResidentDecodeRoutePlan; may return a diverged warp.
+             * @param routes Original selected slot and acquired placement binding.
+             * @warning Only the force-inlined parent wrapper may call this relocatable ABI.
+             */
+            __device__ void publishResidentDecodeRoutePlanLanes(const ResidentDecodeRoutes &routes);
+        }
+
         /**
          * @brief Publish the ordinary decode local ID/weight and assignment banks.
          * @param routes Original selected IDs, probabilities and request-pinned placement table.
@@ -43,7 +53,14 @@ namespace llaminar2
          * A CPU-owned slot is left inactive only in the explicitly declared colocated service role.
          * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
-        __device__ void publishResidentDecodeRoutePlan(const ResidentDecodeRoutes &routes);
+        __device__ __forceinline__ void publishResidentDecodeRoutePlan(const ResidentDecodeRoutes &routes)
+        {
+            detail::publishResidentDecodeRoutePlanLanes(routes);
+            // Only the publishing CTA enters this transaction; every lane joins here.
+            // Keep the warp join outside the relocatable frame: SM8x spills
+            // when the externally linked function owns both the work and join.
+            __syncwarp();
+        }
 
         /**
          * @brief Borrow the original runtime's joined local-only top-k ID plane.

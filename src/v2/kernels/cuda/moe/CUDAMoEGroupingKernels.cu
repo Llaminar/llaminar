@@ -3001,8 +3001,8 @@ namespace
     }
 }
 
-/** @brief Lane-local body; lanes beyond topK leave it independently. */
-__device__ __forceinline__ void publishResidentDecodeRoutePlanLanes(const ResidentDecodeRoutes &routes)
+/** @copydoc llaminar2::cuda::moe::detail::publishResidentDecodeRoutePlanLanes */
+__device__ void detail::publishResidentDecodeRoutePlanLanes(const ResidentDecodeRoutes &routes)
 {
     const auto slot = static_cast<int>(threadIdx.x);
     if (slot >= routes.topK) return;
@@ -3051,16 +3051,6 @@ __device__ __forceinline__ void publishResidentDecodeRoutePlanLanes(const Reside
         atomicAdd(reinterpret_cast<unsigned long long *>(selected + id), 1ull);
         if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + id), 1ull);
     }
-}
-
-/** @copydoc llaminar2::cuda::moe::publishResidentDecodeRoutePlan */
-__device__ void publishResidentDecodeRoutePlan(const ResidentDecodeRoutes &routes)
-{
-    publishResidentDecodeRoutePlanLanes(routes);
-    // A relocatable return does not reconverge a warp. Callers follow this
-    // with aligned CTA/grid barriers, which count a partially arrived warp as
-    // complete; reconverge every lane before returning.
-    __syncwarp();
 }
 
 /** @copydoc llaminar2::cuda::moe::residentDecodeLocalSlotIds */
@@ -3116,8 +3106,8 @@ __device__ const DeviceMoEFloatingMatrixDesc *residentDecodeLocalFloatingProject
     return nullptr;
 }
 
-/** @brief Lane-strided body; lanes leave its loop independently. */
-__device__ __forceinline__ void resetResidentOwnerCountsLanes(const ResidentOwnerGrouping &a, unsigned rows)
+/** @copydoc llaminar2::cuda::moe::detail::resetResidentOwnerCountsLanes */
+__device__ void detail::resetResidentOwnerCountsLanes(const ResidentOwnerGrouping &a, unsigned rows)
 {
     auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
     if (!runtime || !rows || !a.ids || !a.weights || !a.originalToGrouped || !a.gate || !a.up || !a.down ||
@@ -3137,8 +3127,8 @@ __device__ __forceinline__ void resetResidentOwnerCountsLanes(const ResidentOwne
         runtime->expert_counts[e] = 0;
 }
 
-/** @brief Lane-strided body; lanes owning live slots leave it after their peers. */
-__device__ __forceinline__ void countResidentOwnerRoutesLanes(const ResidentOwnerGrouping &a, unsigned rows)
+/** @copydoc llaminar2::cuda::moe::detail::countResidentOwnerRoutesLanes */
+__device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGrouping &a, unsigned rows)
 {
     auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
     const auto execution = runtime_execution_bank(runtime);
@@ -3190,23 +3180,6 @@ __device__ __forceinline__ void countResidentOwnerRoutesLanes(const ResidentOwne
             if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + e), 1ull);
         }
     }
-}
-
-/** @copydoc llaminar2::cuda::moe::resetResidentOwnerCounts */
-__device__ void resetResidentOwnerCounts(const ResidentOwnerGrouping &a, unsigned rows)
-{
-    resetResidentOwnerCountsLanes(a, rows);
-    __syncwarp(); // Return warp-converged before the caller's aligned grid barrier.
-}
-
-/** @copydoc llaminar2::cuda::moe::countResidentOwnerRoutes */
-__device__ void countResidentOwnerRoutes(const ResidentOwnerGrouping &a, unsigned rows)
-{
-    // Lanes owning live slots run atomics after their warp peers have left the
-    // strided loop. Without this join the next aligned barrier counts that
-    // warp early and skews every following CTA scan barrier.
-    countResidentOwnerRoutesLanes(a, rows);
-    __syncwarp();
 }
 
 /**
