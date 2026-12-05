@@ -1154,6 +1154,7 @@ namespace llaminar2
         virtual void publishGraphOwnedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -1209,6 +1210,7 @@ namespace llaminar2
         virtual void publishCompletedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -2065,6 +2067,11 @@ namespace llaminar2
                        CompletionEventProtection::DeviceValueAndHostSource;
         }
 
+        /** @brief Require an unsealed allocation before mutable publication or rebinding. */
+        void requireMutableRawStorage_() const;
+        /** @brief Original immutable raw GPU weight and the PMA lease for its actual allocation. */
+        struct AccountedRawGPUWeight;
+        std::shared_ptr<const AccountedRawGPUWeight> accounted_raw_gpu_weight_;
         std::optional<DeviceId> gpu_device_;      // Which GPU device (nullopt = not on GPU)
         void *device_completion_event_ = nullptr; // Exact event for completion_event_protection_.
         std::optional<DeviceId> event_device_;    // Device where device_completion_event_ was created.

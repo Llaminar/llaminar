@@ -2715,6 +2715,18 @@ namespace llaminar2
         /// Updates TensorCoherenceState appropriately.
         TransferResult upload(TensorBase *tensor, DeviceId target_device);
 
+        /**
+         * @brief Publish one original raw GPU weight with its persistent allocation claim.
+         * @param tensor Original host-backed owner, not a view or preallocated GPU root.
+         * @param original Borrow of the original rank worker and its admitted PMA.
+         * @param owner Persistent primary or additional model weight declaration.
+         * @param exactStream That worker's exact non-null setup stream, outside capture.
+         * @details The canonical tensor retains the exact lease until native free.
+         * This setup operation rejects migration, rewrites and foreign claims.
+         */
+        void admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
+            PhysicalMemoryOwner owner, void *exactStream);
+
         /// Download tensor data from device to host.
         /// Updates TensorCoherenceState appropriately.
         TransferResult download(TensorBase *tensor);

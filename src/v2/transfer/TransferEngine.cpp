@@ -4052,6 +4052,7 @@ namespace llaminar2
             tensor,
             "TransferEngine::requireDeviceOutput");
         std::lock_guard<std::mutex> lock(base->coherence_mutex_);
+        base->requireMutableRawStorage_();
         if (!base->gpu_data_ptr_ ||
             !base->gpu_device_.has_value() ||
             *base->gpu_device_ != target_device)
@@ -4375,6 +4376,59 @@ namespace llaminar2
         return uploadFull(tensor, target_device, nullptr);
     }
 
+    /** @brief Match one tensor's non-migrating native storage to its exact original PMA claim. */
+    struct TensorBase::AccountedRawGPUWeight
+    {
+        DeviceId device;
+        std::shared_ptr<PhysicalMemoryAuthority> memory;
+        PhysicalMemoryAllocationLease lease;
+    };
+
+    void TransferEngine::admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
+        PhysicalMemoryOwner owner, void *exactStream)
+    {
+        const auto device = original.device();
+        const auto &memory = original.memory();
+        const auto &worker = original.worker();
+        original.requireWorker(worker);
+        if (!device.is_gpu() || !memory || !exactStream || isGraphCaptureActive() ||
+            !worker->ownsCurrentThread() || worker->defaultStream() != exactStream ||
+            (owner != PhysicalMemoryOwner::AdditionalModelWeights && owner != PhysicalMemoryOwner::PrimaryModelWeights))
+            throw std::invalid_argument("Raw GPU weight preparation requires the original admitted worker on its exact setup stream");
+        std::lock_guard<std::mutex> lock(tensor.coherence_mutex_);
+        if (const auto &prior = tensor.accounted_raw_gpu_weight_)
+        {
+            if (prior->device != device || prior->memory != memory || prior->lease.owner() != owner ||
+                !tensor.gpu_data_ptr_ || !::llaminar2::isDeviceValid(tensor.coherence_state_) ||
+                !tensor.completionEventProtectsDeviceValue_())
+                throw std::invalid_argument("Raw GPU weight preparation changed the original owner or reused failed storage");
+            return;
+        }
+        if (tensor.transferStorageOwner() != &tensor || tensor.is_mapped_ || tensor.gpu_data_ptr_ ||
+            !tensor.secondary_device_buffers_.empty() || !tensor.home_device().is_valid() ||
+            (tensor.home_device().is_gpu() && tensor.home_device() != device) ||
+            tensor.memoryResidency() == MemoryResidency::HOST_RESIDENT || !tensor.byte_size() ||
+            !::llaminar2::isHostValid(tensor.coherence_state_) || !tensor.raw_host_data_ptr())
+            throw std::invalid_argument("Raw GPU weight requires the original host-backed tensor and no existing GPU allocation" +
+                tensorTransferState(tensor));
+        tensor.accounted_raw_gpu_weight_ = std::make_shared<const TensorBase::AccountedRawGPUWeight>(
+            TensorBase::AccountedRawGPUWeight{device, memory, memory->claimNewAllocation(device, owner, tensor.byte_size())});
+        try
+        {
+            const auto uploaded = uploadFull(&tensor, device, exactStream);
+            if (!uploaded.success || !tensor.gpu_data_ptr_ || tensor.gpu_device_ != device ||
+                !::llaminar2::isDeviceValid(tensor.coherence_state_) || !tensor.completionEventProtectsDeviceValue_())
+                throw std::runtime_error("Accounted raw GPU weight upload failed: " + uploaded.error);
+        }
+        catch (...)
+        {
+            // Enqueue failure can leave real backing to retire. Never create
+            // a window in which that allocation has lost its matching lease.
+            if (!tensor.gpu_data_ptr_) tensor.accounted_raw_gpu_weight_.reset();
+            throw;
+        }
+    }
+
     TransferResult TransferEngine::download(TensorBase *tensor)
     {
         if (!tensor)
@@ -4672,6 +4726,8 @@ namespace llaminar2
         // for coherence must not silently erase the view's copy offset.
         if (src->size_bytes() != srcBytes || dst->size_bytes() != dstBytes)
             return TransferResult::fail(TransferMethod::NOOP, "activation copy requires original whole-root operands");
+        if (dst->accounted_raw_gpu_weight_)
+            return TransferResult::fail(TransferMethod::NOOP, "Cannot copy activations into an immutable raw GPU weight");
         if (bytes > srcBytes || bytes > dstBytes)
             return TransferResult::fail(TransferMethod::NOOP,
                                         "activation copy exceeds tensor storage");
@@ -5170,6 +5226,11 @@ namespace llaminar2
                 TransferMethod::NOOP,
                 "tensor has no canonical transfer-storage owner");
         }
+
+        if (tensor->accounted_raw_gpu_weight_ &&
+            (tensor->accounted_raw_gpu_weight_->device != target_device ||
+             (tensor->gpu_data_ptr_ && !::llaminar2::isDeviceValid(tensor->coherence_state_))))
+            return TransferResult::fail(TransferMethod::NOOP, "Cannot migrate or rewrite an immutable raw GPU weight");
 
         // ===== HOST-RESIDENT FAST PATH =====
         // Tensors marked HOST_RESIDENT are consumed on host only (e.g., embedding
