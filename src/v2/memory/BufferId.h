@@ -278,6 +278,19 @@ namespace llaminar2
         DSPARK_CONTEXT_PROJECTED, ///< Main-projection output reused by all draft stages.
         DSPARK_CONTEXT_LATENT, ///< Per-layer KV latent before packed-ring publication.
         DSPARK_RING, ///< One participant's original packed committed draft ring.
+        DSPARK_TRUNK, ///< Fixed block's HC residual trunk.
+        DSPARK_POSITIONS, ///< Original fixed draft block coordinates.
+        DSPARK_HC_MIX, ///< Draft HC mixing logits.
+        DSPARK_HC_POST, ///< Per-row draft HC post weights.
+        DSPARK_HC_COMB, ///< Draft HC residual mixing matrix.
+        DSPARK_NORMALIZED, ///< One normalized model-width row per draft position.
+        DSPARK_QUERY_RANK, ///< Draft query low-rank projection.
+        DSPARK_QUERY, ///< One rotated query per draft row and head.
+        DSPARK_KV, ///< Temporary draft block keys and values.
+        DSPARK_ATTN, ///< Noncausal attention output before wo_a.
+        DSPARK_OUT_RANK, ///< Grouped draft output projection ranks.
+        DSPARK_OUT, ///< Draft output projection before HC publication.
+        DSPARK_CPU_DECODED_CONTEXT, ///< CPU live packed-ring decode scratch.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -651,6 +664,19 @@ namespace llaminar2
         case BufferId::DSPARK_CONTEXT_PROJECTED: return "DSPARK_CONTEXT_PROJECTED";
         case BufferId::DSPARK_CONTEXT_LATENT: return "DSPARK_CONTEXT_LATENT";
         case BufferId::DSPARK_RING: return "DSPARK_RING";
+        case BufferId::DSPARK_TRUNK: return "DSPARK_TRUNK";
+        case BufferId::DSPARK_POSITIONS: return "DSPARK_POSITIONS";
+        case BufferId::DSPARK_HC_MIX: return "DSPARK_HC_MIX";
+        case BufferId::DSPARK_HC_POST: return "DSPARK_HC_POST";
+        case BufferId::DSPARK_HC_COMB: return "DSPARK_HC_COMB";
+        case BufferId::DSPARK_NORMALIZED: return "DSPARK_NORMALIZED";
+        case BufferId::DSPARK_QUERY_RANK: return "DSPARK_QUERY_RANK";
+        case BufferId::DSPARK_QUERY: return "DSPARK_QUERY";
+        case BufferId::DSPARK_KV: return "DSPARK_KV";
+        case BufferId::DSPARK_ATTN: return "DSPARK_ATTN";
+        case BufferId::DSPARK_OUT_RANK: return "DSPARK_OUT_RANK";
+        case BufferId::DSPARK_OUT: return "DSPARK_OUT";
+        case BufferId::DSPARK_CPU_DECODED_CONTEXT: return "DSPARK_CPU_DECODED_CONTEXT";
         case BufferId::_COUNT:
             return "_COUNT";
         }

@@ -10,7 +10,7 @@
 
 #include "DeepSeekV4DSparkContextLayout.h"
 #include "DeepSeekV4DSparkWeightPlan.h"
-#include "execution/compute_stages/stages/GEMMStage.h"
+#include "DeepSeekV4DSparkCPUExactProjectionStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 #include "loaders/PreparedWeightStore.h"
@@ -30,32 +30,6 @@ void require(bool valid, const char *why)
 {
     if (!valid) throw std::invalid_argument(std::string("DeepSeek-V4 DSpark committed context graph: ") + why);
 }
-
-/**
- * @brief An existing native GEMM bound to the exact suffix, not its surrounding prompt.
- *
- * Ordinary workspace families may widen the primary graph to the admitted
- * prompt envelope. That geometry cannot enlarge these already packed operands:
- * their prefixes, native scratch and ring writes are bounded by the manifest's
- * surviving W rows. Keep query and execution on the same immutable shape.
- */
-class DSparkExactContextProjection final : public GEMMStage
-{
-public:
-    /** @brief Bind original prepared arithmetic at this exact packed invocation shape. */
-    DSparkExactContextProjection(Params params, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner)
-        : GEMMStage(params), owner_(std::move(owner)), m_(params.m), n_(params.n), k_(params.k) {}
-
-    /** @return Native scratch of the actual packed rows, independent of global family hints. */
-    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
-    {
-        return GEMMStage::getWorkspaceRequirements(m_, n_, k_);
-    }
-
-private:
-    std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_; ///< Pins all prepared weights used by this leaf.
-    int m_, n_, k_;
-};
 
 } // namespace
 
@@ -144,7 +118,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         require(w.tensor && w.tensor->shape() == source.dimensions && w.tensor->native_type() == ggufToTensorType(source.type) &&
                 w.prepared && w.prepared->device == device && w.prepared->binding_id == w.binding_id && store.gemmKernel(*w.prepared),
                 "exact native sidecar projection was not prepared");
-        return add(std::move(name), std::make_unique<DSparkExactContextProjection>(GEMMStage::Params{
+        return add(std::move(name), std::make_unique<DSparkCPUExactProjectionStage>(GEMMStage::Params{
             .device_id = device, .A = x.tensor, .B = w.tensor, .C = y.tensor, .m = liveRows,
             .n = static_cast<int>(source.dimensions[0]), .k = static_cast<int>(source.dimensions[1]),
             .a_buffer_id = x.buffer, .c_buffer_id = y.buffer, .prepared_ref = w.prepared, .prepared_store = &store}, owner), edge);

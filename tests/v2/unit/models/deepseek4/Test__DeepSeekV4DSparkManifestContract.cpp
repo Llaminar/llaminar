@@ -6,6 +6,8 @@
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
+#include "models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "backends/BackendManager.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
@@ -28,6 +30,7 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <span>
 #include <set>
 #include <stdexcept>
 
@@ -111,9 +114,9 @@ class PairFiles final
 {
 public:
     /** @brief Select the exact fixture law while keeping metadata-only tests sparse. */
-    enum class Content { Sparse, ContextProjection };
+    enum class Content { Sparse, ContextProjection, DraftAttention };
     /** @param foreign Make the sidecar tokenizer disagree with the target.
-     *  @param content Whether to serialize nonzero context projection operands. */
+     *  @param content Nonzero operand inventory, if the fixture executes math. */
     explicit PairFiles(bool foreign = false, Content content = Content::Sparse)
     {
         char scratch[] = "/tmp/llaminar-dspark-pair-XXXXXX";
@@ -192,14 +195,21 @@ private:
         const auto start = align(uint64_t(out.tellp()));
         out.seekp(start + extent - 1);
         out.put(0);
-        if (content == Content::ContextProjection)
+        if (content != Content::Sparse)
         {
             uint64_t relative = 0;
             for (const auto &t : model.tensors)
             {
                 relative = align(relative);
-                const bool gain = t.name == "enc.output_norm.weight" || t.name == "blk.0.attn_kv_a_norm.weight";
-                if (gain || t.name == "fc.weight" || t.name == "blk.0.attn_kv.weight")
+                const bool attention = content == Content::DraftAttention;
+                const bool gain = t.name == "enc.output_norm.weight" || t.name == "blk.0.attn_kv_a_norm.weight" ||
+                    (attention && (t.name == "blk.0.attn_norm.weight" || t.name == "blk.0.attn_q_a_norm.weight" ||
+                                   t.name == "blk.0.hc_attn_scale.weight"));
+                const bool projection = t.name == "fc.weight" || t.name == "blk.0.attn_kv.weight" ||
+                    (attention && (t.name == "blk.0.hc_attn_fn.weight" || t.name == "blk.0.attn_q_a.weight" ||
+                                   t.name == "blk.0.attn_q_b.weight" || t.name == "blk.0.attn_output_a.weight" ||
+                                   t.name == "blk.0.attn_output_b.weight"));
+                if (gain || projection)
                 {
                     std::vector<float> payload(t.size_bytes / sizeof(float), gain ? 1.f : 0.f);
                     if (!gain)
@@ -551,5 +561,147 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     }
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
+}
+
+namespace
+{
+/** @brief External test ingress already published the exact original block roots. */
+class DraftAttentionIngress final : public IComputeStage
+{
+public:
+    /** @param device Local CPU participant that owns the uploaded operands. */
+    explicit DraftAttentionIngress(DeviceId device) : IComputeStage(device) {}
+    /** @brief Join the fixture's input publication without copying or mutating it. */
+    bool execute(IDeviceContext *ctx) override { return ensureContext(ctx, "draft attention fixture ingress"); }
+    /** @return External block ingress category. */
+    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
+    /** @return Stable fixture graph name. */
+    std::string name() const override { return "draft_attention_fixture_ingress"; }
+    /** @return Original externally published operand dependencies. */
+    StageBufferContract bufferContract() const override
+    {
+        return StageBufferContract::build().addInput(BufferId::DSPARK_TRUNK, "FP32")
+            .addInput(BufferId::DSPARK_POSITIONS, "INT32");
+    }
+    /** @return Only the controlled CPU participant executes this fixture. */
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::CPU; }
+protected:
+    /** @return No runtime observations. */
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+};
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftAttentionUsesOriginalRingAndFixedBlock)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    const PairFiles pair(false, PairFiles::Content::DraftAttention);
+    ModelContextConfig config;
+    config.shared_predictor.emplace(pair.sidecar());
+    config.predictor_materialization = SharedPredictorMaterialization::Active;
+    config.payload_access_pattern = ModelPayloadAccessPattern::SparseSelection;
+    auto model = ModelContext::create(pair.target(), config);
+    ASSERT_TRUE(model);
+    const auto device = DeviceId::cpu();
+    const auto quote = DSparkPairedWeightRequirements::declare(model->concreteLoader(), device);
+    const auto &m = quote.manifest();
+    const auto layout = m.contextLayout();
+    const auto inventory = makeDSparkCPUDraftAttentionWorkspace(m, device);
+    const GraphArenaStorageEntry ringRoot{B::DSPARK_RING,
+        {.name = bufferIdName(B::DSPARK_RING), .role = BufferRole::INOUT,
+         .shape = {1, layout.ringBytes() / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}};
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
+    const PhysicalMemoryAllocatorIdentity allocator{resource.world_rank, device};
+    constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
+    constexpr auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
+    PhysicalMemoryPlanBuilder plan;
+    plan.add(resource, primary, 4096).add(resource, PhysicalMemoryOwner::WeightLoadStaging, 4096)
+        .add(resource, PhysicalMemoryOwner::ExecutionWorkspace, 8u << 20);
+    for (const auto &entry : inventory)
+        plan.add(resource, arenaOwner, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, arenaOwner).physicalBytes());
+    plan.add(resource, arenaOwner, CPUTensorStorageDeclaration::fromDescriptor(ringRoot.descriptor, arenaOwner).physicalBytes());
+    const auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(
+        quote.extendColdPlan(plan.build(), allocator, allocator).build()), 0);
+
+    const auto ordinary = model->concreteWeightManager();
+    ASSERT_NE(ordinary, nullptr);
+    ordinary->installPhysicalMemoryAuthority(memory);
+    const ModelContextId targetId{356};
+    WeightPlan target({.mode = WeightInferenceMode::SingleDevice, .model_id = targetId, .devices = {device}}, primary);
+    target.add(WeightRequirement{.canonical_name = "output_norm.weight", .source_name = "output_norm.weight",
+        .role = WeightRole::DeepSeekV4Operator, .target_device = device, .lookup_device = device,
+        .host_policy = WeightHostPolicy::RequiredForCPUExecution, .expected_prepared_kind = PreparedWeightKind::CPUResidentTensor});
+    ordinary->setPreparedWeightStore(std::make_shared<PreparedWeightStore>(targetId));
+    const auto targetWeights = ordinary->materialize(target);
+    ASSERT_TRUE(ordinary->prepareWeightsForDevice(targetWeights, device, false));
+    auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
+        DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory));
+
+    initCPUBackend(-1);
+    MPIContext mpi(0, 1);
+    TensorFactory factory(mpi);
+    BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
+    for (const auto &entry : inventory) ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
+    ASSERT_TRUE(arena.registerBuffer(ringRoot.id, ringRoot.descriptor));
+    ASSERT_TRUE(arena.allocate());
+    const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    const auto upload = [&](B id, std::span<const std::byte> bytes) {
+        ASSERT_EQ(bytes.size(), tensor(id).size_bytes());
+        std::memcpy(tensor(id).raw_mutable_data(), bytes.data(), bytes.size());
+        arena.markWritten(id, device, nullptr);
+    };
+    WorkspaceAllocator workspace(memory);
+    ComputeGraph graph;
+    graph.addNode("input", std::make_unique<DraftAttentionIngress>(device), device);
+    EXPECT_THROW((void)DSparkCPUDraftAttentionGraph::append(graph, "input", "draft", sidecar, m.stages(), arena),
+        std::invalid_argument);
+    graph.setTerminalNode(DSparkCPUDraftAttentionGraph::append(graph, "input", "draft", sidecar, 0, arena));
+    const std::weak_ptr lifetime(sidecar);
+    sidecar.reset();
+    ASSERT_FALSE(lifetime.expired());
+    const auto &g = m.block();
+    const auto format = m.kvFormat();
+    const int envelope = std::max(m.blockSize(), m.window());
+    ASSERT_TRUE(workspace.allocateForGraphFamily(graph, WorkspaceGraphParticipantRole::Prefill, {},
+        {.max_seq_len = envelope, .serial_family_max_rows = envelope,
+         .serial_family_max_compact_rows = envelope, .n_heads = g.heads, .head_dim = format.headDim,
+         .d_model = m.hidden(), .vocab_size = g.vocab,
+         .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    const auto context = IDeviceContext::create(device, 1);
+    ASSERT_NE(context, nullptr);
+
+    const auto rows = m.blockSize();
+    std::vector<std::int32_t> positions(rows);
+    std::vector<float> trunk(static_cast<std::size_t>(rows) * g.hcWidth, 1.f);
+    const auto readF = [&](B id) { return static_cast<const float *>(tensor(id).raw_data()); };
+    std::vector<float> expected(static_cast<std::size_t>(rows) * g.queryWidth);
+    const std::vector<float> sinks(g.heads, 0.f);
+    const std::vector<float> key(format.headDim, 0.125f);
+    std::vector<float> decoded(static_cast<std::size_t>(m.window()) * format.headDim);
+    std::vector<std::uint8_t> ring(layout.ringBytes());
+    for (const int frontier : {7, 1, 0, 7})
+    {
+        SCOPED_TRACE(frontier);
+        std::iota(positions.begin(), positions.end(), frontier);
+        std::ranges::fill(ring, 0xff);
+        for (int slot = 0; slot < std::min(frontier, m.window()); ++slot)
+            qat::packKVEntry(format, key.data(), ring.data() + slot * layout.entryBytes());
+        upload(B::DSPARK_TRUNK, std::as_bytes(std::span(trunk)));
+        upload(B::DSPARK_POSITIONS, std::as_bytes(std::span(positions)));
+        upload(B::DSPARK_RING, std::as_bytes(std::span(ring)));
+        ASSERT_TRUE(executor.execute(graph, context.get()));
+        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
+        EXPECT_NE(std::memcmp(tensor(B::DSPARK_TRUNK).raw_data(), trunk.data(), trunk.size() * sizeof(float)), 0);
+        // The separate recorded kernel replay owns numerical correctness. Here
+        // compare the graph's pointer/position handoff at the producer seam.
+        runCPUDeepSeekV4DSparkBlockAttention({.blockRows = rows, .heads = g.heads, .format = format, .window = m.window(),
+            .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)), .rope = m.rope(), .positions = positions.data(),
+            .query = readF(B::DSPARK_QUERY), .blockKV = readF(B::DSPARK_KV), .ring = ring.data(),
+            .sinks = sinks.data(), .output = expected.data()}, decoded);
+        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_ATTN).raw_data(), expected.data(), expected.size() * sizeof(float)), 0);
+    }
 }
 }

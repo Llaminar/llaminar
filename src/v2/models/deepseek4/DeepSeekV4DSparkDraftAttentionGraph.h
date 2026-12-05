@@ -1,0 +1,48 @@
+/**
+ * @file DeepSeekV4DSparkDraftAttentionGraph.h
+ * @brief Participant-local CPU draft attention over one committed sidecar ring segment.
+ *
+ * The original prepared sidecar and arena supply all operands. The graph
+ * consumes the whole fixed draft block without advancing committed state.
+ */
+#pragma once
+
+#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "memory/GraphArenaStorageLayout.h"
+
+#include <array>
+#include <memory>
+#include <string>
+
+namespace llaminar2 { class BufferArena; class ComputeGraph; }
+
+namespace llaminar2::deepseek4
+{
+/**
+ * @brief Declare one reusable CPU attention block's ingress and scratch roots.
+ * @param manifest Validated draft geometry and committed window.
+ * @param device Exact admitted CPU participant.
+ * @return Typed arena declarations; the existing committed ring is not allocated again.
+ */
+std::array<GraphArenaStorageEntry, 13> makeDSparkCPUDraftAttentionWorkspace(
+    const DeepSeekV4DSparkManifest &manifest, DeviceId device);
+
+/** @brief Lower one original CPU draft attention site onto its admitted roots. */
+class DSparkCPUDraftAttentionGraph final
+{
+public:
+    /**
+     * @brief Append all fixed-row HC, attention, and residual stages in producer order.
+     * @param graph Participant-local graph whose ingress wrote trunk and positions.
+     * @param predecessor Original ingress producer (or preceding block terminal).
+     * @param prefix Unique layer node-name prefix.
+     * @param owner Prepared sidecar retained by the attention stage.
+     * @param layer Manifest layer ordinal and packed-ring segment selector.
+     * @param arena Exact arena backing the declared buffer IDs.
+     * @return Name of the stage that publishes the next draft trunk.
+     */
+    static std::string append(ComputeGraph &graph, const std::string &predecessor,
+        const std::string &prefix, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+        std::size_t layer, const BufferArena &arena);
+};
+} // namespace llaminar2::deepseek4

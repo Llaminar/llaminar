@@ -2128,6 +2128,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkManifest.cpp
     models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
     models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
     models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
     models/deepseek4/DeepSeekV4ImagePreprocess.cpp
     models/deepseek4/DeepSeekV4VisionEncoder.cpp
