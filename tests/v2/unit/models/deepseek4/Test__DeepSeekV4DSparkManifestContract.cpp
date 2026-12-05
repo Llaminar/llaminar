@@ -5,11 +5,24 @@
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
+#include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
+#include "kernels/deepseek4/DeepSeekV4Math.h"
+#include "backends/BackendManager.h"
+#include "execution/local_execution/device/WorkspaceAllocator.h"
+#include "execution/local_execution/graph/DeviceGraphExecutor.h"
+#include "memory/BufferArena.h"
+#include "memory/CPUTensorStorageDeclaration.h"
+#include "tensors/TensorFactory.h"
+#include "tensors/Tensors.h"
+#include "utils/MPIContext.h"
 #include "models/deepseek4/DeepSeekV4DSparkWeightPlan.h"
 #include "planning/PlanningModelMetadata.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -97,8 +110,11 @@ GGUFModel draftDirectory(GGUFModel &target)
 class PairFiles final
 {
 public:
-    /** @param foreign Make the sidecar tokenizer disagree with the target. */
-    explicit PairFiles(bool foreign = false)
+    /** @brief Select the exact fixture law while keeping metadata-only tests sparse. */
+    enum class Content { Sparse, ContextProjection };
+    /** @param foreign Make the sidecar tokenizer disagree with the target.
+     *  @param content Whether to serialize nonzero context projection operands. */
+    explicit PairFiles(bool foreign = false, Content content = Content::Sparse)
     {
         char scratch[] = "/tmp/llaminar-dspark-pair-XXXXXX";
         const auto *created = ::mkdtemp(scratch);
@@ -109,8 +125,8 @@ public:
             auto main = deepSeekV4MetadataFixture();
             auto draft = draftDirectory(main);
             if (foreign) draft.metadata.at("tokenizer.ggml.tokens").string_array_value[0] = "foreign";
-            write(target(), main);
-            write(sidecar(), draft);
+            write(target(), main, Content::Sparse);
+            write(sidecar(), draft, content);
         }
         catch (...) { retire(); throw; }
     }
@@ -133,7 +149,7 @@ private:
     static void string(std::ostream &out, std::string_view value)
     { scalar(out, uint64_t(value.size())); out.write(value.data(), value.size()); }
     /** @brief Write the data layout the actual loader parses, reversing normalized 2D shapes exactly once. */
-    static void write(const std::string &path, const GGUFModel &model)
+    static void write(const std::string &path, const GGUFModel &model, Content content)
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out.write("GGUF", 4);
@@ -173,8 +189,31 @@ private:
             scalar(out, extent);
             extent += tensor.size_bytes;
         }
-        out.seekp(align(uint64_t(out.tellp())) + extent - 1);
+        const auto start = align(uint64_t(out.tellp()));
+        out.seekp(start + extent - 1);
         out.put(0);
+        if (content == Content::ContextProjection)
+        {
+            uint64_t relative = 0;
+            for (const auto &t : model.tensors)
+            {
+                relative = align(relative);
+                const bool gain = t.name == "enc.output_norm.weight" || t.name == "blk.0.attn_kv_a_norm.weight";
+                if (gain || t.name == "fc.weight" || t.name == "blk.0.attn_kv.weight")
+                {
+                    std::vector<float> payload(t.size_bytes / sizeof(float), gain ? 1.f : 0.f);
+                    if (!gain)
+                    {
+                        const auto inputs = t.dimensions[1];
+                        for (std::size_t n = 0; n < t.dimensions[0]; ++n)
+                            payload[n * inputs + (n % inputs)] = 1.f;
+                    }
+                    out.seekp(start + relative);
+                    out.write(reinterpret_cast<const char *>(payload.data()), t.size_bytes);
+                }
+                relative += t.size_bytes;
+            }
+        }
         if (!out) throw std::runtime_error("Failed to write DSpark pair fixture");
     }
     std::filesystem::path root_;
@@ -381,10 +420,10 @@ TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLoc
     }
 }
 
-TEST(DeepSeekV4DSparkWeightPlan, PreparesAndRetiresOnlyTheOriginalCPUSidecar)
+TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWritesOnlyLiveSlots)
 {
     using namespace deepseek4;
-    const PairFiles pair;
+    const PairFiles pair(false, PairFiles::Content::ContextProjection);
     ModelContextConfig config;
     config.shared_predictor.emplace(pair.sidecar());
     config.predictor_materialization = SharedPredictorMaterialization::Active;
@@ -400,8 +439,18 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparesAndRetiresOnlyTheOriginalCPUSidecar)
     constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
     constexpr auto retained = PhysicalMemoryOwner::AdditionalModelWeights;
     constexpr auto staging = PhysicalMemoryOwner::WeightLoadStaging;
-    const auto baseline = PhysicalMemoryPlanBuilder{}.add(resource, primary, 4096).add(resource, staging, 4096).build();
-    const auto joined = quote.extendColdPlan(baseline, allocator, allocator).build();
+    constexpr auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
+    auto roots = makeDSparkCommittedContextWorkspace(quote.manifest(), device);
+    const auto layout = quote.manifest().contextLayout();
+    const GraphArenaStorageEntry ringRoot{BufferId::DSPARK_RING,
+        {.name = bufferIdName(BufferId::DSPARK_RING), .role = BufferRole::INOUT,
+         .shape = {1, layout.ringBytes() / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}};
+    auto targetPlan = PhysicalMemoryPlanBuilder{}.add(resource, primary, 4096).add(resource, staging, 4096);
+    for (const auto &root : roots)
+        targetPlan.add(resource, arenaOwner, CPUTensorStorageDeclaration::fromDescriptor(root.descriptor, arenaOwner).physicalBytes());
+    targetPlan.add(resource, arenaOwner, CPUTensorStorageDeclaration::fromDescriptor(ringRoot.descriptor, arenaOwner).physicalBytes());
+    targetPlan.add(resource, PhysicalMemoryOwner::ExecutionWorkspace, 8u << 20);
+    const auto joined = quote.extendColdPlan(targetPlan.build(), allocator, allocator).build();
     const auto memory = std::make_shared<PhysicalMemoryAuthority>(
         std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(joined), 0);
     const auto ordinary = model->concreteWeightManager();
@@ -421,20 +470,84 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparesAndRetiresOnlyTheOriginalCPUSidecar)
     const auto targetRemaining = memory->remainingAdmittedNewAllocationBytes(device, primary);
     EXPECT_LT(targetRemaining, 4096u);
     {
-        const auto sidecar = DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory);
+        auto sidecar = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(
+            DeepSeekV4DSparkPreparedSidecar::materializeCPU(model, quote, device, memory));
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), 0u);
         EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, staging), joined.find(allocator)->bytes(staging));
-        const auto &fc = sidecar.global(DSparkGlobalWeight::MainProjection);
+        const auto &fc = sidecar->global(DSparkGlobalWeight::MainProjection);
         ASSERT_TRUE(fc.prepared);
         EXPECT_EQ(fc.identity.model_id, quote.weightPlan().strategy().model_id);
         EXPECT_NE(fc.identity.model_id, targetId);
-        auto &gemm = sidecar.globalGemm(DSparkGlobalWeight::MainProjection);
-        EXPECT_EQ(&sidecar.globalGemm(DSparkGlobalWeight::MainProjection), &gemm);
-        EXPECT_EQ(sidecar.stage(0, DSparkStageWeight::KV).identity.canonical_name, "blk.0.attn_kv.weight");
-        EXPECT_THROW(sidecar.stage(quote.manifest().stages(), DSparkStageWeight::KV), std::out_of_range);
-        EXPECT_THROW(sidecar.global(DSparkGlobalWeight::TargetEmbedding), std::invalid_argument);
-        EXPECT_THROW(sidecar.globalGemm(DSparkGlobalWeight::MainNorm), std::invalid_argument);
+        auto &gemm = sidecar->globalGemm(DSparkGlobalWeight::MainProjection);
+        EXPECT_EQ(&sidecar->globalGemm(DSparkGlobalWeight::MainProjection), &gemm);
+        EXPECT_EQ(sidecar->stage(0, DSparkStageWeight::KV).identity.canonical_name, "blk.0.attn_kv.weight");
+        EXPECT_THROW(sidecar->stage(quote.manifest().stages(), DSparkStageWeight::KV), std::out_of_range);
+        EXPECT_THROW(sidecar->global(DSparkGlobalWeight::TargetEmbedding), std::invalid_argument);
+        EXPECT_THROW(sidecar->globalGemm(DSparkGlobalWeight::MainNorm), std::invalid_argument);
+
+        initCPUBackend(-1);
+        MPIContext mpi(0, 1);
+        TensorFactory factory(mpi);
+        BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
+        for (const auto &root : roots) ASSERT_TRUE(arena.registerBuffer(root.id, root.descriptor));
+        ASSERT_TRUE(arena.registerBuffer(ringRoot.id, ringRoot.descriptor));
+        ASSERT_TRUE(arena.allocate());
+        const auto tensor = [&](BufferId id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+        const auto initialize = [&](BufferId id, std::uint8_t fill) {
+            auto &t = tensor(id);
+            std::memset(t.raw_mutable_data(), fill, t.size_bytes());
+            arena.markWritten(id, device, nullptr);
+        };
+        initialize(BufferId::DSPARK_CONTEXT_CAPTURE, 0);
+        const auto captureWidth = quote.manifest().captureWidth();
+        auto *capture = static_cast<float *>(tensor(BufferId::DSPARK_CONTEXT_CAPTURE).raw_mutable_data());
+        std::fill_n(capture, captureWidth, 1.f);
+        std::fill_n(capture + captureWidth, captureWidth, -1.f);
+        arena.markWritten(BufferId::DSPARK_CONTEXT_CAPTURE, device, nullptr);
+        initialize(BufferId::DSPARK_RING, 0xA5);
+        const std::array<std::int32_t, 2> positions{layout.window() - 1, layout.window()};
+        const DSparkContextAppendArena operands{
+            {tensor(BufferId::DSPARK_CONTEXT_CAPTURE), BufferId::DSPARK_CONTEXT_CAPTURE},
+            {tensor(BufferId::DSPARK_CONTEXT_PROJECTED), BufferId::DSPARK_CONTEXT_PROJECTED},
+            {tensor(BufferId::DSPARK_CONTEXT_LATENT), BufferId::DSPARK_CONTEXT_LATENT},
+            Qwen4ExpNativeIntInput{device, positions.data(), positions.size()},
+            {tensor(BufferId::DSPARK_RING), BufferId::DSPARK_RING}};
+        WorkspaceAllocator workspace(memory);
+        ComputeGraph graph;
+        EXPECT_THROW((void)DSparkCPUCommittedContextGraph::append(graph, std::nullopt, "invalid", sidecar, 0, operands),
+            std::invalid_argument);
+        graph.setTerminalNode(DSparkCPUCommittedContextGraph::append(graph, std::nullopt, "fixture", sidecar, 2, operands));
+        const std::weak_ptr lifetime(sidecar);
+        sidecar.reset();
+        ASSERT_FALSE(lifetime.expired());
+        ASSERT_TRUE(workspace.allocateForGraphFamily(graph, WorkspaceGraphParticipantRole::Prefill, {},
+            {.max_seq_len = layout.window(), .serial_family_max_rows = layout.window(),
+             .serial_family_max_compact_rows = layout.window(), .n_heads = 4, .head_dim = 128,
+             .d_model = 64, .vocab_size = 32, .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
+        DeviceGraphExecutor executor;
+        executor.setArena(&arena);
+        const auto context = IDeviceContext::create(device, 1);
+        ASSERT_NE(context, nullptr);
+        ASSERT_TRUE(executor.execute(graph, context.get()));
+        const auto format = quote.manifest().kvFormat();
+        const auto eps = quote.manifest().normEps();
+        const float fcNorm = 1.f / std::sqrt(1.f + eps);
+        const float kvNorm = 1.f / std::sqrt(static_cast<float>(double(fcNorm) * fcNorm) + eps);
+        std::vector<float> latent(format.headDim);
+        std::vector<std::uint8_t> record(layout.entryBytes());
+        std::vector<std::uint8_t> expected(layout.ringBytes(), 0xA5);
+        for (std::size_t row = 0; row < positions.size(); ++row)
+        {
+            // Both serialized projections are identity/repetition, so every
+            // coordinate has the row's sign after the two RMS norms.
+            std::ranges::fill(latent, (row == 0 ? fcNorm : -fcNorm) * kvNorm);
+            math::rotateTail(latent.data(), format.headDim, quote.manifest().rope(), positions[row], false);
+            qat::packKVEntry(format, latent.data(), record.data());
+            for (std::size_t stage = 0; stage < quote.manifest().stages(); ++stage)
+                std::ranges::copy(record, expected.begin() + layout.offset(stage, positions[row]));
+        }
+        EXPECT_EQ(std::memcmp(tensor(BufferId::DSPARK_RING).raw_data(), expected.data(), expected.size()), 0);
     }
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);

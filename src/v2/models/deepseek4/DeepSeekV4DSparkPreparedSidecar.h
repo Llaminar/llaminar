@@ -98,7 +98,13 @@ public:
         return *kernel;
     }
 
+    /** @return The original authenticated sidecar geometry borrowed by its local graph. */
+    const DeepSeekV4DSparkManifest &manifest() const noexcept { return *target_->concreteLoader().dsparkManifest(); }
+    /** @return Exact admitted participant; never supplied a second time by a graph caller. */
+    DeviceId device() const noexcept { return device_; }
+
 private:
+    friend class DSparkCPUCommittedContextGraph;
     /** @brief Resolve only this owner's declared source and exact execution device. */
     const WeightBinding &resolve(const DSparkWeightSource &source, int layer) const
     {

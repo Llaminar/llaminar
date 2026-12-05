@@ -274,6 +274,10 @@ namespace llaminar2
         DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
         DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
         DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
+        DSPARK_CONTEXT_CAPTURE, ///< Surviving committed target HC rows.
+        DSPARK_CONTEXT_PROJECTED, ///< Main-projection output reused by all draft stages.
+        DSPARK_CONTEXT_LATENT, ///< Per-layer KV latent before packed-ring publication.
+        DSPARK_RING, ///< One participant's original packed committed draft ring.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -643,6 +647,10 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
         case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
         case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";
+        case BufferId::DSPARK_CONTEXT_CAPTURE: return "DSPARK_CONTEXT_CAPTURE";
+        case BufferId::DSPARK_CONTEXT_PROJECTED: return "DSPARK_CONTEXT_PROJECTED";
+        case BufferId::DSPARK_CONTEXT_LATENT: return "DSPARK_CONTEXT_LATENT";
+        case BufferId::DSPARK_RING: return "DSPARK_RING";
         case BufferId::_COUNT:
             return "_COUNT";
         }
