@@ -199,6 +199,72 @@ def generation_recording(transactions):
     return dict(schema="llaminar.deepseek4.dspark.generation_decision.v2", context=4096, cases=cases)
 
 
+def cpu_sampler_recording():
+    """Record native logits plus independent exact top-k/nucleus and p/q outcomes."""
+    top_k, temperature, frontier = 3, 0.8, 23
+
+    def logits_and_law(ordered, top_p):
+        # Logits are a deliberately encoded rational weight fixture. The
+        # oracle never rounds through exp of the native logits or calls its sampler.
+        values = {t: F(1, 128) for t in range(VOCAB)} | ordered
+        logits = [temperature * math.log(values[t]) for t in range(VOCAB)]
+        ranked = sorted(values, key=lambda t: (-values[t], t))[:top_k]
+        total, cdf, keep = sum(values[t] for t in ranked), F(0), []
+        for t in ranked:
+            keep.append(t)
+            cdf += F(values[t]) / total
+            if cdf >= F(str(top_p)):
+                break
+        kept = sum(values[t] for t in keep)
+        return logits, keep + [-1] * (top_k - len(keep)), [float(F(values[t]) / kept) for t in keep] + [0.0] * (top_k - len(keep))
+
+    def draw(ids, mass, u):
+        amount = F(u) * sum(map(F, mass))
+        for token, p in zip(ids, mass, strict=True):
+            if F(p) > amount:
+                return token
+            amount -= F(p)
+        raise ValueError("impossible sorted-law draw")
+
+    def make(name, proposals, reject=None, remaining=10, seed=37, top_p=0.7):
+        logits, ids, p, qids, q, decisions = [], [], [], [], [], []
+        for i, proposal in enumerate([*proposals, None]):
+            choices = {5: 8, 4: 4, 0: 2} if proposal is None or i == reject else {proposal: 8, 5: 4, 0: 2}
+            lx, pi, pm = logits_and_law(choices, top_p)
+            logits.extend(lx); ids.extend(pi); p.extend(pm)
+            if proposal is not None:
+                di, dm = [proposal, 0], [0.5, 0.5]
+                qids.extend(di); q.extend(dm)
+                decisions.append(verify(dict(proposal=proposal, target_ids=pi, target_probs=pm, draft_ids=di, draft_probs=dm,
+                    accept_draw=threshold(seed, frontier + i, 1), residual_draw=threshold(seed, frontier + i, 2))))
+        out, accepted, correction, stopped = [ANCHOR], 1, -1, False
+        for decision in decisions:
+            if len(out) >= remaining or stopped:
+                break
+            out.append(decision['token'])
+            stopped = decision['token'] == EOS
+            if not decision['accepted']:
+                correction = decision['token']
+                break
+            accepted += 1
+        terminal = stopped or len(out) >= remaining
+        next_kind = 'terminal' if terminal else 'correction' if correction >= 0 else 'bonus'
+        r = (accepted - 1) * top_k
+        token = -1 if terminal else correction if correction >= 0 else draw(ids[r:r + top_k], p[r:r + top_k],
+            threshold(seed, frontier + accepted - 1, 3))
+        first = draw(ids[:top_k], p[:top_k], threshold(seed ^ 0xE7037ED1A0B428DB, frontier, 0))
+        return dict(name=name, seed=seed, frontier=frontier, top_k=top_k, top_p=top_p, temperature=temperature, remaining=remaining,
+                    inputs=[ANCHOR, *proposals], logits=logits, target_ids=ids, target_probs=p, draft_ids=qids, draft_probs=q,
+                    decisions=decisions, first=first, expected=dict(committed=accepted, correction=correction, output=out,
+                    next=next_kind, token=token, stopped=stopped))
+
+    return dict(schema='llaminar.deepseek4.dspark.cpu_target_sampler.v1', cases=[
+        make('accepted_with_next_bonus', [1, 2, 3]), make('only_anchor_fits', [], remaining=1),
+        make('reject_second_with_independent_residual', [1, 2, 3], reject=1, top_p=0.94),
+        make('accepted_proposal_eos', [EOS, 1]), make('anchor_only_bonus', []),
+    ])
+
+
 def main():
     """Emit independent ratio decisions, publication boundaries and depth selections."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -224,7 +290,7 @@ def main():
                "bonus_ids": [0, BONUS, ANCHOR], "bonus_probs": [0.0, 0.5, 0.5], "bonus_draw": 0.125,
                "rows": rows, "transactions": transactions,
                "depth_selection": depth_recording(), "seeded_verifier": seeded_recording(rows),
-               "generation_decision": generation_recording(transactions)}
+               "generation_decision": generation_recording(transactions), "cpu_sampler": cpu_sampler_recording()}
     args.out.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
 
 

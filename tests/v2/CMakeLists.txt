@@ -10423,7 +10423,13 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkVerificationReplay
     COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_verification_replay>
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Replay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkVerificationReplay)
+add_v2_test(V2_Integration_DeepSeekV4DSparkCPUTargetSamplerReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_verification_replay>
+        --gtest_filter=DeepSeekV4DSparkCPUTargetSamplerReplay.*
+    LABELS "V2;Integration;DeviceFree;CPU;DeepSeekV4;MTP;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkVerificationReplay
+    V2_Integration_DeepSeekV4DSparkCPUTargetSamplerReplay)
 
 add_executable(v2_test_deepseek4_speculative_bank_publication
     unit/models/deepseek4/Test__DeepSeekV4SpeculativeBankPublication.cpp)

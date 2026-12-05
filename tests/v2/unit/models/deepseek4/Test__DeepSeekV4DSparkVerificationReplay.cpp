@@ -10,6 +10,7 @@
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerification.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkVerifierRandom.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -176,6 +177,101 @@ TEST(DeepSeekV4DSparkVerificationReplay, SeededVerifierDrawsAndRationalDecisions
     }
     EXPECT_LT(dsparkVerifierDraws(0, -1, 0).accept, 0.0f);
     EXPECT_LT(dsparkVerifierDraws(0, std::numeric_limits<int>::max(), 1).residual, 0.0f);
+}
+
+/** @test Exact native CPU target sampling replays independently recorded sorted p, q and boundary outcomes. */
+TEST(DeepSeekV4DSparkCPUTargetSamplerReplay, OriginalLogitsProduceIndependentCompactDecisions)
+{
+    const auto full = Json::parse(dsv4::kDSparkVerificationReplay);
+    const auto &trace = full.at("cpu_sampler");
+    ASSERT_EQ(trace.at("schema"), "llaminar.deepseek4.dspark.cpu_target_sampler.v1");
+    const int vocab = full.at("vocab"), eos = full.at("eos");
+    constexpr int maxRows = 4, targetK = 3, draftK = 2;
+    std::array<std::int32_t, maxRows * targetK> ids;
+    std::array<float, maxRows * targetK> p;
+    std::array<float, 2 * targetK> scratch;
+    std::array<DSparkVerificationRow, maxRows - 1> compared;
+    std::array<std::int32_t, (maxRows - 1) * draftK> qIds;
+    std::array<float, (maxRows - 1) * draftK> q;
+    for (const int pass : {0, 1})
+    {
+        SCOPED_TRACE(pass);
+        for (const auto &row : trace.at("cases"))
+        {
+            SCOPED_TRACE(row.at("name").get<std::string>());
+            const auto logits = row.at("logits").get<std::vector<float>>();
+            const auto input = row.at("inputs").get<std::vector<std::int32_t>>();
+            const auto wantIds = row.at("target_ids").get<std::vector<std::int32_t>>();
+            const auto wantP = row.at("target_probs").get<std::vector<float>>();
+            const auto draftIds = row.at("draft_ids").get<std::vector<std::int32_t>>();
+            const auto draft = row.at("draft_probs").get<std::vector<float>>();
+            ASSERT_EQ(row.at("top_k"), targetK);
+            ASSERT_GT(input.size(), 0u);
+            ASSERT_LE(input.size(), maxRows);
+            const int live = static_cast<int>(input.size()), frontier = row.at("frontier");
+            ASSERT_EQ(logits.size(), input.size() * vocab);
+            ASSERT_EQ(wantIds.size(), input.size() * targetK);
+            ASSERT_EQ(wantP.size(), wantIds.size());
+            ASSERT_EQ(draft.size(), (input.size() - 1) * draftK);
+            ASSERT_EQ(draftIds.size(), draft.size());
+            ids.fill(-431); p.fill(-431.f); qIds.fill(-431); q.fill(-431.f); compared.fill({});
+            std::ranges::copy(draftIds, qIds.begin());
+            std::ranges::copy(draft, q.begin());
+            const auto qIdsBefore = qIds;
+            const auto qBefore = q;
+            const auto seed = row.at("seed").get<std::uint64_t>();
+            const DSparkCPUCompactTarget law{.topK = targetK, .topP = row.at("top_p"), .temperature = row.at("temperature"),
+                .seed = &seed, .draft = {qIds, q, draftK}, .ids = ids, .mass = p, .scratch = scratch, .comparisons = compared};
+            const DSparkCPUTargetSampler sampler(vocab, maxRows, law);
+            EXPECT_EQ(sampler.first(std::span(logits).first(vocab), frontier), row.at("first"));
+            const DSparkPublicationBounds bounds{.anchor = input.front(), .anchorVisibility = DSparkAnchorVisibility::PendingOutput,
+                .remainingOutputs = row.at("remaining"), .remainingContext = 32 - frontier, .vocab = vocab,
+                .proposals = live - 1, .stopTokens = &eos, .stopCount = 1};
+            const DSparkDecisionInputs actualInput{input.data(), live, frontier};
+            EXPECT_FALSE(sampler.decide(std::span(logits).first(logits.size() - 1), bounds, actualInput).valid());
+            const auto decision = sampler.decide(logits, bounds, actualInput);
+            ASSERT_TRUE(decision.valid());
+            const auto &want = row.at("expected");
+            const auto next = want.at("next").get<std::string>();
+            EXPECT_EQ(decision.next(), next == "bonus" ? DSparkNextCondition::FreshBonus :
+                (next == "correction" ? DSparkNextCondition::CarriedCorrection : DSparkNextCondition::Terminal));
+            EXPECT_EQ(decision.nextToken(), want.at("token"));
+            EXPECT_EQ(decision.stoppedOnToken(), want.at("stopped").get<bool>());
+            const auto prefix = decision.prefix();
+            EXPECT_EQ(prefix.targetRowsToCommit, want.at("committed"));
+            EXPECT_EQ(prefix.correction, want.at("correction"));
+            std::vector<std::int32_t> published(input.begin(), input.begin() + prefix.targetRowsToCommit);
+            if (prefix.correction >= 0) published.push_back(prefix.correction);
+            EXPECT_EQ(published, want.at("output").get<std::vector<std::int32_t>>());
+            for (std::size_t i = 0; i < wantIds.size(); ++i)
+            {
+                EXPECT_EQ(ids[i], wantIds[i]);
+                EXPECT_NEAR(p[i], wantP[i], 1e-6f);
+            }
+            for (int i = 0; i < live - 1; ++i)
+            {
+                const auto &wantRow = row.at("decisions").at(i);
+                EXPECT_EQ(compared[i].token, wantRow.at("token"));
+                EXPECT_EQ(compared[i].decision, wantRow.at("accepted").get<bool>() ?
+                    DSparkVerificationDecision::Accepted : DSparkVerificationDecision::Corrected);
+                EXPECT_NEAR(compared[i].acceptProbability, wantRow.at("acceptance").get<double>(), 1e-6);
+            }
+            EXPECT_TRUE(std::ranges::all_of(std::span(ids).subspan(wantIds.size()), [](int id) { return id == -431; }));
+            EXPECT_TRUE(std::ranges::all_of(std::span(p).subspan(wantP.size()), [](float mass) { return mass == -431.f; }));
+            EXPECT_EQ(q, qBefore);
+            EXPECT_EQ(qIds, qIdsBefore);
+            auto foreign = law;
+            foreign.draft.mass = p; // Actual overlapping p/q storage must never select an ersatz law.
+            EXPECT_THROW((void)DSparkCPUTargetSampler(vocab, maxRows, foreign), std::invalid_argument);
+
+            std::array<std::int32_t, maxRows> greedyIds;
+            std::array<float, 1> value;
+            const DSparkCPUTargetSampler greedy(vocab, maxRows, DSparkCPUGreedyTarget{greedyIds, value});
+            EXPECT_EQ(greedy.first(std::span(logits).first(vocab), frontier), wantIds.front());
+            ASSERT_TRUE(greedy.decide(logits, bounds, actualInput).valid());
+            for (int i = 0; i < live; ++i) EXPECT_EQ(greedyIds[i], wantIds[i * targetK]);
+        }
+    }
 }
 
 /** @test Stateful progress may precede the next bonus without emitting duplicate response bytes. */
