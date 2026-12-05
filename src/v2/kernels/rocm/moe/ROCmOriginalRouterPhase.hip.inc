@@ -1929,8 +1929,33 @@ __device__ __forceinline__ uint32_t router_fp16_pack_hidden_pair(float h0, float
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-/** @brief Exact ascending FP32 reduction across an 8-lane partition subgroup (wave32 & wave64 safe). */
+/** @brief Exact ascending FP32 reduction across an 8-lane partition subgroup (exact on lane 0 of each 8-lane group; wave32 & wave64 safe). */
 __device__ __forceinline__ float router_fp16_reduce_kparts8(float part_val) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    // Single-cycle GFX906 DPP gather for lanes 0..7 within each 16-lane row (zero ds_bpermute / lgkmcnt).
+    // Preserves exact ascending left-to-right FP32 addition order on every (lane & 7) == 0 lane.
+    float s1, s2, s3, s4, s5, s6, s7;
+    asm volatile(
+        "s_nop 4\n\t"
+        "v_mov_b32_dpp %0, %7 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_mov_b32_dpp %1, %7 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_mov_b32_dpp %2, %7 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "v_mov_b32_dpp %3, %7 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %4, %0 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %5, %1 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_mov_b32_dpp %6, %2 row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+        : "=&v"(s1), "=&v"(s2), "=&v"(s3), "=&v"(s4), "=&v"(s5), "=&v"(s6), "=&v"(s7)
+        : "v"(part_val));
+    float tot = part_val;
+    tot = __fadd_rn(tot, s1);
+    tot = __fadd_rn(tot, s2);
+    tot = __fadd_rn(tot, s3);
+    tot = __fadd_rn(tot, s4);
+    tot = __fadd_rn(tot, s5);
+    tot = __fadd_rn(tot, s6);
+    tot = __fadd_rn(tot, s7);
+    return tot;
+#else
     const float s0 = __shfl(part_val, 0, 8);
     const float s1 = __shfl(part_val, 1, 8);
     const float s2 = __shfl(part_val, 2, 8);
@@ -1948,6 +1973,7 @@ __device__ __forceinline__ float router_fp16_reduce_kparts8(float part_val) {
     tot = __fadd_rn(tot, s6);
     tot = __fadd_rn(tot, s7);
     return tot;
+#endif
 }
 
 template<WorkgroupJoinMemory JoinMemory=WorkgroupJoinMemory::GlobalAndLDS>

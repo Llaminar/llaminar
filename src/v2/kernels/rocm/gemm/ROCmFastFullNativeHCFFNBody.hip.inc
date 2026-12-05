@@ -1889,7 +1889,7 @@ static __device__ __noinline__ float fastDynamicSwiglu(float g, float u)
 }
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
-/** @brief 4-insn-per-component DPP 8-lane magnitude max on gfx906 (zero ds_bpermute, bit-exact). */
+/** @brief Single-pass 4-insn DPP 8-lane magnitude max on gfx906 (zero ds_bpermute, bit-exact). */
 __device__ __forceinline__ float fastQuietMax32(float4 values)
 {
     const auto qabs = [] __device__ (float x) {
@@ -1897,21 +1897,18 @@ __device__ __forceinline__ float fastQuietMax32(float4 values)
         asm("v_max_f32_e64 %0, |%1|, |%1|" : "=v"(out) : "v"(x));
         return out;
     };
-    const auto compRoot = [] __device__ (float c) {
-        float r;
-        asm volatile("s_nop 1\n"
-                     "v_max_f32_dpp %0, %1, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
-                     "v_max_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-                     "s_nop 1\n"
-                     "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
-                     "s_nop 1\n"
-                     "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
-                     : "=&v"(r) : "v"(c));
-        return r;
-    };
-    const float x = compRoot(qabs(values.x)), y = compRoot(qabs(values.y));
-    const float z = compRoot(qabs(values.z)), w = compRoot(qabs(values.w));
-    return fmaxf(fmaxf(x, z), fmaxf(y, w));
+    const float lane_max = fmaxf(fmaxf(qabs(values.x), qabs(values.z)),
+                                 fmaxf(qabs(values.y), qabs(values.w)));
+    float r;
+    asm volatile("s_nop 1\n"
+                 "v_max_f32_dpp %0, %1, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
+                 "v_max_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
+                 "s_nop 1\n"
+                 "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
+                 "s_nop 1\n"
+                 "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+                 : "=&v"(r) : "v"(lane_max));
+    return r;
 }
 #endif
 

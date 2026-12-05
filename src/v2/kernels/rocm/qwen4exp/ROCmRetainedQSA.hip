@@ -626,7 +626,7 @@ namespace
                 d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
                 d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
                 d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
-                const int full = d + __shfl_xor(d, 1, 64);
+                const int full = full_hc_native::prefixPairSumXor1(d);
                 if (half_part == 0u)
                 {
                     unsigned sv_u = sv;
@@ -2361,7 +2361,7 @@ namespace
                         d = rocm_integer_contract::signedDot4(aq[1], wv.y, d);
                         d = rocm_integer_contract::signedDot4(aq[2], wv.z, d);
                         d = rocm_integer_contract::signedDot4(aq[3], wv.w, d);
-                        const int full = d + __shfl_xor(d, 1, 64);
+                        const int full = full_hc_native::prefixPairSumXor1(d);
                         if (half_part == 0u)
                         {
                             unsigned sv_u = sv;
