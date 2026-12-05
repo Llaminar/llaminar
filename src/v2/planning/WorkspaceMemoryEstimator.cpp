@@ -18,6 +18,7 @@
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
@@ -745,6 +746,23 @@ WorkspaceMatrixShape localWorkspaceMatrixShape(
     {
         const auto [mode, dimension] =
             sharding.getModeAndDimension(tensor.name);
+        if (isDeepSeekV4AttentionShardDimension(dimension))
+        {
+            if (!geometry.has_exact_tensor_parallel_assignment)
+                throw std::invalid_argument("DeepSeek-V4 TP workspace requires the original participant assignment");
+            // These are the already projected fields of the typed participant,
+            // not a new N/K split. The same source rectangle drives the loader
+            // and prepared-weight BOM as well as this workspace consumer.
+            const DeviceShardingAssignment participant{.device = geometry.device,
+                .head_start = geometry.local_query_head_start, .head_count = geometry.local_query_heads,
+                .kv_head_start = geometry.local_kv_head_start, .kv_head_count = geometry.local_kv_heads,
+                .local_rank = geometry.shard_index};
+            const auto local = WeightShardGeometryResolver(profile, geometry.device, geometry.shard_index,
+                geometry.total_shards, participant).resolve(tensor);
+            if (!local.matrix()) return {}; // Raw sink vector has no projection workspace.
+            return {.output_columns = checkedWorkspaceDimension(local.matrix()->rows, "DeepSeek-V4 local N"),
+                .input_columns = checkedWorkspaceDimension(local.matrix()->columns, "DeepSeek-V4 local K")};
+        }
         if (mode != WeightShardingMode::Replicate)
         {
             const auto source_ffn = dimension == WeightDimensionType::FFNHidden
@@ -1677,12 +1695,12 @@ size_t maximumFloatingProjectionColumns(
             routed && geometry.apportioned_routed_experts;
         if (!whole_overlay_expert && sharding != nullptr)
         {
-            const WeightShardingMode mode = sharding->getMode(tensor.name);
-            if (mode == WeightShardingMode::ColumnParallel ||
-                mode == WeightShardingMode::RowParallel)
+            const auto [mode, dimension] = sharding->getModeAndDimension(tensor.name);
+            if (isDeepSeekV4AttentionShardDimension(dimension))
+                columns = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false).output_columns;
+            else if (mode == WeightShardingMode::ColumnParallel || mode == WeightShardingMode::RowParallel)
             {
-                const size_t shards =
-                    static_cast<size_t>(geometry.total_shards);
+                const size_t shards = static_cast<size_t>(geometry.total_shards);
                 columns = (columns + shards - 1) / shards;
             }
         }

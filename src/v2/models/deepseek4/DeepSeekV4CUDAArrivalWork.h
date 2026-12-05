@@ -58,4 +58,28 @@ namespace llaminar2::deepseek4
             throw std::overflow_error("DeepSeek-V4 native CUDA arrival owner handle count overflows size_t");
         return layers * base + selectedLayers;
     }
+
+    /**
+     * @brief Dense TP owns the original ingress/attention definitions plus separate counted HC publications.
+     * @param phase Original captured forward phase.
+     * @param layers Main-model layer roster size.
+     * @param selectedLayers Layers with independent native CSA shortlist owners.
+     * @param embedding Whether this full capture includes HC embedding expansion.
+     * @param head Whether this full capture includes the counted HC terminal read.
+     * @return Number of DeepSeek-specific work definitions; overlay collectives retain their own quote.
+     */
+    [[nodiscard]] constexpr std::size_t denseTPCUDAArrivalSites(CUDAArrivalPhase phase,
+        std::size_t layers, std::size_t selectedLayers, bool embedding, bool head)
+    {
+        const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
+        if (phase == CUDAArrivalPhase::FixedDecodePosition) return resident;
+        // The retained projection replaces the combined post definition. The
+        // two HC writes and one FFN HC read now stand for explicit native
+        // boundaries and cannot borrow that definition's mutable grid handle.
+        const auto endpoints = std::size_t(embedding) + std::size_t(head);
+        if (resident > std::numeric_limits<std::size_t>::max() - endpoints ||
+            layers > (std::numeric_limits<std::size_t>::max() - endpoints - resident) / 3u)
+            throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
+        return resident + layers * 3u + endpoints;
+    }
 }

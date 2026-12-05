@@ -4,9 +4,49 @@
  */
 #include "WeightManagerInternal.h"
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
 namespace llaminar2
 {
+    namespace
+    {
+        /** @brief Raw TP operand whose ordinary TransferEngine residency retains the exact PMA allocation. */
+        class AdmittedDeepSeekV4RawSlice final : public TensorSlice
+        {
+        public:
+            /** @brief Retain the single compact native source allocation until upload/retirement. */
+            AdmittedDeepSeekV4RawSlice(std::shared_ptr<TensorBase> tensor, SliceMetadata metadata)
+                : TensorSlice(std::move(tensor), metadata) {}
+
+            /** @brief Free the actual device storage before releasing its PMA claim. */
+            ~AdmittedDeepSeekV4RawSlice() override
+            {
+                if (lease_ && inner()->gpu_data_ptr() && !inner()->releaseDeviceMemory()) std::terminate();
+            }
+
+            /** @brief Upload the exact immutable native payload under its admitted persistent owner. */
+            void upload(DeviceId device, PhysicalMemoryAuthority &authority, PhysicalMemoryOwner owner)
+            {
+                if (lease_)
+                {
+                    if (!inner()->is_on_device(device) || !inner()->gpu_data_ptr())
+                        throw std::logic_error("DeepSeek-V4 TP raw operand lost its admitted device root");
+                    return;
+                }
+                if (inner()->gpu_data_ptr())
+                    throw std::logic_error("DeepSeek-V4 TP raw operand already has unadmitted device storage");
+                // The exact source slice is also the allocator extent; no
+                // prepared pool padding or extra matrix is needed for a raw operand.
+                lease_ = authority.claimNewAllocation(device, owner, size_bytes());
+                const auto transfer = TransferEngine::instance().upload(this, device);
+                if (!transfer.success || !inner()->gpu_data_ptr() || !inner()->is_on_device(device))
+                    throw std::runtime_error("DeepSeek-V4 TP raw operand upload failed: " + transfer.error);
+            }
+        private:
+            std::optional<PhysicalMemoryAllocationLease> lease_;
+        };
+    }
+
     // =========================================================================
     // Weight Packing and Preloading (folded from WeightPreloader)
     // =========================================================================
@@ -1920,7 +1960,7 @@ namespace llaminar2
                 {
                     const int N = static_cast<int>(tensor->rows());
                     const int K = static_cast<int>(tensor->cols());
-                    const size_t raw_bytes = tensor->size_bytes();
+                    const size_t raw_bytes = bounded ? bounded->sourceBytes() : tensor->size_bytes();
 
                     orchestrator->planRawWeight(target_device.ordinal, name, N, K, raw_bytes);
                     max_raw_bytes = std::max(max_raw_bytes, raw_bytes);
@@ -2346,8 +2386,17 @@ namespace llaminar2
                 {
                     WeightJob job;
                     job.name = name;
-                    job.host_raw_data = tensor->raw_data();
-                    job.raw_bytes = tensor->size_bytes();
+                    if (const auto *bounded = boundedGPUWeightSource(*tensor))
+                    {
+                        job.bounded_source = bounded->source();
+                        job.source_offset_bytes = bounded->sourceOffset();
+                        job.raw_bytes = bounded->sourceBytes();
+                    }
+                    else
+                    {
+                        job.host_raw_data = tensor->raw_data();
+                        job.raw_bytes = tensor->size_bytes();
+                    }
                     job.format = RepackFormat::RAW_FP;
                     job.N = static_cast<int>(tensor->rows());
                     job.K = static_cast<int>(tensor->cols());
@@ -2884,8 +2933,16 @@ namespace llaminar2
             if (tensor->debugName().empty())
                 tensor->setDebugName(name);
 
-            const auto upload =
-                TransferEngine::instance().upload(tensor, target_device);
+            const auto upload = [&] {
+                if (auto *raw = dynamic_cast<AdmittedDeepSeekV4RawSlice *>(tensor))
+                {
+                    const auto authority = physicalMemoryAuthority();
+                    if (!authority) throw std::logic_error("DeepSeek-V4 TP raw operand requires its original PMA");
+                    raw->upload(target_device, *authority, persistent_owner);
+                    return TransferResult::ok(TransferMethod::NOOP);
+                }
+                return TransferEngine::instance().upload(tensor, target_device);
+            }();
             if (!upload.success)
             {
                 markPrepState(
@@ -4566,6 +4623,16 @@ namespace llaminar2
         // device clone; for TP-sharded weights graph builders must see the
         // TensorSlice wrapper so row/column-parallel metadata is preserved.
         ShardingMode mode = getShardingMode(name);
+        std::optional<NativeWeightSourceProjection> deepseek_slice;
+        if (has_sharding_config_ && isDeepSeekV4AttentionShardDimension(sharding_config_.getDimensionType(name)))
+        {
+            if (!tp_config || device != assignment.device)
+                throw std::invalid_argument("DeepSeek-V4 TP weight lookup is not on its declared endpoint: " + name);
+            if (tp_config->worldSize() == 1)
+                mode = ShardingMode::REPLICATE; // Retain the ordinary production singleton owner.
+            else
+                deepseek_slice = deepSeekV4AttentionSource(name, assignment, *tp_config);
+        }
         if(device.is_cpu() && isRoutedExpertRole(inferWeightRole(name)))
             throw std::logic_error("CPU expert source access requires its complete original prepared registry bank, not a raw 3D parent");
 
@@ -4588,7 +4655,9 @@ namespace llaminar2
         // The retained assignment owns host-staged shard identity. CPU NUMA
         // participants and GPU sources explicitly staged onto CPU share a host
         // address space; actual GPU storage remains device-keyed.
-        const auto cache_key = DeviceWeightCacheKey::forAssignment(device, name, assignment, tp_config);
+        const auto cache_key = deepseek_slice
+            ? DeviceWeightCacheKey{device, name, assignment.local_rank, tp_config}
+            : DeviceWeightCacheKey::forAssignment(device, name, assignment, tp_config);
         if(device.is_cpu()) {
             std::shared_ptr<TensorBase> cached;
             std::shared_ptr<PreparedWeightStore> original_store;
@@ -4676,7 +4745,41 @@ namespace llaminar2
 
         std::shared_ptr<TensorBase> result;
 
-        switch (mode)
+        if (deepseek_slice)
+        {
+            const auto &window = deepseek_slice->range;
+            const bool vector = deepseek_slice->original.original_shape.size() == 1;
+            const bool input = mode == ShardingMode::INPUT_PARALLEL;
+            const auto derivation = input ? WeightDerivationKind::ColumnSlice : WeightDerivationKind::RowSlice;
+            const auto spec = deepSeekV4WeightSliceSpec(*deepseek_slice);
+            if (device.is_cpu())
+                result = loadCPUWeightRange(name, device, derivation, spec, {}, assignment.local_rank);
+            else
+            {
+                const bool gemm = isGemmWeight(name);
+                auto source = gemm ? BoundedGPUExpertSource::declareDense(loader_, name, *deepseek_slice, device)
+                    : loader_.loadTensorRowSlice(name, spec.row_start, spec.row_start + spec.row_count,
+                                                 device, WeightPrecision::NATIVE);
+                const auto expected = vector ? std::vector<size_t>{spec.row_count}
+                                             : std::vector<size_t>{spec.row_count, spec.col_count};
+                const auto *bounded = gemm && source ? boundedGPUWeightSource(*source) : nullptr;
+                if (!source || source->native_type() != deepseek_slice->original.original_type ||
+                    source->shape() != expected ||
+                    (bounded ? bounded->sourceBytes() : source->size_bytes()) != window.nativeBytes())
+                    throw std::invalid_argument("DeepSeek-V4 TP loader changed the original native extent or format: " + name);
+                // TensorSlice's convenience factories divide equally; the
+                // typed plan has already selected unequal, group-aligned axes.
+                const SliceMetadata metadata{.mode = input ? SliceMode::ROW_PARALLEL : SliceMode::COLUMN_PARALLEL,
+                    .original_rows = spec.source_rows, .original_cols = spec.source_cols,
+                    .slice_start = input ? spec.col_start : spec.row_start,
+                    .slice_end = input ? spec.col_start + spec.col_count : spec.row_start + spec.row_count,
+                    .rank = assignment.local_rank, .world_size = tp_config->worldSize(), .inner_is_presliced = true};
+                if (gemm) result = std::make_shared<TensorSlice>(std::move(source), metadata);
+                else result = std::make_shared<AdmittedDeepSeekV4RawSlice>(std::move(source), metadata);
+                registerDerivedMetadata(name, result, derivation, spec, device);
+            }
+        }
+        else switch (mode)
         {
         case ShardingMode::REPLICATE:
         {

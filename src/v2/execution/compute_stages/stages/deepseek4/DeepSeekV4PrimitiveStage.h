@@ -20,6 +20,8 @@
 
 #include <memory>
 #include <optional>
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+
 #include <variant>
 #include <vector>
 
@@ -34,7 +36,7 @@ struct DeepSeekV4NativeWeightBinding
 };
 
 /** @brief One semantic DeepSeek-V4 operation selected declaratively by its variant. */
-class DeepSeekV4PrimitiveStage final : public IComputeStage
+class DeepSeekV4PrimitiveStage final : public IComputeStage, public ICUDANativeArrivalCaptureStage
 {
 public:
     /** @brief Hyper-connection read: Sinkhorn split, mixed read and optional output RMSNorm. */
@@ -207,6 +209,8 @@ public:
         STAGE_PARAMS_COMMON_FIELDS;
         Qwen4ExpStageRows rows; ///< Admitted geometry and optional count subview.
         Operation operation;    ///< Fully typed semantic operation.
+        enum class HCWork { Original, NativeCounted };
+        HCWork hcWork = HCWork::Original; ///< Standalone counted CUDA HC at a native graph frontier.
     };
     static_assert(StageParamsRequired<Params>);
 
@@ -235,6 +239,12 @@ public:
     bool supportsBackend(ComputeBackendType backend) const override;
     /** @brief Bound views for diagnostics, without reading device counts. */
     StageDumpInfo buildDumpInfoImpl() const override;
+    /** @return Native selector slots contributed by this standalone HC definition. */
+    std::size_t cudaLiveArrivalSites() const noexcept override
+    { return params_.hcWork == Params::HCWork::NativeCounted ? 1u : 0u; }
+    /** @return A device-selected HC stage never submits work for admitted padding. */
+    bool supportsPaddedPrefillRealLengthContract() const override
+    { return params_.hcWork == Params::HCWork::NativeCounted; }
     /** @brief No owned scratch. */
     StageBufferRequirements getBufferRequirements() const override { return {}; }
     /** @brief Complete read/write arena contracts and immutable weights. */

@@ -10,6 +10,9 @@
 #include "DeepSeekV4PrimitiveStage.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedHC.h"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -104,6 +107,15 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
     if (params_.device_id.is_rocm())
         throw std::invalid_argument(deepseek4::kROCmUnimplemented);
     require(params_.rows.capacity > 0, "requires a positive admitted row capacity");
+    if (params_.hcWork == Params::HCWork::NativeCounted)
+    {
+        require(device().is_cuda() && params_.rows.liveRows &&
+            (std::holds_alternative<HCRead>(params_.operation) || std::holds_alternative<HCWrite>(params_.operation) ||
+                std::holds_alternative<HCExpand>(params_.operation)), "native counted work needs a CUDA HC operation and its live row owner");
+#ifndef HAVE_CUDA
+        throw std::invalid_argument("DeepSeek-V4 native counted HC is not compiled");
+#endif
+    }
     const auto rows = static_cast<std::size_t>(params_.rows.capacity);
     if (params_.rows.liveRows) addIntInput(*params_.rows.liveRows, 1, "live_rows");
     const auto sz = [](int v) {
@@ -342,15 +354,32 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
     const auto rows = rowExtent();
     std::visit(Overload{
         [&](const HCRead &a) {
-            kernels_->hcRead({rows, a.hc, a.hidden, a.head, a.normEps, a.hcEps, a.sinkhornIters, f(a.trunk), f(a.mixes),
-                              w32(a.scale), w32(a.base), a.gain ? w32(*a.gain) : nullptr, a.outputEps,
-                              a.mixed ? out(*a.mixed) : nullptr, out(a.output), a.post ? out(*a.post) : nullptr,
-                              a.comb ? out(*a.comb) : nullptr}, stream);
+            const deepseek4::HCReadArgs args{rows, a.hc, a.hidden, a.head, a.normEps, a.hcEps, a.sinkhornIters,
+                f(a.trunk), f(a.mixes), w32(a.scale), w32(a.base), a.gain ? w32(*a.gain) : nullptr, a.outputEps,
+                a.mixed ? out(*a.mixed) : nullptr, out(a.output), a.post ? out(*a.post) : nullptr,
+                a.comb ? out(*a.comb) : nullptr};
+#ifdef HAVE_CUDA
+            if (params_.hcWork == Params::HCWork::NativeCounted)
+                return deepseek4::cuda::recordCountedHCRead(args, stream);
+#endif
+            kernels_->hcRead(args, stream);
         },
         [&](const HCWrite &a) {
-            kernels_->hcWrite({rows, a.hc, a.hidden, f(a.block), f(a.post), f(a.comb), f(a.trunk), out(a.output)}, stream);
+            const deepseek4::HCWriteArgs args{rows, a.hc, a.hidden, f(a.block), f(a.post), f(a.comb), f(a.trunk), out(a.output)};
+#ifdef HAVE_CUDA
+            if (params_.hcWork == Params::HCWork::NativeCounted)
+                return deepseek4::cuda::recordCountedHCWrite(args, stream);
+#endif
+            kernels_->hcWrite(args, stream);
         },
-        [&](const HCExpand &a) { kernels_->hcExpand({rows, a.hc, a.hidden, f(a.input), out(a.output)}, stream); },
+        [&](const HCExpand &a) {
+            const deepseek4::HCExpandArgs args{rows, a.hc, a.hidden, f(a.input), out(a.output)};
+#ifdef HAVE_CUDA
+            if (params_.hcWork == Params::HCWork::NativeCounted)
+                return deepseek4::cuda::recordCountedHCExpand(args, stream);
+#endif
+            kernels_->hcExpand(args, stream);
+        },
         [&](const HeadNormRope &a) {
             kernels_->headNormRope({rows, a.heads, a.headDim, a.normalize, a.eps, a.gain ? w32(*a.gain) : nullptr,
                                     a.rope, a.inverse, a.quant, a.positions ? intInput(*a.positions) : nullptr,

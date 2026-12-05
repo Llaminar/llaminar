@@ -15,10 +15,15 @@
 
 namespace llaminar2::deepseek4::cuda::post_attention
 {
+    /** @brief Whether the participant owns the projection here or consumes a prior FP32 collective. */
+    enum class AttentionHCProducer : std::uint8_t { LocalProjection, Reduced };
+
     /** @brief The original weights and observations upstream of expert placement. */
     struct PrefillBF16PostAttentionPrefix
     {
         PrefillOutputTiles attention;
+        AttentionHCProducer producer;
+        wave::ResidentDenseK32Bank mixBank;
         wave::ResidentProjectionWave<1u> ffnMix;
         HCReadArgs ffnRead;
         const __nv_bfloat16 *routerGate;
@@ -45,7 +50,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
     __device__ __host__ inline unsigned prefillBF16PostAttentionPrefixWork(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows)
     {
-        const auto output = prefillOutputWork(a.attention, rows);
+        const auto output = a.producer == AttentionHCProducer::LocalProjection ? prefillOutputWork(a.attention, rows)
+            : tiles::residentBK64Tiles(rows * a.attention.trunk.hidden, cuda_detail::kThreads);
         const auto mix = wave::residentProjectionWavePeak(a.ffnMix, rows);
         const auto scores = prefillBF16RouterWork(rows, static_cast<unsigned>(a.routes.selection.experts));
         const auto projection = output > mix ? output : mix;
@@ -62,13 +68,16 @@ namespace llaminar2::deepseek4::cuda::post_attention
      *      bank is the original hidden operand of the BF16 router. Its mix wave
      *      reuses the already admitted K32 bank (not additional storage).
      */
-    template<tiles::ResidentBK64TileDomain Domain, int ExpertCapacity, int TopKCapacity>
+    template<tiles::ResidentBK64TileDomain Domain, AttentionHCProducer Producer, int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void publishPrefillBF16PostAttentionPrefix(const PrefillBF16PostAttentionPrefix &a,
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
         cooperative_groups::grid_group grid)
     {
-        publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
-        wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.attention.bank, rows, scratch.projection, grid);
+        if constexpr (Producer == AttentionHCProducer::LocalProjection)
+            publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
+        else
+            publishResidentAttentionHC(a.attention.trunk, rows, grid);
+        wave::publishResidentProjectionWave<Domain>(a.ffnMix, a.mixBank, rows, scratch.projection, grid);
         for (auto row = blockIdx.x; row < rows; row += gridDim.x)
         {
             cuda_detail::executeHCReadRow(a.ffnRead, static_cast<int>(row), scratch.ffnRead);

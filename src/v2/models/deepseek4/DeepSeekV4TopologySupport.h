@@ -2,16 +2,10 @@
  * @file DeepSeekV4TopologySupport.h
  * @brief The DeepSeek-V4 dense-topology admission contract and its diagnostics.
  *
- * DeepSeekV4Graph builds one participant's complete attention block: all 64
- * query heads, the replicated MQA latent banks, the full lightning indexer and
- * the grouped output projection without any tensor-parallel collective. It
- * has no pipeline-stage graph either (DeepSeekV4GraphConfigBuilder requires the
- * whole layer interval). The model therefore admits exactly one dense owner:
- *
- *  - the continuation, base-model and shared-expert roles of an ExpertOverlay
- *    plan each name a domain with exactly one participant;
- *  - no pipeline stage set (authored --pp-stage, --pp, automatic PP or a
- *    resolved global pipeline) splits the main layers.
+ * DeepSeekV4Graph owns a full-depth layer interval. DenseCUDADomain checks
+ * the multi-participant text continuation; other ExpertOverlay layouts must
+ * retain a single dense continuation, base-model and shared-expert owner.
+ * No pipeline stage set splits the original main layers.
  *
  * Routed experts are not dense work: additional ExpertOverlay tiers may have
  * any number of participants (for example a CPU tier over two NUMA endpoints).
@@ -26,10 +20,9 @@
 
 namespace llaminar2::deepseek4
 {
-/** @brief Admission diagnostic for any multi-participant dense (continuation) domain. */
-inline constexpr const char *kDenseTensorParallelUnimplemented =
-    "DeepSeek V4: dense tensor parallelism unimplemented; the continuation domain must have exactly one "
-    "participant (place routed experts on other devices with --expert-tier)";
+/** @brief Admission diagnostic for a dense request without the original bound native source/domain. */
+inline constexpr const char *kDenseTensorParallelDomainRequired =
+    "DeepSeek V4: dense tensor parallelism requires an original model directory and a bound rank-local CUDA continuation";
 
 /** @brief Admission diagnostic for any pipeline split of the main layers. */
 inline constexpr const char *kPipelineParallelUnimplemented =

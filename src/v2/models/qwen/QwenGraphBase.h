@@ -1342,7 +1342,7 @@ namespace llaminar2
             const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id);
         /** @brief Hyper-connection mix projection of the flattened trunk into DSV4_HC_MIXES. */
         std::string addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node, const WeightBinding *fn,
-            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device);
+            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows);
 
         std::string addBranchBlockWrite(ComputeGraph &graph,
             ResidualBlockRead &&read,

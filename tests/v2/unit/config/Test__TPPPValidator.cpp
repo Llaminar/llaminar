@@ -543,7 +543,7 @@ TEST_F(Test__TPPPValidator, DeepSeekV4RejectsUnimplementedRuntimeFeatures)
     config_.tp_degree = 2;
     auto rejected = TPPPValidator::validate(config_, model_);
     EXPECT_FALSE(rejected.valid);
-    EXPECT_EQ(rejected.errors.front(), deepseek4::kDenseTensorParallelUnimplemented);
+    EXPECT_EQ(rejected.errors.front(), deepseek4::kDenseTensorParallelDomainRequired);
     config_.tp_degree = 1;
 
     config_.pp_degree = 2;

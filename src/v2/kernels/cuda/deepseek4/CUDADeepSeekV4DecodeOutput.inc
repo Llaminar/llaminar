@@ -37,6 +37,7 @@ namespace
         const void *floatingWeights;
         std::int8_t *codes;
         float *scales;
+        int columns;
         unsigned groupsTiles;
         unsigned partitions;
         unsigned blocksPerPartition;
@@ -54,13 +55,14 @@ namespace
     using Program = native_projection::DecodeKind;
 
     /**
-     * @brief Publish the original local projections and HC trunk on the caller's timeline.
+     * @brief Publish the original local projections on the caller's timeline.
      * @tparam Kind Compiled arithmetic inventory selected cold from the prepared source.
+     * @tparam WriteHC True only when the projection requires no intervening sum.
      * @param args Original exact-row operands and original partition schedule.
      * @param scratch CTA-exclusive backing reused only after the preceding role's join.
      * @param grid Parent grid. Callers with an FFN reader join this output before using the trunk.
      */
-    template <Program Kind>
+    template <Program Kind, bool WriteHC = true>
     __device__ __forceinline__ void publishDecodeAttentionOutput(const DecodeOutputArgs &args,
         DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
@@ -81,7 +83,7 @@ namespace
                     args.codes + block * 32u, args.scales + block, lane);
             grid.sync();
 
-            const auto columns = static_cast<unsigned>(args.hc.hidden);
+            const auto columns = static_cast<unsigned>(args.columns);
             const auto tiles = (columns + 31u) / 32u;
             for (auto tile = blockIdx.x; tile < tiles; tile += gridDim.x)
             {
@@ -91,7 +93,7 @@ namespace
                 if (warp == 0u && col < columns)
                 {
                     args.projection[col] = value;
-                    publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
+                    if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
             }
         }
@@ -100,7 +102,7 @@ namespace
             constexpr auto encoding = Kind == Program::F32 ? floating::NativeWeight::FP32 :
                 Kind == Program::F16 ? floating::NativeWeight::FP16 : floating::NativeWeight::BF16;
             const int reduction = args.a.rank * args.a.groups;
-            for (auto col = blockIdx.x; col < static_cast<unsigned>(args.hc.hidden); col += gridDim.x)
+            for (auto col = blockIdx.x; col < static_cast<unsigned>(args.columns); col += gridDim.x)
             {
                 const std::size_t base = static_cast<std::size_t>(col) * reduction;
                 const float value = floating::originalBlockDot(reduction,
@@ -110,7 +112,7 @@ namespace
                 if (threadIdx.x == 0u)
                 {
                     args.projection[col] = value;
-                    publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
+                    if constexpr (WriteHC) publishHCColumn(args.hc, 0u, static_cast<int>(col), value);
                 }
                 // The next column must not replace cross-warp partials under
                 // this column's first warp before its publication completes.
@@ -119,13 +121,28 @@ namespace
         }
     }
 
-    /** @brief Native standalone replay owner of the same original output publications. */
-    template <Program Kind>
+    /** @brief Native projection producer, with an HC epilogue only for an unpartitioned operand. */
+    template <Program Kind, bool WriteHC>
     __global__ __launch_bounds__(kThreads, Kind == Program::Native ? 2 : 4)
     void decodeAttentionOutputKernel(const __grid_constant__ DecodeOutputArgs args)
     {
         __shared__ DecodeOutputScratch scratch;
-        publishDecodeAttentionOutput<Kind>(args, scratch, cooperative_groups::this_grid());
+        publishDecodeAttentionOutput<Kind, WriteHC>(args, scratch, cooperative_groups::this_grid());
+    }
+
+    /** @return The compiled entry for the original arithmetic and explicit graph output role. */
+    template <bool WriteHC>
+    const void *decodeOutputEntry(Program kind)
+    {
+        switch (kind)
+        {
+            case Program::Q8: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Q8, WriteHC>);
+            case Program::Native: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Native, WriteHC>);
+            case Program::F32: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F32, WriteHC>);
+            case Program::F16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F16, WriteHC>);
+            case Program::BF16: return reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::BF16, WriteHC>);
+        }
+        throw std::invalid_argument("DeepSeek-V4 decode output requires a known native encoding");
     }
 
     /** @brief Count original grouped output tiles, including a partial tile per owned group. */
@@ -145,11 +162,12 @@ namespace
         unsigned usefulTiles;
     };
 
-    /** @brief Form the immutable native arguments shared by standalone and resident post attention. */
-    DecodeOutputArgs decodeOutputArguments(const DecodeOutputBinding &binding, unsigned partitions, unsigned blocksPerPartition)
+    /** @brief Form the immutable native arguments of the shared projection arithmetic. */
+    DecodeOutputArgs decodeOutputArguments(const AttentionOutputPartialBinding &binding, unsigned partitions,
+        unsigned blocksPerPartition, const HCWriteArgs &trunk = {})
     {
-        DecodeOutputArgs args{.a = binding.lowRank, .hc = binding.trunk, .projection = binding.projection,
-            .native = {}, .floatingWeights = nullptr, .codes = nullptr, .scales = nullptr,
+        DecodeOutputArgs args{.a = binding.lowRank, .hc = trunk, .projection = binding.partial.data(),
+            .native = {}, .floatingWeights = nullptr, .codes = nullptr, .scales = nullptr, .columns = binding.columns,
             .groupsTiles = groupedTiles(binding.lowRank), .partitions = partitions, .blocksPerPartition = blocksPerPartition};
         if (const auto *const d = std::get_if<NativeDecodeProjection>(&binding.outputWeights))
         {
@@ -161,19 +179,27 @@ namespace
         return args;
     }
 
-    /** @brief Validate original formats, artifact geometry and useful roles before native residency admission. */
-    PreparedDecodeOutput prepareDecodeOutput(DeviceId device, const DecodeOutputBinding &binding)
+    /** @return Projection coordinates shared by an unpartitioned output and a collective producer. */
+    AttentionOutputPartialBinding projectionRole(const DecodeOutputBinding &binding)
+    {
+        const auto columns = binding.trunk.hidden;
+        return {binding.lowRank, binding.outputWeights,
+            binding.projection && columns > 0 ? std::span{binding.projection, static_cast<std::size_t>(columns)} : std::span<float>{},
+            columns, binding.codes, binding.scales};
+    }
+
+    /** @brief Validate the exact native projection and choose useful work, without requiring an HC destination. */
+    PreparedDecodeOutput prepareDecodePartial(DeviceId device, const AttentionOutputPartialBinding &binding)
     {
         const auto &a = binding.lowRank;
-        const auto &hc = binding.trunk;
-        if (!device.is_cuda() || !originalSingleRow(a.extent) || !originalSingleRow(hc.extent) ||
+        if (!device.is_cuda() || !originalSingleRow(a.extent) ||
             a.groups <= 0 || a.rank <= 0 || a.groupWidth <= 0 || a.rank > std::numeric_limits<int>::max() / a.groups ||
-            !a.weight || !a.input || !a.output || a.input == a.output || a.output == binding.projection ||
-            !binding.projection || binding.projection != hc.block ||
-            hc.hidden <= 0 || hc.hc <= 0 || hc.hc > 4 || !hc.post || !hc.comb || !hc.trunk || !hc.output ||
+            !a.weight || !a.input || !a.output || a.input == a.output || a.output == binding.partial.data() ||
+            a.input == binding.partial.data() || !binding.partial.data() || binding.columns <= 0 ||
+            binding.partial.size() != static_cast<std::size_t>(binding.columns) ||
             (a.format != WeightFormat::Q8_0 && a.format != WeightFormat::FP32 && a.format != WeightFormat::BF16) ||
             (a.format == WeightFormat::Q8_0 && a.groupWidth % 32))
-            throw std::invalid_argument("DeepSeek-V4 decode output requires original exact row and distinct phase operands");
+            throw std::invalid_argument("DeepSeek-V4 decode projection requires one exact FP32 partial and distinct operands");
         const int reduction = a.groups * a.rank;
         const bool nativeWeight = std::holds_alternative<NativeDecodeProjection>(binding.outputWeights);
         if (nativeWeight ? (reduction % 32 || binding.codes.size() != static_cast<std::size_t>(reduction) ||
@@ -184,27 +210,45 @@ namespace
             throw std::invalid_argument("DeepSeek-V4 decode output has no exact original K32 workspace views");
 
         const auto projection = native_projection::prepareDecodeProjection(
-            device, binding.outputWeights, hc.hidden, reduction, binding.projection);
+            device, binding.outputWeights, binding.columns, reduction, binding.partial.data());
         constexpr unsigned warps = kThreads / 32u;
         const auto packTiles = nativeWeight ? (static_cast<unsigned>(reduction / 32) + warps - 1u) / warps : 0u;
         return {decodeOutputArguments(binding, projection.partitions, projection.blocksPerPartition), projection.kind,
             std::max({groupedTiles(a), projection.tiles, packTiles})};
+    }
+
+    /** @brief Authenticate the local HC epilogue when the projection is already complete. */
+    PreparedDecodeOutput prepareDecodeOutput(DeviceId device, const DecodeOutputBinding &binding)
+    {
+        const auto &hc = binding.trunk;
+        if (!originalSingleRow(hc.extent) || !binding.projection || binding.projection != hc.block ||
+            hc.hidden <= 0 || hc.hc <= 0 || hc.hc > 4 || !hc.post || !hc.comb || !hc.trunk || !hc.output)
+            throw std::invalid_argument("DeepSeek-V4 decode output requires the original HC epilogue");
+        auto prepared = prepareDecodePartial(device, projectionRole(binding));
+        prepared.arguments.hc = hc;
+        return prepared;
     }
 }
 
 DecodeOutputProgram DecodeOutputProgram::prepare(DeviceId device, DecodeOutputBinding binding,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
-    const auto output = prepareDecodeOutput(device, binding);
-    const void *fn = nullptr;
-    switch (output.arithmetic)
-    {
-        case Program::Q8: fn = reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Q8>); break;
-        case Program::Native: fn = reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::Native>); break;
-        case Program::F32: fn = reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F32>); break;
-        case Program::F16: fn = reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::F16>); break;
-        case Program::BF16: fn = reinterpret_cast<const void *>(&decodeAttentionOutputKernel<Program::BF16>); break;
-    }
+    return prepareRole(device, binding, workspaceGeneration, reserve);
+}
+
+DecodeOutputProgram DecodeOutputProgram::preparePartial(DeviceId device, AttentionOutputPartialBinding binding,
+    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+{
+    return prepareRole(device, binding, workspaceGeneration, reserve);
+}
+
+DecodeOutputProgram DecodeOutputProgram::prepareRole(DeviceId device, Binding binding,
+    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+{
+    const auto *const complete = std::get_if<DecodeOutputBinding>(&binding);
+    const auto output = complete ? prepareDecodeOutput(device, *complete)
+        : prepareDecodePartial(device, std::get<AttentionOutputPartialBinding>(binding));
+    const auto *const fn = complete ? decodeOutputEntry<true>(output.arithmetic) : decodeOutputEntry<false>(output.arithmetic);
     const auto native = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
     return {binding, native, std::min(output.usefulTiles, native.maximumGrid()),
@@ -213,7 +257,9 @@ DecodeOutputProgram DecodeOutputProgram::prepare(DeviceId device, DecodeOutputBi
 
 void DecodeOutputProgram::record(void *stream, std::uint64_t workspaceGeneration) const
 {
-    auto args = decodeOutputArguments(binding_, partitions_, blocks_per_partition_);
+    const auto *const complete = std::get_if<DecodeOutputBinding>(&binding_);
+    auto args = complete ? decodeOutputArguments(projectionRole(*complete), partitions_, blocks_per_partition_, complete->trunk)
+        : decodeOutputArguments(std::get<AttentionOutputPartialBinding>(binding_), partitions_, blocks_per_partition_);
     void *params[] = {&args};
     Boundary::launch(native_, params, blocks_, stream, workspaceGeneration);
 }

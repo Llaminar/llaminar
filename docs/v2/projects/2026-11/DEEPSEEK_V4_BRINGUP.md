@@ -508,11 +508,11 @@ Target: the vLLM `--tensor-parallel-size=2` deployment, generalized to
 rank-local dense TP over N homogeneous CUDA participants and node-local CPU
 TP over NUMA endpoints, reusing the Qwen35MoE LocalTP machinery (per-device
 symmetric graphs, graph-visible collectives, one TensorParallelConfig
-authority, per-participant arenas). Only the geometry layer below is
-implemented; the admission contract still rejects every multi-participant
-continuation.
+authority, per-participant arenas). The native source and weight BOM use the
+geometry below. Execution admission still rejects every multi-participant
+continuation; pricing and preparing a weight rectangle are not graph support.
 
-**Partition** (`DeepSeekV4TensorParallelGeometry`, implemented, not wired).
+**Partition** (`DeepSeekV4TensorParallelGeometry`).
 wo_a reads H/G = 8 consecutive heads per group, so each participant owns a
 contiguous run of complete groups and exactly their heads, and its local
 attention output is already wo_a's local input. Groups split equally with the
@@ -520,13 +520,36 @@ remainder on the earliest participants: N = 2 gives 32/32 heads, N = 3
 gives 24/24/16 (`TensorParallelConfig::equalSplit` would give 22/21/21 and
 cut a group), N = 4 gives 16 each, up to N = G = 8.
 
-| Operand | TP form | Interval of the original tensor |
+| Original `blk.<layer>.` operand | TP form | Original-axis start; extent (Flash) |
 |---|---|---|
-| `attn_q_b` | column-parallel (output rows) | `[head_start*512, head_count*512)` |
-| `attn_sinks` | per head | `[head_start, head_count)` |
-| `attn_output_a` (grouped) | output rows by group | `[group_start*1024, group_count*1024)` |
-| `attn_output_b` | input-parallel + one TP sum of `ATTN_PROJ` | columns `[group_start*1024, group_count*1024)` |
-| `attn_q_a`, `attn_kv`, norms, compressors, indexer, HC mixers | replicated | full |
+| `attn_q_b.weight` | column-parallel (output rows) | `head_start*512`; `head_count*512` |
+| `attn_sinks.weight` | per-head FP32 vector | `head_start`; `head_count` |
+| `attn_output_a.weight` (grouped) | output rows by group | `group_start*1024`; `group_count*1024` |
+| `attn_output_b.weight` | input-parallel (K), then one TP sum of `ATTN_PROJ` | `group_start*1024`; `group_count*1024` |
+| `attn_q_a`, `attn_kv`, norms, compressors, `indexer.attn_q_b` and other indexer operands, HC mixers | replicated | full |
+
+**Native weight milestone.** `bindParticipants` projects ordered membership
+into the existing `TensorParallelConfig`, with the original latent replicated.
+Both `WeightManager` and `WeightShardGeometryResolver` authenticate the selected
+rank against the whole-group partition and resolve the same original native
+weight window. The existing GPU load ring reads `q_b`/`wo_b` directly from
+those original rectangles, without owning compact CPU matrix copies. `wo_a`
+and sinks retain exact native slices for the ordinary TransferEngine upload;
+their device allocations hold independent PMA claims through retirement.
+Preparing a K shard never dequantizes or rounds an original block boundary.
+The weight BOM prices each replica on each consuming allocator and uses the
+existing prepared-pool layout for the local matrix.
+None of those bytes represent attention collective traffic. The future `wo_b`
+TP sum consumes one hidden-width partial per *live* row per participant.
+
+The focused model-free gates are `V2_Integration_DeepSeekV4TensorParallelWeights`
+and `V2_Integration_CUDA_DeepSeekV4ShardReplay`. The CUDA test builds a sparse
+GGUF with Flash-width projection operands and freezes three logical source
+windows (24/24/16 heads). Only one participant at a time binds the physical
+CUDA device; independent original-coordinate Q8 dots guard the projection
+outputs. It verifies repeated native captures and participant-ordered reduction
+of `wo_b` partials, not NCCL or multi-device inference. There is no full-model
+memory, throughput or quality claim from this fixture.
 
 State banks are replicated: every head of every participant reads the one
 shared 512-wide latent (K == V), so each participant keeps the full raw
@@ -574,14 +597,12 @@ against single-device, and byte-identical replays of the same TP topology.
    near the TP declaration), `MoEOverlayLocalCapacityPlanner`,
    `RankMemoryPlanInputs`, `preservesModelShardOwnership` and
    `TPPPValidator`, mirroring the QFN `TensorParallelAssignmentDeclaration`
-   path. Its intervals must equal `DeepSeekV4TensorParallelGeometry`.
-2. Schema sharding in `DeepSeekV4SchemaFactory::getWeightShardingConfig`:
-   `attn_q_b` column-parallel by heads (exact `.attn_q_b.weight` pattern; the
-   substring also matches `indexer.attn_q_b`, which stays replicated),
-   `attn_sinks` by heads, `attn_output_a` rows and `attn_output_b` columns by
-   proportional heads. Verify 1-D F32 sink slicing, native row/column slicing
-   (1024-column slices are block-aligned for every codebook) and the prepared
-   weight identity contracts.
+   path. These serving entrypoints must consume the native source milestone's
+   `DeepSeekV4TensorParallelGeometry::bindParticipants` rather than independently
+   recomputing query intervals.
+2. Weight schema, native loader and per-participant weight sizing are independent
+   of distributed execution. The focused fixtures include exact FP32 vector reads,
+   original native matrix/codebook blocks and prepared ownership.
 3. Graph: `DeepSeekV4Graph::buildAttentionGraph` uses the shard's heads in
    `q_norm_rope`, `SparseAttention` and the sink binding, its groups in
    `GroupedProjection`, local K for `wo_b`, then `addWoAllreduce`. The
@@ -589,8 +610,8 @@ against single-device, and byte-identical replays of the same TP topology.
 4. Arena: `getResolverConfig`/`applyDeepSeekV4BufferGeometry` and
    `ActivationMemoryEstimator::declareSchemaStorage` take the shard;
    extend `AdmittedRootsEqualTheActualGraphInventory` to N = 2, 3, 4.
-5. PMA weight BOM per participant (sharded q_b/sinks/wo_a/wo_b, replicated
-   rest) through the existing weight-shard geometry.
+5. Compose the native participant weight BOM with the graph's exact workspace,
+   arena, replicated state and runtime collective roots in the complete rank plan.
 6. MoE on the TP continuation: sqrt-softplus and hash routing (token ids),
    `exp_probs_b` bias, clamped SwiGLU and the ungated shared expert on the
    continuation's expert paths (GateUpOwnedDownColumns is the homogeneous

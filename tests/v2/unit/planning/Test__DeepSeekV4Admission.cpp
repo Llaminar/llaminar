@@ -23,6 +23,7 @@
 #include "execution/debug/BufferRole.h"
 #include "memory/GraphArenaStorageLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
@@ -273,6 +274,68 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
         }
 }
 
+
+/** @test The actual resolver and physical admission consume the same unequal participant intervals. */
+TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroups)
+{
+    // A real TP plan requires at least one aligned FFN tile per member.
+    const auto directory = test::deepSeekV4MetadataFixture(512, {64, 16, 128, 32, 8, 32, 2, 64, 256});
+    const auto profile = ModelMemoryProfile::fromGGUF(directory);
+    ASSERT_TRUE(profile.deepseek_v4);
+    constexpr int rows = 3, context = 256;
+    for (const int width : {3, 5})
+    {
+        std::vector<DeviceId> devices;
+        for (int p = 0; p < width; ++p) devices.push_back(DeviceId::cuda(p));
+        const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, width);
+        const auto tp = std::make_shared<TensorParallelConfig>(partition.bindParticipants(devices, profile.d_ff, profile.vocab_size));
+        for (const auto &assignment : tp->assignments())
+        {
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " participant=" << assignment.local_rank);
+            GraphConfig config;
+            DeepSeekV4GraphConfigBuilder::populateFromDirectory(directory, config);
+            config.default_device = assignment.device;
+            config.max_seq_len = context;
+            config.max_activation_rows = rows;
+            config.max_request_count = 1;
+            config.tp_config = tp;
+            config.local_rank = assignment.local_rank;
+            config.local_n_heads = assignment.head_count;
+            config.local_n_kv_heads = assignment.kv_head_count;
+            config.qkv_column_parallel = true;
+            DeepSeekV4Graph graph(config, nullptr);
+            const auto schema = graph.getSchema();
+            const auto resolver = graph.getResolverConfig(rows);
+            const auto graphLayout = GraphArenaStorageLayout::resolve(schema, resolver, {});
+            ActivationGraphMemoryGeometry geometry{
+                .batch_size = 1, .resident_graph_rows = rows, .context_tokens = context,
+                .local_d_ff = config.d_ff, .local_n_heads = assignment.head_count,
+                .local_n_kv_heads = assignment.kv_head_count, .local_vocab = config.vocab_size,
+                .last_layer = config.n_layers - 1, .total_shards = width,
+                .shard_index = assignment.local_rank, .shared_tp_assignment = assignment};
+            const auto admitted = ActivationMemoryEstimator::declareSchemaStorage(profile, geometry, assignment.device);
+            for (const auto &declaration : deepSeekV4BufferDeclarations())
+            {
+                const auto find = [&](const auto &layout) {
+                    return std::find_if(layout.entries().begin(), layout.entries().end(),
+                        [&](const auto &entry) { return entry.id == declaration.id; });
+                };
+                const auto slot = find(graphLayout), claim = find(admitted);
+                ASSERT_NE(slot, graphLayout.entries().end());
+                ASSERT_NE(claim, admitted.entries().end());
+                EXPECT_EQ(slot->descriptor.shape, claim->descriptor.shape) << declaration.spec.name;
+            }
+            const auto &formula = resolver.custom_formulas;
+            const auto groups = 8 / width + (assignment.local_rank < 8 % width);
+            EXPECT_EQ(formula.at("dsv4_q_width"), std::size_t(groups) * 2 * config.head_dim);
+            EXPECT_EQ(formula.at("dsv4_oa_width"), std::size_t(groups) * 32);
+            EXPECT_EQ(formula.at("dsv4_idx_q_width"), 128u);
+            EXPECT_GT(ActivationMemoryEstimator::estimate(profile, geometry, assignment.device), 0u);
+            geometry.shared_tp_assignment->head_start++;
+            EXPECT_THROW((void)ActivationMemoryEstimator::estimate(profile, geometry, assignment.device), std::invalid_argument);
+        }
+    }
+}
 
 /**
  * @test Memory admission and the live cache owner derive identical prefix

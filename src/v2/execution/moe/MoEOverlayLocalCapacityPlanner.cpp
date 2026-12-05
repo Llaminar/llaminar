@@ -986,6 +986,16 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
+                if (profile.deepseek_v4)
+                {
+                    const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
+                    if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
+                        !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
+                            [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
+                        throw std::invalid_argument("DeepSeek-V4 overlay BOM lacks the original dense TP assignment");
+                    config.bindTensorParallelAssignment(retained->forRank(config.shard_index));
+                    return;
+                }
                 std::vector<float> weights = configured_weights;
                 if (weights.empty())
                     weights.assign(devices.size(), 1.0f);

@@ -19,6 +19,7 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
 #include "config/GDNHeadAssignment.h"
@@ -317,7 +318,18 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("DeepSeek-V4 activation admission requires explicit runtime context capacity");
         applyDeepSeekV4BufferLayout(schema);
-        applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens);
+        if (geometry.total_shards > 1)
+        {
+            const auto &assignment = geometry.shared_tp_assignment;
+            if (!assignment || assignment->device != device || assignment->local_rank != geometry.shard_index ||
+                assignment->head_count != geometry.local_n_heads || assignment->kv_head_count != geometry.local_n_kv_heads)
+                throw std::invalid_argument("DeepSeek-V4 arena admission requires its original TP participant");
+            const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, geometry.total_shards);
+            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens,
+                                         partition.shardForAssignment(*assignment));
+        }
+        else
+            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens);
     }
     const bool retained_mtp = geometry.retained_mtp_candidate_rows > 0;
     auto layout = GraphArenaStorageLayout::resolve(schema, resolver, {
@@ -720,7 +732,8 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
     // elsewhere (deepSeekV4ArenaExtensionBytes minus the widened trunk).
     const std::size_t trunk = checkedMultiply(2u * static_cast<size_t>(rows),
         checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
-    if (dsv4 + trunk != deepSeekV4ArenaExtensionBytes(*profile.deepseek_v4, rows, geometry.context_tokens))
+    const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, geometry.total_shards);
+    if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens))
         throw std::logic_error("DeepSeek-V4 schema roots disagree with the declared extension inventory");
     if (geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
         bytes = checkedAdd(bytes, MoEProjectionArenaGeometry::resolve(profile, geometry.total_shards).bytes(

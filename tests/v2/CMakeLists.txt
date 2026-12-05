@@ -1116,7 +1116,24 @@ add_v2_test(V2_Integration_DeepSeekV4CompactKVContracts
     NO_MODELS
     NO_MPI
 )
+add_executable(v2_test_deepseek4_tp_weights unit/models/deepseek4/Test__DeepSeekV4TensorParallelWeights.cpp)
+target_include_directories(v2_test_deepseek4_tp_weights PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_deepseek4_tp_weights PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4TensorParallelWeights
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_tp_weights>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;TP;Loaders;PhysicalMemoryAuthority;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4TensorParallelWeights)
 if(HAVE_CUDA)
+    add_executable(v2_test_deepseek4_cuda_shard_replay integration/kernels/deepseek4/Test__DeepSeekV4CUDAShardReplay.cpp)
+    target_include_directories(v2_test_deepseek4_cuda_shard_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(v2_test_deepseek4_cuda_shard_replay PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4ShardReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_shard_replay>
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;TP;GraphCapture;Replay;PhysicalMemoryAuthority;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ShardReplay)
     # CUDA replay of the compact-KV kernels against the CPU bundle (byte-exact
     # QAT/packing incl. subnormals under fast-math FTZ, bit-identical indexer
     # scores, bounded-scratch selection) and the captured production stages
@@ -1131,7 +1148,7 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
+            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1205,6 +1222,13 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedHCReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.CountedHCReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 90)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedHCReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPackedExpertDecodeReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay

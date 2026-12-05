@@ -25,6 +25,8 @@
 #include "TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "models/deepseek4/DeepSeekV4TopologySupport.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include <algorithm>
 #include <span>
 #include "../interfaces/IModelContext.h"
@@ -216,10 +218,9 @@ namespace llaminar2
          * @brief Reject runtime features the DeepSeek-V4 graph does not implement yet.
          *
          * The prefix cache archives DeepSeek-V4's model-owned attention banks
-         * through DeepSeekV4AuxiliaryState and is supported. MTP/DSpark, dense
-         * TP and PP have no DeepSeek-V4 graph. Multi-device placement uses
-         * ExpertOverlay (`--expert-tier`) with a single-participant
-         * continuation, which is supported.
+         * through DeepSeekV4AuxiliaryState. Dense TP requires the original
+         * complete native CUDA text continuation; ordinary single-continuation
+         * ExpertOverlay remains independent. MTP/DSpark and PP are not admitted.
          *
          * The scalar degrees alone are not sufficient: a MoE request's simple
          * TP selectors are retired when its single-domain ExpertOverlay is
@@ -236,7 +237,30 @@ namespace llaminar2
             if (config.mtp.enabled)
                 result.addError("DeepSeek V4: MTP/DSpark speculative decoding unimplemented; omit --mtp");
             if (denseOwnerParticipantCount(config) > 1)
-                result.addError(deepseek4::kDenseTensorParallelUnimplemented);
+            {
+                try
+                {
+                    const auto *const plan = config.moe_routed_expert_plan.get();
+                    const auto *const source = model.ggufDirectory();
+                    if (!plan || !source)
+                    {
+                        result.addError(deepseek4::kDenseTensorParallelDomainRequired);
+                    }
+                    else
+                    {
+                        const DeepSeekV4Config exact(*source);
+                        const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
+                        (void)deepseek4::DenseCUDADomain::bind(*plan, geometry);
+                        if (config.batch_size != 1 || !config.mmproj_path.empty() ||
+                            config.tp_allreduce_precision_override != "fp32")
+                            throw std::invalid_argument("DeepSeek-V4 dense TP requires one text request, no image tower, and explicit FP32 collective precision");
+                    }
+                }
+                catch (const std::invalid_argument &error)
+                {
+                    result.addError(error.what());
+                }
+            }
             if (config.pp_degree > 1 || config.pp_stage_definitions.size() > 1)
                 result.addError(deepseek4::kPipelineParallelUnimplemented);
         }
@@ -289,6 +313,20 @@ namespace llaminar2
         {
             try
             {
+                if (model.architecture() == "deepseek4" && config.moe_routed_expert_plan && model.ggufDirectory())
+                {
+                    const DeepSeekV4Config exact(*model.ggufDirectory());
+                    const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
+                    const auto count = config.tp_devices.size();
+                    if (count > 1)
+                    {
+                        const auto checked = deepseek4::DenseCUDADomain::bind(*config.moe_routed_expert_plan, geometry);
+                        if (checked.domain().participants != config.tp_devices)
+                            throw std::invalid_argument("DeepSeek-V4 dense TP assignment names another physical domain");
+                        return;
+                    }
+                    // A singleton still follows the generic single-device checks.
+                }
                 if(model.architecture()=="qwen4exp")
                 {
                     const auto *directory=model.ggufDirectory();

@@ -291,6 +291,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
 
     using Source = MoEOverlayActivationBatchInventory::SourceKind;
     const auto &runtime = request.rank_plan.runtime;
+    const bool deepseek_dense_tp = request.model.deepseek_v4 && runtime.retained_local_tp_assignment;
     // Retained ordinary DeepSeek-V4 ingress always borrows its original chunk
     // count, even when that chunk can contain only one row. Other arrival
     // operators add sites to this same native owner, not another pool.
@@ -305,9 +306,41 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
                                                             : CUDAArrivalOwnerRole::Prefill,
             request.model_graph_topology_variant_count, sites});
     };
-    const auto addSource = [&](const auto &source, std::size_t sites_per_layer) {
-        addOwner(source, captured_graph_memory_detail::checkedMultiply(sites_per_layer, source.model_layers.size(),
-            "CUDA counted prefill sites overflow the original parent"));
+    const auto addSource = [&](const auto &source, std::size_t overlay_sites_per_layer) {
+        namespace bytes = captured_graph_memory_detail;
+        auto count = bytes::checkedMultiply(overlay_sites_per_layer, source.model_layers.size(),
+            "CUDA counted prefill sites overflow the original parent");
+        const auto ingress = ingressSitesPerLayer(source);
+        if (deepseek_dense_tp && (ingress || source.kind == Source::Decode))
+        {
+            using Phase = deepseek4::CUDAArrivalPhase;
+            const auto &model = *request.model.deepseek_v4;
+            if (source.model_layers.size() != model.layers || source.model_layers.front() != 0 ||
+                source.model_layers.back() != static_cast<int>(model.layers) - 1)
+                throw std::invalid_argument("DeepSeek-V4 dense TP native handles require the complete original layer roster");
+            if (source.kind == Source::Decode)
+            {
+                const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, model.layers, model.csa_layers, false, false);
+                result.add({CUDAArrivalOwnerRole::SerialDecode, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, request.model_graph_topology_variant_count, sites});
+                result.add({CUDAArrivalOwnerRole::GenerationParent, request.model_graph_topology_variant_count, sites});
+                return;
+            }
+            // The retained full-depth prefill family can own both entry and
+            // terminal publication (including terminal-request graph shapes).
+            const auto sites = deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, model.layers, model.csa_layers, true, true);
+            if (sites > std::numeric_limits<std::size_t>::max() - count)
+                throw std::overflow_error("DeepSeek-V4 total prefill arrival sites overflow size_t");
+            count += sites;
+        }
+        else
+        {
+            const auto sites = bytes::checkedMultiply(ingress, source.model_layers.size(), "CUDA prefill ingress sites overflow");
+            if (sites > std::numeric_limits<std::size_t>::max() - count)
+                throw std::overflow_error("CUDA total prefill arrival sites overflow size_t");
+            count += sites;
+        }
+        addOwner(source, count);
     };
     // Host ticket units are compilation fragments of the same original
     // parent executable, not another native pool per layer. Its one live
@@ -357,7 +390,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             [](const auto &member) { return member.owned_by_current_rank && member.local_device.is_cuda(); });
     if (!native_transport)
     {
-        for (const auto &source : sources.sources()) addSource(source, ingressSitesPerLayer(source));
+        for (const auto &source : sources.sources()) addSource(source, 0u);
         return result;
     }
 
@@ -379,7 +412,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
         // owners. Its epoch-owned archive role never emits an attached owner.
         if (source.kind != Source::PrefillBucket && source.kind != Source::RequestPrefill)
         {
-            addSource(source, ingressSitesPerLayer(source));
+            addSource(source, 0u);
             continue;
         }
         const auto declaration = declare({
@@ -391,7 +424,7 @@ CapturedCUDAArrivalOwnerInventory cudaContinuationArrivalOwners(
             .top_k = static_cast<std::uint64_t>(request.model.expert_used_count),
             .minimum_routed_rows = runtime.moe_routed_prefill.least_loaded_min_routed_rows,
         }, Arrival::Transport::NativeLocalTP);
-        addSource(source, declaration.sites() + ingressSitesPerLayer(source));
+        addSource(source, declaration.sites());
     }
     if (maintenance)
     {

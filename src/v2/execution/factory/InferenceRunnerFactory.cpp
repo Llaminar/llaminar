@@ -2758,6 +2758,23 @@ namespace llaminar2
         };
         auto tp_config = [&]
         {
+            if (graph_config.deepseek_v4)
+            {
+                // The prepared store already owns the source-coordinate windows.
+                // Do not infer the graph's query or shared-expert intervals from
+                // local device weights (generic GQA splitting can cut a group).
+                if (!retained_assignment || !retained_assignment->validate() ||
+                    declared_placement != TensorParallelMainPlacement::FullMainRankLocal ||
+                    local_tp_ctx->backend() != CollectiveBackendType::NCCL ||
+                    retained_assignment->worldSize() != tp_degree ||
+                    retained_assignment->totalHeads() != graph_config.n_heads || retained_assignment->totalKVHeads() != 1 ||
+                    !std::equal(local_tp_ctx->devices().begin(), local_tp_ctx->devices().end(),
+                        retained_assignment->assignments().begin(), [](const auto &device, const auto &member) {
+                            return device.toLocalDeviceId() == member.device;
+                        }))
+                    throw std::invalid_argument("DeepSeek-V4 graph requires its prepared continuation TP assignment");
+                return *retained_assignment;
+            }
             if(!graph_config.flash_next)
                 return bindShared(TensorParallelConfig::fromLocalTPContext(
                     *local_tp_ctx, graph_config.n_heads, graph_config.n_kv_heads, graph_config.d_ff, graph_config.vocab_size));

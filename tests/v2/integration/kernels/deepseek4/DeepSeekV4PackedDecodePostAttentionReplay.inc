@@ -255,7 +255,7 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
                 span(shared).subspan(1, width)};
         }
         const backend::PackedDecodePostAttentionBinding binding{
-            .attention = {grouped, projectionWeights, wo.data, attentionHC,
+            .attention = backend::DecodeOutputBinding{grouped, projectionWeights, wo.data, attentionHC,
                 allFloatingRoles ? std::span<std::int8_t>{} : projectionRows,
                 allFloatingRoles ? std::span<float>{} : projectionNorms},
             .ffnMix = {Weight{Weight::Encoding::FP32, mixWeight.data, mixWidth, hc * width}, mixes.data, mixWidth},
@@ -294,6 +294,20 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
         ASSERT_TRUE(graph.endCapture());
         ASSERT_EQ(graph.computeNodeCount(), 1u);
         ASSERT_TRUE(graph.instantiate());
+        auto suffixBinding = binding;
+        suffixBinding.attention = backend::ReducedAttentionHCBinding{attentionHC, {}, {}};
+        foreign = suffixBinding;
+        foreign.localOwnership = Owner::ParticipantAssigned;
+        foreign.boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::AcquiredRuntimeOwner};
+        EXPECT_THROW((void)backend::PackedDecodePostAttentionProgram::prepare(device, foreign, generation), std::invalid_argument);
+        const auto suffix = backend::PackedDecodePostAttentionProgram::prepare(device, suffixBinding, generation,
+            llaminar2::NativeCoResidencyReservation::reserveProcessors(1u));
+        llaminar2::CUDAGraphCapture suffixGraph(stream_, ordinal);
+        ASSERT_TRUE(suffixGraph.beginCapture());
+        suffix.record(stream_, generation);
+        ASSERT_TRUE(suffixGraph.endCapture());
+        ASSERT_EQ(suffixGraph.computeNodeCount(), 1u);
+        ASSERT_TRUE(suffixGraph.instantiate());
         const auto project = [&](const float *a, const float *b, float *c, int n, int k) {
             const float *av[]{a}, *bv[]{b};
             float *cv[]{c};
@@ -435,6 +449,19 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
                 const auto hits = std::count(selected.begin(), selected.end(), static_cast<float>(e));
                 EXPECT_EQ(published[0].decode_histogram[e], hits);
                 EXPECT_EQ(published[0].decode_local_histogram[e], hits);
+            }
+            // Borrow the recorded complete output as the suffix input. Its
+            // local wo_a and projection pack banks must stay entirely unused.
+            reset();
+            upload(wo, reference[1]);
+            ASSERT_TRUE(suffixGraph.launch());
+            EXPECT_EQ(download(low), std::vector<float>(low.count, guard));
+            EXPECT_EQ(download(projectionCodes), std::vector<std::int8_t>(projectionCodes.count, -128));
+            EXPECT_EQ(download(projectionScales), std::vector<float>(projectionScales.count, guard));
+            for (std::size_t i = 1; i < observed.size() - 1; ++i)
+            {
+                const auto v = download(*observed[i]);
+                EXPECT_EQ(std::memcmp(v.data(), reference[i].data(), v.size() * sizeof(float)), 0) << "suffix bank " << i;
             }
         }
     }

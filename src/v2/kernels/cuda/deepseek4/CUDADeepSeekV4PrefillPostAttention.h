@@ -108,11 +108,49 @@ namespace llaminar2::deepseek4::cuda
 
     using PrefillPostAttentionBoundary = std::variant<DeviceOnlyPostAttention, ColocatedCPUPostAttention>;
 
+    /** @brief Counted wo_a/wo_b producer that cannot publish HC before the explicit TP sum. */
+    class PrefillAttentionPartialProgram final
+    {
+    public:
+        /**
+         * @brief Seal the exact participant-local FP32 partial producer and its loaded resource limits.
+         * @param device Participant owning the admitted workspace and original weights.
+         * @param rows The exact captured device-owned live prefix and allocation geometry.
+         * @param binding Whole-group projection windows and exclusively writable FP32 row bank.
+         * @param workspaceGeneration The retained arena lease generation.
+         * @param reserve Processor reservation for concurrent original services.
+         * @return Immutable producer with no residual or expert side effects.
+         */
+        [[nodiscard]] static PrefillAttentionPartialProgram prepare(DeviceId device, DeviceRowRange rows,
+            const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+
+        /** @brief Record one selector and one cooperative definition; no compute grid executes when empty. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+
+    private:
+        struct Impl;
+        /** @brief Only an authenticated operand image and loaded entry may be retained. */
+        explicit PrefillAttentionPartialProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+
+    /** @brief Suffix starts with the graph's reduced FP32 operand, never with local projection weights. */
+    struct ReducedAttentionHCBinding
+    {
+        HCWriteArgs trunk; ///< Its block is the in-place collective's published output.
+        std::span<std::int8_t> codes; ///< Admitted serially reusable FFN dense bank, unused in decode.
+        std::span<float> scales;
+    };
+
+    /** @brief The original complete output, or a suffix that borrows only the reduced result. */
+    using AttentionHCSource = std::variant<DecodeOutputBinding, ReducedAttentionHCBinding>;
+
     /** @brief Complete host-side prefill program declaration using only original graph operands. */
     struct PackedPrefillPostAttentionBinding
     {
         DeviceRowRange rows;
-        DecodeOutputBinding attention;
+        AttentionHCSource attention;
         DecodeProjectionOutput ffnMix;
         HCReadArgs ffnRead;
         PrefillBF16RouterBinding router;

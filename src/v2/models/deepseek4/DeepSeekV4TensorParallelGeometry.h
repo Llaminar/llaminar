@@ -4,9 +4,9 @@
  *
  * This is the geometry layer of the planned DeepSeek-V4 dense TP (see the
  * bring-up plan, "Dense TP admission and design"). It is metadata-only and is
- * NOT wired into DeepSeekV4Graph, weight slicing or admission: the
- * single-dense-owner contract (DeepSeekV4TopologySupport.h) still rejects every
- * multi-participant continuation until the graph consumes this partition.
+ * consumed by the native source loader and weight BOM. The single-dense-owner
+ * contract still rejects multi-participant execution until the graph consumes
+ * this partition and publishes its attention collective.
  *
  * Partition (N participants, H query heads, G grouped-output groups):
  *
@@ -40,6 +40,7 @@
 #pragma once
 
 #include "DeepSeekV4BufferLayout.h"
+#include "tensors/NativeWeightSource.h"
 
 #include <cstddef>
 #include <span>
@@ -47,6 +48,22 @@
 
 namespace llaminar2
 {
+class TensorParallelConfig;
+struct DeviceShardingAssignment;
+
+/** @return True only for the four exact schema axes owned by this geometry. */
+[[nodiscard]] bool isDeepSeekV4AttentionShardDimension(WeightDimensionType dimension) noexcept;
+
+/**
+ * @brief Describe an original, eligible GGUF dense projection encoding.
+ * @param type Original type, never the prepared runtime codebook.
+ * @param shape Complete GGUF axis order, not a local slice.
+ * @return Source shape and exact on-disk group geometry used by loading and the BOM.
+ * @throws std::invalid_argument For unsupported (including runtime-only) formats.
+ */
+[[nodiscard]] NativeWeightSourceGeometry deepSeekV4AttentionNativeSource(TensorType type,
+    std::vector<std::size_t> shape);
+
 /** @brief Contiguous [start, start + count) interval of one original tensor axis. */
 struct DeepSeekV4Interval
 {
@@ -85,6 +102,28 @@ public:
      */
     static DeepSeekV4TensorParallelGeometry partition(const DeepSeekV4MemoryGeometry &model, int participants);
 
+    /**
+     * @brief Bind the geometry to ordered physical endpoints in the engine's typed TP plan.
+     * @param devices Ordered actual endpoints, with homogeneous storage backend.
+     * @param dff Original FFN width; the common plan owns its partition.
+     * @param vocabulary Original full vocabulary width.
+     * @return Canonical assignments with exact whole-group Q and replicated MQA latent.
+     * @note This grants only source ownership, not graph execution admission.
+     */
+    [[nodiscard]] TensorParallelConfig bindParticipants(const std::vector<DeviceId> &devices,
+        int dff, int vocabulary) const;
+
+    /**
+     * @brief Resolve one native source rectangle from the retained participant and exact schema axis.
+     * @param dimension One of the four DeepSeek-V4 attention source axes.
+     * @param assignment Original participant assignment bound by the caller's typed plan.
+     * @param source Complete original GGUF K/N extent (a sink vector is one K axis).
+     * @return Native on-disk window, without conversion or padding.
+     * @throws std::invalid_argument For foreign ownership, shape, codebook or block cuts.
+     */
+    [[nodiscard]] NativeWeightSourceWindow weightWindow(WeightDimensionType dimension,
+        const DeviceShardingAssignment &assignment, const NativeWeightSourceGeometry &source) const;
+
     /** @return The largest admissible participant count (the number of wo_a groups). */
     static int maximumParticipants(const DeepSeekV4MemoryGeometry &model);
 
@@ -94,6 +133,13 @@ public:
     std::span<const DeepSeekV4AttentionShard> shards() const noexcept { return shards_; }
     /** @return The shard of @p participant. @throws std::out_of_range for an unknown index. */
     const DeepSeekV4AttentionShard &shard(int participant) const;
+
+    /**
+     * @brief Authenticate a retained participant's local Q and replicated latent intervals.
+     * @param assignment Original participant assignment from the caller's owning TP plan.
+     * @return The matching whole-group attention coordinate.
+     */
+    [[nodiscard]] const DeepSeekV4AttentionShard &shardForAssignment(const DeviceShardingAssignment &assignment) const;
 
     /** @return attn_q_b output rows owned by @p participant. */
     DeepSeekV4Interval queryProjectionRows(int participant) const;
@@ -113,6 +159,7 @@ public:
     std::size_t participantArenaExtensionBytes(int participant, int rows, int contextTokens) const;
 
 private:
+    /** @brief Retain the checked original dimensions and completed ordered partition. */
     DeepSeekV4TensorParallelGeometry(DeepSeekV4MemoryGeometry model, std::vector<DeepSeekV4AttentionShard> shards)
         : model_(model), shards_(std::move(shards)) {}
 

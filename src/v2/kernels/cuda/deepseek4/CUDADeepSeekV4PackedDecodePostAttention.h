@@ -60,7 +60,7 @@ namespace llaminar2::deepseek4::cuda
     /** @brief Complete exact-row post-attention roles, independent of capacity-controlled prefill. */
     struct PackedDecodePostAttentionBinding
     {
-        DecodeOutputBinding attention;
+        AttentionHCSource attention;
         DecodeProjectionOutput ffnMix;
         HCReadArgs ffnRead;
         std::span<std::int8_t> mixCodes;

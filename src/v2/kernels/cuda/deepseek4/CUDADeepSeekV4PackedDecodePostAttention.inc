@@ -91,14 +91,19 @@ namespace
     }
 
     /** @brief One participant-local compute owner; CPU progress never waits for this kernel's completion. */
-    template<Program Output, bool Hosted, bool FloatingRoutes>
+    template<Program Output, bool Hosted, bool FloatingRoutes,
+        pa::AttentionHCProducer Producer = pa::AttentionHCProducer::LocalProjection>
     __global__ __launch_bounds__(kThreads) void packedDecodePostAttentionKernel(
         const __grid_constant__ PackedDecodePostArguments a)
     {
         __shared__ PackedDecodePostScratch scratch;
         const auto grid = cooperative_groups::this_grid();
-        publishDecodeAttentionOutput<Output>(a.output, scratch.output, grid);
-        grid.sync();
+        if constexpr (Producer == pa::AttentionHCProducer::LocalProjection)
+        {
+            publishDecodeAttentionOutput<Output>(a.output, scratch.output, grid);
+            grid.sync();
+        }
+        else pa::publishResidentAttentionHC(a.output.hc, 1u, grid);
         publishDecodeFFNRead(a, scratch, grid);
         publishDecodeRoutes<Hosted>(a, scratch, grid);
         if (a.sharedFloating.output)
@@ -154,13 +159,27 @@ struct PackedDecodePostAttentionProgram::Impl
 PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(DeviceId device,
     const PackedDecodePostAttentionBinding &b, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
-    const auto output = prepareDecodeOutput(device, b.attention);
+    const auto *const reduced = std::get_if<ReducedAttentionHCBinding>(&b.attention);
+    const auto output = [&] {
+        if (!reduced)
+            return prepareDecodeOutput(device, std::get<DecodeOutputBinding>(b.attention));
+        const auto &trunk = reduced->trunk;
+        if (!originalSingleRow(trunk.extent) || !trunk.block || !trunk.trunk || !trunk.output ||
+            !trunk.post || !trunk.comb || trunk.hidden <= 0 || trunk.hc <= 0 || trunk.hc > 4 ||
+            !reduced->codes.empty() || !reduced->scales.empty())
+            throw std::invalid_argument("DeepSeek-V4 reduced decode HC requires its exact FP32 row and independent FFN scratch");
+        // Only HC is valid in this image. The reduced entry does not compile
+        // a projection leaf and cannot read any of the unbound projection roles.
+        const auto work = pa::tiles::residentBK64Tiles(static_cast<unsigned>(trunk.hidden), kThreads);
+        return PreparedDecodeOutput{.arguments = {.hc = trunk}, .arithmetic = Program::F32, .usefulTiles = work};
+    }();
+    const auto &attentionHC = output.arguments.hc;
     const auto &h = b.ffnRead;
     const auto &t = b.terminal;
     const int width = h.hidden, experts = b.router.experts, topK = b.router.topK;
-    if (!originalSingleRow(h.extent) || !originalSingleRow(t.extent) || width != b.attention.trunk.hidden ||
-        width <= 0 || width % 32 || h.hc != b.attention.trunk.hc || h.hc != t.hc || width > INT_MAX / h.hc ||
-        t.hidden != width || h.trunk != b.attention.trunk.output || h.trunk != t.trunk ||
+    if (!originalSingleRow(h.extent) || !originalSingleRow(t.extent) || width != attentionHC.hidden ||
+        width <= 0 || width % 32 || h.hc != attentionHC.hc || h.hc != t.hc || width > INT_MAX / h.hc ||
+        t.hidden != width || h.trunk != attentionHC.output || h.trunk != t.trunk ||
         (b.demand != DecodeDemandPublication::None && b.demand != DecodeDemandPublication::OriginalDeviceLedger) ||
         b.ffnMix.output != h.mixes || b.ffnMix.columns != (h.hc + 2) * h.hc || !h.output || !h.post || !h.comb ||
         h.post != t.post || h.comb != t.comb || t.block != b.combined.data() || !t.output || !b.runtime ||
@@ -247,6 +266,8 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     const auto *const hosted = std::get_if<ColocatedCPUPostAttention>(&b.boundary);
     const auto ownership = b.localOwnership;
     using Owner = RoutedExpertRowExecutionPolicy;
+    if (reduced && (hosted || ownership != Owner::FullyReplicatedLocal))
+        throw std::invalid_argument("DeepSeek-V4 reduced decode HC requires a complete replica without hosted tickets");
     if (ownership != Owner::FullyReplicatedLocal && ownership != Owner::ParticipantAssigned)
         throw std::invalid_argument("DeepSeek-V4 decode post-attention needs the original whole-expert ownership policy");
     if (hosted)
@@ -279,9 +300,13 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
             b.combined.data(), t},
         .ticket = ticket,
     };
-    const auto fn = routedFloating.gate
-        ? (hosted ? decodePostEntry<true, true>(output.arithmetic) : decodePostEntry<false, true>(output.arithmetic))
-        : (hosted ? decodePostEntry<true, false>(output.arithmetic) : decodePostEntry<false, false>(output.arithmetic));
+    const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+        if (reduced)
+            return reinterpret_cast<const void *>(packedDecodePostAttentionKernel<Program::F32, false, FloatingRoutes,
+                pa::AttentionHCProducer::Reduced>);
+        return hosted ? decodePostEntry<true, FloatingRoutes>(output.arithmetic) : decodePostEntry<false, FloatingRoutes>(output.arithmetic);
+    };
+    const auto fn = routedFloating.gate ? entry.template operator()<true>() : entry.template operator()<false>();
     const auto admitted = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     // Every submitted CTA owns an actual output, mix or BF16 router tile.
     // Expert work follows the acquired live local mask, not top-k capacity.

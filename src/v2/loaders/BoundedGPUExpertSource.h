@@ -1,6 +1,6 @@
 /**
  * @file BoundedGPUExpertSource.h
- * @brief Immutable native source coordinates read directly into the admitted GPU load ring.
+ * @brief Immutable native dense/expert coordinates read into the admitted GPU load ring.
  *
  * Graph bindings need stable matrix identities before preparation, not CPU copies
  * of selected experts or shared column covers. This metadata-only tensor retains the original sealed
@@ -213,6 +213,23 @@ private:
         return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(reader,
             {original.original_shape[1], count}, device, 0,
             cover.selected));
+    }
+    /**
+     * @brief Declare an already authenticated, source-block-aligned dense matrix.
+     * @param loader Original sealed reader, retained by the model.
+     * @param name Exact original GGUF tensor name.
+     * @param matrix Complete source and compact original N/K selection, with no secondary cover.
+     * @param device Actual GPU target allocation identity.
+     * @return Source-only descriptor; preparing it never materializes a host matrix.
+     */
+    static std::shared_ptr<TensorBase> declareDense(IModelLoader &loader, const std::string &name,
+        NativeWeightSourceProjection matrix, DeviceId device)
+    {
+        if (!device.is_gpu() || matrix.original.original_shape.size() != 2 || matrix.range.original_expert != 0)
+            throw std::invalid_argument("Bounded GPU dense source requires an original unbatched matrix");
+        const std::vector<size_t> shape{matrix.range.rows, matrix.range.columns};
+        auto reader = std::make_shared<const Reader>(loader, name, std::vector{std::move(matrix)});
+        return std::shared_ptr<TensorBase>(new BoundedGPUExpertSource(std::move(reader), shape, device, 0));
     }
     /** @brief Construct the original parent's passive metadata from the canonical native projection resolver. */
     static std::shared_ptr<TensorBase> declare(IModelLoader &loader, const std::string &name,

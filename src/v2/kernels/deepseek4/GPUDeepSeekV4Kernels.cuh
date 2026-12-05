@@ -181,11 +181,15 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
     for (int d = threadIdx.x; d < a.hidden; d += kThreads) out[d] = out[d] * inv * a.gain[d];
 }
 
-/** @brief Original one-CTA-per-row HC adapter. */
+/** @brief Original one-CTA-per-row HC adapter; counted launches prove their actual submitted geometry. */
+template<bool Counted = false>
 __global__ __launch_bounds__(kThreads) void hcReadKernel(HCReadArgs a)
 {
     const int row = static_cast<int>(blockIdx.x);
-    if (row >= liveRows(a.extent)) return;
+    const int live = liveRows(a.extent);
+    if constexpr (Counted)
+        if (live == 0 || gridDim.x != static_cast<unsigned>(live)) invalidDeviceState();
+    if (row >= live) return;
     __shared__ HCReadScratch scratch;
     executeHCReadRow(a, row, scratch);
 }
@@ -223,22 +227,35 @@ __device__ __forceinline__ void publishHCColumn(const HCWriteArgs &a, std::size_
     }
 }
 
+/** @brief Exact live HC column coverage, allowing rounding only in the final partial CTA. */
+template<bool Counted>
+__device__ __forceinline__ std::size_t hcLiveColumns(RowExtent extent, int hidden)
+{
+    const auto cells = static_cast<std::size_t>(liveRows(extent)) * hidden;
+    if constexpr (Counted)
+        if (!cells || gridDim.x != cells / kThreads + (cells % kThreads != 0u)) invalidDeviceState();
+    return cells;
+}
+
 /** @brief Original one-thread-per-output-column HC publication adapter. */
+template<bool Counted = false>
 __global__ __launch_bounds__(kThreads) void hcWriteKernel(HCWriteArgs a)
 {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const std::size_t r = index / a.hidden;
     const int d = static_cast<int>(index % a.hidden);
-    if (r >= static_cast<std::size_t>(liveRows(a.extent))) return;
+    if (index >= hcLiveColumns<Counted>(a.extent, a.hidden)) return;
     publishHCColumn(a, r, d, a.block[index]);
 }
 
+/** @brief Expand each admitted live embedding column into exactly its HC copies. */
+template<bool Counted = false>
 __global__ __launch_bounds__(kThreads) void hcExpandKernel(HCExpandArgs a)
 {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const std::size_t r = index / a.hidden;
     const int d = static_cast<int>(index % a.hidden);
-    if (r >= static_cast<std::size_t>(liveRows(a.extent))) return;
+    if (index >= hcLiveColumns<Counted>(a.extent, a.hidden)) return;
     const float v = a.input[index];
     for (int j = 0; j < a.hc; ++j) a.output[(r * a.hc + j) * a.hidden + d] = v;
 }
@@ -1812,19 +1829,19 @@ public:
         require(a.trunk && a.mixes && a.scale && a.base && a.output && a.hc > 0 && a.hc <= 4,
                 "hcRead operands (GPU supports hc <= 4)");
         require(a.head || (a.post && a.comb), "hcRead block site requires post/comb");
-        hcReadKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
+        hcReadKernel<false><<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("hcRead");
     }
     void hcWrite(const HCWriteArgs &a, void *stream) const override
     {
         require(a.block && a.post && a.comb && a.trunk && a.output && a.hc <= 4, "hcWrite operands (GPU supports hc <= 4)");
-        hcWriteKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
+        hcWriteKernel<false><<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("hcWrite");
     }
     void hcExpand(const HCExpandArgs &a, void *stream) const override
     {
         require(a.input && a.output && a.input != a.output, "hcExpand operands");
-        hcExpandKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
+        hcExpandKernel<false><<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("hcExpand");
     }
     void headNormRope(const HeadNormRopeArgs &a, void *stream) const override

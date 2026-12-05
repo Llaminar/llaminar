@@ -1594,16 +1594,20 @@ namespace llaminar2
             return nullptr;
         }
 
-        // Validate tensor is 2D
-        if (info->dimensions.size() != 2)
+        // An original FP32 vector has one scalar per logical output row.
+        // Read exactly the selected elements rather than materializing a full
+        // vector and copying a second owner (e.g. DeepSeek-V4 sinks).
+        const bool scalar_rows = info->dimensions.size() == 1 && info->type == GGUFTensorType::F32 &&
+            weight_precision == WeightPrecision::NATIVE;
+        if (info->dimensions.size() != 2 && !scalar_rows)
         {
-            LOG_ERROR("[ModelLoader] Row slicing requires 2D tensor, got "
+            LOG_ERROR("[ModelLoader] Row slicing requires a 2D tensor or native FP32 vector, got "
                       << info->dimensions.size() << "D for: " << tensor_name);
             return nullptr;
         }
 
         size_t total_rows = info->dimensions[0];
-        size_t cols = info->dimensions[1];
+        size_t cols = scalar_rows ? 1 : info->dimensions[1];
 
         // Validate row range
         if (row_start >= total_rows || row_end > total_rows || row_start >= row_end)
@@ -1641,7 +1645,7 @@ namespace llaminar2
         // Calculate slice byte range
         size_t slice_offset = row_start * bytes_per_row;
         size_t slice_bytes = slice_rows * bytes_per_row;
-        std::vector<size_t> slice_shape = {slice_rows, cols};
+        const auto slice_shape = scalar_rows ? std::vector<size_t>{slice_rows} : std::vector<size_t>{slice_rows, cols};
 
         LOG_TRACE("[ModelLoader] Row slice " << tensor_name << ": rows [" << row_start << ", " << row_end
                                              << "), " << slice_bytes << " bytes (of " << info->size_bytes << " total)");

@@ -276,6 +276,9 @@ namespace llaminar2
             std::shared_ptr<const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>>
                 attention_participants;
 
+            /// Retained source-qualified dense assignment shared by BOM and prepared weight construction.
+            std::shared_ptr<const TensorParallelConfig> retained_local_tp_assignment;
+
             /// Maximum sequence length
             size_t max_seq_len = 4096;
 

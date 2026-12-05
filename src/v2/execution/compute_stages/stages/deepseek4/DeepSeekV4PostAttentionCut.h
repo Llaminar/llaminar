@@ -16,16 +16,25 @@
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/compute_stages/stages/ResidualAddStage.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
 
 namespace llaminar2::deepseek4
 {
+    /** @brief Original projection and residual roles. The graph owns all referenced stages. */
+    struct OriginalAttentionProjectionCut
+    {
+        const TPAllreduceStage *sum = nullptr; ///< Outside both compute contractions.
+        const DeepSeekV4PrimitiveStage *grouped = nullptr, *attentionWrite = nullptr;
+        const GEMMStage *output = nullptr;
+    };
+
     /** @brief A borrowed cold declaration, only valid until contraction of these graph members. */
-    struct OriginalPostAttentionCut
+    struct OriginalPostAttentionCut : OriginalAttentionProjectionCut
     {
         std::vector<GraphNodeRef> local;
         GraphNodeRef terminal;
-        const DeepSeekV4PrimitiveStage *grouped = nullptr, *attentionWrite = nullptr, *ffnRead = nullptr, *ffnWrite = nullptr;
-        const GEMMStage *output = nullptr, *mix = nullptr;
+        const DeepSeekV4PrimitiveStage *ffnRead = nullptr, *ffnWrite = nullptr;
+        const GEMMStage *mix = nullptr;
         const MoERoutingStage *router = nullptr;
         const MoEExpertComputeStage *routed = nullptr;
         const SharedExpertFFNStage *shared = nullptr;
@@ -37,18 +46,18 @@ namespace llaminar2::deepseek4
     };
 
     /**
-     * @brief Find and authenticate one complete CUDA post region without modifying the graph.
-     * @param graph Original composed participant DAG.
+     * @brief Authenticate the exact projection/HC chain independently of routed-expert placement.
+     * @param graph Original participant DAG.
      * @param device Exact continuation participant.
-     * @param frontiers Explicit attention-output and FFN retirement roles.
-     * @return Original typed stages and closed concurrent CPU service, if present in the declaration.
-     * @throws std::invalid_argument For outside computation, duplicate semantic roles or incompatible captures.
+     * @param frontiers Original projection, optional local native sum and HC write.
+     * @return Typed graph-owned roles. No collective is contracted here.
+     * @throws std::invalid_argument For mismatched operands, placement or dependency edges.
      */
-    [[nodiscard]] inline OriginalPostAttentionCut originalPostAttentionCut(ComputeGraph &graph,
-        DeviceId device, const PostAttentionFrontier &frontiers)
+    [[nodiscard]] inline OriginalAttentionProjectionCut originalAttentionProjectionCut(ComputeGraph &graph,
+        DeviceId device, const AttentionProjectionFrontier &frontiers)
     {
         const GraphComposer composer(graph);
-        for (const auto *ref : {&frontiers.grouped, &frontiers.projection, &frontiers.attentionWrite, &frontiers.ffnWrite})
+        for (const auto *ref : {&frontiers.grouped, &frontiers.projection, &frontiers.attentionWrite})
             composer.requireMember(*ref, "DeepSeek-V4 native post frontier");
         if (!device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 native post requires its CUDA continuation");
         const auto expected = [&]<class Stage>(const GraphNodeRef &ref) -> const Stage * {
@@ -59,27 +68,70 @@ namespace llaminar2::deepseek4
             return s;
         };
         using Prim = DeepSeekV4PrimitiveStage;
-        OriginalPostAttentionCut out;
-        out.terminal = frontiers.ffnWrite;
+        OriginalAttentionProjectionCut out;
         out.grouped = expected.template operator()<Prim>(frontiers.grouped);
         out.output = expected.template operator()<GEMMStage>(frontiers.projection);
         out.attentionWrite = expected.template operator()<Prim>(frontiers.attentionWrite);
-        out.ffnWrite = expected.template operator()<Prim>(frontiers.ffnWrite);
+        auto producer = frontiers.projection;
+        if (frontiers.sum)
+        {
+            composer.requireMember(frontiers.sum, "DeepSeek-V4 output sum");
+            out.sum = expected.template operator()<TPAllreduceStage>(frontiers.sum);
+            producer = frontiers.sum;
+            const auto &p = out.sum->params();
+            const auto &b = out.output->getParams();
+            if (!p.tp_ctx || !p.tp_ctx->isLocal() || p.tp_ctx->degree() <= 1 ||
+                p.tp_ctx->backend() != CollectiveBackendType::NCCL || p.tensor != b.C || !p.tensor ||
+                b.m <= 0 || b.n <= 0 || p.tensor->native_type() != TensorType::FP32 ||
+                p.count != static_cast<std::size_t>(b.m) * b.n || p.precision != "fp32" ||
+                p.tensor_buffer_id != b.c_buffer_id || !p.sidebands.empty() || !p.sideband_workspace_bindings.empty() ||
+                !graph.hasDependency(producer.name(), frontiers.projection.name()))
+                throw std::invalid_argument("DeepSeek-V4 post requires its exact rank-local FP32 output sum");
+        }
         if (!std::holds_alternative<Prim::GroupedProjection>(out.grouped->getParams().operation) ||
             !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
-            !std::holds_alternative<Prim::HCWrite>(out.ffnWrite->getParams().operation) ||
             !graph.hasDependency(frontiers.projection.name(), frontiers.grouped.name()) ||
-            !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name()))
+            !graph.hasDependency(frontiers.attentionWrite.name(), producer.name()) ||
+            (out.sum && graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name())))
             throw std::invalid_argument("DeepSeek-V4 native post requires the declared original projection/HC chain");
+        const auto &h = std::get<Prim::HCWrite>(out.attentionWrite->getParams().operation);
+        const auto &b = out.output->getParams();
+        if (out.sum && (h.block.tensor != b.C || h.block.byteOffset || h.hidden != b.n || h.block.buffer != b.c_buffer_id))
+            throw std::invalid_argument("DeepSeek-V4 HC must consume the exact FP32 in-place sum");
+        return out;
+    }
+
+    /** @brief Authenticate a complete resident post region without expanding or reassigning its expert policy. */
+    [[nodiscard]] inline OriginalPostAttentionCut originalPostAttentionCut(ComputeGraph &graph,
+        DeviceId device, const PostAttentionFrontier &frontiers)
+    {
+        const auto projection = originalAttentionProjectionCut(graph, device,
+            {frontiers.grouped, frontiers.projection, frontiers.projectionSum, frontiers.attentionWrite});
+        const GraphComposer composer(graph);
+        composer.requireMember(frontiers.ffnWrite, "DeepSeek-V4 native FFN frontier");
+        const auto *const terminal = graph.getNode(frontiers.ffnWrite.name());
+        using Prim = DeepSeekV4PrimitiveStage;
+        const auto *const ffn = dynamic_cast<const Prim *>(terminal->stage.get());
+        if (!ffn || terminal->device != device || ffn->device() != device ||
+            !std::holds_alternative<Prim::HCWrite>(ffn->getParams().operation))
+            throw std::invalid_argument("DeepSeek-V4 native post requires its original local FFN write");
+        OriginalPostAttentionCut out;
+        static_cast<OriginalAttentionProjectionCut &>(out) = projection;
+        out.terminal = frontiers.ffnWrite;
+        out.ffnWrite = ffn;
         std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), frontiers.ffnWrite.name()};
         std::vector<std::string> wave{frontiers.ffnWrite.name()};
         for (std::size_t n = 0; n < wave.size(); ++n)
             for (const auto &edge : graph.dependencyEdges(wave[n]))
                 if (visited.insert(edge.producer).second) wave.push_back(edge.producer);
-        if (visited.contains(frontiers.grouped.name()) || visited.contains(frontiers.projection.name()))
+        if (visited.contains(frontiers.grouped.name()) || visited.contains(frontiers.projection.name()) ||
+            (out.sum && visited.contains(frontiers.projectionSum.name())))
             throw std::invalid_argument("DeepSeek-V4 FFN bypasses its original attention trunk write");
-        visited.insert(frontiers.grouped.name());
-        visited.insert(frontiers.projection.name());
+        if (!out.sum)
+        {
+            visited.insert(frontiers.grouped.name());
+            visited.insert(frontiers.projection.name());
+        }
         const auto &order = graph.getExecutionOrder();
         GraphNodeRef dispatch, acquire, cut;
         for (const auto &name : order)

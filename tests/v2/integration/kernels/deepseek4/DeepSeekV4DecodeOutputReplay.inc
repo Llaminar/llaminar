@@ -3,8 +3,8 @@
  * @brief Captured original-vs-resident attention output replay with prepared CUDA formats.
  *
  * Included by Test__DeepSeekV4CUDAKernels.cpp to use its original exact-stream
- * fixture. Original and candidate graphs borrow the same fixed original input,
- * compare their full visible output and K32 storage, and must preserve guards.
+ * fixture. The complete writer and TP partial producer must publish the same
+ * projection bytes, but only the complete writer may update the HC trunk.
  */
 #include "../../../utils/GpuPreparedGemmHarness.h"
 #include "../../../utils/QuantizedVerifierFormats.h"
@@ -85,7 +85,16 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             llaminar2::NativeCoResidencyReservation::none());
         ASSERT_GT(program.blocks(), 0u);
         EXPECT_THROW(program.record(stream_, 8u), std::logic_error);
-        llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal);
+        const backend::AttentionOutputPartialBinding partialBinding{a, weights,
+            {binding.projection, n}, n, binding.codes, binding.scales};
+        const auto partialProgram = backend::DecodeOutputProgram::preparePartial(device, partialBinding, 7u,
+            llaminar2::NativeCoResidencyReservation::none());
+        auto invalid = partialBinding;
+        invalid.partial = invalid.partial.first(n - 1);
+        EXPECT_THROW((void)backend::DecodeOutputProgram::preparePartial(device, invalid, 7u,
+            llaminar2::NativeCoResidencyReservation::none()), std::invalid_argument);
+        EXPECT_NE(program.captureIdentity(), partialProgram.captureIdentity());
+        llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal), partialOnly(stream_, ordinal);
         ASSERT_TRUE(control.beginCapture());
         gpu_->groupedProjection(a, stream_);
         if (const auto *native = std::get_if<backend::NativeDecodeProjection>(&weights))
@@ -132,7 +141,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         cudaKernelNodeAttrValue cooperative{};
         CUDA_OK(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeCooperative, &cooperative));
         EXPECT_NE(cooperative.cooperative, 0);
-        ASSERT_TRUE(control.instantiate() && candidate.instantiate());
+        ASSERT_TRUE(partialOnly.beginCapture());
+        partialProgram.record(stream_, 7u);
+        ASSERT_TRUE(partialOnly.endCapture());
+        EXPECT_EQ(partialOnly.computeNodeCount(), 1u);
+        ASSERT_TRUE(control.instantiate() && candidate.instantiate() && partialOnly.instantiate());
 
         for (const int seed : {446, 0, 488, 446})
         {
@@ -150,6 +163,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             };
             const auto [lowA, projectionA, trunkA, packA] = replay(control);
             const auto [lowB, projectionB, trunkB, packB] = replay(candidate);
+            const auto [lowPartial, projectionPartial, trunkPartial, packPartial] = replay(partialOnly);
             const auto bytesMatch = [](const auto &lhs, const auto &rhs) {
                 return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(lhs.front())) == 0;
             };
@@ -157,6 +171,10 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             EXPECT_TRUE(bytesMatch(projectionA, projectionB));
             EXPECT_TRUE(bytesMatch(trunkA, trunkB));
             EXPECT_TRUE(bytesMatch(packA, packB));
+            EXPECT_TRUE(bytesMatch(lowA, lowPartial));
+            EXPECT_TRUE(bytesMatch(projectionA, projectionPartial));
+            EXPECT_TRUE(bytesMatch(packA, packPartial));
+            EXPECT_TRUE(bytesMatch(initial, trunkPartial)) << "HC must wait for the real graph TP sum";
             EXPECT_EQ(lowB.front(), lowGuard.front());
             EXPECT_EQ(lowB.back(), lowGuard.back());
             EXPECT_EQ(projectionB.front(), projectionGuard.front());

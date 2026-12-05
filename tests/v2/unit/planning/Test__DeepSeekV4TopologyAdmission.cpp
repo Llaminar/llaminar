@@ -199,7 +199,7 @@ TEST(DeepSeekV4TopologyAdmission, SimpleTPDevicesAreRejectedAfterOverlayCanonica
                     DeviceId(backend, id), "node", backend == DeviceType::CPU ? id : 7));
             }
             // The authored selectors are rejected as well.
-            EXPECT_TRUE(hasError(TPPPValidator::validate(config, *model), deepseek4::kDenseTensorParallelUnimplemented));
+            EXPECT_TRUE(hasError(TPPPValidator::validate(config, *model), deepseek4::kDenseTensorParallelDomainRequired));
 
             const auto resolved = resolve(config, cluster);
             const auto &canonical = resolved.config();
@@ -209,7 +209,7 @@ TEST(DeepSeekV4TopologyAdmission, SimpleTPDevicesAreRejectedAfterOverlayCanonica
 
             const auto result = TPPPValidator::validate(canonical, *model);
             EXPECT_FALSE(result.valid);
-            EXPECT_TRUE(hasError(result, deepseek4::kDenseTensorParallelUnimplemented)) << result.toString();
+            EXPECT_TRUE(hasError(result, deepseek4::kDenseTensorParallelDomainRequired)) << result.toString();
             EXPECT_FALSE(hasError(result, deepseek4::kPipelineParallelUnimplemented));
         }
 }
@@ -218,17 +218,24 @@ TEST(DeepSeekV4TopologyAdmission, SimpleTPDevicesAreRejectedAfterOverlayCanonica
 TEST(DeepSeekV4TopologyAdmission, MultiParticipantExpertTierContinuationIsRejected)
 {
     const auto model = deepSeekV4Model();
-    for (const bool second_tier : {false, true})
+    struct Case { const char *expertTier; int cuda; int ranks; };
+    for (const auto &entry : {Case{nullptr, 2, 1}, Case{"capacity=cuda:2;priority=10", 3, 1},
+                              Case{"cpu-expert=cpu:7,cpu:4;priority=10", 2, 2}})
     {
-        SCOPED_TRACE(::testing::Message() << "second_tier=" << second_tier);
-        std::vector<std::string> arguments{"--no-mtp", "--expert-tier", "accelerator=cuda:0,cuda:1;priority=0"};
-        if (second_tier) arguments.insert(arguments.end(), {"--expert-tier", "capacity=cuda:2;priority=10"});
-        const auto resolved = resolve(parse(arguments), inventory(1, 3));
-        const auto &canonical = resolved.config();
-        ASSERT_EQ(continuationParticipants(canonical), 2u);
-        EXPECT_FALSE(originalRuleRejects(canonical)) << "negative control: the original rule accepted this";
-        const auto result = TPPPValidator::validate(canonical, *model);
-        EXPECT_TRUE(hasError(result, deepseek4::kDenseTensorParallelUnimplemented)) << result.toString();
+        SCOPED_TRACE(entry.expertTier ? entry.expertTier : "no additional tier");
+        std::vector<std::string> arguments{"--no-mtp", "--expert-tier", "continuation=cuda:0,cuda:1;priority=0"};
+        if (entry.expertTier) arguments.insert(arguments.end(), {"--expert-tier", entry.expertTier});
+        const auto cluster = inventory(entry.ranks, entry.cuda);
+        for (int rank = 0; rank < entry.ranks; ++rank)
+        {
+            SCOPED_TRACE(rank);
+            const auto resolved = resolve(parse(arguments), cluster, rank);
+            const auto &canonical = resolved.config();
+            ASSERT_EQ(continuationParticipants(canonical), 2u);
+            EXPECT_FALSE(originalRuleRejects(canonical)) << "negative control: the original rule accepted this";
+            const auto result = TPPPValidator::validate(canonical, *model);
+            EXPECT_TRUE(hasError(result, deepseek4::kDenseTensorParallelDomainRequired)) << result.toString();
+        }
     }
 }
 
@@ -239,12 +246,16 @@ TEST(DeepSeekV4TopologyAdmission, SingleDeviceContinuationOverlaysRemainAdmitted
     // ranks: one rank per NUMA node (7, 4); the GPUs belong to rank 0 on NUMA 7.
     struct Case { std::vector<std::string> arguments; int cuda; int ranks; };
     const std::vector<Case> cases{
+        {{"--no-mtp", "--device", "cpu:7"}, 0, 1},
         {{"--no-mtp", "--device", "cuda:0"}, 1, 1},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0"}, 1, 1},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0", "--expert-tier", "capacity=cuda:1;priority=10"}, 2, 1},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0",
           "--expert-tier", "capacity=cuda:1,cuda:2;priority=10"}, 3, 1},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0", "--expert-tier", "capacity=cpu:7,cpu:4;priority=10"}, 1, 2},
+        {{"--no-mtp", "--expert-tier", "continuation=cuda:0;priority=0",
+          "--expert-tier", "gpu-expert=cuda:1;priority=10",
+          "--expert-tier", "cpu-expert=cpu:7,cpu:4;priority=20"}, 2, 2},
     };
     for (const auto &entry : cases)
     {
@@ -273,7 +284,7 @@ TEST(DeepSeekV4TopologyAdmission, LocalPipelineStagesAreRejected)
     EXPECT_FALSE(originalRuleRejects(canonical)) << "negative control: the original rule accepted this";
     const auto result = TPPPValidator::validate(canonical, *model);
     EXPECT_TRUE(hasError(result, deepseek4::kPipelineParallelUnimplemented)) << result.toString();
-    EXPECT_FALSE(hasError(result, deepseek4::kDenseTensorParallelUnimplemented));
+    EXPECT_FALSE(hasError(result, deepseek4::kDenseTensorParallelDomainRequired));
 }
 
 /** @test A cross-rank pipeline is rejected although each stage config is a single device. */
@@ -362,3 +373,5 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesOfferOnlyAdmittedSingleDevi
         EXPECT_GT(overlays, 0u);
     }
 }
+
+#include "DeepSeekV4DenseCUDADomainContract.inc"

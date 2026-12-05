@@ -29,6 +29,8 @@
 namespace llaminar2
 {
 namespace deepseek4 { class DeepSeekV4DSparkManifest; }
+struct DeepSeekV4AttentionShard;
+
 /** @brief DeepSeek-V4 (deepseek4 GGUF) graph builder. */
 class DeepSeekV4Graph final : public Qwen35MoEGraph
 {
@@ -100,6 +102,10 @@ private:
     void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
     /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
     bool declaresResidentLocalWholeExperts(DeviceId device) const override;
+    /** @return Whole-group attention geometry from the same participant assignment as the arena and prepared source. */
+    [[nodiscard]] DeepSeekV4AttentionShard attentionShard(DeviceId device) const;
+    /** @return Whether this graph retains a declared multi-participant dense attention domain. */
+    [[nodiscard]] bool hasDenseAttentionTP() const;
     /** @brief State-bank geometry derived from the admitted raw-ring allocation. */
     DeepSeekV4StateLayout stateLayout() const;
     /** @return The vision image bank and position map of a vision checkpoint. */

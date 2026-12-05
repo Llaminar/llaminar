@@ -159,10 +159,238 @@ namespace
         std::shared_ptr<const WorkspaceBufferLease> lease;
     };
 
+    /** @brief Quiet capture of the participant's projection; the collective remains a separate graph node. */
+    class RetainedOutputPartial final : public IComputeStage, public IWorkspaceConsumer,
+        public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
+    {
+        using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
+    public:
+        /** @brief Authenticate the original stripe, prepared wo_b bank and adjacent native sum before contraction. */
+        RetainedOutputPartial(DeviceId device, AttentionIngressRows rows, const OriginalAttentionProjectionCut &cut)
+            : IComputeStage(device), rows_(std::move(rows)),
+              grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
+              output_(cut.sum->params().tensor), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
+        {
+            const auto &b = cut.output->getParams();
+            const auto &sum = cut.sum->params();
+            requirePost(grouped_.weight.tensor && grouped_.input.tensor && grouped_.output.tensor &&
+                b.A == grouped_.output.tensor && b.a_buffer_id == grouped_.output.buffer && !grouped_.output.byteOffset &&
+                grouped_.groups > 0 && grouped_.rank > 0 && grouped_.groupWidth > 0 &&
+                static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && !sum.request_rows &&
+                grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
+                "DeepSeek-V4 output partial must retain the exact disjoint local operands and FP32 sum");
+            if (const auto *p = prefill())
+                requirePost(sum.live_rows && sum.live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
+                    sum.live_rows->elementsPerRow() == static_cast<std::size_t>(b.n),
+                    "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
+            else requirePost(!sum.live_rows, "DeepSeek-V4 decode output sum must consume its fixed one-row operand");
+            GraphArenaDependencyTracker external;
+            for (const auto *s : std::array<const IComputeStage *, 2>{cut.grouped, cut.output})
+            {
+                const auto original = s->bufferContract();
+                for (const auto &view : external.observeStage(original)) contract_.inputs.push_back(view);
+                appendResidentPostWrites(contract_, original);
+                contract_.weight_tensors.insert(contract_.weight_tensors.end(), original.weight_tensors.begin(), original.weight_tensors.end());
+                contract_.prepared_weights.insert(contract_.prepared_weights.end(), original.prepared_weights.begin(), original.prepared_weights.end());
+                signature_ = (signature_ ^ s->graphCaptureVariantSignature()) * 1099511628211ull;
+            }
+        }
+
+        /** @return Actual role recorded before the external FP32 collective. */
+        ComputeStageType type() const override { return ComputeStageType::GEMM; }
+        /** @return Distinct attribution for a projection-only resident entry. */
+        std::string name() const override { return "deepseek4_resident_output_partial"; }
+        /** @return Diagnostic exports distinguish local wo_b from the later reduced operand. */
+        StageDumpInfo buildDumpInfoImpl() const override
+        {
+            StageDumpInfo out;
+            const auto m = static_cast<std::size_t>(extent().rows);
+            out.outputs.push_back({.name = "wo_a", .data = grouped_.output.tensor->raw_data(),
+                .rows = m, .cols = static_cast<std::size_t>(prepared_.k), .dtype = "FP32",
+                .element_size = sizeof(float), .tensor = grouped_.output.tensor});
+            out.outputs.push_back({.name = "wo_b_partial", .data = output_->raw_data(),
+                .rows = m, .cols = static_cast<std::size_t>(prepared_.n), .dtype = "FP32",
+                .element_size = sizeof(float), .tensor = output_});
+            return out;
+        }
+        /** @return The original arena and exact prepared source contracts. */
+        StageBufferContract bufferContract() const override { return contract_; }
+        /** @return Original count owner if prefill, fixed scalar row otherwise. */
+        std::size_t cudaLiveArrivalSites() const noexcept override { return prefill() ? 1u : 0u; }
+        /** @return Only an exact loaded CUDA program can record this stage. */
+        bool isGraphCapturable() const override { return program_.has_value(); }
+        /** @return Binding occurs cold on the participating CUDA worker. */
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        /** @return Counted prefill records without executing model work. */
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return prefill() != nullptr; }
+        /** @return Counted prefill always borrows the exact live prefix. */
+        bool supportsPaddedPrefillRealLengthContract() const override { return prefill() != nullptr; }
+        /** @return No padded compute is needed during graph preparation. */
+        bool supportsPaddedPrefillGraphCapturePreflight() const override { return prefill() != nullptr; }
+        /** @return Native backend owns all operands. */
+        bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
+        /** @return Same immutable native program for the life of the graph. */
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
+        /** @return Prepared artifact must match the admitted original wo_b window. */
+        bool validatePreparedWeights(std::string *error) const override
+        {
+            const bool valid = prepared_.valid();
+            if (!valid && error) *error = "DeepSeek-V4 partial lost its original prepared wo_b";
+            return valid;
+        }
+        /** @return Existing original named K32 workspace, not a second reservation. */
+        WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+        {
+            WorkspaceRequirements requirements;
+            if (!isPostFloating(prepared_.tensor->native_type()))
+            {
+                const auto k = static_cast<std::size_t>(prepared_.k);
+                requirePost(k % 32u == 0u, "DeepSeek-V4 packed partial must own complete K32 blocks");
+                const auto cells = static_cast<std::size_t>(extent().rows) * k;
+                requirements.buffers = {{GemmWorkspaceBuffers::QUANT_A, cells, 256u, true},
+                    {GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, (cells / 32u) * sizeof(float), 256u, true}};
+            }
+            return requirements;
+        }
+        /** @brief Never rebind while the recorded graph owns addresses. */
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override
+        {
+            requirePost(!program_ || workspace == workspace_, "DeepSeek-V4 partial cannot change captured workspace");
+            workspace_ = workspace;
+        }
+        /** @brief Unbind only after graph retirement. */
+        void unbindWorkspace() override { bindWorkspace(nullptr); }
+        /** @return Original participant's workspace. */
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+        /** @return Whether the admitted workspace was installed. */
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+
+        /** @brief Retain exact physical roots and prepare one resident entry; perform no GPU compute or transfer. */
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            requirePost(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
+                reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(),
+                "DeepSeek-V4 partial needs the original cold CUDA worker and stream");
+            if (!program_)
+            {
+                generation_ = workspace_->id();
+                recordingStream_ = stream;
+                const auto e = extent();
+                const auto m = static_cast<std::size_t>(e.rows);
+                const auto low = m * prepared_.k, out = m * prepared_.n;
+                const auto weight = retain(*grouped_.weight.tensor, grouped_.weight.tensor->size_bytes());
+                const auto a = GroupedProjectionArgs{e, grouped_.groups, grouped_.rank, grouped_.groupWidth,
+                    postGroupedFormat(grouped_.weight.tensor->native_type()), weight,
+                    fp32(grouped_.input.tensor, grouped_.input.byteOffset, m * grouped_.groups * grouped_.groupWidth),
+                    fp32(grouped_.output.tensor, 0u, low)};
+                auto *const output = fp32(output_, 0u, out);
+                const auto w = prepared_.bind();
+                backend::AttentionOutputPartialBinding binding{a, w, {output, out}, prepared_.n, {}, {}};
+                if (std::holds_alternative<backend::NativeDecodeProjection>(w))
+                {
+                    requirePost(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
+                        "DeepSeek-V4 partial lost its original CUDA IQ tables");
+                    auto &codes = workLeases_.emplace_back(PostWorkspaceLease{GemmWorkspaceBuffers::QUANT_A,
+                        workspace_->retainBuffer(GemmWorkspaceBuffers::QUANT_A, 0u, low)});
+                    binding.codes = {static_cast<std::int8_t *>(codes.lease->data()), low};
+                    auto &scales = workLeases_.emplace_back(PostWorkspaceLease{GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,
+                        workspace_->retainBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, 0u, (low / 32u) * sizeof(float))});
+                    binding.scales = {static_cast<float *>(scales.lease->data()), low / 32u};
+                }
+                const auto reserve = sealCoResidentProcessors();
+                if (const auto *p = prefill())
+                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
+                else
+                    program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
+            }
+            verify(stream);
+            return true;
+        }
+
+        /** @brief Publish both stage-owned arena writes on the same captured stream. */
+        bool execute(IDeviceContext *ctx) override
+        {
+            requirePost(ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
+                "DeepSeek-V4 partial may execute only in its original native graph");
+            const auto execution = gpuExecution();
+            verify(execution.nativeStream());
+            std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            execution.publish(grouped_.output.tensor);
+            execution.publish(output_);
+            return true;
+        }
+        /** @return Original prepared, arena and exact live-count identity without reading the prefix. */
+        std::uint64_t graphCaptureVariantSignature() const override
+        {
+            if (program_) verify(recordingStream_);
+            return (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
+        }
+        /** @brief Destroy only the cold native image and release the original physical leases. */
+        void invalidateKernelDynamicState() override
+        {
+            program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
+        }
+        /** @brief Reset changes no retained binding. */
+        void resetSessionStatePreservingCapturedReplay() override {}
+        /** @brief Native preparation retains no request state. */
+        void resetSessionStatePreservingLazyInitialization() override {}
+
+    private:
+        /** @return Typed device-counted prefill; never infer phase from capacity. */
+        const ExactPrefillIngressRows *prefill() const { return std::get_if<ExactPrefillIngressRows>(&rows_); }
+        /** @return Same immutable row owner used by the collective. */
+        RowExtent extent() const
+        {
+            const auto *p = prefill();
+            return p ? RowExtent{p->rows.physicalRows(), p->rows.countOwner()} : RowExtent{1, nullptr};
+        }
+        /** @brief Acquire the original arena or frozen-source storage without changing coherence. */
+        void *retain(const TensorBase &tensor, std::size_t bytes)
+        {
+            tensorLeases_.push_back({&tensor, TransferEngine::instance().retainCapturedDeviceStorage(tensor, device(), bytes)});
+            return const_cast<void *>(tensor.gpu_data_ptr());
+        }
+        /** @brief Retain the checked FP32 subview without borrowing activity outside this stage. */
+        float *fp32(const TensorBase *tensor, std::size_t offset, std::size_t cells)
+        {
+            requirePost(tensor && tensor->native_type() == TensorType::FP32 && cells && offset % sizeof(float) == 0u &&
+                offset <= tensor->size_bytes() && cells <= (tensor->size_bytes() - offset) / sizeof(float),
+                "DeepSeek-V4 partial FP32 view is outside its original arena");
+            return reinterpret_cast<float *>(static_cast<std::byte *>(retain(*tensor, tensor->size_bytes())) + offset);
+        }
+        /** @brief Detect stale leases, stream, workspace or prepared artifacts before graph recording. */
+        void verify(void *stream) const
+        {
+            requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
+                prepared_.store->gemmKernel(*prepared_.ref) == prepared_.engine, "DeepSeek-V4 partial capture identity changed");
+            for (const auto &l : tensorLeases_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
+            for (const auto &l : workLeases_)
+                requirePost(l.lease->data() == workspace_->getBuffer(l.name), "DeepSeek-V4 partial workspace root changed");
+        }
+        const AttentionIngressRows rows_;
+        const Primitive::GroupedProjection grouped_;
+        TensorBase *const output_;
+        PreparedPostProjection prepared_;
+        StageBufferContract contract_;
+        std::uint64_t signature_ = 14695981039346656037ull, generation_ = 0u;
+        void *recordingStream_ = nullptr;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+        std::vector<PostTensorLease> tensorLeases_;
+        std::vector<PostWorkspaceLease> workLeases_;
+        std::optional<Program> program_;
+    };
+
     /** @brief Copy only original declarations; reusable preparation never runs any retired model arithmetic. */
     class RetainedPackedPost final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         using Program = std::variant<backend::PackedDecodePostAttentionProgram, backend::PackedPrefillPostAttentionProgram>;
+        /** @brief Exists only if this region produces wo_b before its own HC write. */
+        struct LocalAttentionProjection
+        {
+            Primitive::GroupedProjection grouped;
+            PreparedPostProjection woB;
+        };
         /** @brief Hosted-only canonical fold and CPU ticket declarations, admitted together. */
         struct OriginalHostedPublication
         {
@@ -175,11 +403,12 @@ namespace
         RetainedPackedPost(DeviceId device, AttentionIngressRows rows, const ComputeGraph &graph,
             const OriginalPostAttentionCut &cut)
             : IComputeStage(device), rows_(std::move(rows)),
-              grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
+              localAttention_(cut.sum ? std::nullopt : std::optional{LocalAttentionProjection{
+                  std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
+                  originalPlainPostProjection(cut.output->getParams(), extent())}}),
               attention_(std::get<Primitive::HCWrite>(cut.attentionWrite->getParams().operation)),
               read_(std::get<Primitive::HCRead>(cut.ffnRead->getParams().operation)),
               terminal_(std::get<Primitive::HCWrite>(cut.ffnWrite->getParams().operation)),
-              woB_(originalPlainPostProjection(cut.output->getParams(), extent())),
               mix_(originalPlainPostProjection(cut.mix->getParams(), extent())),
               router_(cut.router->declaration()), expert_(cut.routed->declaration()),
               decodeRoutedFormat_(prefill() ? std::nullopt : std::optional{originalPostRoutedFormat(expert_)}),
@@ -192,7 +421,9 @@ namespace
                 read_.hc > 0 && read_.hc <= 4 && read_.hidden % 32 == 0 &&
                 attention_.hidden == read_.hidden && terminal_.hidden == read_.hidden &&
                 attention_.hc == read_.hc && terminal_.hc == read_.hc &&
-                grouped_.output.tensor == cut.output->getParams().A && attention_.block.tensor == cut.output->getParams().C &&
+                std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation).output.tensor == cut.output->getParams().A &&
+                attention_.block.tensor == cut.output->getParams().C &&
+                (!cut.sum || (!attention_.block.byteOffset && cut.output->getParams().c_buffer_id == attention_.block.buffer)) &&
                 cut.mix->getParams().A == read_.trunk.tensor && cut.mix->getParams().C == read_.mixes.tensor &&
                 router_.device_id == device && router_.input == read_.output.tensor && expert_.input == router_.input &&
                 expert_.routing_indices == router_.output_indices && expert_.routing_weights == router_.output_weights &&
@@ -254,7 +485,7 @@ namespace
                 requirePost(p.tensor, "DeepSeek-V4 post projection has no original weight encoding");
                 return isPostFloating(p.tensor->native_type()) ? 0 : p.k;
             };
-            auto packWidth = std::max(densePack(woB_), densePack(mix_));
+            auto packWidth = std::max(localAttention_ ? densePack(localAttention_->woB) : 0, densePack(mix_));
             // Decode shares its routed and shared packed operands through the
             // MoE banks below; only dense-shared prefill uses the dense bank.
             if (prefill() && shared_)
@@ -306,7 +537,11 @@ namespace
                     .rows = m, .cols = columns, .dtype = "FP32", .element_size = sizeof(float),
                     .tensor = v.tensor, .tensor_byte_offset = v.byteOffset});
             };
-            append("wo_a", grouped_.output, static_cast<std::size_t>(grouped_.groups) * grouped_.rank);
+            if (localAttention_)
+            {
+                const auto &grouped = localAttention_->grouped;
+                append("wo_a", grouped.output, static_cast<std::size_t>(grouped.groups) * grouped.rank);
+            }
             append("ffn_normalized", read_.output, read_.hidden);
             append("ffn_route_ids", {*router_.output_indices, router_.output_indices_buffer_id}, router_.top_k);
             append("ffn_route_weights", {*router_.output_weights, router_.output_weights_buffer_id}, router_.top_k);
@@ -352,7 +587,7 @@ namespace
         /** @return Original prepared source identity remains authoritative before graph construction proceeds. */
         bool validatePreparedWeights(std::string *error) const override
         {
-            const bool valid = woB_.valid() && mix_.valid() && (!shared_ || std::all_of(sharedProjections_.begin(),
+            const bool valid = (!localAttention_ || localAttention_->woB.valid()) && mix_.valid() && (!shared_ || std::all_of(sharedProjections_.begin(),
                 sharedProjections_.end(), [](const auto &p) { return p.valid(); }));
             if (!valid && error) *error = "DeepSeek-V4 post lost an original prepared projection";
             return valid;
@@ -401,6 +636,7 @@ namespace
                 hosted_ ? static_cast<const void *>(hosted_->acquire.canonical_route_ticket_storage.get()) : nullptr})
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
+            h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             return (h ^ static_cast<std::uint64_t>(localDemand())) * 1099511628211ull;
         }
         /** @brief Retire every borrowed original physical range only after native execution retirement. */
@@ -474,8 +710,13 @@ namespace
         void verify(void *stream) const
         {
             requirePost(program_ && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
-                woB_.store->gemmKernel(*woB_.ref) == woB_.engine && mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
+                mix_.store->gemmKernel(*mix_.ref) == mix_.engine,
                 "DeepSeek-V4 native post capture identity changed");
+            if (localAttention_)
+            {
+                const auto &p = localAttention_->woB;
+                requirePost(p.store->gemmKernel(*p.ref) == p.engine, "DeepSeek-V4 wo_b identity changed");
+            }
             if (shared_)
                 for (const auto &p : sharedProjections_)
                     requirePost(p.store->gemmKernel(*p.ref) == p.engine, "DeepSeek-V4 native shared expert identity changed");
@@ -488,11 +729,11 @@ namespace
         void bindNativeProgram(IDeviceContext &ctx, void *stream);
 
         const AttentionIngressRows rows_;
-        const Primitive::GroupedProjection grouped_;
+        std::optional<LocalAttentionProjection> localAttention_;
         const Primitive::HCWrite attention_;
         const Primitive::HCRead read_;
         const Primitive::HCWrite terminal_;
-        PreparedPostProjection woB_, mix_;
+        PreparedPostProjection mix_;
         const MoERoutingStage::Params router_;
         const MoEExpertComputeStage::Params expert_;
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
@@ -526,15 +767,20 @@ namespace
         const auto routeCells = m * router_.top_k;
         requirePost(::llaminar2::cuda::prepareNativeIQGridTablesCUDA(device().ordinal),
             "DeepSeek-V4 native post lost its original device IQ grid tables");
-        const auto wo = woB_.bind(), mix = mix_.bind();
-        const auto low = f32(grouped_.output, m * grouped_.groups * grouped_.rank, true);
-        auto *const output = f32(attention_.block, m * width, true);
+        const auto mix = mix_.bind();
         auto *const mixOutput = f32(read_.mixes, m * mix_.n, true);
         const auto aHC = writeArgs(attention_);
         const auto finalHC = writeArgs(terminal_);
-        const auto grouped = GroupedProjectionArgs{e, grouped_.groups, grouped_.rank, grouped_.groupWidth,
-            postGroupedFormat(grouped_.weight.tensor->native_type()), storage(grouped_.weight.tensor, "wo_a weights"),
-            f32(grouped_.input, m * grouped_.groups * grouped_.groupWidth), low};
+        auto localOutput = [&]() -> std::optional<backend::DecodeOutputBinding> {
+            if (!localAttention_) return std::nullopt;
+            const auto &a = localAttention_->grouped;
+            const auto low = f32(a.output, m * a.groups * a.rank, true);
+            auto *const output = f32(attention_.block, m * width, true);
+            const auto grouped = GroupedProjectionArgs{e, a.groups, a.rank, a.groupWidth,
+                postGroupedFormat(a.weight.tensor->native_type()), storage(a.weight.tensor, "wo_a weights"),
+                f32(a.input, m * a.groups * a.groupWidth), low};
+            return backend::DecodeOutputBinding{grouped, localAttention_->woB.bind(), output, aHC, {}, {}};
+        }();
         const HCReadArgs read{.extent = e, .hc = read_.hc, .hidden = read_.hidden, .head = false,
             .normEps = read_.normEps, .hcEps = read_.hcEps, .sinkhornIters = read_.sinkhornIters,
             .trunk = f32(read_.trunk, m * width * read_.hc), .mixes = mixOutput, .scale = frozenFP32(read_.scale.tensor),
@@ -591,8 +837,16 @@ namespace
             requirePost(shared_ && shared_->output, "DeepSeek-V4 post lost original complete shared output");
             return f32({*shared_->output, shared_->output_buffer_id}, m * width, true);
         };
-        const auto outputCells = m * woB_.k;
+        const auto outputPack = localOutput && usesPack(localOutput->outputWeights) ? m * localAttention_->woB.k : 0u;
         const auto mixCells = m * mix_.k;
+        const auto source = [&](std::size_t packed) -> backend::AttentionHCSource {
+            const auto codes = packed ? code(packed) : std::span<std::int8_t>{};
+            const auto scales = packed ? scale(packed) : std::span<float>{};
+            if (!localOutput) return backend::ReducedAttentionHCBinding{aHC, codes, scales};
+            localOutput->codes = codes;
+            localOutput->scales = scales;
+            return *localOutput;
+        };
         if (const auto *p = prefill())
         {
             prefillWorkspace_ = preparation_->prepareOriginalResidentPrefillOperands(p->rows, ctx, stream);
@@ -610,7 +864,7 @@ namespace
                     {d, sharedOutput(), read_.hidden}, shared_->swiglu_activation, k32 ? code(k32) : std::span<std::int8_t>{},
                     k32 ? scale(k32) : std::span<float>{}});
             }
-            const auto packed = std::max(usesPack(wo) ? outputCells : 0u, usesPack(mix) ? mixCells : 0u);
+            const auto packed = std::max(outputPack, usesPack(mix) ? mixCells : 0u);
             using Policy = CUDAMoEBatchInvariantPolicy;
             const auto projection = std::visit([&](const auto &original) -> backend::RoutedExpertPrefillProjection {
                 if constexpr (std::is_same_v<std::decay_t<decltype(original)>, ResidentPackedPrefillProjection>)
@@ -624,8 +878,7 @@ namespace
             }, w.projection);
             program_ = backend::PackedPrefillPostAttentionProgram::prepare(device(), {
                 .rows = p->rows,
-                .attention = {grouped, wo, output, aHC, packed ? code(packed) : std::span<std::int8_t>{},
-                    packed ? scale(packed) : std::span<float>{}},
+                .attention = source(packed),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read, .router = route,
                 .routed = {.runtime = w.runtime, .expertCounts = w.counts, .expertOffsets = w.offsets,
                     .groupedSlots = w.slots, .originalToGrouped = w.inverse, .groupedWeights = w.weights,
@@ -687,8 +940,7 @@ namespace
                     scratch<float>(MoEWorkspaceBuffers::PREFILL_GATE, f), scratch<float>(MoEWorkspaceBuffers::PREFILL_UP, f),
                     expert_.expert_intermediate, format, activation}};
             program_ = backend::PackedDecodePostAttentionProgram::prepare(device(), {
-                .attention = {grouped, wo, output, aHC, usesPack(wo) ? code(outputCells) : std::span<std::int8_t>{},
-                    usesPack(wo) ? scale(outputCells) : std::span<float>{}},
+                .attention = source(outputPack),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read,
                 .mixCodes = usesPack(mix) ? code(mixCells) : std::span<std::int8_t>{},
                 .mixScales = usesPack(mix) ? scale(mixCells) : std::span<float>{}, .router = route,
@@ -704,6 +956,20 @@ namespace
     }
 }
 
+void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
+    const AttentionProjectionFrontier &frontier)
+{
+    const auto device = std::visit([](const auto &row) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ExactDecodeRow>) return row.device();
+        else return row.device;
+    }, rows);
+    const auto cut = originalAttentionProjectionCut(graph, device, frontier);
+    requirePost(cut.sum, "DeepSeek-V4 distributed projection lowering requires its explicit sum");
+    auto partial = std::make_unique<RetainedOutputPartial>(device, std::move(rows), cut);
+    (void)lowerLocalMegakernelRegion(graph, {.members = {frontier.grouped, frontier.projection},
+        .terminal = frontier.projection, .replacement = std::move(partial)});
+}
+
 void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, const PostAttentionFrontier &frontiers,
     PostAttentionBoundary boundary)
 {
@@ -715,7 +981,7 @@ void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, co
     switch (boundary)
     {
     case PostAttentionBoundary::ColocatedCPU:
-        requirePost(cut.service && cut.dispatch && cut.acquire && cut.fold,
+        requirePost(!cut.sum && cut.service && cut.dispatch && cut.acquire && cut.fold,
             "DeepSeek-V4 hosted post requires the original concurrently serviced CUDA authority cut");
         break;
     case PostAttentionBoundary::DeviceOnly:
@@ -724,7 +990,11 @@ void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, co
         break;
     default: throw std::invalid_argument("DeepSeek-V4 post has an unknown original execution boundary");
     }
+    auto partial = cut.sum ? std::make_unique<RetainedOutputPartial>(device, rows, cut) : nullptr;
     auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut);
+    if (partial)
+        (void)lowerLocalMegakernelRegion(graph, {.members = {frontiers.grouped, frontiers.projection},
+            .terminal = frontiers.projection, .replacement = std::move(partial)});
     LocalMegakernelRegionSpec spec{.members = std::move(cut.local), .terminal = cut.terminal,
         .replacement = std::move(replacement)};
     if (cut.service)

@@ -24,6 +24,7 @@
 
 #include "Qwen35MoEGraphInternal.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 
 namespace llaminar2
 {
@@ -2607,7 +2608,7 @@ namespace llaminar2
         ComputeGraph graph;
         std::optional<ResidualBlockRead> residual_read;
         std::string norm;
-        if (config_.flash_next)
+        if (config_.usesResidualTrunk())
         {
             residual_read.emplace(addBranchBlockRead(graph, prefix, buffers, layer_idx, rows, device,
                 ResidualBlock::FeedForward, predictor));
@@ -2660,6 +2661,8 @@ namespace llaminar2
         route.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
         route.output_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
         route.output_weights_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
+        if (config_.deepseek_v4)
+            deepseek4::bindRouterDeclaration(route, *config_.deepseek_v4, layer_idx, layer, modelForwardInput(), true);
         const auto router = prefix + "moe_routing";
         graph.addNode(router, ComputeStageFactory::createMoERouting(route), device);
         graph.addDependency(router, norm);

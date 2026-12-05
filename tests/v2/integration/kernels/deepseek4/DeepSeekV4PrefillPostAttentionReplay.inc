@@ -262,7 +262,8 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         upload(demandBanks, expectedDemand);
         const backend::PackedPrefillPostAttentionBinding binding{
             .rows = rows,
-            .attention = {grouped, Weight{Weight::Encoding::FP32, outWeight.data, width, groups * rank}, wo.data,
+            .attention = backend::DecodeOutputBinding{grouped,
+                Weight{Weight::Encoding::FP32, outWeight.data, width, groups * rank}, wo.data,
                 attentionHC, {}, {}},
             .ffnMix = {Weight{Weight::Encoding::FP32, mixWeight.data, mixWidth, hc * width}, mixes.data, mixWidth},
             .ffnRead = read,
@@ -303,6 +304,35 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         EXPECT_EQ(graph.computeNodeCount(), 2u);
         ASSERT_TRUE(graph.instantiate());
         EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
+
+        const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
+        const backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
+        auto foreignCount = partialBinding;
+        foreignCount.lowRank.extent.liveRows = live.data;
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, generation, reserve),
+            std::invalid_argument);
+        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve);
+        llaminar2::CUDAGraphCapture projectionGraph(stream_, ordinal);
+        ASSERT_TRUE(projectionGraph.beginCapture());
+        partial.record(stream_, generation);
+        ASSERT_TRUE(projectionGraph.endCapture());
+        EXPECT_EQ(projectionGraph.computeNodeCount(), 2u);
+        ASSERT_TRUE(projectionGraph.instantiate());
+        EXPECT_EQ(projectionGraph.loweredLiveLaunchSiteCount(), 1u);
+        auto suffixBinding = binding;
+        suffixBinding.attention = backend::ReducedAttentionHCBinding{attentionHC, {}, {}};
+        foreign = suffixBinding;
+        foreign.boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::AcquiredRuntimeOwner};
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation, reserve),
+            std::invalid_argument);
+        const auto suffix = backend::PackedPrefillPostAttentionProgram::prepare(device, suffixBinding, generation, reserve);
+        llaminar2::CUDAGraphCapture suffixGraph(stream_, ordinal);
+        ASSERT_TRUE(suffixGraph.beginCapture());
+        suffix.record(stream_, generation);
+        ASSERT_TRUE(suffixGraph.endCapture());
+        EXPECT_EQ(suffixGraph.computeNodeCount(), 2u);
+        ASSERT_TRUE(suffixGraph.instantiate());
+        EXPECT_EQ(suffixGraph.loweredLiveLaunchSiteCount(), 1u);
 
         const auto projectFP32 = [&](const float *a, const float *b, float *c, int m, int n, int k) {
             const float *hostA[]{a}, *hostB[]{b};
@@ -511,6 +541,27 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 EXPECT_TRUE(std::all_of(after.begin() + 1 + after.front(), after.end(),
                     [](auto value) { return value == 0xcac31462u; }));
             }
+            // Reuse the same graph from a large prefix down through empty and
+            // back to large. The partial producer has no FFN or residual edge.
+            reset();
+            const auto trunkBefore = download(residual);
+            ASSERT_TRUE(projectionGraph.launch());
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(low), reference[0], "partial low-rank stripe and tail"));
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(wo), reference[1], "FP32 wo_b partial and tail"));
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(residual), trunkBefore, "pre-collective residual"));
+            EXPECT_EQ(download(layerTrunk), std::vector<float>(layerTrunk.count, guard));
+            // Supply a recorded complete wo_b as input, not a local fake
+            // collective. A suffix that accidentally reprojects would write
+            // the guarded low-rank stripe, which it does not own.
+            reset();
+            upload(wo, reference[1]);
+            ASSERT_TRUE(suffixGraph.launch());
+            EXPECT_EQ(download(low), std::vector<float>(low.count, guard));
+            for (std::size_t i = 1; i < observed.size(); ++i)
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(*observed[i]), reference[i], "post-reduction suffix FP32 bank"));
+            // The component replay is an independent transaction; restore the
+            // cumulative history belonging to the original graph above.
+            upload(demandBanks, expectedDemand);
         }
     }
 }

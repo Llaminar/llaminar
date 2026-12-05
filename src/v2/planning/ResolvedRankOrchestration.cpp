@@ -15,6 +15,8 @@
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/TensorParallelSourceDeclaration.h"
+#include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
@@ -638,6 +640,35 @@ namespace llaminar2
             overlay_execution.emplace(resolveMoEExpertOverlayExecutionPlan(config.moe_routed_expert_plan,
                 MoEExpertOverlayExecutionPlanResolverOptions{.current_world_rank = rank, .world_size = inventory.world_size}));
             applyOverlayRole(rank_plan, *config.moe_routed_expert_plan, *overlay_execution);
+        }
+        // Only the final compiled continuation roster may own these intervals.
+        // Both candidate PMA quotes and runtime source preparation borrow this
+        // same immutable value, after simple MoE TP has normalized to overlay.
+        const auto &profile = model.memoryProfile();
+        const auto *overlay = config.moe_routed_expert_plan.get();
+        if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
+        {
+            // Other declared expert policies do not acquire a dense assignment;
+            // topology admission rejects them instead of reinterpreting them.
+            const auto bound = deepseek4::DenseCUDADomain::bind(*overlay, *profile.deepseek_v4);
+            if (!config.mmproj_path.empty() || rank_plan.runtime.batch_size != 1 ||
+                retainsMTPGraphCapacity(rank_plan.runtime.mtp) || config.tp_allreduce_precision_override != "fp32")
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary text request, FP32 collectives, and no image tower or predictor");
+            if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
+            if (!supportsOriginalRoutedIntermediateShardDegree(model, static_cast<int>(bound.domain().participants.size()), true))
+                throw std::invalid_argument("DeepSeek-V4 dense TP expert partition cuts original routed Down source blocks");
+            if (rank_plan.local_tp_backend != CollectiveBackendType::NCCL || rank_plan.usesGlobalTP() ||
+                rank_plan.usesLocalPP() || rank_plan.usesPipelineParallel() || rank_plan.first_layer != 0 ||
+                (rank_plan.last_layer >= 0 && rank_plan.last_layer != profile.mainLayerCount() - 1) ||
+                bound.domain().owner_rank != rank || bound.domain().participants != rank_plan.local_tp_devices)
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires the complete original CUDA continuation roster");
+            std::vector<DeviceId> devices;
+            for (const auto &member : rank_plan.local_tp_devices) devices.push_back(member.toLocalDeviceId());
+            const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, static_cast<int>(devices.size()));
+            auto assignment = geometry.bindParticipants(devices, profile.d_ff, profile.vocab_size);
+            rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(
+                bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment));
         }
         requireValid(rank_plan.validate(), "Plan validation failed");
         return ResolvedRankOrchestration(std::move(config), std::move(rank_plan),

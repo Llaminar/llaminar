@@ -38,6 +38,7 @@ namespace llaminar2
 {
 struct GraphConfig;
 struct GraphResolverConfig;
+struct DeepSeekV4AttentionShard;
 class DeepSeekV4Config;
 
 /** @brief Indexer score scratch budget (vLLM VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 equivalent). */
@@ -176,4 +177,15 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema);
  */
 void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &geometry,
                                    int rows, int contextTokens);
+
+/**
+ * @brief Publish the same arena roles at the retained participant's exact local widths.
+ * @param resolver Graph arena formula and buffer-id owner.
+ * @param geometry Original model geometry including all replicated banks.
+ * @param rows Resident graph rows.
+ * @param contextTokens Admitted model context capacity.
+ * @param shard Whole-group coordinate authenticated by the original TP plan.
+ */
+void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &geometry,
+                                  int rows, int contextTokens, const DeepSeekV4AttentionShard &shard);
 } // namespace llaminar2

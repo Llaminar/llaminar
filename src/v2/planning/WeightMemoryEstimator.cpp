@@ -559,8 +559,8 @@ namespace llaminar2
             const size_t selected_elements = geometry.elements();
             if (selected_elements == 0)
                 return;
-            const size_t native = selectedElementBytes(
-                t.native_bytes, selected_elements, t.elements);
+            const size_t native = geometry.nativeWindow() ? geometry.nativeWindow()->nativeBytes()
+                : selectedElementBytes(t.native_bytes, selected_elements, t.elements);
 
             if (count_native)
                 est.native_bytes += native;
@@ -660,9 +660,19 @@ namespace llaminar2
                 }
                 else
                 {
-                    if (const auto *format =
-                            native_quantised_formats::forQuantType(t.quant_type);
-                        format && t.K > 0)
+                    if (geometry.nativeWindow() && (!geometry.matrix() || isDeepSeekV4NativeOperandRole(role)))
+                    {
+                        // Sinks and wo_a use independent exact native device views.
+                        device_size = native;
+                    }
+                    else if (geometry.nativeWindow() && !isQuantizedFormat(t.quant_type))
+                    {
+                        // Floating GEMM still occupies one aligned region in
+                        // the existing prepared GPU pool.
+                        device_size = alignUp(native, kWeightPoolAlignment);
+                    }
+                    else if (const auto *format = native_quantised_formats::forQuantType(t.quant_type);
+                             format && t.K > 0)
                     {
                         // Packing is a function of N and K, not merely N*K.
                         // In particular an input shard keeps every output row;
@@ -676,13 +686,12 @@ namespace llaminar2
                         // store superblock-coded metadata (same predicate as the pool).
                         const bool coded = gpuPreparedSuperblockCoded(
                             *format, GPUPreparedWeightPoolLayout::SourceNative, device);
-                        // The shard geometry carries no source column origin:
-                        // unequal TP assignments are only 32-aligned, so a
-                        // superblock-wide slice may still start mid-superblock.
-                        // Any column subset is therefore priced at the worst
-                        // superblock phase (at most one extra word per row).
+                        // A native-window shard is whole-source-block aligned.
+                        // The generic TP shape does not authenticate its column
+                        // origin, so other column subsets keep their existing
+                        // worst-phase policy.
                         device_size = exactGpuPackedMatrixBytes(rows, columns, *format, coded,
-                                                                columns == static_cast<size_t>(t.K));
+                            geometry.nativeWindow().has_value() || columns == static_cast<size_t>(t.K));
                     }
                     else
                     {

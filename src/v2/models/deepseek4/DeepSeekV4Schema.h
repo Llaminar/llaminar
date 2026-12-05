@@ -3,9 +3,9 @@
  * @brief Declarative DeepSeek-V4 placement and native-weight contracts.
  *
  * Routed/shared experts and the router reuse the shared Qwen MoE schema roles.
- * Hyper-connection, attention, compressor and indexer operands are replicated
- * per participant (the first implementation is single-participant). Exact arena
- * declarations come from DeepSeekV4BufferLayout after metadata admission.
+ * A prospective dense participant owns only its whole output groups and their
+ * query heads. The latent, compressor, indexer and hyper-connection operands
+ * are replicated. This source policy does not enable a distributed graph.
  */
 #pragma once
 #include "../qwen35moe/Qwen35MoESchema.h"
@@ -45,13 +45,22 @@ public:
         return schema;
     }
 
+    /** @return Whole-group attention ownership; an indexer's qualified q_b is never a target q_b. */
     WeightShardingConfig getWeightShardingConfig() const override
     {
+        using Mode = WeightShardingMode;
+        using Dim = WeightDimensionType;
+        using Match = WeightShardingPattern::Match;
         auto config = Qwen35MoESchemaFactory::getWeightShardingConfig();
-        for (const char *prefix : {"hc_", "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
-                                   "attn_sinks", "attn_compressor", "indexer", "exp_probs_b", "ffn_gate_tid2eid"})
-            config.patterns.insert(config.patterns.begin(), {prefix, WeightShardingMode::Replicate,
-                WeightDimensionType::None, "DeepSeek-V4 operands are replicated per participant"});
+        for (const char *prefix : {"hc_", "attn_q_a", "attn_kv", "attn_compressor", "indexer", "exp_probs_b", "ffn_gate_tid2eid"})
+            config.patterns.insert(config.patterns.begin(), {prefix, Mode::Replicate,
+                Dim::None, "DeepSeek-V4 operands are replicated per participant"});
+        config.patterns.insert(config.patterns.begin(), {
+            {"attn_q_b.weight", Mode::ColumnParallel, Dim::DeepSeekV4QueryRows, "Query output rows", Match::ExactLayerOperand},
+            {"attn_sinks.weight", Mode::ColumnParallel, Dim::DeepSeekV4SinkElements, "Per-head FP32 sinks", Match::ExactLayerOperand},
+            {"attn_output_a.weight", Mode::ColumnParallel, Dim::DeepSeekV4GroupedRows, "Whole wo_a output groups", Match::ExactLayerOperand},
+            {"attn_output_b.weight", Mode::InputParallel, Dim::DeepSeekV4OutputColumns, "wo_b local input groups", Match::ExactLayerOperand},
+        });
         return config;
     }
 

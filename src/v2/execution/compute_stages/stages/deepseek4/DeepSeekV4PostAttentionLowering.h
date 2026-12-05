@@ -16,7 +16,23 @@ namespace llaminar2::deepseek4
     struct PostAttentionFrontier
     {
         GraphNodeRef grouped, projection, attentionWrite, ffnWrite;
+        GraphNodeRef projectionSum; ///< Explicit rank-local FP32 sum; never contracted into a compute stage.
     };
+
+    /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
+    struct AttentionProjectionFrontier
+    {
+        GraphNodeRef grouped, projection, sum, attentionWrite;
+    };
+
+    /**
+     * @brief Contract the participant's projection producers only, preserving the explicit native sum.
+     * @param graph Original local attention DAG with its collective and downstream HC consumer.
+     * @param rows The exact captured decode row or counted chunk owner.
+     * @param frontier Edges that must preserve local partial → native sum → HC publication.
+     */
+    void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
+        const AttentionProjectionFrontier &frontier);
 
     /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
     enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU };

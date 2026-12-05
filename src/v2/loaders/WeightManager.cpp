@@ -3,6 +3,8 @@
  * @brief WeightManager cache, decode shards, proportional slicing, device-aware access, and preparation.
  */
 #include "WeightManagerInternal.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
 namespace llaminar2
 {
@@ -2325,6 +2327,39 @@ namespace llaminar2
             source.native_group_elements, source.native_group_bytes);
     }
 
+    WeightSliceSpec WeightManager::deepSeekV4WeightSliceSpec(const NativeWeightSourceProjection &source)
+    {
+        const auto &window = source.range;
+        const auto &shape = source.original.original_shape;
+        const bool vector = shape.size() == 1;
+        return {.source_rows = vector ? shape[0] : shape[1], .source_cols = vector ? 1 : shape[0],
+            .row_start = vector ? window.first_column : window.first_row,
+            .row_count = vector ? window.columns : window.rows,
+            .col_start = vector ? 0 : window.first_column,
+            .col_count = vector ? 1 : window.columns, .inner_is_presliced = true};
+    }
+
+    NativeWeightSourceProjection WeightManager::deepSeekV4AttentionSource(const std::string &name,
+        const DeviceShardingAssignment &assignment, const TensorParallelConfig &tp) const
+    {
+        std::call_once(deepseek_v4_source_once_, [&] {
+            const auto *directory = loader_.ggufDirectory();
+            if (!directory)
+                throw std::invalid_argument("DeepSeek-V4 TP requires its original GGUF directory");
+            deepseek_v4_source_geometry_ = std::make_unique<DeepSeekV4MemoryGeometry>(
+                DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(*directory)));
+        });
+        const auto &model = *deepseek_v4_source_geometry_;
+        if (tp.totalHeads() != static_cast<int>(model.heads) || tp.totalKVHeads() != 1 ||
+            assignment.local_rank < 0 || assignment.local_rank >= tp.worldSize() ||
+            tp.forRank(assignment.local_rank) != assignment || !tp.validate())
+            throw std::invalid_argument("DeepSeek-V4 TP weight does not name its retained original participant: " + name);
+        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(model, tp.worldSize());
+        const auto original = loader_.nativeWeightSourceGeometry(name);
+        const auto window = geometry.weightWindow(sharding_config_.getDimensionType(name), assignment, original);
+        return {original, window};
+    }
+
     std::optional<WeightRequirement> WeightManager::projectCPUDenseTPRequirement(
         const WeightRequirement &requirement,
         const std::shared_ptr<const TensorParallelConfig> &tp_config) const
@@ -2342,6 +2377,16 @@ namespace llaminar2
         const auto mode = getShardingMode(name);
         if (mode == ShardingMode::REPLICATE || !loader_.hasTensor(name))
             return std::nullopt;
+        if (isDeepSeekV4AttentionShardDimension(sharding_config_.getDimensionType(name)))
+        {
+            if (requirement.target_device != assignment.device)
+                throw std::invalid_argument("DeepSeek-V4 CPU TP requirement belongs to another endpoint: " + name);
+            auto projected = requirement;
+            projected.derivation = mode == ShardingMode::INPUT_PARALLEL
+                ? WeightDerivationKind::ColumnSlice : WeightDerivationKind::RowSlice;
+            projected.slice = deepSeekV4WeightSliceSpec(deepSeekV4AttentionSource(name, assignment, *tp_config));
+            return projected;
+        }
         const auto source = loader_.nativeWeightSourceGeometry(name);
         const auto &shape = source.original_shape;
         const bool input_parallel = mode == ShardingMode::INPUT_PARALLEL;
@@ -2432,6 +2477,28 @@ namespace llaminar2
 
         for (const auto &requirement : plan.requirements())
         {
+            std::optional<NativeWeightSourceProjection> deepseek_source;
+            if (tp_config && tp_config->worldSize() > 1 && has_sharding_config_ && !requirement.bypass_tensor_parallel)
+            {
+                const auto &name = requirement.source_name.empty() ? requirement.canonical_name : requirement.source_name;
+                const auto dim = sharding_config_.getDimensionType(name);
+                if (isDeepSeekV4AttentionShardDimension(dim))
+                {
+                    const int rank = requirement.tp_rank_or_device_index;
+                    if (requirement.tp_domain < 0 || rank < 0 || rank >= tp_config->worldSize() ||
+                        tp_config->forRank(rank).device != requirement.target_device || requirement.native_source_assembly ||
+                        requirement.joint_source || requirement.projection_ownership)
+                        throw std::invalid_argument("DeepSeek-V4 TP requirement lost its original endpoint or source purpose: " + name);
+                    deepseek_source = deepSeekV4AttentionSource(name, tp_config->forRank(rank), *tp_config);
+                    if (requirement.derivation != WeightDerivationKind::Source || requirement.slice != WeightSliceSpec{})
+                    {
+                        const auto derived = dim == WeightDimensionType::DeepSeekV4OutputColumns
+                            ? WeightDerivationKind::ColumnSlice : WeightDerivationKind::RowSlice;
+                        if (requirement.derivation != derived || requirement.slice != deepSeekV4WeightSliceSpec(*deepseek_source))
+                            throw std::invalid_argument("DeepSeek-V4 TP request contradicts its admitted original interval: " + name);
+                    }
+                }
+            }
             if (requirement.target_device.is_cpu() && requirement.role != WeightRole::ImmutableRowTable) {
                 const ExpertGemmRegistry::StaticProjectionLayer *existing = nullptr;
                 if (requirement.joint_source) {
@@ -2592,7 +2659,17 @@ namespace llaminar2
             }
 
             WeightBinding binding;
-            binding.binding_id = stableMaterializedBindingId(requirement, plan.strategy());
+            if (deepseek_source)
+            {
+                // Scope prepared identity to the actual original native range,
+                // not only the logical rank (whose extent can differ by plan).
+                auto original = requirement;
+                original.slice = deepSeekV4WeightSliceSpec(*deepseek_source);
+                original.derivation = sharding_config_.getDimensionType(load_name) == WeightDimensionType::DeepSeekV4OutputColumns
+                    ? WeightDerivationKind::ColumnSlice : WeightDerivationKind::RowSlice;
+                binding.binding_id = stableMaterializedBindingId(original, plan.strategy());
+            }
+            else binding.binding_id = stableMaterializedBindingId(requirement, plan.strategy());
             binding.identity = makeSourceWeightIdentity(
                 requirement.canonical_name,
                 plan.strategy().model_id,
@@ -2643,7 +2720,9 @@ namespace llaminar2
                     binding.identity.role = requirement.role == WeightRole::Other
                                                 ? inferWeightRole(requirement.canonical_name)
                                                 : requirement.role;
-                    binding.identity.derivation = requirement.derivation;
+                    // A dense DeepSeek source requirement delegates its exact
+                    // derivation to the authenticated TP plan and native loader.
+                    if (!deepseek_source) binding.identity.derivation = requirement.derivation;
                     binding.identity.layer = requirement.layer;
                     binding.identity.expert = requirement.expert;
                     binding.identity.pp_stage = requirement.pp_stage;
@@ -2662,6 +2741,14 @@ namespace llaminar2
             }
 
             binding.slice = mergeRequirementSlice(binding.slice, requirement.slice);
+            if (deepseek_source)
+            {
+                const auto *bounded = boundedGPUWeightSource(*tensor);
+                if (binding.slice != deepSeekV4WeightSliceSpec(*deepseek_source) ||
+                    (bounded && bounded->matrixSource() != *deepseek_source))
+                    throw std::logic_error("DeepSeek-V4 prepared binding changed its admitted native rectangle: " + load_name);
+                binding.native_source = std::move(deepseek_source);
+            }
 
             /*
              * Register the binding's consumption policy against the physical
@@ -2685,7 +2772,7 @@ namespace llaminar2
 
             // Original source format is captured before the store-owned override.
             const TensorType gdn_source_type = tensor->native_type();
-            const size_t gdn_source_bytes = tensor->size_bytes();
+            const size_t gdn_source_bytes = binding.native_source ? binding.native_source->range.nativeBytes() : tensor->size_bytes();
             if (auto prepared_override = createModelPreparedFloatingOverride(
                     requirement.canonical_name,
                     binding.identity.role,
@@ -3573,6 +3660,9 @@ namespace llaminar2
             }
             catch (const std::out_of_range &)
             {
+                if (tp_config->worldSize() > 1 && has_sharding_config_ &&
+                    isDeepSeekV4AttentionShardDimension(sharding_config_.getDimensionType(name)))
+                    throw std::invalid_argument("DeepSeek-V4 TP source lookup has no admitted endpoint: " + name);
                 // Device not in config - fall through to standard path
                 LOG_TRACE("[WeightManager] Device " << device.to_string()
                                                     << " not in TensorParallelConfig, using standard path for: " << name);

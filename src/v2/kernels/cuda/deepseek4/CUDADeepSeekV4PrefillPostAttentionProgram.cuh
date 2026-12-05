@@ -64,13 +64,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param scratch This CTA's exclusive backing for all computation and transport roles.
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
-    template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, int ExpertCapacity, int TopKCapacity>
+    template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
+        int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
         NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid)
     {
         if (!rows) __trap(); // Empty compute is disabled; the selector handles protocol progress.
-        publishPrefillBF16PostAttentionPrefix<Domain>(a.prefix, rows, scratch.prefix, grid);
+        publishPrefillBF16PostAttentionPrefix<Domain, Producer>(a.prefix, rows, scratch.prefix, grid);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
         // The enclosing cooperative program owns all three phase joins.
@@ -142,14 +143,16 @@ namespace llaminar2::deepseek4::cuda::post_attention
     }
 
     /** @brief One participant-local packed post-attention compute launch, without child submissions. */
-    template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes>
+    template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes,
+        AttentionHCProducer Producer = AttentionHCProducer::LocalProjection>
     static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillPostAttentionKernel(
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
-        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes>(a.compute, a.ticket, rows, scratch, cooperative_groups::this_grid());
+        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer>(a.compute, a.ticket, rows, scratch,
+            cooperative_groups::this_grid());
     }
 
 #if CUDART_VERSION >= 13000

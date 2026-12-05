@@ -39,6 +39,8 @@
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.h"
 #include "DeepSeekV4ResidentAdmission.h"
+#include "DeepSeekV4TensorParallelGeometry.h"
+#include "DeepSeekV4DenseCUDADomain.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../memory/BufferArena.h"
@@ -82,11 +84,30 @@ GraphSchema DeepSeekV4Graph::getSchema() const
     return schema;
 }
 
+bool DeepSeekV4Graph::hasDenseAttentionTP() const
+{
+    return config_.tp_config && config_.tp_config->worldSize() > 1;
+}
+
+DeepSeekV4AttentionShard DeepSeekV4Graph::attentionShard(DeviceId device) const
+{
+    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4);
+    if (!hasDenseAttentionTP())
+        return DeepSeekV4TensorParallelGeometry::partition(model, 1).shard(0);
+    const auto &assignment = config_.tp_config->forRank(config_.local_rank);
+    if (assignment.device != device || assignment.head_count != config_.local_n_heads ||
+        assignment.kv_head_count != config_.local_n_kv_heads)
+        throw std::invalid_argument("DeepSeek-V4 graph differs from its retained TP participant");
+    const auto partition = DeepSeekV4TensorParallelGeometry::partition(model, config_.tp_config->worldSize());
+    return partition.shardForAssignment(assignment);
+}
+
 GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
 {
     auto resolver = Qwen35MoEGraph::getResolverConfig(seq_len);
-    applyDeepSeekV4BufferGeometry(resolver, DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4),
-                                  std::max(resolver.seq_len, config_.max_activation_rows), config_.max_seq_len);
+    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4);
+    const int rows = std::max(resolver.seq_len, config_.max_activation_rows);
+    applyDeepSeekV4BufferGeometry(resolver, model, rows, config_.max_seq_len, attentionShard(config_.default_device));
     return resolver;
 }
 
@@ -293,6 +314,22 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const std::string prefix = "layer" + std::to_string(layer_idx) + "_";
     const auto bindings = layerWeightBindingsForGraph(layer_idx);
     const auto &w = bindings.deepseek_v4;
+    const bool tp = hasDenseAttentionTP();
+    const auto shard = attentionShard(device);
+    if (tp)
+    {
+        const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+        if (!device.is_cuda() || !config_.tp_ctx || !config_.tp_ctx->isLocal() || !config_.moe.routed_expert_plan ||
+            config_.tp_ctx->backend() != CollectiveBackendType::NCCL || config_.tp_ctx->degree() != config_.tp_config->worldSize() ||
+            config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || config_.n_layers != m.layers() ||
+            !request || !forward_input_construction_ || !request->admits(modelForwardInput()))
+            throw std::invalid_argument("DeepSeek-V4 sharded attention requires an ordinary full-depth captured CUDA continuation");
+        const auto domain = deepseek4::DenseCUDADomain::bind(*config_.moe.routed_expert_plan, DeepSeekV4MemoryGeometry::fromConfig(m));
+        if (domain.domain().participants.size() != static_cast<std::size_t>(config_.tp_config->worldSize()) ||
+            !std::equal(domain.domain().participants.begin(), domain.domain().participants.end(), config_.tp_config->assignments().begin(),
+                [](const auto &endpoint, const auto &assignment) { return endpoint.toLocalDeviceId() == assignment.device; }))
+            throw std::invalid_argument("DeepSeek-V4 dense attention requires the original ExpertOverlay member order");
+    }
     ComputeGraph graph;
 
     auto read = addPreAttentionNorm(graph, prefix, buffers, layer.attn_norm, rows, layer_idx, device);
@@ -393,7 +430,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         gain(w.q_a_norm, "attn_q_a_norm"), no_rope, false, deepseek4::ActivationQuant::None, std::nullopt,
         f32(BufferId::DSV4_QR)}, {q_a});
     const auto q_b = gemm(prefix + "q_b", w.q_b, BufferId::DSV4_QR, BufferId::DSV4_Q, q_a_norm);
-    const auto q_rope = prim(prefix + "q_norm_rope", Stage::HeadNormRope{m.heads(), hd, true, eps, std::nullopt,
+    const auto q_rope = prim(prefix + "q_norm_rope", Stage::HeadNormRope{shard.head_count, hd, true, eps, std::nullopt,
         policy.rope, false, deepseek4::ActivationQuant::None, positions, f32(BufferId::DSV4_Q)}, {q_b});
 
     // ---------------------------------------------------------------- raw kv (QAT FP8 nope + BF16 rope)
@@ -515,10 +552,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         split_decode_partial = f32(BufferId::DSV4_ATTN_PARTIAL);
     graph.addNode(prefix + "attention", std::make_unique<Stage>(Stage::Params{
         .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stage_rows,
-        .operation = Stage::SparseAttention{m.heads(), layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
+        .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            split_decode_partial, imageTokens(rows, device), imageSentinelIds()}}),
+            split_decode_partial, tp ? std::nullopt : imageTokens(rows, device),
+            tp ? deepseek4::ImageSentinelIds{} : imageSentinelIds()}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.
@@ -536,7 +574,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 
     if (!w.output_a || !w.output_a->tensor)
         throw std::invalid_argument("DeepSeek-V4 layer is missing attn_output_a");
-    const auto wo_a = prim(prefix + "wo_a", Stage::GroupedProjection{m.outputGroups(), m.outputLoraRank(),
+    const auto wo_a = prim(prefix + "wo_a", Stage::GroupedProjection{shard.group_count, m.outputLoraRank(),
         m.heads() * hd / m.outputGroups(), DeepSeekV4NativeWeightBinding(*w.output_a->tensor),
         f32(BufferId::DSV4_ATTN), f32(BufferId::DSV4_OA)}, {prefix + "attention"});
     const auto wo_b = gemm(prefix + "wo_b", w.output_b, BufferId::DSV4_OA, BufferId::ATTN_PROJ, wo_a);
@@ -544,18 +582,34 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // layer (ordered after this terminal) must not overwrite it earlier.
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
 
-    const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, wo_b);
+    auto attentionResult = wo_b;
+    if (tp)
+    {
+        attentionResult = prefix + "wo_b_sum";
+        auto sum = createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ), static_cast<std::size_t>(rows) * m.hidden(),
+            device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
+        GraphComposer tpComposer(graph);
+        (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
+            .data_deps = {tpComposer.ref(wo_b)}});
+    }
+    const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, attentionResult);
 #ifdef HAVE_CUDA
     if (ingress)
         deepseek4::lowerAttentionIngress(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             std::move(*ingress));
-    const bool resident_layer = hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
+    const bool resident_layer = tp || hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
+    if (tp && !decode_row && !prefill_rows)
+        throw std::invalid_argument("DeepSeek-V4 dense TP capture requires the original decode or counted prefill owner");
     if ((prefill_rows || decode_row) && resident_layer)
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)});
-    if (decode_row && !resident_layer)
+    if (tp)
+        deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
+                                                                     : deepseek4::AttentionIngressRows{*prefill_rows},
+            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal)});
+    else if (decode_row && !resident_layer)
         deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
 #endif
     graph.setTerminalNode(terminal);
@@ -566,8 +620,8 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 {
 #ifdef HAVE_CUDA
     if (!device.is_cuda() || !forward_input_construction_ || config_.moe.routed_expert_plan ||
-        config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || (config_.tp_ctx && config_.tp_ctx->degree() != 1) ||
-        config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers())
+        config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() ||
+        (config_.tp_ctx && config_.tp_ctx->degree() != 1) || config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers())
         return false;
     const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
     return request && request->admits(modelForwardInput());
@@ -580,6 +634,10 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerComposition &layer)
 {
 #ifdef HAVE_CUDA
+    // Native distributed FFN owns its shared and routed reductions, not the
+    // complete-local-expert suffix. Attention has already bound the FP32 sum
+    // and left HC as the explicit producer consumed by the ordinary overlay.
+    if (hasDenseAttentionTP()) return;
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
     if (!hosted && !declaresResidentLocalWholeExperts(layer.device)) return;
     if (hosted && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
@@ -596,7 +654,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
     deepseek4::lowerPackedPostAttention(graph, decode ? deepseek4::AttentionIngressRows{*decode}
                                                       : deepseek4::AttentionIngressRows{*prefill},
         {composer.ref(prefix + "wo_a"), composer.ref(prefix + "wo_b"),
-            composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)},
+            composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal), {}},
         hosted ? deepseek4::PostAttentionBoundary::ColocatedCPU : deepseek4::PostAttentionBoundary::DeviceOnly);
 #else
     (void)graph;

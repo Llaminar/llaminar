@@ -10,6 +10,7 @@
  */
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "../GraphTypes.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
@@ -349,7 +350,14 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema)
 void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &g,
                                    int rows, int contextTokens)
 {
-    for (const auto &[key, value] : deepSeekV4Formulas(g, rows, contextTokens, g.heads, g.o_groups))
+    applyDeepSeekV4BufferGeometry(resolver, g, rows, contextTokens,
+        DeepSeekV4TensorParallelGeometry::partition(g, 1).shard(0));
+}
+
+void applyDeepSeekV4BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV4MemoryGeometry &g,
+                                   int rows, int contextTokens, const DeepSeekV4AttentionShard &shard)
+{
+    for (const auto &[key, value] : deepSeekV4Formulas(g, rows, contextTokens, shard.head_count, shard.group_count))
         resolver.custom_formulas[key] = value;
     for (const auto &entry : declarations)
     {

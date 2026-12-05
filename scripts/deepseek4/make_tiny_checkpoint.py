@@ -6,6 +6,8 @@ tokenizer, so llama.cpp's convert_hf_to_gguf.py converts it exactly like the
 production checkpoint (text GGUF + mmproj, with an opt-in DSpark draft GGUF).
 
 Weights are random but scaled so activations stay O(1) through the network.
+The optional BF16 dense variant pairs original BF16 operands with unchanged
+MXFP4 expert tensors and has no FP8 export-time requantization.
 """
 import argparse, json, math, os, shutil
 import torch
@@ -55,6 +57,8 @@ def main():
     ap.add_argument("--moe-inter", type=int, default=128,
                     help="expert width; use 256 so K-quant/IQ2 recipes (256-element super-blocks) apply to ffn_down")
     ap.add_argument("--dspark", action="store_true", help="include the Vision-Exp DSpark tensors")
+    ap.add_argument("--bf16-dense", action="store_true",
+                    help="emit dense projections as BF16 while retaining native MXFP4 routed experts")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
 
@@ -95,9 +99,14 @@ def main():
     bf = lambda x: x.to(torch.bfloat16)
     nrm = lambda n: bf(1.0 + 0.1 * torch.randn(n))
 
-    def fp8(name, o, i, gain=1.0):
-        q, s = fp8_block(lin(o, i) * gain)
-        t[name + ".weight"], t[name + ".scale"] = q, s
+    def dense(name, o, i, gain=1.0):
+        """Use exactly one native source encoding for each authored projection."""
+        w = lin(o, i) * gain
+        if a.bf16_dense:
+            t[name + ".weight"] = bf(w)
+        else:
+            q, s = fp8_block(w)
+            t[name + ".weight"], t[name + ".scale"] = q, s
 
     def hc_head(p):
         t[p + "norm.weight"] = nrm(D)
@@ -115,13 +124,13 @@ def main():
             t[p + f"hc_{hcn}_base"] = rn(mix, std=0.5)
             t[p + f"hc_{hcn}_scale"] = torch.tensor([0.5, 0.5, 1.0])
         t[p + "attn.attn_sink"] = rn(H, std=1.0)
-        fp8(p + "attn.wq_a", QR, D)
+        dense(p + "attn.wq_a", QR, D)
         t[p + "attn.q_norm.weight"] = nrm(QR)
-        fp8(p + "attn.wq_b", H * HD, QR)
-        fp8(p + "attn.wkv", HD, D)
+        dense(p + "attn.wq_b", H * HD, QR)
+        dense(p + "attn.wkv", HD, D)
         t[p + "attn.kv_norm.weight"] = nrm(HD)
-        fp8(p + "attn.wo_a", OG * OR, H * HD // OG)
-        fp8(p + "attn.wo_b", D, OG * OR)
+        dense(p + "attn.wo_a", OG * OR, H * HD // OG)
+        dense(p + "attn.wo_b", D, OG * OR)
         if ratio:
             coff = 2 if ratio == 4 else 1
             t[p + "attn.compressor.ape"] = rn(ratio, coff * HD, std=0.5)
@@ -134,7 +143,7 @@ def main():
                 t[p + "attn.indexer.compressor.wgate.weight"] = bf(lin(2 * IHD, D))
                 t[p + "attn.indexer.compressor.wkv.weight"] = bf(lin(2 * IHD, D))
                 t[p + "attn.indexer.weights_proj.weight"] = bf(lin(IH, D))
-                fp8(p + "attn.indexer.wq_b", IH * IHD, QR)
+                dense(p + "attn.indexer.wq_b", IH * IHD, QR)
         t[p + "ffn.gate.weight"] = bf(lin(NE, D))
         t[p + "ffn.gate.bias"] = rn(NE, std=0.1)
         t[p + "ffn.gate.bias_vl"] = rn(NE, std=0.1)
@@ -144,9 +153,9 @@ def main():
             for w, (o, i) in (("w1", (FF, D)), ("w2", (D, FF)), ("w3", (FF, D))):
                 q, s = mxfp4(lin(o, i))
                 t[p + f"ffn.experts.{e}.{w}.weight"], t[p + f"ffn.experts.{e}.{w}.scale"] = q, s
-        fp8(p + "ffn.shared_experts.w1", FF, D)
-        fp8(p + "ffn.shared_experts.w2", D, FF)
-        fp8(p + "ffn.shared_experts.w3", FF, D)
+        dense(p + "ffn.shared_experts.w1", FF, D)
+        dense(p + "ffn.shared_experts.w2", D, FF)
+        dense(p + "ffn.shared_experts.w3", FF, D)
 
     t["embed.weight"] = bf(rn(V, D))
     t["head.weight"] = bf(lin(V, D))
@@ -180,7 +189,7 @@ def main():
         stages, rank = cfg["num_nextn_predict_layers"], cfg["dspark_markov_rank"]
         for s in range(stages):
             block(f"mtp.{s}.", ratio=0, hash_routed=False)
-        fp8("mtp.0.main_proj", D, D * len(cfg["dspark_target_layer_ids"]))
+        dense("mtp.0.main_proj", D, D * len(cfg["dspark_target_layer_ids"]))
         t["mtp.0.main_norm.weight"] = nrm(D)
         head = f"mtp.{stages - 1}."
         hc_head(head)

@@ -101,11 +101,19 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // Only a sealed complete original dense domain may bind the narrow
         // physical image. Routed expert codebooks still use their original tables.
         using Domain = tiles::ResidentBK64TileDomain;
-        const auto onlyQ8 = wave::waveUsesOnlyQ8PackedTiles(prefix.attention.output) &&
+        const bool reduced = prefix.producer == AttentionHCProducer::Reduced;
+        if (reduced && (hosted || a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated))
+            throw std::invalid_argument("DeepSeek-V4 reduced prefill HC requires a complete replica without hosted tickets");
+        const auto onlyQ8 = (reduced || wave::waveUsesOnlyQ8PackedTiles(prefix.attention.projection.output)) &&
             wave::waveUsesOnlyQ8PackedTiles(prefix.ffnMix) &&
             (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
                                   wave::waveUsesOnlyQ8PackedTiles(a.shared.down)));
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+            if (reduced)
+                return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only,
+                                         FloatingRoutes, AttentionHCProducer::Reduced>)
+                              : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks,
+                                         FloatingRoutes, AttentionHCProducer::Reduced>);
             return onlyQ8
                 ? (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::Q8Only, FloatingRoutes>)
                           : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only, FloatingRoutes>))
@@ -123,7 +131,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
 #endif
     }
 
-    void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
+    /** @brief Import a counted control/work pair using immutable admission and the exact capture stream. */
+    template<class Program>
+    void recordCountedPrefill(const Program &program, void *stream, std::uint64_t generation)
     {
 #if CUDART_VERSION >= 13000
         const auto native = static_cast<cudaStream_t>(stream);
@@ -151,6 +161,47 @@ namespace llaminar2::deepseek4::cuda::post_attention
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
 #endif
     }
+
+    void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
+    {
+        recordCountedPrefill(program, stream, generation);
+    }
+
+    /** @brief This work definition borrows only the row owner, local projections and scratch. */
+    struct NativePrefillProjectionArguments
+    {
+        DeviceRowRange rows;
+        PrefillProjectionTiles projection;
+    };
+
+    /** @return Resident work from the live rows, with zero compute CTAs for an empty publication. */
+    __device__ inline unsigned nativePrefillProjectionBlocks(const NativePrefillProjectionArguments &a, unsigned resident)
+    {
+        const auto useful = prefillProjectionWork(a.projection, static_cast<unsigned>(a.rows.activeRows()));
+        return useful < resident ? useful : resident;
+    }
+
+#if CUDART_VERSION >= 13000
+    /** @brief Control work updates the resident grid only; it has no data to communicate when empty. */
+    static __global__ void selectNativePrefillProjection(cudaGraphDeviceNode_t handle,
+        const __grid_constant__ NativePrefillProjectionArguments a, unsigned resident)
+    {
+        const auto blocks = nativePrefillProjectionBlocks(a, resident);
+        if (blocks && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
+        if (cudaGraphKernelNodeSetEnabled(handle, blocks != 0u) != cudaSuccess) __trap();
+    }
+
+    /** @brief Run the same projection arithmetic as local prefill and retire it at the explicit collective edge. */
+    template<tiles::ResidentBK64TileDomain Domain>
+    static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillProjectionKernel(
+        const __grid_constant__ NativePrefillProjectionArguments a, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if (!rows || gridDim.x != nativePrefillProjectionBlocks(a, resident)) __trap();
+        __shared__ PrefillOutputScratch scratch;
+        publishPrefillAttentionProjection<Domain>(a.projection, rows, scratch, cooperative_groups::this_grid());
+    }
+#endif
 } // namespace llaminar2::deepseek4::cuda::post_attention
 namespace llaminar2::deepseek4::cuda
 {
@@ -206,6 +257,39 @@ namespace llaminar2::deepseek4::cuda
         }
     }
 
+    /** @brief The counted projection's immutable argument image, smaller than the complete FFN image. */
+    struct PrefillAttentionPartialProgram::Impl
+    {
+        NativeCooperativeKernelAdmission admission;
+        post::NativePrefillProjectionArguments args;
+        const void *selector;
+        unsigned selectorThreads;
+    };
+
+    PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepare(DeviceId device, DeviceRowRange rows,
+        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+    {
+#if CUDART_VERSION >= 13000
+        const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
+        using Domain = post::tiles::ResidentBK64TileDomain;
+        const auto *const entry = post::wave::waveUsesOnlyQ8PackedTiles(projection.output)
+            ? reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::Q8Only>)
+            : reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::AllCodebooks>);
+        return PrefillAttentionPartialProgram(std::make_shared<const Impl>(Impl{
+            NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, entry,
+                cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
+            {rows, projection}, reinterpret_cast<const void *>(post::selectNativePrefillProjection), 1u}));
+#else
+        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve;
+        throw std::runtime_error("DeepSeek-V4 counted prefill projection requires CUDA 13 graph work nodes");
+#endif
+    }
+
+    void PrefillAttentionPartialProgram::record(void *stream, std::uint64_t workspaceGeneration) const
+    {
+        post::recordCountedPrefill(*impl_, stream, workspaceGeneration);
+    }
+
     /** @brief Only the cold prepared program keeps a complete native argument image. */
     struct PackedPrefillPostAttentionProgram::Impl
     {
@@ -257,8 +341,20 @@ namespace llaminar2::deepseek4::cuda
         if (b.ffnMix.columns != (2 + b.ffnRead.hc) * b.ffnRead.hc || b.routed.canonical.data() == compact)
             throw std::invalid_argument("DeepSeek-V4 prefill post-attention requires distinct canonical/compact banks and exact HC lanes");
 
+        const auto *const reduced = std::get_if<ReducedAttentionHCBinding>(&b.attention);
+        const auto producer = reduced ? post::AttentionHCProducer::Reduced : post::AttentionHCProducer::LocalProjection;
+        const auto bindAttention = [&] {
+            if (!reduced)
+                return post::preparePrefillOutputTiles(device, b.rows, std::get<DecodeOutputBinding>(b.attention));
+            post::requirePrefillAttentionHC(b.rows, reduced->trunk);
+            return post::PrefillOutputTiles{.projection = {}, .trunk = reduced->trunk};
+        };
+        const auto codes = std::visit([](const auto &source) { return source.codes; }, b.attention);
+        const auto scales = std::visit([](const auto &source) { return source.scales; }, b.attention);
         post::PrefillBF16PostAttentionPrefix prefix{
-            .attention = post::preparePrefillOutputTiles(device, b.rows, b.attention),
+            .attention = bindAttention(),
+            .producer = producer,
+            .mixBank = {codes.data(), scales.data()},
             .ffnMix = {.input = b.ffnRead.trunk, .reduction = static_cast<unsigned>(b.ffnRead.hc * width)},
             .ffnRead = b.ffnRead,
             .routerGate = reinterpret_cast<const __nv_bfloat16 *>(b.router.gate.data()),
@@ -271,9 +367,9 @@ namespace llaminar2::deepseek4::cuda
         if (prefix.ffnMix.packs)
         {
             const auto elements = hiddenElements * b.ffnRead.hc;
-            requirePostSpan(b.attention.codes, elements, "reused dense FFN mix codes");
-            requirePostSpan(b.attention.scales, elements / 32u, "reused dense FFN mix scales");
-            if (reinterpret_cast<std::uintptr_t>(b.attention.codes.data()) % 16u)
+            requirePostSpan(codes, elements, "reused dense FFN mix codes");
+            requirePostSpan(scales, elements / 32u, "reused dense FFN mix scales");
+            if (reinterpret_cast<std::uintptr_t>(codes.data()) % 16u)
                 throw std::invalid_argument("DeepSeek-V4 resident FFN mix requires aligned original dense codes");
         }
         post::NativeRoutedPrefillExperts routed{.floating = {}};

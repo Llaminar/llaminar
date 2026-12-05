@@ -37,11 +37,24 @@ template <typename T> GGUFValue dsv4Array(GGUFValueType subtype, const std::vect
     return result;
 }
 
-/** @brief Small deepseek4 directory with compress ratios [0, 4, 128]. */
-inline GGUFModel deepSeekV4MetadataFixture(uint32_t context = 512)
+/** @brief Original attention widths; unrelated fixture operands stay small. */
+struct DeepSeekV4FixtureAttentionWidths
 {
-    constexpr uint64_t d = 64, heads = 4, hd = 128, rope = 64, qRank = 32, groups = 2, oRank = 16;
-    constexpr uint64_t window = 4, iHeads = 2, iDim = 64, topK = 4, experts = 4, used = 2, ff = 32, vocab = 32;
+    uint64_t hidden = 64, heads = 4, head_dim = 128, q_rank = 32, groups = 2, o_rank = 16;
+    uint64_t index_heads = 2, index_dim = 64;
+    uint64_t expert_intermediate = 32; ///< Increase when the fixture distributes aligned FFN intervals.
+};
+
+/**
+ * @brief Three-layer deepseek4 directory with compress ratios [0, 4, 128].
+ * @param context Declared context capacity; never allocates KV.
+ * @param attention Original attention widths for the fixture's tensor directory.
+ * @return Immutable GGUF metadata and tensor extents, without tensor payloads.
+ */
+inline GGUFModel deepSeekV4MetadataFixture(uint32_t context = 512, DeepSeekV4FixtureAttentionWidths attention = {})
+{
+    const auto [d, heads, hd, qRank, groups, oRank, iHeads, iDim, ff] = attention;
+    constexpr uint64_t rope = 64, window = 4, topK = 4, experts = 4, used = 2, vocab = 32;
     const std::vector<uint32_t> ratios{0, 4, 128};
     GGUFModel model;
     model.architecture = "deepseek4";

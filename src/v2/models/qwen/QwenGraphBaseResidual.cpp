@@ -492,6 +492,18 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
     return terminal;
 }
 
+namespace
+{
+/** @return Keep static HC for fixed rows, and import exact device-selected HC for a dense CUDA TP prefix. */
+DeepSeekV4PrimitiveStage::Params::HCWork deepSeekV4HCWork(const GraphConfig &config, DeviceId device,
+    const Qwen4ExpStageRows &rows)
+{
+    using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
+    return device.is_cuda() && config.tp_config && config.tp_config->worldSize() > 1 && rows.liveRows
+        ? Work::NativeCounted : Work::Original;
+}
+}
+
 std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
     TensorBase *embedding, TensorBase *trunk, const std::string &dependency,
     int rows, DeviceId device)
@@ -504,7 +516,9 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
     {
         using Stage = DeepSeekV4PrimitiveStage;
         std::string expand_dependency = dependency;
-        if (config_.deepseek_v4->visionCapable())
+        // The admitted dense DeepSeek TP continuation is text-only even on
+        // a vision-capable checkpoint. It has no image-tower publication.
+        if (config_.deepseek_v4->visionCapable() && (!config_.tp_config || config_.tp_config->worldSize() == 1))
         {
             // Vision: image-sentinel rows take the request bank row named by
             // the position map (learned sentinel vectors and encoded IMAGE
@@ -532,10 +546,12 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
             graph.addDependency("embedding_image_merge", dependency);
             expand_dependency = "embedding_image_merge";
         }
+        const auto stageRows = modelExtensionRows(rows, device);
         graph.addNode("embedding_expand", std::make_unique<Stage>(Stage::Params{
-            .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = modelExtensionRows(rows, device),
+            .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stageRows,
             .operation = Stage::HCExpand{config_.deepseek_v4->hcMult(), config_.d_model,
-                {*embedding, BufferId::QFN_EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}}}), device);
+                {*embedding, BufferId::QFN_EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}},
+            .hcWork = deepSeekV4HCWork(config_, device, stageRows)}), device);
         graph.addDependency("embedding_expand", expand_dependency);
         return "embedding_expand";
     }
@@ -583,7 +599,8 @@ Qwen4ExpImmutableWeightBinding dsv4Gain(const WeightBinding *binding, const char
 } // namespace
 
 std::string QwenGraphBase::addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node,
-    const WeightBinding *fn, TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device)
+    const WeightBinding *fn, TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device,
+    std::optional<DeviceRowRange> liveRows)
 {
     if (!fn || !fn->tensor || !trunk)
         throw std::invalid_argument("DeepSeek-V4 hyper-connection requires its frozen fn projection and trunk");
@@ -605,6 +622,7 @@ std::string QwenGraphBase::addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::
         .k = k,
         .a_buffer_id = trunk_id,
         .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
+        .prefill_live_rows = std::move(liveRows),
         .prepared_ref = preparedRefForGraphWeight(fn, device),
         .prepared_store = prepared_weight_store_,
     };
@@ -623,8 +641,13 @@ DeepSeekV4BlockRead QwenGraphBase::addDeepSeekV4BlockRead(ComputeGraph &graph, c
     const std::string role = attention ? "attn" : "ffn";
     const std::string mix_prefix = prefix + "hc_" + role + "_";
     const auto stage_rows = modelExtensionRows(rows, device);
+    using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
+    // The attention mix/read are absorbed into the existing resident ingress.
+    // The overlay FFN consumes a standalone read after the attention sum.
+    const auto work = attention ? Work::Original : deepSeekV4HCWork(config_, device, stage_rows);
+    const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
     const std::string mixes = addDeepSeekV4MixGEMM(graph, mix_prefix + "mixes", site.fn, buffers.current_hidden,
-                                                   buffers.idFor(BufferId::HIDDEN_STATE), rows, device);
+                                                   buffers.idFor(BufferId::HIDDEN_STATE), rows, device, live);
     using Stage = DeepSeekV4PrimitiveStage;
     Stage::HCRead read{
         .hc = model.hcMult(), .hidden = config_.d_model, .head = false,
@@ -643,7 +666,8 @@ DeepSeekV4BlockRead QwenGraphBase::addDeepSeekV4BlockRead(ComputeGraph &graph, c
     };
     const std::string terminal = prefix + role + "_norm";
     graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{
-        .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stage_rows, .operation = std::move(read)}), device);
+        .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stage_rows, .operation = std::move(read),
+        .hcWork = work}), device);
     graph.addDependency(terminal, mixes);
     return DeepSeekV4BlockRead(terminal, mix_prefix, device, stage_rows);
 }
@@ -663,7 +687,8 @@ std::string QwenGraphBase::addDeepSeekV4BlockWrite(ComputeGraph &graph, DeepSeek
     };
     const std::string node = read.prefix() + "write";
     graph.addNode(node, std::make_unique<Stage>(Stage::Params{
-        .device_id = read.device(), .mpi_ctx = mpi_ctx_.get(), .rows = read.rows(), .operation = std::move(write)}),
+        .device_id = read.device(), .mpi_ctx = mpi_ctx_.get(), .rows = read.rows(), .operation = std::move(write),
+        .hcWork = deepSeekV4HCWork(config_, read.device(), read.rows())}),
         read.device());
     graph.addDependency(node, dependency);
     return node;
@@ -676,7 +701,11 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     const auto &model = *config_.deepseek_v4;
     const auto &head = weight_bindings_.deepseek_v4_head;
     auto &buffers = buffers_.layer_buffers;
-    const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id, rows, device);
+    const auto stageRows = modelExtensionRows(rows, device);
+    const auto work = deepSeekV4HCWork(config_, device, stageRows);
+    using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
+    const auto live = work == Work::NativeCounted ? prefillCollectiveRows(device, rows) : std::nullopt;
+    const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id, rows, device, live);
     if (!dependency.empty()) graph.addDependency(mixes, dependency);
     using Stage = DeepSeekV4PrimitiveStage;
     Stage::HCRead read{
@@ -694,8 +723,8 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
         .comb = std::nullopt,
     };
     graph.addNode("final_norm", std::make_unique<Stage>(Stage::Params{
-        .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = modelExtensionRows(rows, device),
-        .operation = std::move(read)}), device);
+        .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stageRows,
+        .operation = std::move(read), .hcWork = work}), device);
     graph.addDependency("final_norm", mixes);
     return "final_norm";
 }
