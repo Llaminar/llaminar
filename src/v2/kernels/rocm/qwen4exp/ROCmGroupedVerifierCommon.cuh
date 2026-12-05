@@ -2201,6 +2201,93 @@ namespace llaminar2::rocm::grouped_verifier
     }
 
     /**
+     * @brief High-throughput 4-col x 4-row x-reusing 0-ULP BF16 projection (K==2560, exact half-tree).
+     *
+     * Loads `x` ONCE per k_step across all 4 columns (4x fewer activation loads) and folds all
+     * 4 cols x <=4 rows = 16 outputs simultaneously in a single LDS barrier using 16-lane subgroups
+     * (100% bit-identical to `floating_projection_native::row<8>`).
+     */
+    __device__ __forceinline__ void floatingProj4ColsBF16Exact(
+        const void *floating_weights,
+        int N_in,
+        int col_base,
+        int live_rows,
+        const float *input,
+        float *output,
+        float *lds_red, // >= 4096 floats (16,384 B)
+        int tid) noexcept
+    {
+        const int N = __builtin_amdgcn_readfirstlane(N_in);
+        const auto *w_all = fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights));
+        const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * 2560u + static_cast<std::size_t>(tid);
+        const int slot = tid >> 4; // 0..15
+        const int lane = tid & 15; // 0..15
+        const int out_c = slot >> 2;
+        const int out_r = slot & 3;
+
+#pragma unroll 1
+        for (int r_base = 0; r_base < live_rows; r_base += 4)
+        {
+            const int r_cnt = __builtin_amdgcn_readfirstlane(
+                (live_rows - r_base < 4) ? (live_rows - r_base) : 4);
+            const float *x_base = input + static_cast<std::size_t>(r_base) * 2560u + static_cast<std::size_t>(tid);
+            float p0[4]{};
+            float p1[4]{};
+            float p2[4]{};
+            float p3[4]{};
+#pragma unroll 1
+            for (int k_step = 0; k_step < 10; ++k_step)
+            {
+                const int koff = k_step * 256;
+                const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * 2560u + koff)) << 16u);
+                const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * 2560u + koff)) << 16u);
+                const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * 2560u + koff)) << 16u);
+                const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * 2560u + koff)) << 16u);
+                const float *xp = x_base + koff;
+                const float x0 = __uint_as_float(fast_cb::loadG32<false>(xp + 0u * 2560u));
+                const float x1 = (r_cnt > 1) ? __uint_as_float(fast_cb::loadG32<false>(xp + 1u * 2560u)) : 0.0f;
+                const float x2 = (r_cnt > 2) ? __uint_as_float(fast_cb::loadG32<false>(xp + 2u * 2560u)) : 0.0f;
+                const float x3 = (r_cnt > 3) ? __uint_as_float(fast_cb::loadG32<false>(xp + 3u * 2560u)) : 0.0f;
+                p0[0] += x0 * w0; p1[0] += x0 * w1; p2[0] += x0 * w2; p3[0] += x0 * w3;
+                if (r_cnt > 1) { p0[1] += x1 * w0; p1[1] += x1 * w1; p2[1] += x1 * w2; p3[1] += x1 * w3; }
+                if (r_cnt > 2) { p0[2] += x2 * w0; p1[2] += x2 * w1; p2[2] += x2 * w2; p3[2] += x2 * w3; }
+                if (r_cnt > 3) { p0[3] += x3 * w0; p1[3] += x3 * w1; p2[3] += x3 * w2; p3[3] += x3 * w3; }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+            {
+                if (r < r_cnt)
+                {
+                    lds_red[(0 * 4 + r) * 256 + tid] = p0[r];
+                    lds_red[(1 * 4 + r) * 256 + tid] = p1[r];
+                    lds_red[(2 * 4 + r) * 256 + tid] = p2[r];
+                    lds_red[(3 * 4 + r) * 256 + tid] = p3[r];
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            if (out_r < r_cnt)
+            {
+                const int b0 = slot * 256 + lane;
+                float a0 = ((lds_red[b0 + 0] + lds_red[b0 + 128]) + (lds_red[b0 + 64] + lds_red[b0 + 192])) +
+                           ((lds_red[b0 + 32] + lds_red[b0 + 160]) + (lds_red[b0 + 96] + lds_red[b0 + 224]));
+                const int b1 = b0 + 16;
+                float a1 = ((lds_red[b1 + 0] + lds_red[b1 + 128]) + (lds_red[b1 + 64] + lds_red[b1 + 192])) +
+                           ((lds_red[b1 + 32] + lds_red[b1 + 160]) + (lds_red[b1 + 96] + lds_red[b1 + 224]));
+                float v = a0 + a1;
+#pragma unroll
+                for (int stride = 8; stride > 0; stride >>= 1)
+                    v += __shfl_down(v, stride, 16);
+                if (lane == 0)
+                {
+                    output[static_cast<std::size_t>(r_base + out_r) * static_cast<std::size_t>(N) +
+                           static_cast<std::size_t>(col_base + out_c)] = v;
+                }
+            }
+            workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        }
+    }
+
+    /**
      * @brief High-throughput 8-row-reusing 0-ULP floating projection over `[col_begin, col_end)`
      *        taking only scalar/pointer metadata (avoids copying `DeviceNativeQuantisedMatrixDesc` SGPRs!).
      */

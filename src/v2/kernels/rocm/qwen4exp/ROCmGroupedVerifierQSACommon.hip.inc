@@ -288,6 +288,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
         if constexpr (HcCB >= 0 && QkvCB >= 0)
         {
+            const int gdim = static_cast<int>(grid_size);
+            const int bid = static_cast<int>(blockIdx.x);
             const int t_q = (inv.wq.n + 31) >> 5;
             const int t_k = (kv_stride + 31) >> 5;
             const int t_v = (kv_stride + 31) >> 5;
@@ -298,45 +300,55 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 (!inv.query_ranking_only_guard ||
                  (__builtin_amdgcn_readfirstlane(*inv.d_cached_tokens) + live >
                   qwen4exp::QwenSparseFirstRankingLogicalRow));
-            const int t_key_f = run_key ? ((128 + 9) / 10) : 0;   // 10 cols/task -> 13 tasks
-            const int t_qry_f = run_query ? ((512 + 9) / 10) : 0; // 10 cols/task -> 52 tasks (112+65=177<=180: 1 wave!)
-            const int t_total = t_qkv + t_key_f + t_qry_f;
-            p4_wrote = (static_cast<int>(blockIdx.x) < t_total);
+            const int t_key_f = run_key ? 32 : 0;    // 4 cols/task -> 32 tasks
+            const int t_qry_f = run_query ? 128 : 0; // 4 cols/task -> 128 tasks (160 <= 180!)
+            const int t_bf = t_key_f + t_qry_f;
+            const int q_rem = t_qkv % gdim;
+            const int bf_bid = (bid >= q_rem) ? (bid - q_rem) : (bid + gdim - q_rem);
+            p4_wrote = (bid < t_qkv) || (bf_bid < t_bf);
 
-            for (int tile = static_cast<int>(blockIdx.x); tile < t_total; tile += static_cast<int>(grid_size))
+            // Register-isolated Loop 1: Wq/Wk/Wv (128 tiles on bid 0..127).
+            for (int tile = bid; tile < t_qkv; tile += gdim)
             {
-                if (tile < t_qkv)
+                const bool is_q = (tile < t_q);
+                const bool is_k = (!is_q && tile < t_q + t_k);
+                const int n_cols = is_q ? inv.wq.n : kv_stride;
+                const fast_cb::UniformMatrixPlanes up = is_q
+                    ? fast_cb::hoistUniformPlanes(inv.wq.quantised, static_cast<std::uint32_t>(n_cols))
+                    : (is_k ? fast_cb::hoistUniformPlanes(inv.wk.quantised, static_cast<std::uint32_t>(n_cols))
+                            : fast_cb::hoistUniformPlanes(inv.wv.quantised, static_cast<std::uint32_t>(n_cols)));
+                const int q_kparts = is_q ? inv.wq.k_partitions
+                                          : (is_k ? inv.wk.k_partitions : inv.wv.k_partitions);
+                const int col_base = (is_q ? tile : (is_k ? (tile - t_q) : (tile - t_q - t_k))) << 5;
+                const QSAQkvStore st{
+                    is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
+                    inv.fa_gate_out,
+                    is_q ? q_stride : kv_stride,
+                    is_q};
+                orderedQuantisedProj1xWeight32TilePlanes<QkvCB, false, 512, false>(
+                    up, q_kparts, live, col_base, n_cols, H,
+                    hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold, st);
+            }
+            if (bid < t_qkv && bf_bid < t_bf)
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+            // Register-isolated Loop 2: 4-col x-reusing BF16 qsa_key/query (idle bid 128..179 start immediately!).
+            for (int bt = bf_bid; bt < t_bf; bt += gdim)
+            {
+                const bool is_key = (bt < t_key_f);
+                const void *w_ptr = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
+                const WeightEncoding enc = is_key ? inv.qsa_key.encoding : inv.qsa_query.encoding;
+                const bool fp16_rne = is_key ? inv.qsa_key.fp16_rne_activation : inv.qsa_query.fp16_rne_activation;
+                float *dst = is_key ? inv.raw_key_out : inv.query_out;
+                const int n_cols = is_key ? 128 : 512;
+                const int local_t = is_key ? bt : (bt - t_key_f);
+                const int c0 = local_t * 4;
+                const int c1 = (c0 + 4 < n_cols) ? (c0 + 4) : n_cols;
+                if (__builtin_expect(enc == WeightEncoding::BF16 && H == 2560 && (c1 - c0) == 4, 1))
                 {
-                    const bool is_q = (tile < t_q);
-                    const bool is_k = (!is_q && tile < t_q + t_k);
-                    const int n_cols = is_q ? inv.wq.n : kv_stride;
-                    const fast_cb::UniformMatrixPlanes up = is_q
-                        ? fast_cb::hoistUniformPlanes(inv.wq.quantised, static_cast<std::uint32_t>(n_cols))
-                        : (is_k ? fast_cb::hoistUniformPlanes(inv.wk.quantised, static_cast<std::uint32_t>(n_cols))
-                                : fast_cb::hoistUniformPlanes(inv.wv.quantised, static_cast<std::uint32_t>(n_cols)));
-                    const int q_kparts = is_q ? inv.wq.k_partitions
-                                              : (is_k ? inv.wk.k_partitions : inv.wv.k_partitions);
-                    const int col_base = (is_q ? tile : (is_k ? (tile - t_q) : (tile - t_q - t_k))) << 5;
-                    const QSAQkvStore st{
-                        is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
-                        inv.fa_gate_out,
-                        is_q ? q_stride : kv_stride,
-                        is_q};
-                    orderedQuantisedProj1xWeight32TilePlanes<QkvCB, false, 512, false>(
-                        up, q_kparts, live, col_base, n_cols, H,
-                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold, st);
+                    floatingProj4ColsBF16Exact(w_ptr, n_cols, c0, live, inv.hc.mixed_out, dst, shared.fold, tid);
                 }
                 else
                 {
-                    const bool is_key = (tile < t_qkv + t_key_f);
-                    const void *w_ptr = is_key ? inv.qsa_key.floating_weights : inv.qsa_query.floating_weights;
-                    const WeightEncoding enc = is_key ? inv.qsa_key.encoding : inv.qsa_query.encoding;
-                    const bool fp16_rne = is_key ? inv.qsa_key.fp16_rne_activation : inv.qsa_query.fp16_rne_activation;
-                    float *dst = is_key ? inv.raw_key_out : inv.query_out;
-                    const int n_cols = is_key ? 128 : 512;
-                    const int local_t = is_key ? (tile - t_qkv) : (tile - t_qkv - t_key_f);
-                    const int c0 = local_t * 10;
-                    const int c1 = (c0 + 10 < n_cols) ? (c0 + 10) : n_cols;
                     floatingProjColsAllRows8Raw(
                         w_ptr, enc, fp16_rne, H, n_cols, c0, c1, live, inv.hc.mixed_out, dst, shared.fold, tid);
                 }
