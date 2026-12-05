@@ -32818,6 +32818,12 @@ add_v2_test(V2_Integration_PrefillDefaultBucketEconomy
     NO_MODELS
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefillDefaultBucketEconomy)
+add_v2_test(V2_Integration_PrefillIncompleteDependencyCaptureLifecycle
+    COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
+        --gtest_filter=Test__PrefillGraphCache.IncompleteDependencyCaptureRetiresBeforeInvalidation:Test__PrefillGraphCache.FailedBackendCaptureClosureIsFatal
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GraphCapture;Prefill;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefillIncompleteDependencyCaptureLifecycle)
 
 add_v2_test(V2_Integration_QFNFixedPipelineExactPrefillScheduleReplay
     COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>

@@ -18,6 +18,7 @@
 #include "execution/local_execution/engine/PrefillGraphCache.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "backends/DeviceId.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "mocks/MockComputeStage.h"
@@ -2077,6 +2078,33 @@ TEST(Test__PrefillGraphCache, CaptureBodyFailureClosesTransactionAndStaysCold)
     EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
     EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0)
         << "A failed graph body may not publish an executable.";
+}
+
+/** @test A peer's cancellation closes this partial record and allows ordinary owner retirement. */
+TEST(Test__PrefillGraphCache, IncompleteDependencyCaptureRetiresBeforeInvalidation)
+{
+    PrefillGraphCache cache(PrefillGraphConfig{});
+    PrefillMockGPUContext gpu_ctx;
+    const auto key = makeGPUKey(512);
+    cache.markWarmedUp(key);
+    auto *stream = gpu_ctx.createStream();
+    const int first = 1, missing = 2;
+    GraphCaptureDependencyLedger ledger(key.device_id, stream,
+        {{.stage_identity = &first, .stage_name = "first participant-local stage"},
+         {.stage_identity = &missing, .stage_name = "stage canceled by peer"}}, "prefill peer cancellation");
+    EXPECT_THROW(cache.captureAndInstantiate(key, &gpu_ctx, stream, [&] {
+        ScopedGraphCaptureStage recorded(&first, stream);
+        recorded.complete();
+        return false;
+    }, &ledger), std::logic_error);
+    EXPECT_FALSE(isGraphCaptureActive());
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+    cache.invalidateAll();
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
 }
 
 TEST(Test__PrefillGraphCache, FailedBackendCaptureClosureIsFatal)

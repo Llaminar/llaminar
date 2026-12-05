@@ -465,10 +465,11 @@ namespace llaminar2
          * `finish()` is unconditional. Even a graph-body failure must leave
          * native stream capture before ordinary C++ control flow can inspect
          * the result. A failed backend endCapture is fatal inside the owner.
-         * Layer-1 compute-node budget violations throw here after exiting
-         * native stream capture; reset the entry cleanly and rethrow fatally.
+         * Budget and incomplete-dependency errors can throw after native
+         * closure. Retire the unpublished cache state before propagating
+         * either original error; request/reset paths cannot reuse the record.
          */
-        const auto reset_entry_on_budget_violation = [&]() {
+        const auto retire_unpublished_entry = [&]() {
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
             entry.captured_stage_timeline.reset();
@@ -481,9 +482,11 @@ namespace llaminar2
         {
             capture_transaction.finish();
         }
-        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        catch (...)
         {
-            reset_entry_on_budget_violation();
+            // finish() owns native closure (and terminates if it cannot close).
+            // Keep the original error fatal without exposing an orphaned entry.
+            retire_unpublished_entry();
             throw;
         }
         if (entry.phase != PrefillGraphPhase::Capturing)
@@ -494,7 +497,7 @@ namespace llaminar2
             LOG_ERROR(
                 "[PrefillGraphCache] Graph body failed during mandatory prefill capture"
                 << " seq_len=" << key.seq_len);
-            reset_entry_on_budget_violation();
+            retire_unpublished_entry();
             return false;
         }
 
@@ -512,7 +515,7 @@ namespace llaminar2
         }
         catch (const GPUGraphComputeNodeBudgetExceededError &)
         {
-            reset_entry_on_budget_violation();
+            retire_unpublished_entry();
             throw;
         }
 
