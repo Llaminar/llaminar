@@ -1,0 +1,63 @@
+/**
+ * @file CUDADeepSeekV4DSparkCommittedSuffix.h
+ * @brief Publish the actual packed CUDA draft context directly from the original prefill suffix.
+ *
+ * The original prefill count and positions remain authoritative. The host
+ * authenticates physical spans but never reads a count, coordinate or vector.
+ */
+#pragma once
+
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+
+#include <cstdint>
+#include <span>
+
+namespace llaminar2::deepseek4
+{
+/** @brief Pre-capture view of the original count, positions and immutable suffix geometry. */
+struct DSparkCommittedSuffixSource
+{
+    const std::int32_t *liveRows; ///< Exact original full-chunk count, including rows not kept.
+    const std::int32_t *targetPositions; ///< Original absolute positions, indexed in that full chunk.
+    int capacity;                       ///< Physical bound admitted for the original chunk.
+    int window;                         ///< Draft ring capacity; retained row pitch is min(capacity, window).
+    int contextLimit;                   ///< Admitted absolute coordinate bound of the draft ring.
+};
+
+/**
+ * @brief Record only the ordinary FP32 RMS norm of the live packed FC suffix.
+ * @param source Exact original count/positions and admitted physical geometry.
+ * @param gain Original immutable FC gain, one value per projected column.
+ * @param projected Exact packed-FC arena span; normalization is in place.
+ * @param eps Original learned context norm epsilon.
+ * @param exactStream Non-null original capturing stream after the FC producer.
+ * @throws std::invalid_argument For foreign, aliased or inconsistent operands.
+ */
+void recordCUDADeepSeekV4DSparkCommittedFCNorm(DSparkCommittedSuffixSource source, std::span<const float> gain,
+    std::span<float> projected, float eps, void *exactStream);
+
+/** @brief Exact committed output interval and the native arithmetic policy of one draft stage. */
+struct DSparkCommittedSuffixKVArgs
+{
+    DSparkCommittedSuffixSource source;
+    PackedKVEntryFormat format;         ///< Original FP8/BF16 packed record geometry.
+    RopePolicy rope;                    ///< Original draft RoPE, applied at each original absolute coordinate.
+    float eps;                          ///< Original draft KV RMS epsilon.
+    std::span<const float> gain;         ///< Immutable exact gain of this draft layer.
+    std::span<const float> projected;    ///< Final FP32 rows or canonical ordered FP32 planes at the retained pitch.
+    int projectionPlanes;               ///< One finalized plane, or the actual canonical ordered partition count.
+    std::span<std::uint8_t> ring;         ///< This stage's exact original packed storage, never tentative rows.
+};
+
+/**
+ * @brief Record the fused fold/normalization/RoPE/packing for exactly the live KV suffix.
+ * @param args Complete cold extent and operands, on the same native participant.
+ * @param exactStream Original capture stream after the projection producer.
+ * @throws std::invalid_argument For invalid spans, source geometry or stream.
+ * @details If the producer used split K, folding the planes inside this CTA
+ * avoids writing and reading an intermediate finalized FP32 row. The original
+ * parent joins this stage with its other publication edges before advancing
+ * its logical frontier. Zero rows submit no compute CTA.
+ */
+void recordCUDADeepSeekV4DSparkCommittedSuffixKV(const DSparkCommittedSuffixKVArgs &args, void *exactStream);
+} // namespace llaminar2::deepseek4

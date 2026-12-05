@@ -9,12 +9,14 @@
  */
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
 #include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -90,9 +92,11 @@ struct CapturedAttention
 
 } // namespace
 
-/** @test The actual FC/KV geometries retain physical planes while replaying only the nonzero live suffix. */
-TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOriginal)
+/** @brief Compare identical original geometry with or without the committed publication epilogue. */
+template <bool PublishContext>
+void verifyCountedSuffix()
 {
+    using namespace deepseek4;
     using namespace llaminar2::cuda;
     initializeCUDAHardwareMetadata();
     check(cudaSetDevice(0));
@@ -131,7 +135,8 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
             .source_codebook_id = 19, .source_identity_present = 1};
         const auto schedule = DSparkCommittedQ8Schedule::resolve(matrix, packed, hardware.multiProcessorCount);
         EXPECT_EQ(schedule.geometry(), DSparkCommittedQ8Schedule::quote(n, k, packed, hardware.multiProcessorCount));
-        RecordProperty(n == 512 ? "KVPartitionPlanes" : "FCPartitionPlanes", schedule.partialElements() ? schedule.partitions() : 1);
+        ::testing::Test::RecordProperty(n == 512 ? "KVPartitionPlanes" : "FCPartitionPlanes",
+            schedule.partialElements() ? schedule.partitions() : 1);
         auto wrong = matrix;
         wrong.scales = nativeScales.data();
         EXPECT_FALSE(schedule.matches(wrong));
@@ -165,13 +170,55 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
         auto invalid = contract;
         invalid.weight = wrong;
         EXPECT_THROW(recordDSparkCommittedQ8Contraction(rows, schedule, invalid, 0, stream), std::invalid_argument);
+        const bool packRing = PublishContext && n == 512;
+        constexpr PackedKVEntryFormat format{512, 64};
+        constexpr float eps = 1e-6f;
+        const auto rope = RopePolicy::make(format.ropeDim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+        const auto native = createCUDADeepSeekV4Kernels();
+        DeviceArray<int> positions(capacity);
+        DeviceArray<float> gain(n), referenceKV(cElements);
+        const std::vector<std::uint8_t> ringInitial(packed * format.entryBytes() + 2 * bytesGuard, 0x5a);
+        DeviceArray<std::uint8_t> packedKV(ringInitial.size()), referenceRing(ringInitial.size());
+        const DSparkCommittedSuffixSource suffix{live.data(), positions.data(), capacity, packed, 1024};
+        if constexpr (PublishContext)
+        {
+            std::vector<float> gains(n);
+            for (int d = 0; d < n; ++d) gains[d] = 0.875f + static_cast<float>(d % 11) / 32.0f;
+            gain.upload(gains, stream);
+            check(cudaStreamSynchronize(stream));
+        }
+        if (packRing)
+        {
+            packedKV.upload(ringInitial, stream);
+            referenceRing.upload(ringInitial, stream);
+        }
         CUDAGraphCapture graph(stream, 0);
         ASSERT_TRUE(graph.beginCapture());
         recordDSparkCommittedQ8Activation(rows, pack, 0, stream);
-        recordDSparkCommittedQ8Contraction(rows, schedule, contract, 0, stream);
+        if (packRing)
+        {
+            // A split KV writer consumes its exact planes directly. Publishing
+            // a separate finalized FP32 intermediate is forbidden in this leaf.
+            const auto tiles = recordDSparkCommittedQ8Tiles(rows, schedule, contract, 0, stream);
+            ASSERT_EQ(tiles.planes, schedule.partialElements() ? schedule.partitions() : 1);
+            const DSparkCommittedSuffixKVArgs publication{suffix, format, rope, eps, {gain.data(), 512},
+                {tiles.data, cElements * static_cast<unsigned>(tiles.planes)}, tiles.planes,
+                {packedKV.data() + bytesGuard, packed * format.entryBytes()}};
+            auto invalidKV = publication;
+            invalidKV.ring = invalidKV.ring.first(invalidKV.ring.size() - 1);
+            EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(invalidKV, stream), std::invalid_argument);
+            recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication, stream);
+        }
+        else
+        {
+            recordDSparkCommittedQ8Contraction(rows, schedule, contract, 0, stream);
+            if constexpr (PublishContext)
+                recordCUDADeepSeekV4DSparkCommittedFCNorm(suffix, {gain.data(), static_cast<std::size_t>(n)},
+                    {contract.output, cElements}, eps, stream);
+        }
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
-        ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), static_cast<unsigned>(schedule.deferredSites()));
+        ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), static_cast<unsigned>(packRing ? 3 : schedule.deferredSites() + PublishContext));
         cudaPrefillContext_bindWorkspace(fixedPrefill.get(), refPartials.data() + floatsGuard, schedule.partialElements() * sizeof(float));
 
         for (const int count : {181, 7, 0, 1, 181})
@@ -179,6 +226,15 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
             SCOPED_TRACE(count);
             const int used = std::min(count, packed), start = count - used;
             live.upload({&count, 1}, stream);
+            // A wrapped full suffix, a short write crossing another wrap, an
+            // empty original chunk, and a one-row write reuse the same ring.
+            std::vector<int> absolutePositions(capacity, -1234);
+            if constexpr (PublishContext)
+            {
+                const int first = count == 181 ? 111 : count == 7 ? 381 : 21;
+                for (int i = 0; i < count; ++i) absolutePositions[i] = first + i;
+                positions.upload(absolutePositions, stream);
+            }
             if (used != 0)
             {
                 // This slice consumes the already packed chronological FP32
@@ -196,6 +252,28 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
                 ASSERT_TRUE(cudaNativeQuantisedPrefill_fp32_withPolicy(refA.data() + bytesGuard, weights.data(),
                     {.primary = weightScales.data()}, refOutput.data() + floatsGuard, refSA.data() + floatsGuard,
                     nullptr, used, n, k, 1.f, 0.f, nullptr, nullptr, 19, 19, 0, stream, fixedPrefill.get()));
+                const RowExtent live{used, nullptr};
+                if (packRing)
+                {
+                    const auto *retainedPositions = positions.data() + start;
+                    check(cudaMemcpyAsync(referenceKV.data(), refOutput.data() + floatsGuard,
+                        static_cast<std::size_t>(used) * n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    native->headNormRope({.extent = live, .heads = 1, .headDim = n, .normalize = true,
+                        .eps = eps, .gain = gain.data(), .rope = rope, .positions = retainedPositions, .data = referenceKV.data()}, stream);
+                    native->rawStore({.extent = live, .format = format, .window = packed, .positions = retainedPositions,
+                        .kv = referenceKV.data(), .ring = referenceRing.data() + bytesGuard}, stream);
+                }
+                else if constexpr (PublishContext)
+                    native->headNormRope({.extent = live, .heads = 1, .headDim = n, .normalize = true, .eps = eps,
+                        .gain = gain.data(), .rope = RopePolicy{.ropeDim = 0}, .data = refOutput.data() + floatsGuard}, stream);
+            }
+            std::vector<std::uint8_t> actualKV, expectedKV;
+            if (packRing)
+            {
+                actualKV.resize(ringInitial.size());
+                expectedKV.resize(ringInitial.size());
+                packedKV.download(actualKV, stream);
+                referenceRing.download(expectedKV, stream);
             }
             std::vector<std::int8_t> actualA(aInitial.size()), originalA(aInitial.size());
             std::vector<float> actualSA(scaleInitial.size()), originalSA(scaleInitial.size());
@@ -210,7 +288,13 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
             EXPECT_EQ(actualCapture, expectedCapture);
             EXPECT_EQ(std::memcmp(actualA.data(), originalA.data(), actualA.size()), 0);
             EXPECT_EQ(std::memcmp(actualSA.data(), originalSA.data(), actualSA.size() * sizeof(float)), 0);
-            EXPECT_EQ(std::memcmp(actualC.data(), originalC.data(), actualC.size() * sizeof(float)), 0);
+            if (packRing)
+            {
+                EXPECT_EQ(actualKV, expectedKV);
+                if (schedule.partialElements()) EXPECT_EQ(actualC, outInitial);
+            }
+            if (!packRing || !schedule.partialElements())
+                EXPECT_EQ(std::memcmp(actualC.data(), originalC.data(), actualC.size() * sizeof(float)), 0);
             const int planes = schedule.partialElements() ? schedule.partitions() : 0;
             for (int z = 0; z < planes; ++z)
             {
@@ -223,6 +307,75 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOr
             EXPECT_TRUE(std::all_of(actualPartials.end() - floatsGuard, actualPartials.end(), [](float v) { return v == poison; }));
             expectedPartial = std::move(actualPartials);
         }
+    }
+}
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, PitchedQ8ProjectionsMatchFixedOriginal)
+{
+    verifyCountedSuffix<false>();
+}
+
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, FusedContextPublicationMatchesOriginalNormAndRingBytes)
+{
+    verifyCountedSuffix<true>();
+}
+
+/** @test The one-plane path accepts native finalized rows without interpreting them as split scratch. */
+TEST(CUDADeepSeekV4DSparkCountedSuffixContract, FinalizedKVPlanePreservesPackedRingAndGuards)
+{
+    using namespace deepseek4;
+    check(cudaSetDevice(0));
+    constexpr int width = 66, window = 4, capacity = 9, guard = 4;
+    constexpr PackedKVEntryFormat format{width, 2};
+    constexpr auto ringBytes = window * format.entryBytes();
+    constexpr float eps = 1e-6f;
+    const auto rope = RopePolicy::make(format.ropeDim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const auto original = createCUDADeepSeekV4Kernels();
+    DeviceArray<float> projection(window * width), reference(window * width), gain(width);
+    DeviceArray<std::int32_t> full(1), absolute(capacity);
+    DeviceArray<std::uint8_t> ring(ringBytes + 2 * guard), control(ringBytes + 2 * guard);
+    CapturedAttention owner;
+    const auto stream = owner.stream;
+    const std::vector<float> gains(width, 0.9375f);
+    std::vector<float> packed(window * width);
+    for (std::size_t i = 0; i < packed.size(); ++i)
+        packed[i] = static_cast<float>(static_cast<int>(i % 43u) - 21) / 32.f;
+    std::vector<std::uint8_t> poison(ringBytes + 2 * guard, 0x7d), actual(poison.size()), expected(poison.size());
+    gain.upload(gains, stream); projection.upload(packed, stream);
+    ring.upload(poison, stream); control.upload(poison, stream);
+    const DSparkCommittedSuffixSource source{full.data(), absolute.data(), capacity, window, 47};
+    const DSparkCommittedSuffixKVArgs publication{source, format, rope, eps, {gain.data(), width},
+        {projection.data(), window * width}, 1, {ring.data() + guard, ringBytes}};
+    EXPECT_THROW(recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication, nullptr), std::invalid_argument);
+    CUDAGraphCapture graph(stream, 0);
+    ASSERT_TRUE(graph.beginCapture());
+    recordCUDADeepSeekV4DSparkCommittedSuffixKV(publication, stream);
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_TRUE(graph.instantiate());
+    ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
+    for (const auto [rows, first] : {std::pair{9, 3}, std::pair{2, 15}, std::pair{0, -999}, std::pair{1, 21}, std::pair{9, 3}})
+    {
+        SCOPED_TRACE(rows);
+        std::array<std::int32_t, capacity> positions;
+        positions.fill(-999);
+        for (int i = 0; i < rows; ++i) positions[i] = first + i;
+        full.upload({&rows, 1}, stream); absolute.upload(positions, stream);
+        ASSERT_TRUE(graph.launch());
+        const int used = std::min(rows, window);
+        if (used)
+        {
+            reference.upload(packed, stream);
+            const auto *const accepted = absolute.data() + rows - used;
+            const RowExtent shape{used, nullptr};
+            original->headNormRope({.extent = shape, .heads = 1, .headDim = width, .normalize = true,
+                .eps = eps, .gain = gain.data(), .rope = rope, .positions = accepted, .data = reference.data()}, stream);
+            original->rawStore({.extent = shape, .format = format, .window = window, .positions = accepted,
+                .kv = reference.data(), .ring = control.data() + guard}, stream);
+        }
+        ring.download(actual, stream); control.download(expected, stream);
+        check(cudaStreamSynchronize(stream));
+        EXPECT_EQ(actual, expected);
+        EXPECT_TRUE(std::equal(actual.begin(), actual.begin() + guard, poison.begin()));
+        EXPECT_TRUE(std::equal(actual.end() - guard, actual.end(), poison.end() - guard));
     }
 }
 } // namespace llaminar2::test

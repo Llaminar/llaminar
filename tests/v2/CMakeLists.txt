@@ -10446,7 +10446,14 @@ if(HAVE_CUDA)
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;NativeQuantised;TensorCore;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkCountedContextProjectionContract)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_counted_context>
+            --gtest_filter=CUDADeepSeekV4DSparkCountedSuffixContract.FusedContextPublicationMatchesOriginalNormAndRingBytes:CUDADeepSeekV4DSparkCountedSuffixContract.FinalizedKVPlanePreservesPackedRingAndGuards
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;KVCache;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkCountedContextProjectionContract
+        V2_Integration_CUDA_DeepSeekV4DSparkCountedContextPublicationContract)
 endif()
 
 add_executable(v2_test_deepseek4_dspark_manifest_contract

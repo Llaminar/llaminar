@@ -375,6 +375,41 @@ __device__ inline void packIndexerShared(const PackedIndexerKeyFormat &format, c
 }
 
 // --------------------------------------------------------------------------- norm + rope
+/**
+ * @brief Apply original RMS, gain and RoPE to a CTA-owned FP32 row in place.
+ * @param vec FP32 row in shared or original global storage.
+ * @param scratch Shared CTA slots for the original reduction tree.
+ * @param a Original normalization and rotary arithmetic policy.
+ * @param row Logical row indexing the original position view.
+ */
+__device__ __forceinline__ void normalizeAndRotateHead(float *vec, float *scratch, const HeadNormRopeArgs &a, int row)
+{
+    if (a.normalize)
+    {
+        float partial = 0.0f;
+        for (int d = threadIdx.x; d < a.headDim; d += kThreads) partial = fmaf(vec[d], vec[d], partial);
+        const float ss = blockSum(partial, scratch);
+        const float inv = originalRMSInverse(ss, a.headDim, a.eps);
+        for (int d = threadIdx.x; d < a.headDim; d += kThreads) vec[d] = vec[d] * inv * (a.gain ? a.gain[d] : 1.0f);
+        __syncthreads();
+    }
+    if (a.rope.ropeDim > 0)
+    {
+        const int position = a.positions[row];
+        float *tail = vec + (a.headDim - a.rope.ropeDim);
+        for (int pair = threadIdx.x; pair < a.rope.ropeDim / 2; pair += kThreads)
+        {
+            const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope, pair);
+            const float c = cosf(angle);
+            const float s = a.inverse ? -sinf(angle) : sinf(angle);
+            const float x0 = tail[2 * pair], x1 = tail[2 * pair + 1];
+            tail[2 * pair] = x0 * c - x1 * s;
+            tail[2 * pair + 1] = x0 * s + x1 * c;
+        }
+        __syncthreads();
+    }
+}
+
 /** @brief Scratch for one original query, raw-KV or index head transformation. */
 struct HeadNormRopeTileScratch
 {
@@ -406,30 +441,7 @@ __device__ __forceinline__ void executeHeadNormRopeTile(const HeadNormRopeArgs &
         for (int d = threadIdx.x; d < a.headDim; d += kThreads) vec[d] = v[d];
         __syncthreads();
     }
-    if (a.normalize)
-    {
-        float partial = 0.0f;
-        for (int d = threadIdx.x; d < a.headDim; d += kThreads) partial = fmaf(vec[d], vec[d], partial);
-        const float ss = blockSum(partial, scratch.sum);
-        const float inv = originalRMSInverse(ss, a.headDim, a.eps);
-        for (int d = threadIdx.x; d < a.headDim; d += kThreads) vec[d] = vec[d] * inv * (a.gain ? a.gain[d] : 1.0f);
-        __syncthreads();
-    }
-    if (a.rope.ropeDim > 0)
-    {
-        const int position = a.positions[r];
-        float *tail = vec + (a.headDim - a.rope.ropeDim);
-        for (int pair = threadIdx.x; pair < a.rope.ropeDim / 2; pair += kThreads)
-        {
-            const float angle = static_cast<float>(position) * math::ropeFrequency(a.rope, pair);
-            const float c = cosf(angle);
-            const float s = a.inverse ? -sinf(angle) : sinf(angle);
-            const float x0 = tail[2 * pair], x1 = tail[2 * pair + 1];
-            tail[2 * pair] = x0 * c - x1 * s;
-            tail[2 * pair + 1] = x0 * s + x1 * c;
-        }
-        __syncthreads();
-    }
+    normalizeAndRotateHead(vec, scratch.sum, a, r);
     if (in_place) return;
     quantizeShared(a.quant, vec, a.headDim, a.rope.ropeDim, scratch.exponents);
     for (int d = threadIdx.x; d < a.headDim; d += kThreads) v[d] = vec[d];
