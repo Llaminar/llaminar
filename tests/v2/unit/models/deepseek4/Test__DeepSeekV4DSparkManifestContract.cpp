@@ -320,4 +320,63 @@ TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner
     EXPECT_THROW((void)makeDSparkWeightPlan(manifest, ModelContextId{0}, DeviceId::cpu()), std::invalid_argument);
     EXPECT_THROW((void)makeDSparkWeightPlan(manifest, id, DeviceId::rocm(0)), std::invalid_argument);
 }
+
+TEST(DeepSeekV4DSparkWeightPlan, ColdPairedBOMCountsRetainedWeightsAndOnlyOneLocalStagingPhase)
+{
+    using namespace deepseek4;
+    const PairFiles pair;
+    ModelLoader main;
+    main.setUseMmap(true);
+    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+    ASSERT_TRUE(main.loadModel(pair.target()));
+    ModelLoader inactive;
+    ASSERT_TRUE(inactive.loadModel(pair.target()));
+    const SharedPredictorGGUFSource source(pair.sidecar());
+    inactive.bindSharedPredictor(source, SharedPredictorMaterialization::Inactive);
+    EXPECT_THROW((void)DSparkPairedWeightRequirements::declare(inactive, DeviceId::cpu()), std::logic_error);
+    main.bindSharedPredictor(source, SharedPredictorMaterialization::Active);
+
+    constexpr size_t capacity = 1u << 28;
+    constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
+    constexpr auto additional = PhysicalMemoryOwner::AdditionalModelWeights;
+    constexpr auto staging = PhysicalMemoryOwner::WeightLoadStaging;
+    const PhysicalMemoryResource host{.world_rank = 2, .device = DeviceId::cpu(),
+        .total_bytes = capacity, .admission_available_bytes = capacity};
+    const PhysicalMemoryResource other{.world_rank = 7, .device = DeviceId::cpu(),
+        .total_bytes = capacity, .admission_available_bytes = capacity};
+    const PhysicalMemoryResource gpu{.world_rank = 2, .device = DeviceId::cuda(0),
+        .total_bytes = capacity, .admission_available_bytes = capacity};
+
+    for (const auto &execution : {host, gpu})
+    {
+        const auto allocator = PhysicalMemoryAllocatorIdentity{execution.world_rank, execution.device};
+        const auto hostId = PhysicalMemoryAllocatorIdentity{host.world_rank, host.device};
+        const auto otherId = PhysicalMemoryAllocatorIdentity{other.world_rank, other.device};
+        const auto paired = DSparkPairedWeightRequirements::declare(main, execution.device);
+        EXPECT_EQ(paired.weightPlan().strategy().devices, (std::vector<DeviceId>{execution.device}));
+        EXPECT_EQ(paired.weightPlan().size(), paired.draftLoader().tensorCount());
+        EXPECT_GT(paired.retainedBytes(), 0u);
+        EXPECT_EQ(paired.deviceStagingBytes() == 0, execution.device.is_cpu());
+
+        PhysicalMemoryPlanBuilder baseline;
+        baseline.add(execution, primary, 4096);
+        baseline.add(host, staging, 1024);
+        baseline.add(other, staging, 2048);
+        if (execution.device.is_cuda()) baseline.add(execution, staging, 3072);
+        const auto target = baseline.build();
+        const auto joined = paired.extendColdPlan(target, allocator, hostId).build();
+        ASSERT_NE(joined.find(allocator), nullptr);
+        EXPECT_EQ(joined.find(allocator)->bytes(primary), 4096u);
+        EXPECT_EQ(joined.find(allocator)->bytes(additional), paired.retainedBytes());
+        EXPECT_EQ(target.find(allocator)->bytes(additional), 0u);
+        ASSERT_NE(joined.find(hostId), nullptr);
+        EXPECT_EQ(joined.find(hostId)->bytes(staging), std::max<size_t>(1024, paired.hostStagingBytes()));
+        if (execution.device.is_cuda())
+            EXPECT_EQ(joined.find(allocator)->bytes(staging), std::max<size_t>(3072, paired.deviceStagingBytes()));
+        ASSERT_NE(joined.find(otherId), nullptr);
+        EXPECT_EQ(joined.find(otherId)->bytes(staging), 2048u);
+        EXPECT_THROW((void)paired.extendColdPlan(joined, allocator, hostId), std::invalid_argument);
+        EXPECT_THROW((void)paired.extendColdPlan(target, allocator, otherId), std::invalid_argument);
+    }
+}
 }

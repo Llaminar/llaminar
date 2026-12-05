@@ -6,10 +6,22 @@
  * and PhysicalMemoryAuthority still own preparation, allocation and retirement.
  */
 #include "DeepSeekV4DSparkWeightPlan.h"
+
+#include "kernels/common/NativeEmbeddingLayout.h"
+#include "kernels/cpu/gemm/CPUWeightPreparationGeometry.h"
+#include "loaders/BoundedGPUExpertSource.h"
+#include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
+#include "loaders/ModelLoader.h"
+#include "loaders/PreparedWeightIdentityContract.h"
+#include "loaders/PreparedWeightRepresentationContract.h"
+#include "loaders/gpu_pipeline/LoadOrchestrator.h"
+#include "utils/DebugEnv.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <utility>
-
 
 namespace llaminar2::deepseek4
 {
@@ -132,6 +144,67 @@ void append(WeightPlan &out, const DSparkWeightSource &operand, DeviceId device,
     out.add(std::move(r));
 }
 
+/** @return Product of one original matrix population and its physical extent, or fail before quoting. */
+std::size_t checkedProduct(std::size_t a, std::size_t b)
+{
+    if (b && a > std::numeric_limits<std::size_t>::max() / b)
+        throw std::overflow_error("DeepSeek-V4 DSpark source extent overflows");
+    return a * b;
+}
+
+/** @return The exact source declared by one draft requirement, never the main target's tensor. */
+const DSparkWeightSource &originalDraftSource(const DeepSeekV4DSparkManifest &m, const WeightRequirement &req)
+{
+    if (req.layer < 0)
+    {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(G::Count); ++i)
+        {
+            const auto &w = m.global(static_cast<G>(i));
+            if (w.file == DSparkFile::Draft && w.tensor.name == req.source_name) return w;
+        }
+    }
+    else
+        for (std::size_t i = 0; i < static_cast<std::size_t>(S::Count); ++i)
+        {
+            const auto &w = m.stage(static_cast<std::size_t>(req.layer), static_cast<S>(i));
+            if (w.tensor.name == req.source_name) return w;
+        }
+    throw std::logic_error("DeepSeek-V4 DSpark lost the exact source role: " + req.source_name);
+}
+
+/** @return Original geometry after the supplied loader proves the same model-local source role. */
+NativeWeightSourceGeometry checkedDraftGeometry(const DeepSeekV4DSparkManifest &m, ModelLoader &loader,
+                                                const WeightRequirement &req)
+{
+    const auto &original = originalDraftSource(m, req).tensor;
+    const auto *descriptor = loader.getModel().findTensor(req.source_name);
+    if (!descriptor || descriptor->dimensions != original.dimensions || descriptor->type != original.type)
+        throw std::invalid_argument("DeepSeek-V4 DSpark quote source differs from the original pair: " + req.source_name);
+    return loader.nativeWeightSourceGeometry(req.source_name);
+}
+
+/** @brief Add one corresponding original storage charge, rejecting unrepresentable bytes. */
+void addBytes(std::size_t &total, std::size_t next)
+{
+    if (next > std::numeric_limits<std::size_t>::max() - total)
+        throw std::overflow_error("DeepSeek-V4 DSpark retained weight BOM overflows");
+    total += next;
+}
+
+/** @return Exact raw CPU root quote when the prepared graph aliases final tensor bytes. */
+std::size_t cpuRawRoot(const NativeWeightSourceProjection &source, CPUStoragePlacement placement,
+                       TensorType originalType, WeightPrecision precision)
+{
+    const auto elements = checkedProduct(checkedProduct(source.finalRows(), source.finalColumns()), source.matrix_count);
+    if (precision == WeightPrecision::CONVERT_TO_FP32 || (precision == WeightPrecision::NATIVE && originalType == TensorType::FP32))
+        return placement.physicalBytes<float>(elements);
+    if (precision == WeightPrecision::CONVERT_TO_FP16 || precision == WeightPrecision::CONVERT_TO_BF16 ||
+        (precision == WeightPrecision::NATIVE && (originalType == TensorType::FP16 || originalType == TensorType::BF16)))
+        return placement.physicalBytes<std::uint16_t>(elements);
+    if (precision == WeightPrecision::NATIVE)
+        return placement.physicalBytes<std::uint8_t>(checkedProduct(source.range.nativeBytes(), source.matrix_count));
+    throw std::invalid_argument("DeepSeek-V4 DSpark CPU quote has no explicitly admitted final representation");
+}
 } // namespace
 
 WeightPlan makeDSparkWeightPlan(const DeepSeekV4DSparkManifest &m, ModelContextId id, DeviceId device)
@@ -155,4 +228,183 @@ WeightPlan makeDSparkWeightPlan(const DeepSeekV4DSparkManifest &m, ModelContextI
         }
     return result;
 }
+
+DSparkCPUWeightMemory quoteDSparkCPUWeightMemory(const DeepSeekV4DSparkManifest &m, ModelLoader &loader,
+                                                ModelContextId id, DeviceId device)
+{
+    if (!device.is_valid() || !device.is_cpu() || loader.architecture() != "dflash")
+        throw std::invalid_argument("DeepSeek-V4 DSpark CPU weight quote requires the explicit CPU sidecar source");
+    const auto plan = makeDSparkWeightPlan(m, id, device);
+    if (plan.size() != loader.getModel().tensors.size())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CPU quote incomplete original sidecar directory");
+    const auto placement = loader.nativeWeightSourcePlacement();
+    const auto budget = configuredNativeWeightLoadStagingBudgetBytes();
+    const auto &policy = debugEnv().gemm;
+    DSparkCPUWeightMemory result;
+    for (const auto &req : plan.requirements())
+    {
+        const auto shape = checkedDraftGeometry(m, loader, req);
+        const auto originalType = shape.original_type;
+        const auto repr = PreparedWeightRepresentationContract::resolve(req.role, originalType, req.canonical_name,
+            loader.architecture(), policy.gdn_projection_arithmetic, policy.moe_router_arithmetic);
+        const auto operand = PreparedWeightRepresentationContract::operandPrecision(req.role, originalType, req.canonical_name,
+            loader.architecture(), policy.gdn_projection_arithmetic, policy.moe_router_arithmetic);
+        const auto precision = PreparedWeightRepresentationContract::resolveCPUWeightPrecision(
+            req.role, originalType, WeightPrecision::NATIVE, repr, operand);
+        const bool expert = isRoutedExpertRole(req.role);
+        const bool prepared = expert || req.expected_prepared_kind == PreparedWeightKind::CpuPackedGemm;
+        const auto classification = PreparedWeightIdentityContract::classifyOriginalMatrix(req.role, device);
+        if (!expert && shape.original_shape.size() == 2 && classification != PreparedGemmClassification::RequiresSchema &&
+            prepared != (classification == PreparedGemmClassification::Gemm))
+            throw std::logic_error("DeepSeek-V4 DSpark CPU quote changed the native plan's consumer: " + req.source_name);
+        for (const auto &projection : projectNativeWeightSource(req, shape))
+        {
+            const auto rows = projection.finalRows(), columns = projection.finalColumns();
+            const auto staging = quoteCPUWeightPreparation(originalType, rows, columns, precision,
+                prepared ? CPUWeightConsumer::PreparedGemm : CPUWeightConsumer::ResidentTensor, operand);
+            if (staging)
+                result.stagingPeakBytes = std::max(result.stagingPeakBytes,
+                    resolveNativeWeightLoadStaging(*staging, placement, budget).physical_bytes);
+            const bool floating = originalType == TensorType::FP32 || originalType == TensorType::FP16 ||
+                                  originalType == TensorType::BF16;
+            // Each logical expert uses a distinct padded prepared root, not one
+            // packed matrix of E*N rows; this matches the CPU materializer.
+            const auto bytes = prepared && !floating && precision == WeightPrecision::NATIVE
+                ? placement.physicalBytes<std::uint8_t>(
+                    CPUWeightPreparationMemory::sourceNative(tensorTypeName(originalType), rows, columns).persistent_payload_bytes)
+                : cpuRawRoot(projection, placement, originalType, precision);
+            addBytes(result.retainedBytes, bytes);
+        }
+    }
+    return result;
+}
+
+DSparkCUDAWeightMemory quoteDSparkCUDAWeightMemory(const DeepSeekV4DSparkManifest &m, ModelLoader &loader,
+                                                  ModelContextId id, DeviceId device)
+{
+    if (!device.is_valid() || !device.is_cuda() || loader.architecture() != "dflash" || !loader.isMmapActive())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA quote requires the explicit file-backed draft source and CUDA participant");
+    const auto plan = makeDSparkWeightPlan(m, id, device);
+    if (plan.size() != loader.getModel().tensors.size())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA quote incomplete original sidecar directory");
+    const auto stagingPolicy = configuredGPUWeightLoadMemoryPolicy();
+    constexpr auto owner = PhysicalMemoryOwner::AdditionalModelWeights;
+    LoadOrchestrator packed; // Planning-only: no native backend or allocation authority.
+    packed.addDevice(device.ordinal);
+    DSparkCUDAWeightMemory result;
+    const auto &policy = debugEnv().gemm;
+    for (const auto &req : plan.requirements())
+    {
+        const auto shape = checkedDraftGeometry(m, loader, req);
+        if (PreparedWeightRepresentationContract::resolve(req.role, shape.original_type, req.canonical_name,
+                loader.architecture(), policy.gdn_projection_arithmetic, policy.moe_router_arithmetic) !=
+                ModelPreparedWeightRepresentation::SourceNative)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA plan requires original native operands: " + req.source_name);
+        const auto &dims = shape.original_shape;
+        const bool expert = isRoutedExpertRole(req.role);
+        if (dims.empty() || dims.size() > 3 || expert != (dims.size() == 3) || dims[0] % shape.native_group_elements)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CUDA source has foreign whole-tensor geometry");
+        const auto columns = dims[0];
+        // All logical matrices of one manifested expert parent are adjacent
+        // and share K, format, and full-N stride. The loader coalesces them
+        // into one physical run before applying the ordinary packed layout.
+        const auto rows = dims.size() == 1 ? 1u : checkedProduct(dims[1], expert ? dims[2] : 1u);
+        if (columns > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+            rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::overflow_error("DeepSeek-V4 DSpark CUDA matrix exceeds native loader geometry");
+        const auto raw = checkedProduct(rows, checkedProduct(columns / shape.native_group_elements, shape.native_group_bytes));
+        if (expert || req.expected_prepared_kind == PreparedWeightKind::CudaInt8PackedGemm)
+        {
+            if (const auto *format = native_quantised_formats::forQuantType(tensorTypeName(shape.original_type)))
+            {
+                constexpr auto layout = GPUPreparedWeightPoolLayout::SourceNative;
+                const auto allocation = gpuPreparedWeightPoolAllocation(*format, layout);
+                packed.planWeightForOwner(device.ordinal, req.canonical_name, static_cast<int>(rows), static_cast<int>(columns),
+                    allocation.payload_bytes_per_block, allocation.has_mins, allocation.has_emins,
+                    nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(*format)), raw, owner, {0},
+                    gpuPreparedWeightCodedDeclaration(*format, layout, device));
+            }
+            else if (PreparedWeightRepresentationContract::isFloatingSource(shape.original_type))
+                packed.planRawWeightForOwner(device.ordinal, req.canonical_name, static_cast<int>(rows), static_cast<int>(columns), raw, owner);
+            else throw std::invalid_argument("DeepSeek-V4 DSpark CUDA dense/expert codebook has no canonical preparation");
+        }
+        else if (req.expected_prepared_kind == PreparedWeightKind::PreparedEmbedding)
+        {
+            const auto layout = NativeEmbeddingLayout::forSource(shape.original_type, rows, columns);
+            addBytes(result.retainedBytes, layout.byte_size);
+            const auto staging = resolveGPUWeightLoadMemoryGeometry(layout.byte_size, stagingPolicy);
+            result.hostStagingPeakBytes = std::max(result.hostStagingPeakBytes, staging.staging_slot_bytes);
+        }
+        else if (req.expected_prepared_kind == PreparedWeightKind::None && req.lookup_device == device)
+            addBytes(result.rawWeightBytes, raw);
+        else throw std::invalid_argument("DeepSeek-V4 DSpark CUDA source is missing its exact execution representation");
+    }
+    addBytes(result.retainedBytes, result.rawWeightBytes);
+    addBytes(result.retainedBytes, packed.plannedPersistentBytes(device.ordinal, owner));
+    result.packedStaging = resolveGPUWeightLoadMemoryGeometry(packed.getPool(device.ordinal)->maximumPlannedStagingBytes(), stagingPolicy);
+    result.hostStagingPeakBytes = std::max(result.hostStagingPeakBytes, result.packedStaging.host_staging_bytes);
+    return result;
+}
+
+DSparkPairedWeightRequirements DSparkPairedWeightRequirements::declare(ModelLoader &target, DeviceId device)
+{
+    const auto *manifest = target.dsparkManifest();
+    if (!manifest || (!device.is_cpu() && !device.is_cuda()))
+        throw std::invalid_argument("DeepSeek-V4 DSpark weight requirements need the authenticated CPU/CUDA pair");
+    auto &draft = target.requireActiveDSparkSource();
+    // Like ModelContext's prepared identity, this identifies one live source owner.
+    // Draft and target coexist and their same-name block roles must never share it.
+    const ModelContextId id{reinterpret_cast<std::uintptr_t>(&draft)};
+    auto weights = makeDSparkWeightPlan(*manifest, id, device);
+    if (device.is_cpu())
+    {
+        const auto quote = quoteDSparkCPUWeightMemory(*manifest, draft, id, device);
+        return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.stagingPeakBytes, 0};
+    }
+    const auto quote = quoteDSparkCUDAWeightMemory(*manifest, draft, id, device);
+    return {*manifest, draft, std::move(weights), quote.retainedBytes, quote.hostStagingPeakBytes, quote.packedStaging.staging_bytes};
+}
+
+PhysicalMemoryPlanBuilder DSparkPairedWeightRequirements::extendColdPlan(const PhysicalMemoryPlan &target,
+    PhysicalMemoryAllocatorIdentity participant, PhysicalMemoryAllocatorIdentity hostStaging) const
+{
+    const auto *execution = target.find(participant);
+    const auto *host = target.find(hostStaging);
+    constexpr auto staging = PhysicalMemoryOwner::WeightLoadStaging;
+    constexpr auto additional = PhysicalMemoryOwner::AdditionalModelWeights;
+    if (!execution || !host || participant.world_rank < 0 || participant.world_rank != hostStaging.world_rank ||
+        !hostStaging.device.is_cpu() || weights_.strategy().devices != std::vector<DeviceId>{participant.device} ||
+        (participant.device.is_cpu() ? participant != hostStaging || device_staging_bytes_ != 0 :
+            !participant.device.is_cuda() || hostStaging == participant) || execution->bytes(additional) != 0)
+        throw std::invalid_argument("DeepSeek-V4 DSpark cold quote needs original, unpaired execution and host allocators");
+
+    PhysicalMemoryPlanBuilder retained, targetWindow, draftWindow;
+    for (const auto &row : target.resources())
+    {
+        PhysicalMemoryBOMBuilder concurrent(row.resource());
+        const auto allocator = PhysicalMemoryAllocatorIdentity{row.resource().world_rank, row.resource().device};
+        for (std::size_t i = 0; i < PhysicalMemoryBOM::ownerCount(); ++i)
+        {
+            const auto owner = PhysicalMemoryBOM::ownerAt(i);
+            const auto &charge = row.charge(owner);
+            // Every unrelated allocator's staging stays concurrent. Only the
+            // original two sides used by this one serial setup are replaced.
+            if (owner == staging && (allocator == participant || allocator == hostStaging))
+            {
+                if (charge.already_resident_bytes != 0)
+                    throw std::invalid_argument("DeepSeek-V4 DSpark cold quote cannot fold a retained staging credit");
+                targetWindow.add(row.resource(), owner, charge.planned_bytes);
+            }
+            else concurrent.add(owner, charge.planned_bytes, charge.already_resident_bytes);
+        }
+        retained.add(concurrent.build());
+    }
+    retained.add(execution->resource(), additional, retained_bytes_);
+    draftWindow.add(host->resource(), staging, host_staging_bytes_);
+    if (participant.device.is_cuda()) draftWindow.add(execution->resource(), staging, device_staging_bytes_);
+    const std::array phases{targetWindow.build(), draftWindow.build()};
+    retained.addMutuallyExclusive(phases);
+    return retained;
+}
+
 } // namespace llaminar2::deepseek4
