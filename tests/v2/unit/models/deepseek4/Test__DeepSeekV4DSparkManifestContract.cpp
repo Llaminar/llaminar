@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV4MetadataFixture.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "models/deepseek4/DeepSeekV4DSparkWeightPlan.h"
 #include "planning/PlanningModelMetadata.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 
 namespace llaminar2::test
@@ -267,5 +269,55 @@ TEST(DeepSeekV4DSparkSourceBinding, FailedPairDoesNotPublishAndInactiveHasNoPayl
     EXPECT_NO_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Inactive));
     EXPECT_THROW(main.requireSharedPredictorSource(requested, SharedPredictorMaterialization::Active), std::invalid_argument);
     EXPECT_THROW(main.requireActiveDSparkSource(), std::logic_error);
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner)
+{
+    using namespace deepseek4;
+    auto target = deepSeekV4MetadataFixture();
+    auto draft = draftDirectory(target);
+    const DeepSeekV4DSparkManifest manifest(target, draft);
+    const ModelContextId id{387};
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0)})
+    {
+        const auto plan = makeDSparkWeightPlan(manifest, id, device);
+        EXPECT_EQ(plan.physicalMemoryOwner(), PhysicalMemoryOwner::AdditionalModelWeights);
+        EXPECT_EQ(plan.strategy().model_id, id);
+        EXPECT_EQ(plan.strategy().devices, (std::vector<DeviceId>{device}));
+        ASSERT_EQ(plan.size(), draft.tensors.size());
+        std::set<std::string> seen;
+        size_t experts = 0;
+        for (const auto &req : plan.requirements())
+        {
+            EXPECT_TRUE(seen.insert(req.source_name).second);
+            EXPECT_EQ(req.canonical_name, req.source_name);
+            EXPECT_NE(draft.findTensor(req.source_name), nullptr);
+            EXPECT_NE(req.source_name, manifest.global(DSparkGlobalWeight::TargetEmbedding).tensor.name);
+            EXPECT_NE(req.source_name, manifest.global(DSparkGlobalWeight::TargetOutput).tensor.name);
+            EXPECT_TRUE(req.bypass_tensor_parallel);
+            EXPECT_EQ(req.target_device, device);
+            if (isRoutedExpertRole(req.role))
+            {
+                ++experts;
+                EXPECT_EQ(req.expected_prepared_kind, PreparedWeightKind::None);
+                EXPECT_EQ(req.lookup_device, DeviceId::cpu());
+            }
+            if (req.source_name == "fc.weight")
+            {
+                EXPECT_EQ(req.lookup_device, DeviceId::cpu());
+                EXPECT_EQ(req.expected_prepared_kind, device.is_cpu() ? PreparedWeightKind::CpuPackedGemm : PreparedWeightKind::CudaInt8PackedGemm);
+                EXPECT_EQ(req.slice.row_count, 64u);
+                EXPECT_EQ(req.slice.col_count, 128u);
+            }
+            if (req.source_name == "conf_proj.weight")
+            {
+                EXPECT_EQ(req.role, WeightRole::DeepSeekV4NativeProjection);
+                EXPECT_EQ(req.lookup_device, device);
+            }
+        }
+        EXPECT_EQ(experts, 3 * manifest.stages());
+    }
+    EXPECT_THROW((void)makeDSparkWeightPlan(manifest, ModelContextId{0}, DeviceId::cpu()), std::invalid_argument);
+    EXPECT_THROW((void)makeDSparkWeightPlan(manifest, id, DeviceId::rocm(0)), std::invalid_argument);
 }
 }
