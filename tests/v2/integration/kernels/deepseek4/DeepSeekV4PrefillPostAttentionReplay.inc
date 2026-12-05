@@ -306,7 +306,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
 
         const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
-        const backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
+        backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
         auto foreignCount = partialBinding;
         foreignCount.lowRank.extent.liveRows = live.data;
         EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, generation, reserve),
@@ -327,11 +327,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         upload(rawPositions, rawPositionValues);
         const std::vector<std::uint8_t> rawPoison(rawRing.count, 0xc3u);
         const RawStoreArgs raw{extent, rawFormat, window, rawPositions.data, rawKV.data, rawRing.data + 8};
-        auto foreignRaw = raw;
-        foreignRaw.extent.liveRows = live.data;
-        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve, foreignRaw),
+        partialBinding.raw = raw;
+        auto foreignRaw = partialBinding;
+        foreignRaw.raw->extent.liveRows = live.data;
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignRaw, generation, reserve),
             std::invalid_argument);
-        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve, raw);
+        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve);
         llaminar2::CUDAGraphCapture projectionGraph(stream_, ordinal);
         ASSERT_TRUE(projectionGraph.beginCapture());
         partial.record(stream_, generation);

@@ -17,7 +17,7 @@ namespace llaminar2::deepseek4
     {
         std::optional<GraphNodeRef> indexer;
         GraphNodeRef sparse, raw;
-        enum class RawPublication { WithinAttention, WithinCountedOutputProjection };
+        enum class RawPublication { WithinAttention, WithinOutputProjection };
         RawPublication rawPublication = RawPublication::WithinAttention;
     };
 

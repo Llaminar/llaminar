@@ -60,7 +60,7 @@ namespace llaminar2::deepseek4
     }
 
     /**
-     * @brief Dense TP owns the original ingress/attention definitions plus separate counted HC publications.
+     * @brief Dense TP splits local projection from the post-sum resident FFN and retains terminal HC.
      * @param phase Original captured forward phase.
      * @param layers Main-model layer roster size.
      * @param selectedLayers Layers with independent native CSA shortlist owners.
@@ -73,13 +73,12 @@ namespace llaminar2::deepseek4
     {
         const auto resident = residentCUDAArrivalSites(phase, layers, selectedLayers);
         if (phase == CUDAArrivalPhase::FixedDecodePosition) return resident;
-        // The retained projection replaces the combined post definition. The
-        // two HC writes and one FFN HC read now stand for explicit native
-        // boundaries and cannot borrow that definition's mutable grid handle.
-        const auto endpoints = std::size_t(embedding) + std::size_t(head);
-        if (resident > std::numeric_limits<std::size_t>::max() - endpoints ||
-            layers > (std::numeric_limits<std::size_t>::max() - endpoints - resident) / 3u)
+        // The projection takes raw-ring work from attention, keeping the
+        // layer's handle count. The intermediate FFN HC writes are part of
+        // following ingress programs; the last reduced FFN owns its own write.
+        const auto endpoints = 1u + std::size_t(embedding) + std::size_t(head);
+        if (resident > std::numeric_limits<std::size_t>::max() - endpoints)
             throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
-        return resident + layers * 3u + endpoints;
+        return resident + endpoints;
     }
 }

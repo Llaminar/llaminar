@@ -215,7 +215,8 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     const bool prefill = b.phase == NativeAttentionPhase::CountedPrefill ||
         b.phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
     if (!device.is_cuda() || !generation || identity.count_capacity != m ||
-        (prefill ? !identity.count || a.keyChunks != 1 || a.partial : b.phase != NativeAttentionPhase::FixedDecodePosition ||
+        (prefill ? !identity.count || a.keyChunks != 1 || a.partial :
+            (b.phase != NativeAttentionPhase::FixedDecodePosition && b.phase != NativeAttentionPhase::FixedDecodeProjectionOwnsRaw) ||
             identity.count || m != 1 || a.keyChunks != kDeepSeekV4SparseAttentionChunks || !a.partial) ||
         identity.first_physical_row != 0 || identity.repeats_per_row != 1 || !same(a.extent) || !same(raw.extent) ||
         !a.positions || raw.positions != a.positions || !a.query || !a.chunkKV || raw.kv != a.chunkKV || !a.rawRing ||
@@ -274,7 +275,7 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     cudaKernelNodeParams control{};
     control.gridDim = control.blockDim = dim3(1);
     cudaError_t status;
-    if (impl_->phase == NativeAttentionPhase::FixedDecodePosition)
+    if (impl_->phase == NativeAttentionPhase::FixedDecodePosition || impl_->phase == NativeAttentionPhase::FixedDecodeProjectionOwnsRaw)
     {
         auto groups = rows.groups;
         const auto split = work(reinterpret_cast<void *>(backend::sparseAttentionChunkedKernel<true>), attentionArgs);
@@ -302,8 +303,11 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
         // Both are fully active fixed shapes, so neither needs a device handle.
         backend::sparseAttentionCombineKernel<true><<<groups, backend::kThreads, 0u, native>>>(attention);
         backend::checkLaunch("native decode split combine");
-        prefillSurvivingRawRowsKernel<<<1u, backend::kThreads, 0u, native>>>(raw);
-        backend::checkLaunch("native decode raw ring");
+        if (impl_->phase == NativeAttentionPhase::FixedDecodePosition)
+        {
+            prefillSurvivingRawRowsKernel<<<1u, backend::kThreads, 0u, native>>>(raw);
+            backend::checkLaunch("native decode raw ring");
+        }
         return;
     }
     const auto sparse = work(reinterpret_cast<void *>(backend::sparseAttentionKernel<true>), attentionArgs);

@@ -46,6 +46,7 @@ namespace
         HeadNormRopeArgs indexFinish;
         std::int8_t *codes = nullptr;
         float *scales = nullptr;
+        HCWriteArgs priorFFN;
     };
 
     /** @brief Same CTA tile region re-used only across exact completion edges. */
@@ -111,6 +112,13 @@ namespace
     {
         __shared__ IngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
+        if (args.priorFFN.output)
+        {
+            for (auto col = blockIdx.x * blockDim.x + threadIdx.x; col < static_cast<unsigned>(args.priorFFN.hidden);
+                 col += gridDim.x * blockDim.x)
+                cuda_detail::publishHCColumn(args.priorFFN, 0u, static_cast<int>(col), args.priorFFN.block[col]);
+            grid.sync();
+        }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);
         if (blockIdx.x == 0u) cuda_detail::executeHCReadRow(args.read, 0, scratch.hc);
         grid.sync();
@@ -189,6 +197,14 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
         throw std::invalid_argument("DeepSeek-V4 ingress requires its original exact CUDA projection and head bindings");
     DecodeIngressArgs args{};
     args.read = h;
+    if (inv.priorFFN)
+    {
+        const auto &p = *inv.priorFFN;
+        if (!fixedIngress(p.extent) || p.hc != h.hc || p.hidden != h.hidden || !p.block || !p.post || !p.comb ||
+            !p.trunk || p.output != p.trunk || p.output != h.trunk)
+            throw std::invalid_argument("DeepSeek-V4 decode ingress cannot consume a foreign reduced FFN publication");
+        args.priorFFN = p;
+    }
     args.queryBottleneck = inv.queryBottleneck;
     args.rawFinish = inv.rawFinish;
     args.queryFinish = inv.queryFinish;

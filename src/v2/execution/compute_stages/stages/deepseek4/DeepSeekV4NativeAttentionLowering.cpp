@@ -54,8 +54,10 @@ namespace
         }
 
         /** @return True only for authenticated prefill, including a retained capacity-one chunk. */
-        bool counted() const noexcept { return phase != cuda::NativeAttentionPhase::FixedDecodePosition; }
-        bool publishesRaw() const noexcept { return phase != cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw; }
+        bool counted() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
+            phase == cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw; }
+        bool publishesRaw() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill ||
+            phase == cuda::NativeAttentionPhase::FixedDecodePosition; }
     };
 
     /** @brief The original arena allocation retained by this exact capture. */
@@ -119,7 +121,7 @@ namespace
         {
             const auto phase = rows_.counted() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition;
             const auto attention = indexer_ ? CUDAArrivalAttention::Selected : CUDAArrivalAttention::WindowOrExhaustive;
-            return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.publishesRaw() ? 0u : 1u);
+            return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.counted() && !rows_.publishesRaw() ? 1u : 0u);
         }
         /** @return Compact state, empty rows and all-fit score skips may lawfully preserve zero scratch. */
         bool allowsZeroOutput() const override { return true; }
@@ -302,11 +304,9 @@ namespace
 void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region)
 {
     auto rows = AttentionAuthority::from(original);
-    if (region.rawPublication == NativeAttentionRegion::RawPublication::WithinCountedOutputProjection)
-    {
-        checkAttention(rows.counted(), "DeepSeek-V4 decode keeps its original raw publication");
-        rows.phase = cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
-    }
+    if (region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection)
+        rows.phase = rows.counted() ? cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw
+                                    : cuda::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw;
     const GraphComposer composer(graph);
     const auto primitive = [&]<class T>(const GraphNodeRef &role) -> const Primitive & {
         composer.requireMember(role, "DeepSeek-V4 retained prefill attention");

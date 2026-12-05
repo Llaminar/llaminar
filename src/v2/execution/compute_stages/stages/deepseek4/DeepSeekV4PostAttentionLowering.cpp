@@ -300,29 +300,25 @@ namespace
                     binding.scales = {static_cast<float *>(scales.lease->data()), low / 32u};
                 }
                 const auto reserve = sealCoResidentProcessors();
-                if (const auto *p = prefill())
+                const auto *const p = prefill();
+                if (raw_)
                 {
-                    std::optional<RawStoreArgs> raw;
-                    if (raw_)
-                    {
-                        const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&raw_->positions.value);
-                        const auto bytes = static_cast<std::size_t>(raw_->window) * raw_->format.entryBytes();
-                        requirePost(pos && pos->owner == device() && pos->data == p->positions && pos->capacity == m &&
-                            raw_->window > 0 && raw_->format.valid() && raw_->ring.tensor->native_type() == TensorType::INT32 &&
-                            raw_->ring.byteOffset <= raw_->ring.tensor->size_bytes() &&
-                            bytes <= raw_->ring.tensor->size_bytes() - raw_->ring.byteOffset,
-                            "DeepSeek-V4 output partial raw publication needs its original position and ring views");
-                        raw = RawStoreArgs{e, raw_->format, raw_->window, pos->data,
-                            fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
-                            static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
-                    }
-                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve, raw));
+                    const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&raw_->positions.value);
+                    const auto *const originalPos = p ? p->positions : std::get<ExactDecodeRow>(rows_).snapshot().position;
+                    const auto bytes = static_cast<std::size_t>(raw_->window) * raw_->format.entryBytes();
+                    requirePost(pos && pos->owner == device() && pos->data == originalPos && pos->capacity == m &&
+                        raw_->window > 0 && raw_->format.valid() && raw_->ring.tensor->native_type() == TensorType::INT32 &&
+                        raw_->ring.byteOffset <= raw_->ring.tensor->size_bytes() &&
+                        bytes <= raw_->ring.tensor->size_bytes() - raw_->ring.byteOffset,
+                        "DeepSeek-V4 output partial raw publication needs its original position and ring views");
+                    binding.raw = RawStoreArgs{e, raw_->format, raw_->window, pos->data,
+                        fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
+                        static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
                 }
+                if (p)
+                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
                 else
-                {
-                    requirePost(!raw_, "DeepSeek-V4 decode partial cannot replace its native attention raw publisher");
                     program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
-                }
             }
             verify(stream);
             return true;

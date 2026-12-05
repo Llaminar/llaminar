@@ -123,8 +123,7 @@ namespace llaminar2::deepseek4::cuda
          */
         [[nodiscard]] static PrefillAttentionPartialProgram prepare(DeviceId device, DeviceRowRange rows,
             const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration,
-            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(),
-            std::optional<RawStoreArgs> raw = std::nullopt);
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
 
         /** @brief Record one selector and one cooperative definition; no compute grid executes when empty. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;

@@ -610,15 +610,14 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
-             tp && prefill_rows ? deepseek4::NativeAttentionRegion::RawPublication::WithinCountedOutputProjection
-                                : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
+             tp ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
+                : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
     if (tp && !workspace_declaration)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                                      : deepseek4::AttentionIngressRows{*prefill_rows},
-            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal),
-             prefill_rows ? composer.ref(raw_store) : GraphNodeRef{}});
+            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
     else if (decode_row && !resident_layer)
         deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
 #endif
@@ -656,8 +655,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
         const auto prefix = "layer" + std::to_string(layer.layer) + "_";
         const GraphComposer composer(graph);
-        if (prefill && layer.layer > config_.pp_layer_offset)
-            deepseek4::lowerPriorFFNIntoPrefillIngress(graph, composer.ref(layer.input_boundary),
+        if (layer.layer > config_.pp_layer_offset)
+            deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(prefix + "q_norm_rope"));
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},

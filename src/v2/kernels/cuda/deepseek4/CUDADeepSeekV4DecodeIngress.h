@@ -58,6 +58,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<DecodeIndexerInputs> indexer;
         std::span<std::int8_t> codes;
         std::span<float> scales;
+        std::optional<HCWriteArgs> priorFFN; ///< Original preceding reduced FFN publication.
     };
 
     /** @brief Cold-prepared complete pre-attention CUDA decode program. */

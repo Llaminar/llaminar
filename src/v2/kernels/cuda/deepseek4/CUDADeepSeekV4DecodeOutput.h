@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <variant>
 
@@ -46,6 +47,7 @@ namespace llaminar2::deepseek4::cuda
         int columns;             ///< Original hidden width, not the local low-rank K interval.
         std::span<std::int8_t> codes;
         std::span<float> scales;
+        std::optional<RawStoreArgs> raw; ///< Optional original fixed-row raw retirement after sparse attention.
     };
 
     /** @brief Compiled resident program and its sealed native resource admission. */

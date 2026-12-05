@@ -41,6 +41,7 @@ namespace
         unsigned groupsTiles;
         unsigned partitions;
         unsigned blocksPerPartition;
+        RawStoreArgs raw;
     };
 
     /** @brief Reuse CTA backing only after the preceding role's resident phase has joined. */
@@ -49,6 +50,7 @@ namespace
         float grouped[1][kProjectionColumns];
         float native[native_projection::kPartitionChunk][32];
         float floating[kThreads];
+        cuda_detail::RawRingPackScratch raw;
     };
 
     /** @brief One physical compiled body per encoding family, with no runtime dispatch of child kernels. */
@@ -67,6 +69,14 @@ namespace
         DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(kThreads == floating::kOriginalBlockThreads);
+        if constexpr (!WriteHC)
+        {
+            if (args.raw.ring && blockIdx.x == 0u)
+            {
+                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
+                __syncthreads(); // This CTA can now reuse its raw scratch for the first projection.
+            }
+        }
         for (auto tile = blockIdx.x; tile < args.groupsTiles; tile += gridDim.x)
             executeGroupedProjectionTile(args.a, static_cast<int>(tile), 0, 1, scratch.grouped);
         // Every low-rank stripe is complete before any K32 packet, or any
@@ -168,7 +178,8 @@ namespace
     {
         DecodeOutputArgs args{.a = binding.lowRank, .hc = trunk, .projection = binding.partial.data(),
             .native = {}, .floatingWeights = nullptr, .codes = nullptr, .scales = nullptr, .columns = binding.columns,
-            .groupsTiles = groupedTiles(binding.lowRank), .partitions = partitions, .blocksPerPartition = blocksPerPartition};
+            .groupsTiles = groupedTiles(binding.lowRank), .partitions = partitions, .blocksPerPartition = blocksPerPartition,
+            .raw = binding.raw.value_or(RawStoreArgs{})};
         if (const auto *const d = std::get_if<NativeDecodeProjection>(&binding.outputWeights))
         {
             args.native = d->weights;
@@ -198,7 +209,10 @@ namespace
             a.input == binding.partial.data() || !binding.partial.data() || binding.columns <= 0 ||
             binding.partial.size() != static_cast<std::size_t>(binding.columns) ||
             (a.format != WeightFormat::Q8_0 && a.format != WeightFormat::FP32 && a.format != WeightFormat::BF16) ||
-            (a.format == WeightFormat::Q8_0 && a.groupWidth % 32))
+            (a.format == WeightFormat::Q8_0 && a.groupWidth % 32) ||
+            (binding.raw && (!originalSingleRow(binding.raw->extent) || !binding.raw->positions || !binding.raw->kv ||
+                !binding.raw->ring || binding.raw->window <= 0 || !binding.raw->format.valid() ||
+                binding.raw->format.headDim > kMaxHeadDim)))
             throw std::invalid_argument("DeepSeek-V4 decode projection requires one exact FP32 partial and distinct operands");
         const int reduction = a.groups * a.rank;
         const bool nativeWeight = std::holds_alternative<NativeDecodeProjection>(binding.outputWeights);

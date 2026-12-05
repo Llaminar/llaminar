@@ -288,11 +288,11 @@ namespace llaminar2::deepseek4::cuda
     };
 
     PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepare(DeviceId device, DeviceRowRange rows,
-        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve,
-        std::optional<RawStoreArgs> raw)
+        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
     {
 #if CUDART_VERSION >= 13000
         const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
+        const auto &raw = binding.raw;
         if (raw && (raw->extent.rows != rows.physicalRows() || raw->extent.liveRows != rows.countOwner() ||
             !raw->positions || !raw->kv || !raw->ring || raw->window <= 0 || !raw->format.valid() ||
             raw->format.headDim > kMaxHeadDim))
@@ -306,7 +306,7 @@ namespace llaminar2::deepseek4::cuda
                 cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
             {rows, projection, raw.value_or(RawStoreArgs{})}, reinterpret_cast<const void *>(post::selectNativePrefillProjection), 1u}));
 #else
-        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve; (void)raw;
+        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve;
         throw std::runtime_error("DeepSeek-V4 counted prefill projection requires CUDA 13 graph work nodes");
 #endif
     }
