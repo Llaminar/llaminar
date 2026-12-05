@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "CUDANativeQuantisedPrefillSchedule.h"
 
@@ -288,7 +289,7 @@ namespace llaminar2::cuda::prefill
               int MIN_BLOCKS_HINT = (STAGES_ == 1)
                                         ? ((BLOCK_SIZE_ >= 256) ? 3 : 4)
                                         : ((BLOCK_SIZE_ >= 256) ? 2 : 3),
-              PrefillStagingSchedule STAGING = PrefillStagingSchedule::RegisterDecode>
+              PrefillStagingSchedule STAGING = PrefillStagingSchedule::RegisterDecode, class RowExtent = int>
     __global__ __launch_bounds__(BLOCK_SIZE_, MIN_BLOCKS_HINT) void nativeQuantisedTC_BK64(
         const int8_t *__restrict__ A,
         const uint8_t *__restrict__ payload,
@@ -298,7 +299,7 @@ namespace llaminar2::cuda::prefill
         const int32_t *__restrict__ sums_A,
         const float *__restrict__ C_existing,
         const float *__restrict__ bias,
-        int M,
+        RowExtent rowExtent,
         int N,
         int K,
         float alpha,
@@ -306,6 +307,16 @@ namespace llaminar2::cuda::prefill
         CanonicalM1PartitionGeometry serial_partitions,
         int serial_m1_uses_ordered_reducer)
     {
+        constexpr bool FIXED_ROWS = std::is_same_v<RowExtent, int>;
+        static_assert(FIXED_ROWS || CODEBOOK_ID == 19, "Only committed DSpark Q8_0 uses counted prefill extent");
+        const int M = [&] {
+            if constexpr (FIXED_ROWS) return rowExtent;
+            else return rowExtent.liveRows();
+        }();
+        [[maybe_unused]] const int mPitch = [&] {
+            if constexpr (FIXED_ROWS) return rowExtent;
+            else return rowExtent.physicalRows();
+        }();
 #include "CUDANativeQuantisedBK64TileBody.inc"
     }
 

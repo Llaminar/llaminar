@@ -800,7 +800,13 @@
                     if (valid)
                     {
                         if (sums_A)
+                        {
+#if defined(LLAMINAR_BK64_RESIDENT_TILE)
                             sum = sums_A[static_cast<size_t>(kb) * M + grow];
+#else
+                            sum = sums_A[static_cast<size_t>(kb) * mPitch + grow];
+#endif
+                        }
                         else
                         {
                             const int32_t *words = reinterpret_cast<const int32_t *>(
@@ -1127,7 +1133,10 @@
 #if defined(LLAMINAR_BK64_RESIDENT_TILE)
                 C_out = C + static_cast<std::size_t>(tile.partition) * M * N;
 #else
-                C_out = C + blockIdx.z * M * N;
+            {
+                if constexpr (FIXED_ROWS) C_out = C + blockIdx.z * M * N;
+                else C_out = C + blockIdx.z * static_cast<std::size_t>(mPitch) * N;
+            }
 #endif
 
 #pragma unroll

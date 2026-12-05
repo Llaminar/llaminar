@@ -51,6 +51,7 @@
 
 #include <cuda_runtime.h>
 
+#include "CUDACanonicalKPartitionFold.cuh"
 #include "CUDANativeQuantisedPrefillHostPolicy.h"
 #include "CUDANativeQuantisedPrefillShard.h"
 #include "CUDANativeQuantisedPrefillDiagnostics.h"
@@ -96,9 +97,7 @@ namespace
         if (idx >= total)
             return;
 
-        float sum = 0.0f;
-        for (int z = 0; z < k_partitions; ++z)
-            sum += partials[z * total + idx];
+        float sum = ::llaminar2::cuda::canonicalKpartSum(partials, idx, total, k_partitions);
 
         if (beta != 0.0f && C_existing)
             sum += beta * C_existing[idx];
