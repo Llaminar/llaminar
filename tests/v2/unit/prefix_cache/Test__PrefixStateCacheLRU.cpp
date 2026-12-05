@@ -14,7 +14,9 @@
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 #include "execution/prefix_cache/PrefixStateCache.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"
+#include "models/deepseek4/DeepSeekV4DSparkEndpointArchive.h"
 #include "planning/PhysicalMemoryAuthority.h"
+#include "../../utils/TestTensorFactory.h"
 
 #include <algorithm>
 #include <chrono>
@@ -707,6 +709,118 @@ TEST(Test__PrefixStateCacheLRU, PrefillPublicationPreparesBothRecurrentFrontiers
         EXPECT_EQ(ram->availableAllocationBytes(), 66u);
     }
     std::filesystem::remove_all(directory);
+}
+
+/** @test B64/W128 planning prices each endpoint at its actual frontier and no draft rows for ancestor blocks. */
+TEST(Test__PrefixStateCacheLRU, DSparkHarvestChargesExactDraftEndpoint)
+{
+    constexpr int block = 64, window = 128;
+    constexpr size_t blockBytes = 16, targetEndpointBytes = 48, stageCount = 3, entryBytes = 200, victimBytes = 32;
+    PrefixPayloadLayout layout;
+    layout.block_size = block;
+    layout.total_layers = layout.model_state_layers = 3;
+    layout.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, blockBytes, targetEndpointBytes, true};
+    layout.dspark_endpoint.emplace(deepseek4::DeepSeekV4DSparkContextLayout(512, window, stageCount, entryBytes), 256, block);
+    for (const auto [tokens, shortage] : {std::pair{17, 0u}, {17, 1u}, {91, 0u}, {91, 1u},
+                                          {128, 0u}, {128, 1u}, {197, 0u}, {197, 1u}})
+    {
+        SCOPED_TRACE(tokens);
+        SCOPED_TRACE(shortage);
+        const auto expected = static_cast<size_t>(1 + (tokens - 1) / block) * blockBytes + targetEndpointBytes +
+            static_cast<size_t>(std::min(window, tokens)) * stageCount * entryBytes;
+        const auto budget = expected + victimBytes - shortage;
+        auto ram = std::make_shared<RamPrefixStorageBackend>(budget);
+        PrefixStateCache cache(budget, ram);
+        auto victim = ram->allocate(keyFor(777), layoutBytes(victimBytes));
+        ASSERT_TRUE(victim.valid());
+        ASSERT_EQ(victim.total_bytes, victimBytes);
+        ASSERT_TRUE(cache.insert(std::move(victim)));
+        PrefixLookupResult admission;
+        admission.supported = admission.cache_enabled = true;
+        admission.fingerprint_key = 0xbeef;
+        admission.block_size = block;
+        admission.checkpoint_policy = PrefixCheckpointPolicy::TerminalOnly;
+        const std::vector<int32_t> input(tokens, 9);
+        const auto schedule = PrefixHarvestSchedule::forPrefill(admission, tokens, 0);
+        ASSERT_TRUE(schedule.reusableCheckpoints().empty());
+        EXPECT_EQ(cache.prepareHarvest(admission, input, schedule, layout, 0), PrefixRamInsertPreparation::Prepared);
+        EXPECT_EQ(cache.contains(keyFor(777)), shortage == 0) << "the exact byte boundary must determine eviction";
+        const auto directory = tempDir();
+        auto disk = makeDiskBackend(directory, expected);
+        std::string error;
+        const auto &geometry = layout.dspark_endpoint->geometry();
+        std::vector<uint8_t> ring(geometry.ringBytes());
+        for (size_t byte = 0; byte < ring.size(); ++byte) ring[byte] = byte % 251u;
+        auto nativeRing = std::shared_ptr<TensorBase>(test::TestTensorFactory::createINT32({1, ring.size() / sizeof(int32_t)}));
+        auto *nativeBytes = static_cast<uint8_t *>(nativeRing->raw_mutable_data());
+        ASSERT_NE(nativeBytes, nullptr);
+        std::memcpy(nativeBytes, ring.data(), ring.size());
+        deepseek4::DeepSeekV4DSparkEndpointArchive archive(DeviceId::cpu(), geometry, nativeRing);
+        std::vector<std::pair<PrefixCacheKey, PrefixPayloadLayout>> records;
+        size_t constructed = 0;
+        uint64_t parent = 0;
+        for (int first = 0; first < tokens; first += block)
+        {
+            const int end = std::min(first + block, tokens);
+            const auto key = makePrefixCacheKey(admission.fingerprint_key, parent, first / block, first,
+                {input.begin() + first, input.begin() + end});
+            parent = key.stableHash();
+            auto record = layout;
+            record.projectDSparkEndpoint(end, end == tokens);
+            ASSERT_EQ(record.dsparkEndpointBytes(), end == tokens ? std::min(end, window) * stageCount * entryBytes : 0u);
+            const auto allocation = PrefixPayloadAllocationPlan::archive(record);
+            const auto handle = ram->allocate(key, record);
+            ASSERT_TRUE(handle.valid());
+            EXPECT_EQ(handle.total_bytes, allocation.totalBytes());
+            constructed += handle.total_bytes;
+            auto *payload = static_cast<uint8_t *>(handle.model_auxiliary_payload);
+            ASSERT_NE(payload, nullptr);
+            const auto draftOffset = record.dsparkEndpointOffset();
+            std::fill_n(payload, draftOffset, 0x7a);
+            if (end == tokens) archive.exportRecord(handle, end, nullptr);
+            ASSERT_TRUE(disk->writeBlock(handle, nullptr, nullptr, &error)) << error;
+            records.emplace_back(key, record);
+        }
+        EXPECT_EQ(constructed, expected);
+        EXPECT_EQ(disk->usedBytes(), expected);
+        disk.reset();
+        disk = makeDiskBackend(directory, expected);
+        EXPECT_EQ(disk->usedBytes(), expected);
+        for (const auto &[key, record] : records)
+        {
+            PrefixBlockHandle restored;
+            ASSERT_TRUE(disk->readBlock(key, record, &restored, &error)) << error;
+            ASSERT_EQ(restored.layout, record);
+            ASSERT_EQ(restored.total_bytes, record.totalBytes());
+            const auto &endpoint = *restored.layout.dspark_endpoint;
+            const int frontier = record.main_auxiliary.includes_endpoint ? tokens : 0;
+            ASSERT_EQ(endpoint.frontier(), frontier);
+            if (frontier == 0)
+            {
+                EXPECT_THROW(archive.importRecord(restored, key.token_start + key.token_count, nullptr), std::invalid_argument);
+                continue;
+            }
+            const auto *draft = static_cast<const uint8_t *>(restored.model_auxiliary_payload) + record.dsparkEndpointOffset();
+            std::vector<uint8_t> expectedRing(ring.size(), 0xa5);
+            size_t serialized = 0;
+            // Independently enumerate positions, including unfilled slots and
+            // wrap, instead of asking the production codec for its run list.
+            for (size_t stage = 0; stage < stageCount; ++stage)
+                for (int position = std::max(0, frontier - window); position < frontier; ++position)
+                {
+                    const size_t slot = (stage * window + position % window) * entryBytes;
+                    EXPECT_EQ(std::memcmp(draft + serialized, ring.data() + slot, entryBytes), 0);
+                    std::memcpy(expectedRing.data() + slot, ring.data() + slot, entryBytes);
+                    serialized += entryBytes;
+                }
+            EXPECT_EQ(serialized, record.dsparkEndpointBytes());
+            std::fill_n(nativeBytes, ring.size(), 0xa5);
+            archive.importRecord(restored, frontier, nullptr);
+            EXPECT_EQ(std::memcmp(nativeBytes, expectedRing.data(), ring.size()), 0);
+        }
+        disk.reset();
+        std::filesystem::remove_all(directory);
+    }
 }
 
 /**

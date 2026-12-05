@@ -17600,6 +17600,22 @@ add_v2_test(V2_Integration_PrefixCommittedIdentityPreservation
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PrefixCommittedIdentityPreservation)
 
+add_v2_test(V2_Integration_DeepSeekV4DSparkDiskPrefixLifecycle
+    COMMAND $<TARGET_FILE:v2_test_disk_prefix_storage_backend>
+        --gtest_filter=Test__DiskPrefixStorageBackend.DSparkEndpoint*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MTP;PrefixCache;Disk;Lifecycle"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkDiskPrefixLifecycle)
+
+add_v2_test(V2_Integration_DeepSeekV4DSparkPrefixHarvestContract
+    COMMAND $<TARGET_FILE:v2_test_prefix_state_cache_lru>
+        --gtest_filter=Test__PrefixStateCacheLRU.DSparkHarvestChargesExactDraftEndpoint
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;MTP;PrefixCache;Memory;Contract"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkPrefixHarvestContract)
+
 
 # Request-thread archive rewrites previously stalled a live ExpertOverlay
 # PREFILL follower. Exercise the actual background storage lifecycle, not a
