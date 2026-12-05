@@ -55,6 +55,32 @@ __device__ __forceinline__ T native_global_weight_read(const void* pointer)
     return value;
 }
 
+__device__ __forceinline__ float4 native_nt_load_float4(const void* pointer)
+{
+    using RawGlobalFloat4 = float __attribute__((ext_vector_type(4)));
+    const auto* src = reinterpret_cast<const RawGlobalFloat4 __attribute__((address_space(1)))*>(
+        reinterpret_cast<std::uintptr_t>(pointer));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+    const RawGlobalFloat4 v = __builtin_nontemporal_load(src);
+#else
+    const RawGlobalFloat4 v = *src;
+#endif
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ void native_nt_store_float4(void* pointer, float x, float y, float z, float w)
+{
+    using RawGlobalFloat4 = float __attribute__((ext_vector_type(4)));
+    auto* dst = reinterpret_cast<RawGlobalFloat4 __attribute__((address_space(1)))*>(
+        reinterpret_cast<std::uintptr_t>(pointer));
+    const RawGlobalFloat4 v{x, y, z, w};
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__)
+    __builtin_nontemporal_store(v, dst);
+#else
+    *dst = v;
+#endif
+}
+
 using ProbeProjection=llaminar2::rocm::pre_attention_probe::Projection;
 using FullGDNChain=llaminar2::rocm::pre_attention_probe::FullGDNChain;
 constexpr unsigned kMaxFullGDNVHeads = 48u;
@@ -940,8 +966,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
         float pre_val = 0.0f;
         if (single_pass && pre_local_vi < cols_per_chunk) {
             const float* col_in = full.recurrence_state + ((h * 128u + vi_begin + pre_local_vi) * 128u + pre_key_begin);
-            pre_s0 = native_global_weight_read<float4>(col_in);
-            pre_s1 = native_global_weight_read<float4>(col_in + 4u);
+            pre_s0 = native_nt_load_float4(col_in);
+            pre_s1 = native_nt_load_float4(col_in + 4u);
             if ((tid & 15u) == 0u)
                 pre_val = native_global_weight_read<float>(raw + 2u * key_span + h * 128u + vi_begin + pre_local_vi);
         }
@@ -1102,10 +1128,9 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                     lds_s0[tid] = RawLdsFloat4{state[0], state[1], state[2], state[3]};
                     lds_s1[tid] = RawLdsFloat4{state[4], state[5], state[6], state[7]};
                 } else {
-                    auto* col_out = reinterpret_cast<RawGlobalFloat4 __attribute__((address_space(1)))*>(
-                        reinterpret_cast<std::uintptr_t>(full.recurrence_state + ((h * 128u + vi) * 128u + key_begin)));
-                    col_out[0] = RawGlobalFloat4{state[0], state[1], state[2], state[3]};
-                    col_out[1] = RawGlobalFloat4{state[4], state[5], state[6], state[7]};
+                    float* col_out = full.recurrence_state + ((h * 128u + vi) * 128u + key_begin);
+                    native_nt_store_float4(col_out, state[0], state[1], state[2], state[3]);
+                    native_nt_store_float4(col_out + 4u, state[4], state[5], state[6], state[7]);
                 }
             }
         } else if constexpr (!CompactPath) {
@@ -1801,12 +1826,9 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         const unsigned n_qkv = static_cast<unsigned>(qkv.weights.n);
         const unsigned n_z = static_cast<unsigned>(z.weights.n);
         const unsigned total_cols = n_qkv + n_z;
-        // Non-straddling CTA partition across QKV, Z, and (when FusedHalf) dedicated Alpha/Beta CTA(s).
-        // Use 2 CTAs when 2*heads > 16 (24 rows -> 12 rows/CTA = 1 pass, zero 2-pass Alpha/Beta tail!)
-        // and weight QKV by 1.125x when FullGDN inlines ShortConv1d+SiLU so QKV and Z arrive together.
-        const unsigned half_ctas = (FusedHalf && half.heads > 0u && gridDim.x >= 4u)
-            ? ((2u * half.heads > 16u && gridDim.x >= 16u) ? 2u : 1u)
-            : 0u;
+        // Non-straddling CTA partition across QKV, Z, and (when FusedHalf) 1 dedicated Alpha/Beta CTA.
+        // 24 FP16 rows (~120 KB) complete in ~3 us on 1 CTA (well under QKV+Z's ~12 us), freeing +1 CU for QKV+Z!
+        const unsigned half_ctas = (FusedHalf && half.heads > 0u && gridDim.x >= 4u) ? 1u : 0u;
         const unsigned proj_ctas = gridDim.x - half_ctas;
         const bool run_half = FusedHalf && ((proj_ctas >= 2u)
             ? (half_ctas > 0u && blockIdx.x >= proj_ctas)
@@ -2030,11 +2052,10 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
             const unsigned key_begin = (tid & 15u) * 8u;
             const RawLdsFloat4 s0 = lds_s0[tid];
             const RawLdsFloat4 s1 = lds_s1[tid];
-            auto* col_out = reinterpret_cast<RawGlobalFloat4 __attribute__((address_space(1)))*>(
-                reinterpret_cast<std::uintptr_t>(
-                    full.recurrence_state + ((deferred_state.h * 128u + deferred_state.vi_begin + local_vi) * 128u + key_begin)));
-            col_out[0] = RawGlobalFloat4{s0[0], s0[1], s0[2], s0[3]};
-            col_out[1] = RawGlobalFloat4{s1[0], s1[1], s1[2], s1[3]};
+            float* col_out =
+                full.recurrence_state + ((deferred_state.h * 128u + deferred_state.vi_begin + local_vi) * 128u + key_begin);
+            native_nt_store_float4(col_out, s0[0], s0[1], s0[2], s0[3]);
+            native_nt_store_float4(col_out + 4u, s1[0], s1[1], s1[2], s1[3]);
         }
     }
 #else
@@ -2182,9 +2203,7 @@ static bool qualifiesCompactFullGDN(
     const bool up_ok = unified_m1_rows && (max_up_n <= 256u) && (words >= 84u * max_up_n) && (40u * max_up_n <= 2048u);
     const unsigned n_v = static_cast<unsigned>(resolved.full_gdn.n_v_heads);
     const bool rec_ok = (n_v > 0u) && (grid >= 2u * n_v);
-    const unsigned half_ctas = (resolved.half.heads > 0 && grid >= 4u)
-        ? ((2u * static_cast<unsigned>(resolved.half.heads) > 16u && grid >= 16u) ? 2u : 1u)
-        : 0u;
+    const unsigned half_ctas = (resolved.half.heads > 0 && grid >= 4u) ? 1u : 0u;
     const bool proj_ok = (grid > half_ctas + 1u) &&
         (words >= static_cast<unsigned>(E / 2) + 96u) &&
         (words >= n_v * 4u + 16u);
