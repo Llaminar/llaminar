@@ -8,6 +8,7 @@
  * their original NUMA participant, completion checks and abort behavior.
  */
 #include "DeepSeekV4PostAttentionLowering.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #ifdef HAVE_CUDA
@@ -316,7 +317,10 @@ namespace
                         static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
                 }
                 if (p)
-                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
+                {
+                    const auto &native = program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
+                    if (p->denseGrid) p->denseGrid->bind(std::get<backend::PrefillAttentionPartialProgram>(native), stream, generation_);
+                }
                 else
                     program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
             }
@@ -331,7 +335,9 @@ namespace
                 "DeepSeek-V4 partial may execute only in its original native graph");
             const auto execution = gpuExecution();
             verify(execution.nativeStream());
-            std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            if (const auto *p = prefill(); p && p->denseGrid)
+                p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Projection, execution.nativeStream(), generation_);
+            else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
             execution.publish(grouped_.output.tensor);
             execution.publish(output_);
             if (raw_) execution.publish(raw_->ring.tensor);
@@ -341,11 +347,15 @@ namespace
         std::uint64_t graphCaptureVariantSignature() const override
         {
             if (program_) verify(recordingStream_);
-            return (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
+            auto h = (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
+            if (const auto *p = prefill(); p && p->denseGrid)
+                h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
+            return h;
         }
         /** @brief Destroy only the cold native image and release the original physical leases. */
         void invalidateKernelDynamicState() override
         {
+            if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Projection);
             program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
         }
         /** @brief Reset changes no retained binding. */
@@ -678,7 +688,9 @@ namespace
             const auto execution = gpuExecution();
             verify(execution.nativeStream());
             if (localDemand()) expert_.moe_runtime_table->recordDecodeHistogramProducerStream(execution.nativeStream());
-            std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
+            if (const auto *p = prefill(); p && p->denseGrid)
+                p->denseGrid->record(backend::DenseTPPrefillGridControl::Role::Post, execution.nativeStream(), generation_);
+            else std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
             for (auto *p : outputs_) execution.publish(p);
             return true;
         }
@@ -696,11 +708,14 @@ namespace
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
+            if (const auto *p = prefill(); p && p->denseGrid)
+                h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
             return (h ^ static_cast<std::uint64_t>(localDemand())) * 1099511628211ull;
         }
         /** @brief Retire every borrowed original physical range only after native execution retirement. */
         void invalidateKernelDynamicState() override
         {
+            if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Post);
             program_.reset(); tensorLeases_.clear(); workLeases_.clear(); outputs_.clear();
             prefillWorkspace_.reset(); recordingStream_ = nullptr; generation_ = 0u;
             if (preparation_) preparation_->invalidateKernelDynamicState();
@@ -965,6 +980,7 @@ namespace
                     .demand = localDemand() ? MoEGroupedPlanDemand::OrdinaryPrefill : MoEGroupedPlanDemand::None},
                 .shared = shared,
                 .combined = combined, .terminal = finalHC, .boundary = endpoints}, generation_, sealCoResidentProcessors());
+            if (p->denseGrid) p->denseGrid->bind(std::get<backend::PackedPrefillPostAttentionProgram>(*program_), stream, generation_);
         }
         else
         {

@@ -7,6 +7,7 @@
  * is recorded in the native graph; the host never reads the live dimensions.
  */
 #include "DeepSeekV4NativeAttentionLowering.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #ifdef HAVE_CUDA
@@ -42,15 +43,17 @@ namespace
         DeviceRowRange rows;
         const std::int32_t *positions;
         cuda::NativeAttentionPhase phase;
+        std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
         {
             if (const auto *prefill = std::get_if<ExactPrefillIngressRows>(&original))
-                return {prefill->device, prefill->rows, prefill->positions, cuda::NativeAttentionPhase::CountedPrefill};
+                return {prefill->device, prefill->rows, prefill->positions, cuda::NativeAttentionPhase::CountedPrefill,
+                    prefill->denseGrid};
             const auto &decode = std::get<ExactDecodeRow>(original);
             return {decode.device(), DeviceRowRange::fullyActive(1), decode.snapshot().position,
-                cuda::NativeAttentionPhase::FixedDecodePosition};
+                cuda::NativeAttentionPhase::FixedDecodePosition, {}};
         }
 
         /** @return True only for authenticated prefill, including a retained capacity-one chunk. */
@@ -180,6 +183,7 @@ namespace
                     view<float>(*i->scores), view<std::int32_t>(i->selected)};
             generation_ = workspace_->id();
             program_.emplace(cuda::NativeAttentionProgram::prepare(device(), binding, generation_, sealCoResidentProcessors()));
+            if (rows_.denseGrid) rows_.denseGrid->bind(*program_, stream, generation_);
             stream_ = stream;
             verify(stream);
             return true;
@@ -207,7 +211,8 @@ namespace
             exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
             if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
-            program_->record(exec.nativeStream(), generation_);
+            if (rows_.denseGrid) rows_.denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Attention, exec.nativeStream(), generation_);
+            else program_->record(exec.nativeStream(), generation_);
             if (indexer_)
             {
                 exec.publish(indexer_->scores->tensor);
@@ -230,6 +235,7 @@ namespace
             const auto fp = [&](float f) { mix(std::bit_cast<std::uint32_t>(f)); };
             const auto &a = attention_;
             pointer(rows_.positions); pointer(rows_.rows.countOwner()); mix(rows_.rows.physicalRows()); mix(static_cast<unsigned>(rows_.phase));
+            if (rows_.denseGrid) mix(rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention));
             mix(a.heads); mix(a.format.headDim); mix(a.format.ropeDim); mix(a.window); mix(a.ratio); mix(a.topK); mix(a.poolRows);
             mix(static_cast<unsigned>(a.access)); fp(a.scale); mix(a.rope.ropeDim); mix(a.rope.yarn);
             for (const auto v : {a.rope.base, a.rope.factor, a.rope.rampLow, a.rope.rampHigh}) fp(v);
@@ -247,6 +253,7 @@ namespace
         /** @brief Drop captured physical leases only after the native owner retires. */
         void invalidateKernelDynamicState() override
         {
+            if (rows_.denseGrid) rows_.denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Attention);
             program_.reset(); leases_.clear(); stream_ = nullptr; generation_ = 0u;
         }
         /** @brief Replay sees data reset through the original publishers, not a new program. */

@@ -4,6 +4,7 @@
  */
 #include "DeviceGraphCaptureControllerInternal.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
+#include <map>
 
 namespace llaminar2
 {
@@ -101,11 +102,30 @@ namespace llaminar2
         {
             const std::size_t segment_layer_count =
                 countDistinctModelLayersInComputeGraph(segment.stage_names);
-            enforceRecordedModelGraphComputeNodeBudget(
-                segment.capture->computeNodeCount(),
-                segment_layer_count,
-                segment.capture->backendName(),
-                "DeviceGraphCaptureController::finalizeCapturePhaseCapturableSegment(" + perf_context + ")");
+            try
+            {
+                enforceRecordedModelGraphComputeNodeBudget(
+                    segment.capture->computeNodeCount(), segment_layer_count, segment.capture->backendName(),
+                    "DeviceGraphCaptureController::finalizeCapturePhaseCapturableSegment(" + perf_context + ")");
+            }
+            catch (const GPUGraphComputeNodeBudgetExceededError &)
+            {
+                if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+                {
+                    std::vector<GPUGraphKernelNodeInfo> nodes;
+                    std::string error;
+                    if (segment.capture->inspectKernelNodes(nodes, &error))
+                    {
+                        std::map<std::string, std::size_t> census;
+                        for (const auto &node : nodes) ++census[node.name];
+                        for (const auto &[name, count] : census)
+                            LOG_DEBUG("[RejectedForwardKernel] context=" << perf_context
+                                << " device=" << ctx->deviceId().toString() << " count=" << count << " " << name);
+                    }
+                    else LOG_DEBUG("[RejectedForwardKernel] " << error);
+                }
+                throw;
+            }
         }
         if (!graph_only_child && !segment.capture->instantiate())
         {

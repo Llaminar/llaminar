@@ -11,16 +11,19 @@
 #include "DeepSeekV4ExactDecodeRow.h"
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/common/DeviceRowRange.h"
+#include <memory>
 #include <variant>
 
 namespace llaminar2::deepseek4
 {
+    namespace cuda { class DenseTPPrefillGridControl; }
     /** @brief The exact retained prefill chunk authority for the local arithmetic region. */
     struct ExactPrefillIngressRows
     {
         DeviceId device;
         DeviceRowRange rows;
         const std::int32_t *positions;
+        std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid; ///< Present only in the declared dense TP layer.
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
@@ -78,4 +81,8 @@ namespace llaminar2::deepseek4
 
     /** @brief Fold an adjacent completed FFN's original HC publication into the next native ingress. */
     void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);
+
+    /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
+    [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(
+        ComputeGraph &graph, const GraphNodeRef &ingress, const ExactPrefillIngressRows &rows);
 } // namespace llaminar2::deepseek4

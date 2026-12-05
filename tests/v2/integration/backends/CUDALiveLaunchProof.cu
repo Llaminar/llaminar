@@ -94,10 +94,10 @@ cudaError_t recordCUDALiveLaunchProof(cudaStream_t stream, const unsigned *live,
 }
 
 /** @brief Record two live roles in one contribution or across a real intervening captured operation. */
-cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state, bool siblingSites)
+cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state, bool siblingSites, bool complete)
 {
 #if CUDART_VERSION < 13000
-    (void)stream; (void)state; (void)siblingSites;
+    (void)stream; (void)state; (void)siblingSites; (void)complete;
     return cudaErrorNotSupported;
 #else
     cudaGraphDeviceNode_t first{}, second{};
@@ -124,6 +124,7 @@ cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state,
     if (llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 1, nullptr, 0, {roles + 1, 1}) != cudaErrorInvalidValue)
         return cudaErrorUnknown;
     auto status = llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 0, &control, 3, {roles, 1});
+    if (!complete) return status;
     if (status == cudaSuccess) status = cudaMemsetAsync(state + 5, 0, sizeof(unsigned), stream);
     if (status == cudaSuccess) status = llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 1, nullptr, 0, {roles + 1, 1});
     if (status == cudaSuccess &&

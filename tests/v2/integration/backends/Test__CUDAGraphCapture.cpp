@@ -182,7 +182,7 @@ TEST_F(Test__CUDAGraphCapture, FinalImportsDoNotAliasLiveLaunchBindings)
 }
 
 /** @brief Record a production deferred chain against the active native owner. */
-cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t, unsigned *, bool siblingSites);
+cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t, unsigned *, bool siblingSites, bool complete = true);
 
 /** @brief Exercise cloned and nested imports without letting a disabled role retain stale grid work. */
 static void proveImportedNativeGridRoles(IWorkerGPUContext &ctx, bool siblingSites)
@@ -237,6 +237,20 @@ TEST_F(Test__CUDAGraphCapture, ImportedNativeGridRolesRetainIndependentGeometry)
 TEST_F(Test__CUDAGraphCapture, ImportedSharedControllerReplaysSiblingGridRoles)
 {
     proveImportedNativeGridRoles(ctx(), true);
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        unsigned *words = nullptr;
+        ASSERT_EQ(cudaMalloc(&words, 6u * sizeof(unsigned)), cudaSuccess);
+        std::unique_ptr<unsigned, decltype(&cudaFree)> storage(words, cudaFree);
+        auto source = ctx().createGraphCapture(stream);
+        ASSERT_TRUE(source->beginCapture());
+        ASSERT_EQ(recordCUDALiveLaunchChainProof(stream, words, true, false), cudaSuccess);
+        ASSERT_TRUE(source->endCapture());
+        const std::array steps{GPUOrderedTimelineStep{.name = "incomplete selector roster", .capture = source.get()}};
+        auto imported = ctx().createGraphCapture(stream);
+        EXPECT_FALSE(imported->buildOrderedTimelineTransaction(steps));
+        EXPECT_FALSE(source->instantiate());
+    });
 }
 
 /** @brief Verify native simultaneous residency for the proof's largest submitted grid. */

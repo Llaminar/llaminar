@@ -572,7 +572,8 @@ namespace llaminar2
 
         LOG_INFO("[PrefillGraphCache] Captured prefill graph: seq_len=" << key.seq_len
                                                                         << ", nodes=" << entry.node_count
-                                                                        << ", device=" << key.device_id.toString());
+                                                                        << ", device=" << key.device_id.toString()
+                                                                        << ", compute_nodes=" << entry.capture->computeNodeCount());
 
         return true;
     }

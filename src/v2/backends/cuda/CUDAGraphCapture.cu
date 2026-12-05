@@ -2416,8 +2416,8 @@ namespace llaminar2
                 return site.scope == destination && site.group == group;
             });
         if ((!first_role && existing != sites.end()) ||
-            (first_role && (existing == sites.end() || existing->definitions() != first_role ||
-                            existing->group_stream != stream)))
+            (first_role && (existing == sites.end() || existing->path.size() != 1u ||
+                            existing->definitions() != first_role || existing->group_stream != stream)))
             return cudaErrorInvalidValue;
 
         // Keep each contribution on its original edges. Later children contain
@@ -2491,7 +2491,9 @@ namespace llaminar2
     {
         if (source.definition_consumed_ || &source == this ||
             std::any_of(source.deferredLaunchSites().begin(), source.deferredLaunchSites().end(),
-                [&](const auto &site) { return site.scope != source.graph(); }))
+                [&](const auto &site) {
+                    return site.scope != source.graph() || (site.group && site.definitions() != site.group->roles);
+                }))
             return cudaErrorNotSupported;
         const auto status = cudaGraphAddChildGraphNode(node, destination, dependencies, count, source.graph());
         if (status != cudaSuccess || source.deferredLaunchSites().empty())

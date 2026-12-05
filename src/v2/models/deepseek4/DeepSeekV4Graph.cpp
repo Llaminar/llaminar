@@ -41,6 +41,9 @@
 #include "DeepSeekV4ResidentAdmission.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4DenseCUDADomain.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../memory/BufferArena.h"
@@ -455,8 +458,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto carry_policy = deepseek4::compressedStateCarryPolicy(decode_row);
 #ifdef HAVE_CUDA
     const GraphComposer composer(graph);
-    const auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
+    auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         forward_input_construction_, device, stage_rows, positions_data);
+    if (tp && prefill_rows)
+        prefill_rows->denseGrid = std::make_shared<deepseek4::cuda::DenseTPPrefillGridControl>(
+            device, prefill_rows->rows, prefill_rows->positions, policy.ratio == 4);
     std::optional<deepseek4::DecodeIngressRegion> ingress;
     std::optional<GraphNodeRef> shortlist;
     if (decode_row || prefill_rows)
@@ -649,12 +655,14 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         if (input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration) return;
         const auto rows = modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
-        const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
+        auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
         const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
         if (!prefill && !decode)
             throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
         const auto prefix = "layer" + std::to_string(layer.layer) + "_";
         const GraphComposer composer(graph);
+        if (prefill)
+            prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(prefix + "q_norm_rope"), *prefill);
         if (layer.layer > config_.pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(prefix + "q_norm_rope"));

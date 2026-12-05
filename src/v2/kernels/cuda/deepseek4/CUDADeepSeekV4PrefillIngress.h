@@ -45,6 +45,7 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Record one cooperative compute node from the exact live prefix, disabled on empty work. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
+        friend class DenseTPPrefillGridControl;
         struct Impl;
         /** @brief Construct from a backend-owned immutable capture image. */
         explicit PrefillIngressProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}

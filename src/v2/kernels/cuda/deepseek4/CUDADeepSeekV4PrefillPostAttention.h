@@ -129,6 +129,7 @@ namespace llaminar2::deepseek4::cuda
         void record(void *stream, std::uint64_t workspaceGeneration) const;
 
     private:
+        friend class DenseTPPrefillGridControl;
         struct Impl;
         /** @brief Only an authenticated operand image and loaded entry may be retained. */
         explicit PrefillAttentionPartialProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -172,6 +173,7 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Record one selector plus one cooperative compute definition on the exact stage stream. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
+        friend class DenseTPPrefillGridControl;
         struct Impl;
         /** @brief Only verified cold preparation can construct a program. */
         explicit PackedPrefillPostAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}

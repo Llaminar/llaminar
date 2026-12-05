@@ -19,6 +19,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
@@ -193,7 +194,16 @@ namespace
             decl.priorFFN = std::move(write);
             return std::make_unique<RetainedAttentionIngress>(device(), rows_, std::move(decl));
         }
-        /** @return A materialized prefix owns one selector and one native compute launch. */
+        /** @return The original counted TP layer identity, never a new sizing authority. */
+        std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGridFor(const ExactPrefillIngressRows &expected) const
+        {
+            const auto *p = prefill();
+            require(p && p->device == expected.device && p->positions == expected.positions &&
+                    p->rows.captureIdentity() == expected.rows.captureIdentity() && p->denseGrid,
+                "DeepSeek-V4 dense TP post lost its original prefill layer grid roster");
+            return p->denseGrid;
+        }
+        /** @return A materialized prefix owns one native work definition. */
         std::size_t cudaLiveArrivalSites() const noexcept override
         { return ingressCUDAArrivalSites(prefill() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition); }
         /** @return The original live prefix protects every prefill input and output. */
@@ -315,7 +325,8 @@ namespace
                 if (const auto &h = decl_.priorFFN)
                     binding.priorFFN = HCWriteArgs{row, h->hc, h->hidden, ptr(h->block), ptr(h->post),
                         ptr(h->comb), ptr(h->trunk), ptr(h->output)};
-                program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
+                const auto &native = program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
+                if (p->denseGrid) p->denseGrid->bind(std::get<cuda::PrefillIngressProgram>(native), stream, workspace_id_);
             }
             else
             {
@@ -343,7 +354,9 @@ namespace
             }
             for (const auto &p : pools_) exec.requirePreparedOutput(p.binding.tensor);
             for (const auto &w : weights_) exec.requirePreparedInput(const_cast<TensorBase *>(w.source));
-            std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
+            if (const auto *p = prefill(); p && p->denseGrid)
+                p->denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Ingress, exec.nativeStream(), workspace_id_);
+            else std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
             for (const auto &v : views_) if (v.output) exec.publish(v.binding.tensor);
             for (const auto &p : pools_) exec.publish(p.binding.tensor);
             return true;
@@ -361,6 +374,7 @@ namespace
             {
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
                 mix(p->rows.physicalRows());
+                if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }
             else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
             for (const auto &v : views_)
@@ -398,6 +412,7 @@ namespace
         /** @brief Retire every original physical borrow after the capture owner retires. */
         void invalidateKernelDynamicState() override
         {
+            if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Ingress);
             program_.reset(); codes_.reset(); scales_.reset(); stream_ = nullptr; workspace_id_ = 0u;
             for (auto &v : views_) v.lease.reset();
             for (auto &p : pools_) p.lease.reset();
@@ -684,6 +699,17 @@ void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, co
         throw std::invalid_argument("DeepSeek-V4 ingress needs one preceding reduced FFN publication");
     (void)lowerLocalMegakernelRegion(graph, {.members = {prior, ingress}, .terminal = ingress,
         .replacement = run->withPriorFFN(*h)});
+}
+
+std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(
+    ComputeGraph &graph, const GraphNodeRef &ingress, const ExactPrefillIngressRows &rows)
+{
+    const GraphComposer composer(graph);
+    composer.requireMember(ingress, "DeepSeek-V4 counted dense TP ingress");
+    const auto *node = graph.getNode(ingress.name());
+    const auto *stage = dynamic_cast<const RetainedAttentionIngress *>(node->stage.get());
+    if (!stage) throw std::invalid_argument("DeepSeek-V4 dense TP layer needs its native prefill ingress");
+    return stage->denseGridFor(rows);
 }
 } // namespace llaminar2::deepseek4
 #endif

@@ -13,4 +13,5 @@
 #include "CUDADeepSeekV4PrefillIngress.inc"
 #include "CUDADeepSeekV4NativeAttention.inc"
 #include "CUDADeepSeekV4PrefillPostAttentionProgram.inc"
+#include "CUDADeepSeekV4PrefillGridControl.inc"
 #include "CUDADeepSeekV4PackedDecodePostAttention.inc"

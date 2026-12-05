@@ -43,6 +43,7 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Record one selector and its exact original prefill or decode work/retirement roles. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
+        friend class DenseTPPrefillGridControl;
         struct Impl;
         /** @brief Retain the immutable native arguments and exact observed program resources. */
         explicit NativeAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
