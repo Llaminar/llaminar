@@ -10,7 +10,10 @@
 #include "backends/IGPUGraphCapture.h"
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/ops/CUDAEmbeddingKernelT.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
@@ -382,12 +385,128 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
     EXPECT_EQ(tapes, sidecar->manifest().targetLayers().size());
 }
 
-/** @brief Prepare actual original weights once and exercise the selected independent owner contract. */
-enum class Proof { Weights, Tape, CommittedContext };
+/** @brief Replay the original recorded request against the established native embedding entry. */
+void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &arena,
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> draft,
+    const PreparedGPUContextUsePermit &permit, const std::shared_ptr<PhysicalMemoryAuthority> &memory,
+    const SerialWorkspaceFamilyPlan &oraclePlan)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    const auto &m = draft->manifest();
+    const auto device = draft->device();
+    const auto &worker = permit.worker();
+    void *const stream = worker->defaultStream();
+    auto *backend = getBackendFor(device);
+    auto *cache = original.inferenceState().kv_cache.get();
+    const auto *frozen = original.frozenWeightSet();
+    auto *store = original.preparedWeightStore();
+    ASSERT_TRUE(backend && cache && frozen && store && stream);
+    const auto &source = m.global(DSparkGlobalWeight::TargetEmbedding).tensor;
+    const auto *embedding = frozen->optionalLayerForDevice(-1, source.name, device);
+    ASSERT_TRUE(embedding && embedding->tensor);
+    ASSERT_EQ(embedding->tensor->native_type(), ggufToTensorType(source.type));
+    const auto ref = store->preparedRefForBinding(embedding->binding_id, device, PreparedWeightKind::PreparedEmbedding);
+    const auto *prepared = ref ? store->embeddingHandle(*ref) : nullptr;
+    if (source.isQuantized())
+    {
+        ASSERT_TRUE(prepared && prepared->tensor == embedding->tensor && prepared->weights &&
+            prepared->weights->layout.source_type == ggufToTensorType(source.type));
+    }
+    else
+    {
+        ASSERT_EQ(embedding->tensor->native_type(), TensorType::BF16); // Exact sealed tiny target.
+        ASSERT_TRUE(embedding->tensor->gpu_data_ptr());
+    }
+
+    const auto rows = m.blockSize(), hidden = m.hidden();
+    const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    DeviceWorkspaceManager oracleWorkspace(device, oraclePlan.totalPhysicalBytes(), memory);
+    ASSERT_TRUE(oracleWorkspace.allocateSerialFamily(oraclePlan));
+    auto oracleOutput = TransferEngine::instance().admitGPUActivationRoot(
+        {static_cast<std::size_t>(rows), static_cast<std::size_t>(hidden)}, TensorType::FP32, permit, stream);
+    ASSERT_TRUE(oracleOutput);
+    CUDAEmbeddingKernelT ordinary(device.ordinal);
+    ordinary.setGPUStream(stream);
+    ordinary.setVocabRange(0, m.block().vocab);
+    ordinary.setPreparedEmbeddingHandle(prepared);
+    ordinary.bindWorkspace(&oracleWorkspace);
+    auto *const oracleIds = static_cast<std::int32_t *>(oracleWorkspace.getBuffer(EmbeddingWorkspaceBuffers::TOKEN_IDS));
+    ASSERT_TRUE(oracleIds);
+    ordinary.setDynamicDeviceTokenIds(oracleIds, rows);
+
+    auto stage = DSparkCUDADraftIngress::makeStage(draft, *frozen, arena, *cache);
+    auto *wiring = stage.get();
+    auto context = IDeviceContext::create(device, 1);
+    ASSERT_TRUE(context);
+    const auto identity = wiring->graphCaptureVariantSignature();
+    EXPECT_THROW(wiring->prepareGraphLaunch(context.get(), nullptr), std::invalid_argument);
+    BufferArena other({.factory = original.tensorFactory(), .physical_memory_authority = memory});
+    EXPECT_THROW((void)DSparkCUDADraftIngress::makeStage(draft, *frozen, other, *cache), std::invalid_argument);
+    ComputeGraph graph;
+    const auto name = stage->name();
+    graph.addNode(name, std::move(stage), device);
+    graph.setTerminalNode(name);
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    auto native = worker->createGraphCapture(stream);
+    ASSERT_TRUE(native);
+    ASSERT_TRUE(executor.captureRetainedGraphFragment(graph, context.get(), native.get(), "original CUDA draft block ingress"));
+    ASSERT_TRUE(native->instantiate());
+    EXPECT_EQ(native->nodeCount(), 1u);
+    EXPECT_EQ(wiring->graphCaptureVariantSignature(), identity);
+
+    const auto dir = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY"));
+    ASSERT_EQ(sha256FileHex(dir / "context.json"), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
+    const auto trace = nlohmann::json::parse(std::ifstream(dir / "context.json"));
+    const auto prompt = trace.at("prompt").get<std::vector<std::int32_t>>();
+    ASSERT_EQ(prompt.size(), 20u);
+    std::vector<std::int32_t> expectedIds(rows, m.noiseToken()), actualIds(rows), positions(rows);
+    std::vector<std::uint32_t> gathered(static_cast<std::size_t>(rows) * hidden), expected(gathered.size()),
+        trunk(static_cast<std::size_t>(rows) * m.block().hcWidth);
+    const auto observe = [&](auto &out, const void *ptr) {
+        return backend->deviceToHostOnStream(out.data(), ptr, out.size() * sizeof(out[0]), device.ordinal, stream);
+    };
+    // A draft block starts only after at least one committed target row.
+    for (const int frontier : {1, 4, 19, 1, 4})
+    {
+        SCOPED_TRACE(frontier);
+        const auto anchor = prompt.at(frontier);
+        auto &condition = tensor(B::MTP_CONDITION_TOKEN);
+        ASSERT_TRUE(cache->importModelStateFrontier(0, frontier, stream));
+        ASSERT_TRUE(backend->hostToDeviceOnStream(condition.gpu_data_ptr(), &anchor, sizeof(anchor), device.ordinal, stream));
+        arena.markWritten(B::MTP_CONDITION_TOKEN, device, stream);
+        ASSERT_TRUE(native->launch());
+
+        expectedIds.front() = anchor;
+        ASSERT_TRUE(backend->hostToDeviceOnStream(oracleIds, expectedIds.data(), expectedIds.size() * sizeof(expectedIds[0]),
+            device.ordinal, stream));
+        ASSERT_TRUE(ordinary.apply_tensor(embedding->tensor, nullptr, rows, hidden, oracleOutput.get(), nullptr, 0));
+        ASSERT_TRUE(observe(expected, oracleOutput->gpu_data_ptr()));
+        ASSERT_TRUE(observe(actualIds, tensor(B::DSPARK_BLOCK_IDS).gpu_data_ptr()));
+        ASSERT_TRUE(observe(positions, tensor(B::DSPARK_POSITIONS).gpu_data_ptr()));
+        ASSERT_TRUE(observe(gathered, tensor(B::DSPARK_EMBEDDING).gpu_data_ptr()));
+        ASSERT_TRUE(observe(trunk, tensor(B::DSPARK_TRUNK).gpu_data_ptr()));
+        ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+        EXPECT_EQ(actualIds, expectedIds);
+        EXPECT_EQ(gathered == expected, true);
+        for (int row = 0; row < rows; ++row)
+        {
+            EXPECT_EQ(positions[row], frontier + row);
+            for (int hc = 0; hc < m.block().hc; ++hc)
+                EXPECT_TRUE(std::equal(expected.begin() + row * hidden, expected.begin() + (row + 1) * hidden,
+                    trunk.begin() + row * m.block().hcWidth + hc * hidden)) << "row " << row << ", HC branch " << hc;
+        }
+    }
+}
+
+/** @brief Each fixture lane tests one independently publishable owner contract. */
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
-    const bool tape = proof != Proof::Weights, joined = proof == Proof::CommittedContext;
+    const bool joined = proof == Proof::CommittedContext, tape = proof == Proof::Tape || joined;
+    const bool ingress = proof == Proof::DraftIngress;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -465,6 +584,19 @@ void verifyOriginalCUDAOwners(Proof proof)
         plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, ringStorage.descriptor.sizeBytes());
         plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, workspace.totalPhysicalBytes());
     }
+    SerialWorkspaceFamilyPlan ingressOracle;
+    std::size_t ingressBytes = 0;
+    if (ingress)
+    {
+        auto outputs = DSparkCUDADraftIngress::declareOutputs(quote.manifest(), device);
+        for (const auto &o : outputs) ingressBytes += o.descriptor.sizeBytes();
+        ingressOracle = DeviceWorkspaceManager::planSerialFamily({
+            embedding_workspace::requirements({.graph_rows = quote.manifest().blockSize()})});
+        ASSERT_TRUE(ingressOracle.valid());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena,
+            ingressBytes + sizeof(std::int32_t) + outputs[2].descriptor.sizeBytes());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, ingressOracle.totalPhysicalBytes());
+    }
     source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
     retirement.admitted = true;
     model->concreteWeightManager()->installPhysicalMemoryAuthority(memory);
@@ -493,6 +625,31 @@ void verifyOriginalCUDAOwners(Proof proof)
         EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
         EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
+        if (ingress)
+        {
+            auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
+            ASSERT_TRUE(runner);
+            auto retainedDraft = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
+            const auto bytesBefore = memory->claimedBytes(device, arenaOwner, fresh);
+            const auto &native = worker.worker();
+            native->submitAndWait([&] {
+                BufferArena arena({.factory = runner->tensorFactory(), .physical_memory_authority = memory});
+                void *const stream = native->defaultStream();
+                for (const auto &o : DSparkCUDADraftIngress::declareOutputs(retainedDraft->manifest(), device))
+                {
+                    const auto type = o.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
+                    auto root = TransferEngine::instance().admitGPUActivationRoot(o.descriptor.shape, type, worker, stream);
+                    ASSERT_TRUE(arena.registerExternalBuffer(o.id, std::move(root)));
+                }
+                auto anchor = TransferEngine::instance().admitGPUActivationRoot({1u, 1u}, TensorType::INT32, worker, stream);
+                ASSERT_TRUE(arena.registerExternalBuffer(BufferId::MTP_CONDITION_TOKEN, std::move(anchor)));
+                ASSERT_TRUE(arena.allocate());
+                EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - bytesBefore, ingressBytes + sizeof(std::int32_t));
+                ASSERT_NO_FATAL_FAILURE(replayCUDADraftIngress(*runner, arena, retainedDraft, worker, memory, ingressOracle));
+            });
+            EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh), bytesBefore);
+        }
         if (tape)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
@@ -553,5 +710,11 @@ TEST(CUDADeepSeekV4DSparkPrefillHCTapeContract, OriginalTicketAndArenaOwnSelecte
 TEST(CUDADeepSeekV4DSparkCommittedContextReplay, OriginalNativeSuffixJoinsBeforeFrontier)
 {
     verifyOriginalCUDAOwners(Proof::CommittedContext);
+}
+
+/** @test Replay the exact original prepared target and current frontier/anchor through one native node. */
+TEST(CUDADeepSeekV4DSparkDraftIngressReplay, OriginalTargetVocabularyAndControllerOwnDraftRows)
+{
+    verifyOriginalCUDAOwners(Proof::DraftIngress);
 }
 } // namespace llaminar2::test

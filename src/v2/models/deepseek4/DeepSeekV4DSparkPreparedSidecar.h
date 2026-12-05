@@ -118,6 +118,7 @@ private:
     void publishCUDARawOperands(const DSparkPairedWeightRequirements &quote, const PreparedGPUContextUsePermit &original);
     friend class DSparkCPUCommittedContextGraph;
     friend class DSparkCUDACommittedContext;
+    friend class DSparkCUDADraftIngress;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;
