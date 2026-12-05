@@ -12,12 +12,8 @@
  *  - Partial YaRN RoPE (forward and inverse) matches the CPU bundle within the
  *    cross-platform sinf/cosf tolerance; identity rotation stays byte exact.
  *  - A recorded HIP graph replays at different device-owned live counts: the
- *    graph node's grid covers the admitted rows, the kernel processes exactly
- *    the live rows and leaves the rest byte-untouched (actual live-grid
- *    guarantee for a frozen replay).
- *  - The exact non-default stream contract is enforced; every operation that
- *    is not part of this slice still throws the ROCm-unimplemented diagnostic,
- *    so model support is not advertised.
+ *    diagnostic checks write extents, not live launch geometry qualification.
+ *  - The exact non-default stream and operand admission contracts are enforced.
  */
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "kernels/KernelFactory.h"
@@ -126,7 +122,8 @@ TEST_F(ROCmDeepSeekV4HeadNormRope, QATPostOperationsAreByteExact)
         auto data = randomVector(static_cast<std::size_t>(rows) * heads * dim, 7, 2.0f);
         data[3] = 1e-30f;
         auto cpu = data;
-        HeadNormRopeArgs a{{rows, nullptr}, heads, dim, false, 1e-6f, nullptr, rope, false, quant, nullptr, cpu.data()};
+        HeadNormRopeArgs a{{rows, nullptr}, heads, dim, false, 1e-6f, nullptr, rope, false, quant,
+                           pos.data(), cpu.data()};
         cpu_->headNormRope(a, nullptr);
         DeviceBuffer<float> dData(data.size());
         a.positions = upload(dPos, pos);
@@ -175,27 +172,36 @@ TEST_F(ROCmDeepSeekV4HeadNormRope, PartialYaRNRopeMatchesCPUAndIdentityIsByteExa
     const int rows = 5;
     for (const int dim : {64, 128})
     {
-        const RopePolicy policy = RopePolicy::make(dim, 10000.0f, 4096, 40.0f, 32.0f, 1.0f);
+        // Leave a non-rotated prefix in every head to exercise partial RoPE.
+        const RopePolicy policy = RopePolicy::make(dim / 2, 10000.0f, 4096, 40.0f, 32.0f, 1.0f);
         std::vector<std::int32_t> pos{0, 1, 7, 4000, 8191};
         for (const bool inverse : {false, true})
         {
             auto data = randomVector(static_cast<std::size_t>(rows) * dim, 31 + dim, 1.0f);
             auto cpu = data;
             HeadNormRopeArgs a{{rows, nullptr}, 1, dim, false, 1e-6f, nullptr, policy, inverse, ActivationQuant::None,
-                               nullptr, cpu.data()};
+                               pos.data(), cpu.data()};
             cpu_->headNormRope(a, nullptr);
             DeviceBuffer<float> dData(data.size());
             DeviceBuffer<std::int32_t> dPos(rows);
             a.positions = upload(dPos, pos);
             a.data = upload(dData, data);
-            gpu_->headNormRope(a, stream_);
             HIP_OK(hipStreamSynchronize(stream_));
+            hipGraph_t graph{};
+            hipGraphExec_t exec{};
+            HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+            gpu_->headNormRope(a, stream_);
+            HIP_OK(hipStreamEndCapture(stream_, &graph));
+            HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            HIP_OK(hipGraphLaunch(exec, stream_));
             const auto gpu = download(dData);
+            HIP_OK(hipGraphExecDestroy(exec));
+            HIP_OK(hipGraphDestroy(graph));
             for (std::size_t i = 0; i < gpu.size(); ++i)
             {
-                // Row 0 sits at position 0 (identity rotation): byte exact.
+                // Position zero and the non-rotating prefix are exact identities.
                 const std::size_t row = i / dim;
-                if (row == 0)
+                if (row == 0 || i % dim < static_cast<std::size_t>(dim / 2))
                     ASSERT_EQ(gpu[i], cpu[i]) << dim << " inverse=" << inverse << " at " << i;
                 else
                     ASSERT_NEAR(gpu[i], cpu[i], 2e-5f * std::max(1.0f, std::fabs(cpu[i])))
@@ -217,7 +223,7 @@ TEST_F(ROCmDeepSeekV4HeadNormRope, CapturedReplayHonorsDeviceLiveRowsAndLeavesOt
     auto cpu = data;
     {
         HeadNormRopeArgs a{{rows, nullptr}, heads, dim, true, 1e-6f, nullptr, policy, false, ActivationQuant::None,
-                           nullptr, cpu.data()};
+                           pos.data(), cpu.data()};
         cpu_->headNormRope(a, nullptr);
     }
     DeviceBuffer<float> dData(elements);
@@ -264,7 +270,9 @@ TEST_F(ROCmDeepSeekV4HeadNormRope, CapturedReplayHonorsDeviceLiveRowsAndLeavesOt
                     ASSERT_EQ(gpuTwo[i], data[i]) << "live=2 untouched row at " << i;
             }
 
-    // Same frozen graph, all rows live.
+    // Same frozen graph, all rows live. Reset the in-place operand to the
+    // recorded initial data; forwarding transformed rows changes the oracle.
+    upload(dData, data);
     const std::int32_t liveFour = 4;
     HIP_OK(hipMemcpyAsync(dLive.data, &liveFour, sizeof(liveFour), hipMemcpyHostToDevice, stream_));
     HIP_OK(hipGraphLaunch(exec, stream_));

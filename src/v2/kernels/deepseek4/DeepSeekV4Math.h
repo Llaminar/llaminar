@@ -21,13 +21,25 @@ namespace llaminar2::deepseek4::math
 DSV4_HD float ropeFrequency(const RopePolicy &policy, int pair)
 {
     const float exponent = -2.0f * static_cast<float>(pair) / static_cast<float>(policy.ropeDim);
+#if defined(DSV4_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    // OCML powf can round to an adjacent float before the absolute position
+    // scales the error. Evaluate the power in FP64 and round the frequency
+    // once to the original FP32 boundary; keep the phase itself FP32.
+    float freq = static_cast<float>(pow(static_cast<double>(policy.base), static_cast<double>(exponent)));
+#else
     float freq = powf(policy.base, exponent);
+#endif
     if (policy.yarn)
     {
         float ramp = (static_cast<float>(pair) - policy.rampLow) / (policy.rampHigh - policy.rampLow);
         ramp = fminf(fmaxf(ramp, 0.0f), 1.0f);
         const float smooth = 1.0f - ramp;
+#if defined(DSV4_HIP) && defined(__HIP_DEVICE_COMPILE__)
+        // Match the reference numerator's FP32 product and final fused ramp.
+        freq = fmaf(freq / policy.factor, 1.0f - smooth, freq * smooth);
+#else
         freq = freq / policy.factor * (1.0f - smooth) + freq * smooth;
+#endif
     }
     return freq;
 }
