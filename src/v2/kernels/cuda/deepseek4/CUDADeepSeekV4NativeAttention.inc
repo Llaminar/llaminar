@@ -122,6 +122,77 @@ namespace
         backend::packRawRingRow(a, static_cast<int>(r), static_cast<int>(checkedStart(a.positions, rows) + r));
     }
 
+    /** @brief All ordinary M1 sparse roles share one CTA scratch bank and the original partial arena. */
+    struct ResidentSparseDecode
+    {
+        SparseAttentionArgs attention;
+        RawStoreArgs raw;
+        CompetitiveShortlist shortlist;
+        unsigned groups;
+    };
+
+    /** @return Resident work is sized to the widest *live* score or split wave, never its capacity. */
+    template<bool Selected>
+    __device__ unsigned residentSparseDecodeBlocks(const ResidentSparseDecode &a, unsigned start, unsigned resident)
+    {
+        const auto chunks = backend::sparseDecodeSplitWork(a.attention).activeChunks(start, backend::kAttentionKeyTile);
+        auto work = a.groups * chunks;
+        if constexpr (Selected)
+            work = max(work, cooperativeShortlistBlocks(a.shortlist, start, 1, resident));
+        return min(work, resident);
+    }
+
+    /** @brief Publish the CSA shortlist, original nonempty split partials and ordered combine in one resident attention program. */
+    template<bool Selected, bool PublishesRaw>
+    __global__ __launch_bounds__(backend::kThreads) void residentSparseDecodeKernel(
+        const __grid_constant__ ResidentSparseDecode a, unsigned resident)
+    {
+        const auto start = checkedStart(a.attention.positions, 1u);
+        if (gridDim.x != residentSparseDecodeBlocks<Selected>(a, start, resident)) backend::invalidDeviceState();
+        const auto grid = cooperative_groups::this_grid();
+        extern __shared__ __align__(16) std::uint8_t scratch[];
+        if constexpr (Selected)
+        {
+            const auto &s = a.shortlist;
+            const auto &i = s.indexer;
+            const auto span = OrderedVisibleTileSpan::atOrAfter(start, 1, s.firstCompetitivePosition);
+            const auto tiles = s.work.count(span);
+            const auto visible = min((start + 1u) / s.work.interval, static_cast<unsigned>(i.poolRows));
+            // Exactly one row: each eligible compact task is its original
+            // key tile. The score routine keeps each tile's original stride.
+            const auto stride = deepSeekV4IndexerScoreGridX(static_cast<int>(visible)) * backend::kThreads;
+            auto &dots = *reinterpret_cast<backend::IndexerDotScratch *>(scratch);
+            for (std::uint64_t task = blockIdx.x; task < tiles; task += gridDim.x)
+            {
+                backend::scoreVisibleIndexerTile(i, 0, 0, static_cast<int>(visible),
+                    static_cast<int>(task * backend::kThreads), static_cast<int>(stride), scratch + sizeof(dots), dots);
+                __syncthreads();
+            }
+            if (tiles) grid.sync();
+            if (!blockIdx.x)
+                backend::publishIndexerShortlistRow(i, 0, 0, static_cast<int>(visible), true,
+                    *reinterpret_cast<backend::IndexerShortlistScratch *>(scratch));
+            grid.sync();
+        }
+        const auto chunks = backend::sparseDecodeSplitWork(a.attention).activeChunks(start, backend::kAttentionKeyTile);
+        for (auto task = blockIdx.x; task < a.groups * chunks; task += gridDim.x)
+        {
+            backend::publishSparseAttentionPartition<true>(a.attention, 0, static_cast<int>(task % a.groups),
+                static_cast<int>(task / a.groups), *reinterpret_cast<backend::SparsePartitionScratch *>(scratch));
+            __syncthreads();
+        }
+        grid.sync(); // The ordered combine reads only this position's issued partitions.
+        for (auto group = blockIdx.x; group < a.groups; group += gridDim.x)
+            backend::combineSparseAttentionGroup<true>(a.attention, 0, static_cast<int>(group));
+        if constexpr (PublishesRaw)
+        {
+            grid.sync();
+            if (!blockIdx.x)
+                backend::packRawRingRow(a.raw, 0, static_cast<int>(start),
+                    *reinterpret_cast<backend::RawRingPackScratch *>(scratch));
+        }
+    }
+
 #if CUDART_VERSION >= 13000
     /** @brief Zero native geometry means disable, never submit a sentinel CTA. */
     __device__ __forceinline__ void setAttentionWork(cudaGraphDeviceNode_t handle, unsigned blocks)
@@ -166,28 +237,13 @@ namespace
         setAttentionWork(attention, rows * a.groups);
     }
 
-    /** @brief Preserve original split tile boundaries, issuing only the non-empty decode prefix. */
-    __device__ __forceinline__ void selectDecodeSplitGrid(cudaGraphDeviceNode_t h, const SparseAttentionArgs &a, unsigned groups,
-        unsigned position)
+    /** @brief The original positive one-row position sizes all resident attention work together. */
+    template<bool Selected>
+    __global__ void selectResidentSparseDecodeGrid(cudaGraphDeviceNode_t body,
+        const __grid_constant__ ResidentSparseDecode a, unsigned resident)
     {
-        const auto chunks = backend::sparseDecodeSplitWork(a).activeChunks(position, backend::kAttentionKeyTile);
-        if (cudaGraphKernelNodeSetGridDim(h, dim3(groups, chunks)) != cudaSuccess) __trap();
-    }
-
-    /** @brief One positive decode row; window and exhaustive attention have no shortlist. */
-    __global__ void selectDecodeWindowGrid(cudaGraphDeviceNode_t split, const __grid_constant__ SparseAttentionArgs a,
-        unsigned groups)
-    {
-        selectDecodeSplitGrid(split, a, groups, checkedStart(a.positions, 1u));
-    }
-
-    /** @brief Decode's original position determines both shortlist work and nonempty split partitions. */
-    __global__ void selectDecodeCSAGrids(cudaGraphDeviceNode_t shortlist, cudaGraphDeviceNode_t split,
-        const __grid_constant__ SparseAttentionArgs a, unsigned groups, CompetitiveShortlist s, unsigned resident)
-    {
-        const auto start = checkedStart(a.positions, 1u);
-        setAttentionWork(shortlist, cooperativeShortlistBlocks(s, start, 1u, resident));
-        selectDecodeSplitGrid(split, a, groups, start);
+        const auto blocks = residentSparseDecodeBlocks<Selected>(a, checkedStart(a.attention.positions, 1u), resident);
+        if (!blocks || cudaGraphKernelNodeSetGridDim(body, dim3(blocks)) != cudaSuccess) __trap();
     }
 #endif
 }
@@ -200,6 +256,7 @@ struct NativeAttentionProgram::Impl
     RawStoreArgs raw;
     std::optional<CompetitiveShortlist> indexed;
     std::optional<NativeCooperativeKernelAdmission> cooperative;
+    std::optional<NativeCooperativeKernelAdmission> decode;
     std::uint64_t generation;
     NativeAttentionPhase phase;
 };
@@ -250,8 +307,28 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
         const auto threshold = i.poolRows <= i.topK || first >= INT_MAX ? INT_MAX : static_cast<unsigned>(first);
         p.indexed = CompetitiveShortlist{i, {static_cast<unsigned>(i.ratio), backend::kThreads,
             static_cast<unsigned>(deepSeekV4IndexerScoreGridX(i.poolRows))}, threshold};
-        p.cooperative.emplace(Native::prepare(device, reinterpret_cast<const void *>(competitiveShortlistKernel),
-            backend::kThreads, scratch, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+        if (prefill)
+            p.cooperative.emplace(Native::prepare(device, reinterpret_cast<const void *>(competitiveShortlistKernel),
+                backend::kThreads, scratch, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
+    }
+    if (!prefill)
+    {
+        const bool rawOwner = b.phase == NativeAttentionPhase::FixedDecodePosition;
+        const auto entry = [rawOwner]<bool Selected> {
+            return rawOwner ? reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, true>)
+                            : reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, false>);
+        };
+        const auto *function = p.indexed ? entry.template operator()<true>() : entry.template operator()<false>();
+        static_assert(sizeof(backend::RawRingPackScratch) <= sizeof(backend::SparsePartitionScratch));
+        auto shared = sizeof(backend::SparsePartitionScratch);
+        if (b.indexer)
+        {
+            const auto &i = *b.indexer;
+            shared = std::max({shared, sizeof(backend::IndexerShortlistScratch),
+                sizeof(backend::IndexerDotScratch) + backend::indexerScoreSharedBytes(i.heads, i.format.headDim)});
+        }
+        p.decode.emplace(Native::prepare(device, function, backend::kThreads, shared, generation,
+            NativeResidentLaunchPolicy::Cooperative, reserve));
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
 }
@@ -275,39 +352,20 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     cudaKernelNodeParams control{};
     control.gridDim = control.blockDim = dim3(1);
     cudaError_t status;
-    if (impl_->phase == NativeAttentionPhase::FixedDecodePosition || impl_->phase == NativeAttentionPhase::FixedDecodeProjectionOwnsRaw)
+    if (impl_->decode)
     {
-        auto groups = rows.groups;
-        const auto split = work(reinterpret_cast<void *>(backend::sparseAttentionChunkedKernel<true>), attentionArgs);
-        if (impl_->indexed)
-        {
-            auto indexed = *impl_->indexed;
-            auto resident = impl_->cooperative->maximumGrid();
-            void *scoreArgs[]{&indexed, &resident};
-            void *controlArgs[]{&shortlist, &sparseHandle, &attention, &groups, &indexed, &resident};
-            control.func = reinterpret_cast<void *>(selectDecodeCSAGrids);
-            control.kernelParams = controlArgs;
-            const std::array chain{work(const_cast<void *>(impl_->cooperative->function()), scoreArgs,
-                static_cast<unsigned>(impl_->cooperative->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative), split};
-            status = appendCUDADeferredKernelChain(native, control, std::size(controlArgs), chain);
-        }
-        else
-        {
-            void *controlArgs[]{&sparseHandle, &attention, &groups};
-            control.func = reinterpret_cast<void *>(selectDecodeWindowGrid);
-            control.kernelParams = controlArgs;
-            status = appendCUDADeferredKernelLaunch(native, control, std::size(controlArgs), split.params);
-        }
+        auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups};
+        auto resident = impl_->decode->maximumGrid();
+        void *bodyArgs[]{&full, &resident};
+        void *controlArgs[]{&sparseHandle, &full, &resident};
+        control.func = impl_->indexed ? reinterpret_cast<void *>(selectResidentSparseDecodeGrid<true>)
+                                      : reinterpret_cast<void *>(selectResidentSparseDecodeGrid<false>);
+        control.kernelParams = controlArgs;
+        const auto body = work(const_cast<void *>(impl_->decode->function()), bodyArgs,
+            static_cast<unsigned>(impl_->decode->dynamicSharedBytes()), CUDACapturedKernelGrid::Cooperative);
+        status = appendCUDADeferredKernelChain(native, control, std::size(controlArgs), {&body, 1});
         if (status != cudaSuccess)
-            throw std::runtime_error(std::string("DeepSeek-V4 decode attention chain recording: ") + cudaGetErrorString(status));
-        // Both are fully active fixed shapes, so neither needs a device handle.
-        backend::sparseAttentionCombineKernel<true><<<groups, backend::kThreads, 0u, native>>>(attention);
-        backend::checkLaunch("native decode split combine");
-        if (impl_->phase == NativeAttentionPhase::FixedDecodePosition)
-        {
-            prefillSurvivingRawRowsKernel<<<1u, backend::kThreads, 0u, native>>>(raw);
-            backend::checkLaunch("native decode raw ring");
-        }
+            throw std::runtime_error(std::string("DeepSeek-V4 resident decode attention recording: ") + cudaGetErrorString(status));
         return;
     }
     const auto sparse = work(reinterpret_cast<void *>(backend::sparseAttentionKernel<true>), attentionArgs);

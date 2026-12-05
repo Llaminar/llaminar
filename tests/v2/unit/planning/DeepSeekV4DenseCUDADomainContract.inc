@@ -114,7 +114,7 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalTextDomain)
 TEST(DeepSeekV4TopologyAdmission, DenseCUDAArrivalQuoteCountsOnlyItsOriginalWorkDefinitions)
 {
     using Phase = deepseek4::CUDAArrivalPhase;
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, true), 64u);
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, true), 43u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, true), 196u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true, true), 29u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false, false), 5u);

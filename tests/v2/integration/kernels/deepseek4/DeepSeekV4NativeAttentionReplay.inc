@@ -95,8 +95,8 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         program.record(stream_, 7u);
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
-        EXPECT_EQ(graph.computeNodeCount(), (decode ? 4u : 3u) + (ratio == 4 ? 1u : 0u));
-        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), (decode ? 1u : 2u) + (ratio == 4 ? 1u : 0u));
+        EXPECT_EQ(graph.computeNodeCount(), decode ? 2u : 3u + (ratio == 4 ? 1u : 0u));
+        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), decode ? 1u : 2u + (ratio == 4 ? 1u : 0u));
         for (const auto [recordedRows, start] : {std::pair{19, 0}, {7, 2037}, {0, 8}, {1, 23}, {19, 4087},
                                                 {3, 125}, {0, 0}, {19, 0}})
         {

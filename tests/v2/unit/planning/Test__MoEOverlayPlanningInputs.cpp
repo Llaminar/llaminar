@@ -543,7 +543,7 @@ namespace llaminar2
         using Phase = CUDAArrivalPhase;
         using Attention = CUDAArrivalAttention;
         EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 43u, 21u), 193u);
-        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 43u, 21u), 64u);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 43u, 21u), 43u);
         for (const auto phase : {Phase::CountedPrefill, Phase::FixedDecodePosition})
         {
             const auto one = ingressCUDAArrivalSites(phase) + postCUDAArrivalSites(phase);
@@ -553,9 +553,10 @@ namespace llaminar2
                 one + nativeAttentionCUDAArrivalSites(phase, Attention::Selected));
             EXPECT_THROW((void)residentCUDAArrivalSites(phase, 0u, 0u), std::invalid_argument);
             EXPECT_THROW((void)residentCUDAArrivalSites(phase, 3u, 4u), std::invalid_argument);
-            EXPECT_THROW((void)residentCUDAArrivalSites(phase, std::numeric_limits<std::size_t>::max(), 1u),
-                std::overflow_error);
         }
+        EXPECT_THROW((void)residentCUDAArrivalSites(Phase::CountedPrefill, std::numeric_limits<std::size_t>::max(), 1u),
+            std::overflow_error);
+        EXPECT_EQ(residentCUDAArrivalSites(Phase::FixedDecodePosition, 61u, 61u), 61u);
         EXPECT_EQ(residentCUDAArrivalSites(Phase::CountedPrefill, 257u, 19u), 1047u);
     }
 

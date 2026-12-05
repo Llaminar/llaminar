@@ -684,6 +684,9 @@ __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
     return __vsub4(magnitude ^ sign, sign);
 }
 
+/** @brief CTA-owned IMMA dot publication, separate from the variable query bank. */
+struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotStride]; };
+
 /**
  * @brief Score kernel for one bounded pass: grid (row sweep CTA, pass row).
  * @details gridDim.x is deepSeekV4IndexerScoreGridX(poolRows); the CTAs of a
@@ -704,7 +707,7 @@ __device__ inline std::uint32_t e2m1TwiceX4(std::uint32_t nibbles)
  * so the score keeps the CPU's operation sequence exactly.
  */
 __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, int first, int stride)
+    int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank)
 {
     const int dim = a.format.headDim;
     const int blocks = a.format.scaleCount();
@@ -713,10 +716,9 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, t = lane % 4;
-    extern __shared__ __align__(16) std::uint8_t indexerShared[];
     auto *qInt = reinterpret_cast<std::int8_t *>(indexerShared);                    // [heads16][qStride]
     auto *basis = reinterpret_cast<int *>(indexerShared + static_cast<std::size_t>(heads16) * qStride); // [heads16][blocks]
-    __shared__ __align__(16) float dots[kIndexerHeadTile][kIndexerDotStride];
+    auto &dots = bank.dots;
 
     // Stage the row's query: one warp per (head, FP4 block), one value per lane.
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
@@ -804,6 +806,15 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
     }
 }
 
+/** @brief Original fixed-launch score scratch for uncombined score lanes. */
+__device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a, int r, int passRow,
+    int visible, int first, int stride)
+{
+    extern __shared__ __align__(16) std::uint8_t indexerShared[];
+    __shared__ IndexerDotScratch bank;
+    scoreVisibleIndexerTile(a, r, passRow, visible, first, stride, indexerShared, bank);
+}
+
 /** @brief Standalone score publication keeps the original fixed-shape diagnostic operator. */
 __global__ __launch_bounds__(kThreads) void indexerScoreKernel(IndexerTopKArgs a, int rowBase)
 {
@@ -826,9 +837,16 @@ __device__ inline unsigned orderedKey(float value)
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+/** @brief One CTA's radix and stable rank work at the selected-row frontier. */
+struct IndexerShortlistScratch
+{
+    unsigned histogram[256], prefix, prefixMask, remaining;
+    int aboveBefore[kThreads], tiesBefore[kThreads];
+};
+
 /** @brief Publish the original ascending shortlist for one row, with no score reads when all keys fit. */
 __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, bool skipAllFitScores)
+    int visible, bool skipAllFitScores, IndexerShortlistScratch &bank)
 {
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
@@ -838,8 +856,10 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs
         return;
     }
     const float *scores = a.scores + static_cast<std::size_t>(passRow) * a.poolRows;
-    __shared__ unsigned histogram[256];
-    __shared__ unsigned prefix, prefixMask, remaining;
+    auto &histogram = bank.histogram;
+    auto &prefix = bank.prefix;
+    auto &prefixMask = bank.prefixMask;
+    auto &remaining = bank.remaining;
     if (threadIdx.x == 0) { prefix = 0; prefixMask = 0; remaining = static_cast<unsigned>(keep); }
     __syncthreads();
     // Four 8-bit passes from the most significant digit locate the keep-th
@@ -873,8 +893,8 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs
     // order. Each thread owns one contiguous id range; a fixed serial scan of
     // the per-thread counts gives every range its output offset and the number
     // of threshold ties before it, so the output equals one in-order scan.
-    __shared__ int aboveBefore[kThreads];
-    __shared__ int tiesBefore[kThreads];
+    auto &aboveBefore = bank.aboveBefore;
+    auto &tiesBefore = bank.tiesBefore;
     if (keep > 0)
     {
         const int span = (visible + static_cast<int>(kThreads) - 1) / static_cast<int>(kThreads);
@@ -917,6 +937,14 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs
     __syncthreads();
     for (int i = threadIdx.x; i < a.topK; i += kThreads)
         if (i >= keep) out[i] = -1;
+}
+
+/** @brief Fixed-launch shortlist entry uses the same radix bank. */
+__device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
+    int visible, bool skipAllFitScores)
+{
+    __shared__ IndexerShortlistScratch bank;
+    publishIndexerShortlistRow(a, r, passRow, visible, skipAllFitScores, bank);
 }
 
 /** @brief Preserve the standalone score/selection boundary for explicit diagnostic callers. */
@@ -1269,19 +1297,22 @@ __host__ __device__ inline WindowAttentionSplitWork sparseDecodeSplitWork(const 
         a.access == CompressedAccess::Selected ? static_cast<unsigned>(a.topK) : 0u, static_cast<unsigned>(a.keyChunks)};
 }
 
-/** @brief Keep the original numerical partition plan; native M1 launches only its nonempty prefix. */
-template<bool Compact = false>
-__global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseAttentionArgs a)
+/** @brief CTA-exclusive tile bank, overlaid with the CSA score/shortlist waves in resident decode. */
+struct alignas(16) SparsePartitionScratch
+{
+    alignas(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
+    alignas(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
+    alignas(16) float probs[kAttentionHeadTile][kAttentionScoreStride];
+    float rowScale[kAttentionHeadTile];
+};
+
+/** @brief Keep the original partition plan; graph geometry chooses the live (head group, split) owners. */
+template<bool Compact>
+__device__ __forceinline__ void publishSparseAttentionPartition(const SparseAttentionArgs &a, int r, int group,
+    int chunkIndex, SparsePartitionScratch &scratch)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
     const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
-    const int cg = Compact ? 0 : static_cast<int>(blockIdx.x) / chunks;
-    const int chunkIndex = Compact ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x) % chunks;
-    const int r = Compact ? 0 : cg / groups;
-    const int group = Compact ? static_cast<int>(blockIdx.x) : cg % groups;
-    if constexpr (Compact)
-        if (gridDim.x != static_cast<unsigned>(groups) || gridDim.y > static_cast<unsigned>(chunks) || gridDim.z != 1u)
-            invalidDeviceState();
     const int h0 = group * kAttentionHeadTile;
     const int live = liveRows(a.extent);
     if (r >= live) return;
@@ -1297,10 +1328,10 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
     const bool sliceActive = slice0 < dim; // warp-uniform
     const int activeWarps = (dim + kAttentionSliceDims - 1) / kAttentionSliceDims;
 
-    __shared__ __align__(16) std::uint16_t keys[kWarps][kAttentionKeyTile][kAttentionKeyStride];
-    __shared__ __align__(16) float partial[kWarps][kAttentionHeadTile][kAttentionScoreStride];
-    __shared__ __align__(16) float probs[kAttentionHeadTile][kAttentionScoreStride];
-    __shared__ float rowScale[kAttentionHeadTile];
+    auto &keys = scratch.keys;
+    auto &partial = scratch.partial;
+    auto &probs = scratch.probs;
+    auto &rowScale = scratch.rowScale;
 
     // Query A fragments of this warp's slice, split once into exact BF16 terms.
     constexpr int kSteps = kAttentionSliceDims / 16;
@@ -1565,6 +1596,22 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
     }
 }
 
+/** @brief Standalone original split arithmetic for the kernel API and bytewise oracle. */
+template<bool Compact = false>
+__global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseAttentionArgs a)
+{
+    const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    const int chunks = a.keyChunks > 0 ? a.keyChunks : 1;
+    const int cg = Compact ? 0 : static_cast<int>(blockIdx.x) / chunks;
+    if constexpr (Compact)
+        if (gridDim.x != static_cast<unsigned>(groups) || gridDim.y > static_cast<unsigned>(chunks) || gridDim.z != 1u)
+            invalidDeviceState();
+    __shared__ SparsePartitionScratch scratch;
+    publishSparseAttentionPartition<Compact>(a, Compact ? 0 : cg / groups,
+        Compact ? static_cast<int>(blockIdx.x) : cg % groups,
+        Compact ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x) % chunks, scratch);
+}
+
 /**
  * @brief Merge split-decode online-softmax partials and finish attention.
  * @details One CTA per (row, 16-head group). Threads cover (head, dim) via
@@ -1576,12 +1623,10 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionChunkedKernel(SparseA
  * by the two-phase max/merge, within the documented CPU tolerance; replays
  * are deterministic because the chunk order is fixed.
  */
-template<bool Compact = false>
-__global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseAttentionArgs a)
+template<bool Compact>
+__device__ __forceinline__ void combineSparseAttentionGroup(const SparseAttentionArgs &a, int r, int group)
 {
     const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
-    const int r = static_cast<int>(blockIdx.x) / groups;
-    const int group = static_cast<int>(blockIdx.x) % groups;
     const int live = liveRows(a.extent);
     if (r >= live || !a.partial || a.keyChunks < 1) return;
     const int dim = a.format.headDim;
@@ -1654,6 +1699,14 @@ __global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseA
     }
 }
 
+
+/** @brief Standalone ordered epilogue keeps the public kernel/oracle path. */
+template<bool Compact = false>
+__global__ __launch_bounds__(kThreads) void sparseAttentionCombineKernel(SparseAttentionArgs a)
+{
+    const int groups = (a.heads + kAttentionHeadTile - 1) / kAttentionHeadTile;
+    combineSparseAttentionGroup<Compact>(a, static_cast<int>(blockIdx.x) / groups, static_cast<int>(blockIdx.x) % groups);
+}
 
 // --------------------------------------------------------------------------- grouped projection
 inline constexpr int kProjectionRowTile = 16;        ///< Token rows sharing one weight read.

@@ -19,19 +19,19 @@ namespace llaminar2::deepseek4
     /** @brief The counted chunk owner differs from the original position-owned M1 row. */
     enum class CUDAArrivalPhase { CountedPrefill, FixedDecodePosition };
 
-    /** @brief Only CSA owns a scored shortlist definition. */
+    /** @brief Only counted CSA owns a separate scored shortlist definition. */
     enum class CUDAArrivalAttention { WindowOrExhaustive, Selected };
 
     /** @return Mutable cooperative ingress definitions (decode uses a cold exact fixed grid). */
     [[nodiscard]] constexpr std::size_t ingressCUDAArrivalSites(CUDAArrivalPhase phase) noexcept
     { return phase == CUDAArrivalPhase::CountedPrefill ? 1u : 0u; }
 
-    /** @return Mutable sparse/surviving-raw or split work plus the independent CSA shortlist. */
+    /** @return Mutable prefill sparse/raw/shortlist work, or one resident fixed-decode attention definition. */
     [[nodiscard]] constexpr std::size_t nativeAttentionCUDAArrivalSites(CUDAArrivalPhase phase,
         CUDAArrivalAttention attention) noexcept
     {
-        return (phase == CUDAArrivalPhase::CountedPrefill ? 2u : 1u) +
-            (attention == CUDAArrivalAttention::Selected ? 1u : 0u);
+        if (phase == CUDAArrivalPhase::FixedDecodePosition) return 1u;
+        return 2u + (attention == CUDAArrivalAttention::Selected ? 1u : 0u);
     }
 
     /** @return Mutable cooperative post definitions (decode uses a cold exact fixed grid). */
@@ -54,9 +54,10 @@ namespace llaminar2::deepseek4
             throw std::invalid_argument("DeepSeek-V4 native CUDA arrival needs a complete selected-layer subset");
         const auto base = ingressCUDAArrivalSites(phase) +
             nativeAttentionCUDAArrivalSites(phase, CUDAArrivalAttention::WindowOrExhaustive) + postCUDAArrivalSites(phase);
-        if (layers > (std::numeric_limits<std::size_t>::max() - selectedLayers) / base)
+        const auto extra = phase == CUDAArrivalPhase::CountedPrefill ? selectedLayers : 0u;
+        if (layers > (std::numeric_limits<std::size_t>::max() - extra) / base)
             throw std::overflow_error("DeepSeek-V4 native CUDA arrival owner handle count overflows size_t");
-        return layers * base + selectedLayers;
+        return layers * base + extra;
     }
 
     /**
