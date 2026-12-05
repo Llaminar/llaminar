@@ -969,7 +969,7 @@ namespace llaminar2
          * @param backend_payload_capacity_bytes Maximum logical payload the
          *        backend must accept. This is not necessarily physical memory;
          *        concrete backend allocations have their own BOM owner.
-         * @param fp16_scratch_elements Maximum logical FP16 transport element count.
+         * @param fp16_scratch_elements Exact FP16 conversion capacity, or zero for native FP32-only transport.
          * @param memory_authority Rank-local physical-memory ledger. Concrete
          *        allocating contexts require this value; allocation-free test
          *        doubles may ignore it.

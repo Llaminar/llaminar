@@ -2279,7 +2279,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     CollectiveMemoryEstimator::localTP(
                         max_seq,
                         profile.d_model,
-                        *cfg.local_tp_backend)
+                        *cfg.local_tp_backend,
+                        profile.deepseek_v4 && cfg.device.is_cuda()
+                            ? LocalTPWireContract::NativeFP32Only
+                            : LocalTPWireContract::IncludesFP16Conversion)
                         .perDeviceBytes();
             }
             if (cfg.rank_ordered_resources)

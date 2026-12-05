@@ -28,6 +28,7 @@
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/CollectiveMemoryEstimator.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
@@ -43,6 +44,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 using namespace llaminar2;
 
@@ -164,6 +166,44 @@ TEST(DeepSeekV4Admission, ArenaRegistersNoInheritedRootsTheGraphNeverBinds)
     // Release geometry at 512 rows: the whole arena stays below 720 MiB
     // (it was 1.18 GiB with the inherited roots).
     EXPECT_LT(linearRootBytes(layout, false), 720ull << 20);
+}
+
+/** @test The native FP32 contract retains the graph fence, not context-wide FP16 conversion. */
+TEST(DeepSeekV4Admission, NativeFP32DenseTPDoesNotOwnFP16Scratch)
+{
+    const auto profile = deepSeekV4Profile();
+    const std::vector<DeviceId> devices{DeviceId::cuda(0), DeviceId::cuda(1)};
+    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+        .bindParticipants(devices, profile.d_ff, profile.vocab_size);
+    for (const int context : {512, 32768, 1 << 20})
+    {
+        constexpr auto backend = CollectiveBackendType::NCCL;
+        const auto mixed = CollectiveMemoryEstimator::localTP(context, profile.d_model, backend);
+        const auto fp32 = CollectiveMemoryEstimator::localTP(context, profile.d_model, backend,
+            LocalTPWireContract::NativeFP32Only);
+        EXPECT_EQ(fp32.backend_payload_capacity_bytes, mixed.backend_payload_capacity_bytes);
+        EXPECT_GT(mixed.fp16_scratch_elements, 0u);
+        EXPECT_EQ(fp32.fp16_scratch_elements, 0u);
+        EXPECT_EQ(fp32.fp16_scratch_bytes, 0u);
+        EXPECT_EQ(fp32.perDeviceBytes(), sizeof(std::int32_t));
+        EXPECT_EQ(mixed.perDeviceBytes() - fp32.perDeviceBytes(), mixed.fp16_scratch_bytes);
+        for (const auto &shard : assignment.assignments())
+        {
+            DevicePlanConfig cfg;
+            cfg.device = shard.device;
+            cfg.device_compute_units = 48;
+            cfg.device_total_bytes = cfg.device_free_bytes = std::size_t{512} << 30;
+            cfg.max_seq_len = context;
+            cfg.activation_seq_len = 512;
+            cfg.local_tp_backend = backend;
+            cfg.total_shards = assignment.worldSize();
+            cfg.shard_index = shard.local_rank;
+            cfg.bindTensorParallelAssignment(shard);
+            const auto planned = MemoryPlanner::plan(profile, {cfg});
+            ASSERT_EQ(planned.devices.size(), 1u);
+            EXPECT_EQ(planned.devices.front().bom().bytes(PhysicalMemoryOwner::LocalCollective), fp32.perDeviceBytes());
+        }
+    }
 }
 
 TEST(DeepSeekV4Admission, CanonicalCacheChargesNoKVPayload)

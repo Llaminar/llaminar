@@ -5743,14 +5743,20 @@ namespace llaminar2
                       "backend is not initialized");
             return false;
         }
-        if (backend_payload_capacity_bytes == 0 || fp16_scratch_elements == 0)
+        if (backend_payload_capacity_bytes == 0 ||
+            (fp16_scratch_elements == 0 && backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL))
         {
-            LOG_ERROR("[LocalTPContext] Collective resource reservation requires "
-                      "non-zero byte and element capacities");
+            LOG_ERROR("[LocalTPContext] Collective reservation requires payload capacity and a supported wire contract");
             return false;
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
+        if (fp16_scratch_elements == 0 && std::any_of(fp16_scratch_buffers_.begin(), fp16_scratch_buffers_.end(),
+                [](const void *ptr) { return ptr != nullptr; }))
+        {
+            LOG_ERROR("[LocalTPContext] Cannot install native FP32-only transport over retained FP16 conversion scratch");
+            return false;
+        }
         LOG_DEBUG("[LocalTPContext] Reserving collective resources"
                   << " backend_payload_capacity_bytes="
                   << backend_payload_capacity_bytes
@@ -5767,7 +5773,10 @@ namespace llaminar2
                       << " bytes=" << backend_payload_capacity_bytes);
             return false;
         }
-        if (!reserveFp16ScratchElements(fp16_scratch_elements, memory_authority)) return false;
+        // Zero is the exact native FP32-only resource contract. FP16 callers
+        // still fail closed at requireFp16Scratch(); no allocation in graph use.
+        if (fp16_scratch_elements != 0 && !reserveFp16ScratchElements(fp16_scratch_elements, memory_authority))
+            return false;
         if (!backend_impl_->rankOrderedResources().empty())
             return backend_impl_->prepareRankOrderedResources(memory_authority);
         return true;
