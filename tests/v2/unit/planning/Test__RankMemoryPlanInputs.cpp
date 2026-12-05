@@ -246,8 +246,9 @@ TEST(RankMemoryPlanInputs, DeepSeekV4ResidentCUDARequiresCompleteOrdinarySinglet
     EXPECT_FALSE(buildRankMemoryPlanInputs(single.request()).front().captured_serving_graphs.resident_deepseek_cuda);
     Fixture tp(DeviceType::CUDA, 2);
     setModel(tp);
-    for (const auto &c : buildRankMemoryPlanInputs(tp.request()))
-        EXPECT_FALSE(c.captured_serving_graphs.resident_deepseek_cuda);
+    // A TP degree is not an admitted original source shard assignment. Fail
+    // before inventing a rank BOM or silently pricing it as a singleton.
+    EXPECT_THROW((void)buildRankMemoryPlanInputs(tp.request()), std::invalid_argument);
 }
 
 /** @test Disabled speculation still retains its declared per-request seed rows. */
