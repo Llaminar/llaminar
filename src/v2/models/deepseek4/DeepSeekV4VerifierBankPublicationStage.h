@@ -3,8 +3,9 @@
  * @brief An accepted-prefix publication edge from pending records to the original target cache.
  *
  * This stage binds only original cache regions and the admitted pending roots.
- * The CPU literal-run publisher allocates nothing during the transaction,
- * which retains sole ownership of receipt and frontier words.
+ * Its CPU path reuses the native literal-run publisher; its CUDA path binds one
+ * immutable workspace table and one exclusive schedule before recording. The
+ * original transaction retains sole ownership of receipt and frontier words.
  */
 #pragma once
 
@@ -12,7 +13,10 @@
 #include "DeepSeekV4SpeculativeBankPublicationCPU.h"
 #include "DeepSeekV4VerifierWorkspace.h"
 #include "execution/compute_stages/IComputeStage.h"
+#include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "interfaces/IWorkspaceConsumer.h"
+#include "kernels/deepseek4/DeepSeekV4SpeculativeBankPublish.h"
 
 #include <memory>
 #include <optional>
@@ -23,6 +27,7 @@ namespace llaminar2
 {
 class BufferArena;
 class ComputeGraph;
+class WorkspaceBufferLease;
 }
 
 namespace llaminar2::deepseek4
@@ -37,7 +42,7 @@ struct DeepSeekV4VerifierBankReceipt
 };
 
 /** @brief Publish the accepted target prefix, but never advance the target/cache/response frontier. */
-class DeepSeekV4VerifierBankPublicationStage final : public IComputeStage
+class DeepSeekV4VerifierBankPublicationStage final : public IComputeStage, public IWorkspaceConsumer
 {
 public:
     /**
@@ -64,6 +69,26 @@ public:
     DeepSeekV4VerifierBankPublicationStage(BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
         std::span<const DeepSeekV4AuxiliaryState::Layer> original, DeepSeekV4VerifierBankReceipt receipt);
 
+    /**
+     * @brief Quote the CUDA publisher's two named workspace regions before arena materialization.
+     * @param layout Exact admitted pending-bank geometry, including the actual layer membership.
+     * @return Immutable descriptor and mutable schedule requirements for every nonempty bank.
+     */
+    [[nodiscard]] static WorkspaceRequirements quoteCUDAWorkspace(const DeepSeekV4SpeculativeBankLayout &layout);
+    /** @return Two named CUDA workspace regions; CPU uses its original roots only. */
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override;
+    /** @brief Bind one actual workspace before capture; reject rebinding a sealed address. */
+    void bindWorkspace(DeviceWorkspaceManager *workspace) override;
+    /** @brief Release the workspace namespace after retained execution retires. */
+    void unbindWorkspace() override;
+    /** @return Whether the graph supplied a workspace on this participant. */
+    bool hasWorkspace() const override { return workspace_ != nullptr; }
+    /** @return The existing graph family's workspace owner, not a local allocator. */
+    DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+    /** @brief Join the original prepared roots and publish immutable native descriptors outside capture. */
+    bool prepareGraphLaunch(IDeviceContext *context, void *exactStream) override;
+    /** @return Capture is the only GPU preparation boundary; CPU preparation is cold. */
+    GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     /** @brief Publish the accepted original input prefix on the actual owner. */
     bool execute(IDeviceContext *context) override;
     /** @return Existing typed speculative state-publication lane. */
@@ -95,16 +120,30 @@ private:
     };
     /** @brief Bind CPU's original native spans once; subsequent publishes allocate nothing. */
     void prepareCPU();
+    /** @brief Materialize the immutable CUDA table into the admitted named workspace. */
+    void prepareCUDA(void *stream);
+    /** @brief Reject stale workspace generation, address or stream before recording or replay reuse. */
+    void requireCUDASeal(void *stream) const;
     /** @brief Check control receipt pointers do not alias any bank allocation. */
     void requireSeparateReceipt() const;
+    /** @return Exact positive-capacity metadata extent for the given native records. */
+    std::size_t descriptorBytes() const noexcept { return banks_.size() * sizeof(DeepSeekV4VerifierBankDescriptor); }
+    /** @return Exact schedule workspace extent, not the live grid. */
+    std::size_t scheduleBytes() const noexcept { return banks_.size() * sizeof(DeepSeekV4VerifierBankScheduleEntry); }
+
     static constexpr auto kBankCount = DeepSeekV4SpeculativeBankPublicationCPU::kBankCount;
     const DeepSeekV4SpeculativeBankLayout layout_;
+    const DeepSeekV4VerifierPublicationGeometry geometry_;
     const DeepSeekV4VerifierBankReceipt receipt_;
     std::array<std::shared_ptr<TensorBase>, kBankCount> pendingRoots_;
     std::vector<Bank> banks_;
     StageBufferContract contract_;
     std::optional<Qwen4ExpPreparedStorage> storage_;
     std::optional<DeepSeekV4SpeculativeBankPublicationCPU> cpu_;
+    DeviceWorkspaceManager *workspace_ = nullptr;
+    std::shared_ptr<const WorkspaceBufferLease> descriptor_, schedule_;
+    std::uint64_t workspaceId_ = 0;
+    void *stream_ = nullptr;
 };
 
 /**

@@ -7,6 +7,10 @@
  * publication, not generation or an independent lexical sampling oracle.
  */
 #include "backends/BackendManager.h"
+#include "backends/HardwareInventory.h"
+#include "backends/IWorkerGPUContext.h"
+#include "backends/NativeContextPreparation.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
@@ -46,7 +50,7 @@ public:
     StageBufferContract bufferContract() const override { return contract_; }
     /** @return Only the controlled participant's native backend. */
     bool supportsBackend(ComputeBackendType b) const override
-    { return b == ComputeBackendType::CPU; }
+    { return device().is_cpu() ? b == ComputeBackendType::CPU : b == ComputeBackendType::GPU_CUDA; }
 protected:
     /** @return No runtime observations. */
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
@@ -54,15 +58,14 @@ private:
     StageBufferContract contract_;
 };
 
-/** @brief Verify repeated CPU graph publication and the original arena contract. */
-void verifyPublication()
+/** @brief Verify a compact graph's real publication and replay, using the original root API. */
+void verifyPublication(DeviceId device)
 {
-    const auto device = DeviceId::cpu();
     const DeepSeekV4ArchiveGeometry archive{7, 271, 20, 12, {{0, 0, 0}, {4, 3, 5}, {128, 3, 0}, {4, 5, 3}}};
     constexpr int maxRows = 13;
     const DeepSeekV4VerifierWorkspace workspace(archive, {device, maxRows, 4, 128, 8});
     const auto &layout = workspace.bankLayout();
-    constexpr auto controlId = BufferId::MTP_GENERATION_CONTROL;
+    constexpr auto controlId = BufferId::DSPARK_POSITIONS;
     constexpr std::array originalIds{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
         BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE};
     constexpr std::array fields{&Layer::ring, &Layer::compPool, &Layer::idxPool, &Layer::compKV, &Layer::compScore, &Layer::idxKV, &Layer::idxScore};
@@ -91,32 +94,59 @@ void verifyPublication()
     roots.push_back({controlId, {.name = bufferIdName(controlId), .role = BufferRole::INPUT, .shape = {1, 3},
         .tensor_type = BufferTensorType::INT32, .device = device}});
     constexpr std::size_t MiB = 1u << 20;
-    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+    const PhysicalMemoryResource cpuFixture{.world_rank = 0, .device = device,
         .total_bytes = 16 * MiB, .admission_available_bytes = 16 * MiB};
-    PhysicalMemoryPlanBuilder plan;
     constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
-    for (const auto &root : roots)
-        plan.add(resource, owner, CPUTensorStorageDeclaration::fromDescriptor(root.descriptor, owner).physicalBytes());
-    auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
-    initCPUBackend(-1);
-    auto context = IDeviceContext::create(device, 1);
-    ASSERT_NE(context, nullptr);
-    {
+    constexpr auto workspaceOwner = PhysicalMemoryOwner::ExecutionWorkspace;
+    constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
+    const auto workspacePlan = device.is_cuda() ? DeviceWorkspaceManager::planSerialFamily({
+        DeepSeekV4VerifierBankPublicationStage::quoteCUDAWorkspace(layout)}) : SerialWorkspaceFamilyPlan{};
+    ASSERT_TRUE(workspacePlan.valid());
+    const auto workspaceBytes = workspacePlan.totalPhysicalBytes();
+    const auto declare = [&](PhysicalMemoryPlanBuilder &plan, PhysicalMemoryResource resource) {
+        for (const auto &root : roots)
+            plan.add(resource, owner, device.is_cpu()
+                ? CPUTensorStorageDeclaration::fromDescriptor(root.descriptor, owner).physicalBytes()
+                : root.descriptor.sizeBytes());
+        if (workspaceBytes) plan.add(resource, workspaceOwner, workspaceBytes);
+    };
+    const auto run = [&](const std::shared_ptr<PhysicalMemoryAuthority> &memory, IWorkerGPUContext *worker) {
+        auto *backend = getBackendFor(device);
+        ASSERT_NE(backend, nullptr);
+        auto context = IDeviceContext::create(device, 1);
+        ASSERT_NE(context, nullptr);
+        void *stream = worker ? worker->defaultStream() : nullptr;
+        struct StreamEnd
+        {
+            IBackend *backend;
+            DeviceId device;
+            void *stream;
+            ~StreamEnd() { if (stream) backend->synchronizeStream(stream, device.ordinal); }
+        };
         MPIContext mpi(0, 1);
         TensorFactory factory(mpi);
         BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
         for (const auto &r : roots) ASSERT_TRUE(arena.registerBuffer(r.id, r.descriptor));
         ASSERT_TRUE(arena.allocate());
+        if (worker) for (const auto &r : roots) ASSERT_TRUE(arena.allocateDeviceStorage(r.id, device));
         const auto tensor = [&](BufferId id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
-        const auto address = [&](BufferId id) -> void * { return tensor(id).raw_mutable_data(); };
+        const auto address = [&](BufferId id) -> void * {
+            return worker ? tensor(id).gpu_data_ptr() : tensor(id).raw_mutable_data();
+        };
         const auto upload = [&](BufferId id, std::span<const std::uint32_t> words) {
             ASSERT_EQ(words.size_bytes(), tensor(id).size_bytes());
-            std::memcpy(address(id), words.data(), words.size_bytes());
-            arena.markWritten(id, device, nullptr);
+            if (worker) ASSERT_TRUE(backend->hostToDeviceOnStream(address(id), words.data(), words.size_bytes(), device.ordinal, stream));
+            else std::memcpy(address(id), words.data(), words.size_bytes());
+            arena.markWritten(id, device, stream);
         };
         const auto observe = [&](BufferId id, std::span<std::uint32_t> words) {
             ASSERT_EQ(words.size_bytes(), tensor(id).size_bytes());
-            std::memcpy(words.data(), tensor(id).raw_data(), words.size_bytes());
+            if (worker)
+            {
+                ASSERT_TRUE(backend->deviceToHostOnStream(words.data(), address(id), words.size_bytes(), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+            }
+            else std::memcpy(words.data(), tensor(id).raw_data(), words.size_bytes());
         };
         std::vector<Layer> original(layout.layers());
         for (std::size_t l = 0; l < layout.layers(); ++l)
@@ -136,6 +166,16 @@ void verifyPublication()
         auto *stage = publisher.get();
         StageBufferContract tape = StageBufferContract::build().addInput(controlId, "INT32");
         for (const auto &p : stage->bufferContract().inputs) tape.addInput(p.id, p.dtype);
+        std::unique_ptr<DeviceWorkspaceManager> backing;
+        if (worker)
+        {
+            ASSERT_GT(workspaceBytes, 0u);
+            ASSERT_EQ(memory->claimedBytes(device, workspaceOwner, fresh), 0u);
+            backing = std::make_unique<DeviceWorkspaceManager>(device, workspaceBytes, memory);
+            ASSERT_TRUE(backing->allocateSerialFamily(workspacePlan));
+            ASSERT_EQ(memory->claimedBytes(device, workspaceOwner, fresh), workspaceBytes);
+            stage->bindWorkspace(backing.get());
+        }
         ComputeGraph graph;
         graph.addNode("fixture.receipt", std::make_unique<FixtureReceipt>(device, std::move(tape)), device);
         const std::array producers{std::string("fixture.receipt")};
@@ -149,14 +189,23 @@ void verifyPublication()
             before[b].resize(originalWords[b], poison); expected[b].resize(originalWords[b]); after[b].resize(originalWords[b]);
         }
         const std::array<std::uint32_t, 3> initial{5, 13, 13};
+        std::unique_ptr<IGPUGraphCapture> capture;
         DeviceGraphExecutor executor;
         executor.setArena(&arena);
+        const StreamEnd join{backend, device, stream};
         for (std::size_t b = 0; b < count; ++b)
         {
             upload(workspace.pending(0, kind(b)).root, pending[b]);
             upload(originalIds[b], before[b]);
         }
         upload(controlId, initial);
+        if (worker)
+        {
+            capture = worker->createGraphCapture(stream);
+            ASSERT_NE(capture, nullptr);
+            ASSERT_TRUE(executor.captureRetainedGraphFragment(graph, context.get(), capture.get(), "accepted target bank commit"));
+            ASSERT_TRUE(capture->instantiate());
+        }
         EXPECT_EQ(stage->graphCaptureVariantSignature(), declaration);
         const auto tag = [](std::size_t l, std::size_t b, int position, unsigned col) {
             return 0x3f000000u ^ ((l * count + b) << 19) ^ (position << 6) ^ col;
@@ -197,7 +246,7 @@ void verifyPublication()
                 upload(originalIds[b], before[b]);
             }
             upload(controlId, input);
-            ASSERT_TRUE(executor.execute(graph, context.get()));
+            ASSERT_TRUE(worker ? capture->launch() : executor.execute(graph, context.get()));
             for (std::size_t b = 0; b < count; ++b)
             {
                 observe(originalIds[b], after[b]);
@@ -209,13 +258,78 @@ void verifyPublication()
             observe(controlId, seen);
             EXPECT_EQ(seen, input);
         }
+        if (worker)
+        {
+            EXPECT_THROW(stage->bindWorkspace(nullptr), std::invalid_argument);
+            EXPECT_THROW(stage->prepareGraphLaunch(context.get(), nullptr), std::invalid_argument);
+            std::string error;
+            EXPECT_FALSE(backing->sealPrimaryBlockForReuse(&error));
+            EXPECT_EQ(error, "workspace primary block still has retained buffer leases");
+            capture.reset();
+            graph = ComputeGraph{};
+            EXPECT_TRUE(backing->sealPrimaryBlockForReuse(&error)) << error;
+            EXPECT_EQ(memory->claimedBytes(device, workspaceOwner, fresh), workspaceBytes);
+            backing.reset();
+            EXPECT_EQ(memory->claimedBytes(device, workspaceOwner, fresh), 0u);
+        }
+    };
+    if (device.is_cpu())
+    {
+        initCPUBackend(-1);
+        PhysicalMemoryPlanBuilder plan;
+        declare(plan, cpuFixture);
+        run(std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0), nullptr);
+        return;
     }
+#ifdef HAVE_CUDA
+    auto &discovery = DeviceManager::instance();
+    discovery.initialize(-1, false);
+    const auto index = discovery.find_device(ComputeBackendType::GPU_CUDA, device.ordinal);
+    ASSERT_GE(index, 0);
+    ASSERT_TRUE(discovery.hardware());
+    const auto &gpu = discovery.devices().at(index);
+    const auto cpu = discovery.hardware()->cpuDevice();
+    const std::array resources{
+        PhysicalMemoryResource{.world_rank = 0, .device = DeviceId::cpu(),
+            .total_bytes = cpu.total_memory_bytes, .admission_available_bytes = cpu.free_memory_bytes},
+        PhysicalMemoryResource{.world_rank = 0, .device = device,
+            .total_bytes = gpu.total_memory_bytes, .admission_available_bytes = gpu.free_memory_bytes,
+            .backing = gpu.memory_backing,
+            .pool_available_bytes = gpu.memory_backing == PhysicalMemoryBacking::RankHostPool ? gpu.free_memory_bytes : 0u}};
+    auto source = NativeContextPreparation::create(resources, 0, std::array{device});
+    struct SourceRetirement
+    {
+        NativeContextPreparation &source;
+        bool admitted = false;
+        /** @brief Retire the native source after stage, capture and original worker borrows. */
+        ~SourceRetirement()
+        {
+            if (admitted) EXPECT_EQ(source.retireReleasedContexts(), 1u);
+            else source.retireUnadmitted();
+        }
+    } retirement{*source};
+    const auto borrow = source->acquire(device);
+    source->freezeForPlanning();
+    PhysicalMemoryPlanBuilder plan(source->mandatoryBOM());
+    declare(plan, source->originalResource(device));
+    source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
+    retirement.admitted = true;
+    auto &worker = *borrow.worker();
+    worker.submitAsync([&] { run(borrow.memory(), &worker); }).get();
+#endif
 }
 }
 
 /** @test Native CPU arena publication is bounded to the accepted original prefix. */
 TEST(DeepSeekV4VerifierBankPublicationCPUContract, BorrowedArenaAndReceiptPreserveGuards)
 {
-    verifyPublication();
+    verifyPublication(DeviceId::cpu());
 }
+#ifdef HAVE_CUDA
+/** @test Retained CUDA arena publication owns its admitted workspace, not a second cache. */
+TEST(DeepSeekV4VerifierBankPublicationCUDAContract, RetainedArenaPreservesGuardsAndController)
+{
+    verifyPublication(DeviceId::cuda(0));
+}
+#endif
 } // namespace llaminar2::test

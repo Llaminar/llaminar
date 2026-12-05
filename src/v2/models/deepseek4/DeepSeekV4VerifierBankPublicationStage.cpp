@@ -9,9 +9,11 @@
  */
 #include "DeepSeekV4VerifierBankPublicationStage.h"
 
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "kernels/IKVCache.h"
 #include "memory/BufferArena.h"
+#include "transfer/TransferEngine.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +25,8 @@ namespace llaminar2::deepseek4
 {
 namespace
 {
+constexpr char kDescriptors[] = "dspark_target_native_bank_descriptors";
+constexpr char kSchedule[] = "dspark_target_live_bank_schedule";
 using Kind = DeepSeekV4PendingBank;
 using Layer = DeepSeekV4AuxiliaryState::Layer;
 using OriginalBank = DeepSeekV4AuxiliaryState::Bank;
@@ -45,6 +49,12 @@ constexpr std::array kOriginalSlots{
 };
 static_assert(kOriginalSlots.size() == static_cast<std::size_t>(Kind::Count));
 
+/** @brief Workspace-owned identity receipt; only external capture consumers hold allocation leases. */
+struct PublishedBankTable
+{
+    const void *address;
+};
+
 /** @brief Reject foreign original owners before binding their addresses. */
 void require(bool ok, const char *why)
 {
@@ -62,6 +72,9 @@ std::unique_ptr<DeepSeekV4VerifierBankPublicationStage> DeepSeekV4VerifierBankPu
             layers > 0 && begin >= 0 && layers - 1 <= std::numeric_limits<int>::max() - begin &&
             static_cast<std::size_t>(layers) == owner->archiveGeometry().layers.size(),
             "receipt does not name its initialized original model-bank cache");
+    if (owner->device().is_cuda())
+        require(receipt.originalFrontier && receipt.originalFrontier == cache.deviceSequenceCachedTokenCountPtr(),
+                "CUDA receipt must borrow the original cache's resident sequence frontier");
     require(DeepSeekV4SpeculativeBankLayout(owner->archiveGeometry(), workspace.geometry().maxRows) == workspace.bankLayout(),
             "pending geometry differs from the original committed cache layout");
     const auto authenticate = [&](const DeepSeekV4AuxiliaryState::ReadBank &bank) -> OriginalBank {
@@ -86,11 +99,17 @@ std::unique_ptr<DeepSeekV4VerifierBankPublicationStage> DeepSeekV4VerifierBankPu
 
 DeepSeekV4VerifierBankPublicationStage::DeepSeekV4VerifierBankPublicationStage(BufferArena &arena,
     const DeepSeekV4VerifierWorkspace &workspace, std::span<const Layer> original, DeepSeekV4VerifierBankReceipt receipt)
-    : IComputeStage(workspace.geometry().device), layout_(workspace.bankLayout()), receipt_(receipt)
+    : IComputeStage(workspace.geometry().device), layout_(workspace.bankLayout()),
+      geometry_{layout_.contextLimit(), layout_.rawWindow(), workspace.geometry().maxRows}, receipt_(receipt)
 {
     const auto pointers = std::array{receipt.originalFrontier, receipt.executedRows, receipt.acceptedRows};
-    require(device().is_cpu() && receipt.owner == device() && original.size() == layout_.layers() && !original.empty() &&
+    require(receipt.owner == device() && original.size() == layout_.layers() && !original.empty() &&
             !isGraphCaptureActive(), "missing original participant, layer order, or cold declaration boundary");
+#ifdef HAVE_CUDA
+    require(device().is_cpu() || device().is_cuda(), "publication backend is neither CPU nor CUDA");
+#else
+    require(device().is_cpu(), "CUDA bank publication was not compiled");
+#endif
     for (std::size_t i = 0; i < pointers.size(); ++i)
     {
         require(pointers[i] && reinterpret_cast<std::uintptr_t>(pointers[i]) % alignof(std::int32_t) == 0,
@@ -101,7 +120,7 @@ DeepSeekV4VerifierBankPublicationStage::DeepSeekV4VerifierBankPublicationStage(B
     const auto admit = [&](BufferId id, TensorBase *originalRoot, TensorType type) {
         auto root = arena.getSharedTensor(id);
         require(root && (!originalRoot || root.get() == originalRoot) && root->transferStorageOwner() == root.get() &&
-                !root->is_view() && root->native_type() == type && root->home_device() == device(),
+                !root->is_view() && root->native_type() == type && (!device().is_cpu() || root->home_device() == device()),
                 "tensor is not the original typed arena root");
         if (std::ranges::find(roots, root.get()) == roots.end()) roots.push_back(root.get());
         return root;
@@ -143,13 +162,13 @@ DeepSeekV4VerifierBankPublicationStage::DeepSeekV4VerifierBankPublicationStage(B
     }
     require(!banks_.empty() && banks_.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()), "native bank inventory is empty or too large");
     storage_.emplace(device(), roots);
-    prepareCPU();
+    if (device().is_cpu()) prepareCPU();
 }
 
 void DeepSeekV4VerifierBankPublicationStage::requireSeparateReceipt() const
 {
     const auto check = [&](const TensorBase &tensor) {
-        const auto address = reinterpret_cast<std::uintptr_t>(tensor.raw_data());
+        const auto address = reinterpret_cast<std::uintptr_t>(device().is_cpu() ? tensor.raw_data() : tensor.gpu_data_ptr());
         for (const auto *word : {receipt_.originalFrontier, receipt_.executedRows, receipt_.acceptedRows})
         {
             const auto value = reinterpret_cast<std::uintptr_t>(word);
@@ -178,26 +197,158 @@ void DeepSeekV4VerifierBankPublicationStage::prepareCPU()
     cpu_.emplace(layout_, pending, original);
 }
 
+WorkspaceRequirements DeepSeekV4VerifierBankPublicationStage::quoteCUDAWorkspace(const DeepSeekV4SpeculativeBankLayout &layout)
+{
+    std::size_t count = 0;
+    for (std::size_t layer = 0; layer < layout.layers(); ++layer)
+        for (std::size_t bank = 0; bank < kBankCount; ++bank)
+            if (layout.view(layer, static_cast<Kind>(bank)).capacityRows > 0) ++count;
+    require(count > 0 && count <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+            count <= std::numeric_limits<std::size_t>::max() /
+                std::max(sizeof(DeepSeekV4VerifierBankDescriptor), sizeof(DeepSeekV4VerifierBankScheduleEntry)),
+            "CUDA workspace quote exceeds native descriptor limits");
+    using R = WorkspaceExecutionRegime;
+    using L = WorkspaceContentLifetime;
+    WorkspaceRequirements requirements;
+    requirements.buffers.emplace_back(kDescriptors, count * sizeof(DeepSeekV4VerifierBankDescriptor),
+        256, true, R::CompactDecodeOnly, L::SerialGraphFamily);
+    requirements.buffers.emplace_back(kSchedule, count * sizeof(DeepSeekV4VerifierBankScheduleEntry),
+        256, true, R::CompactDecodeOnly, L::ParticipantExecution);
+    return requirements;
+}
+
+WorkspaceRequirements DeepSeekV4VerifierBankPublicationStage::getWorkspaceRequirements(int, int, int) const
+{
+    return device().is_cuda() ? quoteCUDAWorkspace(layout_) : WorkspaceRequirements{};
+}
+
+void DeepSeekV4VerifierBankPublicationStage::bindWorkspace(DeviceWorkspaceManager *workspace)
+{
+    require(!descriptor_ || workspace == workspace_, "cannot replace a sealed workspace owner");
+    require(!workspace || workspace->device() == device(), "workspace belongs to a foreign participant");
+    workspace_ = workspace;
+}
+
+void DeepSeekV4VerifierBankPublicationStage::unbindWorkspace()
+{
+    // A native graph may still retain the addresses. Retirement destroys this
+    // immutable stage and its leases instead of allowing an implicit rebind.
+    bindWorkspace(nullptr);
+}
+
+void DeepSeekV4VerifierBankPublicationStage::prepareCUDA(void *stream)
+{
+    require(stream && reinterpret_cast<std::uintptr_t>(stream) > 2 && !isGraphCaptureActive() &&
+            workspace_ && workspace_->device() == device() && workspace_->id() && workspace_->isAllocated(),
+            "CUDA table upload requires exact admitted native workspace and cold stream");
+    if (descriptor_) { requireCUDASeal(stream); return; }
+    storage_->seal();
+    requireSeparateReceipt();
+    std::vector<DeepSeekV4VerifierBankDescriptor> entries;
+    entries.reserve(banks_.size());
+    for (const auto &bank : banks_)
+    {
+        const auto b = static_cast<std::size_t>(bank.kind);
+        const auto *pending = static_cast<const std::byte *>(std::as_const(*pendingRoots_[b]).gpu_data_ptr());
+        auto *committed = static_cast<std::byte *>(bank.original->gpu_data_ptr());
+        entries.push_back({bank.kind, layout_.ratio(bank.layer), static_cast<int>(bank.pending.rowBytes / sizeof(std::uint32_t)),
+            bank.pending.capacityRows, layout_.committedRows(bank.layer, bank.kind),
+            reinterpret_cast<const std::uint32_t *>(pending + bank.pending.offsetBytes),
+            reinterpret_cast<std::uint32_t *>(committed + bank.originalOffset)});
+    }
+    validateDeepSeekV4VerifierBankDescriptors(geometry_, entries);
+    auto schedule = workspace_->retainBuffer(kSchedule, 0, scheduleBytes());
+    PersistentWorkspacePublicationKey key{.word0 = workspace_->id(), .word1 = 1,
+        .word2 = entries.size(), .word3 = sizeof(DeepSeekV4VerifierBankDescriptor)};
+    key.identity_words.reserve(3 + 7 * entries.size());
+    for (const int size : {geometry_.contextLimit, geometry_.rawWindow, geometry_.maxVerifierRows})
+        key.identity_words.push_back(static_cast<std::uint64_t>(size));
+    for (const auto &entry : entries)
+        for (const auto value : {static_cast<std::uint64_t>(entry.bank), static_cast<std::uint64_t>(entry.ratio),
+                 static_cast<std::uint64_t>(entry.wordsPerRecord), static_cast<std::uint64_t>(entry.pendingCapacityRows),
+                 static_cast<std::uint64_t>(entry.committedCapacityRows), static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(entry.pending)),
+                 static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(entry.committed))})
+            key.identity_words.push_back(value);
+    // One immutable table per admitted serial workspace. A distinct identity
+    // must not overwrite live descriptors retained by a sibling graph.
+    const auto table = workspace_->getOrCreatePersistentPublication(kDescriptors, key, 1, [&](std::size_t slot) -> std::shared_ptr<void> {
+        require(slot == 0, "immutable descriptor acquired a foreign workspace slot");
+        const auto *native = workspace_->getPersistentSlotBuffer(kDescriptors, 1, slot, descriptorBytes());
+        auto region = workspace_->retainBuffer(kDescriptors, 0, descriptorBytes());
+        require(native == region->data(), "immutable descriptor lost the original workspace interval");
+        TransferEngine::instance().initializeWorkspaceMetadata(*region, std::as_bytes(std::span{entries}), stream);
+        // The registry belongs to the allocation manager. If it retained this
+        // lease itself, the manager would diagnose a live external consumer
+        // even after every captured graph and stage had been destroyed.
+        return std::make_shared<PublishedBankTable>(PublishedBankTable{native});
+    });
+    require(static_cast<bool>(table), "different bank tables cannot reuse one live workspace");
+    auto descriptor = workspace_->retainBuffer(kDescriptors, 0, descriptorBytes());
+    require(descriptor->data() == std::static_pointer_cast<PublishedBankTable>(table.publication)->address,
+        "immutable descriptor lease does not name its registered interval");
+    descriptor_ = std::move(descriptor);
+    schedule_ = std::move(schedule);
+    workspaceId_ = workspace_->id();
+    stream_ = stream;
+    requireCUDASeal(stream);
+}
+
+void DeepSeekV4VerifierBankPublicationStage::requireCUDASeal(void *stream) const
+{
+    require(stream && stream == stream_ && workspace_ && workspace_->id() == workspaceId_ && descriptor_ && schedule_ &&
+            descriptor_->device() == device() && schedule_->device() == device() &&
+            descriptor_->sizeBytes() == descriptorBytes() && schedule_->sizeBytes() == scheduleBytes() &&
+            workspace_->getBuffer(kDescriptors) == descriptor_->data() && workspace_->getBuffer(kSchedule) == schedule_->data(),
+            "native workspace owner, generation or capture stream changed");
+    storage_->validate();
+}
+
+bool DeepSeekV4VerifierBankPublicationStage::prepareGraphLaunch(IDeviceContext *context, void *stream)
+{
+    if (!ensureContext(context, "DeepSeek-V4 verifier bank publication")) return false;
+    if (device().is_cuda()) prepareCUDA(stream);
+    else require(!stream && cpu_.has_value(), "CPU publication lost its original prepared storage");
+    return true;
+}
+
 bool DeepSeekV4VerifierBankPublicationStage::execute(IDeviceContext *context)
 {
     if (!ensureContext(context, "DeepSeek-V4 verifier bank publication")) return false;
-    storage_->validate();
-    (void)cpu_->publish(*receipt_.originalFrontier, *receipt_.executedRows, *receipt_.acceptedRows);
+    if (device().is_cpu())
+    {
+        storage_->validate();
+        (void)cpu_->publish(*receipt_.originalFrontier, *receipt_.executedRows, *receipt_.acceptedRows);
+        return true;
+    }
+#ifdef HAVE_CUDA
+    const auto execution = gpuExecution();
+    const auto stream = execution.nativeStream();
+    requireCUDASeal(stream);
+    for (const auto &root : pendingRoots_) if (root) execution.requirePreparedInput(root.get());
+    for (const auto &bank : banks_) execution.requirePreparedOutput(bank.original.get());
+    runCUDADeepSeekV4SpeculativeBankPublish({geometry_, static_cast<int>(banks_.size()),
+        static_cast<const DeepSeekV4VerifierBankDescriptor *>(descriptor_->data()),
+        static_cast<DeepSeekV4VerifierBankScheduleEntry *>(schedule_->data()),
+        receipt_.originalFrontier, receipt_.executedRows, receipt_.acceptedRows}, stream);
     return true;
+#else
+    throw std::logic_error("CUDA bank publication is not compiled");
+#endif
 }
 
 bool DeepSeekV4VerifierBankPublicationStage::supportsBackend(ComputeBackendType backend) const
 {
-    return backend == ComputeBackendType::CPU;
+    return device().is_cpu() ? backend == ComputeBackendType::CPU : backend == ComputeBackendType::GPU_CUDA;
 }
 
 std::uint64_t DeepSeekV4VerifierBankPublicationStage::graphCaptureVariantSignature() const
 {
     storage_->validateIfSealed();
+    if (descriptor_) requireCUDASeal(stream_);
     std::uint64_t signature = 0x4453504b434d0001ULL;
     const auto mix = [&](std::uint64_t value) { signature = (signature ^ value) * 1099511628211ULL; };
     mix(static_cast<std::uint64_t>(device().type)); mix(device().ordinal);
-    mix(layout_.contextLimit()); mix(layout_.rawWindow()); mix(layout_.maxVerifierRows());
+    mix(geometry_.contextLimit); mix(geometry_.rawWindow); mix(geometry_.maxVerifierRows);
     for (auto *word : {receipt_.originalFrontier, receipt_.executedRows, receipt_.acceptedRows})
         mix(reinterpret_cast<std::uintptr_t>(word));
     for (const auto &bank : banks_)

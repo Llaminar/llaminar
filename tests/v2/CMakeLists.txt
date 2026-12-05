@@ -10514,9 +10514,23 @@ add_executable(v2_test_deepseek4_verifier_bank_publication_stage
 target_link_libraries(v2_test_deepseek4_verifier_bank_publication_stage PRIVATE llaminar2_core GTest::gtest_main)
 add_v2_test(V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract
     COMMAND $<TARGET_FILE:v2_test_deepseek4_verifier_bank_publication_stage>
+        --gtest_filter=DeepSeekV4VerifierBankPublicationCPUContract.BorrowedArenaAndReceiptPreserveGuards
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Contract"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract)
+if(HAVE_CUDA)
+    add_executable(v2_test_cuda_deepseek4_verifier_bank_publication_stage
+        integration/models/deepseek4/Test__DeepSeekV4VerifierBankPublicationStage.cpp
+        e2e/parity/gtest_mpi_main.cpp)
+    target_link_libraries(v2_test_cuda_deepseek4_verifier_bank_publication_stage PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4VerifierBankPublicationStageContract
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_verifier_bank_publication_stage>
+            --gtest_filter=DeepSeekV4VerifierBankPublicationCUDAContract.RetainedArenaPreservesGuardsAndController
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;ByteExact;Contract;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierBankPublicationStageContract)
+endif()
 
 add_executable(v2_test_deepseek4_cpu_verifier_target_arithmetic
     integration/kernels/deepseek4/Test__DeepSeekV4CPUVerifierTargetArithmetic.cpp)
