@@ -219,6 +219,16 @@ __device__ __forceinline__ float gdnFold16Ascending(float part_acc)
  * PrefixFastDiv32 (zero clamped dummy HBM2 loads, 1024B/wave NT bursts -> 629 GB/s on MI50,
  * half_part==0 scale gating, 1-barrier Wave16 exact ascending 16-partition fold).
  */
+__device__ __forceinline__ void preAttnStoreFloatGlobal(float* dst, std::size_t idx, float val)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    reinterpret_cast<float __attribute__((address_space(1)))*>(
+        reinterpret_cast<std::uintptr_t>(dst))[idx] = val;
+#else
+    dst[idx] = val;
+#endif
+}
+
 template<bool InlineConv = false, bool CompactPath = false>
 __device__ __forceinline__ void completeProjectionFlatQ8(
     const ProbeProjection& projection, unsigned c_begin, unsigned c_end,
@@ -321,6 +331,23 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
             if (tid < 16u * sub_c) {
                 const unsigned lc = c_off + (tid >> 4);
                 const unsigned p = tid & 15u;
+                const unsigned column = cb + lc;
+                // Issue all 8 non-aliasing AS1 short_conv1d loads on p==0 BEFORE the LDS fold + shfl
+                // so cold HBM2 latency hides completely and LLVM never serializes loads behind state stores.
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, b_val = 0.0f;
+                if constexpr (InlineConv) if (do_conv && p == 0u) {
+                    const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                    const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                    c0 = native_global_weight_read<float>(conv_state + s_base + 0u);
+                    c1 = native_global_weight_read<float>(conv_state + s_base + 1u);
+                    c2 = native_global_weight_read<float>(conv_state + s_base + 2u);
+                    w0 = native_global_weight_read<float>(conv_weight + w_base + 0u);
+                    w1 = native_global_weight_read<float>(conv_weight + w_base + 1u);
+                    w2 = native_global_weight_read<float>(conv_weight + w_base + 2u);
+                    w3 = native_global_weight_read<float>(conv_weight + w_base + 3u);
+                    if (conv_bias) b_val = native_global_weight_read<float>(conv_bias + column);
+                }
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
@@ -343,23 +370,19 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
                 if (p == 0u) {
-                    const unsigned column = cb + lc;
-                    projection.output[column] = final_total;
+                    preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-                        const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
                         float sum = 0.0f;
-                        sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-                        const float c1 = conv_state[s_base + 1u];
-                        sum += c1 * conv_weight[w_base + 1u];
-                        conv_state[s_base + 0u] = c1;
-                        const float c2 = conv_state[s_base + 2u];
-                        sum += c2 * conv_weight[w_base + 2u];
-                        conv_state[s_base + 1u] = c2;
-                        sum += final_total * conv_weight[w_base + 3u];
-                        conv_state[s_base + 2u] = final_total;
-                        if (conv_bias) sum += conv_bias[column];
-                        gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+                        sum += c0 * w0;
+                        sum += c1 * w1;
+                        sum += c2 * w2;
+                        sum += final_total * w3;
+                        if (conv_bias) sum += b_val;
+                        preAttnStoreFloatGlobal(conv_state, s_base + 0u, c1);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 1u, c2);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 2u, final_total);
+                        preAttnStoreFloatGlobal(gdn_recurrence_in, column, sum / (1.0f + expf(-sum)));
                     }
                 }
             }
@@ -526,6 +549,23 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
             if (tid < 16u * sub_c) {
                 const unsigned lc = c_off + (tid >> 4);
                 const unsigned p = tid & 15u;
+                const unsigned column = cb + lc;
+                // Issue all 8 non-aliasing AS1 short_conv1d loads on p==0 BEFORE the LDS fold + shfl
+                // so cold HBM2 latency hides completely and LLVM never serializes loads behind state stores.
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, b_val = 0.0f;
+                if constexpr (InlineConv) if (do_conv && p == 0u) {
+                    const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                    const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                    c0 = native_global_weight_read<float>(conv_state + s_base + 0u);
+                    c1 = native_global_weight_read<float>(conv_state + s_base + 1u);
+                    c2 = native_global_weight_read<float>(conv_state + s_base + 2u);
+                    w0 = native_global_weight_read<float>(conv_weight + w_base + 0u);
+                    w1 = native_global_weight_read<float>(conv_weight + w_base + 1u);
+                    w2 = native_global_weight_read<float>(conv_weight + w_base + 2u);
+                    w3 = native_global_weight_read<float>(conv_weight + w_base + 3u);
+                    if (conv_bias) b_val = native_global_weight_read<float>(conv_bias + column);
+                }
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
@@ -548,23 +588,19 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
                 if (p == 0u) {
-                    const unsigned column = cb + lc;
-                    projection.output[column] = final_total;
+                    preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-                        const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
                         float sum = 0.0f;
-                        sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-                        const float c1 = conv_state[s_base + 1u];
-                        sum += c1 * conv_weight[w_base + 1u];
-                        conv_state[s_base + 0u] = c1;
-                        const float c2 = conv_state[s_base + 2u];
-                        sum += c2 * conv_weight[w_base + 2u];
-                        conv_state[s_base + 1u] = c2;
-                        sum += final_total * conv_weight[w_base + 3u];
-                        conv_state[s_base + 2u] = final_total;
-                        if (conv_bias) sum += conv_bias[column];
-                        gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+                        sum += c0 * w0;
+                        sum += c1 * w1;
+                        sum += c2 * w2;
+                        sum += final_total * w3;
+                        if (conv_bias) sum += b_val;
+                        preAttnStoreFloatGlobal(conv_state, s_base + 0u, c1);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 1u, c2);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 2u, final_total);
+                        preAttnStoreFloatGlobal(gdn_recurrence_in, column, sum / (1.0f + expf(-sum)));
                     }
                 }
             }
@@ -686,6 +722,23 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
             if (tid < 16u * sub_c) {
                 const unsigned lc = c_off + (tid >> 4);
                 const unsigned p = tid & 15u;
+                const unsigned column = cb + lc;
+                // Issue all 8 non-aliasing AS1 short_conv1d loads on p==0 BEFORE the LDS fold + shfl
+                // so cold HBM2 latency hides completely and LLVM never serializes loads behind state stores.
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+                float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f, b_val = 0.0f;
+                if constexpr (InlineConv) if (do_conv && p == 0u) {
+                    const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
+                    const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
+                    c0 = native_global_weight_read<float>(conv_state + s_base + 0u);
+                    c1 = native_global_weight_read<float>(conv_state + s_base + 1u);
+                    c2 = native_global_weight_read<float>(conv_state + s_base + 2u);
+                    w0 = native_global_weight_read<float>(conv_weight + w_base + 0u);
+                    w1 = native_global_weight_read<float>(conv_weight + w_base + 1u);
+                    w2 = native_global_weight_read<float>(conv_weight + w_base + 2u);
+                    w3 = native_global_weight_read<float>(conv_weight + w_base + 3u);
+                    if (conv_bias) b_val = native_global_weight_read<float>(conv_bias + column);
+                }
                 const unsigned bf = p * step;
                 const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
                 float part_acc = 0.0f;
@@ -708,23 +761,19 @@ __device__ __forceinline__ void completeProjectionFlatQ5K(
                     part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                 const float final_total = gdnFold16Ascending(part_acc);
                 if (p == 0u) {
-                    const unsigned column = cb + lc;
-                    projection.output[column] = final_total;
+                    preAttnStoreFloatGlobal(projection.output, column, final_total);
                     if constexpr (InlineConv) if (do_conv) {
                         const std::size_t s_base = static_cast<std::size_t>(column) * 3u;
-                        const std::size_t w_base = static_cast<std::size_t>(column) * 4u;
                         float sum = 0.0f;
-                        sum += conv_state[s_base + 0u] * conv_weight[w_base + 0u];
-                        const float c1 = conv_state[s_base + 1u];
-                        sum += c1 * conv_weight[w_base + 1u];
-                        conv_state[s_base + 0u] = c1;
-                        const float c2 = conv_state[s_base + 2u];
-                        sum += c2 * conv_weight[w_base + 2u];
-                        conv_state[s_base + 1u] = c2;
-                        sum += final_total * conv_weight[w_base + 3u];
-                        conv_state[s_base + 2u] = final_total;
-                        if (conv_bias) sum += conv_bias[column];
-                        gdn_recurrence_in[column] = sum / (1.0f + expf(-sum));
+                        sum += c0 * w0;
+                        sum += c1 * w1;
+                        sum += c2 * w2;
+                        sum += final_total * w3;
+                        if (conv_bias) sum += b_val;
+                        preAttnStoreFloatGlobal(conv_state, s_base + 0u, c1);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 1u, c2);
+                        preAttnStoreFloatGlobal(conv_state, s_base + 2u, final_total);
+                        preAttnStoreFloatGlobal(gdn_recurrence_in, column, sum / (1.0f + expf(-sum)));
                     }
                 }
             }
