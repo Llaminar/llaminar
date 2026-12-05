@@ -1085,9 +1085,21 @@ static_assert(kAttentionHeadTile * kAttentionKeyTile == static_cast<int>(kThread
               "the softmax step assigns one (head, key) score to every thread");
 static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 reduction steps");
 
+#if defined(DSV4_HIP)
+/** @brief Accumulate two exact BF16 products in ascending K order. */
+__device__ __forceinline__ float accumulateBF16Pair(float accum, std::uint32_t a, std::uint32_t b)
+{
+    accum = __fmaf_rn(qat::decodeBF16(static_cast<std::uint16_t>(a)),
+                      qat::decodeBF16(static_cast<std::uint16_t>(b)), accum);
+    return __fmaf_rn(qat::decodeBF16(static_cast<std::uint16_t>(a >> 16)),
+                     qat::decodeBF16(static_cast<std::uint16_t>(b >> 16)), accum);
+}
+#endif
+
 /**
- * @brief Tensor-core D += A * B for one m16n8k16 BF16 tile with FP32 accumulation.
- * @details CUDA-only (sm_80+) PTX; a HIP port needs the MFMA equivalent.
+ * @brief D += A * B for one m16n8k16 BF16 tile with FP32 accumulation.
+ * @details CUDA consumes the packed fragments with its native MMA. The HIP
+ * arithmetic keeps fragment ownership within the local 32-lane subgroup.
  * Fragment ownership (g = lane / 4, t = lane % 4): A rows g and g + 8,
  * columns 2t, 2t + 1 (+ 8); B column g, rows 2t, 2t + 1 (+ 8); C rows g and
  * g + 8, columns 2t and 2t + 1.
@@ -1095,42 +1107,28 @@ static_assert(kAttentionSliceDims % 16 == 0, "a warp slice is whole m16n8k16 red
 __device__ inline void mmaBF16(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1)
 {
 #if defined(DSV4_HIP)
-    /*
-     * HIP scalar fragment (gfx906 has no matrix instructions; gfx1100 WMMA is
-     * API-incompatible with the CUDA PTX). Products of the exact BF16 terms
-     * are exact in FP32; the K = 16 accumulation below is a fixed ascending
-     * FP32 order, matching the contract of the sparse-attention oracle
-     * (products exact, sums FP32 accumulations; the suite compares within the
-     * CPU tolerance). Fragment ownership is the CUDA m16n8k16 layout.
-     */
-    __shared__ std::uint16_t afrag[16][16];
-    __shared__ std::uint16_t bfrag[16][8];
-    const int g = static_cast<int>(threadIdx.x) % 32 / 4;
-    const int t = static_cast<int>(threadIdx.x) % 32 % 4;
-    for (int i = 0; i < 4; ++i)
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int aRowOwner = lane & ~3;
+    const int bColumnOwner = (lane & 3) * 8;
+    const auto mask = __activemask();
+    // Lanes in a slice may run while a neighboring slice is inactive. Never
+    // share CTA scratch or execute a CTA barrier here. The destination lane
+    // owns columns 2*t and 2*t+1, not its own input-column fragment g.
+#pragma unroll 1
+    for (int k = 0; k < 8; ++k)
     {
-        const int row = g + 8 * (i & 1);
-        const int base = 2 * t + 8 * (i >> 1);
-        const std::uint32_t packed = a[i];
-        afrag[row][base] = static_cast<std::uint16_t>(packed & 0xFFFFu);
-        afrag[row][base + 1] = static_cast<std::uint16_t>(packed >> 16);
+        const int word = k & 3;
+        const auto al = __shfl_sync(mask, k < 4 ? a[0] : a[2], aRowOwner + word, 32);
+        const auto ah = __shfl_sync(mask, k < 4 ? a[1] : a[3], aRowOwner + word, 32);
+        const auto bx = __shfl_sync(mask, k < 4 ? b0 : b1, bColumnOwner + word, 32);
+        const auto by = __shfl_sync(mask, k < 4 ? b0 : b1, bColumnOwner + 4 + word, 32);
+        // Preserve D += A*B: other K blocks and split BF16 terms may
+        // already have contributed to every accumulator.
+        c[0] = accumulateBF16Pair(c[0], al, bx);
+        c[1] = accumulateBF16Pair(c[1], al, by);
+        c[2] = accumulateBF16Pair(c[2], ah, bx);
+        c[3] = accumulateBF16Pair(c[3], ah, by);
     }
-    const int col = g;
-    for (int k = 0; k < 2; ++k)
-    {
-        bfrag[2 * t + k][col] = static_cast<std::uint16_t>(b0 >> (16 * k));
-        bfrag[2 * t + 8 + k][col] = static_cast<std::uint16_t>(b1 >> (16 * k));
-    }
-    __syncthreads();
-    for (int i = 0; i < 4; ++i)
-    {
-        const int row = g + 8 * (i & 1);
-        float sum = 0.0f;
-        for (int k = 0; k < 16; ++k)
-            sum = __fadd_rn(sum, __fmul_rn(qat::decodeBF16(afrag[row][k]), qat::decodeBF16(bfrag[k][col])));
-        c[i] = sum;
-    }
-    __syncthreads();
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
         "{%0, %1, %2, %3};"

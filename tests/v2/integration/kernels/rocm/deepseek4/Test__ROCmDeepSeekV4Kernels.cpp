@@ -514,52 +514,76 @@ TEST_F(ROCmDeepSeekV4Kernels, GroupedProjectionTilesKeepSingleRowArithmetic)
     }
 }
 
-TEST_F(ROCmDeepSeekV4Kernels, SparseAttentionMonolithicAndChunkedMatchCPU)
+/** @test Replay valid packed KV and shortlist inputs through both native sparse attention command sequences. */
+TEST_F(ROCmDeepSeekV4Kernels, SparseAttentionMonolithicAndChunkedReplay)
 {
-    const int heads = 16, hd = 64, rows = 2, window = 8, ratio = 4, topK = 8;
-    const PackedKVEntryFormat format{hd, 8};
-    RopePolicy rope = RopePolicy::make(8, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
-    const int chunkRows = rows * hd;
-    auto query = randomVector(chunkRows, 61, 1.0f);
-    auto chunkKV = randomVector(chunkRows, 62, 1.0f);
-    std::vector<std::int32_t> pos{2, 7};
-    std::vector<float> cpuOut(rows * heads * hd);
-    std::vector<std::int32_t> selected(rows * topK, 0);
-    const std::size_t entryBytes = format.entryBytes();
-    std::vector<std::uint8_t> ring(static_cast<std::size_t>(window) * entryBytes, 0);
-    std::vector<std::uint8_t> pool(static_cast<std::size_t>(ratio * 2) * entryBytes, 0);
-    for (int b = 0; b < ratio * 2; ++b)
+    constexpr int heads = 17, hd = 128, rows = 2, window = 64, ratio = 4, topK = 8;
+    constexpr PackedKVEntryFormat format{hd, 64};
+    static_assert(format.valid());
+    const auto rope = RopePolicy::make(format.ropeDim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const auto query = randomVector(rows * heads * hd, 61, 1.0f);
+    auto chunkKV = randomVector(rows * hd, 62, 1.0f);
+    // New keys arrive from the same producer QAT as in the graph. The
+    // attention launch deliberately traps arbitrary non-BF16-exact FP32 keys.
+    for (int r = 0; r < rows; ++r)
+        qat::apply(ActivationQuant::FP8NopeBF16Rope, chunkKV.data() + r * hd, hd, format.ropeDim);
+    const std::vector<std::int32_t> pos{159, 160};
+    const std::vector<std::int32_t> selected{0, 3, 7, 13, 19, 29, 39, -1, 2, 4, 9, 16, 20, 31, 38, -1};
+    const std::vector<float> sinks(heads, -2.0f);
+    constexpr auto entryBytes = static_cast<std::size_t>(format.entryBytes());
+    constexpr int poolRows = 40;
+    std::vector<std::uint8_t> ring(window * entryBytes), pool(poolRows * entryBytes);
+    for (int b = 0; b < window; ++b)
     {
-        auto kv = randomVector(hd, 63 + b);
-        qat::packKVEntry(format, kv.data(), &pool[static_cast<std::size_t>(b) * entryBytes]);
+        auto kv = randomVector(hd, 1000 + b);
+        qat::packKVEntry(format, kv.data(), &ring[b * entryBytes]);
     }
-    std::vector<float> sinks(heads, -2.0f);
+    for (int b = 0; b < poolRows; ++b)
     {
-        SparseAttentionArgs a{{rows, nullptr}, heads, format, window, ratio, topK, CompressedAccess::Selected,
-                              0.2f, rope, pos.data(), query.data(), chunkKV.data(), ring.data(), pool.data(),
-                              selected.data(), sinks.data(), cpuOut.data(), nullptr, 1};
-        cpu_->sparseAttention(a, nullptr);
+        auto kv = randomVector(hd, 2000 + b);
+        qat::packKVEntry(format, kv.data(), &pool[b * entryBytes]);
     }
-    // Monolithic vs chunked on the device: both compare against the CPU oracle.
-    DeviceBuffer<float> dQ(query.size()), dKV(chunkKV.size()), dS(sinks.size());
+
+    constexpr int headTile = kDeepSeekV4SparseAttentionHeadTile;
+    constexpr int groups = (heads + headTile - 1) / headTile;
+    constexpr int chunks = kDeepSeekV4SparseAttentionChunks;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> ref(query.size());
+    DeviceBuffer<float> dQ(query.size()), dKV(chunkKV.size()), dS(sinks.size()), dOut(query.size());
     DeviceBuffer<std::uint8_t> dR(ring.size()), dP(pool.size());
-    DeviceBuffer<float> dOut(rows * heads * hd), dOut2(rows * heads * hd);
-    DeviceBuffer<std::int32_t> dPos(rows), dSel(selected.size());
-    const int groups = (heads + 15) / 16;
-    DeviceBuffer<float> dPartial(static_cast<std::size_t>(rows) * groups * 4 * kDeepSeekV4SparseAttentionHeadTile *
-                                 (2 + hd));
-    for (int split : {1, 2})
+    DeviceBuffer<std::int32_t> dPos(pos.size()), dSel(selected.size());
+    DeviceBuffer<float> dPartial(static_cast<std::size_t>(rows) * groups * chunks * headTile * (2 + hd));
+    const SparseAttentionArgs baseline{{rows, nullptr}, heads, format, window, ratio, topK,
+        CompressedAccess::Selected, scale, rope, upload(dPos, pos), upload(dQ, query), upload(dKV, chunkKV),
+        upload(dR, ring), upload(dP, pool), upload(dSel, selected), upload(dS, sinks), dOut.data, nullptr, 1};
+    HIP_OK(hipStreamSynchronize(stream_));
+    for (const auto access : {CompressedAccess::Selected, CompressedAccess::All})
     {
-        SparseAttentionArgs a{{rows, nullptr}, heads, format, window, ratio, topK, CompressedAccess::Selected,
-                              0.2f, rope, upload(dPos, pos), upload(dQ, query), upload(dKV, chunkKV), upload(dR, ring),
-                              upload(dP, pool), upload(dSel, selected), upload(dS, sinks), split == 1 ? dOut.data : dOut2.data,
-                              split == 1 ? nullptr : dPartial.data, split};
-        gpu_->sparseAttention(a, stream_);
-        HIP_OK(hipStreamSynchronize(stream_));
-        const auto &got = download(split == 1 ? dOut : dOut2);
-        const auto &ref = cpuOut;
-        for (std::size_t i = 0; i < got.size(); ++i)
-            ASSERT_NEAR(got[i], ref[i], 5e-3f * std::max(1.0f, std::fabs(ref[i]))) << "split " << split << " at " << i;
+        cpu_->sparseAttention({{rows, nullptr}, heads, format, window, ratio, topK, access, scale, rope,
+            pos.data(), query.data(), chunkKV.data(), ring.data(), pool.data(), selected.data(), sinks.data(),
+            ref.data(), nullptr, 1}, nullptr);
+        for (const int split : {1, chunks})
+        {
+            auto args = baseline;
+            args.access = access;
+            args.keyChunks = split;
+            args.partial = split == 1 ? nullptr : dPartial.data;
+            CapturedGraph captured;
+            HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+            gpu_->sparseAttention(args, stream_);
+            HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
+            HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
+            for (const float initial : {-7.0f, -11.0f})
+            {
+                const std::vector<float> embeddings(query.size(), initial);
+                upload(dOut, embeddings);
+                HIP_OK(hipGraphLaunch(captured.exec, stream_));
+                const auto got = download(dOut);
+                for (std::size_t i = 0; i < got.size(); ++i)
+                    ASSERT_NEAR(got[i], ref[i], 5e-3f * std::max(1.0f, std::fabs(ref[i])))
+                        << "access " << static_cast<int>(access) << " splits " << split << " element " << i;
+            }
+        }
     }
 }
 
