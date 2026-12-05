@@ -32699,7 +32699,14 @@ add_v2_test(V2_Integration_MoEPipelineStageRouting
     LABELS "V2;Integration;CPU;MoE;Router;Pipeline;Regression;ProductionTestPreflight"
     MPI_PROCS 1 NO_MODELS
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEPipelineStageRouting)
+add_v2_test(V2_Integration_DeepSeekV4CPUScoredVerifierRouterByteContract
+    COMMAND $<TARGET_FILE:v2_test_moe_routing_stage>
+        --gtest_filter=MoERoutingStageTest.CPUScoredVerifierRowsMatchOrdinaryDecodeBytes
+    LABELS "V2;Integration;CPU;DeviceFree;DeepSeekV4;MoE;MTP;ByteExact;Regression"
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEPipelineStageRouting
+    V2_Integration_DeepSeekV4CPUScoredVerifierRouterByteContract)
 if(HAVE_CUDA)
     add_v2_test(V2_Integration_MoERoutingStage_CUDA
         COMMAND $<TARGET_FILE:v2_test_moe_routing_stage>

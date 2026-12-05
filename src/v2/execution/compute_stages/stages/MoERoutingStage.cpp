@@ -963,9 +963,14 @@ namespace llaminar2
                 LOG_ERROR("[MoERoutingStage] scoring policy lacks its bias or hash-routing operands");
                 return false;
             }
-            if (params_.force_decode_equivalent_verifier_prefill)
+            // The CPU verifier's one grouped tensor invocation already uses
+            // the ordinary CPU router's score, selection and normalization.
+            // A GPU/counted/deferred owner needs its own native scored path.
+            if (params_.force_decode_equivalent_verifier_prefill &&
+                (!params_.device_id.is_cpu() || params_.active_row_count_device ||
+                 params_.grouped_verifier_histogram_role == MoEGroupedVerifierHistogramRole::DeferredAcceptedRows))
             {
-                LOG_ERROR("[MoERoutingStage] grouped verifier routing does not implement the scoring policy");
+                LOG_ERROR("[MoERoutingStage] scored grouped verifier routing requires fixed native CPU rows without a deferred route ledger");
                 return false;
             }
             ensureMoEKernel()->setRouterScoringPolicy(policy);
