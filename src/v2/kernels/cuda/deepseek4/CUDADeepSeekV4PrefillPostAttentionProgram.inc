@@ -205,7 +205,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillProjectionBlocks(a, resident)) __trap();
-        __shared__ PrefillOutputScratch scratch;
+        union Scratch { PrefillOutputScratch projection; cuda_detail::RawRingPackScratch raw; };
+        __shared__ Scratch scratch;
         const auto grid = cooperative_groups::this_grid();
         if (a.raw.ring)
         {
@@ -215,11 +216,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
             for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
             {
                 const auto p = cuda_detail::contiguousStart(a.raw.positions, static_cast<int>(r));
-                cuda_detail::packRawRingRow(a.raw, static_cast<int>(r), p + static_cast<int>(r));
+                cuda_detail::packRawRingRow(a.raw, static_cast<int>(r), p + static_cast<int>(r), scratch.raw);
                 __syncthreads();
             }
         }
-        publishPrefillAttentionProjection<Domain>(a.projection, rows, scratch, grid);
+        publishPrefillAttentionProjection<Domain>(a.projection, rows, scratch.projection, grid);
     }
 #endif
 } // namespace llaminar2::deepseek4::cuda::post_attention

@@ -34,6 +34,8 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         banks[i] = std::make_unique<DeviceBuffer<float>>(capacity * widths[i] + 2u);
     const auto ptr = [&](Region region) { return banks[region]->data + 1; };
     DeviceBuffer<float> trunk(capacity * hc * hidden), scale(3), base(mixWidth), gain(hidden), queryGain(rank), rawGain(dim);
+    DeviceBuffer<float> reducedFFN(capacity * hidden);
+    upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
     DeviceBuffer<std::int32_t> positions(capacity);
     DeviceBuffer<float> matrix(heads * dim * hc * hidden), partials(capacity * 2u * dim * hidden / 32u);
     DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
@@ -161,6 +163,13 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 positiveRope, a.pooled.data + 16}, kv, score};
         };
         backend::PrefillIngressBinding binding{live, inv};
+        if (ratio == 4)
+        {
+            binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+            auto foreignPrior = binding;
+            foreignPrior.priorFFN->extent.liveRows = count.data;
+            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
+        }
         if (compressed) binding.compressedAttention = bindArchive(*compressed, *inv.compressor);
         if (indexer) binding.compressedIndexer = bindArchive(*indexer, inv.indexer->compressor);
         auto foreign = binding;
@@ -201,6 +210,15 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
             constexpr std::int32_t guard = 2039832847;
             const auto reset = [&] {
                 for (auto &bank : banks) upload(*bank, std::vector<float>(bank->count, sentinel));
+                if (binding.priorFFN)
+                {
+                    for (auto region : {Post, Comb})
+                    {
+                        auto data = std::vector<float>(banks[region]->count, sentinel);
+                        std::fill_n(data.data() + 1, rows * widths[region], 0.25f);
+                        upload(*banks[region], data);
+                    }
+                }
                 for (auto *archive : {compressed ? &*compressed : nullptr, indexer ? &*indexer : nullptr})
                     if (archive)
                     {
@@ -239,6 +257,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                 oracle.queryBottleneck.extent = fixed;
                 oracle.queryFinish.extent = fixed;
                 oracle.rawFinish.extent = fixed;
+                if (binding.priorFFN)
+                {
+                    auto hc = *binding.priorFFN;
+                    hc.extent = fixed;
+                    gpu_->hcWrite(hc, stream_);
+                }
                 ASSERT_NO_FATAL_FAILURE(project(oracle.mixes, trunk.data, hc * hidden, rows));
                 gpu_->hcRead(oracle.read, stream_);
                 ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
@@ -275,9 +299,12 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
             const auto archiveOracle = snapshot();
             std::array<std::vector<float>, RegionCount> original;
             for (unsigned i = 0u; i < RegionCount; ++i) original[i] = download(*banks[i]);
+            const auto trunkOracle = download(trunk);
             reset();
+            upload(trunk, record);
             upload(count, std::vector<std::int32_t>{guard, rows, guard});
             ASSERT_TRUE(candidate.launch());
+            EXPECT_EQ(download(trunk), trunkOracle);
             EXPECT_EQ(download(count), (std::vector<std::int32_t>{guard, rows, guard}));
             EXPECT_EQ(download(positions), replayPosition);
             EXPECT_EQ(snapshot(), archiveOracle) << "compact banks including old carry, interval bytes and guards";

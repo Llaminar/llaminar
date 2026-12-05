@@ -311,7 +311,27 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         foreignCount.lowRank.extent.liveRows = live.data;
         EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, foreignCount, generation, reserve),
             std::invalid_argument);
-        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve);
+        constexpr int window = 11;
+        const PackedKVEntryFormat rawFormat{128, 64};
+        DeviceBuffer<float> rawKV(capacity * rawFormat.headDim);
+        DeviceBuffer<std::int32_t> rawPositions(capacity);
+        DeviceBuffer<std::uint8_t> rawRing(window * rawFormat.entryBytes() + 16);
+        auto rawInputs = randomVector(rawKV.count, 772, 0.125f);
+        std::vector<std::int32_t> rawPositionValues(capacity);
+        for (int r = 0; r < capacity; ++r)
+        {
+            rawPositionValues[r] = 349 + r;
+            qat::apply(ActivationQuant::FP8NopeBF16Rope, rawInputs.data() + r * rawFormat.headDim, rawFormat.headDim, rawFormat.ropeDim);
+        }
+        upload(rawKV, rawInputs);
+        upload(rawPositions, rawPositionValues);
+        const std::vector<std::uint8_t> rawPoison(rawRing.count, 0xc3u);
+        const RawStoreArgs raw{extent, rawFormat, window, rawPositions.data, rawKV.data, rawRing.data + 8};
+        auto foreignRaw = raw;
+        foreignRaw.extent.liveRows = live.data;
+        EXPECT_THROW((void)backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve, foreignRaw),
+            std::invalid_argument);
+        const auto partial = backend::PrefillAttentionPartialProgram::prepare(device, rows, partialBinding, generation, reserve, raw);
         llaminar2::CUDAGraphCapture projectionGraph(stream_, ordinal);
         ASSERT_TRUE(projectionGraph.beginCapture());
         partial.record(stream_, generation);
@@ -545,7 +565,17 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             // back to large. The partial producer has no FFN or residual edge.
             reset();
             const auto trunkBefore = download(residual);
+            upload(rawRing, rawPoison);
+            if (active)
+            {
+                auto oracle = raw;
+                oracle.extent = {active, nullptr};
+                gpu_->rawStore(oracle, stream_);
+            }
+            const auto rawReference = download(rawRing);
+            upload(rawRing, rawPoison);
             ASSERT_TRUE(projectionGraph.launch());
+            EXPECT_EQ(download(rawRing), rawReference) << "original post-attention raw ring bytes and guards";
             ASSERT_NO_FATAL_FAILURE(compareBytes(download(low), reference[0], "partial low-rank stripe and tail"));
             ASSERT_NO_FATAL_FAILURE(compareBytes(download(wo), reference[1], "FP32 wo_b partial and tail"));
             ASSERT_NO_FATAL_FAILURE(compareBytes(download(residual), trunkBefore, "pre-collective residual"));

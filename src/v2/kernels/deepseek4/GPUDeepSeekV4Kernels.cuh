@@ -582,16 +582,27 @@ __global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(Comp
 }
 #endif
 
+/** @brief Exact CTA scratch, overlaid with projection scratch by the fused caller. */
+struct RawRingPackScratch
+{
+    float vec[kMaxHeadDim];
+    int exponents[kMaxHeadDim / kFP4BlockSize];
+};
+
 /** @brief Pack one surviving row into its exact original raw-ring slot. */
+__device__ __forceinline__ void packRawRingRow(const RawStoreArgs &a, int r, int pos, RawRingPackScratch &scratch)
+{
+    const float *src = a.kv + static_cast<std::size_t>(r) * a.format.headDim;
+    for (int c = threadIdx.x; c < a.format.headDim; c += kThreads) scratch.vec[c] = src[c];
+    __syncthreads();
+    packKVShared(a.format, scratch.vec, scratch.exponents,
+                 a.ring + static_cast<std::size_t>(pos % a.window) * a.format.entryBytes());
+}
+
 __device__ __forceinline__ void packRawRingRow(const RawStoreArgs &a, int r, int pos)
 {
-    __shared__ float vec[kMaxHeadDim];
-    __shared__ int exponents[kMaxHeadDim / kFP4BlockSize];
-    const float *src = a.kv + static_cast<std::size_t>(r) * a.format.headDim;
-    for (int c = threadIdx.x; c < a.format.headDim; c += kThreads) vec[c] = src[c];
-    __syncthreads();
-    packKVShared(a.format, vec, exponents,
-                 a.ring + static_cast<std::size_t>(pos % a.window) * a.format.entryBytes());
+    __shared__ RawRingPackScratch scratch;
+    packRawRingRow(a, r, pos, scratch);
 }
 
 /** @brief Standalone adapter for declared raw publications outside a native live program. */
