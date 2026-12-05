@@ -611,11 +611,13 @@ namespace
             const unsigned q_step = kHalfNT / cols;
             const unsigned r_step = kHalfNT - q_step * cols;
 
+            const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
             const auto load_at = [&](unsigned blk, unsigned lc, int4 &wv, unsigned short &sv)
             {
-                const std::size_t e = static_cast<std::size_t>(blk) * n_cols + (cb + lc);
-                wv = qsaNtWeightRead<int4>(payload + e * 32u + half_part * 16u);
-                sv = (half_part == 0u) ? qsaNtWeightRead<unsigned short>(scales + e) : 0u;
+                const std::uint32_t e = blk * n_cols + (cb + lc);
+                wv = full_hc_native::slcBufLoadInt4(pay_view, (e << 5) | (half_part << 4));
+                sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(sc_view, e << 1) : 0u;
             };
             const auto consume_task = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv)
             {
@@ -942,6 +944,8 @@ namespace
                 }
             };
             const auto pay_view = full_hc_native::makeSlcBufferView(pay_base);
+            const auto p_view = full_hc_native::makeSlcBufferView(p_base);
+            const auto s_view = full_hc_native::makeSlcBufferView(s_base);
             const auto load_q6k_fast = [&](unsigned blk, unsigned lc, int4 &ql, uint2 &qh01,
                                            std::uint16_t &p, std::uint16_t &s)
             {
@@ -951,9 +955,9 @@ namespace
                 ql = full_hc_native::slcBufLoadInt4(pay_view, pay_off);
                 const std::uint64_t qh64 = full_hc_native::slcBufLoadU64(pay_view, pay_off + 16u);
                 qh01 = make_uint2(static_cast<unsigned>(qh64), static_cast<unsigned>(qh64 >> 32));
-                const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * n_cols + col;
-                p = qsaNtWeightRead<std::uint16_t>(p_base + p_idx);
-                s = qsaNtWeightRead<std::uint16_t>(s_base + elem);
+                const std::uint32_t p_idx = ((blk + p_phase) >> p_shift) * n_cols + col;
+                p = full_hc_native::slcBufLoadU16(p_view, p_idx << 1);
+                s = full_hc_native::slcBufLoadU16(s_view, elem << 1);
             };
             if (tid < total_tasks)
             {
@@ -2107,15 +2111,17 @@ namespace
                 const std::uint8_t *w_pay = inv.wo.weights.payload;
                 const unsigned short *w_sc = static_cast<const unsigned short *>(inv.wo.weights.scales);
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
+                const auto w_pay_view = full_hc_native::makeSlcBufferView(w_pay);
+                const auto w_sc_view = full_hc_native::makeSlcBufferView(w_sc);
                 const auto ld_wo = [&](unsigned t, int4 &wv, unsigned short &sv)
                 {
                     if (t < wo_tasks)
                     {
                         unsigned blk, lc;
                         col_div.divmod(t, blk, lc);
-                        const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
-                        wv = qsaNtWeightRead<int4>(w_pay + e * 32u + half_part * 16u);
-                        sv = (half_part == 0u) ? qsaNtWeightRead<unsigned short>(w_sc + e) : 0u;
+                        const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
+                        wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                        sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(w_sc_view, e << 1) : 0u;
                     }
                 };
                 ld_wo(pair_id, wo_w0, wo_s0);
@@ -2139,6 +2145,8 @@ namespace
                 const unsigned p_phase = q6_byte_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u;
                 const auto col_div = full_hc_native::PrefixFastDiv32::make(wo_cols);
                 const auto w_pay_view = full_hc_native::makeSlcBufferView(w_pay);
+                const auto p_view = full_hc_native::makeSlcBufferView(p_base);
+                const auto s_view = full_hc_native::makeSlcBufferView(s_base);
                 const auto ld_q6_fast = [&](unsigned t, int4 &ql, uint2 &qh, std::uint16_t &p, std::uint16_t &s)
                 {
                     if (t < wo_tasks)
@@ -2151,9 +2159,9 @@ namespace
                         ql = full_hc_native::slcBufLoadInt4(w_pay_view, pay_off);
                         const std::uint64_t qh64 = full_hc_native::slcBufLoadU64(w_pay_view, pay_off + 16u);
                         qh = make_uint2(static_cast<unsigned>(qh64), static_cast<unsigned>(qh64 >> 32));
-                        const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * wo_n + col;
-                        p = qsaNtWeightRead<std::uint16_t>(p_base + p_idx);
-                        s = qsaNtWeightRead<std::uint16_t>(s_base + e);
+                        const std::uint32_t p_idx = ((blk + p_phase) >> p_shift) * wo_n + col;
+                        p = full_hc_native::slcBufLoadU16(p_view, p_idx << 1);
+                        s = full_hc_native::slcBufLoadU16(s_view, e << 1);
                     }
                 };
                 if (__builtin_expect(q6_fast_meta, 1))
@@ -2380,13 +2388,15 @@ namespace
                 };
                 const std::uint8_t *w_pay = inv.wo.weights.payload;
                 const unsigned short *w_sc = static_cast<const unsigned short *>(inv.wo.weights.scales);
+                const auto w_pay_view = full_hc_native::makeSlcBufferView(w_pay);
+                const auto w_sc_view = full_hc_native::makeSlcBufferView(w_sc);
                 const auto ld_tail = [&](unsigned t, int4 &wv, unsigned short &sv)
                 {
                     unsigned blk, lc;
                     col_div.divmod(t, blk, lc);
-                    const std::size_t e = static_cast<std::size_t>(blk) * wo_n + (wo_c_begin + lc);
-                    wv = qsaNtWeightRead<int4>(w_pay + e * 32u + half_part * 16u);
-                    sv = (half_part == 0u) ? qsaGlobalRead<unsigned short>(w_sc + e) : 0u;
+                    const std::uint32_t e = blk * wo_n + (wo_c_begin + lc);
+                    wv = full_hc_native::slcBufLoadInt4(w_pay_view, (e << 5) | (half_part << 4));
+                    sv = (half_part == 0u) ? full_hc_native::slcBufLoadU16(w_sc_view, e << 1) : 0u;
                 };
                 // Immediately issue tail burst 0 (tasks 2048..2559) right after consuming burst 0 so HBM2
                 // tail fetch overlaps completely with bursts 1, 2, 3!
@@ -2475,6 +2485,8 @@ namespace
                 const unsigned p_shift = q6_byte_coded ? 3u : 0u;
                 const unsigned p_phase = q6_byte_coded ? static_cast<unsigned>(meta_planes.superblock_phase) : 0u;
                 const auto w_pay_view = full_hc_native::makeSlcBufferView(w_pay);
+                const auto p_view = full_hc_native::makeSlcBufferView(p_base);
+                const auto s_view = full_hc_native::makeSlcBufferView(s_base);
                 const auto ld_q6_tail = [&](unsigned t, int4 &ql, uint2 &qh, std::uint16_t &p, std::uint16_t &s)
                 {
                     unsigned blk, lc;
@@ -2487,9 +2499,9 @@ namespace
                     qh = make_uint2(static_cast<unsigned>(qh64), static_cast<unsigned>(qh64 >> 32));
                     if (__builtin_expect(q6_fast_meta, 1))
                     {
-                        const std::size_t p_idx = static_cast<std::size_t>((blk + p_phase) >> p_shift) * wo_n + col;
-                        p = qsaNtWeightRead<std::uint16_t>(p_base + p_idx);
-                        s = qsaNtWeightRead<std::uint16_t>(s_base + e);
+                        const std::uint32_t p_idx = ((blk + p_phase) >> p_shift) * wo_n + col;
+                        p = full_hc_native::slcBufLoadU16(p_view, p_idx << 1);
+                        s = full_hc_native::slcBufLoadU16(s_view, e << 1);
                     }
                     else
                     {

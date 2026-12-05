@@ -265,17 +265,18 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
-        // Static 2-load issue (payload int4 + coalesced scale ushort) with 32-bit offsets so
-        // SIInsertWaitcnts tracks exact vmcnt(2) across the 2x-unrolled ping-pong loop!
+        // Static 2-load slc-only (L1-cached, L2-bypass) buffer issue: eliminates 2x L1-bypassed scale traffic
+        // across even/odd half_part lanes AND 64-bit address arithmetic while preserving exact vmcnt(2)!
+        const auto pay_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(payload);
+        const auto sc_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(scales_bytes);
         const auto load_q8 = [&](unsigned t, int4& wv, unsigned short& sv, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
             col_div.divmod(t, blk, lc);
             blk_out = blk;
             const unsigned elem = blk * n_cols + (cb + lc);
-            wv = llaminar2::rocm::full_hc_native::ntWeightRead<int4>(
-                payload + ((elem << 5) | (half_part << 4)));
-            sv = llaminar2::rocm::full_hc_native::ntWeightRead<unsigned short>(
-                scales_bytes + (elem << 1));
+            wv = llaminar2::rocm::full_hc_native::slcBufLoadInt4(
+                pay_view, (elem << 5) | (half_part << 4));
+            sv = llaminar2::rocm::full_hc_native::slcBufLoadU16(sc_view, elem << 1);
         };
         const auto consume_q8 = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
@@ -446,6 +447,8 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
         const auto pay_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(pay_base);
+        const auto p_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(p_plane_bytes);
+        const auto s_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(s_plane_bytes);
         const auto load_q6k = [&](unsigned t, uint4& ql, uint2& qh01,
                                   std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
@@ -460,8 +463,8 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
             const std::uint64_t qh64 = llaminar2::rocm::full_hc_native::slcBufLoadU64(pay_view, pay_off + 16u);
             qh01 = make_uint2(static_cast<unsigned>(qh64), static_cast<unsigned>(qh64 >> 32));
             const unsigned p_idx = ((blk + p_phase) >> p_shift) * n_cols + col;
-            primary = llaminar2::rocm::full_hc_native::ntWeightRead<std::uint16_t>(p_plane_bytes + (p_idx << 1));
-            secondary = llaminar2::rocm::full_hc_native::ntWeightRead<std::uint16_t>(s_plane_bytes + (elem << 1));
+            primary = llaminar2::rocm::full_hc_native::slcBufLoadU16(p_view, p_idx << 1);
+            secondary = llaminar2::rocm::full_hc_native::slcBufLoadU16(s_view, elem << 1);
         };
         const auto unpack_q6k_hi2 = [](std::uint32_t qh_byte) -> std::uint32_t {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
@@ -920,13 +923,14 @@ __device__ __forceinline__ void completeHalfOutput(
         (const unsigned char __attribute__((opencl_local))*)mixed_fp16_lds);
     float partial[4]{};
     constexpr unsigned kSteps = E / 256u;
+    const auto w_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(weight);
 #pragma unroll 1
     for (unsigned step = 0u; step < kSteps; ++step) {
         const unsigned cb = step * 256u;
-        const std::uint16_t c0 = native_global_weight_read<std::uint16_t>(weight + cb + lane);
-        const std::uint16_t c1 = native_global_weight_read<std::uint16_t>(weight + cb + 64u + lane);
-        const std::uint16_t c2 = native_global_weight_read<std::uint16_t>(weight + cb + 128u + lane);
-        const std::uint16_t c3 = native_global_weight_read<std::uint16_t>(weight + cb + 192u + lane);
+        const std::uint16_t c0 = llaminar2::rocm::full_hc_native::slcBufLoadU16(w_view, (cb + lane) << 1);
+        const std::uint16_t c1 = llaminar2::rocm::full_hc_native::slcBufLoadU16(w_view, (cb + 64u + lane) << 1);
+        const std::uint16_t c2 = llaminar2::rocm::full_hc_native::slcBufLoadU16(w_view, (cb + 128u + lane) << 1);
+        const std::uint16_t c3 = llaminar2::rocm::full_hc_native::slcBufLoadU16(w_view, (cb + 192u + lane) << 1);
         partial[0] += originalHalfWiden(m_lds[cb + lane]) * originalHalfWiden(c0);
         partial[1] += originalHalfWiden(m_lds[cb + 64u + lane]) * originalHalfWiden(c1);
         partial[2] += originalHalfWiden(m_lds[cb + 128u + lane]) * originalHalfWiden(c2);
