@@ -636,26 +636,42 @@ TEST_F(ROCmDeepSeekV4Kernels, ZeroBankClearsWords)
     EXPECT_EQ(download(dWords), std::vector<std::int32_t>(words.size(), 0));
 }
 
-TEST_F(ROCmDeepSeekV4Kernels, QATKeepsSubnormalsDespiteFastMathFTZ)
+/** @test Replay exact minimum-scale E2M1 results across the FP32 normal/subnormal boundary. */
+TEST_F(ROCmDeepSeekV4Kernels, QATPreservesSubnormalFP4Replay)
 {
-    const int rows = 1, heads = 1, dim = 64;
-    RopePolicy rope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
-    auto data = randomVector(dim, 91, 1.0f);
-    data[5] = 1e-30f;
-    data[9] = -1e-31f;
-    auto cpu = data;
-    HeadNormRopeArgs a{{rows, nullptr}, heads, dim, false, 1e-6f, nullptr, rope, false,
-                       ActivationQuant::HadamardFP4, std::vector<std::int32_t>{0}.data(), cpu.data()};
-    cpu_->headNormRope(a, nullptr);
-    std::vector<std::int32_t> pos{0};
-    DeviceBuffer<float> dData(data.size());
-    DeviceBuffer<std::int32_t> dPos(1);
-    a.positions = upload(dPos, pos);
-    a.data = upload(dData, data);
-    gpu_->headNormRope(a, stream_);
+    constexpr int rows = 1, heads = 1, dim = 64;
+    const auto rope = RopePolicy::make(dim, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const std::vector<std::int32_t> pos{0};
+    DeviceBuffer<float> dData(dim);
+    DeviceBuffer<std::int32_t> dPos(pos.size());
+    const HeadNormRopeArgs args{{rows, nullptr}, heads, dim, false, 1e-6f, nullptr, rope, false,
+        ActivationQuant::HadamardFP4, upload(dPos, pos), dData.data};
     HIP_OK(hipStreamSynchronize(stream_));
-    const auto got = download(dData);
-    for (std::size_t i = 0; i < got.size(); ++i)
-        ASSERT_EQ(qat::bitsOf(got[i]), qat::bitsOf(cpu[i])) << "subnormal QAT at " << i;
+    CapturedGraph captured;
+    HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+    gpu_->headNormRope(args, stream_);
+    HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
+    HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
+    for (const float sign : {1.0f, -1.0f})
+    {
+        std::vector<float> data(dim, 0.0f);
+        // The impulse produces 64 equal values after a normalized Hadamard.
+        // E2M1 0.5 at the minimum scale 2^-126 is the FP32 subnormal 2^-127.
+        data[0] = sign * 0x1p-124f;
+        const std::uint32_t expected = sign > 0 ? 0x00400000u : 0x80400000u;
+        auto cpu = data;
+        auto cpuArgs = args;
+        cpuArgs.positions = pos.data();
+        cpuArgs.data = cpu.data();
+        cpu_->headNormRope(cpuArgs, nullptr);
+        upload(dData, data);
+        HIP_OK(hipGraphLaunch(captured.exec, stream_));
+        const auto got = download(dData);
+        for (std::size_t i = 0; i < got.size(); ++i)
+        {
+            ASSERT_EQ(qat::bitsOf(cpu[i]), expected) << "CPU trace at " << i;
+            ASSERT_EQ(qat::bitsOf(got[i]), expected) << "HIP replay at " << i;
+        }
+    }
 }
 } // namespace
