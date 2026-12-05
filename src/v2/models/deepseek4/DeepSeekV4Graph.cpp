@@ -85,7 +85,9 @@ GraphSchema DeepSeekV4Graph::getSchema() const
 {
     auto schema = Qwen35MoEGraph::getSchema();
     schema.name = architectureName();
-    applyDeepSeekV4BufferLayout(schema);
+    const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
+    applyDeepSeekV4BufferLayout(schema,
+        deepSeekV4PromptImageLayout(config_.deepseek_v4->visionCapable(), participants));
     return schema;
 }
 
@@ -303,7 +305,10 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
 
 std::optional<IGraphBuilder::PromptEmbeddingBank> DeepSeekV4Graph::promptEmbeddingBank() const
 {
-    if (!config_.deepseek_v4->visionCapable()) return std::nullopt;
+    const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
+    if (deepSeekV4PromptImageLayout(config_.deepseek_v4->visionCapable(), participants) ==
+        DeepSeekV4PromptImageLayout::None)
+        return std::nullopt;
     auto *rows = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_BANK);
     auto *map = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_ROW_MAP);
     if (!rows || !map)

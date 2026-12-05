@@ -279,11 +279,15 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
 TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroups)
 {
     // A real TP plan requires at least one aligned FFN tile per member.
-    const auto directory = test::deepSeekV4MetadataFixture(512, {64, 16, 128, 32, 8, 32, 2, 64, 256});
+    auto directory = test::deepSeekV4MetadataFixture(512, {64, 16, 128, 32, 8, 32, 2, 64, 256});
+    for (std::size_t layer = 0; layer < directory.block_count; ++layer)
+        directory.tensors.push_back({.name = "blk." + std::to_string(layer) + ".exp_probs_b_vl.bias",
+            .dimensions = {4}, .type = GGUFTensorType::F32, .offset = 0, .size_bytes = 16, .split_idx = 0});
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
     ASSERT_TRUE(profile.deepseek_v4);
+    ASSERT_GT(profile.deepseek_v4->image_bank_rows, 0u);
     constexpr int rows = 3, context = 256;
-    for (const int width : {3, 5})
+    for (const int width : {2, 3, 5})
     {
         std::vector<DeviceId> devices;
         for (int p = 0; p < width; ++p) devices.push_back(DeviceId::cuda(p));
@@ -321,6 +325,13 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                         [&](const auto &entry) { return entry.id == declaration.id; });
                 };
                 const auto slot = find(graphLayout), claim = find(admitted);
+                if (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP)
+                {
+                    EXPECT_EQ(slot, graphLayout.entries().end());
+                    EXPECT_EQ(claim, admitted.entries().end());
+                    EXPECT_FALSE(static_cast<const IGraphBuilder &>(graph).promptEmbeddingBank());
+                    continue;
+                }
                 ASSERT_NE(slot, graphLayout.entries().end());
                 ASSERT_NE(claim, admitted.entries().end());
                 EXPECT_EQ(slot->descriptor.shape, claim->descriptor.shape) << declaration.spec.name;

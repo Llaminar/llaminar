@@ -516,15 +516,13 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
     {
         using Stage = DeepSeekV4PrimitiveStage;
         std::string expand_dependency = dependency;
-        // The admitted dense DeepSeek TP continuation is text-only even on
-        // a vision-capable checkpoint. It has no image-tower publication.
-        if (config_.deepseek_v4->visionCapable() && (!config_.tp_config || config_.tp_config->worldSize() == 1))
+        // Only a graph with an admitted image publication can override its
+        // token embedding before the trunk expansion. The dense text TP
+        // topology has no such owner, even on a vision-capable checkpoint.
+        if (const auto images = promptEmbeddingBank())
         {
-            // Vision: image-sentinel rows take the request bank row named by
-            // the position map (learned sentinel vectors and encoded IMAGE
-            // rows) before the trunk expansion. Text rows are untouched.
-            auto *bank = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_BANK);
-            auto *map = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_ROW_MAP);
+            auto *bank = images->rows;
+            auto *map = images->map;
             const auto &input = modelForwardInput();
             const auto *tokens = device.is_gpu() ? static_cast<const std::int32_t *>(input.token_ids_device)
                                                  : reinterpret_cast<const std::int32_t *>(input.token_ids);

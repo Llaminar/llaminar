@@ -72,6 +72,16 @@ struct DeepSeekV4MemoryGeometry
  */
 int deepSeekV4IndexerScoreRows(int rows, int contextTokens);
 
+/** @brief Request image buffers are installed only on a topology that can publish them. */
+enum class DeepSeekV4PromptImageLayout { None, CheckpointBank };
+
+/** @return The installed image publication policy for the admitted attention topology. */
+[[nodiscard]] constexpr DeepSeekV4PromptImageLayout deepSeekV4PromptImageLayout(bool visionCapable, int participants) noexcept
+{
+    return visionCapable && participants == 1 ? DeepSeekV4PromptImageLayout::CheckpointBank
+                                             : DeepSeekV4PromptImageLayout::None;
+}
+
 /**
  * @brief Additional arena bytes of the DeepSeek-V4 extension over the shared MoE schema.
  * @param rows Admitted flattened activation rows.
@@ -87,15 +97,14 @@ std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &geomet
  * @param localGroups wo_a groups whose output the participant owns.
  * @param rows Admitted flattened activation rows.
  * @param contextTokens Admitted per-request context.
- * @return The same declaration inventory as deepSeekV4ArenaExtensionBytes()
- *         (which is this function with every head and group): only DSV4_Q,
- *         DSV4_ATTN and DSV4_OA are participant-local; banks, indexer and
- *         trunk are replicated. Used by DeepSeekV4TensorParallelGeometry; the
- *         graph and admission do not consume a partial participant yet.
+ * @param images Admitted image publication policy, not checkpoint capability alone.
+ * @return Bytes of the exact declaration inventory. Query and attention scratch
+ *         are sharded; model attention banks, the indexer and trunk are replicated.
  * @throws std::invalid_argument When the participant owns no head/group or more than the model.
  */
 std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeometry &geometry, std::uint32_t localHeads,
-                                                     std::uint32_t localGroups, int rows, int contextTokens);
+                                                     std::uint32_t localGroups, int rows, int contextTokens,
+                                                     DeepSeekV4PromptImageLayout images);
 
 /** @brief Bytes of the context-proportional packed pools alone (diagnostic BOM line). */
 std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &geometry, int contextTokens);
@@ -167,8 +176,8 @@ deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4M
 /** @brief The single inventory used by schema, resolver, arena binding and admission. */
 std::span<const DeepSeekV4BufferDeclaration> deepSeekV4BufferDeclarations();
 
-/** @brief Widen the trunk roles to hc*H, drop GDN roles and add every DeepSeek-V4 declaration. */
-void applyDeepSeekV4BufferLayout(GraphSchema &schema);
+/** @brief Install the trunk/attention declarations and only the admitted image publication roots. */
+void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images);
 
 /**
  * @brief Publish exact formulas and buffer identities for one admitted envelope.

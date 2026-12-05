@@ -277,13 +277,25 @@ DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::fromConfig(const DeepSeekV4Co
             u(m.ropeDim()), m.visionCapable() ? u(deepseek4::imageBankRows()) : 0u};
 }
 
+namespace
+{
+/** @return One filter shared by the schema and independent arena-byte check. */
+bool includesDeepSeekV4Root(BufferId id, DeepSeekV4PromptImageLayout images)
+{
+    return images == DeepSeekV4PromptImageLayout::CheckpointBank ||
+           (id != BufferId::DSV4_IMAGE_BANK && id != BufferId::DSV4_IMAGE_ROW_MAP);
+}
+}
+
 std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, int rows, int contextTokens)
 {
-    return deepSeekV4ParticipantArenaExtensionBytes(g, g.heads, g.o_groups, rows, contextTokens);
+    return deepSeekV4ParticipantArenaExtensionBytes(g, g.heads, g.o_groups, rows, contextTokens,
+        deepSeekV4PromptImageLayout(g.image_bank_rows != 0, 1));
 }
 
 std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, std::uint32_t localHeads,
-                                                     std::uint32_t localGroups, int rows, int contextTokens)
+                                                     std::uint32_t localGroups, int rows, int contextTokens,
+                                                     DeepSeekV4PromptImageLayout images)
 {
     const auto formulas = deepSeekV4Formulas(g, rows, contextTokens, localHeads, localGroups);
     const auto dimension = [&](const std::string &name) -> std::size_t {
@@ -296,6 +308,7 @@ std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeome
     std::size_t bytes = 0;
     for (const auto &entry : declarations)
     {
+        if (!includesDeepSeekV4Root(entry.id, images)) continue;
         if (entry.spec.dtype != "fp32" && entry.spec.dtype != "int32")
             throw std::logic_error("DeepSeek-V4 declarations are 4-byte FP32/INT32 roots");
         std::size_t elements = 1;
@@ -314,7 +327,7 @@ std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int
     return bytes;
 }
 
-void applyDeepSeekV4BufferLayout(GraphSchema &schema)
+void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images)
 {
     const auto widen = [](BufferSpec &spec) {
         if (spec.name == "hidden" || spec.name == "residual") spec.shape.back() = "dsv4_trunk";
@@ -339,6 +352,7 @@ void applyDeepSeekV4BufferLayout(GraphSchema &schema)
         buffers->erase(std::remove_if(buffers->begin(), buffers->end(), unused), buffers->end());
     for (const auto &entry : declarations)
     {
+        if (!includesDeepSeekV4Root(entry.id, images)) continue;
         const auto duplicate = [&entry](const BufferSpec &spec) { return spec.name == entry.spec.name; };
         if (std::any_of(schema.layer_buffers.begin(), schema.layer_buffers.end(), duplicate) ||
             std::any_of(schema.model_buffers.begin(), schema.model_buffers.end(), duplicate))

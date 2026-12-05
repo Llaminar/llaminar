@@ -317,7 +317,8 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     {
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("DeepSeek-V4 activation admission requires explicit runtime context capacity");
-        applyDeepSeekV4BufferLayout(schema);
+        applyDeepSeekV4BufferLayout(schema,
+            deepSeekV4PromptImageLayout(profile.deepseek_v4->image_bank_rows != 0, geometry.total_shards));
         if (geometry.total_shards > 1)
         {
             const auto &assignment = geometry.shared_tp_assignment;

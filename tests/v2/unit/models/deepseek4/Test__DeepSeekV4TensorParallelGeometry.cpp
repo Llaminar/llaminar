@@ -139,9 +139,34 @@ TEST(DeepSeekV4TensorParallelGeometry, PartitionRejectsWidthsOutsideTheGroupCoun
     EXPECT_THROW((void)DeepSeekV4TensorParallelGeometry::partition(uneven, 2), std::invalid_argument);
     const auto two = DeepSeekV4TensorParallelGeometry::partition(model, 2);
     EXPECT_THROW((void)two.shard(2), std::out_of_range);
-    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 0, 1, 64, 32768), std::invalid_argument);
-    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 65, 8, 64, 32768), std::invalid_argument);
-    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 64, 9, 64, 32768), std::invalid_argument);
+    constexpr auto noImages = DeepSeekV4PromptImageLayout::None;
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 0, 1, 64, 32768, noImages), std::invalid_argument);
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 65, 8, 64, 32768, noImages), std::invalid_argument);
+    EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 64, 9, 64, 32768, noImages), std::invalid_argument);
+}
+
+/** @test The image-capable checkpoint adds bytes only where the image handoff exists. */
+TEST(DeepSeekV4TensorParallelGeometry, DenseTextParticipantsDoNotReserveVisionRoots)
+{
+    const auto text = releaseGeometry();
+    auto vision = text;
+    vision.image_bank_rows = 2997;
+    constexpr int rows = 512;
+    for (const int context : {512, 32768, 1 << 20})
+    {
+        const auto imageBytes = sizeof(float) * vision.image_bank_rows * vision.hidden +
+            sizeof(std::int32_t) * static_cast<std::size_t>(context);
+        EXPECT_EQ(deepSeekV4ArenaExtensionBytes(vision, rows, context) -
+                  deepSeekV4ArenaExtensionBytes(text, rows, context), imageBytes);
+        for (const int width : {2, 3, 5})
+        {
+            const auto denseText = DeepSeekV4TensorParallelGeometry::partition(text, width);
+            const auto denseVisionCheckpoint = DeepSeekV4TensorParallelGeometry::partition(vision, width);
+            for (int p = 0; p < width; ++p)
+                EXPECT_EQ(denseText.participantArenaExtensionBytes(p, rows, context),
+                          denseVisionCheckpoint.participantArenaExtensionBytes(p, rows, context));
+        }
+    }
 }
 
 TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourParticipants)
