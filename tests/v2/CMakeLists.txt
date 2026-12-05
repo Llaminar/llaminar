@@ -14153,6 +14153,12 @@ add_v2_test(V2_Integration_CUDAEmbeddingNativeSourcePreservation
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;Embedding;AllFormats;DeviceResident;Regression"
     MPI_PROCS 1 NO_MODELS
 )
+add_v2_test(V2_Integration_CUDADSparkDraftInputSourceContract
+    COMMAND $<TARGET_FILE:v2_integration_cuda_embedding_grouped_verifier>
+        --gtest_filter=Test__CUDAEmbeddingGroupedVerifier.DraftInputSourceContract
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Embedding;AllFormats;DeviceResident;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120
+)
 add_v2_test(V2_Integration_GroupedVerifierRows_CUDA_Embedding
     COMMAND $<TARGET_FILE:v2_integration_cuda_embedding_grouped_verifier>
             --gtest_filter=Test__CUDAEmbeddingGroupedVerifier.AllWeightFormatsDeviceTokensRuntimeMMatchSerialDecodeBytes:Test__CUDAEmbeddingGroupedVerifier.QuantizedExecutionRequiresMatchingPreparedDeviceWeights:Test__CUDAEmbeddingGroupedVerifier.NestedVocabularySlicesPreserveCapturedRepresentation
@@ -34208,6 +34214,7 @@ if(HAVE_CUDA)
     V2_Integration_GPUPreparedWeightBinding_CUDA
     V2_Integration_GroupedVerifierRows_CUDA_Embedding
     V2_Integration_CUDAEmbeddingNativeSourcePreservation
+    V2_Integration_CUDADSparkDraftInputSourceContract
     V2_Integration_CUDA_NCCLRetainedParentFragmentReentry
     V2_Integration_CUDA_NCCLNativeWhileRequestReplay
     V2_Integration_CUDA_PipelineGenerationCommandArrival
