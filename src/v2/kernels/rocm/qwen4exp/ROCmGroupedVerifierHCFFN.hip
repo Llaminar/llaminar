@@ -1,0 +1,202 @@
+/**
+ * @file ROCmGroupedVerifierHCFFN.hip
+ * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier HC+FFN+MoE megakernel.
+ */
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
+
+namespace llaminar2::rocm::grouped_verifier_hc_ffn
+{
+namespace detail
+{
+    const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn) noexcept;
+    const void *getHCFFNVerifierKernelShardGen() noexcept;
+} // namespace detail
+
+namespace
+{
+    using namespace grouped_verifier;
+
+    [[nodiscard]] int singleCodebookFromMask(std::uint64_t mask) noexcept
+    {
+        if (mask == 0u || (mask & (mask - 1u)) != 0u)
+            return -1;
+        return std::countr_zero(mask);
+    }
+
+    const void *selectHCFFNVerifierKernel(
+        const GroupedVerifierHCFFNInvocation &inv,
+        bool &needs_iq,
+        bool &uses_compat) noexcept
+    {
+        needs_iq = false;
+        uses_compat = false;
+        const bool inj_floating = inv.hc.injection.encoding != WeightEncoding::NativeQuantised;
+        const int hcd = inv.hc.hc_down.quantised.codebook_id;
+        const int hcu = inv.hc.hc_up.quantised.codebook_id;
+        const int sh_g = inv.shared_gate.quantised.codebook_id;
+        const int sh_u = inv.shared_up.quantised.codebook_id;
+        const int sh_d = inv.shared_down.quantised.codebook_id;
+        const int r_gu = singleCodebookFromMask(inv.routed_gate_up_codebook_mask);
+        const int r_dn = singleCodebookFromMask(inv.routed_down_codebook_mask);
+
+        if (inj_floating && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        {
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn))
+                return fn;
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn))
+                return fn;
+            if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn))
+                return fn;
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn))
+            {
+                needs_iq = true;
+                return fn;
+            }
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn))
+            {
+                needs_iq = true;
+                return fn;
+            }
+            if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn))
+            {
+                needs_iq = true;
+                return fn;
+            }
+        }
+        needs_iq = true;
+        uses_compat = true;
+        return detail::getHCFFNVerifierKernelShardGen();
+    }
+} // namespace
+
+std::size_t groupedVerifierHCFFNScratchBytes(
+    int row_capacity,
+    int hidden,
+    int low_rank,
+    int num_experts,
+    int top_k,
+    int routed_intermediate,
+    int shared_intermediate) noexcept
+{
+    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    const std::size_t h = static_cast<std::size_t>(hidden > 0 ? hidden : 64);
+    const std::size_t e = static_cast<std::size_t>(num_experts > 0 ? num_experts : 1);
+    const std::size_t tk = static_cast<std::size_t>(top_k > 0 ? top_k : 1);
+    const std::size_t slots = m * tk;
+    const std::size_t fr = static_cast<std::size_t>(routed_intermediate > 0 ? routed_intermediate : 32);
+    const std::size_t fs = static_cast<std::size_t>(shared_intermediate > 0 ? shared_intermediate : 32);
+
+    std::size_t off = hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+    off += align64(m * e * sizeof(float));
+    off += align64(m * sizeof(float));
+    off += align64(slots * sizeof(std::int32_t));
+    off += align64(slots * sizeof(float));
+    off += align64(slots * sizeof(std::uint8_t));
+    off += align64(sizeof(std::uint32_t));
+    off += align64(slots * sizeof(std::int32_t));
+    off += align64(slots * sizeof(std::int32_t));
+    off += align64(slots * m * sizeof(std::int16_t));
+    off += align64(slots * fr * sizeof(std::int8_t));
+    off += align64(slots * (fr / 32u) * sizeof(float2));
+    off += align64(m * fs * sizeof(std::int8_t));
+    off += align64(m * (fs / 32u) * sizeof(float2));
+    off += align64(m * h * sizeof(float));
+    return off;
+}
+
+hipError_t prepareROCmGroupedVerifierHCFFN(
+    const GroupedVerifierHCFFNInvocation &invocation,
+    int device_ordinal,
+    GroupedVerifierHCFFNAdmission &admission) noexcept
+{
+    if (device_ordinal < 0 || invocation.row_capacity < 1 || invocation.row_capacity > kMaxRows ||
+        invocation.hc.hidden <= 0 || (invocation.hc.hidden % 64) != 0 ||
+        invocation.hc.low_rank <= 0 || (invocation.hc.low_rank % 32) != 0 ||
+        invocation.num_experts <= 0 || invocation.num_experts > 512 ||
+        invocation.top_k <= 0 || invocation.top_k > 16 ||
+        invocation.routed_intermediate <= 0 || (invocation.routed_intermediate % 32) != 0 ||
+        invocation.shared_intermediate <= 0 || (invocation.shared_intermediate % 32) != 0 ||
+        !invocation.runtime_layer || !invocation.combined_out || !invocation.route_partials ||
+        !invocation.scratch ||
+        invocation.scratch_bytes < groupedVerifierHCFFNScratchBytes(
+            invocation.row_capacity, invocation.hc.hidden, invocation.hc.low_rank,
+            invocation.num_experts, invocation.top_k,
+            invocation.routed_intermediate, invocation.shared_intermediate))
+    {
+        return hipErrorInvalidValue;
+    }
+
+    bool needs_iq = false;
+    bool uses_compat = false;
+    const void *fn = selectHCFFNVerifierKernel(invocation, needs_iq, uses_compat);
+    if (!fn)
+        return hipErrorInvalidDeviceFunction;
+
+    int prev_device = -1;
+    (void)hipGetDevice(&prev_device);
+    hipError_t st = hipSetDevice(device_ordinal);
+    if (st != hipSuccess)
+        return st;
+
+    int cu_count = 0;
+    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
+    int max_blocks_per_cu = 0;
+    if (st == hipSuccess && cu_count > 0)
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+    if (prev_device >= 0 && prev_device != device_ordinal)
+        (void)hipSetDevice(prev_device);
+    if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
+        return st != hipSuccess ? st : hipErrorLaunchOutOfResources;
+
+    GroupedVerifierHCFFNInvocation bound = invocation;
+    if (needs_iq)
+    {
+        if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
+            return hipErrorInvalidValue;
+    }
+
+    const unsigned resident = static_cast<unsigned>(cu_count) *
+                              static_cast<unsigned>(std::min(max_blocks_per_cu, 2));
+    admission.invocation = bound;
+    admission.function = fn;
+    admission.grid_blocks = std::max(1u, resident);
+    admission.block_threads = static_cast<unsigned>(kThreads);
+    admission.device_ordinal = device_ordinal;
+    admission.uses_general_compat_shard = uses_compat;
+    return hipSuccess;
+}
+
+hipError_t launchROCmGroupedVerifierHCFFN(
+    const GroupedVerifierHCFFNAdmission &admission,
+    hipStream_t stream) noexcept
+{
+    if (!admission.function || admission.grid_blocks == 0u ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+    {
+        return hipErrorInvalidValue;
+    }
+    GroupedVerifierHCFFNInvocation inv = admission.invocation;
+    void *args[] = {&inv};
+    return hipLaunchKernel(
+        admission.function,
+        dim3(admission.grid_blocks, 1u, 1u),
+        dim3(admission.block_threads, 1u, 1u),
+        args,
+        0u,
+        stream);
+}
+
+} // namespace llaminar2::rocm::grouped_verifier_hc_ffn

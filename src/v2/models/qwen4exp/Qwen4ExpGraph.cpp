@@ -126,8 +126,11 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                 "layer" + std::to_string(composition.layer) + "_",
                 composition.input_boundary);
         }
+        const bool lowered_post = lowerROCmGroupedVerifierHCFFN(graph, composition.attention_terminal);
         if (!lowered_pre)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
         return;
     }
 #endif

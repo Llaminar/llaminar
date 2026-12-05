@@ -293,4 +293,14 @@ namespace llaminar2
      * @return True when the closed prefill region was lowered; false when the topology does not match.
      */
     bool lowerROCmRetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm grouped MTP verifier post-attention
+     *        HC+Router+Shared+Routed MoE FFN region into ONE persistent cooperative megakernel
+     *        launch preserving 0-ULP serial-M1 equivalence across all 19 NativeQuantised codebooks.
+     * @param graph Original composed participant-local grouped verifier graph before preparation.
+     * @param previous_write_node Original attention residual write boundary (`composition.attention_terminal`).
+     * @return True when the closed grouped verifier region was lowered; false when it does not match.
+     */
+    bool lowerROCmGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
 }
