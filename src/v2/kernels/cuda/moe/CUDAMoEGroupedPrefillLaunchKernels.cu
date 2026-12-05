@@ -381,13 +381,6 @@ namespace
             grouped_indices_are_route_slots ? (source_index / top_k) : source_index;
         if (token < 0 || token >= max_tokens)
         {
-            if (col == 0)
-            {
-                printf("grouped_prefill_invalid_scatter_token slot=%d index=%d token=%d "
-                       "max_tokens=%d top_k=%d route_slot_mode=%d\\n",
-                       slot, source_index, token, max_tokens, top_k,
-                       grouped_indices_are_route_slots);
-            }
             FAIL_FAST_INCOMPLETE_LLEP_TRANSFER(
                 "grouped prefill scatter references an invalid destination token");
             return;
