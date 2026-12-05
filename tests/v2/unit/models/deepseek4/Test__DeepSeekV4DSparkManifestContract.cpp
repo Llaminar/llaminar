@@ -7,6 +7,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.h"
@@ -886,6 +887,72 @@ TEST(DeepSeekV4DSparkWeightPlan, CPUExactTargetStorageRejectsMissingWrongAndAlia
             ASSERT_EQ(arena.getTensor(B::MTP_VERIFIER_POSITION_IDS)->raw_data(), arena.getTensor(B::MTP_VERIFIER_INPUT_TOKENS)->raw_data());
         if (layout == Layout::Exact) EXPECT_NO_THROW(storage.requireMaterialized(arena));
         else EXPECT_THROW(storage.requireMaterialized(arena), std::invalid_argument);
+    }
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, CPUCanonicalStorageBindsItsExactPMAAndRetiresTypedControls)
+{
+    using namespace deepseek4;
+    auto model = deepSeekV4MetadataFixture();
+    const auto draft = draftDirectory(model);
+    const DeepSeekV4DSparkManifest manifest(model, draft);
+    const DeepSeekV4Config target(model);
+    const auto device = DeviceId::cpu();
+    constexpr int context = 256, qSupport = 2, pSupport = 4;
+    constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
+    initCPUBackend(-1);
+    MPIContext mpi(0, 1);
+    TensorFactory factory(mpi);
+    for (const int width : {1, 3})
+    {
+        SCOPED_TRACE(width);
+        const DSparkCPUCanonicalStorage storage(manifest, target, device, context, width, qSupport, pSupport);
+        const auto bytes = storage.activationBytes();
+        std::size_t arenaBytes = 0;
+        std::set<BufferId> unique;
+        for (const auto &entry : storage.entries())
+        {
+            EXPECT_TRUE(unique.insert(entry.id).second) << bufferIdName(entry.id);
+            arenaBytes += CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, owner).physicalBytes();
+        }
+        ASSERT_GT(bytes, arenaBytes);
+        PhysicalMemoryPlanBuilder plan;
+        plan.add(resource, owner, bytes);
+        auto certificate = std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build());
+        auto pma = std::make_shared<PhysicalMemoryAuthority>(certificate, 0);
+        auto foreign = std::make_shared<PhysicalMemoryAuthority>(std::move(certificate), 0);
+        {
+            BufferArena arena({.factory = &factory, .physical_memory_authority = pma});
+            storage.registerIn(arena);
+            const auto count = arena.registeredCount();
+            EXPECT_THROW(storage.registerIn(arena), std::invalid_argument);
+            EXPECT_EQ(arena.registeredCount(), count);
+            ASSERT_TRUE(arena.allocate());
+            EXPECT_EQ(pma->remainingAdmittedNewAllocationBytes(device, owner), bytes - arenaBytes);
+            EXPECT_THROW((void)storage.bind(arena, foreign), std::invalid_argument);
+            EXPECT_EQ(foreign->remainingAdmittedNewAllocationBytes(device, owner), bytes);
+            {
+                const auto binding = storage.bind(arena, pma);
+                const auto view = binding.operands();
+                EXPECT_TRUE(pma->rankComplete());
+                EXPECT_EQ(view.targetInput.capacityRows, width);
+                EXPECT_EQ(view.response.responseCapacity, context);
+                EXPECT_EQ(view.logits.size(), static_cast<std::size_t>(width * target.vocab()));
+                EXPECT_EQ(view.targetIds.size(), static_cast<std::size_t>(width * pSupport));
+                EXPECT_EQ(view.targetMass.size(), view.targetIds.size());
+                EXPECT_EQ(view.draft.support, qSupport);
+                EXPECT_EQ(view.comparisons.size(), static_cast<std::size_t>(width - 1));
+                EXPECT_EQ(view.transaction.seed, 0u);
+                view.transaction.seed = 42;
+                *view.response.anchor = 8;
+                EXPECT_EQ(binding.operands().transaction.seed, 42u);
+                EXPECT_EQ(*binding.operands().response.anchor, 8);
+            }
+            EXPECT_EQ(pma->remainingAdmittedNewAllocationBytes(device, owner), bytes - arenaBytes);
+        }
+        EXPECT_EQ(pma->remainingAdmittedNewAllocationBytes(device, owner), bytes);
     }
 }
 

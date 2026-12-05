@@ -439,6 +439,10 @@ namespace llaminar2
          */
         bool isAllocated() const { return allocated_; }
 
+        /** @return Whether an instance-owned companion allocation uses this arena's exact PMA. */
+        [[nodiscard]] bool usesPhysicalMemoryAuthority(const PhysicalMemoryAuthority &authority) const noexcept
+        { return config_.physical_memory_authority.get() == &authority; }
+
         /**
          * @brief Iterate over all registered BufferIds.
          *
