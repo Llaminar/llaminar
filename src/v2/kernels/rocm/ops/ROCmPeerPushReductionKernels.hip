@@ -2536,7 +2536,15 @@ namespace llaminar2
          * across 61 CTAs x 256t) with overlapped input loads, direct scalar SGPR peer endpoints for
          * `P <= 4` (zero `flat_*` stores), and overlapped uncached inbox reads.
          */
-        __global__ __launch_bounds__(PeerPushLayout::threads)
+        /**
+         * @brief Mode 2 (+5) 1-shot bit-exact FP32 allgather into rank-major output (`output[p * cap + i]`).
+         *
+         * Shares Mode 2's exact 5,120-byte/block inbox ownership boundary (320 threads x 4 FP32 =
+         * 1,280 floats/block == 2,560 FP16/block) and +5 epoch counter with decode FP16/FP32ViaFP16
+         * allreduces, eliminating both cross-GPU Mode 1 <-> Mode 2 transition barriers on every decode
+         * token while cutting block/flag counts by 20% (61 -> 49 for 62,080 logits).
+         */
+        __global__ __launch_bounds__(rocmPeerPushSmallThreads)
         void peerPushAllGather1ShotFP32Kernel(PeerPushBinding binding,
             const std::uint32_t *__restrict__ input, std::uint32_t *__restrict__ output,
             const std::int32_t *__restrict__ live_rows, std::size_t rows, std::size_t columns,
@@ -2554,8 +2562,9 @@ namespace llaminar2
             }
             const std::size_t capacity_elements = rows * columns;
             const std::size_t live_elements = std::size_t(live) * columns;
-            const std::size_t first = std::size_t(blockIdx.x) * layout.elements_per_block;
-            const std::size_t count = first < live_elements ? min(layout.elements_per_block, live_elements - first) : 0u;
+            const std::size_t first = std::size_t(blockIdx.x) * rocmPeerPushAllGatherMode2ElementsPerBlock;
+            const std::size_t count = first < live_elements
+                ? min(rocmPeerPushAllGatherMode2ElementsPerBlock, live_elements - first) : 0u;
             const std::size_t vectors = count / 4u;
             const bool in_aligned16 = (reinterpret_cast<std::uintptr_t>(input) & 15u) == 0u;
             const bool out_aligned16 = ((reinterpret_cast<std::uintptr_t>(output) & 15u) == 0u) &&
@@ -2565,7 +2574,7 @@ namespace llaminar2
             __shared__ std::uint64_t *cached_flags[kCachedPeerLimit];
             __shared__ int shared_aborted;
 
-            const std::uint64_t flag_word = prefetchMode1EpochWord(binding, own, flag_index);
+            const std::uint64_t flag_word = prefetchMode2EpochWord(binding, own, flag_index);
 
             const bool fast_p4 = (P <= 4);
             std::uint32_t *p1_inbox = nullptr, *p2_inbox = nullptr, *p3_inbox = nullptr;
@@ -2587,6 +2596,10 @@ namespace llaminar2
                 if (static_cast<int>(threadIdx.x) < P)
                     my_release_flag = binding.endpoints[threadIdx.x].flags;
             }
+            else
+            {
+                populatePeerCache(binding.endpoints, P, cached_inboxes, cached_flags);
+            }
 
             UInt4 own_vec{0u, 0u, 0u, 0u};
             std::uint32_t own_scalar = 0u;
@@ -2597,8 +2610,8 @@ namespace llaminar2
 
             std::uint64_t epoch = 0u;
             bool did_transition = false;
-            if (mode1FinishEpoch(binding, own, flag_index, flag_word, fast_p4,
-                    cached_inboxes, cached_flags, shared_aborted, epoch, did_transition))
+            if (mode2FinishEpoch(binding, own, flag_index, flag_word, fast_p4,
+                    cached_flags, shared_aborted, epoch, did_transition))
                 return;
 
             const std::size_t slot = (epoch & 1u) * std::size_t(P) * layout.bank_elements;
@@ -2654,17 +2667,17 @@ namespace llaminar2
             if (fast_p4)
             {
                 if (static_cast<int>(threadIdx.x) < P)
-                    releaseGlobalEpoch(my_release_flag + flag_index, epoch);
+                    releaseGlobalEpoch(my_release_flag + flag_index + 5u, epoch);
             }
             else if (P <= kCachedPeerLimit)
             {
                 if (static_cast<int>(threadIdx.x) < P)
-                    releaseGlobalEpoch(cached_flags[threadIdx.x] + flag_index, epoch);
+                    releaseGlobalEpoch(cached_flags[threadIdx.x] + flag_index + 5u, epoch);
             }
             else
             {
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
-                    releaseGlobalEpoch(binding.endpoints[peer].flags + flag_index, epoch);
+                    releaseGlobalEpoch(binding.endpoints[peer].flags + flag_index + 5u, epoch);
             }
 
             // Overlap own-shard write to rank-major output with peer flag arrival.
@@ -2682,7 +2695,7 @@ namespace llaminar2
             {
                 if (static_cast<int>(threadIdx.x) < P && static_cast<int>(threadIdx.x) != r)
                 {
-                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                    const auto index = (std::size_t(threadIdx.x) * layout.blocks + blockIdx.x) * layout.flag_stride + 5u;
                     aborted = waitPeerEpochSystem(own.flags + index, epoch, binding.abort);
                 }
             }
@@ -2691,7 +2704,7 @@ namespace llaminar2
                 for (int peer = static_cast<int>(threadIdx.x); peer < P; peer += static_cast<int>(blockDim.x))
                     if (peer != r)
                     {
-                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                        const auto index = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride + 5u;
                         if (waitPeerEpochSystem(own.flags + index, epoch, binding.abort))
                         {
                             aborted = true;
@@ -3035,7 +3048,7 @@ namespace llaminar2
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fp16, peerPushFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_fused, peerPushFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_stream, peerPushStreamingRSAGFP32ViaFP16Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag1, peerPushAllGather1ShotFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag1, peerPushAllGather1ShotFP32Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_ag_stream, peerPushStreamingAllGatherFP32Kernel, PeerPushLayout::threads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fp16, peerPushSmallFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu_small_fused, peerPushSmallFP32ViaFP16Kernel, rocmPeerPushSmallThreads, 0) != hipSuccess ||
@@ -3054,10 +3067,12 @@ namespace llaminar2
         int effective_per_cu = per_cu;
         if (per_cu_fp16 < effective_per_cu) effective_per_cu = per_cu_fp16;
         if (per_cu_fused < effective_per_cu) effective_per_cu = per_cu_fused;
-        if (per_cu_ag1 < effective_per_cu) effective_per_cu = per_cu_ag1;
-        // Occupancy belongs to this code object. The processor count belongs to
-        // the immutable device inventory captured before communicator admission.
-        capacity = std::size_t(effective_per_cu) * cus;
+        // Mode 2 1-shot AllGather uses 1,280 floats/block (= 5/4 of Mode 1's 1,024), so
+        // `ag_blocks = ceil(4 * mode1_blocks / 5) <= per_cu_ag1 * cus` whenever
+        // `mode1_blocks <= (per_cu_ag1 * cus * 5) / 4`.
+        const std::size_t mode1_cap = std::size_t(effective_per_cu) * cus;
+        const std::size_t ag1_equiv_cap = (std::size_t(per_cu_ag1) * cus * 5u) / 4u;
+        capacity = mode1_cap < ag1_equiv_cap ? mode1_cap : ag1_equiv_cap;
         return true;
     }
 
@@ -3229,11 +3244,11 @@ namespace llaminar2
         if (a > UINTPTR_MAX - send_bytes || b > UINTPTR_MAX - recv_bytes ||
             (a < b + recv_bytes && b < a + send_bytes)) return false;
 
-        if (capacity_elements <= binding.layout.bank_elements &&
-            PeerPushLayout::blocksFor(capacity_elements) <= binding.layout.blocks)
+        const std::size_t ag_blocks = rocmPeerPushAllGather1ShotBlocksFor(capacity_elements);
+        if (capacity_elements <= binding.layout.bank_elements && ag_blocks <= binding.layout.blocks)
         {
-            hipLaunchKernelGGL(peerPushAllGather1ShotFP32Kernel, dim3(PeerPushLayout::blocksFor(capacity_elements)),
-                dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
+            hipLaunchKernelGGL(peerPushAllGather1ShotFP32Kernel, dim3(ag_blocks),
+                dim3(rocmPeerPushSmallThreads), 0, static_cast<hipStream_t>(stream),
                 binding, reinterpret_cast<const std::uint32_t *>(input), reinterpret_cast<std::uint32_t *>(output),
                 live_rows, rows, columns, payload_bytes, metadata_bytes);
             return hipGetLastError() == hipSuccess;

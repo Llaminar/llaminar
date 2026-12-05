@@ -95,21 +95,34 @@ namespace llaminar2
      * @brief Exact ROCm small-payload direct-push launch geometry for FP16/FP32ViaFP16 collectives.
      *
      * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 5-wave 320-thread
-     * Mode 2 CTAs (2,560 elements/block, 16B Half8 bursts), fitting H=2,560 hidden-state
-     * allreduces into a single CTA with zero idle threads, halving remote PCIe release
-     * flag atomics and eliminating inter-CTA straggler tail skew while keeping exact
-     * ascending rank order. Because `ceil(elements / 2560) <= ceil(elements / 1024)`,
-     * every layout admitted for `elements` automatically owns sufficient flag lanes for Mode 2.
+     * Mode 2 CTAs (2,560 FP16 elements/block = 5,120 bytes/block, 16B Half8 bursts),
+     * fitting H=2,560 hidden-state allreduces into a single CTA with zero idle threads,
+     * halving remote PCIe release flag atomics and eliminating inter-CTA straggler tail
+     * skew while keeping exact ascending rank order. Single-shot FP32 allgathers
+     * (`launchROCmPeerPushAllGatherFP32`) share the EXACT same Mode 2 (+5) epoch and
+     * 5,120-byte block ownership boundary (320 threads x 4 FP32 = 1,280 floats/block),
+     * eliminating both cross-GPU Mode 1 <-> Mode 2 transition barriers on every decode
+     * token (on `lm_head_allgather` and the next token's `embedding_allreduce`) and
+     * reducing `lm_head_allgather` blocks by 20% (61 -> 49). Because
+     * `ceil(elements / 1280) <= ceil(elements / 1024)` and
+     * `ceil(elements / 2560) <= ceil(elements / 1024)`, every admitted layout owns
+     * sufficient flag lanes for Mode 2.
      *
-     * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) and single-shot FP32 allgathers
-     * (`launchROCmPeerPushAllGatherFP32`) always stay in Mode 1 (`PeerPushLayout::blocksFor`,
-     * 256 threads x 4 floats = 1,024 elements/block): 1x16B Float4/thread avoids the
-     * two-phase read/reduce stall of 2xFloat4 while sharing Mode 1 epochs with AllGather
-     * so decode never pays a Mode 1 <-> Mode 2 transition barrier.
+     * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) stay in Mode 1
+     * (`PeerPushLayout::blocksFor`, 256 threads x 4 floats = 1,024 elements/block).
      */
     inline constexpr std::size_t rocmPeerPushSmallThreads = 320u;
     inline constexpr std::size_t rocmPeerPushSmallElementsPerBlock = 8u * rocmPeerPushSmallThreads;
     inline constexpr std::size_t rocmPeerPushSmallMaxElements = 32768u;
+    inline constexpr std::size_t rocmPeerPushAllGatherMode2ElementsPerBlock = 4u * rocmPeerPushSmallThreads;
+    static_assert(rocmPeerPushAllGatherMode2ElementsPerBlock * sizeof(float) ==
+                  rocmPeerPushSmallElementsPerBlock * 2u,
+                  "Mode 2 FP32 AllGather and FP16 AllReduce must share exact per-block inbox byte boundaries");
+
+    [[nodiscard]] constexpr std::size_t rocmPeerPushAllGather1ShotBlocksFor(std::size_t elements) noexcept
+    {
+        return elements ? (elements - 1u) / rocmPeerPushAllGatherMode2ElementsPerBlock + 1u : 0u;
+    }
 
     [[nodiscard]] constexpr bool rocmPeerPushFP16UsesSmallDirect(
         const PeerPushLayout &layout, std::size_t elements) noexcept
