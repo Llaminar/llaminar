@@ -103,8 +103,13 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         invalid.partial = invalid.partial.first(n - 1);
         EXPECT_THROW((void)backend::DecodeOutputProgram::preparePartial(device, invalid, 7u,
             llaminar2::NativeCoResidencyReservation::none()), std::invalid_argument);
+        auto noRaw = partialBinding;
+        noRaw.raw.reset();
+        const auto noRawProgram = backend::DecodeOutputProgram::preparePartial(device, noRaw, 7u,
+            llaminar2::NativeCoResidencyReservation::none());
         EXPECT_NE(program.captureIdentity(), partialProgram.captureIdentity());
-        llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal), partialOnly(stream_, ordinal);
+        llaminar2::CUDAGraphCapture control(stream_, ordinal), candidate(stream_, ordinal), partialOnly(stream_, ordinal),
+            partialWithoutRaw(stream_, ordinal);
         ASSERT_TRUE(control.beginCapture());
         gpu_->groupedProjection(a, stream_);
         if (const auto *native = std::get_if<backend::NativeDecodeProjection>(&weights))
@@ -156,7 +161,11 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         partialProgram.record(stream_, 7u);
         ASSERT_TRUE(partialOnly.endCapture());
         EXPECT_EQ(partialOnly.computeNodeCount(), 1u);
-        ASSERT_TRUE(control.instantiate() && candidate.instantiate() && partialOnly.instantiate());
+        ASSERT_TRUE(partialWithoutRaw.beginCapture());
+        noRawProgram.record(stream_, 7u);
+        ASSERT_TRUE(partialWithoutRaw.endCapture());
+        EXPECT_EQ(partialWithoutRaw.computeNodeCount(), 1u);
+        ASSERT_TRUE(control.instantiate() && candidate.instantiate() && partialOnly.instantiate() && partialWithoutRaw.instantiate());
 
         for (const int seed : {446, 0, 488, 446})
         {
@@ -180,6 +189,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             EXPECT_EQ(rawB, rawGuard);
             EXPECT_NE(rawA, rawGuard);
             EXPECT_EQ(rawPartial, rawA);
+            const auto [lowNoRaw, projectionNoRaw, trunkNoRaw, packNoRaw, noRawRing] = replay(partialWithoutRaw);
+            EXPECT_EQ(noRawRing, rawGuard);
             const auto bytesMatch = [](const auto &lhs, const auto &rhs) {
                 return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(lhs.front())) == 0;
             };
@@ -191,6 +202,10 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
             EXPECT_TRUE(bytesMatch(projectionA, projectionPartial));
             EXPECT_TRUE(bytesMatch(packA, packPartial));
             EXPECT_TRUE(bytesMatch(initial, trunkPartial)) << "HC must wait for the real graph TP sum";
+            EXPECT_TRUE(bytesMatch(lowPartial, lowNoRaw));
+            EXPECT_TRUE(bytesMatch(projectionPartial, projectionNoRaw));
+            EXPECT_TRUE(bytesMatch(packPartial, packNoRaw));
+            EXPECT_TRUE(bytesMatch(initial, trunkNoRaw));
             EXPECT_EQ(lowB.front(), lowGuard.front());
             EXPECT_EQ(lowB.back(), lowGuard.back());
             EXPECT_EQ(projectionB.front(), projectionGuard.front());

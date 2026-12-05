@@ -69,7 +69,7 @@ namespace
         DecodeOutputScratch &scratch, cooperative_groups::grid_group grid)
     {
         static_assert(kThreads == floating::kOriginalBlockThreads);
-        if constexpr (!WriteHC)
+        if constexpr (!WriteHC && (Kind == Program::Q8 || Kind == Program::Native))
         {
             if (args.raw.ring && blockIdx.x == 0u)
             {
@@ -138,6 +138,16 @@ namespace
     {
         __shared__ DecodeOutputScratch scratch;
         publishDecodeAttentionOutput<Kind, WriteHC>(args, scratch, cooperative_groups::this_grid());
+        if constexpr (!WriteHC && Kind != Program::Q8 && Kind != Program::Native)
+        {
+            // Raw retirement consumes the preceding attention's KV/position,
+            // not the projection. In the floating leaf, the final column's
+            // CTA join already releases scratch. Pack at the end so these
+            // temporaries do not cross a projection grid join or require a
+            // second barrier. Both publications have the same captured owner.
+            if (args.raw.ring && blockIdx.x == 0u)
+                cuda_detail::packRawRingRow(args.raw, 0, cuda_detail::contiguousStart(args.raw.positions, 0), scratch.raw);
+        }
     }
 
     /** @return The compiled entry for the original arithmetic and explicit graph output role. */
