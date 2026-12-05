@@ -43,6 +43,13 @@ namespace llaminar2
         BufferId id = BufferId::HIDDEN_STATE;
     };
 
+    /** @brief Explicit ungated epilogue for models whose shared expert has no input sigmoid. */
+    struct MoEIntermediateShardUngatedSharedFold
+    {
+        MoEIntermediateShardTensorBinding shared;
+        MoEIntermediateShardTensorBinding combined;
+    };
+
     /** @brief Immutable row execution shape, independent of the number of currently live rows. */
     enum class MoEIntermediateShardRowMode { Decode, Grouped };
 
@@ -72,6 +79,7 @@ namespace llaminar2
         MoEIntermediateShardTensorBinding routing_weights;
         MoEIntermediateShardTensorBinding route_partials; ///< FP32 [rows,top_k,H], not a wire payload.
         MoEIntermediateShardTensorBinding output; ///< FP32 [rows,H] for a local fold; absent for route slots.
+        std::optional<MoEIntermediateShardUngatedSharedFold> ungated_shared_fold;
     };
 
     /**
@@ -194,9 +202,6 @@ namespace llaminar2
     /** @brief Frozen local execution composition, independent of the final native collective. */
     enum class MoEIntermediateShardFFNExecution { Staged, ResidentCandidate };
 
-    /** @brief Model-owned shared contribution arithmetic, independent of SwiGLU inside the expert. */
-    enum class MoEIntermediateShardSharedContribution { ReplicatedSigmoidGate, Ungated };
-
     /** @brief Existing shared producer and the one explicitly ordered final FFN collective. */
     struct MoEIntermediateShardFFNFinalization
     {
@@ -207,8 +212,6 @@ namespace llaminar2
         MoEIntermediateShardTensorBinding local_combined; ///< Distinct admitted FP32 H bank, reduced in place.
         TPAllreduceStage::Params final_sum; ///< Original transport/sidebands; must declare CanonicalRankOrder and FP32.
         std::string prefix; ///< Unique graph identity for the local combine and final sum.
-        MoEIntermediateShardSharedContribution shared_contribution =
-            MoEIntermediateShardSharedContribution::ReplicatedSigmoidGate;
     };
 
     /** @brief Complete FFN publication only after the declared native ordered sum. */

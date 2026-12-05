@@ -551,25 +551,18 @@ namespace
         }
     };
 
-    /** @brief Additional original local operands when the model adds a shared partial without a sigmoid. */
-    struct UngatedSharedFold
-    {
-        MoEIntermediateShardTensorBinding shared;
-        MoEIntermediateShardTensorBinding combined;
-    };
-
     /** @brief Thin production compute leaf, with no private scratch or collective authority. */
     class Stage final : public IComputeStage, public IWorkspaceConsumer
     {
     public:
         /** @brief Freeze one phase of the source-authenticated local transaction. */
-        Stage(std::shared_ptr<Binding> binding, Phase phase, std::string name,
-            std::optional<UngatedSharedFold> ungated = std::nullopt)
+        Stage(std::shared_ptr<Binding> binding, Phase phase, std::string name)
             : IComputeStage(binding->device()), binding_(std::move(binding)), phase_(phase), name_(std::move(name)),
-              ungated_(std::move(ungated))
+              ungated_(phase_ == Phase::Fold ? binding_->params.ungated_shared_fold : std::nullopt)
         {
-            if (ungated_ && (phase_ != Phase::Fold || !device().is_cuda() || binding_->directRoutedPublish()))
-                throw std::invalid_argument("Ungated shared fold requires the CUDA original route-slot producer");
+            if (ungated_ && (!device().is_cuda() || binding_->directRoutedPublish() ||
+                !ungated_->shared.tensor || !ungated_->combined.tensor))
+                throw std::invalid_argument("Ungated shared fold requires original CUDA route slots and distinct shared/combined roles");
         }
         /** @return Exact original cold binding, for lossless final FFN lowering only. */
         const std::shared_ptr<Binding> &binding() const noexcept { return binding_; }
@@ -729,7 +722,7 @@ namespace
         const std::shared_ptr<Binding> binding_;
         const Phase phase_;
         const std::string name_;
-        const std::optional<UngatedSharedFold> ungated_;
+        const std::optional<MoEIntermediateShardUngatedSharedFold> ungated_;
         const std::array<MoEIntermediateShardTensorBinding, 3> compute_inputs_{
             binding_->params.hidden, binding_->params.routing_indices, binding_->params.routing_weights};
         const std::array<MoEIntermediateShardTensorBinding, 1> fold_inputs_{binding_->params.route_partials};
@@ -871,15 +864,13 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
     if(finalization.execution!=MoEIntermediateShardFFNExecution::Staged &&
        finalization.execution!=MoEIntermediateShardFFNExecution::ResidentCandidate)
         throw std::invalid_argument("Unknown intermediate-shard FFN execution policy");
-    const bool ungated = finalization.shared_contribution == MoEIntermediateShardSharedContribution::Ungated;
-    if (!ungated && finalization.shared_contribution != MoEIntermediateShardSharedContribution::ReplicatedSigmoidGate)
-        throw std::invalid_argument("Unknown intermediate-shard shared contribution policy");
     const auto *routed_node = graph.getNode(routed.producer);
     const auto *fold = routed_node ? dynamic_cast<const Stage *>(routed_node->stage.get()) : nullptr;
     if (!fold || fold->phase() != Phase::Fold)
         throw std::invalid_argument("Final FFN requires this graph's original intermediate-shard local fold");
     const auto binding = fold->binding();
     const auto &p = binding->params;
+    const auto &ungated = p.ungated_shared_fold;
     const auto same_rows = [](const std::optional<DeviceRowRange> &a, const std::optional<DeviceRowRange> &b) {
         return a.has_value() == b.has_value() && (!a || a->captureIdentity() == b->captureIdentity());
     };
@@ -1109,14 +1100,13 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
         if (!compute || compute->binding() != binding || compute->phase() != Phase::Compute ||
             !graph.hasDependency(routed.producer, compute_name) ||
             graph.hasPath(routed.producer, finalization.shared_ffn_node) ||
-            graph.hasPath(finalization.shared_ffn_node, compute_name))
+            graph.hasPath(finalization.shared_ffn_node, compute_name) ||
+            ungated->shared.tensor != s.output || ungated->shared.id != s.output_buffer_id ||
+            ungated->combined.tensor != combined || ungated->combined.id != finalization.local_combined.id)
             throw std::logic_error("Ungated FFN requires ordered original routed scratch, shared scratch, and fold roles");
         auto sum_stage = std::make_unique<TPAllreduceStage>(std::move(sum));
-        auto combine = std::make_unique<Stage>(binding, Phase::Fold, routed.producer,
-            UngatedSharedFold{{s.output, s.output_buffer_id}, finalization.local_combined});
         // Compute and shared may reuse scratch. Delay the original ordered
         // fold, not the routed projection, and consume shared in that same pass.
-        graph.replaceClosedLocalRegion({routed.producer}, routed.producer, std::move(combine));
         graph.addTypedDependency(finalization.shared_ffn_node, compute_name, GraphDependencyKind::ScratchOrder);
         graph.addTypedDependency(routed.producer, finalization.shared_ffn_node);
         graph.addNode(sum_name, std::move(sum_stage), binding->device());

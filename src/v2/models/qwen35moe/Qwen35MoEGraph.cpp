@@ -2694,6 +2694,11 @@ namespace llaminar2
         local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
             buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
         local.output = {buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)), buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)};
+        // DeepSeek has a shared SwiGLU FFN, but no additional learned sigmoid.
+        if (config_.deepseek_v4 && !config_.moe.shared_expert_gate)
+            local.ungated_shared_fold = MoEIntermediateShardUngatedSharedFold{
+                {buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)), buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)},
+                {buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)}};
         const auto routed = appendMoEIntermediateShardPipeline(graph, local, source);
         // Descriptor export has finished. No executable graph retains this
         // initial reader: the invocation acquires the device epoch itself.
@@ -2778,15 +2783,11 @@ namespace llaminar2
         const auto shared_node = prefix + "shared_expert_ffn";
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);
         graph.addDependency(shared_node, norm);
-        // DeepSeek has a shared SwiGLU FFN, but no additional learned sigmoid.
-        // Its finalizer places shared scratch after routed compute and folds
-        // both partials together before the same explicit native FP32 sum.
-        const bool ungated = config_.deepseek_v4 && !config_.moe.shared_expert_gate;
-        if (!ungated && !rocm_concurrent_dual_q8_shared)
+        // The ungated finalizer puts the shared producer between routed
+        // compute and fold. Gated programs retain their original ordering.
+        if (!local.ungated_shared_fold && !rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
-        if (ungated)
-            finish.shared_contribution = MoEIntermediateShardSharedContribution::Ungated;
         if(config_.flash_next && !mtp && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
             (config_.qfn_resident_ffn_candidate || qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan && config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
