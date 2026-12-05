@@ -182,28 +182,28 @@ TEST_F(Test__CUDAGraphCapture, FinalImportsDoNotAliasLiveLaunchBindings)
 }
 
 /** @brief Record a production deferred chain against the active native owner. */
-cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t, unsigned *);
+cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t, unsigned *, bool siblingSites);
 
-/** @test One selector authenticates separate mutable roles and exact dependency order across nested imports. */
-TEST_F(Test__CUDAGraphCapture, ImportedNativeGridRolesRetainIndependentGeometry)
+/** @brief Exercise cloned and nested imports without letting a disabled role retain stale grid work. */
+static void proveImportedNativeGridRoles(IWorkerGPUContext &ctx, bool siblingSites)
 {
-    ctx().submitAndWait([&] {
-        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+    ctx.submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx.defaultStream());
         unsigned *words = nullptr;
         constexpr unsigned kInputs = 6;
         ASSERT_EQ(cudaMalloc(&words, kInputs * sizeof(unsigned)), cudaSuccess);
         std::unique_ptr<unsigned, decltype(&cudaFree)> storage(words, cudaFree);
-        auto source = ctx().createGraphCapture(stream);
+        auto source = ctx.createGraphCapture(stream);
         ASSERT_TRUE(source->beginCapture());
-        ASSERT_EQ(recordCUDALiveLaunchChainProof(stream, words), cudaSuccess);
+        ASSERT_EQ(recordCUDALiveLaunchChainProof(stream, words, siblingSites), cudaSuccess);
         ASSERT_TRUE(source->endCapture());
         ASSERT_TRUE(source->instantiate());
         EXPECT_EQ(source->computeNodeCount(), 3u);
         EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*source).loweredLiveLaunchSiteCount(), 2u);
-        auto nested = ctx().createGraphCapture(stream);
+        auto nested = ctx.createGraphCapture(stream);
         const std::array steps{GPUOrderedTimelineStep{.name = "live role chain", .capture = source.get()}};
         ASSERT_TRUE(nested->buildOrderedTimelineTransaction(steps));
-        auto parent = ctx().createGraphCapture(stream);
+        auto parent = ctx.createGraphCapture(stream);
         const std::array imports{
             DeviceControlledLoopFragment{.name = "first live role import", .capture = nested.get()},
             DeviceControlledLoopFragment{.name = "second live role import", .capture = nested.get()},
@@ -222,9 +222,21 @@ TEST_F(Test__CUDAGraphCapture, ImportedNativeGridRolesRetainIndependentGeometry)
             ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
             // The first import sees first completed increments; the next sees twice that count.
             EXPECT_EQ(observed, (std::array<unsigned, kInputs>{first, second, 2u * first,
-                second * (2u + 3u * first), 0u, kGuard}));
+                second * (2u + 3u * first), 0u, siblingSites ? 0u : kGuard}));
         }
     });
+}
+
+/** @test One selector authenticates separate mutable roles in one native chain. */
+TEST_F(Test__CUDAGraphCapture, ImportedNativeGridRolesRetainIndependentGeometry)
+{
+    proveImportedNativeGridRoles(ctx(), false);
+}
+
+/** @test Keep per-role geometry and original completion edges across sibling children and nested imports. */
+TEST_F(Test__CUDAGraphCapture, ImportedSharedControllerReplaysSiblingGridRoles)
+{
+    proveImportedNativeGridRoles(ctx(), true);
 }
 
 /** @brief Verify native simultaneous residency for the proof's largest submitted grid. */

@@ -93,11 +93,11 @@ cudaError_t recordCUDALiveLaunchProof(cudaStream_t stream, const unsigned *live,
 #endif
 }
 
-/** @brief Record two real kernel roles sharing one selector, with no updater in the source definition. */
-cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state)
+/** @brief Record two live roles in one contribution or across a real intervening captured operation. */
+cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state, bool siblingSites)
 {
 #if CUDART_VERSION < 13000
-    (void)stream; (void)state;
+    (void)stream; (void)state; (void)siblingSites;
     return cudaErrorNotSupported;
 #else
     cudaGraphDeviceNode_t first{}, second{};
@@ -117,7 +117,19 @@ cudaError_t recordCUDALiveLaunchChainProof(cudaStream_t stream, unsigned *state)
         {{.func = reinterpret_cast<void *>(consumeFirstRole), .gridDim = dim3(1), .blockDim = dim3(1),
           .kernelParams = second_args}},
     };
-    return llaminar2::appendCUDADeferredKernelChain(stream, control, 3u, roles);
+    if (!siblingSites) return llaminar2::appendCUDADeferredKernelChain(stream, control, 3u, roles);
+    using llaminar2::CUDASharedDeferredKernelGroup;
+    auto group = std::make_shared<const CUDASharedDeferredKernelGroup>(CUDASharedDeferredKernelGroup{2});
+    // Reject a foreign or out-of-order role before it can modify the graph.
+    if (llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 1, nullptr, 0, {roles + 1, 1}) != cudaErrorInvalidValue)
+        return cudaErrorUnknown;
+    auto status = llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 0, &control, 3, {roles, 1});
+    if (status == cudaSuccess) status = cudaMemsetAsync(state + 5, 0, sizeof(unsigned), stream);
+    if (status == cudaSuccess) status = llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 1, nullptr, 0, {roles + 1, 1});
+    if (status == cudaSuccess &&
+        llaminar2::appendCUDASharedDeferredKernelChain(stream, group, 1, nullptr, 0, {roles + 1, 1}) != cudaErrorInvalidValue)
+        return cudaErrorUnknown;
+    return status;
 #endif
 }
 
