@@ -319,18 +319,21 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
         const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
                                        NativeQuantisedMetadataRepresentation::SuperblockCoded);
         if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+            const auto sc_view = full_hc_native::makeSlcBufferView(scales);
             const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
             const unsigned bit_shift = waveUniform(nativeQuantisedLayoutCodeBitShift(metadata_layout));
             const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
             const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
-            const std::uint16_t sb_d0 = globalWeight<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
-            const std::uint16_t sb_d1 = globalWeight<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col);
-            const auto* sc_u8 = reinterpret_cast<const std::uint8_t*>(scales);
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
             const auto load_iq4xs = [&](unsigned bk, int4& w, std::uint16_t& c16) {
-                const std::size_t lin = std::size_t(bk) * N + col;
-                w = full_hc_native::ntWeightRead<int4>(payload + lin * 16u);
-                const std::size_t bit = std::size_t(bit_shift) + lin * 6u;
-                c16 = globalWeight<std::uint16_t>(sc_u8 + (bit >> 3));
+                const std::uint32_t lin = bk * N + col;
+                w = full_hc_native::slcBufLoadInt4(pay_view, lin * 16u);
+                const std::uint32_t bit = bit_shift + lin * 6u;
+                c16 = full_hc_native::slcBufLoadU16(sc_view, bit >> 3);
             };
             const auto consume_iq4xs = [&](unsigned bk, int4 w, std::uint16_t c16) -> float {
                 const std::size_t lin = std::size_t(bk) * N + col;
@@ -375,16 +378,17 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
                                           NativeQuantisedMetadataRepresentation::SuperblockCoded);
         const std::uint16_t* p_plane = waveUniform(is_coded ? mins : scales);
         const std::uint16_t* s_plane = waveUniform(is_coded ? scales : mins);
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
         const unsigned p_shift = waveUniform(is_coded ? 3u : 0u);
         const unsigned p_phase = waveUniform(is_coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
         const auto load_q6k = [&](unsigned bk, int4& ql, std::uint64_t& qh64, std::uint32_t& sp) {
-            const std::size_t lin = std::size_t(bk) * N + col;
-            const std::uint8_t* src = payload + lin * 24u;
-            ql = full_hc_native::ntWeightRead<int4>(src);
-            qh64 = full_hc_native::ntWeightRead<std::uint64_t>(src + 16u);
+            const std::uint32_t lin = bk * N + col;
+            const std::uint32_t off = lin * 24u;
+            ql = full_hc_native::slcBufLoadInt4(pay_view, off);
+            qh64 = full_hc_native::slcBufLoadU64(pay_view, off + 16u);
             const std::size_t p_idx = std::size_t((bk + p_phase) >> p_shift) * N + col;
-            const std::uint32_t pr = globalWeight<std::uint16_t>(p_plane + p_idx);
-            const std::uint32_t sc = globalWeight<std::uint16_t>(s_plane + lin);
+            const std::uint32_t pr = full_hc_native::ntWeightRead<std::uint16_t>(p_plane + p_idx);
+            const std::uint32_t sc = full_hc_native::ntWeightRead<std::uint16_t>(s_plane + lin);
             sp = pr | (sc << 16);
         };
         const auto consume_q6k = [&](unsigned bk, int4 ql, std::uint64_t qh64, std::uint32_t sp) -> float {
@@ -419,16 +423,19 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
         const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
                                        NativeQuantisedMetadataRepresentation::SuperblockCoded);
         if (__builtin_expect(coded && (b_last - b_first) <= 8u, 1)) {
+            const auto pay_view = full_hc_native::makeSlcBufferView(payload);
             const unsigned sb_phase = waveUniform(nativeQuantisedLayoutPhase(metadata_layout));
             const unsigned sb_idx0 = (b_first + sb_phase) >> 3;
             const unsigned sb_idx_end = (b_last - 1u + sb_phase) >> 3;
-            const std::uint16_t sb_d0 = globalWeight<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
-            const std::uint16_t sb_d1 = globalWeight<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col);
+            const std::uint16_t sb_d0 = full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx0) * N + col);
+            const std::uint16_t sb_d1 = (sb_idx_end != sb_idx0)
+                ? full_hc_native::ntWeightRead<std::uint16_t>(mins + std::size_t(sb_idx_end) * N + col)
+                : sb_d0;
             const auto load_iq3xxs = [&](unsigned bk, uint2& idx, std::uint32_t& sgn) {
-                const std::uint8_t* src = payload + (std::size_t(bk) * N + col) * 12u;
-                idx.x = full_hc_native::ntWeightRead<std::uint32_t>(src);
-                idx.y = full_hc_native::ntWeightRead<std::uint32_t>(src + 4u);
-                sgn = full_hc_native::ntWeightRead<std::uint32_t>(src + 8u);
+                const uint3 raw = full_hc_native::slcBufLoadUint3(pay_view, (bk * N + col) * 12u);
+                idx.x = raw.x;
+                idx.y = raw.y;
+                sgn = raw.z;
             };
             const auto consume_iq3xxs = [&](unsigned bk, uint2 idx, std::uint32_t sgn) -> float {
                 const std::uint32_t code4 = ((sgn >> 7) & 1u) | (((sgn >> 15) & 1u) << 1) |
@@ -717,28 +724,30 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                     nativeQuantisedLayoutRepresentation(mlay) ==
                     NativeQuantisedMetadataRepresentation::SuperblockCoded);
                 if (__builtin_expect(is_coded && f_blocks <= 8u, 1)) {
+                    const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+                    const auto sc_view = full_hc_native::makeSlcBufferView(sc);
                     const unsigned phase = waveUniform(nativeQuantisedLayoutPhase(mlay));
                     const unsigned cbs = waveUniform(nativeQuantisedLayoutCodeBitShift(mlay));
                     const unsigned sb0 = phase >> 3;
                     const unsigned sb1 = (f_blocks - 1u + phase) >> 3;
-                    const std::uint32_t mn0 = globalWeight<std::uint32_t>(
+                    const std::uint32_t mn0 = full_hc_native::ntWeightRead<std::uint32_t>(
                         reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb0) * H + safe_col);
                     const std::uint32_t mn1 = waveUniform(sb1 != sb0)
-                        ? globalWeight<std::uint32_t>(
+                        ? full_hc_native::ntWeightRead<std::uint32_t>(
                               reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb1) * H + safe_col)
                         : mn0;
-                    const auto* sc_u8 = reinterpret_cast<const std::uint8_t*>(sc);
 
                     const auto load_coded_b = [&](unsigned b, int4& wv, std::uint32_t& qhv,
                                                   std::uint32_t& m_lo, std::uint8_t& m_sh) {
-                        const std::size_t idx = std::size_t(b) * H + safe_col;
-                        wv = full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes);
+                        const std::uint32_t idx = b * H + safe_col;
+                        const std::uint32_t off = idx * static_cast<std::uint32_t>(kDownPayBytes);
+                        wv = full_hc_native::slcBufLoadInt4(pay_view, off);
                         if constexpr (DownCB == 7u)
-                            qhv = full_hc_native::ntWeightRead<std::uint32_t>(pay + idx * kDownPayBytes + 16u);
+                            qhv = full_hc_native::slcBufLoadU32(pay_view, off + 16u);
                         else
                             qhv = 0u;
-                        const std::size_t bit = std::size_t(cbs) + idx * 12u;
-                        m_lo = globalWeightUnalignedU32(sc_u8 + (bit >> 3));
+                        const std::uint32_t bit = cbs + idx * 12u;
+                        m_lo = full_hc_native::slcBufLoadU32(sc_view, bit >> 3);
                         m_sh = static_cast<std::uint8_t>(bit & 7u);
                     };
                     const auto cons_coded_b = [&](unsigned b, int4 w, std::uint32_t qh_bits,
@@ -803,13 +812,14 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                     }
                 }
             } else if constexpr (DownCB == 19u) {
-                // Q8_0: 1-in-flight NT 2x dwordx4 (2048 B/wave, <= 52 VGPRs, 0 spills across all GateCB pairs).
+                // Q8_0: 1-in-flight slc-only 2x dwordx4 (2048 B/wave, <= 52 VGPRs, 0 spills across all GateCB pairs).
+                const auto pay_view = full_hc_native::makeSlcBufferView(pay);
 #pragma unroll 1
                 for (unsigned b = 0u; b < f_blocks; ++b) {
-                    const std::size_t idx = std::size_t(b) * H + safe_col;
-                    const int4 wl = full_hc_native::ntWeightRead<int4>(pay + idx * 32u);
-                    const int4 wh = full_hc_native::ntWeightRead<int4>(pay + idx * 32u + 16u);
-                    const std::uint16_t sv = globalWeight<std::uint16_t>(sc + idx);
+                    const std::uint32_t idx = b * H + safe_col;
+                    const int4 wl = full_hc_native::slcBufLoadInt4(pay_view, idx * 32u);
+                    const int4 wh = full_hc_native::slcBufLoadInt4(pay_view, idx * 32u + 16u);
+                    const std::uint16_t sv = full_hc_native::ntWeightRead<std::uint16_t>(sc + idx);
                     const auto* q8_blk = q8_lds + base_q8 + b;
                     const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
                     const int4 a0 = ldsLoadInt4(a128, 0u);
@@ -877,14 +887,15 @@ __device__ __forceinline__ void fastDownExpertPerWave(
         const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
         const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
         if constexpr (SharedCB == 19u) {
+            const auto sh_pay_view = full_hc_native::makeSlcBufferView(sh_pay);
 #pragma unroll 1
             for (unsigned sb = sh_w; sb < s_blocks; sb += sh_waves) {
                 float contrib = 0.0f;
                 if (sh_rdy) {
-                    const std::size_t idx = std::size_t(sb) * H + safe_col;
-                    const int4 wl = full_hc_native::ntWeightRead<int4>(sh_pay + idx * 32u);
-                    const int4 wh = full_hc_native::ntWeightRead<int4>(sh_pay + idx * 32u + 16u);
-                    const std::uint16_t sv = globalWeight<std::uint16_t>(sh_sc + idx);
+                    const std::uint32_t idx = sb * H + safe_col;
+                    const int4 wl = full_hc_native::slcBufLoadInt4(sh_pay_view, idx * 32u);
+                    const int4 wh = full_hc_native::slcBufLoadInt4(sh_pay_view, idx * 32u + 16u);
+                    const std::uint16_t sv = full_hc_native::ntWeightRead<std::uint16_t>(sh_sc + idx);
                     const auto* q8_blk = q8_lds + routed_items + sb;
                     const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
                     const int4 a0 = ldsLoadInt4(a128, 0u);

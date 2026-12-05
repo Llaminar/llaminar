@@ -422,6 +422,7 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
         const unsigned total_tasks = blocks * cols;
         const auto col_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(cols);
 
+        const auto pay_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(pay_base);
         const auto load_q6k = [&](unsigned t, uint4& ql, uint2& qh01,
                                   std::uint16_t& primary, std::uint16_t& secondary, unsigned& blk_out) {
             unsigned blk = 0u, lc = 0u;
@@ -430,11 +431,14 @@ __device__ __forceinline__ void completeProjectionFlatQ6K(
             const unsigned col = cb + lc;
             const unsigned elem = blk * n_cols + col;
             const unsigned pay_off = elem * 24u;
-            ql = native_global_weight_read<uint4>(pay_base + pay_off);
-            qh01 = native_global_weight_read<uint2>(pay_base + pay_off + 16u);
+            const int4 ql_i = llaminar2::rocm::full_hc_native::slcBufLoadInt4(pay_view, pay_off);
+            ql = make_uint4(static_cast<unsigned>(ql_i.x), static_cast<unsigned>(ql_i.y),
+                            static_cast<unsigned>(ql_i.z), static_cast<unsigned>(ql_i.w));
+            const std::uint64_t qh64 = llaminar2::rocm::full_hc_native::slcBufLoadU64(pay_view, pay_off + 16u);
+            qh01 = make_uint2(static_cast<unsigned>(qh64), static_cast<unsigned>(qh64 >> 32));
             const unsigned p_idx = ((blk + p_phase) >> p_shift) * n_cols + col;
-            primary = native_global_weight_read<std::uint16_t>(p_plane_bytes + (p_idx << 1));
-            secondary = native_global_weight_read<std::uint16_t>(s_plane_bytes + (elem << 1));
+            primary = llaminar2::rocm::full_hc_native::ntWeightRead<std::uint16_t>(p_plane_bytes + (p_idx << 1));
+            secondary = llaminar2::rocm::full_hc_native::ntWeightRead<std::uint16_t>(s_plane_bytes + (elem << 1));
         };
         const auto unpack_q6k_hi2 = [](std::uint32_t qh_byte) -> std::uint32_t {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)

@@ -126,6 +126,87 @@ __device__ __forceinline__ T ntWeightRead(const void* pointer) {
  return weightRead<T>(pointer);
 #endif
 }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+/**
+ * @brief Wave-uniform raw buffer descriptor for GFX9 `slc`-only (L1-cached, L2-bypass) reads.
+ *
+ * Unlike `__builtin_nontemporal_load` (`glc + slc`), `aux = 2` (`slc` without `glc`) keeps the
+ * CU L1 vector cache active so straddling codebooks (20B Q5_K, 24B Q6_K, 12B IQ3_XXS) coalesce
+ * across 64B cache lines at full HBM2 bandwidth while bypassing L2 to preserve L2-hot state.
+ */
+struct SlcBufferView {
+ __amdgpu_buffer_rsrc_t rsrc;
+};
+using SlcRawUint4 = std::uint32_t __attribute__((ext_vector_type(4)));
+using SlcRawUint3 = std::uint32_t __attribute__((ext_vector_type(3)));
+using SlcRawUint2 = std::uint32_t __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ SlcBufferView makeSlcBufferView(const void* base) noexcept {
+ const auto bits = reinterpret_cast<std::uintptr_t>(base);
+ const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits)));
+ const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(bits >> 32)));
+ void* uniform_base = reinterpret_cast<void*>((std::uintptr_t(hi) << 32) | std::uintptr_t(lo));
+ return {__builtin_amdgcn_make_buffer_rsrc(uniform_base, 0, 0x7FFFFFFFu, 0x00020000u)};
+}
+__device__ __forceinline__ int4 slcBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint4 r = __builtin_amdgcn_raw_buffer_load_b128(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return make_int4(static_cast<int>(r[0]), static_cast<int>(r[1]),
+                  static_cast<int>(r[2]), static_cast<int>(r[3]));
+}
+__device__ __forceinline__ uint3 slcBufLoadUint3(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint3 r = __builtin_amdgcn_raw_buffer_load_b96(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return make_uint3(r[0], r[1], r[2]);
+}
+__device__ __forceinline__ std::uint64_t slcBufLoadU64(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const SlcRawUint2 r = __builtin_amdgcn_raw_buffer_load_b64(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+ return std::uint64_t(r[0]) | (std::uint64_t(r[1]) << 32);
+}
+__device__ __forceinline__ std::uint32_t slcBufLoadU32(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return __builtin_amdgcn_raw_buffer_load_b32(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+}
+__device__ __forceinline__ std::uint16_t slcBufLoadU16(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return __builtin_amdgcn_raw_buffer_load_b16(
+  v.rsrc, static_cast<std::int32_t>(voff), static_cast<std::int32_t>(soff), 2);
+}
+#else
+struct SlcBufferView {
+ const std::uint8_t* base;
+};
+__device__ __forceinline__ SlcBufferView makeSlcBufferView(const void* base) noexcept {
+ return {static_cast<const std::uint8_t*>(base)};
+}
+__device__ __forceinline__ int4 slcBufLoadInt4(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return ntWeightRead<int4>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ uint3 slcBufLoadUint3(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ const std::uint8_t* p = v.base + std::size_t(voff) + std::size_t(soff);
+ return make_uint3(ntWeightRead<std::uint32_t>(p),
+                   ntWeightRead<std::uint32_t>(p + 4u),
+                   ntWeightRead<std::uint32_t>(p + 8u));
+}
+__device__ __forceinline__ std::uint64_t slcBufLoadU64(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return ntWeightRead<std::uint64_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ std::uint32_t slcBufLoadU32(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return weightRead<std::uint32_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+__device__ __forceinline__ std::uint16_t slcBufLoadU16(
+ SlcBufferView v, std::uint32_t voff, std::uint32_t soff = 0u) noexcept {
+ return weightRead<std::uint16_t>(v.base + std::size_t(voff) + std::size_t(soff));
+}
+#endif
 /** @brief Qualified global-address weight acquisition for the sole canonical up body. */
 struct GlobalWeightReader {
  /** @brief Load the existing operand without changing its numeric interpretation.

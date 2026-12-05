@@ -1039,43 +1039,74 @@ __device__ __forceinline__ FastBlockOperand<CB> fastPreloadBlockPtr(
     constexpr unsigned n4 = rem8 / 4u;
     constexpr unsigned rem4 = rem8 % 4u;
     unsigned widx = 0u;
-    if constexpr (n16 > 0u) {
-#pragma unroll
-        for (unsigned v = 0u; v < n16; ++v) {
-            const int4 data = NonTemporal
-                ? full_hc_native::ntWeightRead<int4>(src + v * 16u)
-                : globalWeight<int4>(src + v * 16u);
-            op.words[widx + 0u] = static_cast<std::uint32_t>(data.x);
-            op.words[widx + 1u] = static_cast<std::uint32_t>(data.y);
-            op.words[widx + 2u] = static_cast<std::uint32_t>(data.z);
-            op.words[widx + 3u] = static_cast<std::uint32_t>(data.w);
-            widx += 4u;
-        }
-    }
-    if constexpr (n8 > 0u) {
-        if constexpr (NonTemporal && ((bytes % 8u) == 0u)) {
-            const std::uint64_t data = full_hc_native::ntWeightRead<std::uint64_t>(src + n16 * 16u);
-            op.words[widx + 0u] = static_cast<std::uint32_t>(data);
-            op.words[widx + 1u] = static_cast<std::uint32_t>(data >> 32);
+    if constexpr (NonTemporal) {
+        const auto pay_view = full_hc_native::makeSlcBufferView(payload);
+        const std::uint32_t base_off = static_cast<std::uint32_t>(lin * bytes);
+        if constexpr (bytes == 12u) {
+            const uint3 data = full_hc_native::slcBufLoadUint3(pay_view, base_off);
+            op.words[0] = data.x;
+            op.words[1] = data.y;
+            op.words[2] = data.z;
+            widx = 3u;
         } else {
+            if constexpr (n16 > 0u) {
+#pragma unroll
+                for (unsigned v = 0u; v < n16; ++v) {
+                    const int4 data = full_hc_native::slcBufLoadInt4(pay_view, base_off + v * 16u);
+                    op.words[widx + 0u] = static_cast<std::uint32_t>(data.x);
+                    op.words[widx + 1u] = static_cast<std::uint32_t>(data.y);
+                    op.words[widx + 2u] = static_cast<std::uint32_t>(data.z);
+                    op.words[widx + 3u] = static_cast<std::uint32_t>(data.w);
+                    widx += 4u;
+                }
+            }
+            if constexpr (n8 > 0u) {
+                const std::uint64_t data = full_hc_native::slcBufLoadU64(pay_view, base_off + n16 * 16u);
+                op.words[widx + 0u] = static_cast<std::uint32_t>(data);
+                op.words[widx + 1u] = static_cast<std::uint32_t>(data >> 32);
+                widx += 2u;
+            }
+            if constexpr (n4 > 0u) {
+                op.words[widx] = full_hc_native::slcBufLoadU32(pay_view, base_off + n16 * 16u + n8 * 8u);
+                ++widx;
+            }
+            if constexpr (rem4 > 0u) {
+                std::uint32_t tail = 0u;
+#pragma unroll
+                for (unsigned b = 0u; b < rem4; ++b)
+                    tail |= std::uint32_t(globalWeight<std::uint8_t>(src + n16 * 16u + n8 * 8u + n4 * 4u + b)) << (b * 8u);
+                op.words[widx] = tail;
+            }
+        }
+    } else {
+        if constexpr (n16 > 0u) {
+#pragma unroll
+            for (unsigned v = 0u; v < n16; ++v) {
+                const int4 data = globalWeight<int4>(src + v * 16u);
+                op.words[widx + 0u] = static_cast<std::uint32_t>(data.x);
+                op.words[widx + 1u] = static_cast<std::uint32_t>(data.y);
+                op.words[widx + 2u] = static_cast<std::uint32_t>(data.z);
+                op.words[widx + 3u] = static_cast<std::uint32_t>(data.w);
+                widx += 4u;
+            }
+        }
+        if constexpr (n8 > 0u) {
             const uint2 data = globalWeight<uint2>(src + n16 * 16u);
             op.words[widx + 0u] = data.x;
             op.words[widx + 1u] = data.y;
+            widx += 2u;
         }
-        widx += 2u;
-    }
-    if constexpr (n4 > 0u) {
-        op.words[widx] = NonTemporal
-            ? full_hc_native::ntWeightRead<std::uint32_t>(src + n16 * 16u + n8 * 8u)
-            : globalWeight<std::uint32_t>(src + n16 * 16u + n8 * 8u);
-        ++widx;
-    }
-    if constexpr (rem4 > 0u) {
-        std::uint32_t tail = 0u;
+        if constexpr (n4 > 0u) {
+            op.words[widx] = globalWeight<std::uint32_t>(src + n16 * 16u + n8 * 8u);
+            ++widx;
+        }
+        if constexpr (rem4 > 0u) {
+            std::uint32_t tail = 0u;
 #pragma unroll
-        for (unsigned b = 0u; b < rem4; ++b)
-            tail |= std::uint32_t(globalWeight<std::uint8_t>(src + n16 * 16u + n8 * 8u + n4 * 4u + b)) << (b * 8u);
-        op.words[widx] = tail;
+            for (unsigned b = 0u; b < rem4; ++b)
+                tail |= std::uint32_t(globalWeight<std::uint8_t>(src + n16 * 16u + n8 * 8u + n4 * 4u + b)) << (b * 8u);
+            op.words[widx] = tail;
+        }
     }
     if constexpr (PreloadedMeta) {
         op.scale_pair = panel_scale_pair;
@@ -2320,15 +2351,16 @@ __device__ __forceinline__ void fastSharedGateUpTile32(
         const unsigned out_off = role * 16u * 32u;
         float acc = 0.0f;
         if (rdy && part < r_parts && bf < bl) {
-            std::size_t elem = std::size_t(bf) * S + col;
-            int4 w_cur = full_hc_native::ntWeightRead<int4>(pay + elem * 32u + half_part * 16u);
-            std::uint16_t s_cur = (half_part == 0u) ? globalWeight<std::uint16_t>(sc + elem) : 0u;
+            const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+            std::uint32_t elem = bf * S + col;
+            int4 w_cur = full_hc_native::slcBufLoadInt4(pay_view, elem * 32u + half_part * 16u);
+            std::uint16_t s_cur = (half_part == 0u) ? full_hc_native::ntWeightRead<std::uint16_t>(sc + elem) : 0u;
             unsigned b = bf;
 #pragma unroll 1
             for (; b + 1u < bl; ++b) {
-                const std::size_t next_elem = elem + S;
-                const int4 w_nxt = full_hc_native::ntWeightRead<int4>(pay + next_elem * 32u + half_part * 16u);
-                const std::uint16_t s_nxt = (half_part == 0u) ? globalWeight<std::uint16_t>(sc + next_elem) : 0u;
+                const std::uint32_t next_elem = elem + S;
+                const int4 w_nxt = full_hc_native::slcBufLoadInt4(pay_view, next_elem * 32u + half_part * 16u);
+                const std::uint16_t s_nxt = (half_part == 0u) ? full_hc_native::ntWeightRead<std::uint16_t>(sc + next_elem) : 0u;
                 const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_lds[b].codes);
                 const int4 aq = ldsLoadInt4(a128, half_part);
                 int d = 0;
@@ -3018,23 +3050,24 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             const unsigned col = first + lc;
             const std::size_t e0 = std::size_t(b0) * F + col;
             if (__builtin_expect(coded, 1)) {
-                // Zero-clamp NT 16B Q4_K + branch-free 3-in-flight superblock-coded pipeline (vmcnt(4)).
+                // Zero-clamp slc-only (L1-cached, L2-bypass) 2-in-flight Q4_K pipeline (16 VMEM/SIMD exact cap).
+                const auto pay_view = full_hc_native::makeSlcBufferView(pay);
+                const auto sc_view = full_hc_native::makeSlcBufferView(sc);
                 const unsigned sb_idx0 = (b0 + sb_phase) >> 3;
                 const unsigned sb_idx4 = (b0 + 4u + sb_phase) >> 3;
                 const auto* mn32 = reinterpret_cast<const std::uint32_t*>(mn);
-                const auto* sc_u8 = reinterpret_cast<const std::uint8_t*>(sc);
-                const std::uint32_t sb_w0 = globalWeight<std::uint32_t>(mn32 + std::size_t(sb_idx0) * F + col);
-                const std::uint32_t sb_w1 = globalWeight<std::uint32_t>(mn32 + std::size_t(sb_idx4) * F + col);
+                const std::uint32_t sb_w0 = full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx0) * F + col);
+                const std::uint32_t sb_w1 = (sb_idx4 != sb_idx0)
+                    ? full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx4) * F + col)
+                    : sb_w0;
                 const auto load_q4_code = [&](unsigned k) -> std::uint32_t {
-                    const std::size_t bit = std::size_t(bit_shift) + (e0 + std::size_t(k) * F) * 12u;
-                    return globalWeightUnalignedU32(sc_u8 + (bit >> 3));
+                    const std::uint32_t bit = bit_shift + (static_cast<std::uint32_t>(e0) + k * F) * 12u;
+                    return full_hc_native::slcBufLoadU32(sc_view, bit >> 3);
                 };
-                int4 w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 0u * F) * 16u);
+                int4 w0 = full_hc_native::slcBufLoadInt4(pay_view, (static_cast<std::uint32_t>(e0) + 0u * F) * 16u);
                 std::uint32_t c0 = load_q4_code(0u);
-                int4 w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 1u * F) * 16u);
+                int4 w1 = full_hc_native::slcBufLoadInt4(pay_view, (static_cast<std::uint32_t>(e0) + 1u * F) * 16u);
                 std::uint32_t c1 = load_q4_code(1u);
-                int4 w2 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 2u * F) * 16u);
-                std::uint32_t c2 = load_q4_code(2u);
 
                 const auto q4_step_coded = [&](unsigned k, int4 w, std::uint32_t cword) {
                     const auto* q8_blk = q8_lds + (b0 + k);
@@ -3061,14 +3094,16 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
                         mn_f, __builtin_bit_cast(float, act_meta.x));
                 };
                 q4_step_coded(0u, w0, c0);
-                w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 3u * F) * 16u);
-                c0 = load_q4_code(3u);
+                w0 = full_hc_native::slcBufLoadInt4(pay_view, (static_cast<std::uint32_t>(e0) + 2u * F) * 16u);
+                c0 = load_q4_code(2u);
                 q4_step_coded(1u, w1, c1);
-                w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 4u * F) * 16u);
-                c1 = load_q4_code(4u);
-                q4_step_coded(2u, w2, c2);
-                q4_step_coded(3u, w0, c0);
-                q4_step_coded(4u, w1, c1);
+                w1 = full_hc_native::slcBufLoadInt4(pay_view, (static_cast<std::uint32_t>(e0) + 3u * F) * 16u);
+                c1 = load_q4_code(3u);
+                q4_step_coded(2u, w0, c0);
+                w0 = full_hc_native::slcBufLoadInt4(pay_view, (static_cast<std::uint32_t>(e0) + 4u * F) * 16u);
+                c0 = load_q4_code(4u);
+                q4_step_coded(3u, w1, c1);
+                q4_step_coded(4u, w0, c0);
             } else {
                 // Compact per-block path (legacy/unit layouts) keeps .text small.
 #pragma unroll 1
@@ -3593,22 +3628,23 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
                     acc = rocm_native_quantised_commit_corrected_single_scale_block(acc, d, sc_f, act_sum, mn_f, act_scale);
                 };
                 if constexpr (CompactFastPath) {
-                    // 3-in-flight peeled Q4_K Gate+Up (hits 6.6-7.3 us/L = HBM2 floor, 51 VGPRs, 0 spills!).
-                    int4 w0 = globalWeight<int4>(pay + (e0 + 0u * F) * 16u);
+                    // 2-in-flight NT (glc+slc) peeled Q4_K Gate+Up: keeps 173 MB/tok out of MI50's
+                    // 4 MB L2 cache and stays at 16 VMEM/SIMD exact FIFO cap (zero overflow, -5 VGPRs!).
+                    int4 w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 0u * F) * 16u);
                     std::uint32_t c0 = load_q4_code(0u);
-                    int4 w1 = globalWeight<int4>(pay + (e0 + 1u * F) * 16u);
+                    int4 w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 1u * F) * 16u);
                     std::uint32_t c1 = load_q4_code(1u);
-                    int4 w2 = globalWeight<int4>(pay + (e0 + 2u * F) * 16u);
-                    std::uint32_t c2 = load_q4_code(2u);
                     q4_step(0u, w0, c0);
-                    w0 = globalWeight<int4>(pay + (e0 + 3u * F) * 16u);
-                    c0 = load_q4_code(3u);
+                    w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 2u * F) * 16u);
+                    c0 = load_q4_code(2u);
                     q4_step(1u, w1, c1);
-                    w1 = globalWeight<int4>(pay + (e0 + 4u * F) * 16u);
-                    c1 = load_q4_code(4u);
-                    q4_step(2u, w2, c2);
-                    q4_step(3u, w0, c0);
-                    q4_step(4u, w1, c1);
+                    w1 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 3u * F) * 16u);
+                    c1 = load_q4_code(3u);
+                    q4_step(2u, w0, c0);
+                    w0 = full_hc_native::ntWeightRead<int4>(pay + (e0 + 4u * F) * 16u);
+                    c0 = load_q4_code(4u);
+                    q4_step(3u, w1, c1);
+                    q4_step(4u, w0, c0);
                 } else {
                     int4 w_cur = globalWeight<int4>(pay + (e0 + 0u * F) * 16u);
                     std::uint32_t c_cur = load_q4_code(0u);
