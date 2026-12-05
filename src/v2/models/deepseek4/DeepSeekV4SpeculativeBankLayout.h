@@ -87,6 +87,8 @@ public:
     [[nodiscard]] int contextLimit() const noexcept { return context_; }
     /** @return Original target raw-window slot count. */
     [[nodiscard]] int rawWindow() const noexcept { return window_; }
+    /** @return Largest admitted verifier width including its anchor. */
+    [[nodiscard]] int maxVerifierRows() const noexcept { return maxRows_; }
     /** @return Exact allocated root extent for admission and binding, never a work extent. */
     [[nodiscard]] std::size_t rootBytes(DeepSeekV4PendingBank bank) const { return bytes_.at(index(bank)); }
     /** @return Checked sum of pending arena roots for the physical-memory admission BOM. */

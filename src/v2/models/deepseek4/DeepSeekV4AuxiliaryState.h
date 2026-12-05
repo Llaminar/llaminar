@@ -26,6 +26,7 @@
 #include "../../memory/BufferId.h"
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace llaminar2
@@ -67,6 +68,43 @@ public:
 
     /** @return Immutable archive geometry, also used for prefix storage admission. */
     const deepseek4::DeepSeekV4ArchiveGeometry &archiveGeometry() const noexcept { return params_.geometry; }
+
+    /** @brief Read identity of one original region; does not grant mutation of the committed bank. */
+    struct ReadBank
+    {
+        const TensorBase *tensor;
+        BufferId buffer;
+        std::size_t byteOffset;
+    };
+
+    /** @brief Original committed layer identity and participant-local pending ordinal. */
+    struct ReadLayer
+    {
+        int layer;
+        ReadBank ring, compKV, compScore, compPool, idxKV, idxScore, idxPool;
+        std::size_t participantLayer;
+
+        /** @brief Narrow an original declaration to read permission without copying any payload. */
+        [[nodiscard]] static ReadLayer from(const Layer &layer, std::size_t participantLayer) noexcept
+        {
+            const auto read = [](const Bank &bank) -> ReadBank { return {bank.tensor, bank.buffer, bank.byteOffset}; };
+            return {layer.layer, read(layer.ring), read(layer.compKV), read(layer.compScore), read(layer.compPool),
+                    read(layer.idxKV), read(layer.idxScore), read(layer.idxPool), participantLayer};
+        }
+    };
+
+    /**
+     * @brief Resolve read-only bank identities from the original cache, never from a graph-local copy.
+     * @param globalLayer Original model layer number.
+     * @return The original declarations, or no value if this participant does not own the layer.
+     */
+    [[nodiscard]] std::optional<ReadLayer> readLayer(int globalLayer) const noexcept
+    {
+        const int index = ordinal(globalLayer);
+        if (index < 0) return std::nullopt;
+        const auto i = static_cast<std::size_t>(index);
+        return ReadLayer::from(params_.layers[i], i);
+    }
 
     const IKVCache &cache() const noexcept override { return params_.cache; }
     void initialize(void *exactStream) override;

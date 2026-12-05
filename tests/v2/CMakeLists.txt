@@ -10385,6 +10385,15 @@ add_v2_test(V2_Integration_DeepSeekV4VerifierWorkspaceContract
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_DeepSeekV4SpeculativeBankPublicationContract V2_Integration_DeepSeekV4VerifierWorkspaceContract)
 
+add_executable(v2_test_deepseek4_verifier_bank_publication_stage
+    integration/models/deepseek4/Test__DeepSeekV4VerifierBankPublicationStage.cpp)
+target_link_libraries(v2_test_deepseek4_verifier_bank_publication_stage PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_verifier_bank_publication_stage>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Contract"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract)
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
