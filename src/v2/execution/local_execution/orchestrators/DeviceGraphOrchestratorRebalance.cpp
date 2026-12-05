@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
 namespace llaminar2
 {
@@ -1616,11 +1618,22 @@ namespace llaminar2
             });
         }
 
+        std::vector<WorkspaceGraphParticipant> paired_participants;
+        const auto *participants = &exact_serial_participants;
+        if (dspark_cpu_program_ && !forward_workspace_family_materialized_)
+        {
+            if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
+                throw std::logic_error("DSpark CPU workspace must seal before the original serial continuation executes");
+            hints.serial_family_max_compact_rows = dspark_cpu_cold_->workspace()->targetWidth();
+            paired_participants = exact_serial_participants;
+            dspark_cpu_program_->appendWorkspaceParticipants(paired_participants);
+            participants = &paired_participants;
+        }
         WorkspaceBudgetConfig workspace_budget;
         if (!workspace_allocator_->allocateForGraphFamily(
                 graph,
                 primary_role,
-                exact_serial_participants,
+                *participants,
                 hints,
                 extras,
                 workspace_budget))

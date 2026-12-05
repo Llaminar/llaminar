@@ -27,6 +27,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
+#include "planning/RankMemoryPlanInputs.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
 #include "utils/MPISessionOwner.h"
@@ -58,8 +59,8 @@ constexpr auto tapeRole = B::DSPARK_CONTEXT_CAPTURE;
 constexpr std::array durable{B::DSV4_RAW_RING, B::DSV4_COMP_POOL, B::DSV4_IDX_POOL,
     B::DSV4_COMP_RING_KV, B::DSV4_COMP_RING_SCORE, B::DSV4_IDX_RING_KV, B::DSV4_IDX_RING_SCORE, B::DSPARK_RING};
 
-/** @brief Compare native target leaves at one recorded history and exact acceptance widths. */
-void compareOriginalForward(const std::filesystem::path &path)
+/** @brief Authenticate all original target, draft and recorded prompt inputs before execution. */
+void authenticateFixture(const std::filesystem::path &path)
 {
     const std::array<std::pair<std::string_view, std::string_view>, 3> artifacts{{
         {"target.gguf", "f69fb8dd2e50a1766bdc8315825aedc80f4220bb7be3b99705e91f7297ddcc5b"},
@@ -71,6 +72,12 @@ void compareOriginalForward(const std::filesystem::path &path)
         ASSERT_TRUE(actual) << name;
         ASSERT_EQ(*actual, hash) << name;
     }
+}
+
+/** @brief Compare native target leaves at one recorded history and exact acceptance widths. */
+void compareOriginalForward(const std::filesystem::path &path)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
     std::ifstream file(path / "context.json");
     const auto recorded = nlohmann::json::parse(file);
     ASSERT_EQ(recorded.at("version"), 2);
@@ -530,7 +537,113 @@ void compareOriginalForward(const std::filesystem::path &path)
     ASSERT_TRUE(executor.execute(singleContext, context.get()));
     EXPECT_EQ(forceBanks, snapshot());
 }
+/** @brief Materialize a real prepared pair on the ordinary factory and retire all its physical borrowers. */
+void checkPairedFactory(const std::filesystem::path &path)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    std::ifstream file(path / "context.json");
+    const auto recorded = nlohmann::json::parse(file);
+    const auto prompt = recorded.at("prompt").get<std::vector<std::int32_t>>();
+    constexpr int width = 3, context = 256, suffix = 2;
+    ASSERT_GT(prompt.size(), static_cast<std::size_t>(width + suffix));
+    const int prefix = static_cast<int>(prompt.size()) - suffix;
+    const auto device = DeviceId::cpu();
+    initCPUBackend(-1);
+    std::vector<std::string> arguments{"dspark-cpu-factory-contract", "-m", (path / "target.gguf").string(),
+        "--mpi-procs", "1", "--context-length", std::to_string(context), "--device", "cpu:0",
+        "--no-mtp", "--no-prefix-cache", "--moe-residency-maintenance", "off"};
+    std::vector<char *> argv;
+    for (auto &arg : arguments) argv.push_back(arg.data());
+    auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    publishOrchestrationStartupPolicy(cfg);
+    OrchestrationRunner quote(std::move(cfg), createExecutionPlanBuilder());
+    ASSERT_TRUE(quote.initializeForDryRun()) << quote.lastError();
+    auto originalPMA = quote.physicalMemoryAuthority();
+    ASSERT_TRUE(originalPMA && originalPMA->admission());
+    const int rank = originalPMA->worldRank();
+    const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
+    const auto *resource = originalPMA->admission()->plan().find(placement);
+    ASSERT_NE(resource, nullptr);
+    const auto observation = resource->resource();
+    quote.shutdown();
+    originalPMA.reset();
+
+    auto mpi = MPIContextFactory::self();
+    ModelContextConfig load;
+    load.mpi_ctx = mpi;
+    load.shared_predictor.emplace((path / "draft.gguf").string());
+    load.predictor_materialization = SharedPredictorMaterialization::Active;
+    auto model = ModelContext::create((path / "target.gguf").string(), load);
+    ASSERT_TRUE(model);
+    auto &loader = model->concreteLoader();
+    const auto metadata = PlanningModelMetadata::fromDSparkTarget(loader);
+    const auto cold = DSparkCPUColdExecutionRequirements::declare(loader, metadata, placement, context, width,
+        {.proposalSupport = 5, .targetSupport = 4});
+    DevicePlanConfig input;
+    input.source_tensor_index = metadata.tensorIndex();
+    input.dspark_cpu = cold;
+    input.world_rank = rank;
+    input.device = device;
+    input.device_total_bytes = observation.total_bytes;
+    input.device_free_bytes = observation.admission_available_bytes;
+    input.device_compute_units = 1;
+    input.cpu_execution = CPUExecutionGeometry::local();
+    input.max_seq_len = context;
+    input.activation_seq_len = prefix;
+    input.kv_precision = "q16_1";
+    input.native_source_placement = loader.nativeWeightSourcePlacement();
+    input.native_weight_load_staging = quoteCPUWeightSourceStaging(metadata.memoryProfile(), input,
+        configuredGPUWeightLoadMemoryPolicy(), WeightPrecision::NATIVE, input.native_source_placement);
+    input.weight_load_staging.host_bytes = input.native_weight_load_staging ? input.native_weight_load_staging->physical_bytes : 0;
+    const auto plan = MemoryPlanner::plan(metadata.memoryProfile(), {input});
+    ASSERT_TRUE(plan.fits());
+    auto pma = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.admit()), rank);
+    model->concreteWeightManager()->installPhysicalMemoryAuthority(pma);
+    InferenceRunnerConfig runnerConfig;
+    runnerConfig.dspark_cpu = cold;
+    runnerConfig.max_seq_len = context;
+    runnerConfig.activation_seq_len = prefix;
+    runnerConfig.prefix_cache.enabled = false;
+    runnerConfig.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+    auto runner = createInferenceRunner(model, mpi, device, runnerConfig);
+    auto *original = dynamic_cast<DeviceGraphOrchestrator *>(runner.get());
+    ASSERT_TRUE(original && original->hasPreparedDSparkCPUProgram());
+    constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
+    constexpr auto draftOwner = PhysicalMemoryOwner::AdditionalModelWeights;
+    constexpr auto workspaceOwner = PhysicalMemoryOwner::ExecutionWorkspace;
+    EXPECT_EQ(pma->claimedBytes(device, draftOwner, fresh), cold->weights().retainedBytes());
+    const auto liveWorkspace = pma->claimedBytes(device, workspaceOwner, fresh);
+    EXPECT_EQ(liveWorkspace, plan.devices.front().workspace_bytes());
+    const auto *definition = dynamic_cast<const DeepSeekV4Graph *>(original->graphBuilder());
+    ASSERT_TRUE(definition && definition->arena());
+    const auto *ring = definition->arena()->getTensor(B::DSPARK_RING);
+    ASSERT_TRUE(ring && ring->size_bytes());
+    const auto *bytes = static_cast<const std::byte *>(ring->raw_data());
+    const auto replayPrefill = [&] {
+        ASSERT_TRUE(original->forwardPrefill(prompt.data(), prefix));
+        ASSERT_TRUE(original->forwardPrefill(prompt.data() + prefix, suffix));
+        EXPECT_EQ(original->getPosition(), static_cast<int>(prompt.size()));
+        EXPECT_EQ(pma->claimedBytes(device, workspaceOwner, fresh), liveWorkspace);
+        EXPECT_TRUE(std::ranges::any_of(std::span(bytes, ring->size_bytes()), [](std::byte value) { return value != std::byte{}; }));
+    };
+    ASSERT_NO_FATAL_FAILURE(replayPrefill());
+    const std::vector first(bytes, bytes + ring->size_bytes());
+    original->resetInferenceState(InferenceStateResetRequest::requestBoundary("paired-factory-lifecycle"));
+    EXPECT_EQ(original->getPosition(), 0);
+    ASSERT_NO_FATAL_FAILURE(replayPrefill());
+    EXPECT_TRUE(std::ranges::equal(first, std::span(bytes, ring->size_bytes())));
+    runner.reset();
+    EXPECT_EQ(pma->claimedBytes(device, draftOwner, fresh), 0u);
+    EXPECT_EQ(pma->claimedBytes(device, workspaceOwner, fresh), 0u);
+}
 } // namespace
+
+TEST(DeepSeekV4CPUPairedFactoryLifecycle, OriginalRunnerSealsAndRetiresPairedProgram)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    ASSERT_TRUE(path && *path) << "This original factory regression requires its authenticated fixture directory";
+    checkPairedFactory(path);
+}
 
 TEST(DeepSeekV4CPUExactTargetForwardReplay, OriginalGroupedLogitsHCTapeAndBanksMatchSingletonHistory)
 {

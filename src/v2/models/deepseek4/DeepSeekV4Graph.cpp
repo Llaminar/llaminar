@@ -120,7 +120,8 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
 
 void DeepSeekV4Graph::setArena(BufferArena *arena)
 {
-    if (std::holds_alternative<CaptureManifest>(cpu_capture_) && arena != arena_)
+    if ((std::holds_alternative<CaptureManifest>(cpu_capture_) ||
+         std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_)) && arena != arena_)
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot rebind the admitted arena");
     Qwen35MoEGraph::setArena(arena);
     for (const auto &entry : deepSeekV4BufferDeclarations())
@@ -167,8 +168,17 @@ void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::Deep
     cpu_prefill_sidecar_ = std::move(sidecar);
 }
 
+void DeepSeekV4Graph::retireCPUPairedPrefill() noexcept
+{
+    if (!cpu_prefill_sidecar_) return;
+    cpu_prefill_sidecar_.reset();
+    cpu_capture_.emplace<CPUPairedDefinitionRetired>();
+}
+
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
 {
+    if (std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_))
+        throw std::logic_error("DeepSeek-V4 CPU paired forward definition has retired");
     const bool grouped = input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
     const auto &verifier = config_.deepseek_v4_cpu_verifier;
     if (grouped != static_cast<bool>(verifier))

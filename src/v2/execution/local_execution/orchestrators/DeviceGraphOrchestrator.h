@@ -109,6 +109,7 @@
 
 namespace llaminar2
 {
+    namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DSparkCPUGeneration; }
     class PipelineForwardGraphEdges;
     class PipelineMaintenanceAdmission;
     struct PipelinePublicationTransport;
@@ -817,6 +818,8 @@ namespace llaminar2
              */
             std::shared_ptr<PhysicalMemoryAuthority>
                 physical_memory_authority;
+            /** Original paired cold BOM; absent unless this factory owns both CPU sources. */
+            std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
         };
 
         // =========================================================================
@@ -1340,6 +1343,11 @@ namespace llaminar2
             int batch_size = 1,
             TensorBase *pipeline_hidden_input = nullptr,
             std::shared_ptr<const Qwen4ExpFixedHeadPipelinePort> fixed_head_port = {});
+
+        /** @brief Seal the already admitted paired CPU arena, prepared sidecar and serial workspace at startup. */
+        void prepareDSparkCPUProgram();
+        /** @return Whether the entire paired program and its original shared workspace are ready. */
+        [[nodiscard]] bool hasPreparedDSparkCPUProgram() const noexcept;
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -3649,6 +3657,7 @@ namespace llaminar2
                         state_.device_id.toString());
                 }
             }
+            resetDSparkCPURequest();
             const char *reset_reason = request.reason ? request.reason : "request-boundary";
             const bool preserve_replay_safe_graphs = request.preserve_replay_safe_graphs;
             void *const reset_stream =
@@ -9634,6 +9643,12 @@ namespace llaminar2
 
         /** Rank-bound allocation authority shared by every local owner. */
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority_;
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_cold_; ///< Quoted by this exact runner's rank plan.
+        std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
+        /** @brief Reset only paired request data on the original controller timeline. */
+        void resetDSparkCPURequest() noexcept;
+        /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
+        void retireDSparkCPUProgram() noexcept;
 
         /**
          * @brief Typed boundary between production admission and unit fixtures.

@@ -28,6 +28,7 @@
 
 namespace llaminar2
 {
+class DeviceGraphOrchestrator;
 namespace deepseek4 { class DeepSeekV4DSparkManifest; class DeepSeekV4DSparkPreparedSidecar; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
@@ -122,9 +123,13 @@ private:
     /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
     std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
     friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
+    friend class DeviceGraphOrchestrator; ///< Retires all program and workspace borrowers before the arena.
+    /** @brief Withdraw the paired definition after all its executable borrowers retire. */
+    void retireCPUPairedPrefill() noexcept;
     struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
+    struct CPUPairedDefinitionRetired {}; ///< The original CPU pair cannot bind a replacement arena or execute again.
     using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
-    std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest> cpu_capture_;
+    std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_; ///< Only an admitted ordinary target binds the joined prefill.
 };
 } // namespace llaminar2
