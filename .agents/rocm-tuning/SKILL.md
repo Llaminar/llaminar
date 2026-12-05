@@ -1,6 +1,6 @@
 ---
 name: rocm-tuning
-description: Profile and tune Llaminar V2 ROCm/HIP kernels across native AMD GPU targets, including persistent megakernels, INT8 VNNI GEMM/GEMV, sampling, grouped verification, and graph-captured inference. Use rocprofv3 per-dispatch tracing/counters plus LLVM ISA analysis to diagnose occupancy, vectorization, VGPR/SGPR pressure, spills, divergence, LDS conflicts, and throughput while retaining byte-exact production behavior.
+description: Profile and tune Llaminar V2 ROCm/HIP kernels across native AMD GPU targets, including persistent megakernels, INT8 VNNI GEMM/GEMV, sampling, grouped verification, and graph-captured inference. Use rocprofv3 per-dispatch tracing/counters, temporary in-kernel s_memrealtime/wall_clock64() subphase X-Ray, and LLVM ISA analysis to diagnose occupancy, vectorization, VGPR/SGPR pressure, spills, s_waitcnt stalls, L1I/UTCL2 cliffs, divergence, LDS conflicts, and throughput while retaining byte-exact production behavior.
 ---
 
 # ROCm / HIP Kernel Profiling & Tuning (Llaminar V2)
@@ -13,13 +13,14 @@ reference evidence; their occupancy limits and winning launch geometry do not
 qualify another architecture. Use the actual device and loaded code object for
 each candidate.
 
-It combines four evidence sources:
+It combines five evidence sources:
 
 1. **PerfStats GPU event timing** — production-graph replay timing and structured route/host counters.
 2. **`rocprofv3` (ROCProfiler-SDK)** — per-dispatch GPU timing, HIP graph/API/copy traces, live-attach profiling, and hardware counters.
-3. **LLVM ISA toolchain** (`llvm-objcopy` / `clang-offload-bundler` / `llvm-readelf` / `llvm-objdump`) — extract `.hip_fatbin` code
-   objects, read VGPR/SGPR/LDS/spill metadata, disassemble, and census instructions.
-4. **Focused replay harnesses & parity gates** — A/B variants and validate 0-ULP / KLD correctness.
+3. **In-kernel `s_memrealtime` / `wall_clock64()` subphase X-Ray** ([`references/in-kernel-xray.md`](references/in-kernel-xray.md)) — temporary lane-0 fixed-clock probes inside captured persistent megakernels to isolate subphases, `grid.sync()` straggler waits, and per-rank skew (dumped *before* `hipDeviceReset()`, then reverted cleanly).
+4. **LLVM ISA toolchain** (`llvm-objcopy` / `clang-offload-bundler` / `llvm-readelf` / `llvm-objdump`) — extract `.hip_fatbin` code
+   objects, read VGPR/SGPR/LDS/spill/text-size metadata, disassemble, and audit `s_waitcnt vmcnt(N)` progression.
+5. **Focused replay harnesses & parity gates** — balanced `AB+BA` variants and 0-ULP / KLD correctness validation.
 
 Keep canonical collection free of observed competing inference, profiler and
 compiler work. Process observers must recognize the actual executable names
@@ -428,6 +429,25 @@ Force a specific variant with env vars when isolating:
 | `LLAMINAR_ROCM_WIDE_TILE_V7=1` | Force V7 |
 | `LLAMINAR_ROCM_WIDE_TILE_V6=1` … `_V2=1` | Force V6 … V2 |
 
+### Subphase X-Ray inside persistent megakernels
+
+When tuning monolithic cooperative megakernels where `rocprofv3` reports only
+the outer dispatch duration (or when direct `rocprofv3` launch wrapping conflicts
+with `NativeCPUPlacement` or injects captured-graph callback gaps), use the
+temporary in-kernel **`s_memrealtime` / `wall_clock64()` X-Ray** workflow in
+[`references/in-kernel-xray.md`](references/in-kernel-xray.md):
+
+- Sample `__builtin_amdgcn_s_memrealtime()` (fixed-frequency wall clock — never
+  `clock64()` / `s_memtime`) on lane 0 of selected representative CTAs outside
+  inner K-loops, bracketing both compute phases and `grid.sync()` waits across
+  all TP ranks (`device_id 0..N-1`).
+- Convert ticks to microseconds using `hipDeviceAttributeWallClockRate` (e.g.,
+  `25 MHz` = `40 ns/tick` on `gfx906`, `100 MHz` = `10 ns/tick` on `gfx1100`).
+- **Dump before `hipDeviceReset()`** (never in `std::atexit()`, which executes
+  after Llaminar's exclusive runtime teardown wipes `__device__` globals), then
+  immediately revert every temporary probe and dump hook before benchmarking or
+  committing.
+
 ### Isolate one production-shaped launch
 
 Whole-graph PerfStats identifies the expensive captured fragment. Attribute
@@ -606,11 +626,16 @@ env -u HSA_OVERRIDE_GFX_VERSION ctest --test-dir build_v2_integration \
   -L ProductionTestPreflight --output-on-failure
 ```
 
-Accept a change only if **`rocprofv3` per-dispatch GPU time** and unprofiled
-Release end-to-end timing improve beyond noise AND all correctness gates pass
-(0-ULP replay tests, `ProductionTestPreflight`, and the frozen-history
-PyTorch/HF KLD accuracy panel — see `.agents/llaminar-testing/SKILL.md`). A
-wallclock-only improvement on a PCIe-bound rig is not evidence.
+Accept a change only if **`rocprofv3` per-dispatch GPU time** (or subphase X-Ray
+on persistent megakernels) and unprofiled Release end-to-end timing improve
+beyond noise AND all correctness gates pass (0-ULP replay tests,
+`ProductionTestPreflight`, and the frozen-history PyTorch/HF KLD accuracy panel
+— see `.agents/llaminar-testing/SKILL.md`). A wallclock-only improvement on a
+PCIe-bound rig is not evidence. On GPUs with `auto` DPM clock floors, verify
+end-to-end deltas via **balanced back-to-back `AB` + `BA` `libllaminar2_core.so`
+swaps** on warm GPUs (see
+[`references/in-kernel-xray.md`](references/in-kernel-xray.md#2-defeating-auto-dpm-clock-drift-ab--ba-paired-so-swap))
+so SCLK drift cannot fabricate or hide a real delta.
 
 Remember shape-dependence: V7/KT16 wins N-heavy shapes (FFN_Up, Gate, LM_Head), but
 K-heavy shapes (FFN_Down, AttnOut) still favor V1/V3's simpler/tall-K geometry. Tune and
@@ -677,12 +702,24 @@ arguments rather than the retired generic-training examples.
    above it, scheduling perfection bought nothing here.
 3. **The compiler is very good, but audit the ISA.** Check for LLVM hoisting
    `v_cvt_f32_f16` / scale conversions before barriers (inserting pre-barrier
-   `s_waitcnt vmcnt(0)`), register-copy prefetch stalls (`w0 = w1` forcing
-   `vmcnt(0)` per iter), and `.text` bloat past L1 I-cache capacity.
+   `s_waitcnt vmcnt(0)`), dynamic branches or unhoisted metadata inside
+   2-in-flight loops forcing `SIInsertWaitcnts` back to `s_waitcnt vmcnt(0)`,
+   register-copy prefetch stalls (`w0 = w1`), 16-entry VMEM FIFO saturation
+   (8+ concurrent wide loads/SIMD), and `.text` bloat past MI50's L1 I-cache
+   cliff (`~32 KB` on persistent decode megakernels).
 4. **Compile-time specialization wins hot loops.** Safe-tile splitting and
    compact fast paths remove boundary branches and SGPR spills from the hot path.
-5. **Wallclock on PCIe-bottlenecked systems is misleading** — always attribute
-   kernels with `rocprofv3` and confirm end-to-end gains on unprofiled Release runs.
+5. **Match cache policy and VA layout to Vega20 memory hierarchy.** Power-of-two
+   16B/32B streaming weight blocks (`Q8_0`, `Q4_K`, `Q5_K`, `IQ4_XS`, `IQ3_XXS`)
+   benefit from non-temporal (`glc slc`) loads to preserve hot activations and
+   KV cache in MI50's 4 MB L2, while 24B blocks (`Q6_K`) straddle 64B cache
+   lines and prefer L2-cached loads. Multi-slab weights colliding modulo `4 GB`
+   exceed Vega20's 4-way `UTCL2` (2 MB page TLB) and show up immediately in
+   per-(layer, rank) X-Ray against `(VA >> 28) & 0xF` (see
+   [`references/in-kernel-xray.md`](references/in-kernel-xray.md)).
+6. **Wallclock on PCIe-bottlenecked systems is misleading** — always attribute
+   kernels with `rocprofv3` / in-kernel X-Ray and confirm end-to-end gains with
+   balanced `AB+BA` unprofiled Release runs.
 
 ---
 
