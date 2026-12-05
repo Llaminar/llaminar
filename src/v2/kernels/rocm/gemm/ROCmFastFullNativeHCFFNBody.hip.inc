@@ -1039,11 +1039,10 @@ __device__ __forceinline__ FastBlockOperand<CB> fastPreloadBlockPtr(
     constexpr unsigned n4 = rem8 / 4u;
     constexpr unsigned rem4 = rem8 % 4u;
     unsigned widx = 0u;
-    constexpr bool kSingleInstrNt16 = NonTemporal && (n16 == 1u) && (n8 == 0u) && (n4 == 0u) && (rem4 == 0u);
     if constexpr (n16 > 0u) {
 #pragma unroll
         for (unsigned v = 0u; v < n16; ++v) {
-            const int4 data = kSingleInstrNt16
+            const int4 data = NonTemporal
                 ? full_hc_native::ntWeightRead<int4>(src + v * 16u)
                 : globalWeight<int4>(src + v * 16u);
             op.words[widx + 0u] = static_cast<std::uint32_t>(data.x);
@@ -1054,13 +1053,21 @@ __device__ __forceinline__ FastBlockOperand<CB> fastPreloadBlockPtr(
         }
     }
     if constexpr (n8 > 0u) {
-        const uint2 data = globalWeight<uint2>(src + n16 * 16u);
-        op.words[widx + 0u] = data.x;
-        op.words[widx + 1u] = data.y;
+        if constexpr (NonTemporal && ((bytes % 8u) == 0u)) {
+            const std::uint64_t data = full_hc_native::ntWeightRead<std::uint64_t>(src + n16 * 16u);
+            op.words[widx + 0u] = static_cast<std::uint32_t>(data);
+            op.words[widx + 1u] = static_cast<std::uint32_t>(data >> 32);
+        } else {
+            const uint2 data = globalWeight<uint2>(src + n16 * 16u);
+            op.words[widx + 0u] = data.x;
+            op.words[widx + 1u] = data.y;
+        }
         widx += 2u;
     }
     if constexpr (n4 > 0u) {
-        op.words[widx] = globalWeight<std::uint32_t>(src + n16 * 16u + n8 * 8u);
+        op.words[widx] = NonTemporal
+            ? full_hc_native::ntWeightRead<std::uint32_t>(src + n16 * 16u + n8 * 8u)
+            : globalWeight<std::uint32_t>(src + n16 * 16u + n8 * 8u);
         ++widx;
     }
     if constexpr (rem4 > 0u) {
@@ -1260,23 +1267,27 @@ __device__ __forceinline__ float fastBlockContribution(
                 dot_lo = rocm_integer_contract::signedDot4(a32[g + 4u], static_cast<std::int32_t>(hi), dot_lo);
             }
         } else if constexpr (CB == 8u) {
+            const auto unpack_q6k_hi2 = [](std::uint32_t qh_byte) -> std::uint32_t {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                std::uint32_t m0, m1;
+                asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m0) : "s"(0x00010010u), "v"(qh_byte));
+                asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m1) : "s"(0x00400400u), "v"(qh_byte));
+                return (m0 & 0x00300030u) | (m1 & 0x30003000u);
+#else
+                return ((qh_byte & 0x03u) << 4) | ((qh_byte & 0x0Cu) << 10) |
+                       ((qh_byte & 0x30u) << 16) | ((qh_byte & 0xC0u) << 22);
+#endif
+            };
             const std::uint32_t qh0 = op.words[4], qh1 = op.words[5];
 #pragma unroll
             for (unsigned g = 0u; g < 4u; ++g) {
                 const std::uint32_t raw = op.words[g];
-                std::uint32_t qlo = (qh0 >> (g * 8u)) & 0xFFu;
-                qlo = ((qlo | (qlo << 12)) & 0x000F000Fu);
-                qlo = ((qlo | (qlo << 6)) & 0x03030303u) << 4;
-                std::uint32_t lo = (((raw & 0x0F0F0F0Fu) | qlo) ^ 0x80808080u) - 0x20202020u;
-                lo ^= 0x80808080u;
-                dot_lo = rocm_integer_contract::signedDot4(a32[g], static_cast<std::int32_t>(lo), dot_lo);
-
-                std::uint32_t qhi = (qh1 >> (g * 8u)) & 0xFFu;
-                qhi = ((qhi | (qhi << 12)) & 0x000F000Fu);
-                qhi = ((qhi | (qhi << 6)) & 0x03030303u) << 4;
-                std::uint32_t hi = ((((raw >> 4) & 0x0F0F0F0Fu) | qhi) ^ 0x80808080u) - 0x20202020u;
-                hi ^= 0x80808080u;
-                dot_hi = rocm_integer_contract::signedDot4(a32[g + 4u], static_cast<std::int32_t>(hi), dot_hi);
+                const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) | unpack_q6k_hi2((qh0 >> (g * 8u)) & 0xFFu);
+                const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) | unpack_q6k_hi2((qh1 >> (g * 8u)) & 0xFFu);
+                const std::int32_t lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
+                const std::int32_t hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
+                dot_lo = rocm_integer_contract::signedDot4(a32[g], lo, dot_lo);
+                dot_hi = rocm_integer_contract::signedDot4(a32[g + 4u], hi, dot_hi);
             }
         } else if constexpr (CB == kNativeQuantisedQ2_0Codebook) {
 #pragma unroll 1
@@ -2310,13 +2321,13 @@ __device__ __forceinline__ void fastSharedGateUpTile32(
         float acc = 0.0f;
         if (rdy && part < r_parts && bf < bl) {
             std::size_t elem = std::size_t(bf) * S + col;
-            int4 w_cur = globalWeight<int4>(pay + elem * 32u + half_part * 16u);
+            int4 w_cur = full_hc_native::ntWeightRead<int4>(pay + elem * 32u + half_part * 16u);
             std::uint16_t s_cur = (half_part == 0u) ? globalWeight<std::uint16_t>(sc + elem) : 0u;
             unsigned b = bf;
 #pragma unroll 1
             for (; b + 1u < bl; ++b) {
                 const std::size_t next_elem = elem + S;
-                const int4 w_nxt = globalWeight<int4>(pay + next_elem * 32u + half_part * 16u);
+                const int4 w_nxt = full_hc_native::ntWeightRead<int4>(pay + next_elem * 32u + half_part * 16u);
                 const std::uint16_t s_nxt = (half_part == 0u) ? globalWeight<std::uint16_t>(sc + next_elem) : 0u;
                 const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_lds[b].codes);
                 const int4 aq = ldsLoadInt4(a128, half_part);
@@ -2356,28 +2367,7 @@ __device__ __forceinline__ void fastSharedGateUpTile32(
 
     if (tid < 32u) {
         float gf = 0.0f, uf = 0.0f;
-        unsigned p = 0u;
-        for (; p + 4u <= parts; p += 4u) {
-            float g0 = s_parts[(p + 0u) * 32u + tid], g1 = s_parts[(p + 1u) * 32u + tid];
-            float g2 = s_parts[(p + 2u) * 32u + tid], g3 = s_parts[(p + 3u) * 32u + tid];
-            float u0 = s_parts[(16u + p + 0u) * 32u + tid], u1 = s_parts[(16u + p + 1u) * 32u + tid];
-            float u2 = s_parts[(16u + p + 2u) * 32u + tid], u3 = s_parts[(16u + p + 3u) * 32u + tid];
-#if defined(__HIP_DEVICE_COMPILE__)
-            asm volatile("" : "+v"(g0), "+v"(g1), "+v"(g2), "+v"(g3), "+v"(u0), "+v"(u1), "+v"(u2), "+v"(u3));
-#endif
-            gf = rocm_native_quantised_accumulate_rn(gf, g0);
-            gf = rocm_native_quantised_accumulate_rn(gf, g1);
-            gf = rocm_native_quantised_accumulate_rn(gf, g2);
-            gf = rocm_native_quantised_accumulate_rn(gf, g3);
-            uf = rocm_native_quantised_accumulate_rn(uf, u0);
-            uf = rocm_native_quantised_accumulate_rn(uf, u1);
-            uf = rocm_native_quantised_accumulate_rn(uf, u2);
-            uf = rocm_native_quantised_accumulate_rn(uf, u3);
-        }
-        for (; p < parts; ++p) {
-            gf = rocm_native_quantised_accumulate_rn(gf, s_parts[p * 32u + tid]);
-            uf = rocm_native_quantised_accumulate_rn(uf, s_parts[(16u + p) * 32u + tid]);
-        }
+        fastFoldGateUpParts(s_parts, parts, parts, tid, gf, uf);
         float* gate_partials_out = waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials));
         asGlobal(gate_partials_out)[std::size_t(routes) * F + col_base + tid] =
             decode_equivalent::swigluValue(gf, uf);
@@ -2469,10 +2459,7 @@ __device__ __forceinline__ void fastSharedGateUpTile32Specialized(
             const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
             const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
             float gf = 0.0f, uf = 0.0f;
-            for (unsigned p = 0u; p < g_p; ++p)
-                gf = rocm_native_quantised_accumulate_rn(gf, s_parts[p * 32u + tid]);
-            for (unsigned p = 0u; p < u_p; ++p)
-                uf = rocm_native_quantised_accumulate_rn(uf, s_parts[(16u + p) * 32u + tid]);
+            fastFoldGateUpParts(s_parts, g_p, u_p, tid, gf, uf);
             asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(routes) * F + col_base + tid] =
                 decode_equivalent::swigluValue(gf, uf);
         }
@@ -3118,11 +3105,7 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         if (tid < count) {
             float gf = 0.0f, uf = 0.0f;
-#pragma unroll
-            for (unsigned p = 0u; p < 16u; ++p) {
-                gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
-                uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
-            }
+            fastFoldGateUpParts(zb_lds, 16u, 16u, tid, gf, uf);
             asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + tid] =
                 decode_equivalent::swigluValue(gf, uf);
         }
@@ -3242,10 +3225,7 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
                 const unsigned g_p = min(16u, asLds<const unsigned>(scratch.split_gate)[0]);
                 const unsigned u_p = min(16u, asLds<const unsigned>(scratch.split_gate)[1]);
                 float gf = 0.0f, uf = 0.0f;
-                for (unsigned p = 0u; p < g_p; ++p)
-                    gf = rocm_native_quantised_accumulate_rn(gf, zb_lds[p * 32u + tid]);
-                for (unsigned p = 0u; p < u_p; ++p)
-                    uf = rocm_native_quantised_accumulate_rn(uf, zb_lds[(16u + p) * 32u + tid]);
+                fastFoldGateUpParts(zb_lds, g_p, u_p, tid, gf, uf);
                 asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(gate_partials)))[std::size_t(cohort) * F + first + u_tb + tid] =
                     decode_equivalent::swigluValue(gf, uf);
             }
@@ -4000,6 +3980,14 @@ __device__ __forceinline__ void fastDownPhase(
                 const FastDiv32 div_fb = FastDiv32::make(f_blocks);
                 constexpr std::size_t kDownPayBytes = (DownCB == 19u) ? 32u : ((DownCB == 7u) ? 20u : 16u);
 
+                const bool sh_rdy = waveUniform(lds_descs[routes].ready);
+                const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
+                const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
+                const unsigned sh_tid = (tid + 896u) & 1023u;
+                const unsigned sh_pair = sh_tid >> 1;
+                const unsigned sh_hp = sh_tid & 1u;
+                bool sh_done = false;
+
                 if constexpr (DownCB == 19u) {
                     const unsigned pair_id = tid >> 1;
                     const unsigned hp = tid & 1u;
@@ -4042,127 +4030,140 @@ __device__ __forceinline__ void fastDownPhase(
                 } else {
                     const unsigned q_step = 1024u / count_all;
                     const unsigned r_step = 1024u - q_step * count_all;
-                    const auto load_flat = [&](unsigned item, unsigned lc, int4& wv, std::uint32_t& qhv,
-                                               std::uint32_t& m_lo, std::uint32_t& m_hi, std::uint8_t& m_sh,
-                                               std::uint8_t& m_coded, bool& rdy) {
-                        unsigned r = 0u, b = 0u;
-                        div_fb.divmod(item, r, b);
-                        rdy = lds_descs[r].ready;
-                        if (rdy) {
-                            const std::uint8_t* pay = lds_descs[r].payload;
-                            const std::uint16_t* sc = lds_descs[r].scales;
-                            const std::uint16_t* mn = lds_descs[r].mins;
-                            const std::uint8_t mlay = lds_descs[r].metadata_layout;
-                            const unsigned col = owned.begin + lc;
-                            const std::size_t idx = std::size_t(b) * H + col;
-                            wv = full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes);
-                            if constexpr (DownCB == 7u)
-                                qhv = globalWeight<std::uint32_t>(pay + idx * kDownPayBytes + 16u);
-                            else
-                                qhv = 0u;
-                            if (nativeQuantisedLayoutRepresentation(mlay) ==
+                    const auto step_il = [&](unsigned ib, unsigned lb, unsigned& io, unsigned& lo) {
+                        io = ib + q_step; lo = lb + r_step;
+                        if (lo >= count_all) { lo -= count_all; ++io; }
+                    };
+                    bool all_ready_coded = true;
+                    for (unsigned r = 0u; r < routes; ++r) {
+                        if (!lds_descs[r].ready ||
+                            nativeQuantisedLayoutRepresentation(lds_descs[r].metadata_layout) !=
                                 NativeQuantisedMetadataRepresentation::SuperblockCoded) {
-                                const std::size_t sb =
-                                    std::size_t((b + nativeQuantisedLayoutPhase(mlay)) >> 3) * H + col;
-                                m_hi = globalWeight<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(mn) + sb);
-                                const std::size_t bit =
-                                    std::size_t(nativeQuantisedLayoutCodeBitShift(mlay)) + idx * 12u;
-                                m_lo = globalWeightUnalignedU32(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
-                                m_sh = static_cast<std::uint8_t>(bit & 7u);
-                                m_coded = 1u;
-                            } else {
-                                m_lo = globalWeight<std::uint16_t>(sc + idx);
-                                m_hi = globalWeight<std::uint16_t>(mn + idx);
-                                m_sh = 0u;
-                                m_coded = 0u;
-                            }
-                        } else {
-                            wv = make_int4(0, 0, 0, 0); qhv = 0u;
-                            m_lo = 0u; m_hi = 0u; m_sh = 0u; m_coded = 0u;
+                            all_ready_coded = false;
+                            break;
                         }
-                    };
-                    const auto consume_flat = [&](unsigned t, unsigned item, int4 w, std::uint32_t qh_bits,
-                                                  std::uint32_t m_lo, std::uint32_t m_hi, std::uint8_t m_sh,
-                                                  std::uint8_t m_coded, bool rdy) {
-                        float contrib = 0.0f;
-                        if (rdy) {
-                            const auto* q8_blk = q8_lds + item;
-                            const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
-                            const int4 a0 = ldsLoadInt4(a128, 0u);
-                            const int4 a1 = ldsLoadInt4(a128, 1u);
-                            const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
-                            int d = 0;
-                            if constexpr (DownCB == 5u) {
-                                d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
-                                d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
-                            } else {
-                                const std::uint32_t rw[4]{
-                                    static_cast<std::uint32_t>(w.x), static_cast<std::uint32_t>(w.y),
-                                    static_cast<std::uint32_t>(w.z), static_cast<std::uint32_t>(w.w)};
-                                const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-#pragma unroll
-                                for (unsigned g = 0u; g < 4u; ++g) {
-                                    const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
-                                    const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
-                                    d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>((rw[g] & 0x0F0F0F0Fu) | hb_lo), d);
-                                    d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(((rw[g] >> 4) & 0x0F0F0F0Fu) | hb_hi), d);
+                    }
+                    all_ready_coded = waveUniform(all_ready_coded);
+
+                    if (__builtin_expect(all_ready_coded && routed_tasks >= 2048u && routed_tasks <= 2560u, 1)) {
+                        sh_done = fastDownPeeledCodedQ4K5K<DownCB>(
+                            decoder, lds_descs, q8_lds, lds_terms, div_col, div_fb,
+                            owned.begin, count_all, H, routed_items, routed_tasks, shared_tasks,
+                            sh_rdy, sh_pay, sh_sc, tid, wave);
+                    } else {
+                        const auto load_flat = [&](unsigned item, unsigned lc, int4& wv, std::uint32_t& qhv,
+                                                   std::uint32_t& m_lo, std::uint32_t& m_hi, std::uint8_t& m_sh,
+                                                   std::uint8_t& m_coded, bool& rdy) {
+                            unsigned r = 0u, b = 0u;
+                            div_fb.divmod(item, r, b);
+                            rdy = lds_descs[r].ready;
+                            if (rdy) {
+                                const std::uint8_t* pay = lds_descs[r].payload;
+                                const std::uint16_t* sc = lds_descs[r].scales;
+                                const std::uint16_t* mn = lds_descs[r].mins;
+                                const std::uint8_t mlay = lds_descs[r].metadata_layout;
+                                const unsigned col = owned.begin + lc;
+                                const std::size_t idx = std::size_t(b) * H + col;
+                                wv = full_hc_native::ntWeightRead<int4>(pay + idx * kDownPayBytes);
+                                if constexpr (DownCB == 7u)
+                                    qhv = full_hc_native::ntWeightRead<std::uint32_t>(pay + idx * kDownPayBytes + 16u);
+                                else
+                                    qhv = 0u;
+                                if (nativeQuantisedLayoutRepresentation(mlay) ==
+                                    NativeQuantisedMetadataRepresentation::SuperblockCoded) {
+                                    const std::size_t sb =
+                                        std::size_t((b + nativeQuantisedLayoutPhase(mlay)) >> 3) * H + col;
+                                    m_hi = globalWeight<std::uint32_t>(reinterpret_cast<const std::uint32_t*>(mn) + sb);
+                                    const std::size_t bit =
+                                        std::size_t(nativeQuantisedLayoutCodeBitShift(mlay)) + idx * 12u;
+                                    m_lo = globalWeightUnalignedU32(reinterpret_cast<const std::uint8_t*>(sc) + (bit >> 3));
+                                    m_sh = static_cast<std::uint8_t>(bit & 7u);
+                                    m_coded = 1u;
+                                } else {
+                                    m_lo = globalWeight<std::uint16_t>(sc + idx);
+                                    m_hi = globalWeight<std::uint16_t>(mn + idx);
+                                    m_sh = 0u;
+                                    m_coded = 0u;
                                 }
-                            }
-                            const float act_scale = __builtin_bit_cast(float, act_meta.x);
-                            const std::int32_t act_sum = static_cast<std::int32_t>(act_meta.y);
-                            float sc_f, mn_f;
-                            if (m_coded != 0u) {
-                                decodeCodedQ4K5KToFloat((m_lo >> m_sh) & 0xFFFu, m_hi, sc_f, mn_f);
                             } else {
-                                sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_lo)));
-                                mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_hi)));
+                                wv = make_int4(0, 0, 0, 0); qhv = 0u;
+                                m_lo = 0u; m_hi = 0u; m_sh = 0u; m_coded = 0u;
                             }
-                            contrib = rocm_native_quantised_commit_corrected_single_scale_block(0.0f, d, sc_f, act_sum, mn_f, act_scale);
-                        }
-                        lds_terms[t] = contrib;
-                    };
-                    if (tid < routed_tasks) {
-                        unsigned it0 = 0u, lc0 = 0u, it1 = 0u, lc1 = 0u;
-                        div_col.divmod(tid, it0, lc0);
-                        int4 w0{}, w1{};
-                        std::uint32_t qh0 = 0u, qh1 = 0u, s0 = 0u, m0 = 0u, s1 = 0u, m1 = 0u;
-                        std::uint8_t sh0 = 0u, cd0 = 0u, sh1 = 0u, cd1 = 0u;
-                        bool r0 = false, r1 = false;
-                        load_flat(it0, lc0, w0, qh0, s0, m0, sh0, cd0, r0);
-                        const auto step_il = [&](unsigned ib, unsigned lb, unsigned& io, unsigned& lo) {
-                            io = ib + q_step; lo = lb + r_step;
-                            if (lo >= count_all) { lo -= count_all; ++io; }
                         };
+                        const auto consume_flat = [&](unsigned t, unsigned item, int4 w, std::uint32_t qh_bits,
+                                                      std::uint32_t m_lo, std::uint32_t m_hi, std::uint8_t m_sh,
+                                                      std::uint8_t m_coded, bool rdy) {
+                            float contrib = 0.0f;
+                            if (rdy) {
+                                const auto* q8_blk = q8_lds + item;
+                                const auto* a128 = reinterpret_cast<LdsPtr<const RawInt4>>(q8_blk->codes);
+                                const int4 a0 = ldsLoadInt4(a128, 0u);
+                                const int4 a1 = ldsLoadInt4(a128, 1u);
+                                const uint2 act_meta = ldsLoadUint2(reinterpret_cast<LdsPtr<const RawUint2>>(&q8_blk->scale));
+                                int d = 0;
+                                if constexpr (DownCB == 5u) {
+                                    d = rocm_integer_contract::signedDot4(a0.x, int(static_cast<std::uint32_t>(w.x) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a0.y, int(static_cast<std::uint32_t>(w.y) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a0.z, int(static_cast<std::uint32_t>(w.z) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a0.w, int(static_cast<std::uint32_t>(w.w) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a1.x, int((static_cast<std::uint32_t>(w.x) >> 4) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a1.y, int((static_cast<std::uint32_t>(w.y) >> 4) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a1.z, int((static_cast<std::uint32_t>(w.z) >> 4) & 0x0F0F0F0Fu), d);
+                                    d = rocm_integer_contract::signedDot4(a1.w, int((static_cast<std::uint32_t>(w.w) >> 4) & 0x0F0F0F0Fu), d);
+                                } else {
+                                    const std::uint32_t rw[4]{
+                                        static_cast<std::uint32_t>(w.x), static_cast<std::uint32_t>(w.y),
+                                        static_cast<std::uint32_t>(w.z), static_cast<std::uint32_t>(w.w)};
+                                    const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                                    for (unsigned g = 0u; g < 4u; ++g) {
+                                        const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                                        const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                                        d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>((rw[g] & 0x0F0F0F0Fu) | hb_lo), d);
+                                        d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(((rw[g] >> 4) & 0x0F0F0F0Fu) | hb_hi), d);
+                                    }
+                                }
+                                const float act_scale = __builtin_bit_cast(float, act_meta.x);
+                                const std::int32_t act_sum = static_cast<std::int32_t>(act_meta.y);
+                                float sc_f, mn_f;
+                                if (m_coded != 0u) {
+                                    decodeCodedQ4K5KToFloat((m_lo >> m_sh) & 0xFFFu, m_hi, sc_f, mn_f);
+                                } else {
+                                    sc_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_lo)));
+                                    mn_f = __half2float(__ushort_as_half(static_cast<std::uint16_t>(m_hi)));
+                                }
+                                contrib = rocm_native_quantised_commit_corrected_single_scale_block(0.0f, d, sc_f, act_sum, mn_f, act_scale);
+                            }
+                            lds_terms[t] = contrib;
+                        };
+                        if (tid < routed_tasks) {
+                            unsigned it0 = 0u, lc0 = 0u, it1 = 0u, lc1 = 0u;
+                            div_col.divmod(tid, it0, lc0);
+                            int4 w0{}, w1{};
+                            std::uint32_t qh0 = 0u, qh1 = 0u, s0 = 0u, m0 = 0u, s1 = 0u, m1 = 0u;
+                            std::uint8_t sh0 = 0u, cd0 = 0u, sh1 = 0u, cd1 = 0u;
+                            bool r0 = false, r1 = false;
+                            load_flat(it0, lc0, w0, qh0, s0, m0, sh0, cd0, r0);
 #pragma unroll 1
-                        for (unsigned t = tid; t < routed_tasks; t += 2048u) {
-                            const bool has1 = (t + 1024u < routed_tasks);
-                            if (has1) {
-                                step_il(it0, lc0, it1, lc1);
-                                load_flat(it1, lc1, w1, qh1, s1, m1, sh1, cd1, r1);
+                            for (unsigned t = tid; t < routed_tasks; t += 2048u) {
+                                const bool has1 = (t + 1024u < routed_tasks);
+                                if (has1) {
+                                    step_il(it0, lc0, it1, lc1);
+                                    load_flat(it1, lc1, w1, qh1, s1, m1, sh1, cd1, r1);
+                                }
+                                consume_flat(t, it0, w0, qh0, s0, m0, sh0, cd0, r0);
+                                if (t + 2048u < routed_tasks) {
+                                    step_il(it1, lc1, it0, lc0);
+                                    load_flat(it0, lc0, w0, qh0, s0, m0, sh0, cd0, r0);
+                                }
+                                if (has1) consume_flat(t + 1024u, it1, w1, qh1, s1, m1, sh1, cd1, r1);
                             }
-                            consume_flat(t, it0, w0, qh0, s0, m0, sh0, cd0, r0);
-                            if (t + 2048u < routed_tasks) {
-                                step_il(it1, lc1, it0, lc0);
-                                load_flat(it0, lc0, w0, qh0, s0, m0, sh0, cd0, r0);
-                            }
-                            if (has1) consume_flat(t + 1024u, it1, w1, qh1, s1, m1, sh1, cd1, r1);
                         }
                     }
                 }
 
-                // Wave-rotated paired Q8_0 Shared Down (waves 2..8 start immediately after routed pass 1!).
-                const bool sh_rdy = waveUniform(lds_descs[routes].ready);
-                const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
-                const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
-                const unsigned sh_tid = (tid + 896u) & 1023u;
-                const unsigned sh_pair = sh_tid >> 1;
-                const unsigned sh_hp = sh_tid & 1u;
+                // Wave-rotated paired Q8_0 Shared Down (skipped when already overlapped with Pass 1!).
+                if (!sh_done) {
 #pragma unroll 1
                 for (unsigned st = sh_pair; st < shared_tasks; st += 512u) {
                     unsigned sb = 0u, lc = 0u;
@@ -4187,6 +4188,7 @@ __device__ __forceinline__ void fastDownPhase(
                                 full_d, 0, (q8_lds + routed_items + sb)->scale, sv, 0u, 0u, 0, 0, 0, 0u, 0, 0, 0, 0)
                             : 0.0f;
                     }
+                }
                 }
             } else {
             const unsigned safe_col = owned.begin + ((lane < count_all) ? lane : (count_all - 1u));
@@ -4394,59 +4396,12 @@ __device__ __forceinline__ void fastDownPhase(
             } // end else (!CompactFastPath)
 
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            // 1-barrier Wave16 exact ascending route + shared fold (eliminates 2nd LDS barrier on Q8_0 too!).
+            // 1-barrier Wave16 exact ascending route + shared fold (1-cycle GFX906 DPP row_shl:1).
             if (waveUniform(routes < 16u && 16u * count_all <= 1024u)) {
-                if (tid < 16u * count_all) {
-                    const unsigned col = tid >> 4;
-                    const unsigned r = tid & 15u;
-                    float out_v = 0.0f;
-                    if (r <= routes && lds_descs[r].ready) {
-                        const bool is_sh = (r == routes);
-                        const unsigned nb = is_sh ? s_blocks : f_blocks;
-                        const unsigned base_it = is_sh ? routed_items : (r * f_blocks);
-                        const unsigned r_parts = lds_descs[r].parts;
-                        const unsigned r_width = lds_descs[r].partition_blocks;
-                        float raw = 0.0f;
-                        if (r_parts == 5u && r_width == 1u && nb == 5u) {
-                            float f0 = lds_terms[(base_it + 0u) * count_all + col];
-                            float f1 = lds_terms[(base_it + 1u) * count_all + col];
-                            float f2 = lds_terms[(base_it + 2u) * count_all + col];
-                            float f3 = lds_terms[(base_it + 3u) * count_all + col];
-                            float f4 = lds_terms[(base_it + 4u) * count_all + col];
-#if defined(__HIP_DEVICE_COMPILE__)
-                            asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3), "+v"(f4));
-#endif
-                            raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f0, 1.0f));
-                            raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f1, 1.0f));
-                            raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f2, 1.0f));
-                            raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f3, 1.0f));
-                            raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f4, 1.0f));
-                        } else {
-                            unsigned b = 0u;
-                            for (unsigned p = 0u; p < r_parts; ++p) {
-                                float p_acc = 0.0f;
-                                const unsigned b_lim = (b < nb) ? min(nb, b + r_width) : b;
-                                for (; b < b_lim; ++b)
-                                    p_acc = rocm_native_quantised_accumulate_rn(p_acc, lds_terms[(base_it + b) * count_all + col]);
-                                const float pval = device_fp32_contract::multiply(p_acc, 1.0f);
-                                raw = (r_parts == 1u) ? pval : rocm_native_quantised_accumulate_rn(raw, pval);
-                            }
-                        }
-                        if (is_sh) {
-                            const float sh_v = rocm_native_quantised_accumulate_rn(0.0f, rocm_native_quantised_weight_route_rn(1.0f, raw));
-                            out_v = device_fp32_contract::multiply(shared_gate_val, sh_v);
-                        } else {
-                            out_v = rocm_native_quantised_weight_route_rn(route_weights[r], raw);
-                        }
-                    }
-                    float routed = 0.0f;
-                    for (unsigned ri = 0u; ri < routes; ++ri)
-                        routed = rocm_native_quantised_accumulate_rn(routed, __shfl(out_v, static_cast<int>(ri), 16));
-                    const float shared = __shfl(out_v, static_cast<int>(routes), 16);
-                    if (r == 0u)
-                        asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(combined_output)))[owned.begin + col] =
-                            device_fp32_contract::add(routed, shared);
-                }
+                fastDownFoldWave16(
+                    lds_descs, lds_terms, route_weights,
+                    waveUniform(LLAMINAR_FAST_FFN_FIELD(combined_output)),
+                    shared_gate_val, owned.begin, count_all, routes, f_blocks, s_blocks, routed_items, tid);
                 return;
             }
             if constexpr (CompactFastPath) __builtin_trap();
@@ -4567,6 +4522,11 @@ __device__ __forceinline__ void fastDownPhase(
                         : 0.0f;
                 };
 
+                const bool sh_rdy = waveUniform(lds_descs[routes].ready);
+                const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
+                const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
+                bool sh_done = false;
+
                 if constexpr (DownCB == 19u) {
                     const unsigned pair_id = tid >> 1;
                     const unsigned hp = tid & 1u;
@@ -4605,36 +4565,47 @@ __device__ __forceinline__ void fastDownPhase(
                             if (lc >= count_all) { lc -= count_all; ++item; }
                         }
                     }
-                } else if (tid < routed_tasks) {
-                    unsigned it0 = 0u, lc0 = 0u, it1 = 0u, lc1 = 0u;
-                    div_col.divmod(tid, it0, lc0);
-                    FastBlockOperand<DownCB> op0{}, op1{};
-                    bool r0 = false, r1 = false;
-                    load_flat_op(it0, lc0, op0, r0);
+                } else {
                     const auto step_il = [&](unsigned ib, unsigned lb, unsigned& io, unsigned& lo) {
                         io = ib + q_step; lo = lb + r_step;
                         if (lo >= count_all) { lo -= count_all; ++io; }
                     };
+                    bool all_ready = true;
+                    for (unsigned r = 0u; r < routes; ++r) {
+                        if (!lds_descs[r].ready) { all_ready = false; break; }
+                    }
+                    all_ready = waveUniform(all_ready);
+
+                    if (__builtin_expect(all_ready && routed_tasks >= 2048u && routed_tasks <= 2560u, 1)) {
+                        sh_done = fastDownPeeledGeneric<DownCB, SharedCB>(
+                            decoder, lds_descs, q8_lds, lds_terms, div_col, div_fb,
+                            owned.begin, count_all, H, routed_items, routed_tasks, shared_tasks,
+                            sh_rdy, sh_pay, sh_sc, tid, wave);
+                    } else if (tid < routed_tasks) {
+                        unsigned it0 = 0u, lc0 = 0u, it1 = 0u, lc1 = 0u;
+                        div_col.divmod(tid, it0, lc0);
+                        FastBlockOperand<DownCB> op0{}, op1{};
+                        bool r0 = false, r1 = false;
+                        load_flat_op(it0, lc0, op0, r0);
 #pragma unroll 1
-                    for (unsigned t = tid; t < routed_tasks; t += 2048u) {
-                        const bool has1 = (t + 1024u < routed_tasks);
-                        if (has1) {
-                            step_il(it0, lc0, it1, lc1);
-                            load_flat_op(it1, lc1, op1, r1);
+                        for (unsigned t = tid; t < routed_tasks; t += 2048u) {
+                            const bool has1 = (t + 1024u < routed_tasks);
+                            if (has1) {
+                                step_il(it0, lc0, it1, lc1);
+                                load_flat_op(it1, lc1, op1, r1);
+                            }
+                            consume_flat_op(t, it0, op0, r0);
+                            if (t + 2048u < routed_tasks) {
+                                step_il(it1, lc1, it0, lc0);
+                                load_flat_op(it0, lc0, op0, r0);
+                            }
+                            if (has1) consume_flat_op(t + 1024u, it1, op1, r1);
                         }
-                        consume_flat_op(t, it0, op0, r0);
-                        if (t + 2048u < routed_tasks) {
-                            step_il(it1, lc1, it0, lc0);
-                            load_flat_op(it0, lc0, op0, r0);
-                        }
-                        if (has1) consume_flat_op(t + 1024u, it1, op1, r1);
                     }
                 }
 
-                // Reverse-wave Shared Down (waves 15..10 finish routed first -> balanced 2-pass CTA!).
-                const bool sh_rdy = waveUniform(lds_descs[routes].ready);
-                const std::uint8_t* sh_pay = waveUniform(lds_descs[routes].payload);
-                const std::uint16_t* sh_sc = waveUniform(lds_descs[routes].scales);
+                // Reverse-wave Shared Down (skipped when Q8_0 Shared already overlapped with Pass 1!).
+                if (!sh_done) {
                 const unsigned sh_tid = tid ^ 960u;
                 if constexpr (SharedCB == 19u) {
                     const unsigned sh_pair = sh_tid >> 1;
@@ -4681,6 +4652,7 @@ __device__ __forceinline__ void fastDownPhase(
                         }
                         lds_terms[routed_tasks + st] = contrib;
                     }
+                }
                 }
             } else {
             const unsigned safe_col = owned.begin + ((lane < count_all) ? lane : (count_all - 1u));
@@ -4804,57 +4776,10 @@ __device__ __forceinline__ void fastDownPhase(
             } // end else (!CompactFastPath)
 
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-            if (tid < 16u * count_all) {
-                const unsigned col = tid >> 4;
-                const unsigned r = tid & 15u;
-                float out_v = 0.0f;
-                if (r <= routes && lds_descs[r].ready) {
-                    const bool is_sh = (r == routes);
-                    const unsigned nb = is_sh ? s_blocks : f_blocks;
-                    const unsigned base_it = is_sh ? routed_items : (r * f_blocks);
-                    const unsigned r_parts = lds_descs[r].parts;
-                    const unsigned r_width = lds_descs[r].partition_blocks;
-                    float raw = 0.0f;
-                    if (r_parts == 5u && r_width == 1u && nb == 5u) {
-                        float f0 = lds_terms[(base_it + 0u) * count_all + col];
-                        float f1 = lds_terms[(base_it + 1u) * count_all + col];
-                        float f2 = lds_terms[(base_it + 2u) * count_all + col];
-                        float f3 = lds_terms[(base_it + 3u) * count_all + col];
-                        float f4 = lds_terms[(base_it + 4u) * count_all + col];
-#if defined(__HIP_DEVICE_COMPILE__)
-                        asm volatile("" : "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3), "+v"(f4));
-#endif
-                        raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f0, 1.0f));
-                        raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f1, 1.0f));
-                        raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f2, 1.0f));
-                        raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f3, 1.0f));
-                        raw = rocm_native_quantised_accumulate_rn(raw, device_fp32_contract::multiply(f4, 1.0f));
-                    } else {
-                        unsigned b = 0u;
-                        for (unsigned p = 0u; p < r_parts; ++p) {
-                            float p_acc = 0.0f;
-                            const unsigned b_lim = (b < nb) ? min(nb, b + r_width) : b;
-                            for (; b < b_lim; ++b)
-                                p_acc = rocm_native_quantised_accumulate_rn(p_acc, lds_terms[(base_it + b) * count_all + col]);
-                            const float pval = device_fp32_contract::multiply(p_acc, 1.0f);
-                            raw = (r_parts == 1u) ? pval : rocm_native_quantised_accumulate_rn(raw, pval);
-                        }
-                    }
-                    if (is_sh) {
-                        const float sh_v = rocm_native_quantised_accumulate_rn(0.0f, rocm_native_quantised_weight_route_rn(1.0f, raw));
-                        out_v = device_fp32_contract::multiply(shared_gate_val, sh_v);
-                    } else {
-                        out_v = rocm_native_quantised_weight_route_rn(route_weights[r], raw);
-                    }
-                }
-                float routed = 0.0f;
-                for (unsigned ri = 0u; ri < routes; ++ri)
-                    routed = rocm_native_quantised_accumulate_rn(routed, __shfl(out_v, static_cast<int>(ri), 16));
-                const float shared = __shfl(out_v, static_cast<int>(routes), 16);
-                if (r == 0u)
-                    asGlobal(waveUniform(LLAMINAR_FAST_FFN_FIELD(combined_output)))[owned.begin + col] =
-                        device_fp32_contract::add(routed, shared);
-            }
+            fastDownFoldWave16(
+                lds_descs, lds_terms, route_weights,
+                waveUniform(LLAMINAR_FAST_FFN_FIELD(combined_output)),
+                shared_gate_val, owned.begin, count_all, routes, f_blocks, s_blocks, routed_items, tid);
             return;
         }
         if constexpr (CompactFastPath) __builtin_trap();
