@@ -28,11 +28,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto &prefix = a.prefix;
         const auto &routes = prefix.routes;
         const auto width = prefix.ffnRead.hidden;
+        const bool sharded = a.ownership.ownership == expert::ResidentWholeExpertOwnership::LocalIntermediateShard;
         const auto matchesExtent = [&](const RowExtent &e) { return e.rows == capacity && e.liveRows == owner.count; };
         if (!device.is_cuda() || capacity <= 0 || !owner.count || owner.first_physical_row != 0 ||
             owner.repeats_per_row != 1 || owner.count_capacity != capacity || !matchesExtent(prefix.attention.trunk.extent) ||
-            !matchesExtent(prefix.ffnRead.extent) || !matchesExtent(a.commit.trunk.extent) ||
-            prefix.ffnRead.trunk != prefix.attention.trunk.output || a.commit.trunk.trunk != prefix.attention.trunk.output ||
+            !matchesExtent(prefix.ffnRead.extent) || prefix.ffnRead.trunk != prefix.attention.trunk.output ||
             prefix.ffnRead.trunk != prefix.ffnMix.input || prefix.ffnMix.count != 1u ||
             prefix.ffnMix.projections[0].output != prefix.ffnRead.mixes ||
             !prefix.ffnRead.output || !prefix.ffnRead.post || !prefix.ffnRead.comb ||
@@ -49,9 +49,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
             a.scatter.originalToGrouped != a.ownership.originalToGrouped ||
             !a.scatter.compactOutput || a.scatter.canonical != a.commit.canonicalRoutes ||
             (hosted != (a.scatter.canonical != nullptr)) || !a.commit.routed || !a.commit.combined ||
-            a.commit.combined != a.commit.trunk.block ||
-            a.commit.trunk.post != prefix.ffnRead.post || a.commit.trunk.comb != prefix.ffnRead.comb ||
-            !a.commit.trunk.output)
+            (sharded ? (hosted || !a.commit.shared || a.commit.trunk.output || a.commit.trunk.block ||
+                            a.commit.trunk.trunk || a.commit.trunk.post || a.commit.trunk.comb ||
+                            a.ownership.demand != MoEGroupedPlanDemand::None)
+                     : (!matchesExtent(a.commit.trunk.extent) || a.commit.trunk.trunk != prefix.attention.trunk.output ||
+                            a.commit.combined != a.commit.trunk.block || a.commit.trunk.post != prefix.ffnRead.post ||
+                            a.commit.trunk.comb != prefix.ffnRead.comb || !a.commit.trunk.output)))
             throw std::invalid_argument("DeepSeek-V4 prefill post-attention operands do not preserve the original layer cut");
         const auto checkExpert = [&](const NativeGroupedPostExperts &e, int slots, int experts) {
             return e.groups.counts && e.groups.offsets && e.groups.directory == e.live.tiles && e.live.tiles && e.live.extent &&
@@ -102,8 +105,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // physical image. Routed expert codebooks still use their original tables.
         using Domain = tiles::ResidentBK64TileDomain;
         const bool reduced = prefix.producer == AttentionHCProducer::Reduced;
-        if (reduced && (hosted || a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated))
-            throw std::invalid_argument("DeepSeek-V4 reduced prefill HC requires a complete replica without hosted tickets");
+        if ((sharded && !reduced) || (reduced && (hosted || (!sharded &&
+                a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated))))
+            throw std::invalid_argument("DeepSeek-V4 reduced prefill HC requires its original replica or local F cut without hosted tickets");
         const auto onlyQ8 = (reduced || wave::waveUsesOnlyQ8PackedTiles(prefix.attention.projection.output)) &&
             wave::waveUsesOnlyQ8PackedTiles(prefix.ffnMix) &&
             (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
@@ -447,6 +451,9 @@ namespace llaminar2::deepseek4::cuda
                 break;
             case NativePrefillLocalOwnership::AcquiredRuntimeOwner:
                 ownership = moe::ResidentWholeExpertOwnership::AcquiredRuntimeOwner;
+                break;
+            case NativePrefillLocalOwnership::LocalIntermediateShard:
+                ownership = moe::ResidentWholeExpertOwnership::LocalIntermediateShard;
                 break;
             default:
                 throw std::invalid_argument("DeepSeek-V4 post-attention has unknown original expert ownership");

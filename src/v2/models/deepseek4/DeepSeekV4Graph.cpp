@@ -641,10 +641,23 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerComposition &layer)
 {
 #ifdef HAVE_CUDA
-    // Native distributed FFN owns its shared and routed reductions, not the
-    // complete-local-expert suffix. Attention has already bound the FP32 sum
-    // and left HC as the explicit producer consumed by the ordinary overlay.
-    if (hasDenseAttentionTP()) return;
+    if (hasDenseAttentionTP())
+    {
+        const auto &input = modelForwardInput();
+        if (input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration) return;
+        const auto rows = modelExtensionRows(input.seq_len, layer.device);
+        const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
+        if (const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions))
+        {
+            const auto prefix = "layer" + std::to_string(layer.layer) + "_";
+            const GraphComposer composer(graph);
+            deepseek4::lowerPackedPostAttention(graph, *prefill,
+                {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
+                 .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")},
+                deepseek4::PostAttentionBoundary::LocalIntermediateShard);
+        }
+        return;
+    }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
     if (!hosted && !declaresResidentLocalWholeExperts(layer.device)) return;
     if (hosted && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))

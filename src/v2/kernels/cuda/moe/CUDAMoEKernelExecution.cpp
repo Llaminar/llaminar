@@ -8,16 +8,18 @@
 
 namespace llaminar2
 {
-    /** @copydoc CUDAMoEKernel::bindResidentWholeExpertPrefillWorkspace */
-    ResidentWholeExpertPrefillWorkspace CUDAMoEKernel::bindResidentWholeExpertPrefillWorkspace(
+    /** @copydoc CUDAMoEKernel::bindResidentExpertPrefillWorkspace */
+    ResidentExpertPrefillWorkspace CUDAMoEKernel::bindResidentExpertPrefillWorkspace(
         DeviceMoERuntimeTable &placement, int layer, int gateUpTable, int downTable,
-        int rows, int topK, std::uint64_t workspaceGeneration)
+        int rows, int topK, std::uint64_t workspaceGeneration, DeviceMoEProjectionSet projections)
     {
-        constexpr const char *context = "resident whole-expert prefill workspace";
+        constexpr const char *context = "resident expert prefill workspace";
+        const bool sharded = projections == DeviceMoEProjectionSet::IntermediateShard;
         if (!workspace_ || !workspaceGeneration || workspace_->id() != workspaceGeneration ||
             bound_workspace_id_ != workspaceGeneration || workspace_->device() != deviceId() ||
             placement.deviceId() != deviceId() || !placement.containsModelLayer(layer) ||
-            placement.movableProjections() != DeviceMoEProjectionSet::CompleteExpert ||
+            (!sharded && projections != DeviceMoEProjectionSet::CompleteExpert) ||
+            placement.movableProjections() != projections ||
             gateUpTable < 0 || static_cast<std::size_t>(gateUpTable) >= grouped_gateup_desc_tables_.size() ||
             downTable < 0 || static_cast<std::size_t>(downTable) >= grouped_down_desc_tables_.size() ||
             rows <= 0 || topK <= 0 || rows > std::numeric_limits<int>::max() / topK || !getStream() ||
@@ -32,20 +34,24 @@ namespace llaminar2
         auto *const runtime = placement.deviceLayerState(layer);
         if (!gateUp.valid || !gateUp.deviceReady() || !gateUp.workspace_publication ||
             !down.valid || !down.deviceReady() || !down.workspace_publication ||
-            (gateUp.descriptor_source != MoEDecodeDescriptorSource::RuntimePlacementTable &&
-             gateUp.descriptor_source != MoEDecodeDescriptorSource::StaticDescriptorTable) ||
+            (sharded ? gateUp.descriptor_source != MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable :
+                (gateUp.descriptor_source != MoEDecodeDescriptorSource::RuntimePlacementTable &&
+                 gateUp.descriptor_source != MoEDecodeDescriptorSource::StaticDescriptorTable)) ||
             down.descriptor_source != gateUp.descriptor_source ||
             (gateUp.weight_format != DeviceMoEWeightFormat::NativeQuantised &&
                 !deviceMoEWeightFormatIsFloating(gateUp.weight_format)) || down.weight_format != gateUp.weight_format ||
             experts <= 0 || experts != down.num_experts || topK > experts || width <= 0 || width % 32 ||
             down.d_model != width || intermediate <= 0 || down.intermediate != intermediate ||
             (gateUp.weight_format == DeviceMoEWeightFormat::NativeQuantised && intermediate % 32) ||
-            !runtime || state.intermediate_shard.enabled() || state.expert_count != static_cast<unsigned>(experts) ||
+            !runtime || state.intermediate_shard.enabled() != sharded ||
+            (sharded && (state.intermediate_shard.modelColumns() != static_cast<unsigned>(width) ||
+                state.intermediate_shard.localIntermediateColumns() != static_cast<unsigned>(intermediate))) ||
+            state.expert_count != static_cast<unsigned>(experts) ||
             state.top_k != static_cast<unsigned>(topK) || state.prefill_token_capacity < static_cast<unsigned>(rows) ||
             state.prefill_route_capacity < static_cast<unsigned>(slots) || !state.route_expert_ids || !state.route_weights ||
             !state.route_participant_ids || !state.expert_counts || !state.expert_offsets ||
             !state.grouped_token_ids || !state.grouped_route_weights)
-            throw std::runtime_error("CUDA resident prefill requires original whole-expert descriptor leases and row-plan banks");
+            throw std::runtime_error("CUDA resident prefill requires original descriptor leases and row-plan banks");
 
         if (!ensureGroupingBufferCapacity(slots, experts) || !ensureGroupedPrefillScratchCapacity(slots, width, intermediate))
             throw std::runtime_error("CUDA resident prefill is missing its original admitted grouping and projection scratch");
@@ -64,7 +70,7 @@ namespace llaminar2
                 throw std::runtime_error("CUDA resident prefill leased a different physical view");
             return lease;
         };
-        ResidentWholeExpertPrefillWorkspace views{
+        ResidentExpertPrefillWorkspace views{
             .runtime = runtime, .counts = {state.expert_counts, expertExtent},
             .offsets = {state.expert_offsets, expertExtent}, .slots = {state.grouped_token_ids, slotExtent},
             .inverse = {d_group_original_to_grouped_, slotExtent}, .weights = {state.grouped_route_weights, slotExtent},

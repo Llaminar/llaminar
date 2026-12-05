@@ -28,6 +28,8 @@ namespace llaminar2
 {
     class ComputeGraph;
     class DeviceMoERuntimeTable;
+    class DeviceWorkspaceManager;
+    class IComputeStage;
     class FrozenModelWeightSet;
     class TensorParallelConfig;
     class ITensor;
@@ -81,6 +83,30 @@ namespace llaminar2
         MoEIntermediateShardTensorBinding output; ///< FP32 [rows,H] for a local fold; absent for route slots.
         std::optional<MoEIntermediateShardUngatedSharedFold> ungated_shared_fold;
     };
+
+#ifdef HAVE_CUDA
+    struct ResidentExpertPrefillWorkspace;
+
+    /** @brief Retain the original validated local F-shard source after retiring its fragmented launch nodes. */
+    class ICUDAMoEResidentShardSource
+    {
+    public:
+        virtual ~ICUDAMoEResidentShardSource() = default;
+        [[nodiscard]] virtual const MoEIntermediateShardPipelineParams &declaration() const noexcept = 0;
+        [[nodiscard]] virtual int localIntermediate() const noexcept = 0;
+        [[nodiscard]] virtual int layerIndex() const noexcept = 0;
+        [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResident(
+            DeviceWorkspaceManager &workspace, void *stream) = 0;
+        virtual void validatePreparedStorage() const = 0;
+        virtual void invalidate() = 0;
+    };
+
+    /** @brief Return only the source of the authentic original local F fold, never a lookalike stage. */
+    [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(const IComputeStage &fold);
+    /** @brief Match the other original stage to the same sealed source. */
+    [[nodiscard]] bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute,
+        const ICUDAMoEResidentShardSource &source);
+#endif
 
     /**
      * @brief Closed original prepared-service route provenance, unavailable to serving builders.

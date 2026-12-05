@@ -3112,7 +3112,8 @@ __device__ __forceinline__ void resetResidentOwnerCountsLanes(const ResidentOwne
     auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
     if (!runtime || !rows || !a.ids || !a.weights || !a.originalToGrouped || !a.gate || !a.up || !a.down ||
         a.experts <= 0 || a.experts > kDeviceMoEMaxExperts || a.topK <= 0 || a.topK > kMaxTopK ||
-        runtime->participant_id >= kDeviceMoEMaxParticipants || runtime->intermediate_shard.enabled() ||
+        runtime->participant_id >= kDeviceMoEMaxParticipants ||
+        runtime->intermediate_shard.enabled() != (a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard) ||
         rows > static_cast<unsigned>(INT32_MAX) / static_cast<unsigned>(a.topK) ||
         rows > runtime->prefill_route_capacity / static_cast<unsigned>(a.topK) ||
         !runtime->route_expert_ids || !runtime->route_weights || !runtime->route_participant_ids ||
@@ -3133,7 +3134,8 @@ __device__ __forceinline__ void countResidentOwnerRoutesLanes(const ResidentOwne
     const auto execution = runtime_execution_bank(runtime);
     if (execution > 1u) __trap();
     const auto &bank = runtime_placement_banks(runtime)[execution];
-    constexpr auto projections = DeviceMoEProjectionSet::CompleteExpert;
+    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
     const auto stride = gridDim.x * blockDim.x;
     const auto first = blockIdx.x * blockDim.x + threadIdx.x;
     const auto live = rows * static_cast<unsigned>(a.topK);
@@ -3149,8 +3151,15 @@ __device__ __forceinline__ void countResidentOwnerRoutesLanes(const ResidentOwne
     {
         const int e = static_cast<int>(a.ids[slot]);
         if (e < 0 || e >= a.experts || static_cast<float>(e) != a.ids[slot]) __trap();
-        const int owner = a.ownership == ResidentWholeExpertOwnership::FullyReplicated
-            ? participant : runtime_expert_owner(bank, e);
+        int owner;
+        if (sharded)
+        {
+            const auto original = runtime_intermediate_shard_row(runtime, bank, e);
+            if (original.disposition == MoEIntermediateShardRowDisposition::Invalid) __trap();
+            owner = original.participant;
+        }
+        else
+            owner = a.ownership == ResidentWholeExpertOwnership::FullyReplicated ? participant : runtime_expert_owner(bank, e);
         // A CPU expert's original descriptor has no owner in the homogeneous
         // CUDA domain. Its complete cross-domain owner is the epoch-bound
         // outbound ticket, not an invented GPU participant.
@@ -3204,9 +3213,13 @@ __device__ __forceinline__ void publishCountedResidentDescriptors(const Resident
     const DeviceMoEPlacementBankView &bank, unsigned expert, unsigned localBit)
 {
     const auto &desc = bank.experts[expert];
-    if (!bank.local_compute_mask[expert] || !(bank.resident_participant_mask[expert] & localBit) ||
+    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+    // F-shard membership was authenticated by the original closed-family
+    // selector. Unlike a complete-expert replica, it has no resident bit.
+    if (!bank.local_compute_mask[expert] || (!sharded && !(bank.resident_participant_mask[expert] & localBit)) ||
         desc.local_slot < 0 || desc.weight_format != a.format ||
-        !deviceMoEExpertProjectionReady(desc, DeviceMoEProjectionSet::CompleteExpert)) __trap();
+        !deviceMoEExpertProjectionReady(desc, projections)) __trap();
     if (a.format == DeviceMoEWeightFormat::NativeQuantised)
     {
         static_cast<DeviceNativeQuantisedMatrixDesc *>(a.gate)[expert] = desc.gate;

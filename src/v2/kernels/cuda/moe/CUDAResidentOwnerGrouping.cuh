@@ -18,12 +18,13 @@ namespace llaminar2
 
     namespace cuda::moe
     {
-        /** @brief The two original complete-domain ownership roles, not alternate arithmetic modes. */
+        /** @brief Original device runtime ownership, never inferred from descriptor presence. */
         enum class ResidentWholeExpertOwnership : unsigned char
         {
             FullyReplicated,
             AcquiredRuntimeOwner,
             AcquiredRuntimeOwnerWithHostedMembers, ///< Original nonlocal experts may have no homogeneous GPU owner.
+            LocalIntermediateShard, ///< Original closed family authenticates the participant's source-native F interval.
         };
 
         /** @brief Original route planes, device placement authority and exact physical descriptor writes. */

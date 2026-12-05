@@ -45,6 +45,7 @@
 #include "MoEOverlayTicketPublishStage.h"
 #include "transfer/TransferEngine.h"
 #ifdef HAVE_CUDA
+#include "kernels/cuda/moe/CUDAMoEKernel.h"
 #include "kernels/cuda/moe/CUDARetainedHCFFN.h"
 #include "kernels/cuda/moe/CUDAShardedFFNFold.h"
 #endif
@@ -130,6 +131,9 @@ namespace
 
     /** @brief Frozen graph binding; source engines and placement readers are never retained. */
     class Binding final
+#ifdef HAVE_CUDA
+        : public ICUDAMoEResidentShardSource
+#endif
     {
     public:
         /** @brief Validate original family, runtime geometry and every external tensor before graph mutation. */
@@ -351,6 +355,27 @@ namespace
                 params.runtime->deviceLayerState(layer),gate_up_signature,down_signature,output_demand};
         }
 
+#ifdef HAVE_CUDA
+        const MoEIntermediateShardPipelineParams &declaration() const noexcept override { return params; }
+        int localIntermediate() const noexcept override { return static_cast<int>(original.localIntermediateColumns()); }
+        int layerIndex() const noexcept override { return layer; }
+
+        /** @brief Borrow the original graph workspace and acquired fragment-bank ABI. */
+        ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
+        {
+            if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
+                local_result != LocalResult::FoldedPartial || !params.ungated_shared_fold ||
+                params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows ||
+                params.demand != MoEGroupedPlanDemand::None)
+                throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
+            prepare(&workspace, stream, stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
+            auto *kernel = dynamic_cast<CUDAMoEKernel *>(params.kernel_owner->kernel.get());
+            if (!kernel) throw std::logic_error("CUDA resident F-shard lost its original kernel owner");
+            kernel->setExpertSwiGLUActivationPolicy(params.swiglu_activation);
+            return kernel->bindResidentExpertPrefillWorkspace(*params.runtime, layer, prepared->gate, prepared->down,
+                params.rows, params.top_k, workspace.id(), DeviceMoEProjectionSet::IntermediateShard);
+        }
+#endif
         /** @brief Authenticate the physical seal when querying an already prepared graph identity. */
         void validatePreparedStorage() const
         {
@@ -810,6 +835,22 @@ std::shared_ptr<Binding> bindOriginalRouter(ComputeGraph &graph,
     return binding;
 }
 }
+
+#ifdef HAVE_CUDA
+std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(const IComputeStage &fold)
+{
+    const auto *stage = dynamic_cast<const Stage *>(&fold);
+    if (!stage || stage->phase() != Phase::Fold || !stage->device().is_cuda() || !stage->binding()->params.ungated_shared_fold)
+        return {};
+    return stage->binding();
+}
+
+bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute, const ICUDAMoEResidentShardSource &source)
+{
+    const auto *stage = dynamic_cast<const Stage *>(&compute);
+    return stage && stage->phase() == Phase::Compute && stage->binding().get() == &source;
+}
+#endif
 
 MoEIntermediateShardLocalPartial appendMoEIntermediateShardPipeline(ComputeGraph &graph,
     MoEIntermediateShardPipelineParams params, const MoEOverlayParticipantLayerBank &source)

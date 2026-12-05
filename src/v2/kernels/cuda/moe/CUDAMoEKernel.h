@@ -65,8 +65,8 @@ namespace llaminar2
         DeviceMoEWeightFormat format;
     };
 
-    /** @brief Original runtime borrow and physical workspace retention for one resident whole-expert phase. */
-    struct ResidentWholeExpertPrefillWorkspace
+    /** @brief Original runtime borrow and physical workspace retention for one resident expert phase. */
+    struct ResidentExpertPrefillWorkspace
     {
         DeviceMoELayerRuntime *runtime; ///< Device-owned pinned placement and reusable row plan.
         std::span<int> counts, offsets, slots, inverse; ///< Original expert and route axes at admitted capacity.
@@ -1143,9 +1143,9 @@ namespace llaminar2
          * @return Stable views and physical leases; no device allocation, upload or launch is performed.
          * @throws std::runtime_error On unprepared, foreign or mismatched workspace/runtime ownership.
          */
-        [[nodiscard]] ResidentWholeExpertPrefillWorkspace bindResidentWholeExpertPrefillWorkspace(
+        [[nodiscard]] ResidentExpertPrefillWorkspace bindResidentExpertPrefillWorkspace(
             DeviceMoERuntimeTable &placement, int layer, int gateUpTable, int downTable,
-            int rows, int topK, std::uint64_t workspaceGeneration);
+            int rows, int topK, std::uint64_t workspaceGeneration, DeviceMoEProjectionSet projections);
 
         void unbindWorkspace() override { bindWorkspace(nullptr); }
 

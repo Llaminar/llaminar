@@ -11,7 +11,7 @@ namespace llaminar2
 {
 #ifdef HAVE_CUDA
     /** @copydoc MoEExpertComputeStage::prepareOriginalResidentPrefillOperands */
-    ResidentWholeExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentPrefillOperands(
+    ResidentExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentPrefillOperands(
         const DeviceRowRange &rows, IDeviceContext &ctx, void *stream)
     {
         const auto row = rows.captureIdentity();
@@ -43,8 +43,9 @@ namespace llaminar2
             throw std::runtime_error("Resident prefill could not prepare the original whole-expert descriptor sources");
         // The enclosing native phase owns histogram preparation. This
         // operand adapter only retains the original projection workspace.
-        return native->bindResidentWholeExpertPrefillWorkspace(*table, params_.layer_idx,
-            grouped_gateup_desc_table_id_, grouped_down_desc_table_id_, params_.seq_len, params_.top_k, bound_workspace_->id());
+        return native->bindResidentExpertPrefillWorkspace(*table, params_.layer_idx,
+            grouped_gateup_desc_table_id_, grouped_down_desc_table_id_, params_.seq_len, params_.top_k,
+            bound_workspace_->id(), DeviceMoEProjectionSet::CompleteExpert);
     }
 #endif
 

@@ -67,7 +67,7 @@ namespace llaminar2
     class DeviceMoERebalanceTransferState;
     class MoEOverlayNodeLocalRouteExchange;
     class MoEOverlayPersistentGraphStorage;
-    struct ResidentWholeExpertPrefillWorkspace;
+    struct ResidentExpertPrefillWorkspace;
 
     /**
      * @brief Setup-owned CPU grouped-MoE scratch shared by one serial graph family.
@@ -881,7 +881,7 @@ namespace llaminar2
          * @throws std::runtime_error On unprepared, foreign or mismatched route/workspace authority.
          * @note This resource transition does not execute the retired grouping or projection kernels.
          */
-        [[nodiscard]] ResidentWholeExpertPrefillWorkspace prepareOriginalResidentPrefillOperands(
+        [[nodiscard]] ResidentExpertPrefillWorkspace prepareOriginalResidentPrefillOperands(
             const DeviceRowRange &rows, IDeviceContext &ctx, void *stream);
 #endif
 

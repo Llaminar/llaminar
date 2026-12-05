@@ -17,6 +17,7 @@ namespace llaminar2::deepseek4
     {
         GraphNodeRef grouped, projection, attentionWrite, ffnWrite;
         GraphNodeRef projectionSum; ///< Explicit rank-local FP32 sum; never contracted into a compute stage.
+        GraphNodeRef ffnSum; ///< Present only for the distributed local-F cut, where HC write consumes this sum.
     };
 
     /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
@@ -35,7 +36,7 @@ namespace llaminar2::deepseek4
         const AttentionProjectionFrontier &frontier);
 
     /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
-    enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU };
+    enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
 
     /**
      * @brief Contract the original CUDA output/FFN region with the declared execution boundary.

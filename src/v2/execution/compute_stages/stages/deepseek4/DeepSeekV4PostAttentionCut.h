@@ -14,6 +14,7 @@
 #include "DeepSeekV4PrimitiveStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
+#include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/compute_stages/stages/ResidualAddStage.h"
 #include "execution/compute_stages/stages/TPAllreduceStage.h"
@@ -37,6 +38,8 @@ namespace llaminar2::deepseek4
         const GEMMStage *mix = nullptr;
         const MoERoutingStage *router = nullptr;
         const MoEExpertComputeStage *routed = nullptr;
+        std::shared_ptr<ICUDAMoEResidentShardSource> shard;
+        const TPAllreduceStage *ffnSum = nullptr;
         const SharedExpertFFNStage *shared = nullptr;
         const MoECanonicalRouteReduceStage *fold = nullptr;
         const ResidualAddStage *combine = nullptr;
@@ -105,8 +108,6 @@ namespace llaminar2::deepseek4
     [[nodiscard]] inline OriginalPostAttentionCut originalPostAttentionCut(ComputeGraph &graph,
         DeviceId device, const PostAttentionFrontier &frontiers)
     {
-        const auto projection = originalAttentionProjectionCut(graph, device,
-            {frontiers.grouped, frontiers.projection, frontiers.projectionSum, frontiers.attentionWrite});
         const GraphComposer composer(graph);
         composer.requireMember(frontiers.ffnWrite, "DeepSeek-V4 native FFN frontier");
         const auto *const terminal = graph.getNode(frontiers.ffnWrite.name());
@@ -116,11 +117,35 @@ namespace llaminar2::deepseek4
             !std::holds_alternative<Prim::HCWrite>(ffn->getParams().operation))
             throw std::invalid_argument("DeepSeek-V4 native post requires its original local FFN write");
         OriginalPostAttentionCut out;
-        static_cast<OriginalAttentionProjectionCut &>(out) = projection;
         out.terminal = frontiers.ffnWrite;
         out.ffnWrite = ffn;
-        std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), frontiers.ffnWrite.name()};
-        std::vector<std::string> wave{frontiers.ffnWrite.name()};
+        if (frontiers.ffnSum)
+        {
+            // wo_b has already been replaced by the original participant's
+            // partial producer. Both real sums are outside this contraction.
+            composer.requireMember(frontiers.ffnSum, "DeepSeek-V4 native FFN sum");
+            composer.requireMember(frontiers.projectionSum, "DeepSeek-V4 native attention sum");
+            composer.requireMember(frontiers.attentionWrite, "DeepSeek-V4 native attention HC write");
+            const auto *const attention = graph.getNode(frontiers.attentionWrite.name());
+            out.attentionWrite = dynamic_cast<const Prim *>(attention->stage.get());
+            out.sum = dynamic_cast<const TPAllreduceStage *>(graph.getNode(frontiers.projectionSum.name())->stage.get());
+            out.ffnSum = dynamic_cast<const TPAllreduceStage *>(graph.getNode(frontiers.ffnSum.name())->stage.get());
+            const auto ffn_inputs = graph.dependencyEdges(frontiers.ffnSum.name());
+            if (!out.attentionWrite || !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
+                !out.sum || !out.ffnSum || out.sum == out.ffnSum || out.sum->device() != device || out.ffnSum->device() != device ||
+                attention->device != device || !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projectionSum.name()) ||
+                !graph.hasDependency(frontiers.ffnWrite.name(), frontiers.ffnSum.name()) || ffn_inputs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 F-shard post requires original ordered attention and FFN sum boundaries");
+            out.terminal = composer.ref(ffn_inputs.front().producer);
+            out.shard = originalCUDAUngatedShardSource(*graph.getNode(out.terminal.name())->stage);
+            if (!out.shard)
+                throw std::invalid_argument("DeepSeek-V4 F-shard sum lost its original ungated local source");
+        }
+        else
+            static_cast<OriginalAttentionProjectionCut &>(out) = originalAttentionProjectionCut(graph, device,
+                {frontiers.grouped, frontiers.projection, frontiers.projectionSum, frontiers.attentionWrite});
+        std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), out.terminal.name()};
+        std::vector<std::string> wave{out.terminal.name()};
         for (std::size_t n = 0; n < wave.size(); ++n)
             for (const auto &edge : graph.dependencyEdges(wave[n]))
                 if (visited.insert(edge.producer).second) wave.push_back(edge.producer);
@@ -134,6 +159,7 @@ namespace llaminar2::deepseek4
         }
         const auto &order = graph.getExecutionOrder();
         GraphNodeRef dispatch, acquire, cut;
+        bool shard_compute = false;
         for (const auto &name : order)
         {
             if (!visited.contains(name)) continue;
@@ -149,8 +175,14 @@ namespace llaminar2::deepseek4
                     throw std::invalid_argument("DeepSeek-V4 native post has incompatible original CPU service cuts");
                 cut = ref;
             }
-            if (ref == frontiers.grouped || ref == frontiers.projection || ref == frontiers.attentionWrite || ref == frontiers.ffnWrite)
+            if (ref == frontiers.grouped || ref == frontiers.projection || ref == frontiers.attentionWrite || ref == out.terminal)
                 continue;
+            if (out.shard && isOriginalCUDAIntermediateShardCompute(*n->stage, *out.shard))
+            {
+                if (shard_compute) throw std::invalid_argument("DeepSeek-V4 native post repeats its F-shard compute role");
+                shard_compute = true;
+                continue;
+            }
             const auto record = [&]<class Stage>(const Stage *&role) {
                 const auto *typed = dynamic_cast<const Stage *>(n->stage.get());
                 if (!typed) return false;
@@ -165,7 +197,8 @@ namespace llaminar2::deepseek4
                 throw std::invalid_argument("DeepSeek-V4 native post encountered unimplemented original role " + name);
         }
         if (!out.mix || !out.ffnRead || !std::holds_alternative<Prim::HCRead>(out.ffnRead->getParams().operation) ||
-            !out.router || !out.routed)
+            !out.router || (out.shard ? (!shard_compute || !out.shared || out.routed || out.combine || out.fold || dispatch || acquire || cut)
+                                      : !out.routed))
             throw std::invalid_argument("DeepSeek-V4 native post lost its original FFN mix/read/router/routed roles");
         if (dispatch || acquire || cut)
         {

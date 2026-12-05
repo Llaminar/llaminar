@@ -22,7 +22,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float *routed;                ///< Original ordered routed-output intermediate.
         const float *shared;          ///< Separate complete shared expert, or no shared contribution.
         float *combined;              ///< Writable authority for the same FP32 bank read by trunk.block.
-        HCWriteArgs trunk;            ///< Original shared-combined FP32 block and ordered HC views.
+        HCWriteArgs trunk;            ///< Original HC views, or only hidden width before an explicit distributed sum.
     };
 
     /** @brief Store original routed and combined FP32 intermediates before publishing their HC column. */
@@ -32,7 +32,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         a.routed[i] = routed;
         const auto combined = a.shared ? __fadd_rn(a.shared[i], routed) : routed;
         a.combined[i] = combined;
-        cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column), combined);
+        if (a.trunk.output)
+            cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column), combined);
     }
 
     /**

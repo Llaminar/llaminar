@@ -88,7 +88,7 @@ namespace llaminar2::deepseek4::cuda
     };
 
     /** @brief The original local GPU ownership, independent of graph transport. */
-    enum class NativePrefillLocalOwnership : std::uint8_t { CompleteReplica, AcquiredRuntimeOwner };
+    enum class NativePrefillLocalOwnership : std::uint8_t { CompleteReplica, AcquiredRuntimeOwner, LocalIntermediateShard };
 
     /** @brief Device-only execution of this local expert region. */
     struct DeviceOnlyPostAttention final
@@ -157,7 +157,7 @@ namespace llaminar2::deepseek4::cuda
         RoutedPrefillBinding routed;
         std::optional<DenseSharedPrefillBinding> shared;
         std::span<float> combined;
-        HCWriteArgs terminal;
+        HCWriteArgs terminal; ///< Complete HC write; for a local F shard only hidden width is present (sum owns the frontier).
         PrefillPostAttentionBoundary boundary;
     };
 
