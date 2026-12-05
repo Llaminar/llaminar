@@ -41,6 +41,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float *hiddenScales;
         PreweightedExpertScatter scatter;
         PreweightedFFNCommit commit;
+        DSparkHCTapeView dsparkTape; ///< Nonempty only for the local original FFN publication.
     };
 
     /** @brief Participant-local outer scratch; no phase may retain a reference across its join. */
@@ -58,6 +59,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @tparam Hosted At compile time, either one proven colocated CPU service or no host boundary.
      * @tparam Domain Cold-proven set of allowed native dense leaf calls in this parent.
      * @tparam FloatingRoutes Cold-proven use of the original floating expert operand contract.
+     * @tparam CaptureTape Publish a disjoint HC mean during the existing terminal FFN store.
      * @param a Original participant-local compute and route-placement operands.
      * @param endpoints The exact native CPU ticket bindings of the admitted hosted schedule.
      * @param rows The exact positive device prefix admitted by the outer selector.
@@ -65,7 +67,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
-        int ExpertCapacity, int TopKCapacity>
+        bool CaptureTape, int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
         NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid)
@@ -113,7 +115,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
             retireHostedTicket(endpoints.inbound, grid);
         }
         else
-            commitCompactLocalFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
+            commitCompactLocalFFN<CaptureTape>(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput,
+                rows, grid, a.dsparkTape);
     }
     /** @brief Exact arguments for the counted resident layer and its optional original CPU service. */
     struct NativePrefillPostArguments
@@ -144,14 +147,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
 
     /** @brief One participant-local packed post-attention compute launch, without child submissions. */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes,
-        AttentionHCProducer Producer = AttentionHCProducer::LocalProjection>
+        AttentionHCProducer Producer = AttentionHCProducer::LocalProjection, bool CaptureTape = false>
     static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillPostAttentionKernel(
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
-        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer>(a.compute, a.ticket, rows, scratch,
+        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape>(a.compute, a.ticket, rows, scratch,
             cooperative_groups::this_grid());
     }
 

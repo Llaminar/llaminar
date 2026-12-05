@@ -113,6 +113,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
             (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
                                   wave::waveUsesOnlyQ8PackedTiles(a.shared.down)));
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+            if (a.dsparkTape.bank)
+                return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only,
+                                         FloatingRoutes, AttentionHCProducer::LocalProjection, true>)
+                              : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks,
+                                         FloatingRoutes, AttentionHCProducer::LocalProjection, true>);
             if (reduced)
                 return onlyQ8 ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::Q8Only,
                                          FloatingRoutes, AttentionHCProducer::Reduced>)
@@ -481,6 +486,23 @@ namespace llaminar2::deepseek4::cuda
                 throw std::invalid_argument("DeepSeek-V4 post-attention has unknown original expert ownership");
             }
         }
+        DSparkHCTapeView dsparkTape{};
+        if (b.dsparkTape)
+        {
+            if (reduced || role != post::NativePrefillPostRole::DeviceOnly ||
+                ownership != moe::ResidentWholeExpertOwnership::FullyReplicated || b.terminal.hidden != width ||
+                b.terminal.hc != b.ffnRead.hc)
+                throw std::invalid_argument("DeepSeek-V4 DSpark tape requires its original complete local FFN writer");
+            dsparkTape = sealDSparkHCTape(b.terminal, *b.dsparkTape);
+            const auto bank = hcInterval(b.dsparkTape->bank.data(), b.dsparkTape->bank.size(), sizeof(float));
+            const auto rejectOverlap = [&](const float *operand, std::size_t extent) {
+                if (!disjointHCIntervals(bank, hcInterval(operand, extent, sizeof(float))))
+                    throw std::invalid_argument("DeepSeek-V4 DSpark tape overlaps an original FFN publication bank");
+            };
+            rejectOverlap(b.routed.routed.data(), hiddenElements);
+            rejectOverlap(compact, routeElements);
+            if (b.shared) rejectOverlap(b.shared->down.output, hiddenElements);
+        }
         // Only the typed cold projection binding can erase descriptor addresses
         // for the original format-dispatched publication primitive.
         const auto tables = std::visit([](const auto &p) {
@@ -496,6 +518,7 @@ namespace llaminar2::deepseek4::cuda
             .scatter = {b.routed.originalToGrouped.data(), compact, b.routed.canonical.data(), topK, width},
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
                 b.shared ? b.shared->down.output : nullptr, b.combined.data(), b.terminal},
+            .dsparkTape = dsparkTape,
         }, ticket}, role, workspaceGeneration, reserve);
         return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program)}));
     }

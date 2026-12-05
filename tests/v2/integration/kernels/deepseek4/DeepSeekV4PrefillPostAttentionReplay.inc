@@ -50,6 +50,9 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     const auto rows = llaminar2::DeviceRowRange::deviceCounted(capacity, live.data + 1);
     const RowExtent extent{capacity, live.data + 1};
     DeviceBuffer<float> attention(capacity * groups * groupWidth), residual(capacity * hc * width), layerTrunk(capacity * hc * width);
+    constexpr int retained = 11, tapeLayers = 3, tapeOrdinal = 1;
+    DeviceBuffer<float> hcTape(2 + retained * tapeLayers * width);
+    const std::vector<float> guardedTape(hcTape.count, guard);
     DeviceBuffer<float> lowWeight(groups * rank * groupWidth), outWeight(width * groups * rank),
         mixWeight(mixWidth * hc * width);
     constexpr unsigned q8BlockBytes = 34, q8ValuesPerBlock = 32;
@@ -305,6 +308,25 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         ASSERT_TRUE(graph.instantiate());
         EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
 
+        auto pairedBinding = binding;
+        pairedBinding.dsparkTape = backend::DSparkHCTape{span(hcTape).subspan(1, hcTape.count - 2), retained, tapeLayers, tapeOrdinal};
+        foreign = pairedBinding;
+        foreign.dsparkTape->bank = {compact.data + 1, hcTape.count - 2};
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation, reserve),
+            std::invalid_argument);
+        foreign = pairedBinding;
+        foreign.boundary = backend::DeviceOnlyPostAttention{backend::NativePrefillLocalOwnership::AcquiredRuntimeOwner};
+        EXPECT_THROW((void)backend::PackedPrefillPostAttentionProgram::prepare(device, foreign, generation, reserve),
+            std::invalid_argument);
+        const auto paired = backend::PackedPrefillPostAttentionProgram::prepare(device, pairedBinding, generation, reserve);
+        llaminar2::CUDAGraphCapture pairedGraph(stream_, ordinal);
+        ASSERT_TRUE(pairedGraph.beginCapture());
+        paired.record(stream_, generation);
+        ASSERT_TRUE(pairedGraph.endCapture());
+        ASSERT_EQ(pairedGraph.computeNodeCount(), graph.computeNodeCount());
+        ASSERT_TRUE(pairedGraph.instantiate());
+        EXPECT_EQ(pairedGraph.loweredLiveLaunchSiteCount(), graph.loweredLiveLaunchSiteCount());
+
         const auto &originalOutput = std::get<backend::DecodeOutputBinding>(binding.attention);
         backend::AttentionOutputPartialBinding partialBinding{grouped, originalOutput.outputWeights, span(wo), width, {}, {}};
         auto foreignCount = partialBinding;
@@ -394,6 +416,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 {19, 541u, history::makeHistogramWriterState(0, true)}})
         {
             SCOPED_TRACE(active);
+            const auto priorDemand = expectedDemand;
             upload(demandWriter, std::vector{writer});
             upload(attention, randomVector(attention.count, seed, 0.71875f));
             upload(residual, randomVector(residual.count, seed + 1u, 0.21875f));
@@ -532,8 +555,29 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             for (auto *b : observed) reference.push_back(download(*b));
             const auto codeReference = download(hiddenCodes), swigluReference = download(swigluCodes);
             const auto sharedCodeReference = download(sharedCodes);
+            const auto nativeTrunk = download(layerTrunk);
+            auto expectedTape = guardedTape;
+            const auto keep = std::min(active, retained);
+            for (int row = 0; row < keep; ++row)
+                for (int col = 0; col < width; ++col)
+                {
+                    const auto src = (active - keep + row) * hc * width + col;
+                    float mean = nativeTrunk[src];
+                    for (int lane = 1; lane < hc; ++lane) mean += nativeTrunk[src + lane * width];
+                    expectedTape[1 + (row * tapeLayers + tapeOrdinal) * width + col] = mean / hc;
+                }
             reset();
             upload(live, std::vector<std::int32_t>{701, active, 903});
+            upload(hcTape, guardedTape);
+            ASSERT_TRUE(pairedGraph.launch());
+            ASSERT_NO_FATAL_FAILURE(compareBytes(download(hcTape), expectedTape, "same-write DSpark HC tape and guards"));
+            for (std::size_t i = 0; i < observed.size(); ++i)
+                ASSERT_NO_FATAL_FAILURE(compareBytes(download(*observed[i]), reference[i], "paired post FP32 bank"));
+            const auto pairedDemand = download(demandBanks);
+            EXPECT_EQ(std::memcmp(pairedDemand.data(), expectedDemand.data(), pairedDemand.size() * sizeof(pairedDemand.front())), 0)
+                << "Paired and ordinary execute the same original demand law";
+            upload(demandBanks, priorDemand);
+            reset();
             ASSERT_TRUE(graph.launch());
             for (std::size_t i = 0; i < observed.size(); ++i)
             {

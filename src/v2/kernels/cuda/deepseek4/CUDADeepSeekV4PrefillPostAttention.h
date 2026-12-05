@@ -9,6 +9,7 @@
 #pragma once
 #include "kernels/common/NativeCooperativeKernel.h"
 
+#include "CUDADeepSeekV4CountedHC.h"
 #include "CUDADeepSeekV4DecodeIngress.h"
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "execution/moe/MoEGroupedPlanDemand.h"
@@ -160,6 +161,7 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> combined;
         HCWriteArgs terminal; ///< Complete HC write; for a local F shard only hidden width is present (sum owns the frontier).
         PrefillPostAttentionBoundary boundary;
+        std::optional<DSparkHCTape> dsparkTape; ///< Optional original local residual observation, never hosted or sharded.
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */

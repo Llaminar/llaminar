@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4DSparkHCTape.cuh"
 #include "kernels/common/DeviceOrderedRouteFold.h"
 #include <cooperative_groups.h>
 
@@ -26,13 +27,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
     };
 
     /** @brief Store original routed and combined FP32 intermediates before publishing their HC column. */
+    template<bool CaptureTape = false>
     __device__ __forceinline__ void commitFoldedFFNColumn(const PreweightedFFNCommit &a,
-        std::size_t row, std::size_t column, std::size_t i, float routed)
+        std::size_t row, std::size_t column, std::size_t i, float routed,
+        unsigned rows = 0, DSparkHCTapeView tape = {})
     {
         a.routed[i] = routed;
         const auto combined = a.shared ? __fadd_rn(a.shared[i], routed) : routed;
         a.combined[i] = combined;
-        if (a.trunk.output)
+        if constexpr (CaptureTape)
+            publishDSparkHCTapeColumn(a.trunk, row, static_cast<int>(column), combined, rows, tape);
+        else if (a.trunk.output)
             cuda_detail::publishHCColumn(a.trunk, row, static_cast<int>(column), combined);
     }
 
@@ -64,9 +69,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param compact Preweighted Down outputs written by the original execution owner.
      * @param rows Exact active prefix, authenticated by the parent.
      * @param grid Original cooperative execution group; no further consumer can see a partial HC write.
+     * @param tape The optional authenticated retained HC feature slice; published before the same join.
      */
+    template<bool CaptureTape = false>
     __device__ __forceinline__ void commitCompactLocalFFN(const PreweightedFFNCommit &a,
-        const int *inverse, const float *compact, unsigned rows, cooperative_groups::grid_group grid)
+        const int *inverse, const float *compact, unsigned rows, cooperative_groups::grid_group grid,
+        DSparkHCTapeView tape = {})
     {
         const auto width = static_cast<std::size_t>(a.trunk.hidden);
         const auto routeCapacity = static_cast<std::size_t>(rows) * a.topK;
@@ -85,7 +93,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 routed = device_fp32_contract::add(routed,
                     slot < 0 ? 0.0f : compact[static_cast<std::size_t>(slot) * width + column]);
             }
-            commitFoldedFFNColumn(a, row, column, i, routed);
+            commitFoldedFFNColumn<CaptureTape>(a, row, column, i, routed, rows, tape);
         }
         grid.sync();
     }
