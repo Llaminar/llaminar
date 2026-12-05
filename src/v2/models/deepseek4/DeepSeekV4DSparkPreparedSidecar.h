@@ -120,6 +120,7 @@ private:
     friend class DSparkCUDACommittedContext;
     friend class DSparkCUDADraftIngress;
     friend class DSparkCUDABlockAttention;
+    friend class DSparkCUDAQKVWave;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;

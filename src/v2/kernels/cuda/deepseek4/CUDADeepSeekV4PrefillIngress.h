@@ -34,11 +34,24 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] static PrefillIngressProgram prepare(DeviceId device, const PrefillIngressBinding &invocation,
             std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
-        /** @brief Record one cooperative compute node from the exact live prefix, disabled on empty work. */
+        /**
+         * @brief Admit one full noncausal draft block with its original raw HC mixer.
+         * @param device Exact prepared CUDA owner.
+         * @param invocation Original prepared Q/KV projections, heads and disjoint K32 workspace.
+         * @param mixer Native sidecar HC mixer for these same fixed rows.
+         * @param workspaceGeneration Original serial workspace identity.
+         * @return Immutable draft definition with no counted-prefill or cache-publication work.
+         */
+        [[nodiscard]] static PrefillIngressProgram prepareDraft(DeviceId device, const DecodeIngressBinding &invocation,
+            const GroupedProjectionArgs &mixer, std::uint64_t workspaceGeneration);
+        /** @brief Record one cooperative node at the exact fixed or device-selected live extent. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         friend class DenseTPPrefillGridControl;
         struct Impl;
+        /** @brief Validate the common operands and admit the selected compiled entry. */
+        [[nodiscard]] static PrefillIngressProgram seal(DeviceId device, const PrefillIngressBinding &invocation,
+            std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, const GroupedProjectionArgs *draftMixer);
         /** @brief Construct from a backend-owned immutable capture image. */
         explicit PrefillIngressProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;

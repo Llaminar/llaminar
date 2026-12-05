@@ -2136,6 +2136,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
     models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
     models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.cpp
     models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.cpp
     models/deepseek4/DeepSeekV4DSparkCPUExactTarget.cpp
     models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.cpp

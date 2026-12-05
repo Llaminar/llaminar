@@ -46,6 +46,7 @@ namespace
         wave::ResidentProjectionScratch projection;
         cuda_detail::HCReadScratch hc;
         cuda_detail::HeadNormRopeTileScratch head;
+        float grouped[cuda_detail::kProjectionRowTile][cuda_detail::kProjectionColumns];
     };
 
     /** @return Largest useful wave in the positive prefix, bounded by exact compiled residency. */
@@ -96,24 +97,10 @@ namespace
         }
     }
 
-    /** @brief Original local attention ingress math and exact compact bank publication in one native program. */
-    __global__ __launch_bounds__(cuda_detail::kThreads) void prefillAttentionIngressKernel(
-        const __grid_constant__ PrefillIngressArgs a, unsigned resident)
+    /** @brief Finish the original shared Q/KV wave after the caller's completed HC mixer. */
+    __device__ __forceinline__ void publishIngressAfterMix(const PrefillIngressArgs &a, unsigned rows,
+        PrefillIngressScratch &scratch, cooperative_groups::grid_group grid)
     {
-        static_assert(wave::kResidentProjectionThreads == cuda_detail::kThreads);
-        const auto rows = static_cast<unsigned>(a.rows.activeRows());
-        if (!rows || gridDim.x != prefillIngressGrid(a, rows, resident)) cuda_detail::invalidDeviceState();
-        __shared__ PrefillIngressScratch scratch;
-        const auto grid = cooperative_groups::this_grid();
-        if (a.priorFFN.output)
-        {
-            // Every HC output column is independent, including in-place trunk.
-            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
-            for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * width; i += gridDim.x * blockDim.x)
-                cuda_detail::publishHCColumn(a.priorFFN, i / width, static_cast<int>(i % width), a.priorFFN.block[i]);
-            grid.sync();
-        }
-        wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
         for (auto row = blockIdx.x; row < rows; row += gridDim.x)
         {
             cuda_detail::executeHCReadRow(a.read, static_cast<int>(row), scratch.hc);
@@ -138,6 +125,65 @@ namespace
                 static_cast<int>(index ? task - primary : task), scratch.head);
             __syncthreads();
         }
+    }
+
+    /** @return Number of real grouped mixer column tiles for the original draft. */
+    __device__ __host__ unsigned draftMixerTiles(const GroupedProjectionArgs &mix)
+    {
+        return ::llaminar2::cuda::prefill::residentBK64Tiles(mix.rank, cuda_detail::kProjectionOutputsPerCTA);
+    }
+
+    /** @return Peak CTA work of actual fixed draft rows, bounded by native occupancy. */
+    __device__ __host__ unsigned draftIngressGrid(const PrefillIngressArgs &a, const GroupedProjectionArgs &mix, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(mix.extent.rows);
+        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * draftMixerTiles(mix);
+        const auto projections = prefillIngressGrid(a, rows, resident);
+        const auto peak = tiles > projections ? tiles : projections;
+        return peak < resident ? peak : resident;
+    }
+
+    /** @brief Compute the exact original fixed mixer and Q/KV projections in one cooperative grid. */
+    __global__ __launch_bounds__(cuda_detail::kThreads) void draftAttentionIngressKernel(
+        const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ GroupedProjectionArgs mix, unsigned resident)
+    {
+        const auto rows = static_cast<unsigned>(mix.extent.rows);
+        if (gridDim.x != draftIngressGrid(a, mix, resident)) cuda_detail::invalidDeviceState();
+        __shared__ PrefillIngressScratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        const auto cols = draftMixerTiles(mix);
+        const auto tiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * cols;
+        for (auto tile = blockIdx.x; tile < tiles; tile += gridDim.x)
+        {
+            const auto first = (tile / cols) * cuda_detail::kProjectionRowTile;
+            const auto live = min(rows - first, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
+            cuda_detail::executeGroupedProjectionTile(mix, static_cast<int>(tile % cols), static_cast<int>(first),
+                static_cast<int>(live), scratch.grouped);
+            __syncthreads();
+        }
+        grid.sync(); // Mix columns can be produced by CTAs other than the HC reader.
+        publishIngressAfterMix(a, rows, scratch, grid);
+    }
+
+    /** @brief Original local attention ingress math and exact compact bank publication in one native program. */
+    __global__ __launch_bounds__(cuda_detail::kThreads) void prefillAttentionIngressKernel(
+        const __grid_constant__ PrefillIngressArgs a, unsigned resident)
+    {
+        static_assert(wave::kResidentProjectionThreads == cuda_detail::kThreads);
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        if (!rows || gridDim.x != prefillIngressGrid(a, rows, resident)) cuda_detail::invalidDeviceState();
+        __shared__ PrefillIngressScratch scratch;
+        const auto grid = cooperative_groups::this_grid();
+        if (a.priorFFN.output)
+        {
+            // Every HC output column is independent, including in-place trunk.
+            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
+            for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * width; i += gridDim.x * blockDim.x)
+                cuda_detail::publishHCColumn(a.priorFFN, i / width, static_cast<int>(i % width), a.priorFFN.block[i]);
+            grid.sync();
+        }
+        wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
+        publishIngressAfterMix(a, rows, scratch, grid);
         // Compressor operands were published by earlier completed projection
         // waves. Head transforms and both compact streams are disjoint.
         commitPrefillCompactState(a.compressedAttention, rows, grid);
@@ -163,10 +209,26 @@ struct PrefillIngressProgram::Impl
 {
     PrefillIngressArgs arguments;
     NativeCooperativeKernelAdmission native;
+    std::optional<GroupedProjectionArgs> draftMixer;
 };
 
 PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const PrefillIngressBinding &inv,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+{
+    return seal(device, inv, workspaceGeneration, reserve, nullptr);
+}
+
+PrefillIngressProgram PrefillIngressProgram::prepareDraft(DeviceId device, const DecodeIngressBinding &inv,
+    const GroupedProjectionArgs &mixer, std::uint64_t workspaceGeneration)
+{
+    if (inv.read.extent.liveRows || inv.compressor || inv.indexer || inv.priorFFN)
+        throw std::invalid_argument("DeepSeek-V4 draft ingress requires its original fixed block without compact-state owners");
+    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv}, workspaceGeneration,
+        NativeCoResidencyReservation::none(), &mixer);
+}
+
+PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const PrefillIngressBinding &inv,
+    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, const GroupedProjectionArgs *draftMixer)
 {
     const auto rows = static_cast<unsigned>(inv.rows.physicalRows());
     const auto &b = inv.operators;
@@ -178,7 +240,8 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
             a.rope.ropeDim <= a.headDim && a.rope.ropeDim % 2 == 0 && (!a.rope.ropeDim || a.positions) &&
             (a.headDim <= kMaxHeadDim || (!a.rope.ropeDim && a.quant == ActivationQuant::None));
     };
-    if (!device.is_cuda() || !rows || !extent.count || extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
+    if (!device.is_cuda() || !rows || (draftMixer ? extent.count != nullptr : extent.count == nullptr) ||
+        extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||
         !b.read.output || !b.read.post || !b.read.comb || !b.read.gain || !b.read.scale || !b.read.base ||
         b.read.hc <= 0 || b.read.hc > 4 || b.read.hidden <= 0 || b.read.mixes != b.mixes.output ||
@@ -199,7 +262,16 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
     const auto bind = [&](auto &target, const DecodeProjectionOutput &p) {
         wave::bindResidentProjection(target, device, p.weights, p.output, p.columns, rows);
     };
-    bind(a.mix, b.mixes);
+    if (draftMixer)
+    {
+        const auto &m = *draftMixer;
+        if (!same(m.extent) || !m.weight || m.groups != 1 || m.rank != b.mixes.columns ||
+            m.groupWidth != b.read.hc * b.read.hidden || m.input != b.read.trunk || m.output != b.read.mixes ||
+            (m.format != WeightFormat::Q8_0 && m.format != WeightFormat::BF16 && m.format != WeightFormat::FP32) ||
+            (m.format == WeightFormat::Q8_0 && m.groupWidth % 32))
+            throw std::invalid_argument("DeepSeek-V4 fixed draft ingress lost its exact original HC mixer");
+    }
+    else bind(a.mix, b.mixes);
     bind(a.normalized, b.queryA);
     bind(a.normalized, b.rawKV);
     bind(a.query, b.queryB);
@@ -255,9 +327,11 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
             throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
         a.priorFFN = h;
     }
+    const auto *entry = draftMixer ? reinterpret_cast<const void *>(draftAttentionIngressKernel) :
+        reinterpret_cast<const void *>(prefillAttentionIngressKernel);
     return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, Native::prepare(device,
-        reinterpret_cast<const void *>(prefillAttentionIngressKernel), cuda_detail::kThreads, 0u, workspaceGeneration,
-        NativeResidentLaunchPolicy::Cooperative, reserve)}));
+        entry, cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
+        draftMixer ? std::optional{*draftMixer} : std::nullopt}));
 }
 
 void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -269,6 +343,13 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its exact prepared stream and generation");
     auto arguments = impl_->arguments;
     auto resident = impl_->native.maximumGrid();
+    if (impl_->draftMixer)
+    {
+        auto mixer = *impl_->draftMixer;
+        void *args[]{&arguments, &mixer, &resident};
+        Native::launch(impl_->native, args, draftIngressGrid(arguments, mixer, resident), stream, workspaceGeneration);
+        return;
+    }
     cudaGraphDeviceNode_t handle{};
     void *controlArgs[]{&handle, &arguments, &resident};
     void *workArgs[]{&arguments, &resident};
