@@ -16,6 +16,8 @@
 
 #include <string_view>
 
+namespace llaminar2 { class PreparedGPUContextUsePermit; }
+
 namespace llaminar2::deepseek4
 {
 /** @brief Keep the complete draft freeze and its original loader/manager alive through graph retirement. */
@@ -39,31 +41,17 @@ public:
      * @throws std::logic_error Unless ordinary preparation on the same PMA has completed.
      */
     [[nodiscard]] static DeepSeekV4DSparkPreparedSidecar materializeCPU(std::shared_ptr<ModelContext> target,
-        const DSparkPairedWeightRequirements &quote, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> memory)
-    {
-        if (!target || !memory || !device.is_cpu() ||
-            quote.weightPlan().strategy().devices != std::vector<DeviceId>{device})
-            throw std::invalid_argument("DeepSeek-V4 DSpark CPU preparation requires its original admitted participant");
-        auto &loader = target->concreteLoader();
-        if (loader.dsparkManifest() != &quote.manifest() || &loader.requireActiveDSparkSource() != &quote.draftLoader())
-            throw std::invalid_argument("DeepSeek-V4 DSpark weight requirements belong to a foreign pair");
-        const auto ordinary = target->concreteWeightManager();
-        if (!ordinary || ordinary->physicalMemoryAuthority() != memory ||
-            !ordinary->lifecycleGates().device_preparation_complete)
-            throw std::logic_error("DeepSeek-V4 DSpark setup must follow ordinary weight preparation on the same PMA");
-        auto targetStore = ordinary->preparedWeightStore();
-        if (!targetStore)
-            throw std::logic_error("DeepSeek-V4 DSpark setup requires the original prepared target store");
-        auto draft = std::make_unique<WeightManager>(quote.draftLoader());
-        draft->setWeightShardingConfig(WeightShardingConfig{});
-        draft->installPhysicalMemoryAuthority(memory);
-        draft->setPreparedWeightStore(std::make_shared<PreparedWeightStore>(quote.weightPlan().strategy().model_id));
-        auto frozen = draft->materialize(quote.weightPlan());
-        if (!draft->prepareWeightsForDevice(frozen, device, /*include_expert_jobs=*/true))
-            throw std::runtime_error("DeepSeek-V4 DSpark native paired weight preparation failed");
-        return DeepSeekV4DSparkPreparedSidecar(
-            std::move(target), std::move(targetStore), std::move(draft), std::move(frozen), device);
-    }
+        const DSparkPairedWeightRequirements &quote, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> memory);
+
+    /**
+     * @brief Prepare the original active CUDA sidecar after authenticated target upload-ring retirement.
+     * @param target Source and prepared vocabulary-owner lifetime supplied by the ordinary factory.
+     * @param quote Exact draft-only declaration already admitted in the rank's PMA.
+     * @param original Borrow of the original source-bound CUDA worker and that same PMA.
+     * @return Immutable complete draft operands, without replacing target weights or creating a second context.
+     */
+    [[nodiscard]] static DeepSeekV4DSparkPreparedSidecar materializeCUDA(std::shared_ptr<ModelContext> target,
+        const DSparkPairedWeightRequirements &quote, const PreparedGPUContextUsePermit &original);
 
     /**
      * @brief Borrow an original sidecar global operand for this owner's lifetime.
@@ -108,6 +96,12 @@ public:
     DeviceId device() const noexcept { return device_; }
 
 private:
+    /** @brief Join the one original source/manager lifecycle with its selected backend preparation. */
+    [[nodiscard]] static DeepSeekV4DSparkPreparedSidecar materialize(std::shared_ptr<ModelContext> target,
+        const DSparkPairedWeightRequirements &quote, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> memory,
+        const PreparedGPUContextUsePermit *cuda);
+    /** @brief Publish only scoped native draft operands that do not have a packed provider. */
+    void publishCUDARawOperands(const DSparkPairedWeightRequirements &quote, const PreparedGPUContextUsePermit &original);
     friend class DSparkCPUCommittedContextGraph;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;

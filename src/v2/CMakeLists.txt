@@ -2129,6 +2129,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4Config.cpp
     models/deepseek4/DeepSeekV4DSparkManifest.cpp
     models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
+    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
     models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.cpp
     models/deepseek4/DeepSeekV4DSparkCPUExactTarget.cpp
