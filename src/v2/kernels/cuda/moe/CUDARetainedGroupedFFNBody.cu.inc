@@ -8,8 +8,11 @@
  */
 
 #if CUDART_VERSION >= 12080
-    constexpr int retained_grouped_down_threads = 128;
-    static_assert(kQFNDecodeGateUpK % retained_grouped_down_threads == 0);
+    constexpr int retained_grouped_down_cols = 16;
+    constexpr int retained_grouped_down_half_warps = 10;
+    constexpr int retained_grouped_down_threads =
+        retained_grouped_down_cols * retained_grouped_down_half_warps; // 160 threads (5 warps)
+    static_assert(kQFNDecodeGateUpK % retained_grouped_down_cols == 0);
 
     /**
      * @brief Apply one device-owned live count to both arithmetic phases.
@@ -28,7 +31,7 @@
         if (live &&
             (cudaGraphKernelNodeSetGridDim(gate_up, dim3(packets, live)) != cudaSuccess ||
              cudaGraphKernelNodeSetGridDim(down,
-                 dim3(kQFNDecodeGateUpK / retained_grouped_down_threads, live)) != cudaSuccess))
+                 dim3(kQFNDecodeGateUpK / retained_grouped_down_cols, live)) != cudaSuccess))
             __trap();
         if (cudaGraphKernelNodeSetEnabled(gate_up, live != 0) != cudaSuccess ||
             cudaGraphKernelNodeSetEnabled(down, live != 0) != cudaSuccess)
@@ -53,21 +56,54 @@
     }
 
     /**
-     * @brief Publish one ordered Down tile to its exact original contribution.
+     * @brief Cooperative 16-column x 10-half-warp K-split Down tile matching exact serial order.
+     *
+     * Launches `2560 / 16 = 160` CTAs per live row (saturating all 82 SMs even at `live == 1`!)
+     * while evaluating up to 10 K-partitions concurrently via fast `VerifierWideGrid` decoders and
+     * folding in exact ascending `moe_accumulate_rn` order with zero register spills.
+     *
      * @tparam Codebook Prepared physical Down decoder.
      * @tparam Width Exact local source width.
      * @tparam Role Original routed or shared Down arithmetic.
      * @param rows Prevalidated compact work after its Q8 packet producer.
      */
     template<uint8_t Codebook, int Width, llaminar2::cuda::moe::RetainedGroupedFFNRole Role>
-    __global__ __launch_bounds__(retained_grouped_down_threads) void retainedQFNGroupedDown(
+    __global__ __launch_bounds__(retained_grouped_down_threads, 4) void retainedQFNGroupedDown(
         const llaminar2::cuda::moe::RetainedGroupedFFNRow* __restrict__ rows)
     {
-        constexpr bool direct = Role == llaminar2::cuda::moe::RetainedGroupedFFNRole::Routed &&
-            Width / 32 <= llaminar2::CUDAMoEBatchInvariantPolicy::down_k_partitions;
+        constexpr int kBlocks = Width / 32;
+        constexpr int kPartitions = llaminar2::CUDAMoEBatchInvariantPolicy::down_k_partitions;
+        constexpr bool kDirect =
+            (Role == llaminar2::cuda::moe::RetainedGroupedFFNRole::Routed) && (kBlocks <= kPartitions);
+        constexpr int kBlocksPerPart = kDirect ? 1 : ((kBlocks + kPartitions - 1) / kPartitions);
+        constexpr int kActiveParts = kDirect ? kBlocks : ((kBlocks + kBlocksPerPart - 1) / kBlocksPerPart);
+
+        const unsigned half_warp = threadIdx.x >> 4; // 0..9
+        const unsigned half_lane = threadIdx.x & 15u;
         const auto& row = rows[blockIdx.y];
-        const int column = blockIdx.x * retained_grouped_down_threads + threadIdx.x;
-        row.contribution[column] = retainedDown<Codebook, direct, Width>(
-            row.weights.down, column, row.down_codes, row.down_scales);
+        const int column = static_cast<int>(blockIdx.x * retained_grouped_down_cols + half_lane);
+
+        __shared__ float part_vals[kActiveParts][retained_grouped_down_cols];
+        for (int p = static_cast<int>(half_warp); p < kActiveParts; p += retained_grouped_down_half_warps)
+        {
+            const int b_start = p * kBlocksPerPart;
+            const int b_end = min(kBlocks, b_start + kBlocksPerPart);
+            part_vals[p][half_lane] =
+                native_quantised_dot_admitted_range<Codebook, NativeMoEDotOrder::VerifierWideGrid, 0, 1>(
+                    row.weights.down, column, row.down_codes, row.down_scales,
+                    kQFNDecodeGateUpK, b_start, b_end);
+        }
+        __syncthreads();
+
+        if (half_warp == 0u)
+        {
+            float value = 0.0f;
+#pragma unroll
+            for (int p = 0; p < kActiveParts; ++p)
+                value = moe_accumulate_rn(value, part_vals[p][half_lane]);
+            if constexpr (!kDirect && kActiveParts < kPartitions)
+                value = moe_accumulate_rn(value, 0.0f);
+            row.contribution[column] = value;
+        }
     }
 #endif
