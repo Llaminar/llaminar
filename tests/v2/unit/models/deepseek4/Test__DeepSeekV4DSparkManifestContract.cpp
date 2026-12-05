@@ -6,6 +6,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.h"
 #include "tensors/BlockStructures.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
@@ -771,5 +772,110 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
         }
     }
     EXPECT_TRUE(sawSecond);
+}
+
+namespace
+{
+/** @brief Name the fixture's already published native trunk. */
+class FixtureFFNFrontier final : public IComputeStage
+{
+public:
+    /** @param device Exact CPU participant owning the test trunk. */
+    explicit FixtureFFNFrontier(DeviceId device) : IComputeStage(device) {}
+    /** @brief Join the original fixture's input publication without fabricating a trunk. */
+    bool execute(IDeviceContext *ctx) override { return ensureContext(ctx, "fixture FFN output"); }
+    /** @return External fixture input category. */
+    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
+    /** @return Original graph predecessor label. */
+    std::string name() const override { return "fixture_ffn_output"; }
+    /** @return Only locally bound CPU execution. */
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::CPU; }
+    /** @return Original externally published trunk. */
+    StageBufferContract bufferContract() const override
+    { return StageBufferContract::build().addInput(BufferId::HIDDEN_STATE, "FP32"); }
+protected:
+    /** @return No runtime observations. */
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+};
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuffix)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    auto target = deepSeekV4MetadataFixture();
+    const auto draft = draftDirectory(target);
+    const DeepSeekV4DSparkManifest m(target, draft);
+    const auto device = DeviceId::cpu();
+    const int rows = m.window() + 3, hc = 4, hidden = m.hidden();
+    const auto root = [&](B id, int n, int width) -> GraphArenaStorageEntry {
+        return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT,
+            .shape = {static_cast<std::size_t>(n), static_cast<std::size_t>(width)},
+            .tensor_type = BufferTensorType::FP32, .device = device}};
+    };
+    const std::array entries{root(B::HIDDEN_STATE, rows, hc * hidden), root(B::DSPARK_CONTEXT_CAPTURE, m.window(), m.captureWidth())};
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
+    PhysicalMemoryPlanBuilder plan;
+    constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
+    for (const auto &entry : entries)
+        plan.add(resource, owner, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, owner).physicalBytes());
+    auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+    initCPUBackend(-1);
+    MPIContext mpi(0, 1);
+    TensorFactory factory(mpi);
+    BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
+    for (const auto &entry : entries) ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
+    ASSERT_TRUE(arena.allocate());
+    const auto view = [&](B id) { return Qwen4ExpFloatBinding(dynamic_cast<TensorBase &>(*arena.getTensor(id)), id); };
+    const auto trunk = view(B::HIDDEN_STATE), tape = view(B::DSPARK_CONTEXT_CAPTURE);
+    auto *trunkData = static_cast<float *>(trunk.tensor->raw_mutable_data());
+    auto *tapeData = static_cast<float *>(tape.tensor->raw_mutable_data());
+    const auto layers = m.targetLayers();
+    ASSERT_TRUE(std::ranges::equal(layers, std::array{0, 2})); // GGUF boundaries are one past the selected layer.
+    std::int32_t live = 0;
+    const Qwen4ExpNativeIntInput count{device, &live, 1};
+    ComputeGraph graph;
+    graph.addNode("input", std::make_unique<FixtureFFNFrontier>(device), device);
+    graph.setTerminalNode("input");
+    ASSERT_EQ(appendDSparkCPUTargetHCCapture(graph, 1, m, device, rows, hc, DSparkCPUCaptureRows::CommittedSuffix,
+        trunk, tape, count), "input");
+    EXPECT_THROW((void)appendDSparkCPUTargetHCCapture(graph, layers[0], m, device, rows, hc,
+        DSparkCPUCaptureRows::FixedRows, trunk, tape), std::invalid_argument);
+    const auto node = appendDSparkCPUTargetHCCapture(graph, layers[1], m, device, rows, hc,
+        DSparkCPUCaptureRows::CommittedSuffix, trunk, tape, count);
+    const auto signature = graph.getNode(node)->stage->graphCaptureVariantSignature();
+    // The branch order matters: (+2^24 + 1 - 2^24 + d) must round to d.
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < hidden; ++c)
+        {
+            auto *base = trunkData + r * hc * hidden + c;
+            base[0] = 16777216.f; base[hidden] = 1.f;
+            base[2 * hidden] = -16777216.f; base[3 * hidden] = static_cast<float>(4 * r + c + 1);
+        }
+    arena.markWritten(B::HIDDEN_STATE, device, nullptr);
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    const auto context = IDeviceContext::create(device, 1);
+    ASSERT_NE(context, nullptr);
+    for (const int total : {rows, 2, 0, rows})
+    {
+        SCOPED_TRACE(total);
+        live = total;
+        constexpr float untouched = -345.f;
+        std::fill_n(tapeData, tape.tensor->numel(), untouched);
+        arena.markWritten(B::DSPARK_CONTEXT_CAPTURE, device, nullptr);
+        ASSERT_TRUE(executor.execute(graph, context.get()));
+        EXPECT_EQ(signature, graph.getNode(node)->stage->graphCaptureVariantSignature());
+        const int retained = std::min(total, m.window());
+        for (int r = 0; r < m.window(); ++r)
+            for (int c = 0; c < hidden; ++c)
+            {
+                EXPECT_EQ(tapeData[r * m.captureWidth() + c], untouched);
+                const int sourceRow = total - retained + r;
+                const float exact = r < retained ? static_cast<float>(4 * sourceRow + c + 1) * 0.25f : untouched;
+                EXPECT_EQ(tapeData[r * m.captureWidth() + hidden + c], exact);
+            }
+    }
 }
 }

@@ -980,6 +980,23 @@ void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std
     });
 }
 
+void runCPUDeepSeekV4DSparkHCCapture(const DSparkHCCaptureArgs &a)
+{
+    require(a.rows >= 0 && a.hc > 0 && a.hidden > 0 && a.captures > 0 && a.capture >= 0 &&
+            a.capture < a.captures && a.rows <= std::numeric_limits<int>::max() / a.hidden,
+            "DSpark target capture geometry");
+    if (a.rows == 0) return;
+    require(a.trunk && a.output && a.trunk != a.output, "DSpark target capture requires distinct operands");
+    forTasks(a.rows * a.hidden, [&](int task) {
+        const int row = task / a.hidden, column = task % a.hidden;
+        const auto start = static_cast<std::size_t>(row) * a.hc * a.hidden + column;
+        float value = a.trunk[start];
+        for (int copy = 1; copy < a.hc; ++copy) value += a.trunk[start + static_cast<std::size_t>(copy) * a.hidden];
+        a.output[(static_cast<std::size_t>(row) * a.captures + a.capture) * a.hidden + column] =
+            value / static_cast<float>(a.hc);
+    });
+}
+
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels()
 {
     return std::make_unique<CPUDeepSeekV4Kernels>();

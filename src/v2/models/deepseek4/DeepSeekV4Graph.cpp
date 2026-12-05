@@ -27,6 +27,8 @@
  * orders disjoint tentative producers before it returns.
  */
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4DSparkCPUTargetCapture.h"
+#include "loaders/ModelContext.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
@@ -90,6 +92,8 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
 
 void DeepSeekV4Graph::setArena(BufferArena *arena)
 {
+    if (std::holds_alternative<CaptureManifest>(cpu_capture_) && arena != arena_)
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot rebind the admitted arena");
     Qwen35MoEGraph::setArena(arena);
     for (const auto &entry : deepSeekV4BufferDeclarations())
     {
@@ -98,6 +102,24 @@ void DeepSeekV4Graph::setArena(BufferArena *arena)
             if (auto *view = dynamic_cast<TensorBase *>(arena->getTensor(entry.id)))
                 buffers_.layer_buffers.extensions.emplace(entry.id, view);
     }
+}
+
+void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
+{
+    if (!std::holds_alternative<std::monostate>(cpu_capture_) || !manifest || !arena_ || !arena_->isAllocated() ||
+        !config_.default_device.is_cpu() || config_.tp_ctx || config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() ||
+        !model_ctx_ || model_ctx_->concreteLoader().dsparkManifest() != manifest.get() ||
+        model_ctx_->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
+        manifest->hidden() != config_.deepseek_v4->hidden() || manifest->targetLayers().back() >= config_.deepseek_v4->layers())
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original admitted active pair before forward construction");
+    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
+    auto *root = dynamic_cast<TensorBase *>(arena_->getTensor(role));
+    if (!root || root->transferStorageOwner() != root || root->home_device() != config_.default_device ||
+        root->native_type() != TensorType::FP32 || root->shape() !=
+            std::vector<std::size_t>{static_cast<std::size_t>(manifest->window()), static_cast<std::size_t>(manifest->captureWidth())})
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape lacks its admitted FP32 root");
+    buffers_.layer_buffers.extensions.insert_or_assign(role, root);
+    cpu_capture_.emplace<CaptureManifest>(std::move(manifest));
 }
 
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
@@ -116,6 +138,7 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
          !input.token_ids || !input.position_ids || input.device_state_publication_stream ||
          !input.kv_cache || input.rehydrate_prefix_runtime_on_device))
         throw std::invalid_argument("DeepSeek-V4 CPU verifier forward needs exact explicit rows and its original committed cache");
+    if (std::holds_alternative<std::monostate>(cpu_capture_)) cpu_capture_.emplace<UnpairedDefinitionStarted>();
     return Qwen35MoEGraph::buildForwardGraph(input, output);
 }
 
@@ -579,5 +602,37 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
     (void)graph;
     (void)layer;
 #endif
+}
+ComputeGraph DeepSeekV4Graph::buildFFNGraph(const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx,
+    int seq_len, int batch_size, DeviceId device, void *device_state_publication_stream,
+    const std::int32_t *sequence_lengths_device, const std::int32_t *absolute_position_ids_device)
+{
+    const auto *capture = std::get_if<CaptureManifest>(&cpu_capture_);
+    const bool capturesLayer = capture && std::ranges::binary_search((*capture)->targetLayers(), layer_idx);
+    if (capturesLayer && (batch_size != 1 || device != config_.default_device))
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original single participant");
+    auto graph = Qwen35MoEGraph::buildFFNGraph(layer, buffers, layer_idx, seq_len, batch_size, device,
+        device_state_publication_stream, sequence_lengths_device, absolute_position_ids_device);
+    if (!capturesLayer) return graph;
+    const auto &input = modelForwardInput();
+    const auto retention = input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.execution_role == ForwardExecutionRole::MainInference
+        ? deepseek4::DSparkCPUCaptureRows::CommittedSuffix : deepseek4::DSparkCPUCaptureRows::FixedRows;
+    const auto rows = modelExtensionRows(seq_len, device);
+    std::optional<Qwen4ExpNativeIntInput> liveRows;
+    if (rows.liveRows)
+    {
+        const auto *native = std::get_if<Qwen4ExpNativeIntInput>(&rows.liveRows->value);
+        if (!native || retention != deepseek4::DSparkCPUCaptureRows::CommittedSuffix)
+            throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot infer an independent live row count");
+        liveRows = *native;
+    }
+    auto *tape = buffers.get(BufferId::DSPARK_CONTEXT_CAPTURE);
+    if (!buffers.current_hidden || !tape || arena_->getTensor(BufferId::DSPARK_CONTEXT_CAPTURE) != tape)
+        throw std::invalid_argument("DeepSeek-V4 CPU HC tape lost its original FFN trunk or arena root");
+    (void)deepseek4::appendDSparkCPUTargetHCCapture(graph, layer_idx, **capture, device, seq_len, config_.deepseek_v4->hcMult(),
+        retention, {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)}, {*tape, BufferId::DSPARK_CONTEXT_CAPTURE},
+        liveRows);
+    return graph;
 }
 } // namespace llaminar2

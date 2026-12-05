@@ -24,9 +24,11 @@
 #include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
 
 #include <optional>
+#include <variant>
 
 namespace llaminar2
 {
+namespace deepseek4 { class DeepSeekV4DSparkManifest; }
 /** @brief DeepSeek-V4 (deepseek4 GGUF) graph builder. */
 class DeepSeekV4Graph final : public Qwen35MoEGraph
 {
@@ -38,6 +40,13 @@ public:
     GraphSchema getSchema() const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;
     void setArena(BufferArena *arena) override;
+    /**
+     * @brief Seal the original target builder's CPU HC tape before its first forward definition.
+     * @param manifest Exact active pair owned by this model's source loader.
+     * @details The original arena is already admitted and materialized. This
+     * only records the tape producer; it does not select or enable a runner policy.
+     */
+    void sealCPUTargetCapture(std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest> manifest);
     /**
      * @brief Build the requested forward only after validating the exact verifier leaf contract.
      * @param input Original forward scope, including the borrowed committed cache for verification.
@@ -82,6 +91,11 @@ public:
         const int32_t *sequence_lengths_device = nullptr) override;
 
 private:
+    /** @copydoc Qwen35MoEGraph::buildFFNGraph */
+    ComputeGraph buildFFNGraph(const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx, int seq_len,
+        int batch_size, DeviceId device, void *device_state_publication_stream, const std::int32_t *sequence_lengths_device,
+        const std::int32_t *absolute_position_ids_device) override;
+
     /** @copydoc QwenGraphBase::postLayerComposition */
     void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
     /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
@@ -94,5 +108,8 @@ private:
     deepseek4::ImageSentinelIds imageSentinelIds() const;
     /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
     std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
+    struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
+    using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
+    std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest> cpu_capture_;
 };
 } // namespace llaminar2

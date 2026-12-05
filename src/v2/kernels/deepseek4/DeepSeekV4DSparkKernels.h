@@ -42,4 +42,18 @@ struct DSparkBlockAttentionArgs
  * @throws std::invalid_argument If the work geometry, position span or live scratch extent is invalid.
  */
 void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &args, std::span<float> decodedContext);
+/** @brief Exact committed/tentative HC tape write for one manifested layer. */
+struct DSparkHCCaptureArgs
+{
+    int rows;           ///< Exact live capture rows after selecting the source suffix.
+    int hc;             ///< Original ordered residual branches.
+    int hidden;         ///< Width of one residual branch.
+    int captures;       ///< Count of manifested capture roles per row.
+    int capture;        ///< This layer's ordinal in the authenticated capture order.
+    const float *trunk; ///< Original [rows, hc, hidden] FP32 trunk prefix or selected suffix.
+    float *output;      ///< Disjoint [rows, captures, hidden] tape, other ordinals untouched.
+};
+
+/** @brief Publish the ordered FP32 mean over HC branches into just this layer's feature slice. */
+void runCPUDeepSeekV4DSparkHCCapture(const DSparkHCCaptureArgs &args);
 } // namespace llaminar2::deepseek4
