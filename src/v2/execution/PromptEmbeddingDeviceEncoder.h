@@ -67,6 +67,15 @@ public:
     [[nodiscard]] virtual std::size_t learnedRowCount() const noexcept = 0;
 
     /**
+     * @return Content identity of the producer's weights (the validated projector).
+     * @details Mixed into every row hash a request derives, so a persisted
+     * prefix key never matches rows another projector produced for the same
+     * image bytes. Process-local caches are already isolated by model
+     * lifetime; SSD archives outlive it and need this explicit provenance.
+     */
+    [[nodiscard]] virtual std::uint64_t producerIdentity() const noexcept = 0;
+
+    /**
      * @brief Reject a payload this producer cannot encode (geometry, sizes).
      * @throws std::invalid_argument naming the first inconsistent image.
      */

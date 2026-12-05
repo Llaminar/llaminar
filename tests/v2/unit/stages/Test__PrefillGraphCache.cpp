@@ -869,6 +869,46 @@ TEST(Test__PrefillGraphCache, ChunkScheduleKeepsAtomicSpansWhole)
     EXPECT_EQ(whole.chunks[0].real_count, 100);
 }
 
+/**
+ * @test The GPU device-resident chunk cursor takes min(bucket, remaining) rows.
+ * A host chunk that an atomic span shortened inside a larger bucket cannot be
+ * reproduced on device and must be named for early rejection; ordinary
+ * schedules (including economical tails and single spans) always agree.
+ */
+TEST(Test__PrefillGraphCache, DeviceCursorRejectsSpanShortenedChunks)
+{
+    auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, 0, 700);
+    policy.atomic_spans = {{200, 300}, {500, 520}, {520, 640}};
+    const auto split = planPrefillChunkSchedule(policy);
+    ASSERT_TRUE(split) << split.error;
+    const auto mismatch = devicePrefillCursorScheduleMismatch(split, policy);
+    ASSERT_TRUE(mismatch.has_value());
+    EXPECT_NE(mismatch->find("chunk 0 plans 200 live rows"), std::string::npos) << *mismatch;
+    EXPECT_NE(mismatch->find("would take 256 rows"), std::string::npos) << *mismatch;
+
+    // A span the plan never had to shorten around is representable.
+    for (const int start : {0, 64, 8192})
+    {
+        auto whole = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({64, 128, 256}, start, 700);
+        whole.atomic_spans = {{start + 10, start + 200}, {start + 600, start + 690}};
+        const auto schedule = planPrefillChunkSchedule(whole);
+        ASSERT_TRUE(schedule) << schedule.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(schedule, whole)) << start;
+        // Spans ending exactly on a chunk edge, and tails smaller than one bucket.
+        whole.atomic_spans = {{start + 200, start + 256}, {start + 512, start + 700}};
+        const auto edge = planPrefillChunkSchedule(whole);
+        ASSERT_TRUE(edge) << edge.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(edge, whole)) << start;
+    }
+    for (const int count : {1, 63, 64, 65, 448, 1000})
+    {
+        const auto text = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({384, 64, 256, 128}, 17, count);
+        const auto schedule = planPrefillChunkSchedule(text);
+        ASSERT_TRUE(schedule) << schedule.error;
+        EXPECT_FALSE(devicePrefillCursorScheduleMismatch(schedule, text)) << count;
+    }
+}
+
 /** @test Production family selection never expands an exact admitted tail. */
 TEST(Test__PrefillGraphCache, RetainedBucketFamilyPreservesEconomicalRemainders)
 {

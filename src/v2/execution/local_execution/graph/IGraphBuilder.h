@@ -25,6 +25,7 @@
 #include "models/qwen4exp/Qwen4ExpReplicatedPLEQuery.h"
 #include "../../../kernels/common/DeviceGenerationInitialization.h"
 #include "HostPipelineActivationRows.h"
+#include "../../PromptEmbeddingPeerPublication.h"
 #include "GraphSchema.h"
 #include "PreparedGraphTemplate.h"
 #include "GraphResolver.h"
@@ -1085,6 +1086,8 @@ namespace llaminar2
             TensorBase *rows = nullptr;  ///< FP32 [capacity rows, width].
             TensorBase *map = nullptr;   ///< INT32 [map capacity] row index + 1 per absolute position.
             int width = 0;               ///< Row width (d_model).
+            /// Dense TP: sealed rooted publication route of this participant; empty for a singleton.
+            std::optional<PromptEmbeddingPeerRoute> peer;
         };
 
         /**

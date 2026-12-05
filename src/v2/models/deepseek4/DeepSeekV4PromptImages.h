@@ -67,8 +67,10 @@ public:
      * @param producer Device tower that writes the rows at admission.
      * @details Same bank layout and position map as expandPrepared(). Each
      * image's content hash is FNV-1a over its grid and exact patch bytes;
-     * each IMAGE row hashes (image hash, slot index) and each sentinel row its
-     * type, so equal images give equal prefix keys.
+     * each IMAGE row hashes (projector identity, image hash, slot index) and
+     * each sentinel row (projector identity, type), so equal images under the
+     * same validated projector give equal prefix keys and never match rows
+     * another projector produced (producerIdentity()).
      */
     static multimodal::ExpandedPrompt expandForDevice(const std::vector<std::int32_t> &tokens,
                                                       std::vector<PreparedImage> images,

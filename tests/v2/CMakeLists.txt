@@ -1270,6 +1270,13 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedImageAttentionReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.CountedImageAttentionReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Multimodal;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 90)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedImageAttentionReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedPrefillPostAttentionReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay
@@ -10343,6 +10350,17 @@ add_v2_test(V2_Integration_PromptEmbeddingMapLifecycle
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptEmbeddingMapLifecycle)
+# Dense TP rooted prompt-image publication: fail-closed per-member plan, live
+# extent only, no collective for text/cleared/full-restore requests.
+add_executable(v2_test_prompt_embedding_peer_publication unit/execution/Test__PromptEmbeddingPeerPublication.cpp)
+target_include_directories(v2_test_prompt_embedding_peer_publication PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(v2_test_prompt_embedding_peer_publication PRIVATE GTest::gtest GTest::gtest_main)
+target_compile_features(v2_test_prompt_embedding_peer_publication PRIVATE cxx_std_20)
+add_v2_test(V2_Integration_PromptEmbeddingPeerPublicationContract
+    COMMAND $<TARGET_FILE:v2_test_prompt_embedding_peer_publication>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Multimodal;TensorParallel;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptEmbeddingPeerPublicationContract)
 add_v2_test(V2_Integration_PromptEmbeddingRestoredSuffixContract
     COMMAND $<TARGET_FILE:v2_test_prompt_embedding_staging>
         --gtest_filter=PromptEmbeddingStaging.RestoredPrefixStagesOnlyUncachedImageRows:PromptEmbeddingStaging.RestoredPrefixCompactsReferencedHostRows
@@ -10873,10 +10891,20 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_deepseek4_device_vision_tower PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DeviceVisionTower
         COMMAND $<TARGET_FILE:v2_test_deepseek4_device_vision_tower>
+            --gtest_filter=-DeepSeekV4DeviceVisionTowerCUDA.RootedPeerAdmissionPublishesOnlyLiveRowsToEveryMember
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Vision;Multimodal;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DeviceVisionTower)
+    # Dense TP: one tower on the original continuation GPU, one NCCL rooted
+    # broadcast of the live rows into every member's bank (two CUDA devices).
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4RootedPromptImagePublication
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_device_vision_tower>
+            --gtest_filter=DeepSeekV4DeviceVisionTowerCUDA.RootedPeerAdmissionPublishesOnlyLiveRowsToEveryMember
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;MultiGPU;DeepSeekV4;Vision;Multimodal;TensorParallel;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        CUDA_DEVICES 2 MPI_PROCS 1 NO_MODELS TIMEOUT 90)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4RootedPromptImagePublication)
 endif()
 
 # Note: ArgParser tests removed - replaced by OrchestrationConfigParser tests
@@ -33247,6 +33275,12 @@ add_v2_test(V2_Unit_PrefillGraphCache
     LABELS "V2;Unit;GraphCapture;Stages"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_PrefillDeviceCursorAtomicSpanContract
+    COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
+        --gtest_filter=Test__PrefillGraphCache.DeviceCursorRejectsSpanShortenedChunks:Test__PrefillGraphCache.ChunkScheduleKeepsAtomicSpansWhole
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Prefill;Multimodal;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefillDeviceCursorAtomicSpanContract)
 add_v2_test(V2_Integration_PrefillDefaultBucketEconomy
     COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
         --gtest_filter=Test__PrefillGraphCache.DefaultConfig_MatchesExpectedDefaults:Test__PrefillGraphCache.DefaultServingFloorPreservesSmallestSupportedBucket:Test__PrefillGraphCache.PrefillFloorReloadRestoresCanonicalDefault:Test__PrefillGraphCache.Default448BucketPreservesSharedCapacity

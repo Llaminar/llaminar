@@ -1832,6 +1832,17 @@ namespace llaminar2
             return true;
         }
 
+        // The captured materializer derives each chunk's live rows on device.
+        // A host plan it cannot reproduce (an atomic image span shortened a
+        // chunk) is rejected here, before request admission enqueues any
+        // work or advances the cursor. Every TP participant plans the same
+        // policy, so all of them reject together and no collective starts.
+        if (const auto mismatch = devicePrefillCursorScheduleMismatch(planned_chunks, policy))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Device-resident prefill cannot express the planned schedule: "
+                      << *mismatch);
+            return false;
+        }
         const int captured_bucket_seq_len =
             planned_chunks.chunks.front().bucket_seq_len;
         std::uint64_t physical_rows = 0;

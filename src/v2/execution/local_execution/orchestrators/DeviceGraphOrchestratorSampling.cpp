@@ -4544,7 +4544,26 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
             return !rows;
         }
-        if (rows && rows->valid() && rows->source() == PromptEmbeddingRowSource::Device)
+        if (bank->peer)
+        {
+            // Dense TP: every member validates the complete compact suffix
+            // against the same sealed route (original continuation producer,
+            // device rows only, admitted width/capacity, producer-accepted
+            // images). The verdict is identical on all members, so a
+            // rejection leaves no member owing a rooted collective.
+            try
+            {
+                (void)planPromptEmbeddingPeerTransfer(*bank->peer, rows.get(), bank->width,
+                    bank->rows->numel() / static_cast<std::size_t>(bank->width));
+            }
+            catch (const std::exception &error)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Dense TP prompt-image publication rejected the request on "
+                          << state_.device_id.toString() << ": " << error.what());
+                return false;
+            }
+        }
+        else if (rows && rows->valid() && rows->source() == PromptEmbeddingRowSource::Device)
         {
             // Device-produced rows: the producer must own this participant's
             // device, and its complete payload is checked before staging, so
@@ -4593,6 +4612,15 @@ namespace llaminar2
         return true;
     }
 
+    ILocalTPContext *DeviceGraphOrchestrator::owedPromptEmbeddingPeerCollective() const
+    {
+        const auto *staged = prompt_embedding_staging_.rows();
+        if (!prompt_embedding_staging_.pending() || !staged || staged->rowCount() == 0 || !graph_builder_)
+            return nullptr;
+        const auto bank = graph_builder_->promptEmbeddingBank();
+        return bank && bank->peer ? bank->peer->context : nullptr;
+    }
+
     bool DeviceGraphOrchestrator::admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream)
     {
         if (!prompt_embedding_staging_.pending())
@@ -4604,7 +4632,8 @@ namespace llaminar2
         // publication, all on this admission stream; the readiness event
         // published after this call orders every graph reader.
         return admitPromptEmbeddingBankOnStream(prompt_embedding_staging_,
-            {.rows = bank->rows, .map = bank->map, .width = bank->width}, backend, state_.device_id, stream);
+            {.rows = bank->rows, .map = bank->map, .width = bank->width, .peer = bank->peer}, backend,
+            state_.device_id, stream);
     }
 
     bool DeviceGraphOrchestrator::admitRequestInputsOnDevice(
@@ -4619,6 +4648,15 @@ namespace llaminar2
         static_assert(
             sizeof(int) == sizeof(int32_t),
             "GPU request admission requires 32-bit host ints");
+
+        // A member that owes its peers a rooted prompt-image collective and
+        // fails before entering it must not leave them blocked: request the
+        // existing TP abort (the same propagation every TP failure uses).
+        struct OwedPeerCollective
+        {
+            ILocalTPContext *context = nullptr;
+            ~OwedPeerCollective() { if (context) context->requestAbort(); }
+        } owed_peer{decode_position ? nullptr : owedPromptEmbeddingPeerCollective()};
 
         if (!state_.device_id.is_gpu() ||
             !tokens ||
@@ -4834,11 +4872,22 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] GPU request-input admission could not publish its complete arena transaction");
             return false;
         }
-        if (!decode_position && !admitPromptEmbeddingRowsOnDevice(*backend, stream))
+        // Decode graphs never read the image map (prefill-only reader), but a
+        // staged clear is still applied at the first admission of the request
+        // so no stale map survives into a later reader. Live image rows can
+        // only be consumed by a prefill; a decode-phase admission owing them
+        // is a planning defect, never a silent text substitute.
+        if (decode_position && prompt_embedding_staging_.pending() && prompt_embedding_staging_.rows())
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Decode-phase admission cannot consume staged prompt-image rows");
+            return false;
+        }
+        if (!admitPromptEmbeddingRowsOnDevice(*backend, stream))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] GPU request-input admission could not publish its prompt-embedding rows");
             return false;
         }
+        owed_peer.context = nullptr; // This member entered (or did not owe) its rooted leg.
         if (!publishMTPRequestStopTokensOnDevice(
                 stream,
                 "request_input_admission"))

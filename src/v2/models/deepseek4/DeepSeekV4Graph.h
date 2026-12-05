@@ -105,6 +105,16 @@ public:
      * always produced in-graph before their readers.
      */
     void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
+    /**
+     * @brief Add the sealed dense-TP prompt-image publication to prefix fingerprints.
+     * @details Under dense TP, image-span attention and vision routing on
+     * sentinel ids exist only when rank admission sealed rooted publication
+     * from `--mmproj`, so archives of the two arithmetic contracts must not
+     * mix. The field is appended only for that sealed policy: text TP and the
+     * singleton (whose policy follows the checkpoint) keep their previously
+     * published fingerprint bytes.
+     */
+    void appendPrefixCacheFingerprintMaterial(PrefixFingerprintMaterial &material) const override;
 
 private:
     /**

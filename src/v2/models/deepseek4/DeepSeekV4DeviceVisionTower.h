@@ -167,6 +167,8 @@ namespace llaminar2::deepseek4
         [[nodiscard]] DeviceId device() const noexcept override;
         [[nodiscard]] int width() const noexcept override;
         [[nodiscard]] std::size_t learnedRowCount() const noexcept override { return kImageSentinelCount; }
+        /** @return The parsed host projector's projectorIdentity(), fixed at create(). */
+        [[nodiscard]] std::uint64_t producerIdentity() const noexcept override;
         void validate(std::span<const PromptImagePatches> images) const override;
         void encodeIntoBank(std::span<const PromptImagePatches> images, float *bank_rows,
                             std::size_t bank_row_capacity, void *stream) const override;

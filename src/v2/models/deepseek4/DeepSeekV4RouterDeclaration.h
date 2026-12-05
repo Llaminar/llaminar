@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "models/GraphTypes.h"
@@ -18,6 +19,27 @@
 
 namespace llaminar2::deepseek4
 {
+    /**
+     * @brief The one graph-side image policy shared by schema, bank, attention and routing.
+     * @param config Graph configuration carrying the checkpoint and, under TP, the sealed assignment.
+     * @return CheckpointBank when this participant installs and reads request images.
+     * @details A singleton keeps checkpoint capability; a dense TP participant
+     * follows only the publication rank admission sealed from `--mmproj`.
+     */
+    [[nodiscard]] inline DeepSeekV4PromptImageLayout graphPromptImageLayout(const GraphConfig &config)
+    {
+        if (!config.deepseek_v4) return DeepSeekV4PromptImageLayout::None;
+        const int participants = config.tp_config ? config.tp_config->worldSize() : 1;
+        return deepSeekV4PromptImageLayout(config.deepseek_v4->visionCapable(), participants,
+            participants > 1 ? config.tp_config->promptEmbeddingPublication() : PromptEmbeddingPeerPublication::None);
+    }
+
+    /** @return Whether this participant's graph routes and attends over request image spans. */
+    [[nodiscard]] inline bool graphAdmitsPromptImages(const GraphConfig &config)
+    {
+        return graphPromptImageLayout(config) == DeepSeekV4PromptImageLayout::CheckpointBank;
+    }
+
     /**
      * @brief Declare original sqrt-softplus, score/hash selection and optional vision bias.
      * @param route Original participant's router operands, before stage construction.

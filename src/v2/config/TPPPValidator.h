@@ -251,9 +251,10 @@ namespace llaminar2
                         const DeepSeekV4Config exact(*source);
                         const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
                         (void)deepseek4::DenseCUDADomain::bind(*plan, geometry);
-                        if (config.batch_size != 1 || !config.mmproj_path.empty() ||
-                            config.tp_allreduce_precision_override != "fp32")
-                            throw std::invalid_argument("DeepSeek-V4 dense TP requires one text request, no image tower, and explicit FP32 collective precision");
+                        // --mmproj is admitted: rank admission seals rooted image
+                        // publication from the original continuation member.
+                        if (config.batch_size != 1 || config.tp_allreduce_precision_override != "fp32")
+                            throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and explicit FP32 collective precision");
                     }
                 }
                 catch (const std::invalid_argument &error)

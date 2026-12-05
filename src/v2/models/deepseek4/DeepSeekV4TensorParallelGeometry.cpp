@@ -199,11 +199,11 @@ DeepSeekV4Interval DeepSeekV4TensorParallelGeometry::outputProjectionColumns(int
 }
 
 std::size_t DeepSeekV4TensorParallelGeometry::participantArenaExtensionBytes(int participant, int rows,
-                                                                             int contextTokens) const
+    int contextTokens, PromptEmbeddingPeerPublication publication) const
 {
     const auto &s = shard(participant);
     return deepSeekV4ParticipantArenaExtensionBytes(model_, static_cast<std::uint32_t>(s.head_count),
         static_cast<std::uint32_t>(s.group_count), rows, contextTokens,
-        deepSeekV4PromptImageLayout(model_.image_bank_rows != 0, participants()));
+        deepSeekV4PromptImageLayout(model_.image_bank_rows != 0, participants(), publication));
 }
 } // namespace llaminar2

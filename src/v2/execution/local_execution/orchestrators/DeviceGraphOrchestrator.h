@@ -6805,6 +6805,8 @@ namespace llaminar2
         PromptEmbeddingStaging prompt_embedding_staging_;
         /** @brief Upload staged prompt-embedding rows and map on the request-admission stream. */
         bool admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream);
+        /** @return Dense TP communicator this member owes a rooted prompt-image leg, or null. */
+        [[nodiscard]] ILocalTPContext *owedPromptEmbeddingPeerCollective() const;
 
         /// Graph executor
         DeviceGraphExecutor executor_;

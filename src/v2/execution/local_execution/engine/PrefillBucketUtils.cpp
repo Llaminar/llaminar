@@ -482,6 +482,25 @@ namespace llaminar2
         return schedule;
     }
 
+    std::optional<std::string> devicePrefillCursorScheduleMismatch(
+        const PrefillChunkSchedule &schedule,
+        const PrefillChunkSchedulerPolicy &policy)
+    {
+        const long long end = static_cast<long long>(policy.real_token_start) + policy.real_token_count;
+        for (const auto &chunk : schedule.chunks)
+        {
+            const long long remaining = end - chunk.token_offset;
+            const long long device_rows = std::min<long long>(chunk.bucket_seq_len, remaining);
+            if (device_rows != chunk.real_count)
+                return "prefill chunk " + std::to_string(chunk.chunk_index) + " plans " +
+                       std::to_string(chunk.real_count) + " live rows at position " +
+                       std::to_string(chunk.token_offset) + " but the device chunk cursor would take " +
+                       std::to_string(device_rows) + " rows of its " + std::to_string(chunk.bucket_seq_len) +
+                       "-row bucket; an atomic span cannot be held whole by the device-resident prefill schedule";
+        }
+        return std::nullopt;
+    }
+
     PrefillChunkMaintenanceDecision evaluatePrefillChunkMaintenance(
         const PrefillChunkPlan &chunk,
         const PrefillChunkMaintenanceState &state)

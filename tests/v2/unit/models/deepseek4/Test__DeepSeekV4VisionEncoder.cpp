@@ -313,10 +313,11 @@ namespace
 class GeometryOnlyProducer final : public IPromptEmbeddingDeviceEncoder
 {
 public:
-    explicit GeometryOnlyProducer(int width) : width_(width) {}
+    explicit GeometryOnlyProducer(int width, std::uint64_t identity = 0x5eedu) : width_(width), identity_(identity) {}
     DeviceId device() const noexcept override { return DeviceId::cuda(0); }
     int width() const noexcept override { return width_; }
     std::size_t learnedRowCount() const noexcept override { return kImageSentinelCount; }
+    std::uint64_t producerIdentity() const noexcept override { return identity_; }
     void validate(std::span<const PromptImagePatches>) const override {}
     void encodeIntoBank(std::span<const PromptImagePatches>, float *, std::size_t, void *) const override
     {
@@ -325,6 +326,7 @@ public:
 
 private:
     int width_;
+    std::uint64_t identity_;
 };
 
 PreparedImage preparedImage(int vit_h, int vit_w, std::int64_t seed)
@@ -544,5 +546,53 @@ TEST(DeepSeekV4DeviceVisionTower, DeviceExpansionMatchesHostLayoutAndBindsPrefix
         if (row == 0) EXPECT_EQ(keys[p], device.tokens[p]);
         else if (row > second_image_row) EXPECT_NE(keys[p], other[p]) << "changed image position " << p;
         else EXPECT_EQ(keys[p], other[p]) << "unchanged position " << p;
+    }
+}
+
+/**
+ * @test Persisted prefix provenance of the projector. The parsed projector's
+ * content identity is deterministic for identical weights and changes with
+ * any weight byte; device rows mix it into every row hash, so identical image
+ * bytes under another validated projector never match an archived image span,
+ * while text positions (and therefore text-only archives) are unaffected.
+ */
+TEST(DeepSeekV4DeviceVisionTower, ProjectorIdentityIsPrefixProvenanceOfEveryImageRow)
+{
+    const auto golden = nlohmann::json::parse(test::dsv4::kVisionEncoderGolden);
+    const DeepSeekV4VisionEncoder a(tensors(golden), VisionPreprocessConfig{}, golden["layers"], golden["heads"]);
+    const DeepSeekV4VisionEncoder same(tensors(golden), VisionPreprocessConfig{}, golden["layers"], golden["heads"]);
+    auto perturbed = tensors(golden);
+    ASSERT_FALSE(perturbed.at("mm.2.bias").data.empty());
+    perturbed.at("mm.2.bias").data.back() += 1.0f;
+    const DeepSeekV4VisionEncoder b(std::move(perturbed), VisionPreprocessConfig{}, golden["layers"], golden["heads"]);
+    EXPECT_NE(a.projectorIdentity(), 0u);
+    EXPECT_EQ(a.projectorIdentity(), same.projectorIdentity());
+    EXPECT_NE(a.projectorIdentity(), b.projectorIdentity());
+
+    const int T = a.textDim();
+    const std::vector<std::int32_t> tokens{1, kImagePlaceholderToken, 2};
+    const auto expand = [&](std::uint64_t projector) {
+        return DeepSeekV4PromptImageEncoder::expandForDevice(tokens, {preparedImage(5, 4, 11)},
+            std::make_shared<GeometryOnlyProducer>(T, projector));
+    };
+    const auto first = expand(a.projectorIdentity());
+    const auto again = expand(same.projectorIdentity());
+    const auto other = expand(b.projectorIdentity());
+    ASSERT_EQ(first.tokens, other.tokens);
+    const auto &rows = *first.rows->device_rows;
+    ASSERT_EQ(rows.row_hashes.size(), other.rows->device_rows->row_hashes.size());
+    EXPECT_EQ(rows.row_hashes, again.rows->device_rows->row_hashes);
+    for (std::size_t r = 0; r < rows.row_hashes.size(); ++r)
+        EXPECT_NE(rows.row_hashes[r], other.rows->device_rows->row_hashes[r]) << "row " << r;
+    // Image content identity itself is projector-independent; provenance is
+    // carried by the row hash, not by the image hash.
+    EXPECT_EQ(rows.images[0].content_hash, other.rows->device_rows->images[0].content_hash);
+
+    const auto keys = promptEmbeddingPrefixKeyTokens(first.tokens, *first.rows);
+    const auto otherKeys = promptEmbeddingPrefixKeyTokens(other.tokens, *other.rows);
+    for (std::size_t p = 0; p < keys.size(); ++p)
+    {
+        if (first.rows->position_rows[p] == 0) EXPECT_EQ(keys[p], otherKeys[p]) << "text position " << p;
+        else EXPECT_NE(keys[p], otherKeys[p]) << "image position " << p;
     }
 }

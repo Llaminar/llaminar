@@ -50,6 +50,7 @@ public:
     DeviceId device() const noexcept override { return DeviceId::cuda(0); }
     int width() const noexcept override { return kBank.width; }
     std::size_t learnedRowCount() const noexcept override { return 2; }
+    std::uint64_t producerIdentity() const noexcept override { return 0x5eedu; }
     void validate(std::span<const PromptImagePatches>) const override {}
     void encodeIntoBank(std::span<const PromptImagePatches>, float *, std::size_t, void *) const override
     {
@@ -196,6 +197,33 @@ TEST(PromptEmbeddingStaging, FailedRequestBeforePublicationStillClearsThePublish
     EXPECT_EQ(staging.mapWords(), std::vector<std::int32_t>(10, 0));
     publish(staging, bank);
     EXPECT_EQ(bank, std::vector<std::int32_t>(kBank.map_capacity, 0));
+}
+
+/**
+ * @test A request whose map words reached the device but whose rows or peer
+ * collective then failed is still cleared by every later request, even when
+ * it named more positions than the last fully published request.
+ */
+TEST(PromptEmbeddingStaging, FailedAfterMapEnqueueClearsTheUnionOfNamedPositions)
+{
+    PromptEmbeddingStaging staging;
+    std::vector<std::int32_t> bank(kBank.map_capacity, 0);
+    ASSERT_TRUE(staging.stage(imageRows({1, 1, 1}, 1), kBank));
+    publish(staging, bank);
+
+    // A longer request writes its map, then fails (tower or collective).
+    ASSERT_TRUE(staging.stage(imageRows(std::vector<std::int32_t>(12, 1), 1), kBank));
+    staging.markMapEnqueued();
+    std::copy(staging.mapWords().begin(), staging.mapWords().end(), bank.begin());
+    EXPECT_TRUE(staging.pending());
+
+    // A following text request (or full warm restore) clears all twelve.
+    ASSERT_TRUE(staging.stage(nullptr, kBank));
+    EXPECT_EQ(staging.mapWords(), std::vector<std::int32_t>(12, 0));
+    publish(staging, bank);
+    EXPECT_EQ(bank, std::vector<std::int32_t>(kBank.map_capacity, 0));
+    ASSERT_TRUE(staging.stage(nullptr, kBank));
+    EXPECT_FALSE(staging.pending());
 }
 
 /** @test Rejected rows leave the previous request's owed words untouched. */

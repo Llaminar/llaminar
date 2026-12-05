@@ -2662,7 +2662,8 @@ namespace llaminar2
         route.output_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
         route.output_weights_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
         if (config_.deepseek_v4)
-            deepseek4::bindRouterDeclaration(route, *config_.deepseek_v4, layer_idx, layer, modelForwardInput(), true);
+            deepseek4::bindRouterDeclaration(route, *config_.deepseek_v4, layer_idx, layer, modelForwardInput(),
+                !deepseek4::graphAdmitsPromptImages(config_));
         const auto router = prefix + "moe_routing";
         graph.addNode(router, ComputeStageFactory::createMoERouting(route), device);
         graph.addDependency(router, norm);

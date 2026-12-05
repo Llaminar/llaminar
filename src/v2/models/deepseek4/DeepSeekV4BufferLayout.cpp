@@ -290,7 +290,7 @@ bool includesDeepSeekV4Root(BufferId id, DeepSeekV4PromptImageLayout images)
 std::size_t deepSeekV4ArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, int rows, int contextTokens)
 {
     return deepSeekV4ParticipantArenaExtensionBytes(g, g.heads, g.o_groups, rows, contextTokens,
-        deepSeekV4PromptImageLayout(g.image_bank_rows != 0, 1));
+        deepSeekV4PromptImageLayout(g.image_bank_rows != 0, 1, PromptEmbeddingPeerPublication::None));
 }
 
 std::size_t deepSeekV4ParticipantArenaExtensionBytes(const DeepSeekV4MemoryGeometry &g, std::uint32_t localHeads,

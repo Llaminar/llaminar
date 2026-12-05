@@ -199,12 +199,18 @@ multimodal::ExpandedPrompt DeepSeekV4PromptImageEncoder::expandForDevice(
     auto device = std::make_shared<PromptEmbeddingDeviceRows>();
     device->encoder = producer;
     device->row_count = kImageSentinelCount;
-    // Sentinel rows are the projector's learned vectors: their identity is the type.
+    // Every row is a function of the projector weights as well as its input:
+    // learned sentinel rows are projector vectors and IMAGE rows its outputs.
+    // Persisted (SSD) prefix archives outlive the loaded projector, so its
+    // content identity is part of every row hash; equal image bytes under
+    // another projector can never match an archived image span.
+    const std::uint64_t projector = producer->producerIdentity();
     for (std::int32_t type = 0; type < kImageSentinelCount; ++type)
     {
         std::uint64_t hash = 1469598103934665603ull;
         static constexpr char kDomain[] = "dsv4-learned-sentinel";
         fnv1a(hash, kDomain, sizeof(kDomain));
+        fnv1a(hash, &projector, sizeof(projector));
         fnv1a(hash, &type, sizeof(type));
         device->row_hashes.push_back(hash);
     }
@@ -231,6 +237,7 @@ multimodal::ExpandedPrompt DeepSeekV4PromptImageEncoder::expandForDevice(
         for (std::size_t slot = 0; slot < patches.slotCount(); ++slot)
         {
             std::uint64_t row = 1469598103934665603ull;
+            fnv1a(row, &projector, sizeof(projector));
             fnv1a(row, &patches.content_hash, sizeof(patches.content_hash));
             const std::uint64_t index = slot;
             fnv1a(row, &index, sizeof(index));

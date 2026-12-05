@@ -697,9 +697,12 @@ namespace llaminar2
             // Other declared expert policies do not acquire a dense assignment;
             // topology admission rejects them instead of reinterpreting them.
             const auto bound = deepseek4::DenseCUDADomain::bind(*overlay, *profile.deepseek_v4);
-            if (!config.mmproj_path.empty() || rank_plan.runtime.batch_size != 1 ||
+            if (rank_plan.runtime.batch_size != 1 ||
                 retainsMTPGraphCapacity(rank_plan.runtime.mtp) || config.tp_allreduce_precision_override != "fp32")
-                throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary text request, FP32 collectives, and no image tower or predictor");
+                throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");
+            const bool images = !config.mmproj_path.empty();
+            if (images && profile.deepseek_v4->image_bank_rows == 0)
+                throw std::invalid_argument("DeepSeek-V4 dense TP --mmproj requires a vision-capable checkpoint");
             if (!debugEnv().execution.gpu_graphs || !debugEnv().execution.prefill_graph_buckets)
                 throw std::invalid_argument("DeepSeek-V4 dense TP requires captured decode and device-counted prefill buckets");
             if (!supportsOriginalRoutedIntermediateShardDegree(model, static_cast<int>(bound.domain().participants.size()), true))
@@ -713,8 +716,14 @@ namespace llaminar2
             for (const auto &member : rank_plan.local_tp_devices) devices.push_back(member.toLocalDeviceId());
             const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, static_cast<int>(devices.size()));
             auto assignment = geometry.bindParticipants(devices, profile.d_ff, profile.vocab_size);
+            // `--mmproj` seals rooted image publication on every member. The
+            // single tower is charged on, and loaded by, the effective primary
+            // device, which must be the first original member (the root).
+            if (images && rank_plan.primary_device != rank_plan.local_tp_devices.front())
+                throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(
-                bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment));
+                bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment).withPromptEmbeddingPublication(
+                    images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None));
         }
         if (dspark && (!rank_plan.primary_device.isCPU() || rank_plan.usesLocalTP() || rank_plan.usesGlobalTP() ||
             rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution || !rank_plan.has_embedding || !rank_plan.has_lm_head))

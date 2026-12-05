@@ -4127,11 +4127,21 @@ namespace llaminar2
 
     bool RankOrchestrator::stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
     {
+        bool staged = true;
         for (auto *group : {&device_runners_, &pp_stage_runners_})
             for (const auto &runner : *group)
-                if (!runner || !runner->stagePromptEmbeddingRows(rows))
-                    return false;
-        return true;
+                if (staged && (!runner || !runner->stagePromptEmbeddingRows(rows)))
+                    staged = false;
+        if (staged || !rows)
+            return staged;
+        // All or nothing: a member rejection (identical on every member for a
+        // sealed TP route) must not leave earlier members owing image rows or
+        // a rooted collective. Each member falls back to owing only the clear
+        // of its published map; the request itself still fails.
+        for (auto *group : {&device_runners_, &pp_stage_runners_})
+            for (const auto &runner : *group)
+                if (runner) (void)runner->stagePromptEmbeddingRows(nullptr);
+        return false;
     }
 
     bool RankOrchestrator::configureMTPRequestPenaltyPolicy(

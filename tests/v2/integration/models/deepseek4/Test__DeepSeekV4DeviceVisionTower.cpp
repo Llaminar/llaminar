@@ -10,6 +10,8 @@
  *    (ViT 16 x 2 heads, 2 blocks) on its four golden grids;
  *  - WideTowerAcrossAttentionTilesMatchesHost: ViT 64 x 4 heads on a 24 x 25
  *    grid (600 patches, two 512-row attention tiles) and a 1 x 1 image;
+ *  - RootedPeerAdmissionPublishesOnlyLiveRowsToEveryMember: dense TP rooted
+ *    publication (one tower on cuda:0, one NCCL broadcast of the live rows).
  *  - AdmissionWritesTheBankOnTheAdmissionStream: the production request-
  *    admission body (admitPromptEmbeddingBankOnStream) encodes two images
  *    into a real device bank, then a text request clears the map and a third
@@ -21,6 +23,8 @@
 #include "backends/ExplicitGPUStream.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IWorkerGPUContext.h"
+#include "backends/GlobalDeviceAddress.h"
+#include "collective/ILocalTPContext.h"
 #include "execution/PromptEmbeddingAdmission.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "models/deepseek4/DeepSeekV4DeviceVisionTower.h"
@@ -41,6 +45,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace llaminar2;
@@ -368,4 +373,163 @@ TEST_F(DeepSeekV4DeviceVisionTowerCUDA, AdmissionWritesTheBankOnTheAdmissionStre
     download(rows, map);
     EXPECT_TRUE(std::all_of(map.begin(), map.end(), [](auto v) { return v == 0; }));
     imageRequest({{3, 3}}, 77);
+}
+
+/**
+ * @test Dense TP rooted publication through the production admission body.
+ *
+ * The original continuation member (cuda:0) owns the only tower. Both members
+ * run admitPromptEmbeddingBankOnStream concurrently on their own exact
+ * streams over one native NCCL communicator: the root encodes once, then one
+ * rooted broadcast carries exactly rowCount * width FP32 values. Consumer
+ * bytes beyond the live rows keep a poison pattern (no capacity transfer);
+ * a following text request (also a full warm restore) only clears each map
+ * and enters no collective; a smaller image after a larger one republishes
+ * only its own rows; repeated replay stays byte-identical to the root bank.
+ */
+TEST_F(DeepSeekV4DeviceVisionTowerCUDA, RootedPeerAdmissionPublishesOnlyLiveRowsToEveryMember)
+{
+    int devices = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&devices), cudaSuccess);
+    // CTest admits this case only on hosts declaring two physical CUDA cards.
+    ASSERT_GE(devices, 2) << "Rooted TP publication requires two physical CUDA members";
+    const auto golden = nlohmann::json::parse(kVisionEncoderGolden);
+    DeepSeekV4VisionEncoder host(bf16Matrices(tensors(golden)), VisionPreprocessConfig{}, golden["layers"],
+                                 golden["heads"]);
+    const auto tower = towerFor(host);
+    ASSERT_EQ(tower->device(), DeviceId::cuda(0));
+    auto context = createLocalTPContext({GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)}, {},
+                                        CollectiveBackendType::NCCL);
+    ASSERT_NE(context, nullptr);
+    const int T = host.textDim();
+    constexpr std::size_t bank_rows = 64, map_rows = 256;
+    constexpr int members = 2;
+    struct Member
+    {
+        DeviceId device;
+        cudaStream_t stream = nullptr;
+        std::unique_ptr<FP32Tensor> rows;
+        std::unique_ptr<INT32Tensor> map;
+        PromptEmbeddingStaging staging;
+    };
+    std::array<Member, members> member;
+    for (int m = 0; m < members; ++m)
+    {
+        auto &x = member[static_cast<std::size_t>(m)];
+        x.device = DeviceId::cuda(m);
+        ASSERT_EQ(cudaSetDevice(m), cudaSuccess);
+        if (m == 0) x.stream = stream_;
+        else ASSERT_EQ(cudaStreamCreateWithFlags(&x.stream, cudaStreamNonBlocking), cudaSuccess);
+        x.rows = std::make_unique<FP32Tensor>(std::vector<std::size_t>{bank_rows, std::size_t(T)});
+        x.map = std::make_unique<INT32Tensor>(std::vector<std::size_t>{map_rows});
+        TransferEngine::allocateDeviceStorage(x.rows.get(), x.device);
+        TransferEngine::allocateDeviceStorage(x.map.get(), x.device);
+        ASSERT_EQ(cudaMemsetAsync(x.rows->gpu_data_ptr(), 0x7f, bank_rows * T * sizeof(float), x.stream), cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(x.map->gpu_data_ptr(), 0, map_rows * sizeof(std::int32_t), x.stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(x.stream), cudaSuccess);
+    }
+    const PromptEmbeddingBankGeometry geometry{.width = T, .row_capacity = bank_rows, .map_capacity = map_rows};
+    const auto bankOf = [&](int m) {
+        auto &x = member[static_cast<std::size_t>(m)];
+        return PromptEmbeddingDeviceBank{.rows = x.rows.get(), .map = x.map.get(), .width = T,
+            .peer = PromptEmbeddingPeerRoute{.context = context.get(), .participant = m, .participants = members,
+                .root = 0, .root_device = DeviceId::cuda(0), .device = x.device}};
+    };
+    const auto download = [&](int m, std::vector<float> &rows, std::vector<std::int32_t> &map) {
+        auto &x = member[static_cast<std::size_t>(m)];
+        ASSERT_EQ(cudaSetDevice(m), cudaSuccess);
+        rows.resize(bank_rows * T);
+        map.resize(map_rows);
+        ASSERT_EQ(cudaMemcpyAsync(rows.data(), x.rows->gpu_data_ptr(), rows.size() * 4, cudaMemcpyDeviceToHost,
+                                  x.stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(map.data(), x.map->gpu_data_ptr(), map.size() * 4, cudaMemcpyDeviceToHost, x.stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(x.stream), cudaSuccess);
+    };
+    // Every member admits concurrently on its own worker, as TP participants do.
+    const auto admitAll = [&](std::shared_ptr<const PromptEmbeddingRows> rows) {
+        std::array<bool, members> ok{};
+        for (auto &x : member) ASSERT_TRUE(x.staging.stage(rows, geometry));
+        std::vector<std::thread> workers;
+        for (int m = 0; m < members; ++m)
+            workers.emplace_back([&, m] {
+                auto &x = member[static_cast<std::size_t>(m)];
+                if (cudaSetDevice(m) != cudaSuccess) return;
+                ok[static_cast<std::size_t>(m)] =
+                    admitPromptEmbeddingBankOnStream(x.staging, bankOf(m), *backend_, x.device, x.stream);
+            });
+        for (auto &worker : workers) worker.join();
+        for (int m = 0; m < members; ++m) EXPECT_TRUE(ok[static_cast<std::size_t>(m)]) << m;
+        for (int m = 0; m < members; ++m)
+        {
+            ASSERT_EQ(cudaSetDevice(m), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(member[static_cast<std::size_t>(m)].stream), cudaSuccess);
+        }
+    };
+    const auto imageRows = [&](std::vector<std::pair<int, int>> grids, std::int64_t seed) {
+        std::vector<std::int32_t> tokens{7};
+        std::vector<PreparedImage> images;
+        for (const auto &[h, w] : grids)
+        {
+            tokens.insert(tokens.end(), {kImagePlaceholderToken, 9});
+            images.push_back(preparedImage(h, w, seed++));
+        }
+        return DeepSeekV4PromptImageEncoder::expandForDevice(tokens, std::move(images), tower).rows;
+    };
+    const auto requireMembersEqualRoot = [&](const PromptEmbeddingRows &request, std::size_t poisonedFrom) {
+        std::vector<float> rootRows, rows;
+        std::vector<std::int32_t> rootMap, map;
+        download(0, rootRows, rootMap);
+        const std::size_t live = request.rowCount() * static_cast<std::size_t>(T);
+        for (int m = 1; m < members; ++m)
+        {
+            download(m, rows, map);
+            EXPECT_EQ(0, std::memcmp(rows.data(), rootRows.data(), live * sizeof(float))) << "member " << m;
+            EXPECT_EQ(map, rootMap) << "member " << m;
+            // No byte past the live extent was ever sent to this member.
+            for (std::size_t i = std::max(live, poisonedFrom); i < rows.size(); ++i)
+            {
+                std::uint32_t bits;
+                std::memcpy(&bits, &rows[i], sizeof(bits));
+                ASSERT_EQ(bits, 0x7f7f7f7fu) << "member " << m << " element " << i;
+            }
+        }
+        EXPECT_EQ(std::vector<std::int32_t>(rootMap.begin(), rootMap.begin() + request.position_rows.size()),
+                  request.position_rows);
+    };
+
+    const auto large = imageRows({{5, 4}, {7, 2}}, 41);
+    admitAll(large);
+    requireMembersEqualRoot(*large, 0);
+    const std::size_t largeLive = large->rowCount() * static_cast<std::size_t>(T);
+
+    // Text (and full warm restore): map cleared everywhere, rows untouched, no collective.
+    std::vector<float> before;
+    std::vector<std::int32_t> map;
+    download(1, before, map);
+    admitAll(nullptr);
+    for (int m = 0; m < members; ++m)
+    {
+        std::vector<float> rows;
+        download(m, rows, map);
+        EXPECT_TRUE(std::all_of(map.begin(), map.end(), [](auto v) { return v == 0; })) << m;
+        if (m == 1) EXPECT_EQ(0, std::memcmp(rows.data(), before.data(), rows.size() * sizeof(float)));
+    }
+
+    // A smaller image republishes only its own live rows; replay is stable.
+    const auto small = imageRows({{3, 3}}, 77);
+    ASSERT_LT(small->rowCount(), large->rowCount());
+    for (int replay = 0; replay < 3; ++replay)
+    {
+        admitAll(small);
+        requireMembersEqualRoot(*small, largeLive);
+        std::vector<float> rows;
+        download(1, rows, map);
+        EXPECT_EQ(0, std::memcmp(rows.data() + small->rowCount() * T, before.data() + small->rowCount() * T,
+                                 (largeLive - small->rowCount() * T) * sizeof(float)))
+            << "rows between the small and the large extent are not retransmitted";
+    }
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(member[1].stream), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
 }

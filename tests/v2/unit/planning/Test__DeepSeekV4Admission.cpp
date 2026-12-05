@@ -31,6 +31,7 @@
 #include "planning/CollectiveMemoryEstimator.h"
 #include "execution/config/RuntimeConfig.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
+#include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
@@ -327,15 +328,23 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
     ASSERT_TRUE(profile.deepseek_v4);
     ASSERT_GT(profile.deepseek_v4->image_bank_rows, 0u);
     constexpr int rows = 3, context = 256;
+    // Text TP (no --mmproj) keeps zero image roots even on this vision-capable
+    // checkpoint; sealed rooted publication admits one bank and one map on
+    // every original member, identically in the graph and in admission.
+    std::map<std::pair<int, int>, std::size_t> textBytes;
+    for (const auto publication : {PromptEmbeddingPeerPublication::None, PromptEmbeddingPeerPublication::RootedBroadcast})
     for (const int width : {2, 3, 5})
     {
+        const bool images = publication == PromptEmbeddingPeerPublication::RootedBroadcast;
         std::vector<DeviceId> devices;
         for (int p = 0; p < width; ++p) devices.push_back(DeviceId::cuda(p));
         const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, width);
-        const auto tp = std::make_shared<TensorParallelConfig>(partition.bindParticipants(devices, profile.d_ff, profile.vocab_size));
+        const auto tp = std::make_shared<TensorParallelConfig>(partition.bindParticipants(devices, profile.d_ff,
+            profile.vocab_size).withPromptEmbeddingPublication(publication));
         for (const auto &assignment : tp->assignments())
         {
-            SCOPED_TRACE(::testing::Message() << "width=" << width << " participant=" << assignment.local_rank);
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " participant=" << assignment.local_rank
+                                              << " images=" << images);
             GraphConfig config;
             DeepSeekV4GraphConfigBuilder::populateFromDirectory(directory, config);
             config.default_device = assignment.device;
@@ -348,6 +357,20 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
             config.local_n_kv_heads = assignment.kv_head_count;
             config.qkv_column_parallel = true;
             DeepSeekV4Graph graph(config, nullptr);
+            // Prefix fingerprint: only the sealed image contract adds a field,
+            // so archives of text TP keep their previously published bytes.
+            PrefixFingerprintMaterial material;
+            graph.appendPrefixCacheFingerprintMaterial(material);
+            const auto field = std::find_if(material.topology.begin(), material.topology.end(),
+                [](const auto &f) { return f.name == "dsv4.prompt_image_publication"; });
+            if (images)
+            {
+                ASSERT_NE(field, material.topology.end());
+                EXPECT_EQ(field->value, "rooted_broadcast");
+                EXPECT_EQ(material.topology.size(), 1u);
+            }
+            else
+                EXPECT_TRUE(material.topology.empty()) << "text TP fingerprint material must be unchanged";
             const auto schema = graph.getSchema();
             const auto resolver = graph.getResolverConfig(rows);
             const auto graphLayout = GraphArenaStorageLayout::resolve(schema, resolver, {});
@@ -365,7 +388,8 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                         [&](const auto &entry) { return entry.id == declaration.id; });
                 };
                 const auto slot = find(graphLayout), claim = find(admitted);
-                if (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP)
+                if (!images &&
+                    (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP))
                 {
                     EXPECT_EQ(slot, graphLayout.entries().end());
                     EXPECT_EQ(claim, admitted.entries().end());
@@ -381,7 +405,15 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
             EXPECT_EQ(formula.at("dsv4_q_width"), std::size_t(groups) * 2 * config.head_dim);
             EXPECT_EQ(formula.at("dsv4_oa_width"), std::size_t(groups) * 32);
             EXPECT_EQ(formula.at("dsv4_idx_q_width"), 128u);
-            EXPECT_GT(ActivationMemoryEstimator::estimate(profile, geometry, assignment.device), 0u);
+            const auto bytes = ActivationMemoryEstimator::estimate(profile, geometry, assignment.device);
+            EXPECT_GT(bytes, 0u);
+            const auto key = std::make_pair(width, assignment.local_rank);
+            if (!images)
+                textBytes[key] = bytes;
+            else
+                EXPECT_EQ(bytes - textBytes.at(key), sizeof(float) * profile.deepseek_v4->image_bank_rows *
+                    profile.deepseek_v4->hidden + sizeof(std::int32_t) * static_cast<std::size_t>(context))
+                    << "exactly one bank and one map per member";
             geometry.shared_tp_assignment->head_start++;
             EXPECT_THROW((void)ActivationMemoryEstimator::estimate(profile, geometry, assignment.device), std::invalid_argument);
         }

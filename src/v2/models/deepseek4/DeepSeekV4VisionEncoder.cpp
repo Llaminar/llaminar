@@ -259,11 +259,57 @@ namespace llaminar2::deepseek4
             };
             OMP_WORKSHARE_REGION(do_rms);
         }
+
+        /**
+         * @brief Content identity of a complete parsed projector (cache provenance).
+         * @details Mixes, in sorted tensor-name order, each name, resident
+         * precision, shape and the exact resident payload bytes, then the
+         * preprocessing geometry and block/head counts. Payload words are
+         * folded eight bytes at a time (FNV-1a prime over 64-bit lanes): this
+         * is a deterministic provenance key, not a cryptographic digest.
+         */
+        std::uint64_t projectorContentIdentity(const std::map<std::string, VisionHostTensor> &tensors,
+                                               const VisionPreprocessConfig &config, int layers, int heads)
+        {
+            std::uint64_t hash = 1469598103934665603ull;
+            constexpr std::uint64_t prime = 1099511628211ull;
+            const auto bytes = [&](const void *data, std::size_t count) {
+                const auto *byte = static_cast<const unsigned char *>(data);
+                std::size_t i = 0;
+                for (; i + sizeof(std::uint64_t) <= count; i += sizeof(std::uint64_t))
+                {
+                    std::uint64_t word;
+                    std::memcpy(&word, byte + i, sizeof(word));
+                    hash = (hash ^ word) * prime;
+                }
+                for (; i < count; ++i) hash = (hash ^ byte[i]) * prime;
+            };
+            const auto scalar = [&](std::uint64_t value) { bytes(&value, sizeof(value)); };
+            static constexpr char kDomain[] = "dsv4-projector-v1";
+            bytes(kDomain, sizeof(kDomain));
+            for (const auto &[name, tensor] : tensors)
+            {
+                scalar(name.size());
+                bytes(name.data(), name.size());
+                scalar(static_cast<std::uint64_t>(tensor.precision));
+                scalar(tensor.shape.size());
+                for (const auto d : tensor.shape) scalar(d);
+                scalar(tensor.data.size());
+                bytes(tensor.data.data(), tensor.data.size() * sizeof(float));
+                scalar(tensor.half_bits.size());
+                bytes(tensor.half_bits.data(), tensor.half_bits.size() * sizeof(std::uint16_t));
+            }
+            for (const auto value :
+                 {config.patch, config.merge, config.min_pixels, config.max_tokens, config.max_wh_ratio, layers, heads})
+                scalar(static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
+            return hash;
+        }
     } // namespace
 
     DeepSeekV4VisionEncoder::DeepSeekV4VisionEncoder(std::map<std::string, VisionHostTensor> t,
                                                      VisionPreprocessConfig config, int layers, int heads)
-        : config_(config), layers_(layers), heads_(heads)
+        : config_(config), layers_(layers), heads_(heads),
+          projector_identity_(projectorContentIdentity(t, config, layers, heads))
     {
         const auto patch_it = t.find("v.patch_embd.weight");
         if (patch_it == t.end() || patch_it->second.shape.size() != 4)

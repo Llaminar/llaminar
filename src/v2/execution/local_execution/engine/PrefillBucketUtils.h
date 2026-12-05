@@ -367,6 +367,24 @@ namespace llaminar2
         const PrefillChunkSchedulerPolicy &policy);
 
     /**
+     * @brief Check a planned schedule against the device-resident chunk cursor.
+     * @param schedule Successful plan of @p policy.
+     * @param policy The policy that produced it (its real range is the admitted request rows).
+     * @return Empty when every chunk's live rows equal what the captured GPU
+     *         chunk materializer derives on device, min(bucket, remaining
+     *         request rows); otherwise a diagnostic naming the first chunk.
+     * @details The GPU materializer advances from the device cache cursor and
+     * knows only the bucket width and the request total. A chunk the host
+     * planner shortened (so that an atomic image span does not straddle its
+     * end) is therefore not representable: the device would consume rows past
+     * the planned end and split the span. Such a request is rejected before any
+     * admission or cursor advance, never executed as a split text prefill.
+     */
+    std::optional<std::string> devicePrefillCursorScheduleMismatch(
+        const PrefillChunkSchedule &schedule,
+        const PrefillChunkSchedulerPolicy &policy);
+
+    /**
      * @brief Decide whether chunk-boundary maintenance may run after a chunk.
      */
     PrefillChunkMaintenanceDecision evaluatePrefillChunkMaintenance(

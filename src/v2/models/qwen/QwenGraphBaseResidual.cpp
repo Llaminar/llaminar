@@ -519,7 +519,7 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
         // Vocabulary reconstruction completes first. The same expansion
         // that publishes the HC trunk selects the image bank row; neither
         // input bank is modified and counted TP needs no separate launch.
-        if (const auto images = promptEmbeddingBank())
+        if (const auto images = promptEmbeddingPrefillReader())
         {
             auto *bank = images->rows;
             auto *map = images->map;

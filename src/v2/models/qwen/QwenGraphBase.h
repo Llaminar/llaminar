@@ -461,6 +461,25 @@ namespace llaminar2
         };
         /** @brief Require the active complete invocation while lowering a model extension. */
         const ForwardInput &modelForwardInput() const;
+        /**
+         * @brief The prompt-embedding bank this forward graph may read, prefill only.
+         * @return promptEmbeddingBank() for a Prefill invocation; null for any
+         *         decode-phase invocation (serial, grouped verifier, restored bridge).
+         * @details Replacement rows exist only for prompt positions admitted by
+         * a prefill. A full warm restore stages only a map clear, which reaches
+         * the bank at the next prefill admission; a decode graph therefore must
+         * never consult the map, or a generated sentinel id could select a
+         * stale image row of an earlier, longer request.
+         */
+        std::optional<PromptEmbeddingBank> promptEmbeddingPrefillReader() const
+        {
+            // Text graphs never consult the invocation; image graphs already
+            // require their scoped ForwardInput for the token rows they read.
+            auto bank = promptEmbeddingBank();
+            if (!bank || modelForwardInput().execution_phase != ForwardExecutionPhase::Prefill)
+                return std::nullopt;
+            return bank;
+        }
         /** @brief Borrow an invocation's exact live row authority for model-specific primitives. */
         Qwen4ExpStageRows modelExtensionRows(int capacity,DeviceId device) const;
         /**

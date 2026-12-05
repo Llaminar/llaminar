@@ -37,6 +37,8 @@
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
+#include "DeepSeekV4RouterDeclaration.h"
+#include "../../collective/ILocalTPContext.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4CompressedStatePublication.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.h"
 #include "../../execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
@@ -50,6 +52,7 @@
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
+#include "../../execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "../../memory/BufferArena.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../kernels/IHybridKVCache.h"
@@ -88,9 +91,7 @@ GraphSchema DeepSeekV4Graph::getSchema() const
 {
     auto schema = Qwen35MoEGraph::getSchema();
     schema.name = architectureName();
-    const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
-    applyDeepSeekV4BufferLayout(schema,
-        deepSeekV4PromptImageLayout(config_.deepseek_v4->visionCapable(), participants));
+    applyDeepSeekV4BufferLayout(schema, deepseek4::graphPromptImageLayout(config_));
     return schema;
 }
 
@@ -468,26 +469,51 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
 
 std::optional<IGraphBuilder::PromptEmbeddingBank> DeepSeekV4Graph::promptEmbeddingBank() const
 {
-    const int participants = config_.tp_config ? config_.tp_config->worldSize() : 1;
-    if (deepSeekV4PromptImageLayout(config_.deepseek_v4->visionCapable(), participants) ==
-        DeepSeekV4PromptImageLayout::None)
+    if (!deepseek4::graphAdmitsPromptImages(config_))
         return std::nullopt;
     auto *rows = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_BANK);
     auto *map = buffers_.layer_buffers.get(BufferId::DSV4_IMAGE_ROW_MAP);
     if (!rows || !map)
         throw std::invalid_argument("DeepSeek-V4 vision checkpoint is missing its admitted image bank or row map");
-    return PromptEmbeddingBank{rows, map, config_.d_model};
+    PromptEmbeddingBank bank{rows, map, config_.d_model, std::nullopt};
+    if (!hasDenseAttentionTP())
+        return bank;
+    // Dense TP: the sealed publication names the original roster. Its first
+    // member is the continuation GPU that owns the single tower; every member
+    // receives the live rows through the same native LocalTP communicator
+    // that carries the text collectives.
+    const auto &tp = *config_.tp_config;
+    auto *local = config_.tp_ctx && config_.tp_ctx->isLocal() ? static_cast<ILocalTPContext *>(config_.tp_ctx) : nullptr;
+    if (!local || local->degree() != tp.worldSize() || config_.tp_device_idx < 0 ||
+        config_.tp_device_idx >= tp.worldSize() || tp.forRank(config_.tp_device_idx).device != config_.default_device ||
+        !config_.default_device.is_cuda())
+        throw std::invalid_argument("DeepSeek-V4 TP prompt-image publication requires its original native CUDA roster");
+    bank.peer = PromptEmbeddingPeerRoute{.context = local, .participant = config_.tp_device_idx,
+        .participants = tp.worldSize(), .root = 0, .root_device = tp.forRank(0).device,
+        .device = config_.default_device};
+    return bank;
+}
+
+void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMaterial &material) const
+{
+    Qwen35MoEGraph::appendPrefixCacheFingerprintMaterial(material);
+    // Only the sealed TP image contract adds a field. Text TP and the
+    // singleton are unchanged, so their published archives stay valid. The
+    // projector itself is provenance of each image row hash, not of the
+    // text-only prefix, so text archives remain shareable across projectors.
+    if (hasDenseAttentionTP() && deepseek4::graphAdmitsPromptImages(config_))
+        material.topology.push_back({"dsv4.prompt_image_publication", "rooted_broadcast"});
 }
 
 deepseek4::ImageSentinelIds DeepSeekV4Graph::imageSentinelIds() const
 {
-    if (!config_.deepseek_v4->visionCapable()) return {};
+    if (!deepseek4::graphAdmitsPromptImages(config_)) return {};
     return {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount};
 }
 
 std::optional<Qwen4ExpIntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) const
 {
-    if (!config_.deepseek_v4->visionCapable()) return std::nullopt;
+    if (!deepseek4::graphAdmitsPromptImages(config_)) return std::nullopt;
     const auto &input = modelForwardInput();
     const auto *tokens = device.is_gpu() ? static_cast<const std::int32_t *>(input.token_ids_device)
                                          : reinterpret_cast<const std::int32_t *>(input.token_ids);
@@ -776,8 +802,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            split_decode_partial, tp ? std::nullopt : imageTokens(rows, device),
-            tp ? deepseek4::ImageSentinelIds{} : imageSentinelIds()}}),
+            split_decode_partial, imageTokens(rows, device), imageSentinelIds()}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.

@@ -189,6 +189,7 @@ namespace llaminar2::deepseek4
 
     DeepSeekV4DeviceVisionTower::~DeepSeekV4DeviceVisionTower() = default;
     DeviceId DeepSeekV4DeviceVisionTower::device() const noexcept { return DeviceId::invalid(); }
+    std::uint64_t DeepSeekV4DeviceVisionTower::producerIdentity() const noexcept { return 0; }
     int DeepSeekV4DeviceVisionTower::width() const noexcept { return 0; }
     void DeepSeekV4DeviceVisionTower::validate(std::span<const PromptImagePatches>) const { requireCUDABuild(); }
     void DeepSeekV4DeviceVisionTower::encodeIntoBank(std::span<const PromptImagePatches>, float *, std::size_t,

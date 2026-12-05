@@ -175,6 +175,16 @@ namespace llaminar2
                 return setError(failure_message + " (chunk planning failed: " +
                                 chunk_schedule.error + ")");
             }
+            // GPU device-resident chunk materialization derives live rows on
+            // device; reject an atomic-span schedule it cannot reproduce
+            // before any participant admits the request.
+            if (local_executes_physical_buckets && !plan_.primary_device.isCPU())
+                if (const auto mismatch = devicePrefillCursorScheduleMismatch(chunk_schedule, policy))
+                {
+                    ++prefill_chunk_stats_.schedules;
+                    ++prefill_chunk_stats_.failures;
+                    return setError(failure_message + " (" + *mismatch + ")");
+                }
             LOG_DEBUG("[OrchestrationRunner] Prefill chunk schedule: " << [&] {
                 std::string text;
                 for (const auto &chunk : chunk_schedule.chunks)

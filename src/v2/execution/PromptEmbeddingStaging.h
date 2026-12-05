@@ -82,6 +82,18 @@ public:
     [[nodiscard]] std::size_t namedExtent() const noexcept { return named_extent_; }
 
     /**
+     * @brief Record that this request's map words were enqueued into the bank.
+     * @details Called right after the map write is submitted, before the row
+     * producer or peer collective. If admission then fails, the request stays
+     * owed, but every later request must also clear the positions this one
+     * may already have named on device: the clearing extent becomes the union.
+     */
+    void markMapEnqueued() noexcept
+    {
+        published_extent_ = std::max(published_extent_, named_extent_);
+    }
+
+    /**
      * @brief Record that the words and rows reached the bank.
      * @param retain_rows Keep the rows (host rows, or a device producer's
      *        host inputs) as the source of asynchronous admission work until

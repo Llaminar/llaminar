@@ -2689,7 +2689,7 @@ namespace llaminar2
                     : nullptr;
             if (config_.deepseek_v4)
                 deepseek4::bindRouterDeclaration(route_params, *config_.deepseek_v4, layer_idx, layer,
-                    modelForwardInput(), config_.tp_config && config_.tp_config->worldSize() > 1);
+                    modelForwardInput(), !deepseek4::graphAdmitsPromptImages(config_));
             route_params.output_indices = routing_indices;
             route_params.output_weights = routing_weights;
             route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);

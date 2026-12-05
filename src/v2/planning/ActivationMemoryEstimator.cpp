@@ -38,6 +38,18 @@ namespace llaminar2
 namespace
 {
 
+/**
+ * @return The sealed request-image publication of a DeepSeek-V4 participant.
+ * @details A dense TP participant reads it from its retained original
+ * assignment (the same value the graph receives); a singleton has none.
+ */
+PromptEmbeddingPeerPublication promptEmbeddingPublication(const ActivationGraphMemoryGeometry &geometry)
+{
+    if (geometry.total_shards <= 1 || !geometry.shared_tp_assignment)
+        return PromptEmbeddingPeerPublication::None;
+    return geometry.shared_tp_assignment->prompt_embedding_publication;
+}
+
 /** @brief Add two admission terms without permitting size_t wraparound. */
 size_t checkedAdd(size_t left, size_t right, std::string_view contribution)
 {
@@ -318,7 +330,8 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("DeepSeek-V4 activation admission requires explicit runtime context capacity");
         applyDeepSeekV4BufferLayout(schema,
-            deepSeekV4PromptImageLayout(profile.deepseek_v4->image_bank_rows != 0, geometry.total_shards));
+            deepSeekV4PromptImageLayout(profile.deepseek_v4->image_bank_rows != 0, geometry.total_shards,
+                promptEmbeddingPublication(geometry)));
         if (geometry.total_shards > 1)
         {
             const auto &assignment = geometry.shared_tp_assignment;
@@ -734,7 +747,8 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
     const std::size_t trunk = checkedMultiply(2u * static_cast<size_t>(rows),
         checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, geometry.total_shards);
-    if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens))
+    if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
+            promptEmbeddingPublication(geometry)))
         throw std::logic_error("DeepSeek-V4 schema roots disagree with the declared extension inventory");
     if (geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
         bytes = checkedAdd(bytes, MoEProjectionArenaGeometry::resolve(profile, geometry.total_shards).bytes(

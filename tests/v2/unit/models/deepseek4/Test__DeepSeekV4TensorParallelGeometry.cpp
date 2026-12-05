@@ -145,7 +145,7 @@ TEST(DeepSeekV4TensorParallelGeometry, PartitionRejectsWidthsOutsideTheGroupCoun
     EXPECT_THROW((void)deepSeekV4ParticipantArenaExtensionBytes(model, 64, 9, 64, 32768, noImages), std::invalid_argument);
 }
 
-/** @test The image-capable checkpoint adds bytes only where the image handoff exists. */
+/** @test Image roots follow the sealed --mmproj publication, never checkpoint capability alone. */
 TEST(DeepSeekV4TensorParallelGeometry, DenseTextParticipantsDoNotReserveVisionRoots)
 {
     const auto text = releaseGeometry();
@@ -163,10 +163,24 @@ TEST(DeepSeekV4TensorParallelGeometry, DenseTextParticipantsDoNotReserveVisionRo
             const auto denseText = DeepSeekV4TensorParallelGeometry::partition(text, width);
             const auto denseVisionCheckpoint = DeepSeekV4TensorParallelGeometry::partition(vision, width);
             for (int p = 0; p < width; ++p)
-                EXPECT_EQ(denseText.participantArenaExtensionBytes(p, rows, context),
-                          denseVisionCheckpoint.participantArenaExtensionBytes(p, rows, context));
+            {
+                constexpr auto none = PromptEmbeddingPeerPublication::None;
+                constexpr auto rooted = PromptEmbeddingPeerPublication::RootedBroadcast;
+                EXPECT_EQ(denseText.participantArenaExtensionBytes(p, rows, context, none),
+                          denseVisionCheckpoint.participantArenaExtensionBytes(p, rows, context, none));
+                // Every original member admits exactly one bank and one map.
+                EXPECT_EQ(denseVisionCheckpoint.participantArenaExtensionBytes(p, rows, context, rooted) -
+                          denseText.participantArenaExtensionBytes(p, rows, context, none), imageBytes);
+                EXPECT_THROW((void)denseText.participantArenaExtensionBytes(p, rows, context, rooted), std::logic_error);
+            }
         }
     }
+    EXPECT_THROW((void)deepSeekV4PromptImageLayout(true, 1, PromptEmbeddingPeerPublication::RootedBroadcast),
+                 std::logic_error);
+    EXPECT_EQ(deepSeekV4PromptImageLayout(true, 1, PromptEmbeddingPeerPublication::None),
+              DeepSeekV4PromptImageLayout::CheckpointBank);
+    EXPECT_EQ(deepSeekV4PromptImageLayout(false, 1, PromptEmbeddingPeerPublication::None),
+              DeepSeekV4PromptImageLayout::None);
 }
 
 TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourParticipants)
@@ -201,14 +215,14 @@ TEST(DeepSeekV4TensorParallelGeometry, ParticipantArenaBOMIsExactForOneToFourPar
                 {
                     const auto &shard = tp.shard(p);
                     const std::size_t partial = partialScratch(shard);
-                    const std::size_t bytes = tp.participantArenaExtensionBytes(p, rows, context);
+                    const std::size_t bytes = tp.participantArenaExtensionBytes(p, rows, context, PromptEmbeddingPeerPublication::None);
                     EXPECT_EQ(bytes, replicated + rowScratch(shard) + partial)
                         << "replicated banks and participant-local row and split-decode scratch";
                     total += bytes;
                     totalPartials += partial;
                     // Replicated banks: context growth equals single-device growth.
-                    EXPECT_EQ(tp.participantArenaExtensionBytes(p, rows, 1 << 20) -
-                                  tp.participantArenaExtensionBytes(p, rows, 32768),
+                    EXPECT_EQ(tp.participantArenaExtensionBytes(p, rows, 1 << 20, PromptEmbeddingPeerPublication::None) -
+                                  tp.participantArenaExtensionBytes(p, rows, 32768, PromptEmbeddingPeerPublication::None),
                               deepSeekV4ArenaExtensionBytes(model, rows, 1 << 20) -
                                   deepSeekV4ArenaExtensionBytes(model, rows, 32768));
                 }

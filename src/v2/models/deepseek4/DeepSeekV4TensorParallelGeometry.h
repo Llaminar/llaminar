@@ -155,8 +155,12 @@ public:
      * @return deepSeekV4ArenaExtensionBytes() with the query/attention scratch
      *         sized to the participant's heads and the wo_a output to its
      *         groups; every bank, the indexer and the trunk are unchanged.
+     * @param publication Sealed request-image publication of the roster: image
+     *        bank and map roots exist only under RootedBroadcast (or a singleton
+     *        vision checkpoint), never from checkpoint capability alone.
      */
-    std::size_t participantArenaExtensionBytes(int participant, int rows, int contextTokens) const;
+    std::size_t participantArenaExtensionBytes(int participant, int rows, int contextTokens,
+                                               PromptEmbeddingPeerPublication publication) const;
 
 private:
     /** @brief Retain the checked original dimensions and completed ordered partition. */

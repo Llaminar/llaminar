@@ -293,6 +293,7 @@ struct DeepSeekV4DeviceVisionTower::State
 {
     VisionDeviceTowerLayout layout;
     DeviceId device;
+    std::uint64_t projector_identity = 0; ///< Host projector content identity (prefix-cache provenance).
     IWorkerGPUContext *worker = nullptr;
     PhysicalMemoryAllocationLease lease;
     std::shared_ptr<DeviceTransferBuffer> storage;
@@ -450,6 +451,7 @@ DeepSeekV4DeviceVisionTower::~DeepSeekV4DeviceVisionTower()
 }
 
 DeviceId DeepSeekV4DeviceVisionTower::device() const noexcept { return state_->device; }
+std::uint64_t DeepSeekV4DeviceVisionTower::producerIdentity() const noexcept { return state_->projector_identity; }
 int DeepSeekV4DeviceVisionTower::width() const noexcept { return state_->layout.geometry.text_dim; }
 const VisionPreprocessConfig &DeepSeekV4DeviceVisionTower::preprocessConfig() const noexcept
 {
@@ -531,6 +533,7 @@ std::shared_ptr<const DeepSeekV4DeviceVisionTower> DeepSeekV4DeviceVisionTower::
     auto state = std::make_unique<State>();
     state->device = device;
     state->layout = VisionDeviceTowerLayout::plan(host.geometry());
+    state->projector_identity = host.projectorIdentity();
     const auto &l = state->layout;
     const auto &g = l.geometry;
     // The admitted line must cover the complete allocation before it exists.

@@ -28,6 +28,7 @@
 #include "../../memory/BufferId.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
 #include "../../kernels/deepseek4/DeepSeekV4KVFormat.h"
+#include "../../config/TensorParallelConfig.h"
 #include "../../kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 
 #include <cstddef>
@@ -75,11 +76,30 @@ int deepSeekV4IndexerScoreRows(int rows, int contextTokens);
 /** @brief Request image buffers are installed only on a topology that can publish them. */
 enum class DeepSeekV4PromptImageLayout { None, CheckpointBank };
 
-/** @return The installed image publication policy for the admitted attention topology. */
-[[nodiscard]] constexpr DeepSeekV4PromptImageLayout deepSeekV4PromptImageLayout(bool visionCapable, int participants) noexcept
+/**
+ * @return The installed image publication policy for the admitted attention topology.
+ * @param visionCapable Checkpoint declares the image sentinels and bank rows.
+ * @param participants Dense attention participants (1 = singleton).
+ * @param publication Sealed TP request-image publication (ignored for a singleton).
+ * @details A singleton keeps its existing checkpoint-derived bank. A dense TP
+ * participant installs the bank/map only when rank admission sealed rooted
+ * publication from `--mmproj`; text TP keeps zero image roots.
+ * @throws std::logic_error For a TP publication sealed on a text-only checkpoint
+ *         or a singleton that claims peer publication.
+ */
+[[nodiscard]] inline DeepSeekV4PromptImageLayout deepSeekV4PromptImageLayout(bool visionCapable, int participants,
+    PromptEmbeddingPeerPublication publication)
 {
-    return visionCapable && participants == 1 ? DeepSeekV4PromptImageLayout::CheckpointBank
-                                             : DeepSeekV4PromptImageLayout::None;
+    const bool rooted = publication == PromptEmbeddingPeerPublication::RootedBroadcast;
+    if (participants <= 1)
+    {
+        if (rooted)
+            throw std::logic_error("DeepSeek-V4 singleton cannot carry a TP prompt-image publication");
+        return visionCapable ? DeepSeekV4PromptImageLayout::CheckpointBank : DeepSeekV4PromptImageLayout::None;
+    }
+    if (rooted && !visionCapable)
+        throw std::logic_error("DeepSeek-V4 TP prompt-image publication requires a vision-capable checkpoint");
+    return rooted ? DeepSeekV4PromptImageLayout::CheckpointBank : DeepSeekV4PromptImageLayout::None;
 }
 
 /**

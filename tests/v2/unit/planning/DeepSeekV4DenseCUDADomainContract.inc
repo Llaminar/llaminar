@@ -89,8 +89,8 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRejectsForeignPhysicalAndExpert
     check([](auto &domain) { domain.weights = {1.f, 2.f, 1.f}; });
 }
 
-/** @test The production capability gate accepts only native full-depth text TP with FP32 collectives. */
-TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalTextDomain)
+/** @test The production capability gate accepts native full-depth TP with FP32 collectives, with or without --mmproj. */
+TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalDomain)
 {
     const DeepSeekV4DirectoryModel model;
     auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(denseDeepSeekPlacement(3));
@@ -103,8 +103,10 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAValidatorRequiresOriginalTextDomain)
     config.tp_allreduce_precision_override = "fp16";
     EXPECT_FALSE(TPPPValidator::validate(config, model).valid);
     config.tp_allreduce_precision_override = "fp32";
+    // Image publication is sealed later from the actual roster; the capability
+    // gate no longer rejects the tower itself.
     config.mmproj_path = "not-loaded.gguf";
-    EXPECT_FALSE(TPPPValidator::validate(config, model).valid);
+    EXPECT_TRUE(TPPPValidator::validate(config, model).valid);
     config.mmproj_path.clear();
     config.batch_size = 2;
     EXPECT_FALSE(TPPPValidator::validate(config, model).valid);
@@ -155,6 +157,49 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDARankPlanSealsOriginalAttentionAndShar
             sharedEnd = member.dFFEnd();
         }
         EXPECT_EQ(sharedEnd, 384);
+    }
+}
+
+/**
+ * @test `--mmproj` alone seals rooted image publication on every original
+ * member, rooted at the effective primary device; text TP seals none, and a
+ * text-only checkpoint cannot be given a tower.
+ */
+TEST(DeepSeekV4TopologyAdmission, DenseCUDARankPlanSealsImagePublicationOnlyFromMMProj)
+{
+    auto directory = test::deepSeekV4MetadataFixture(512,
+        {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
+    const PlanningModelMetadata text(ModelMemoryProfile::fromGGUF(directory), 3);
+    for (std::size_t layer = 0; layer < directory.block_count; ++layer)
+        directory.tensors.push_back({.name = "blk." + std::to_string(layer) + ".exp_probs_b_vl.bias",
+            .dimensions = {4}, .type = GGUFTensorType::F32, .offset = 0, .size_bytes = 16, .split_idx = 0});
+    const PlanningModelMetadata vision(ModelMemoryProfile::fromGGUF(directory), 3);
+    ASSERT_GT(vision.memoryProfile().deepseek_v4->image_bank_rows, 0u);
+    ExecutionPlanBuilder builder;
+    for (const int width : {2, 3})
+    {
+        SCOPED_TRACE(width);
+        const auto cluster = inventory(1, width);
+        std::string tier = "main=cuda:0";
+        for (int ordinal = 1; ordinal < width; ++ordinal) tier += ",cuda:" + std::to_string(ordinal);
+        tier += ";priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded";
+        std::vector<std::string> arguments{"--no-mtp", "--expert-tier", tier,
+            "--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32",
+            "--moe-residency-maintenance", "off"};
+        const auto plain = ResolvedRankOrchestration::resolve(parse(arguments), vision, cluster, builder, 0);
+        EXPECT_EQ(plain.rankPlan().runtime.retained_local_tp_assignment->promptEmbeddingPublication(),
+                  PromptEmbeddingPeerPublication::None) << "a vision checkpoint alone admits no image roots";
+        arguments.insert(arguments.end(), {"--mmproj", "projector.gguf"});
+        const auto images = ResolvedRankOrchestration::resolve(parse(arguments), vision, cluster, builder, 0);
+        const auto &rank = images.rankPlan();
+        const auto &assignment = *rank.runtime.retained_local_tp_assignment;
+        EXPECT_EQ(assignment.promptEmbeddingPublication(), PromptEmbeddingPeerPublication::RootedBroadcast);
+        EXPECT_EQ(rank.primary_device, rank.local_tp_devices.front()) << "the tower is charged on the root member";
+        EXPECT_EQ(assignment.forRank(0).device, rank.primary_device.toLocalDeviceId());
+        for (const auto &member : assignment.assignments())
+            EXPECT_EQ(member.prompt_embedding_publication, PromptEmbeddingPeerPublication::RootedBroadcast);
+        EXPECT_THROW((void)ResolvedRankOrchestration::resolve(parse(arguments), text, cluster, builder, 0),
+                     std::invalid_argument);
     }
 }
 

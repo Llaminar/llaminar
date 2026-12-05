@@ -168,6 +168,18 @@ namespace llaminar2::deepseek4
         /** @return Learned vector of a non-IMAGE sentinel role (START, PAD, NEWLINE, END). */
         const std::vector<float> &sentinel(ImageSentinel role) const;
 
+        /**
+         * @return Content identity of this parsed projector (names, precisions,
+         *         shapes, exact resident payload, preprocessing and block geometry).
+         * @details Prefix-cache provenance of every row this projector produces:
+         * the same image under another projector must never share a key. It pins
+         * the semantic resident projector (the tensors as loaded, after the
+         * residency widening rule), not the exact file bytes: container layout,
+         * metadata and tensor order do not change it. Source file integrity of the
+         * model and projector shards is verified independently (shard SHA).
+         */
+        std::uint64_t projectorIdentity() const noexcept { return projector_identity_; }
+
         /** @return Resident bytes held by the tower's weights. */
         std::size_t weightBytes() const noexcept { return weight_bytes_; }
         /** @return Physically reserved tower bytes (vector capacities); equals weightBytes() when no slack exists. */
@@ -204,6 +216,7 @@ namespace llaminar2::deepseek4
         };
         VisionPreprocessConfig config_;
         int layers_ = 0, heads_ = 0, dim_ = 0, inter_ = 0, text_dim_ = 0;
+        std::uint64_t projector_identity_ = 0; ///< projectorIdentity(); fixed before any tensor is consumed.
         std::vector<float> patch_b_, post_ln_, mm1_b_, mm2_b_;
         VisionMatrix patch_w_, mm1_w_, mm2_w_;
         std::vector<Layer> blocks_;
