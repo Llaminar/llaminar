@@ -45,6 +45,10 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
     using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
     using u32x4_a4 = std::uint32_t __attribute__((ext_vector_type(4), aligned(4)));
     using u32_u = std::uint32_t __attribute__((aligned(1)));
+    using i32x4 = int __attribute__((ext_vector_type(4)));
+    using i32x3 = int __attribute__((ext_vector_type(3)));
+    using i32x2 = int __attribute__((ext_vector_type(2)));
+    using f32x4 = float __attribute__((ext_vector_type(4)));
 
     template <typename T>
     __device__ __forceinline__ const T *uniformPtr(const T *ptr) noexcept
@@ -57,6 +61,72 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
             static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
 #else
         return ptr;
+#endif
+    }
+
+    /**
+     * @brief GFX9 `slc`-only (aux=2, NO `glc`!) raw buffer load helpers.
+     *
+     * On MI50 (`gfx906`), standard `__builtin_nontemporal_load` emits `glc + slc`,
+     * bypassing CU L1 and breaking 64B coalescing on 12B/20B/24B/32B codebooks.
+     * `buffer_load_* ... slc` keeps CU L1 100% enabled while bypassing the 4 MB L2,
+     * preserving hot `M=2..16` activations and KV cache in L2 and cutting 64-bit
+     * address arithmetic to 32-bit `voff`.
+     */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    __device__ __forceinline__ __amdgpu_buffer_rsrc_t makeSlcBufferRsrc(const void *uniform_ptr) noexcept
+    {
+        return __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(uniform_ptr), 0, 0xFFFFFFFFu, 0x00020000u);
+    }
+
+    __device__ __forceinline__ uint4 loadBufSlc4(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, byte_off, 0, 2);
+        return make_uint4(
+            static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]),
+            static_cast<std::uint32_t>(v[2]), static_cast<std::uint32_t>(v[3]));
+    }
+
+    __device__ __forceinline__ uint4 loadBufSlc3(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        const i32x3 v = __builtin_amdgcn_raw_buffer_load_b96(rsrc, byte_off, 0, 2);
+        return make_uint4(
+            static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]),
+            static_cast<std::uint32_t>(v[2]), 0u);
+    }
+
+    __device__ __forceinline__ uint2 loadBufSlc2(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_off, 0, 2);
+        return make_uint2(static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]));
+    }
+
+    __device__ __forceinline__ std::uint32_t loadBufSlc32(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint32_t>(__builtin_amdgcn_raw_buffer_load_b32(rsrc, byte_off, 0, 2));
+    }
+
+    __device__ __forceinline__ std::uint16_t loadBufSlc16(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint16_t>(__builtin_amdgcn_raw_buffer_load_b16(rsrc, byte_off, 0, 2));
+    }
+
+    __device__ __forceinline__ std::uint8_t loadBufSlc8(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+    {
+        return static_cast<std::uint8_t>(__builtin_amdgcn_raw_buffer_load_b8(rsrc, byte_off, 0, 2));
+    }
+#endif
+
+    /** @brief Non-temporal 16B float4 store (`glc+slc`) for streaming recurrent state writes. */
+    __device__ __forceinline__ void storeG4NT(void *ptr, float4 v) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        auto *p = reinterpret_cast<f32x4 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const f32x4 raw = {v.x, v.y, v.z, v.w};
+        __builtin_nontemporal_store(raw, p);
+#else
+        *reinterpret_cast<float4 *>(ptr) = v;
 #endif
     }
 
@@ -381,23 +451,53 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         };
         if constexpr (CB == 19)
         {
-            // Multi-load 32B/col payload MUST be cached (<false>) so p0 and p1 share each 64B cache line!
-            const std::uint8_t *src = p.payload + lin * 32u;
-            r.p0 = loadG4<false>(src);
-            r.p1 = loadG4<false>(src + 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+            {
+                const auto r_pay = makeSlcBufferRsrc(p.payload);
+                const std::uint32_t off = static_cast<std::uint32_t>(lin) * 32u;
+                r.p0 = loadBufSlc4(r_pay, off);
+                r.p1 = loadBufSlc4(r_pay, off + 16u);
+            }
+            else
+#endif
+            {
+                const std::uint8_t *src = p.payload + lin * 32u;
+                r.p0 = loadG4<false>(src);
+                r.p1 = loadG4<false>(src + 16u);
+            }
             r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
         }
         else if constexpr (CB == 5 || CB == 7)
         {
-            if constexpr (CB == 5)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
             {
-                r.p0 = loadG4<NT>(p.payload + lin * 16u);
+                const auto r_pay = makeSlcBufferRsrc(p.payload);
+                if constexpr (CB == 5)
+                {
+                    r.p0 = loadBufSlc4(r_pay, static_cast<std::uint32_t>(lin) * 16u);
+                }
+                else
+                {
+                    const std::uint32_t off = static_cast<std::uint32_t>(lin) * 20u;
+                    r.p0 = loadBufSlc4(r_pay, off);
+                    r.qh = loadBufSlc32(r_pay, off + 16u);
+                }
             }
             else
+#endif
             {
-                const std::uint8_t *src = p.payload + lin * 20u;
-                r.p0 = loadG4Align4<NT>(src);
-                r.qh = loadG32<false>(src + 16u);
+                if constexpr (CB == 5)
+                {
+                    r.p0 = loadG4<NT>(p.payload + lin * 16u);
+                }
+                else
+                {
+                    const std::uint8_t *src = p.payload + lin * 20u;
+                    r.p0 = loadG4Align4<NT>(src);
+                    r.qh = loadG32<false>(src + 16u);
+                }
             }
             if (isSb())
             {
@@ -418,18 +518,40 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         }
         else if constexpr (CB == 6)
         {
-            const std::uint8_t *src = p.payload + lin * 20u;
-            r.p0 = loadG4Align4<NT>(src);
-            r.qh = loadG32<false>(src + 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+            {
+                const auto r_pay = makeSlcBufferRsrc(p.payload);
+                const std::uint32_t off = static_cast<std::uint32_t>(lin) * 20u;
+                r.p0 = loadBufSlc4(r_pay, off);
+                r.qh = loadBufSlc32(r_pay, off + 16u);
+            }
+            else
+#endif
+            {
+                const std::uint8_t *src = p.payload + lin * 20u;
+                r.p0 = loadG4Align4<NT>(src);
+                r.qh = loadG32<false>(src + 16u);
+            }
             r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
         }
         else if constexpr (CB == 8)
         {
-            // Keep NT streaming on 16B p0 so MoE Q6_K down weights do not evict L2-hot activations;
-            // keep cached on 8B p1 and metadata so adjacent loads coalesce cleanly.
-            const std::uint8_t *src = p.payload + lin * 24u;
-            r.p0 = loadG4Align4<NT>(src);
-            r.p1 = loadG2<false>(src + 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+            {
+                const auto r_pay = makeSlcBufferRsrc(p.payload);
+                const std::uint32_t off = static_cast<std::uint32_t>(lin) * 24u;
+                r.p0 = loadBufSlc4(r_pay, off);
+                r.p1 = loadBufSlc2(r_pay, off + 16u);
+            }
+            else
+#endif
+            {
+                const std::uint8_t *src = p.payload + lin * 24u;
+                r.p0 = loadG4Align4<NT>(src);
+                r.p1 = loadG2<false>(src + 16u);
+            }
             if (isSb())
             {
                 const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 16u;
@@ -449,17 +571,32 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         }
         else if constexpr (CB == 0 || CB == 4)
         {
-            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+                r.p0 = loadBufSlc4(makeSlcBufferRsrc(p.payload), static_cast<std::uint32_t>(lin) * 16u);
+            else
+#endif
+                r.p0 = loadG4<NT>(p.payload + lin * 16u);
             r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
         }
         else if constexpr (CB == 25)
         {
-            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+                r.p0 = loadBufSlc4(makeSlcBufferRsrc(p.payload), static_cast<std::uint32_t>(lin) * 16u);
+            else
+#endif
+                r.p0 = loadG4<NT>(p.payload + lin * 16u);
             r.sc_raw = loadG8<false>(static_cast<const std::uint8_t *>(p.scales) + lin);
         }
         else if constexpr (CB == 24)
         {
-            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+                r.p0 = loadBufSlc4(makeSlcBufferRsrc(p.payload), static_cast<std::uint32_t>(lin) * 16u);
+            else
+#endif
+                r.p0 = loadG4<NT>(p.payload + lin * 16u);
             if (isSb())
             {
                 const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 6u;
@@ -479,10 +616,18 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         }
         else if constexpr (CB == 12)
         {
-            // 12B/col payload: cached 8B+4B avoids 3x uncached glc/slc cache-line fetches!
-            const std::uint8_t *src = p.payload + lin * 12u;
-            const uint2 idx = loadG2<false>(src);
-            r.p0 = make_uint4(idx.x, idx.y, loadG32<false>(src + 8u), 0u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+            {
+                r.p0 = loadBufSlc3(makeSlcBufferRsrc(p.payload), static_cast<std::uint32_t>(lin) * 12u);
+            }
+            else
+#endif
+            {
+                const std::uint8_t *src = p.payload + lin * 12u;
+                const uint2 idx = loadG2<false>(src);
+                r.p0 = make_uint4(idx.x, idx.y, loadG32<false>(src + 8u), 0u);
+            }
             if (isSb())
             {
                 if constexpr (SbMode != 2)
@@ -522,8 +667,18 @@ namespace llaminar2::rocm::grouped_verifier::fast_cb
         }
         else if constexpr (CB == 26)
         {
-            const uint2 v = loadG2<false>(p.payload + lin * 8u);
-            r.p0 = make_uint4(v.x, v.y, 0u, 0u);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+            if constexpr (NT)
+            {
+                const uint2 v = loadBufSlc2(makeSlcBufferRsrc(p.payload), static_cast<std::uint32_t>(lin) * 8u);
+                r.p0 = make_uint4(v.x, v.y, 0u, 0u);
+            }
+            else
+#endif
+            {
+                const uint2 v = loadG2<false>(p.payload + lin * 8u);
+                r.p0 = make_uint4(v.x, v.y, 0u, 0u);
+            }
             r.sc_raw = loadG16<false>(static_cast<const std::uint16_t *>(p.scales) + lin);
         }
         return r;

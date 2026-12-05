@@ -325,7 +325,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     inv.fa_gate_out,
                     is_q ? q_stride : kv_stride,
                     is_q};
-                orderedQuantisedProj1xWeight32TilePlanes<QkvCB, false, 512, false>(
+                orderedQuantisedProj1xWeight32TilePlanes<QkvCB, true, 512, false>(
                     up, q_kparts, live, col_base, n_cols, H,
                     hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold, st);
             }

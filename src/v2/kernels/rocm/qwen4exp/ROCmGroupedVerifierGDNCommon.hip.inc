@@ -216,7 +216,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     float *dst = is_qkv ? inv.qkv_out : inv.z_out;
                     const int n_cols = is_qkv ? n_qkv : n_z;
                     const int col_base = (is_qkv ? tile : (tile - t_qkv)) << 5;
-                    orderedQuantisedProj1xWeight32Tile<QkvCB, false, 512>(
+                    orderedQuantisedProj1xWeight32Tile<QkvCB, true, 512, (QkvCB != 7)>(
                         op.quantised, op.k_partitions, live, col_base, n_cols, H,
                         hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
                         DirectRowMajorStore{dst, n_cols});
@@ -363,8 +363,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
                 float state[8];
                 {
-                    const uint4 s0u = fast_cb::loadG4<false>(init_ptr);
-                    const uint4 s1u = fast_cb::loadG4<false>(init_ptr + 4);
+                    const uint4 s0u = fast_cb::loadG4<true>(init_ptr);
+                    const uint4 s1u = fast_cb::loadG4<true>(init_ptr + 4);
                     const float4 s0 = make_float4(
                         __uint_as_float(s0u.x), __uint_as_float(s0u.y),
                         __uint_as_float(s0u.z), __uint_as_float(s0u.w));
@@ -373,10 +373,10 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         __uint_as_float(s1u.z), __uint_as_float(s1u.w));
                     state[0] = s0.x; state[1] = s0.y; state[2] = s0.z; state[3] = s0.w;
                     state[4] = s1.x; state[5] = s1.y; state[6] = s1.z; state[7] = s1.w;
-                    // Publish immutable cp0 (initial state before row 0) directly from registers.
+                    // Publish immutable cp0 (initial state before row 0) non-temporally to preserve L2.
                     auto *cp0_4 = reinterpret_cast<float4 *>(compact_head + cp_offset_floats + mat_off);
-                    cp0_4[0] = s0;
-                    cp0_4[1] = s1;
+                    fast_cb::storeG4NT(cp0_4, s0);
+                    fast_cb::storeG4NT(cp0_4 + 1, s1);
                 }
 
                 for (int r_base = 0; r_base < live; r_base += 8)
@@ -561,8 +561,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                 : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
                             auto *cp_ptr4 = reinterpret_cast<float4 *>(
                                 compact_head + cp_offset_floats + cp_slot * cp_stride_floats + mat_off);
-                            cp_ptr4[0] = make_float4(state[0], state[1], state[2], state[3]);
-                            cp_ptr4[1] = make_float4(state[4], state[5], state[6], state[7]);
+                            fast_cb::storeG4NT(cp_ptr4, make_float4(state[0], state[1], state[2], state[3]));
+                            fast_cb::storeG4NT(cp_ptr4 + 1, make_float4(state[4], state[5], state[6], state[7]));
                         }
                     }
                     if (r_base + 8 < live)

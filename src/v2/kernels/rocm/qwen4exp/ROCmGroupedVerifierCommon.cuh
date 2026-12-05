@@ -1132,7 +1132,7 @@ namespace llaminar2::rocm::grouped_verifier
         }
     }
 
-    template <int FixedCB, bool NT = false, int MaxStageBlks = 512, typename StoreFn = DirectRowMajorStore>
+    template <int FixedCB, bool NT = false, int MaxStageBlks = 512, bool PipeSb = true, typename StoreFn = DirectRowMajorStore>
     __device__ __forceinline__ void orderedQuantisedProj1xWeight32Tile(
         const DeviceNativeQuantisedMatrixDesc &desc,
         int k_partitions,
@@ -1146,7 +1146,7 @@ namespace llaminar2::rocm::grouped_verifier
         float *lds_buf,
         StoreFn store_fn) noexcept
     {
-        orderedQuantisedProj1xWeight32TilePlanes<FixedCB, NT, MaxStageBlks>(
+        orderedQuantisedProj1xWeight32TilePlanes<FixedCB, NT, MaxStageBlks, PipeSb>(
             fast_cb::hoistUniformPlanes(desc, static_cast<std::uint32_t>(n_cols)),
             k_partitions, live_rows, col_base, n_cols, k_dim,
             act_q8, act_meta, decoder, lds_buf, store_fn);
@@ -2220,6 +2220,10 @@ namespace llaminar2::rocm::grouped_verifier
         const int N = __builtin_amdgcn_readfirstlane(N_in);
         const auto *w_all = fast_cb::uniformPtr(static_cast<const std::uint16_t *>(floating_weights));
         const std::uint16_t *wc0 = w_all + static_cast<std::size_t>(col_base) * 2560u + static_cast<std::size_t>(tid);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const auto w_rsrc = fast_cb::makeSlcBufferRsrc(w_all);
+        const std::uint32_t w_base_b = (static_cast<std::uint32_t>(col_base) * 2560u + static_cast<std::uint32_t>(tid)) * 2u;
+#endif
         const int slot = tid >> 4; // 0..15
         const int lane = tid & 15; // 0..15
         const int out_c = slot >> 2;
@@ -2239,10 +2243,18 @@ namespace llaminar2::rocm::grouped_verifier
             for (int k_step = 0; k_step < 10; ++k_step)
             {
                 const int koff = k_step * 256;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                const std::uint32_t kb_off = w_base_b + static_cast<std::uint32_t>(koff) * 2u;
+                const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 0u * 5120u)) << 16u);
+                const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 1u * 5120u)) << 16u);
+                const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 2u * 5120u)) << 16u);
+                const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadBufSlc16(w_rsrc, kb_off + 3u * 5120u)) << 16u);
+#else
                 const float w0 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 0u * 2560u + koff)) << 16u);
                 const float w1 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 1u * 2560u + koff)) << 16u);
                 const float w2 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 2u * 2560u + koff)) << 16u);
                 const float w3 = __uint_as_float(static_cast<std::uint32_t>(fast_cb::loadG16<true>(wc0 + 3u * 2560u + koff)) << 16u);
+#endif
                 const float *xp = x_base + koff;
                 const float x0 = __uint_as_float(fast_cb::loadG32<false>(xp + 0u * 2560u));
                 const float x1 = (r_cnt > 1) ? __uint_as_float(fast_cb::loadG32<false>(xp + 1u * 2560u)) : 0.0f;
@@ -2885,11 +2897,16 @@ namespace llaminar2::rocm::grouped_verifier
                                         static_cast<std::size_t>(b_begin + bm)].x;
                                 }
                             }
-                            const std::size_t lin0 =
-                                static_cast<std::size_t>(b_begin + wave) * 320u +
-                                static_cast<std::size_t>(col);
-                            uint4 w_cur = fast_cb::loadG4<true>(wp + lin0 * 32u + static_cast<std::size_t>(hp) * 16u);
-                            std::uint16_t s_cur = (hp == 0) ? fast_cb::loadG16<true>(ws + lin0) : 0u;
+                            const std::uint32_t lin0 =
+                                static_cast<std::uint32_t>(b_begin + wave) * 320u +
+                                static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            const auto r_wp = fast_cb::makeSlcBufferRsrc(wp);
+                            uint4 w_cur = fast_cb::loadBufSlc4(r_wp, lin0 * 32u + static_cast<std::uint32_t>(hp) * 16u);
+#else
+                            uint4 w_cur = fast_cb::loadG4<true>(wp + static_cast<std::size_t>(lin0) * 32u + static_cast<std::size_t>(hp) * 16u);
+#endif
+                            std::uint16_t s_cur = (hp == 0) ? fast_cb::loadG16<false>(ws + lin0) : 0u;
                             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
                             float acc = 0.0f;
@@ -2900,12 +2917,16 @@ namespace llaminar2::rocm::grouped_verifier
                                 std::uint16_t s_nxt = 0u;
                                 if (kb_base + 4 < 20)
                                 {
-                                    const std::size_t lin_nxt =
-                                        static_cast<std::size_t>(b_begin + kb_base + 4 + wave) * 320u +
-                                        static_cast<std::size_t>(col);
-                                    w_nxt = fast_cb::loadG4<true>(wp + lin_nxt * 32u + static_cast<std::size_t>(hp) * 16u);
+                                    const std::uint32_t lin_nxt =
+                                        static_cast<std::uint32_t>(b_begin + kb_base + 4 + wave) * 320u +
+                                        static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                    w_nxt = fast_cb::loadBufSlc4(r_wp, lin_nxt * 32u + static_cast<std::uint32_t>(hp) * 16u);
+#else
+                                    w_nxt = fast_cb::loadG4<true>(wp + static_cast<std::size_t>(lin_nxt) * 32u + static_cast<std::size_t>(hp) * 16u);
+#endif
                                     if (hp == 0)
-                                        s_nxt = fast_cb::loadG16<true>(ws + lin_nxt);
+                                        s_nxt = fast_cb::loadG16<false>(ws + lin_nxt);
                                 }
                                 unsigned s_u = s_cur;
 #if defined(__HIP_DEVICE_COMPILE__)

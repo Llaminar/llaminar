@@ -480,7 +480,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
      *        16B `loadG4` LDS-staged activations, `HoistedSuperblock` (`SbMode = 2`), and
      *        peeled 2-in-flight HBM2 prefetch across ALL fast codebooks!
      */
-    template <int FixedCB, typename EpilogueFn>
+    template <int FixedCB, bool NT = true, typename EpilogueFn>
     __device__ __forceinline__ void fusedGateUpMultiRowFast(
         const DeviceNativeQuantisedMatrixDesc &gate_desc,
         const DeviceNativeQuantisedMatrixDesc &up_desc,
@@ -571,7 +571,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 static_cast<std::uint32_t>(col));
                             if constexpr (FixedCB != 8 && FixedCB != 24)
                             {
-                                auto cur = fast_cb::prefetchFastBlock<FixedCB, true, 2>(
+                                auto cur = fast_cb::prefetchFastBlock<FixedCB, NT, 2>(
                                     up, static_cast<std::uint32_t>(b0), static_cast<std::uint32_t>(col));
 #pragma unroll 1
                                 for (int b = b0; b + 1 < b1; ++b)
@@ -581,7 +581,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                     const std::uint32_t lin = static_cast<std::uint32_t>(b) * up.n + static_cast<std::uint32_t>(col);
                                     fast_cb::decodeFastBlock<FixedCB, 2>(
                                         cur, up, lin, decoder, iq3_lds_grid, iq2_lds_grid, w, s_lo, s_hi, static_cast<std::uint32_t>(b), hsb);
-                                    cur = fast_cb::prefetchFastBlock<FixedCB, true, 2>(
+                                    cur = fast_cb::prefetchFastBlock<FixedCB, NT, 2>(
                                         up, static_cast<std::uint32_t>(b + 1), static_cast<std::uint32_t>(col));
                                     accumBlk(b, w, s_lo, s_hi);
                                 }
@@ -600,7 +600,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll 1
                                 for (int b = b0; b < b1; ++b)
                                 {
-                                    const auto cur = fast_cb::prefetchFastBlock<FixedCB, true, 2>(
+                                    const auto cur = fast_cb::prefetchFastBlock<FixedCB, NT, 2>(
                                         up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col));
                                     std::int32_t w[8];
                                     float s_lo = 0.0f, s_hi = 0.0f;
@@ -615,7 +615,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     }
                     if constexpr (FixedCB != 8 && FixedCB != 24)
                     {
-                        auto cur = fast_cb::prefetchFastBlock<FixedCB, true>(
+                        auto cur = fast_cb::prefetchFastBlock<FixedCB, NT>(
                             up, static_cast<std::uint32_t>(b0), static_cast<std::uint32_t>(col));
 #pragma unroll 1
                         for (int b = b0; b + 1 < b1; ++b)
@@ -624,7 +624,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                             float s_lo = 0.0f, s_hi = 0.0f;
                             const std::uint32_t lin = static_cast<std::uint32_t>(b) * up.n + static_cast<std::uint32_t>(col);
                             fast_cb::decodeFastBlock<FixedCB>(cur, up, lin, decoder, iq3_lds_grid, iq2_lds_grid, w, s_lo, s_hi);
-                            cur = fast_cb::prefetchFastBlock<FixedCB, true>(
+                            cur = fast_cb::prefetchFastBlock<FixedCB, NT>(
                                 up, static_cast<std::uint32_t>(b + 1), static_cast<std::uint32_t>(col));
                             accumBlk(b, w, s_lo, s_hi);
                         }
@@ -642,7 +642,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll 1
                         for (int b = b0; b < b1; ++b)
                         {
-                            const auto cur = fast_cb::prefetchFastBlock<FixedCB, true>(
+                            const auto cur = fast_cb::prefetchFastBlock<FixedCB, NT>(
                                 up, static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(col));
                             std::int32_t w[8];
                             float s_lo = 0.0f, s_hi = 0.0f;
@@ -1766,7 +1766,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     const int src_rows[4] = {r0, r0 + 1, r0 + 2, r0 + 3};
                     if constexpr (fast_cb::kHasFastPath<ShGuCB>)
                     {
-                        fusedGateUpMultiRowFast<ShGuCB>(
+                        fusedGateUpMultiRowFast<ShGuCB, (ShGuCB != 8)>(
                             inv.shared_gate.quantised, inv.shared_up.quantised, inv.shared_gate.k_partitions,
                             col_base, Fs, H, rc, src_rows, sc.hc.mixed_q8, sc.hc.mixed_meta,
                             decoder, nullptr, nullptr, shared.u.proj.fold,
@@ -1877,7 +1877,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         }
                         if constexpr (fast_cb::kHasFastPath<RoutedGuCB>)
                         {
-                            fusedGateUpMultiRowFast<RoutedGuCB>(
+                            fusedGateUpMultiRowFast<RoutedGuCB, !(ShGuCB == 8 && RoutedGuCB == 24)>(
                                 ed.gate, ed.up, inv.routed_gate_k_partitions, col_base, Fr, H,
                                 rc, src_rows, sc.hc.mixed_q8, sc.hc.mixed_meta,
                                 decoder, iq3_lds, iq2_lds, shared.u.proj.fold,
