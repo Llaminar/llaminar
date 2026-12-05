@@ -439,8 +439,12 @@ namespace llaminar2
             !config.tp_devices.empty() || config.cpu_layers != 0 || config.moe_routed_expert_plan ||
             config.batch_size != 1 || authored.max_request_batch != 1)
             throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one explicit CPU NUMA continuation without TP, PP or ExpertOverlay");
-        if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off || config.prefix_cache.enabled)
-            throw std::invalid_argument("DeepSeek-V4 DSpark CPU cold admission currently requires --moe-residency-maintenance off and --no-prefix-cache");
+        if (config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires --moe-residency-maintenance off");
+        if (config.prefix_cache.enabled &&
+            (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Ram &&
+             config.prefix_cache.storage_mode != PrefixCacheStorageMode::Tiered))
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU prefix cache requires RAM or a tiered RAM/SSD archive");
         if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
             (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
              authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||

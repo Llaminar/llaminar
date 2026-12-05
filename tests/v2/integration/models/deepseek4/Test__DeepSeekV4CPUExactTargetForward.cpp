@@ -742,6 +742,150 @@ void checkPublicCPUGeneration(const std::filesystem::path &path)
     EXPECT_EQ(pma->claimedBytes(device, PhysicalMemoryOwner::AdditionalModelWeights, fresh), 0u);
 }
 
+/** @brief Construct the public paired CPU rank with its authored RAM or SSD prefix owner. */
+OrchestrationConfig pairedPrefixConfig(const std::filesystem::path &path,
+    const std::filesystem::path &archive = {}, bool enabled = true)
+{
+    std::vector<std::string> arguments{"dspark-cpu-prefix", "-m", (path / "target.gguf").string(),
+        "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+        "--device", "cpu:0", "--moe-residency-maintenance", "off", "--top-k", "4", "--mtp",
+        "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"};
+    if (!enabled) arguments.push_back("--no-prefix-cache");
+    else
+    {
+        arguments.insert(arguments.end(), {"--prefix-cache-ram-budget-mb", "16", "--prefix-cache-block-size", "8",
+            "--prefix-cache-terminal-state", "always", "--prefix-cache-moe-policy", "placement-fingerprint"});
+        if (archive.empty()) arguments.insert(arguments.end(), {"--prefix-cache-storage", "ram"});
+        else arguments.insert(arguments.end(), {"--prefix-cache-storage", "tiered", "--prefix-cache-vram-budget-mb", "0",
+            "--prefix-cache-disk-budget-mb", "64", "--prefix-cache-disk-dir", archive.string()});
+    }
+    std::vector<char *> argv;
+    for (auto &arg : arguments) argv.push_back(arg.data());
+    auto cfg = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    publishOrchestrationStartupPolicy(cfg);
+    return cfg;
+}
+
+/** @brief Compare complete, singleton-suffix and partial warm restores to cold paired requests. */
+void checkPublicCPUPrefix(const std::filesystem::path &path)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    initCPUBackend(-1);
+    const SamplingParams sampling{.temperature = 0.f, .seed = 42};
+    constexpr int outputs = 7, boundary = 16;
+    std::ifstream file(path / "context.json");
+    const auto prompt = nlohmann::json::parse(file).at("prompt").get<std::vector<std::int32_t>>();
+    ASSERT_GT(prompt.size(), boundary + 1);
+    const std::vector<std::vector<std::int32_t>> prompts{{prompt.begin(), prompt.begin() + boundary},
+        {prompt.begin(), prompt.begin() + boundary + 1}, prompt};
+    std::vector<std::vector<std::int32_t>> expected;
+    {
+        OrchestrationRunner cold(pairedPrefixConfig(path, {}, false), createExecutionPlanBuilder());
+        ASSERT_TRUE(cold.initialize()) << cold.lastError();
+        cold.setStopTokens({});
+        for (const auto &tokens : prompts)
+        {
+            cold.clearCache();
+            const auto response = cold.generate(tokens, outputs, sampling);
+            ASSERT_TRUE(response.success()) << response.error;
+            ASSERT_EQ(response.tokens.size(), outputs);
+            expected.push_back(response.tokens);
+        }
+        cold.shutdown();
+    }
+    OrchestrationRunner warm(pairedPrefixConfig(path), createExecutionPlanBuilder());
+    ASSERT_TRUE(warm.initialize()) << warm.lastError();
+    warm.setStopTokens({});
+    const auto seed = warm.generate(prompts.front(), outputs, sampling);
+    ASSERT_TRUE(seed.success()) << seed.error;
+    EXPECT_EQ(seed.tokens, expected.front());
+    EXPECT_EQ(warm.requestRuntimeSummary().prefix_request.matched_tokens, 0);
+    // Overwrite the live banks on both sides before bringing the archive back.
+    auto other = prompt;
+    std::rotate(other.begin(), other.begin() + 1, other.end());
+    ASSERT_NE(other.front(), prompts.front().front());
+    warm.clearCache();
+    const auto replacement = warm.generate(other, outputs, sampling);
+    ASSERT_TRUE(replacement.success()) << replacement.error;
+    EXPECT_EQ(warm.requestRuntimeSummary().prefix_request.matched_tokens, 0);
+    for (std::size_t test = 0; test < prompts.size(); ++test)
+    {
+        SCOPED_TRACE(test);
+        warm.clearCache();
+        const auto response = warm.generate(prompts[test], outputs, sampling);
+        ASSERT_TRUE(response.success()) << response.error;
+        EXPECT_EQ(response.tokens, expected[test]);
+        const auto outcome = warm.requestRuntimeSummary().prefix_request;
+        EXPECT_TRUE(outcome.enabled && !outcome.bypassed) << outcome.bypass_reason;
+        // The singleton suffix publishes its own reusable partial-block
+        // endpoint. The longer prompt must prefer that new 17-row frontier.
+        const std::array expectedMatches{boundary, boundary, boundary + 1};
+        EXPECT_EQ(outcome.matched_tokens, expectedMatches[test]);
+        EXPECT_EQ(outcome.storage_tier, "ram");
+        EXPECT_EQ(outcome.partial_hit, test != 0);
+        EXPECT_EQ(outcome.terminal_logits_restored, test == 0);
+        EXPECT_TRUE(outcome.hit || outcome.partial_hit);
+    }
+}
+
+/** @brief Select the one SSD operation owned by this fresh native test process. */
+enum class CPUPairedSSDPhase { Persist, Reopen };
+
+/** @brief Check archive hydration traffic in addition to response and prefix identity. */
+void checkPublicCPUSSD(const std::filesystem::path &path, const std::filesystem::path &archive, CPUPairedSSDPhase phase)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    ASSERT_TRUE(std::filesystem::is_directory(archive));
+    initCPUBackend(-1);
+    std::ifstream file(path / "context.json");
+    auto prompt = nlohmann::json::parse(file).at("prompt").get<std::vector<std::int32_t>>();
+    constexpr int boundary = 16, outputs = 7;
+    ASSERT_GT(prompt.size(), boundary);
+    prompt.resize(boundary);
+    const SamplingParams sampling{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
+    OrchestrationRunner runner(pairedPrefixConfig(path, archive), createExecutionPlanBuilder());
+    ASSERT_TRUE(runner.initialize()) << runner.lastError();
+    runner.setStopTokens({});
+    const auto generated = runner.generate(prompt, outputs, sampling);
+    ASSERT_TRUE(generated.success()) << generated.error;
+    ASSERT_EQ(generated.tokens.size(), outputs);
+    const auto outcome = runner.requestRuntimeSummary().prefix_request;
+    ASSERT_TRUE(outcome.enabled && !outcome.bypassed) << outcome.bypass_reason;
+    const auto sources = runner.prefixCacheTelemetrySources();
+    ASSERT_EQ(sources.size(), 1u);
+    ASSERT_TRUE(sources.front().publisher);
+    const auto disk = sources.front().publisher->sources().disk;
+    ASSERT_TRUE(disk);
+    constexpr auto reads = static_cast<std::size_t>(PrefixTierEvent::Read);
+    constexpr auto writes = static_cast<std::size_t>(PrefixTierEvent::Write);
+    if (phase == CPUPairedSSDPhase::Persist)
+    {
+        EXPECT_EQ(outcome.matched_tokens, 0);
+        runner.shutdown();
+        EXPECT_GT(disk->snapshot().activity.bytes[writes], 0u);
+        std::ofstream reference(archive / "ssd-control.json");
+        reference << nlohmann::json{{"prompt", prompt}, {"response", generated.tokens}}.dump() << '\n';
+        reference.close();
+        ASSERT_TRUE(reference);
+    }
+    else
+    {
+        EXPECT_TRUE(outcome.hit && outcome.terminal_logits_restored);
+        EXPECT_EQ(outcome.matched_tokens, boundary);
+        EXPECT_EQ(outcome.storage_tier, "disk-hydrated");
+        runner.shutdown();
+        const auto activity = disk->snapshot().activity;
+        EXPECT_GT(activity.bytes[reads], 0u);
+        EXPECT_EQ(activity.bytes[writes], 0u);
+        ::testing::Test::RecordProperty("disk_read_payload_bytes", std::to_string(activity.bytes[reads]));
+        std::ifstream reference(archive / "ssd-control.json");
+        ASSERT_TRUE(reference);
+        const auto expected = nlohmann::json::parse(reference);
+        EXPECT_EQ(expected.at("prompt").get<std::vector<std::int32_t>>(), prompt);
+        EXPECT_EQ(expected.at("response").get<std::vector<std::int32_t>>(), generated.tokens);
+    }
+}
+
 /** @brief Exercise public apply parsing, distributed metadata, and the original rank admission before graph allocation. */
 void checkPublicColdAdmission(const std::filesystem::path &path)
 {
@@ -796,6 +940,29 @@ TEST(DeepSeekV4CPUPairedRankAdmission, PublicApplySealsOriginalPairOnlyWhenActiv
     const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(path && *path) << "This paired rank admission requires its authenticated fixture directory";
     checkPublicColdAdmission(path);
+}
+
+TEST(DeepSeekV4CPUPairedPrefixLifecycle, WarmTerminalAndExactSuffixMatchColdGeneration)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    ASSERT_TRUE(path && *path);
+    checkPublicCPUPrefix(path);
+}
+
+TEST(DeepSeekV4DSparkCPUPairedSSDLifecycle, Persist)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    const char *archive = std::getenv("LLAMINAR_DSPARK_PREFIX_ARCHIVE_REOPEN_TEST_DIRECTORY");
+    ASSERT_TRUE(path && *path && archive && *archive);
+    checkPublicCPUSSD(path, archive, CPUPairedSSDPhase::Persist);
+}
+
+TEST(DeepSeekV4DSparkCPUPairedSSDLifecycle, Reopen)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    const char *archive = std::getenv("LLAMINAR_DSPARK_PREFIX_ARCHIVE_REOPEN_TEST_DIRECTORY");
+    ASSERT_TRUE(path && *path && archive && *archive);
+    checkPublicCPUSSD(path, archive, CPUPairedSSDPhase::Reopen);
 }
 
 TEST(DeepSeekV4CPUPublicGeneration, OriginalPairPublishesAndRetiresPublicRequests)

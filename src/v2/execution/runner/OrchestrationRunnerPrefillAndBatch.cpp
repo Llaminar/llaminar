@@ -1153,7 +1153,10 @@ namespace llaminar2
                 const auto forward_prefix_interval = [&](int end) -> bool
                 {
                     const int suffix_len = end - suffix_start;
-                    if (suffix_start > 0 && suffix_len == 1)
+                    // Paired CPU prefill owns the HC capture and committed
+                    // draft append even for one exact row; ordinary decode
+                    // would advance only the restored target's banks.
+                    if (suffix_start > 0 && suffix_len == 1 && !plan_.dspark_block)
                     {
                         /*
                          * A one-row suffix after a restored prefix is a serial
