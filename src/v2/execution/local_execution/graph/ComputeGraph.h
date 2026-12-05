@@ -532,6 +532,9 @@ namespace llaminar2
         ComputeGraph &replaceProducerAndBypassSuccessor(const std::string &producer,
             const std::string &successor,std::unique_ptr<IComputeStage> replacement);
 
+        /** @brief Replace one unsealed stage while preserving its exact dependency edges and identity. */
+        ComputeGraph &replaceColdLocalStage(const std::string &name, std::unique_ptr<IComputeStage> replacement);
+
         /**
          * @brief Replace a declared cold local region while retaining its sole external output node.
          * @param region Exact original node names, including the retained terminal.
@@ -1006,7 +1009,7 @@ namespace llaminar2
         ComputeGraph &contractLocalRegion(const std::vector<std::string> &region,
             const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
             std::span<const LocalRegionExport> exports, LocalRegionCapturePolicy policy,
-            const HostedLocalRegionTicket *hosted);
+            const HostedLocalRegionTicket *hosted, bool single_stage = false);
         /** @brief Advance the capture identity after one declarative mutation. */
         void noteTopologyMutation();
 

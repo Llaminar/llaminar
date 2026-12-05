@@ -24,6 +24,7 @@ namespace llaminar2::deepseek4
     struct AttentionProjectionFrontier
     {
         GraphNodeRef grouped, projection, sum, attentionWrite;
+        GraphNodeRef raw; ///< Optional original counted raw store ordered after attention.
     };
 
     /**

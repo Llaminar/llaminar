@@ -19,7 +19,7 @@
 namespace llaminar2::deepseek4::cuda
 {
     /** @brief Phase owns arithmetic and control geometry, not an inference from storage shape. */
-    enum class NativeAttentionPhase : std::uint8_t { CountedPrefill, FixedDecodePosition };
+    enum class NativeAttentionPhase : std::uint8_t { CountedPrefill, CountedPrefillProjectionOwnsRaw, FixedDecodePosition };
 
     /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
     struct NativeAttentionBinding

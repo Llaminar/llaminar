@@ -169,6 +169,7 @@ namespace
         RetainedOutputPartial(DeviceId device, AttentionIngressRows rows, const OriginalAttentionProjectionCut &cut)
             : IComputeStage(device), rows_(std::move(rows)),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
+              raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
               output_(cut.sum->params().tensor), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
         {
             const auto &b = cut.output->getParams();
@@ -185,8 +186,9 @@ namespace
                     "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
             else requirePost(!sum.live_rows, "DeepSeek-V4 decode output sum must consume its fixed one-row operand");
             GraphArenaDependencyTracker external;
-            for (const auto *s : std::array<const IComputeStage *, 2>{cut.grouped, cut.output})
+            for (const auto *s : std::array<const IComputeStage *, 3>{cut.raw, cut.grouped, cut.output})
             {
+                if (!s) continue;
                 const auto original = s->bufferContract();
                 for (const auto &view : external.observeStage(original)) contract_.inputs.push_back(view);
                 appendResidentPostWrites(contract_, original);
@@ -299,9 +301,28 @@ namespace
                 }
                 const auto reserve = sealCoResidentProcessors();
                 if (const auto *p = prefill())
-                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve));
+                {
+                    std::optional<RawStoreArgs> raw;
+                    if (raw_)
+                    {
+                        const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&raw_->positions.value);
+                        const auto bytes = static_cast<std::size_t>(raw_->window) * raw_->format.entryBytes();
+                        requirePost(pos && pos->owner == device() && pos->data == p->positions && pos->capacity == m &&
+                            raw_->window > 0 && raw_->format.valid() && raw_->ring.tensor->native_type() == TensorType::INT32 &&
+                            raw_->ring.byteOffset <= raw_->ring.tensor->size_bytes() &&
+                            bytes <= raw_->ring.tensor->size_bytes() - raw_->ring.byteOffset,
+                            "DeepSeek-V4 output partial raw publication needs its original position and ring views");
+                        raw = RawStoreArgs{e, raw_->format, raw_->window, pos->data,
+                            fp32(raw_->kv.tensor, raw_->kv.byteOffset, m * raw_->format.headDim),
+                            static_cast<std::uint8_t *>(retain(*raw_->ring.tensor, raw_->ring.tensor->size_bytes())) + raw_->ring.byteOffset};
+                    }
+                    program_.emplace(backend::PrefillAttentionPartialProgram::prepare(device(), p->rows, binding, generation_, reserve, raw));
+                }
                 else
+                {
+                    requirePost(!raw_, "DeepSeek-V4 decode partial cannot replace its native attention raw publisher");
                     program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
+                }
             }
             verify(stream);
             return true;
@@ -317,6 +338,7 @@ namespace
             std::visit([&](const auto &p) { p.record(execution.nativeStream(), generation_); }, *program_);
             execution.publish(grouped_.output.tensor);
             execution.publish(output_);
+            if (raw_) execution.publish(raw_->ring.tensor);
             return true;
         }
         /** @return Original prepared, arena and exact live-count identity without reading the prefix. */
@@ -370,6 +392,7 @@ namespace
         }
         const AttentionIngressRows rows_;
         const Primitive::GroupedProjection grouped_;
+        const std::optional<Primitive::RawStore> raw_;
         TensorBase *const output_;
         PreparedPostProjection prepared_;
         StageBufferContract contract_;
@@ -412,7 +435,7 @@ namespace
               mix_(originalPlainPostProjection(cut.mix->getParams(), extent())),
               router_(cut.router->declaration()), shard_(cut.shard),
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
-              decodeRoutedFormat_(prefill() || shard_ ? std::nullopt : std::optional{originalPostRoutedFormat(expert_)}),
+              decodeRoutedFormat_(prefill() ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
                                   : std::nullopt)
@@ -446,11 +469,15 @@ namespace
                         sum.tp_ctx->backend() == CollectiveBackendType::NCCL && sum.tensor == block.tensor &&
                         !block.byteOffset && sum.tensor_buffer_id == block.buffer && sum.precision == "fp32" &&
                         sum.count == static_cast<std::size_t>(e.rows) * read_.hidden && !sum.request_rows &&
-                        sum.live_rows && p.live_rows && sum.live_rows->rows().captureIdentity() == p.live_rows->captureIdentity() &&
-                        sum.live_rows->elementsPerRow() == static_cast<std::size_t>(read_.hidden);
+                        (prefill() ? (sum.live_rows && p.live_rows &&
+                            sum.live_rows->rows().captureIdentity() == p.live_rows->captureIdentity() &&
+                            sum.live_rows->elementsPerRow() == static_cast<std::size_t>(read_.hidden)) : !sum.live_rows);
                 };
-                requirePost(prefill() && !hosted_ && p.phase == MoEOverlayServicePhaseHint::Prefill &&
-                    p.live_rows && p.live_rows->captureIdentity() == prefill()->rows.captureIdentity() &&
+                const bool originalRows = prefill()
+                    ? p.phase == MoEOverlayServicePhaseHint::Prefill && p.live_rows &&
+                        p.live_rows->captureIdentity() == prefill()->rows.captureIdentity()
+                    : p.phase == MoEOverlayServicePhaseHint::Decode && !p.live_rows && e.rows == 1;
+                requirePost(originalRows && !hosted_ &&
                     p.hidden.tensor == router_.input && p.routing_indices.tensor == router_.output_indices &&
                     p.routing_weights.tensor == router_.output_weights && p.runtime == router_.moe_runtime_table &&
                     p.rows == e.rows && p.top_k == router_.top_k && p.ungated_shared_fold &&
@@ -983,24 +1010,25 @@ namespace
                         {f32({*shared_->up_scratch, shared_->up_scratch_buffer_id}, f, true), f}, {sharedOutput(), width}});
                 }
             }
-            const auto f = static_cast<std::size_t>(expert_.expert_intermediate) * router_.top_k;
+            const auto f = static_cast<std::size_t>(routedIntermediate()) * router_.top_k;
             const auto format = decodeRoutedFormat_.value();
             const bool packedRoutes = format == DeviceMoEWeightFormat::NativeQuantised;
             const bool packsHidden = packedRoutes || (shared && std::holds_alternative<backend::PackedDecodeSharedExpertBinding>(*shared));
-            const auto activation = expert_.swiglu_activation;
+            const auto activation = shard_ ? shard_->declaration().swiglu_activation : expert_.swiglu_activation;
             backend::DecodeRoutedExpertWorkspace routedScratch = packedRoutes
                 ? backend::DecodeRoutedExpertWorkspace{backend::PackedDecodeExpertWorkspace{
                     scratch<std::int8_t>(MoEWorkspaceBuffers::DECODE_SWIGLU_INT8, f),
-                    scratch<float>(MoEWorkspaceBuffers::DECODE_SWIGLU_SCALES, f / 32u), expert_.expert_intermediate, activation}}
+                    scratch<float>(MoEWorkspaceBuffers::DECODE_SWIGLU_SCALES, f / 32u), routedIntermediate(), activation}}
                 : backend::DecodeRoutedExpertWorkspace{backend::FloatingDecodeRoutedExpertWorkspace{
                     scratch<float>(MoEWorkspaceBuffers::PREFILL_GATE, f), scratch<float>(MoEWorkspaceBuffers::PREFILL_UP, f),
-                    expert_.expert_intermediate, format, activation}};
+                    routedIntermediate(), format, activation}};
             program_ = backend::PackedDecodePostAttentionProgram::prepare(device(), {
                 .attention = source(outputPack),
                 .ffnMix = {mix, mixOutput, mix_.n}, .ffnRead = read,
                 .mixCodes = usesPack(mix) ? code(mixCells) : std::span<std::int8_t>{},
                 .mixScales = usesPack(mix) ? scale(mixCells) : std::span<float>{}, .router = route,
-                .runtime = runtime, .localOwnership = expert_.routed_row_execution_policy,
+                .runtime = runtime, .localOwnership = shard_ ? RoutedExpertRowExecutionPolicy::IntermediateShardLocal
+                                                             : expert_.routed_row_execution_policy,
                 .demand = localDemand() ? backend::DecodeDemandPublication::OriginalDeviceLedger
                                         : backend::DecodeDemandPublication::None,
                 .hiddenCodes = packsHidden ? scratch<std::int8_t>(MoEWorkspaceBuffers::DECODE_HIDDEN_INT8, width) : std::span<std::int8_t>{},
@@ -1022,7 +1050,9 @@ void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows r
     const auto cut = originalAttentionProjectionCut(graph, device, frontier);
     requirePost(cut.sum, "DeepSeek-V4 distributed projection lowering requires its explicit sum");
     auto partial = std::make_unique<RetainedOutputPartial>(device, std::move(rows), cut);
-    (void)lowerLocalMegakernelRegion(graph, {.members = {frontier.grouped, frontier.projection},
+    std::vector members{frontier.grouped, frontier.projection};
+    if (frontier.raw) members.push_back(frontier.raw);
+    (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
         .terminal = frontier.projection, .replacement = std::move(partial)});
 }
 

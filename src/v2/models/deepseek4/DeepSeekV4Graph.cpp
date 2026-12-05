@@ -609,13 +609,16 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if ((prefill_rows || decode_row) && resident_layer)
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
-            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)});
+            {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
+             tp && prefill_rows ? deepseek4::NativeAttentionRegion::RawPublication::WithinCountedOutputProjection
+                                : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
     if (tp && !workspace_declaration)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                                      : deepseek4::AttentionIngressRows{*prefill_rows},
-            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal)});
+            {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal),
+             prefill_rows ? composer.ref(raw_store) : GraphNodeRef{}});
     else if (decode_row && !resident_layer)
         deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
 #endif
@@ -647,15 +650,20 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         if (input.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration) return;
         const auto rows = modelExtensionRows(input.seq_len, layer.device);
         const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
-        if (const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions))
-        {
-            const auto prefix = "layer" + std::to_string(layer.layer) + "_";
-            const GraphComposer composer(graph);
-            deepseek4::lowerPackedPostAttention(graph, *prefill,
-                {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
-                 .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")},
-                deepseek4::PostAttentionBoundary::LocalIntermediateShard);
-        }
+        const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, rows, positions);
+        const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, rows, positions);
+        if (!prefill && !decode)
+            throw std::invalid_argument("DeepSeek-V4 dense TP post-attention requires its original exact row owner");
+        const auto prefix = "layer" + std::to_string(layer.layer) + "_";
+        const GraphComposer composer(graph);
+        if (prefill && layer.layer > config_.pp_layer_offset)
+            deepseek4::lowerPriorFFNIntoPrefillIngress(graph, composer.ref(layer.input_boundary),
+                composer.ref(prefix + "q_norm_rope"));
+        deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
+                                                         : deepseek4::AttentionIngressRows{*decode},
+            {.attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
+             .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")},
+            deepseek4::PostAttentionBoundary::LocalIntermediateShard);
         return;
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();

@@ -177,12 +177,17 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     const auto &h = b.ffnRead;
     const auto &t = b.terminal;
     const int width = h.hidden, experts = b.router.experts, topK = b.router.topK;
-    if (!originalSingleRow(h.extent) || !originalSingleRow(t.extent) || width != attentionHC.hidden ||
-        width <= 0 || width % 32 || h.hc != attentionHC.hc || h.hc != t.hc || width > INT_MAX / h.hc ||
-        t.hidden != width || h.trunk != attentionHC.output || h.trunk != t.trunk ||
+    using Owner = RoutedExpertRowExecutionPolicy;
+    const bool sharded = b.localOwnership == Owner::IntermediateShardLocal;
+    if (!originalSingleRow(h.extent) || width != attentionHC.hidden ||
+        width <= 0 || width % 32 || h.hc != attentionHC.hc || width > INT_MAX / h.hc ||
+        t.hidden != width || h.trunk != attentionHC.output ||
+        (sharded ? (!reduced || !b.shared || b.demand != DecodeDemandPublication::None || t.output || t.block || t.trunk || t.post || t.comb)
+                 : (!originalSingleRow(t.extent) || h.hc != t.hc || h.trunk != t.trunk ||
+                    h.post != t.post || h.comb != t.comb || t.block != b.combined.data() || !t.output)) ||
         (b.demand != DecodeDemandPublication::None && b.demand != DecodeDemandPublication::OriginalDeviceLedger) ||
         b.ffnMix.output != h.mixes || b.ffnMix.columns != (h.hc + 2) * h.hc || !h.output || !h.post || !h.comb ||
-        h.post != t.post || h.comb != t.comb || t.block != b.combined.data() || !t.output || !b.runtime ||
+        !b.runtime ||
         experts <= 0 || experts > 1024 || topK <= 0 || topK > 16 || topK > experts ||
         (!b.router.hashTable && !b.router.selectionBias) || !std::isfinite(b.router.routeScale) || b.router.routeScale <= 0.f ||
         ((b.router.imageBias || b.router.hashTable) && !b.router.tokenIDs) ||
@@ -265,11 +270,10 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     pa::HostedTicketEndpoints ticket{};
     const auto *const hosted = std::get_if<ColocatedCPUPostAttention>(&b.boundary);
     const auto ownership = b.localOwnership;
-    using Owner = RoutedExpertRowExecutionPolicy;
-    if (reduced && (hosted || ownership != Owner::FullyReplicatedLocal))
-        throw std::invalid_argument("DeepSeek-V4 reduced decode HC requires a complete replica without hosted tickets");
-    if (ownership != Owner::FullyReplicatedLocal && ownership != Owner::ParticipantAssigned)
-        throw std::invalid_argument("DeepSeek-V4 decode post-attention needs the original whole-expert ownership policy");
+    if (reduced && (hosted || (!sharded && ownership != Owner::FullyReplicatedLocal)))
+        throw std::invalid_argument("DeepSeek-V4 reduced decode HC requires its original replica or local F cut without hosted tickets");
+    if (ownership != Owner::FullyReplicatedLocal && ownership != Owner::ParticipantAssigned && !sharded)
+        throw std::invalid_argument("DeepSeek-V4 decode post-attention needs the original expert ownership policy");
     if (hosted)
     {
         const auto &o = hosted->outbound;
@@ -282,9 +286,15 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
             throw std::invalid_argument("DeepSeek-V4 decode post-attention cannot borrow a foreign hosted ticket");
         ticket = {o, i};
     }
-    else if ((std::get<DeviceOnlyPostAttention>(b.boundary).ownership == NativePrefillLocalOwnership::CompleteReplica) !=
-        (ownership == Owner::FullyReplicatedLocal))
-        throw std::invalid_argument("DeepSeek-V4 decode post-attention has conflicting whole-expert ownership");
+    else
+    {
+        const auto actual = std::get<DeviceOnlyPostAttention>(b.boundary).ownership;
+        const auto expected = sharded ? NativePrefillLocalOwnership::LocalIntermediateShard
+            : ownership == Owner::FullyReplicatedLocal ? NativePrefillLocalOwnership::CompleteReplica
+                                                      : NativePrefillLocalOwnership::AcquiredRuntimeOwner;
+        if (actual != expected)
+            throw std::invalid_argument("DeepSeek-V4 decode post-attention has conflicting expert ownership");
+    }
     using Peer = rank_experts::ResidentDecodePeer;
     PackedDecodePostArguments args{
         .output = output.arguments, .mix = mix, .read = h, .mixCodes = b.mixCodes.data(), .mixScales = b.mixScales.data(),

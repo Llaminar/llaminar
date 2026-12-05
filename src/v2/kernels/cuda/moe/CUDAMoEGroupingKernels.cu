@@ -2989,9 +2989,10 @@ namespace
 {
     /** @brief Resolve only the retained original execution bank, trap without a diagnostic call frame. */
     __device__ __forceinline__ std::uint32_t residentDecodeBank(const DeviceMoELayerRuntimeView *runtime,
-        int experts, int topK)
+        int experts, int topK, RoutedExpertRowExecutionPolicy role)
     {
-        if (!runtime || runtime->intermediate_shard.enabled() || runtime->participant_id >= runtime->participant_count ||
+        if (!runtime || runtime->intermediate_shard.enabled() != (role == RoutedExpertRowExecutionPolicy::IntermediateShardLocal) ||
+            runtime->participant_id >= runtime->participant_count ||
             !runtime_participant_bit(runtime->participant_id) || experts <= 0 || experts > kDeviceMoEMaxExperts ||
             topK <= 0 || topK > kMaxTopK || topK > experts) __trap();
         const auto bank = runtime_execution_bank(runtime);
@@ -3006,10 +3007,12 @@ __device__ __forceinline__ void publishResidentDecodeRoutePlanLanes(const Reside
     const auto slot = static_cast<int>(threadIdx.x);
     if (slot >= routes.topK) return;
     auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(routes.runtime);
-    const auto index = residentDecodeBank(runtime, routes.experts, routes.topK);
+    const auto index = residentDecodeBank(runtime, routes.experts, routes.topK, routes.ownership);
+    const bool sharded = routes.ownership == RoutedExpertRowExecutionPolicy::IntermediateShardLocal;
     if (!routes.ids || !routes.weights || !runtime_route_assignment_ledger_ok(runtime, routes.topK) ||
         (routes.ownership != RoutedExpertRowExecutionPolicy::FullyReplicatedLocal &&
-         routes.ownership != RoutedExpertRowExecutionPolicy::ParticipantAssigned) ||
+         routes.ownership != RoutedExpertRowExecutionPolicy::ParticipantAssigned && !sharded) ||
+        (sharded && (routes.peer != ResidentDecodePeer::DeviceOnly || routes.publishHistogram)) ||
         (routes.peer != ResidentDecodePeer::DeviceOnly && routes.peer != ResidentDecodePeer::ColocatedCPU)) __trap();
     const auto &bank = runtime_placement_banks(runtime)[index];
     const auto value = routes.ids[slot];
@@ -3017,7 +3020,14 @@ __device__ __forceinline__ void publishResidentDecodeRoutePlanLanes(const Reside
     const int id = static_cast<int>(value);
     if (value != static_cast<float>(id)) __trap();
     const auto participant = static_cast<int>(runtime->participant_id);
-    const int assigned = routes.ownership == RoutedExpertRowExecutionPolicy::FullyReplicatedLocal
+    int assigned;
+    if (sharded)
+    {
+        const auto row = runtime_intermediate_shard_row(runtime, bank, id);
+        if (row.disposition != MoEIntermediateShardRowDisposition::Local) __trap();
+        assigned = row.participant;
+    }
+    else assigned = routes.ownership == RoutedExpertRowExecutionPolicy::FullyReplicatedLocal
         ? participant : runtime_expert_owner(bank, id);
     const bool local = assigned == participant;
     if ((!local && (routes.peer != ResidentDecodePeer::ColocatedCPU || assigned != -1)) ||
@@ -3026,9 +3036,9 @@ __device__ __forceinline__ void publishResidentDecodeRoutePlanLanes(const Reside
     if (local)
     {
         const auto &w = bank.experts[id];
-        if (!bank.local_compute_mask[id] || !(bank.resident_participant_mask[id] & runtime_participant_bit(participant)) ||
-            w.local_slot < 0 || w.weight_format != routes.expectedFormat ||
-            !deviceMoEExpertProjectionReady(w, DeviceMoEProjectionSet::CompleteExpert)) __trap();
+        const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+        if (!bank.local_compute_mask[id] || (!sharded && !(bank.resident_participant_mask[id] & runtime_participant_bit(participant))) ||
+            w.local_slot < 0 || w.weight_format != routes.expectedFormat || !deviceMoEExpertProjectionReady(w, projections)) __trap();
     }
     runtime->topk_expert_ids[slot] = local ? id : -1;
     runtime->topk_weights[slot] = local ? routes.weights[slot] : 0.0f;
@@ -3068,7 +3078,7 @@ namespace
         const ResidentDecodeRoutes &routes, int slot)
     {
         const auto *const runtime = reinterpret_cast<const DeviceMoELayerRuntimeView *>(routes.runtime);
-        const auto index = residentDecodeBank(runtime, routes.experts, routes.topK);
+        const auto index = residentDecodeBank(runtime, routes.experts, routes.topK, routes.ownership);
         if (slot < 0 || slot >= routes.topK) __trap();
         const int id = runtime->topk_expert_ids[slot];
         if (id < 0 || id >= routes.experts) __trap();

@@ -54,7 +54,8 @@ namespace
         }
 
         /** @return True only for authenticated prefill, including a retained capacity-one chunk. */
-        bool counted() const noexcept { return phase == cuda::NativeAttentionPhase::CountedPrefill; }
+        bool counted() const noexcept { return phase != cuda::NativeAttentionPhase::FixedDecodePosition; }
+        bool publishesRaw() const noexcept { return phase != cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw; }
     };
 
     /** @brief The original arena allocation retained by this exact capture. */
@@ -86,7 +87,7 @@ namespace
             // Only tokens/positions/count come from native publisher storage.
             // Tensor operands and their original coherence contracts stay in the arena.
             GraphArenaDependencyTracker external;
-            for (const auto *stage : {indexer, &attention, &raw})
+            for (const auto *stage : {indexer, &attention, rows_.publishesRaw() ? &raw : nullptr})
             {
                 if (!stage) continue;
                 const auto source = stage->bufferContract();
@@ -118,7 +119,7 @@ namespace
         {
             const auto phase = rows_.counted() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition;
             const auto attention = indexer_ ? CUDAArrivalAttention::Selected : CUDAArrivalAttention::WindowOrExhaustive;
-            return nativeAttentionCUDAArrivalSites(phase, attention);
+            return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.publishesRaw() ? 0u : 1u);
         }
         /** @return Compact state, empty rows and all-fit score skips may lawfully preserve zero scratch. */
         bool allowsZeroOutput() const override { return true; }
@@ -203,7 +204,7 @@ namespace
             }
             exec.requirePreparedOutput(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.requirePreparedOutput(attention_.splitDecodePartial->tensor);
-            exec.requirePreparedOutput(raw_.ring.tensor);
+            if (rows_.publishesRaw()) exec.requirePreparedOutput(raw_.ring.tensor);
             program_->record(exec.nativeStream(), generation_);
             if (indexer_)
             {
@@ -212,7 +213,7 @@ namespace
             }
             exec.publish(attention_.output.tensor);
             if (attention_.splitDecodePartial) exec.publish(attention_.splitDecodePartial->tensor);
-            exec.publish(raw_.ring.tensor);
+            if (rows_.publishesRaw()) exec.publish(raw_.ring.tensor);
             return true;
         }
 
@@ -300,7 +301,12 @@ namespace
 /** @copydoc llaminar2::deepseek4::lowerNativeAttention */
 void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &original, const NativeAttentionRegion &region)
 {
-    const auto rows = AttentionAuthority::from(original);
+    auto rows = AttentionAuthority::from(original);
+    if (region.rawPublication == NativeAttentionRegion::RawPublication::WithinCountedOutputProjection)
+    {
+        checkAttention(rows.counted(), "DeepSeek-V4 decode keeps its original raw publication");
+        rows.phase = cuda::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
+    }
     const GraphComposer composer(graph);
     const auto primitive = [&]<class T>(const GraphNodeRef &role) -> const Primitive & {
         composer.requireMember(role, "DeepSeek-V4 retained prefill attention");
@@ -325,9 +331,14 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
         "DeepSeek-V4 prefill attention must preserve shortlist, attention, then raw-ring ordering");
     std::vector<GraphNodeRef> members;
     if (region.indexer) members.push_back(*region.indexer);
-    members.push_back(region.sparse); members.push_back(region.raw);
-    (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members), .terminal = region.raw,
-        .replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer)});
+    members.push_back(region.sparse);
+    if (rows.publishesRaw()) members.push_back(region.raw);
+    auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer);
+    if (members.size() == 1u)
+        graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));
+    else
+        (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
+            .terminal = rows.publishesRaw() ? region.raw : region.sparse, .replacement = std::move(replacement)});
 }
 }
 #endif

@@ -31,6 +31,7 @@ namespace llaminar2::deepseek4::cuda
         DecodeIngressBinding operators; ///< Same physical roles; extent is the original prefill prefix, not M1.
         std::optional<PrefillCompactStateBinding> compressedAttention;
         std::optional<PrefillCompactStateBinding> compressedIndexer;
+        std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
     };
 
     /** @brief Cold-prepared complete pre-attention CUDA prefill program. */

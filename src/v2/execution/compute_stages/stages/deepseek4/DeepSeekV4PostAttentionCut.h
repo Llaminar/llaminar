@@ -25,7 +25,7 @@ namespace llaminar2::deepseek4
     struct OriginalAttentionProjectionCut
     {
         const TPAllreduceStage *sum = nullptr; ///< Outside both compute contractions.
-        const DeepSeekV4PrimitiveStage *grouped = nullptr, *attentionWrite = nullptr;
+        const DeepSeekV4PrimitiveStage *grouped = nullptr, *attentionWrite = nullptr, *raw = nullptr;
         const GEMMStage *output = nullptr;
     };
 
@@ -97,6 +97,14 @@ namespace llaminar2::deepseek4
             !graph.hasDependency(frontiers.attentionWrite.name(), producer.name()) ||
             (out.sum && graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projection.name())))
             throw std::invalid_argument("DeepSeek-V4 native post requires the declared original projection/HC chain");
+        if (frontiers.raw)
+        {
+            composer.requireMember(frontiers.raw, "DeepSeek-V4 counted raw store");
+            out.raw = expected.template operator()<Prim>(frontiers.raw);
+            if (!out.sum || !std::holds_alternative<Prim::RawStore>(out.raw->getParams().operation) ||
+                !graph.hasDependency(frontiers.projection.name(), frontiers.raw.name()))
+                throw std::invalid_argument("DeepSeek-V4 raw ring publication must precede its original local output sum");
+        }
         const auto &h = std::get<Prim::HCWrite>(out.attentionWrite->getParams().operation);
         const auto &b = out.output->getParams();
         if (out.sum && (h.block.tensor != b.C || h.block.byteOffset || h.hidden != b.n || h.block.buffer != b.c_buffer_id))

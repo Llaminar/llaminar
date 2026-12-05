@@ -87,6 +87,11 @@ namespace llaminar2
         return *this;
     }
 
+    ComputeGraph &ComputeGraph::replaceColdLocalStage(const std::string &name, std::unique_ptr<IComputeStage> replacement)
+    {
+        return contractLocalRegion({name}, name, std::move(replacement), {}, LocalRegionCapturePolicy::Unannotated, nullptr, true);
+    }
+
     ComputeGraph &ComputeGraph::replaceClosedLocalRegion(const std::vector<std::string> &region,
         const std::string &terminal,std::unique_ptr<IComputeStage> replacement)
     {
@@ -119,7 +124,7 @@ namespace llaminar2
     ComputeGraph &ComputeGraph::contractLocalRegion(const std::vector<std::string> &region,
         const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
         std::span<const LocalRegionExport> exports, LocalRegionCapturePolicy capture_policy,
-        const HostedLocalRegionTicket *hosted)
+        const HostedLocalRegionTicket *hosted, bool single_stage)
     {
         const auto require=[](bool condition,const char *message) {
             if(!condition)throw std::invalid_argument(message);
@@ -133,7 +138,7 @@ namespace llaminar2
                 requiresSingleNativeExecutable(nativeCaptureEnvelope())),
             "Ticket-local or wave-annotated fusion requires its matching graph capture envelope");
         auto *sink=getNode(terminal);
-        require(region.size()>1 && members.size()==region.size() && members.contains(terminal) &&
+        require((single_stage ? region.size() == 1 : region.size() > 1) && members.size()==region.size() && members.contains(terminal) &&
             sink && sink->stage && replacement && replacement->device()==sink->device &&
             !replacement->isCollectiveStage(),
             "Local region fusion requires distinct original nodes, one retained sink and a local replacement");

@@ -17,6 +17,7 @@
 #include "execution/moe/MoEGroupedPlanDemand.h"
 #include "execution/moe/DeviceMoEOverlayServiceTelemetry.h"
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/common/NativeTileCompletion.h"
 #include "memory/BufferId.h"
 #include "TPAllreduceStage.h"
@@ -95,6 +96,7 @@ namespace llaminar2
         [[nodiscard]] virtual const MoEIntermediateShardPipelineParams &declaration() const noexcept = 0;
         [[nodiscard]] virtual int localIntermediate() const noexcept = 0;
         [[nodiscard]] virtual int layerIndex() const noexcept = 0;
+        [[nodiscard]] virtual DeviceMoEWeightFormat weightFormat() const noexcept = 0;
         [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResident(
             DeviceWorkspaceManager &workspace, void *stream) = 0;
         virtual void validatePreparedStorage() const = 0;

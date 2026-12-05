@@ -75,4 +75,7 @@ namespace llaminar2::deepseek4
      * @throws std::invalid_argument If the graph contains a wrong stage, operand or external edge.
      */
     void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region);
+
+    /** @brief Fold an adjacent completed FFN's original HC publication into the next counted ingress. */
+    void lowerPriorFFNIntoPrefillIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);
 } // namespace llaminar2::deepseek4

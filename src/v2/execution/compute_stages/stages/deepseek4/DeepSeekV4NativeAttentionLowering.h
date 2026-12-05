@@ -17,6 +17,8 @@ namespace llaminar2::deepseek4
     {
         std::optional<GraphNodeRef> indexer;
         GraphNodeRef sparse, raw;
+        enum class RawPublication { WithinAttention, WithinCountedOutputProjection };
+        RawPublication rawPublication = RawPublication::WithinAttention;
     };
 
     /** @brief Replace the original local attention region after authenticating the phase's device authority and exact edges. */

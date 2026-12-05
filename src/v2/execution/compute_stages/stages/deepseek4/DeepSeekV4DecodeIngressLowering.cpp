@@ -89,6 +89,7 @@ namespace
         Head bottleneck, queryFinish, rawFinish;
         std::optional<Compressor> compressor;
         std::optional<Indexer> indexer;
+        std::optional<Primitive::HCWrite> priorFFN;
     };
 
     /** @brief Bind immutable prepared weight and mutable output only during cold capture preparation. */
@@ -137,6 +138,22 @@ namespace
             add(h.output, h.hidden, "normalized", true);
             add(*h.post, h.hc, "post", true);
             add(*h.comb, h.hc * h.hc, "comb", true);
+            if (const auto &prior = decl_.priorFFN)
+            {
+                const auto same = [](Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y) {
+                    return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset;
+                };
+                require(prefill() && prior->hc == h.hc && prior->hidden == h.hidden && same(prior->trunk, h.trunk) &&
+                    same(prior->output, h.trunk) && same(prior->post, *h.post) && same(prior->comb, *h.comb),
+                    "DeepSeek-V4 ingress cannot take foreign preceding HC publication");
+                // The preceding FFN writes the trunk in place, reading its
+                // coefficients before this ingress overwrites them.
+                for (auto &view : views_)
+                    if (view.binding.buffer == h.trunk.buffer || view.binding.buffer == h.post->buffer ||
+                        view.binding.buffer == h.comb->buffer)
+                        view.output = view.readsOldCarry = true;
+                add(prior->block, h.hidden, "prior_reduced_ffn", false);
+            }
             addWeight(h.scale); addWeight(h.base); addWeight(*h.gain);
             bindHead(decl_.queryA, h.output, h.hidden, decl_.bottleneck, "query_bottleneck");
             bindHead(decl_.queryB, decl_.bottleneck.data, decl_.queryA.n, decl_.queryFinish, "query");
@@ -167,6 +184,15 @@ namespace
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
         /** @return Only a sealed native program may record. */
         bool isGraphCapturable() const override { return static_cast<bool>(program_); }
+        /** @brief Copy the original cold declaration before attaching a preceding reduction. */
+        std::unique_ptr<RetainedAttentionIngress> withPriorFFN(Primitive::HCWrite write) const
+        {
+            require(!program_ && !workspace_ && !decl_.priorFFN && prefill(),
+                "DeepSeek-V4 may only attach preceding FFN during counted cold construction");
+            auto decl = decl_;
+            decl.priorFFN = std::move(write);
+            return std::make_unique<RetainedAttentionIngress>(device(), rows_, std::move(decl));
+        }
         /** @return A materialized prefix owns one selector and one native compute launch. */
         std::size_t cudaLiveArrivalSites() const noexcept override
         { return ingressCUDAArrivalSites(prefill() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition); }
@@ -286,6 +312,9 @@ namespace
                     binding.compressedAttention = compactBinding(*decl_.compressor->state);
                 if (decl_.indexer && decl_.indexer->compressor.state)
                     binding.compressedIndexer = compactBinding(*decl_.indexer->compressor.state);
+                if (const auto &h = decl_.priorFFN)
+                    binding.priorFFN = HCWriteArgs{row, h->hc, h->hidden, ptr(h->block), ptr(h->post),
+                        ptr(h->comb), ptr(h->trunk), ptr(h->output)};
                 program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
             }
             else
@@ -634,6 +663,22 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
     (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
         .members = std::move(members), .terminal = region.queryFinish,
         .replacement = std::make_unique<RetainedAttentionIngress>(device, std::move(rows), std::move(decl))});
+}
+void lowerPriorFFNIntoPrefillIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress)
+{
+    const GraphComposer composer(graph);
+    composer.requireMember(prior, "DeepSeek-V4 preceding FFN write");
+    composer.requireMember(ingress, "DeepSeek-V4 counted ingress");
+    const auto *const a = graph.getNode(prior.name());
+    const auto *const b = graph.getNode(ingress.name());
+    const auto *const write = dynamic_cast<const Primitive *>(a->stage.get());
+    const auto *const run = dynamic_cast<const RetainedAttentionIngress *>(b->stage.get());
+    const auto *const h = write ? std::get_if<Primitive::HCWrite>(&write->getParams().operation) : nullptr;
+    if (!h || !run || a->device != b->device || !graph.hasDependency(ingress.name(), prior.name()) ||
+        graph.dependencyEdges(prior.name()).size() != 1)
+        throw std::invalid_argument("DeepSeek-V4 counted ingress needs one preceding reduced FFN publication");
+    (void)lowerLocalMegakernelRegion(graph, {.members = {prior, ingress}, .terminal = ingress,
+        .replacement = run->withPriorFFN(*h)});
 }
 } // namespace llaminar2::deepseek4
 #endif

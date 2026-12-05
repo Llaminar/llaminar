@@ -37,6 +37,7 @@ namespace
         HeadNormRopeArgs queryFinish, indexFinish;
         wave::ResidentDenseK32Bank bank;
         PrefillCompactStateBinding compressedAttention, compressedIndexer;
+        HCWriteArgs priorFFN;
     };
 
     /** @brief Every CTA reuses its native scratch only after all previous byte readers have joined. */
@@ -104,6 +105,14 @@ namespace
         if (!rows || gridDim.x != prefillIngressGrid(a, rows, resident)) cuda_detail::invalidDeviceState();
         __shared__ PrefillIngressScratch scratch;
         const auto grid = cooperative_groups::this_grid();
+        if (a.priorFFN.output)
+        {
+            // Every HC output column is independent, including in-place trunk.
+            const auto width = static_cast<unsigned>(a.priorFFN.hidden);
+            for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * width; i += gridDim.x * blockDim.x)
+                cuda_detail::publishHCColumn(a.priorFFN, i / width, static_cast<int>(i % width), a.priorFFN.block[i]);
+            grid.sync();
+        }
         wave::publishResidentProjectionWave(a.mix, a.bank, rows, scratch.projection, grid);
         for (auto row = blockIdx.x; row < rows; row += gridDim.x)
         {
@@ -238,6 +247,14 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
         b.scales.size() < packElements / 32u)))
         throw std::invalid_argument("DeepSeek-V4 prefill ingress has no admitted K32 arena bank for the active projection waves");
     a.bank = {b.codes.data(), b.scales.data()};
+    if (inv.priorFFN)
+    {
+        const auto &h = *inv.priorFFN;
+        if (!same(h.extent) || h.hc != b.read.hc || h.hidden != b.read.hidden || !h.block || !h.post || !h.comb ||
+            !h.trunk || h.trunk != h.output || h.output != b.read.trunk)
+            throw std::invalid_argument("DeepSeek-V4 ingress cannot consume a foreign reduced FFN publication");
+        a.priorFFN = h;
+    }
     return PrefillIngressProgram(std::make_shared<const Impl>(Impl{a, Native::prepare(device,
         reinterpret_cast<const void *>(prefillAttentionIngressKernel), cuda_detail::kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve)}));

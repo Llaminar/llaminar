@@ -176,12 +176,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         DeviceRowRange rows;
         PrefillProjectionTiles projection;
+        RawStoreArgs raw;
     };
 
     /** @return Resident work from the live rows, with zero compute CTAs for an empty publication. */
     __device__ inline unsigned nativePrefillProjectionBlocks(const NativePrefillProjectionArguments &a, unsigned resident)
     {
-        const auto useful = prefillProjectionWork(a.projection, static_cast<unsigned>(a.rows.activeRows()));
+        const auto rows = static_cast<unsigned>(a.rows.activeRows());
+        const auto raw = a.raw.ring ? min(rows, static_cast<unsigned>(a.raw.window)) : 0u;
+        const auto useful = max(raw, prefillProjectionWork(a.projection, rows));
         return useful < resident ? useful : resident;
     }
 
@@ -203,7 +206,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillProjectionBlocks(a, resident)) __trap();
         __shared__ PrefillOutputScratch scratch;
-        publishPrefillAttentionProjection<Domain>(a.projection, rows, scratch, cooperative_groups::this_grid());
+        const auto grid = cooperative_groups::this_grid();
+        if (a.raw.ring)
+        {
+            // Attention has finished reading the ring. At most one CTA
+            // writes each surviving slot, and only the active suffix issues.
+            const auto first = rows - min(rows, static_cast<unsigned>(a.raw.window));
+            for (auto r = first + blockIdx.x; r < rows; r += gridDim.x)
+            {
+                const auto p = cuda_detail::contiguousStart(a.raw.positions, static_cast<int>(r));
+                cuda_detail::packRawRingRow(a.raw, static_cast<int>(r), p + static_cast<int>(r));
+                __syncthreads();
+            }
+        }
+        publishPrefillAttentionProjection<Domain>(a.projection, rows, scratch, grid);
     }
 #endif
 } // namespace llaminar2::deepseek4::cuda::post_attention
@@ -271,10 +287,15 @@ namespace llaminar2::deepseek4::cuda
     };
 
     PrefillAttentionPartialProgram PrefillAttentionPartialProgram::prepare(DeviceId device, DeviceRowRange rows,
-        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+        const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve,
+        std::optional<RawStoreArgs> raw)
     {
 #if CUDART_VERSION >= 13000
         const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
+        if (raw && (raw->extent.rows != rows.physicalRows() || raw->extent.liveRows != rows.countOwner() ||
+            !raw->positions || !raw->kv || !raw->ring || raw->window <= 0 || !raw->format.valid() ||
+            raw->format.headDim > kMaxHeadDim))
+            throw std::invalid_argument("DeepSeek-V4 output projection requires the original counted compact raw publisher");
         using Domain = post::tiles::ResidentBK64TileDomain;
         const auto *const entry = post::wave::waveUsesOnlyQ8PackedTiles(projection.output)
             ? reinterpret_cast<const void *>(post::nativePrefillProjectionKernel<Domain::Q8Only>)
@@ -282,9 +303,9 @@ namespace llaminar2::deepseek4::cuda
         return PrefillAttentionPartialProgram(std::make_shared<const Impl>(Impl{
             NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, entry,
                 cuda_detail::kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve),
-            {rows, projection}, reinterpret_cast<const void *>(post::selectNativePrefillProjection), 1u}));
+            {rows, projection, raw.value_or(RawStoreArgs{})}, reinterpret_cast<const void *>(post::selectNativePrefillProjection), 1u}));
 #else
-        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve;
+        (void)device; (void)rows; (void)binding; (void)workspaceGeneration; (void)reserve; (void)raw;
         throw std::runtime_error("DeepSeek-V4 counted prefill projection requires CUDA 13 graph work nodes");
 #endif
     }

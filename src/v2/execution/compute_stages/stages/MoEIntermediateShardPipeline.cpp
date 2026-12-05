@@ -359,6 +359,7 @@ namespace
         const MoEIntermediateShardPipelineParams &declaration() const noexcept override { return params; }
         int localIntermediate() const noexcept override { return static_cast<int>(original.localIntermediateColumns()); }
         int layerIndex() const noexcept override { return layer; }
+        DeviceMoEWeightFormat weightFormat() const noexcept override { return format; }
 
         /** @brief Borrow the original graph workspace and acquired fragment-bank ABI. */
         ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
