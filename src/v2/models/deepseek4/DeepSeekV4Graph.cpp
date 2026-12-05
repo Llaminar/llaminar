@@ -316,13 +316,16 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto &w = bindings.deepseek_v4;
     const bool tp = hasDenseAttentionTP();
     const auto shard = attentionShard(device);
+    bool workspace_declaration = false;
     if (tp)
     {
         const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+        if (request && forward_input_construction_)
+            workspace_declaration = request->declaresWorkspace(modelForwardInput());
         if (!device.is_cuda() || !config_.tp_ctx || !config_.tp_ctx->isLocal() || !config_.moe.routed_expert_plan ||
             config_.tp_ctx->backend() != CollectiveBackendType::NCCL || config_.tp_ctx->degree() != config_.tp_config->worldSize() ||
             config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || config_.n_layers != m.layers() ||
-            !request || !forward_input_construction_ || !request->admits(modelForwardInput()))
+            !request || !forward_input_construction_ || (!workspace_declaration && !request->admits(modelForwardInput())))
             throw std::invalid_argument("DeepSeek-V4 sharded attention requires an ordinary full-depth captured CUDA continuation");
         const auto domain = deepseek4::DenseCUDADomain::bind(*config_.moe.routed_expert_plan, DeepSeekV4MemoryGeometry::fromConfig(m));
         if (domain.domain().participants.size() != static_cast<std::size_t>(config_.tp_config->worldSize()) ||
@@ -331,6 +334,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             throw std::invalid_argument("DeepSeek-V4 dense attention requires the original ExpertOverlay member order");
     }
     ComputeGraph graph;
+    if (workspace_declaration)
+        graph.markWorkspaceDeclaration();
 
     auto read = addPreAttentionNorm(graph, prefix, buffers, layer.attn_norm, rows, layer_idx, device);
     if (!read)
@@ -599,13 +604,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             std::move(*ingress));
     const bool resident_layer = tp || hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
-    if (tp && !decode_row && !prefill_rows)
+    if (tp && !workspace_declaration && !decode_row && !prefill_rows)
         throw std::invalid_argument("DeepSeek-V4 dense TP capture requires the original decode or counted prefill owner");
     if ((prefill_rows || decode_row) && resident_layer)
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store)});
-    if (tp)
+    // A non-executable declaration contributes the staging/collective geometry
+    // before device row owners exist. It can never submit the primitive nodes.
+    if (tp && !workspace_declaration)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                                      : deepseek4::AttentionIngressRows{*prefill_rows},
             {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal)});

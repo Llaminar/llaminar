@@ -48,6 +48,13 @@ namespace llaminar2::deepseek4
                 executableForwardSubmissionIntent(forward.graph_submission_intent);
         }
 
+        /** @brief Authorize only shape declaration, never an executable resident row binding. */
+        [[nodiscard]] bool declaresWorkspace(const ForwardInput &forward) const noexcept
+        {
+            return forward.batch_size == 1 && forward.execution_role == ForwardExecutionRole::MainInference &&
+                forward.graph_submission_intent == ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+        }
+
         /**
          * @brief Select the one authorized co-located CPU ticket publisher from its sealed plan.
          * @param plan Canonical frozen ExpertOverlay placement.

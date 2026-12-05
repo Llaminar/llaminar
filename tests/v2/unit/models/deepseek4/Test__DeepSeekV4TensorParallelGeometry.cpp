@@ -21,6 +21,7 @@
 
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
 #include <cstdint>
@@ -28,6 +29,28 @@
 #include <vector>
 
 using namespace llaminar2;
+
+/** @test The original one-request TP capacity distinguishes workspace geometry from executable rows. */
+TEST(DeepSeekV4TensorParallelGeometry, OrdinaryResidentWorkspaceIsNotExecutableForward)
+{
+    const auto request=deepseek4::OrdinaryResidentRequest::from(1,MTPRuntimeConfig{});
+    ASSERT_TRUE(request);
+    ForwardInput input;
+    input.batch_size=1;
+    input.execution_role=ForwardExecutionRole::MainInference;
+    input.graph_submission_intent=ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+    EXPECT_TRUE(request->declaresWorkspace(input));
+    EXPECT_FALSE(request->admits(input));
+    ComputeGraph graph;
+    applyForwardGraphConstructionIntent(graph,input);
+    EXPECT_THROW(graph.requireExecutable(),std::invalid_argument);
+    input.batch_size=2;
+    EXPECT_FALSE(request->declaresWorkspace(input));
+    input.batch_size=1;
+    input.graph_submission_intent=ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
+    EXPECT_FALSE(request->declaresWorkspace(input));
+    EXPECT_TRUE(request->admits(input));
+}
 
 namespace
 {
