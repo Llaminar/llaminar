@@ -12,6 +12,7 @@
  * only heap use is the indexer's per-row (visible blocks) score vector.
  */
 #include "../../deepseek4/DeepSeekV4Kernels.h"
+#include "../../deepseek4/DeepSeekV4DSparkKernels.h"
 #include "../../deepseek4/DeepSeekV4Math.h"
 #include "../../../utils/OpenMPUtils.h"
 
@@ -105,6 +106,46 @@ void decodeKVEntry(const PackedKVEntryFormat &format, const std::uint8_t *entry,
         out[nope + c] = qat::decodeBF16(static_cast<std::uint16_t>(entry[at] | (entry[at + 1] << 8)));
     }
 }
+
+/** @brief One head's fixed-order online softmax, seeded with a zero-valued sink. */
+class SinkAttentionFold
+{
+public:
+    /** @brief Bind one query and zero its output, with denominator initially equal to one. */
+    SinkAttentionFold(const float *query, float *output, int dim, float scale, float sink)
+        : query_(query), out_(output), dim_(dim), scale_(scale), maximum_(sink)
+    {
+        std::fill_n(out_, dim_, 0.0f);
+    }
+
+    /** @brief Accumulate one shared key/value in the caller's required key order. */
+    void add(const float *key)
+    {
+        float dot = 0.0f;
+        for (int c = 0; c < dim_; ++c) dot += query_[c] * key[c];
+        const float logit = dot * scale_;
+        const float mNew = std::max(maximum_, logit);
+        const float correction = expf(maximum_ - mNew);
+        const float p = expf(logit - mNew);
+        denominator_ = denominator_ * correction + p;
+        for (int c = 0; c < dim_; ++c) out_[c] = out_[c] * correction + p * key[c];
+        maximum_ = mNew;
+    }
+
+    /** @brief Apply the sink-inclusive denominator and inverse rotation exactly once. */
+    void finish(RopePolicy rope, int position)
+    {
+        for (int c = 0; c < dim_; ++c) out_[c] /= denominator_;
+        rotateTail(out_, dim_, rope, position, true);
+    }
+
+private:
+    const float *query_;
+    float *out_;
+    int dim_;
+    float scale_, maximum_;
+    float denominator_ = 1.0f;
+};
 
 class CPUDeepSeekV4Kernels final : public IDeepSeekV4Kernels
 {
@@ -568,6 +609,42 @@ public:
     }
 };
 } // namespace
+
+void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std::span<float> decodedContext)
+{
+    require(a.blockRows > 0 && a.heads > 0 && a.window > 0 && a.format.valid() &&
+            a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim &&
+            a.blockRows <= std::numeric_limits<int>::max() / a.heads,
+            "DSpark block attention geometry");
+    require(a.positions && a.query && a.blockKV && a.ring && a.sinks && a.output && a.output != a.query,
+            "DSpark block attention requires bound ring and distinct query/output operands");
+    require(a.positions[0] >= 0 && a.positions[0] <= std::numeric_limits<int>::max() - (a.blockRows - 1),
+            "DSpark block attention position overflow");
+    const auto frontier = contiguousStart(a.positions, a.blockRows);
+    const int live = std::min(frontier, a.window);
+    const int dim = a.format.headDim;
+    require(decodedContext.size() >= static_cast<std::size_t>(live) * dim,
+            "DSpark block attention scratch does not cover live context");
+    const auto stride = static_cast<std::size_t>(a.format.entryBytes());
+    // The fold order is physical, even after wrap. Decode each retained key
+    // once (not once per query/head); inactive slots are never read.
+    if (live != 0)
+        forTasks(live, [&](int slot) {
+            decodeKVEntry(a.format, a.ring + slot * stride, decodedContext.data() + static_cast<std::size_t>(slot) * dim);
+        });
+    forTasks(a.blockRows * a.heads, [&](int task) {
+        const int row = task / a.heads;
+        const int head = task % a.heads;
+        const auto offset = static_cast<std::size_t>(task) * dim;
+        SinkAttentionFold fold(a.query + offset, a.output + offset, dim, a.scale, a.sinks[head]);
+        for (int slot = 0; slot < live; ++slot)
+            fold.add(decodedContext.data() + static_cast<std::size_t>(slot) * dim);
+        // Unlike target attention, even the first query sees the last draft row.
+        for (int key = 0; key < a.blockRows; ++key)
+            fold.add(a.blockKV + static_cast<std::size_t>(key) * dim);
+        fold.finish(a.rope, frontier + row);
+    });
+}
 
 std::unique_ptr<IDeepSeekV4Kernels> createCPUDeepSeekV4Kernels()
 {
