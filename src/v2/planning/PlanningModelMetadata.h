@@ -17,6 +17,7 @@
 #include <memory>
 #include <span>
 #include <map>
+#include <string>
 #include <string_view>
 #include <cstdint>
 
@@ -94,6 +95,16 @@ namespace llaminar2
         std::map<std::pair<int,std::string_view>,size_t> layer_suffixes_;
     };
 
+    /** @brief Separate draft geometry and ordered filesystem-revision identity; never a target tensor directory. */
+    struct DSparkPlanningPair
+    {
+        std::uint32_t stages, blockRows, window, contextLimit;
+        std::string artifactIdentity; ///< Digest of the sealed ordered target/draft filesystem revision, not a byte-content hash.
+        /** @return Whether this descriptor has representable native geometry and a valid ordered source stamp. */
+        [[nodiscard]] bool validForTarget(int targetContext) const noexcept;
+        bool operator==(const DSparkPlanningPair &) const = default;
+    };
+
     /** @brief Validated, serializable planning geometry with no execution state. */
     class PlanningModelMetadata final
     {
@@ -108,6 +119,13 @@ namespace llaminar2
 
         /** @return Descriptor projected from one already parsed authoritative GGUF loader. */
         [[nodiscard]] static PlanningModelMetadata fromLoader(const ModelLoader &loader);
+
+        /** @brief Publish the authenticated DSpark pair beside an unchanged target-only tensor directory. */
+        [[nodiscard]] static PlanningModelMetadata fromDSparkTarget(const ModelLoader &loader);
+        /** @return Authenticated draft capability, absent for ordinary or recurrent MTP descriptors. */
+        [[nodiscard]] const std::optional<DSparkPlanningPair> &dsparkPair() const noexcept { return dspark_pair_; }
+        /** @brief Reject a changed source or draft shape before cold weight or arena quotation. */
+        void requireOriginalDSparkPair(const ModelLoader &loader) const;
 
         /** @return Exact immutable metadata consumed by canonical BOM construction. */
         [[nodiscard]] const ModelMemoryProfile &memoryProfile() const noexcept { return source_index_->profile(); }
@@ -125,7 +143,7 @@ namespace llaminar2
         const std::shared_ptr<const PlanningTensorIndex> &tensorIndex() const noexcept { return source_index_; }
         /** @return ExecutionPlanBuilder's view, derived rather than maintained separately. */
         [[nodiscard]] ModelConfig executionModelConfig() const;
-        /** @return Versioned wire bytes containing the existing profile format unchanged. */
+        /** @return Versioned wire bytes: unchanged profile plus a distinct stamp only for paired metadata. */
         [[nodiscard]] std::vector<uint8_t> serialize() const;
         /** @return Validated descriptor; truncated, stale or malformed payloads throw. */
         [[nodiscard]] static PlanningModelMetadata deserialize(std::span<const uint8_t> bytes);
@@ -133,6 +151,7 @@ namespace llaminar2
     private:
         std::shared_ptr<const PlanningTensorIndex> source_index_;
         int main_layer_count_;
+        std::optional<DSparkPlanningPair> dspark_pair_;
     };
 
     /**

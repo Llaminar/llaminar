@@ -366,6 +366,37 @@ TEST(DeepSeekV4DSparkSourceBinding, FailedPairDoesNotPublishAndInactiveHasNoPayl
     EXPECT_THROW(main.requireActiveDSparkSource(), std::logic_error);
 }
 
+TEST(DeepSeekV4DSparkSourceBinding, PairedPlanningWireAuthenticatesSourceWithoutChangingTargetEstimate)
+{
+    const PairFiles original, other;
+    ModelLoader main, foreign;
+    ASSERT_TRUE(main.loadModel(original.target()));
+    const auto unpaired = PlanningModelMetadata::fromLoader(main);
+    EXPECT_THROW((void)PlanningModelMetadata::fromDSparkTarget(main), std::invalid_argument);
+    ASSERT_TRUE(foreign.loadModel(other.target()));
+    main.bindSharedPredictor(SharedPredictorGGUFSource(original.sidecar()), SharedPredictorMaterialization::Active);
+    foreign.bindSharedPredictor(SharedPredictorGGUFSource(other.sidecar()), SharedPredictorMaterialization::Active);
+    const auto paired = PlanningModelMetadata::fromDSparkTarget(main);
+    ASSERT_TRUE(paired.dsparkPair());
+    EXPECT_EQ(paired.memoryProfile().serialize(), unpaired.memoryProfile().serialize());
+    EXPECT_EQ(paired.mainLayerCount(), unpaired.mainLayerCount());
+    const auto wire = paired.serialize();
+    const auto decoded = PlanningModelMetadata::deserialize(wire);
+    ASSERT_TRUE(decoded.dsparkPair());
+    EXPECT_EQ(decoded.serialize(), wire);
+    EXPECT_EQ(decoded.dsparkPair(), paired.dsparkPair());
+    EXPECT_NO_THROW(decoded.requireOriginalDSparkPair(main));
+    EXPECT_THROW(decoded.requireOriginalDSparkPair(foreign), std::invalid_argument);
+    EXPECT_THROW(unpaired.requireOriginalDSparkPair(main), std::invalid_argument);
+    auto malformed = wire;
+    malformed[24] = '_'; // First digest byte in the paired descriptor, independent from the target profile.
+    EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
+    malformed = wire;
+    std::fill_n(malformed.begin() + 8, 4, 0); // Missing draft stages.
+    EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
+    EXPECT_THROW((void)PlanningModelMetadata::deserialize(std::span(wire).first(48)), std::runtime_error);
+}
+
 TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner)
 {
     using namespace deepseek4;

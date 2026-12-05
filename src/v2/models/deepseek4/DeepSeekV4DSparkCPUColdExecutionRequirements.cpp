@@ -15,6 +15,7 @@ std::shared_ptr<const DSparkCPUColdExecutionRequirements> DSparkCPUColdExecution
     ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
     int contextLimit, int targetRows, DSparkCPUCompactEnvelope compact)
 {
+    target.requireOriginalDSparkPair(loader);
     const DeepSeekV4Config model(loader.getModel());
     if (participant.world_rank < 0 || !participant.device.is_cpu() || target.mainLayerCount() != model.layers())
         throw std::invalid_argument("DeepSeek-V4 DSpark requires the original whole CPU continuation and MPI rank");

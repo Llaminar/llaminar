@@ -113,7 +113,8 @@ void compareOriginalForward(const std::filesystem::path &path)
     const DeepSeekV4Config target(model->model());
     const DSparkDraftHeadPolicy draftLaw{.topK = 5, .topP = 1.f, .temperature = 1.f};
     const PhysicalMemoryAllocatorIdentity placement{.world_rank = rank, .device = device};
-    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(model->model()), target.layers());
+    const auto localMetadata = PlanningModelMetadata::fromDSparkTarget(model->concreteLoader());
+    const auto metadata = PlanningModelMetadata::deserialize(localMetadata.serialize());
     const auto cold = DSparkCPUColdExecutionRequirements::declare(model->concreteLoader(), metadata, placement,
         contextLimit, width, {.proposalSupport = draftLaw.topK, .targetSupport = 4});
     const auto &canonical = cold->arena();
