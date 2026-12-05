@@ -380,10 +380,13 @@ public:
 
     void hcExpand(const HCExpandArgs &a, void *) const override
     {
-        require(a.input && a.output && a.input != a.output, "hcExpand requires distinct input and output");
+        require(a.input && a.output && a.input != a.output && a.image.valid(), "hcExpand requires valid, distinct operands");
         const int rows = liveRows(a.extent);
         forTasks(rows, [&](int r) {
-            const float *in = a.input + static_cast<std::size_t>(r) * a.hidden;
+            const int mapped = a.image.enabled() ? a.image.sourceRow(r) : 0;
+            require(mapped >= 0, "image sentinel lies outside the admitted map or bank");
+            const float *in = mapped ? a.image.bank + static_cast<std::size_t>(mapped - 1) * a.hidden :
+                a.input + static_cast<std::size_t>(r) * a.hidden;
             float *out = a.output + static_cast<std::size_t>(r) * a.hc * a.hidden;
             for (int j = 0; j < a.hc; ++j) std::copy(in, in + a.hidden, out + static_cast<std::size_t>(j) * a.hidden);
         });
@@ -650,23 +653,6 @@ public:
             }
             for (int c = 0; c < dim; ++c) out[c] /= l;
             rotateTail(out, dim, a.rope, pos, true);
-        });
-    }
-
-    void imageMerge(const ImageMergeArgs &a, void *) const override
-    {
-        require(a.tokens && a.positions && a.bank && a.map && a.embedding && a.width > 0 && a.bankRows > 0 &&
-                    a.mapRows > 0, "imageMerge requires operands");
-        const int rows = liveRows(a.extent);
-        forTasks(rows, [&](int r) {
-            if (!a.imageIds.contains(a.tokens[r])) return;
-            const int pos = a.positions[r];
-            require(pos >= 0 && pos < a.mapRows, "image sentinel position outside the admitted map");
-            const int v = a.map[pos];
-            if (v <= 0) return;
-            require(v <= a.bankRows, "image map names a row outside the admitted bank");
-            std::copy_n(a.bank + static_cast<std::size_t>(v - 1) * a.width, a.width,
-                        a.embedding + static_cast<std::size_t>(r) * a.width);
         });
     }
 

@@ -515,10 +515,10 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
     if (config_.deepseek_v4)
     {
         using Stage = DeepSeekV4PrimitiveStage;
-        std::string expand_dependency = dependency;
-        // Only a graph with an admitted image publication can override its
-        // token embedding before the trunk expansion. The dense text TP
-        // topology has no such owner, even on a vision-capable checkpoint.
+        std::optional<Stage::HCImageEmbedding> image;
+        // Vocabulary reconstruction completes first. The same expansion
+        // that publishes the HC trunk selects the image bank row; neither
+        // input bank is modified and counted TP needs no separate launch.
         if (const auto images = promptEmbeddingBank())
         {
             auto *bank = images->rows;
@@ -531,26 +531,23 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
             if (!bank || !map || !tokens || !positions || bank->numel() % static_cast<std::size_t>(config_.d_model))
                 throw std::invalid_argument("DeepSeek-V4 vision embedding requires its image bank, row map, tokens and positions");
             const auto count = static_cast<std::size_t>(rows);
-            graph.addNode("embedding_image_merge", std::make_unique<Stage>(Stage::Params{
-                .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = modelExtensionRows(rows, device),
-                .operation = Stage::ImageMerge{config_.d_model,
-                    static_cast<int>(bank->numel() / static_cast<std::size_t>(config_.d_model)),
-                    static_cast<int>(map->numel()),
-                    {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount},
-                    Qwen4ExpIntInput(Qwen4ExpNativeIntInput{device, tokens, count}),
-                    Qwen4ExpIntInput(Qwen4ExpNativeIntInput{device, positions, count}),
-                    {*bank, BufferId::DSV4_IMAGE_BANK}, {*map, BufferId::DSV4_IMAGE_ROW_MAP},
-                    {*embedding, BufferId::QFN_EMBEDDING_ROWS}}}), device);
-            graph.addDependency("embedding_image_merge", dependency);
-            expand_dependency = "embedding_image_merge";
+            image.emplace(Stage::HCImageEmbedding{
+                static_cast<int>(bank->numel() / static_cast<std::size_t>(config_.d_model)),
+                static_cast<int>(map->numel()),
+                {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount},
+                Qwen4ExpIntInput(Qwen4ExpNativeIntInput{device, tokens, count}),
+                Qwen4ExpIntInput(Qwen4ExpNativeIntInput{device, positions, count}),
+                {*bank, BufferId::DSV4_IMAGE_BANK}, {*map, BufferId::DSV4_IMAGE_ROW_MAP}});
         }
         const auto stageRows = modelExtensionRows(rows, device);
+        const auto work = device.is_cuda() && stageRows.liveRows && image ?
+            Stage::Params::HCWork::NativeCounted : deepSeekV4HCWork(config_, device, stageRows);
         graph.addNode("embedding_expand", std::make_unique<Stage>(Stage::Params{
             .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = stageRows,
             .operation = Stage::HCExpand{config_.deepseek_v4->hcMult(), config_.d_model,
-                {*embedding, BufferId::QFN_EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}},
-            .hcWork = deepSeekV4HCWork(config_, device, stageRows)}), device);
-        graph.addDependency("embedding_expand", expand_dependency);
+                {*embedding, BufferId::QFN_EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}, std::move(image)},
+            .hcWork = work}), device);
+        graph.addDependency("embedding_expand", dependency);
         return "embedding_expand";
     }
     using Stage = Qwen4ExpPrimitiveStage;

@@ -1067,7 +1067,7 @@ TEST_F(DeepSeekV4CUDAKernels, IndexerIntegerTilesAreBitIdenticalForPartialHeadTi
         }
 }
 
-TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionAndMergeMatchCPU)
+TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionMatchesCPU)
 {
     // Vision: an image block wider than the window attends bidirectionally on
     // device exactly as on CPU; span-preserving chunkings are bit-identical and
@@ -1142,28 +1142,6 @@ TEST_F(DeepSeekV4CUDAKernels, ImageSpanAttentionAndMergeMatchCPU)
         for (std::size_t i = 0; i < cpu.size(); ++i) ASSERT_EQ(chunkedCPU[i], cpu[i]);
     }
 
-    // Merge: only sentinel rows with a nonzero map entry take their bank row.
-    const int width = 96, bankRows = 6, mapRows = 64;
-    auto bank = randomVector(static_cast<std::size_t>(bankRows) * width, 74);
-    std::vector<std::int32_t> map(mapRows, 0);
-    for (int p = 11; p <= 34; ++p) map[p] = 1 + (p % bankRows);
-    map[3] = 2; // text token at a mapped position keeps its embedding
-    std::vector<std::int32_t> pos(seq);
-    for (int r = 0; r < seq; ++r) pos[r] = r;
-    const auto embedding = randomVector(static_cast<std::size_t>(seq) * width, 75);
-    auto expected = embedding;
-    cpu_->imageMerge({{seq, nullptr}, width, bankRows, mapRows, ids, tokens.data(), pos.data(), bank.data(), map.data(),
-                      expected.data()}, nullptr);
-    DeviceBuffer<float> dBank(bank.size()), dEmb(embedding.size());
-    DeviceBuffer<std::int32_t> dMap(map.size()), dAll(seq);
-    upload(dBank, bank);
-    upload(dMap, map);
-    upload(dAll, pos);
-    upload(dEmb, embedding);
-    gpu_->imageMerge({{seq, nullptr}, width, bankRows, mapRows, ids, dTokens.data, dAll.data, dBank.data, dMap.data,
-                      dEmb.data}, stream_);
-    EXPECT_EQ(download(dEmb), expected);
-    EXPECT_NE(expected, embedding);
 }
 
 TEST_F(DeepSeekV4CUDAKernels, FrontierOnlyCacheOwnsNoConversionScratchAndAdvancesOnce)

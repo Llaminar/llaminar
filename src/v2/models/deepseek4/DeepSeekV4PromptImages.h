@@ -8,7 +8,7 @@
  * PAD vector and is never named) followed by every image's aligner rows in
  * block order; the position map names a bank row for each sentinel position.
  * The text graph overwrites only sentinel rows (DeepSeekV4PrimitiveStage
- * ImageMerge), routes them with ``exp_probs_b_vl`` and widens their raw window
+ * the HC expansion), routes them with ``exp_probs_b_vl`` and widens their raw window
  * to the whole image span.
  *
  * Tower placement (selectVisionTowerPlacement): with the host tower the encoder

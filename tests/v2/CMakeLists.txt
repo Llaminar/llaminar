@@ -1116,6 +1116,12 @@ add_v2_test(V2_Integration_DeepSeekV4CompactKVContracts
     NO_MODELS
     NO_MPI
 )
+add_v2_test(V2_Integration_DeepSeekV4ImageHCExpansionReplay
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_kernels>
+        --gtest_filter=DeepSeekV4CPUKernels.ImageHCExpandSelectsOnlyMappedSentinelRows
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;Vision;ByteExact;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 90)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ImageHCExpansionReplay)
 add_executable(v2_test_deepseek4_tp_weights unit/models/deepseek4/Test__DeepSeekV4TensorParallelWeights.cpp)
 target_include_directories(v2_test_deepseek4_tp_weights PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_test_deepseek4_tp_weights PRIVATE llaminar2_core GTest::gtest_main)
@@ -1162,7 +1168,7 @@ if(HAVE_CUDA)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CompactKV
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
+            --gtest_filter=-DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch:DeepSeekV4CUDAKernels.GroupedProjectionTileArithmeticReplay:DeepSeekV4CUDAKernels.DecodeCompressorCommitReplay:DeepSeekV4CUDAKernels.DecodeOutputProjectionAndHCReplay:DeepSeekV4CUDAKernels.DecodeIngressProjectionAndQATReplay:DeepSeekV4CUDAKernels.ResidentPrefillTensorTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillFloatingTileReplay:DeepSeekV4CUDAKernels.ResidentPrefillProjectionWaveReplay:DeepSeekV4CUDAKernels.ResidentPrefillIngressReplay:DeepSeekV4CUDAKernels.PackedPrefillPostAttentionReplay:DeepSeekV4CUDAKernels.CountedHCReplay:DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay:DeepSeekV4CUDAKernels.DSparkHCTapeReplay:DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay:DeepSeekV4CUDAKernels.PackedDecodePostAttentionReplay:DeepSeekV4CUDAKernels.ResidentNativeAttentionRoleReplay
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;KVCache;ByteExact;Regression"
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -1285,6 +1291,13 @@ if(HAVE_CUDA)
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedHCReplay
         V2_Integration_CUDA_DeepSeekV4DSparkHCTapeReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedImageHCExpansionReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=DeepSeekV4CUDAKernels.CountedImageHCExpansionReplay
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Vision;Replay;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 90)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedImageHCExpansionReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4ResidentPackedExpertDecodeReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.ResidentPackedExpertDecodeReplay

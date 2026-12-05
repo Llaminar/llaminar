@@ -433,9 +433,9 @@ TEST(DeepSeekV4CPUKernels, SparseAttentionImageSpansAreBidirectionalAndChunkSafe
     }
 }
 
-TEST(DeepSeekV4CPUKernels, ImageMergeOverwritesOnlyMappedSentinelRows)
+TEST(DeepSeekV4CPUKernels, ImageHCExpandSelectsOnlyMappedSentinelRows)
 {
-    const int width = 4, rows = 5;
+    const int width = 4, rows = 5, copies = 4;
     const ImageSentinelIds ids{1000, 5};
     std::vector<std::int32_t> tokens{5, 1000, 1002, 1004, 1002};
     std::vector<std::int32_t> positions{10, 11, 12, 13, 14};
@@ -443,11 +443,19 @@ TEST(DeepSeekV4CPUKernels, ImageMergeOverwritesOnlyMappedSentinelRows)
     // Position 14 is a sentinel with map 0 (not part of an admitted image): it keeps its embedding.
     std::vector<std::int32_t> map(16, 0);
     map[11] = 1, map[12] = 3, map[13] = 2, map[10] = 2;
-    std::vector<float> emb(rows * width, -1.0f);
-    kernels()->imageMerge({{rows, nullptr}, width, 3, 16, ids, tokens.data(), positions.data(), bank.data(), map.data(),
-                           emb.data()}, nullptr);
-    const std::vector<float> expected{-1, -1, -1, -1, 1, 1, 1, 1, 3, 3, 3, 3, 2, 2, 2, 2, -1, -1, -1, -1};
-    EXPECT_EQ(emb, expected) << "text token at a mapped position and an unmapped sentinel stay";
+    const std::vector<float> source(rows * width, -1.0f);
+    const std::array expected{-1.f, 1.f, 3.f, 2.f, -1.f};
+    const PromptImageEmbedding image{3, 16, ids, tokens.data(), positions.data(), bank.data(), map.data()};
+    std::vector<float> result(rows * width * copies);
+    for (const int active : {rows, 3, 0, 1, rows})
+    {
+        std::fill(result.begin(), result.end(), 99.f);
+        kernels()->hcExpand({{rows, &active}, copies, width, source.data(), result.data(), image}, nullptr);
+        for (int r = 0; r < rows; ++r)
+            for (int d = 0; d < width * copies; ++d)
+                EXPECT_EQ(result[r * width * copies + d], r < active ? expected[r] : 99.f);
+    }
+    EXPECT_EQ(source, std::vector<float>(rows * width, -1.f));
 }
 
 TEST(DeepSeekV4CPUKernels, GroupedProjectionQ8MatchesDequantized)

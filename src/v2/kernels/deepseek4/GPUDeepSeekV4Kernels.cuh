@@ -261,15 +261,22 @@ __global__ __launch_bounds__(kThreads) void hcWriteKernel(HCWriteArgs a)
     publishHCColumn(a, r, d, a.block[index]);
 }
 
-/** @brief Expand each admitted live embedding column into exactly its HC copies. */
-template<bool Counted = false>
+/** @brief Publish the selected live embedding column into every HC copy, without an intermediate write. */
+template<bool Counted = false, bool WithImages = false>
 __global__ __launch_bounds__(kThreads) void hcExpandKernel(HCExpandArgs a)
 {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const std::size_t r = index / a.hidden;
     const int d = static_cast<int>(index % a.hidden);
     if (index >= hcLiveColumns<Counted>(a.extent, a.hidden)) return;
-    const float v = a.input[index];
+    const float *source = a.input + index;
+    if constexpr (WithImages)
+    {
+        const int mapped = a.image.sourceRow(static_cast<int>(r));
+        if (mapped < 0) invalidDeviceState();
+        if (mapped) source = a.image.bank + static_cast<std::size_t>(mapped - 1) * a.hidden + d;
+    }
+    const float v = *source;
     for (int j = 0; j < a.hc; ++j) a.output[(r * a.hc + j) * a.hidden + d] = v;
 }
 
@@ -2146,21 +2153,6 @@ __global__ __launch_bounds__(kThreads) void routeKernel(SqrtSoftplusRouteArgs a)
     for (int i = 0; i < a.topK; ++i) w[i] = w[i] / sum * a.routeScale;
 }
 
-/** @brief One CTA per row: copy the bank row named by the position map over sentinel embeddings. */
-__global__ __launch_bounds__(kThreads) void imageMergeKernel(ImageMergeArgs a)
-{
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= liveRows(a.extent) || !a.imageIds.contains(a.tokens[r])) return;
-    const int pos = a.positions[r];
-    if (pos < 0 || pos >= a.mapRows) invalidDeviceState(); // admission keeps every prompt position inside the map
-    const int v = a.map[pos];
-    if (v <= 0) return;
-    if (v > a.bankRows) invalidDeviceState();
-    const float *src = a.bank + static_cast<std::size_t>(v - 1) * a.width;
-    float *dst = a.embedding + static_cast<std::size_t>(r) * a.width;
-    for (int c = threadIdx.x; c < a.width; c += kThreads) dst[c] = src[c];
-}
-
 /** @brief Grid-stride zero fill of 32-bit words. */
 __global__ __launch_bounds__(kThreads) void zeroWordsKernel(std::uint32_t *words, std::size_t count)
 {
@@ -2217,8 +2209,12 @@ public:
     }
     void hcExpand(const HCExpandArgs &a, void *stream) const override
     {
-        require(a.input && a.output && a.input != a.output, "hcExpand operands");
-        hcExpandKernel<false><<<grid(static_cast<std::size_t>(a.extent.rows) * a.hidden), kThreads, 0, explicitStream(stream)>>>(a);
+        require(a.input && a.output && a.input != a.output && a.image.valid(), "hcExpand operands");
+        const auto blocks = grid(static_cast<std::size_t>(a.extent.rows) * a.hidden);
+        if (a.image.enabled())
+            hcExpandKernel<false, true><<<blocks, kThreads, 0, explicitStream(stream)>>>(a);
+        else
+            hcExpandKernel<false, false><<<blocks, kThreads, 0, explicitStream(stream)>>>(a);
         checkLaunch("hcExpand");
     }
     void headNormRope(const HeadNormRopeArgs &a, void *stream) const override
@@ -2346,13 +2342,6 @@ public:
         require(a.hashTable ? (a.tokens != nullptr) : (a.bias != nullptr), "route policy operands");
         routeKernel<<<grid(a.extent.rows, 1), 32, 0, explicitStream(stream)>>>(a);
         checkLaunch("route");
-    }
-    void imageMerge(const ImageMergeArgs &a, void *stream) const override
-    {
-        require(a.tokens && a.positions && a.bank && a.map && a.embedding && a.width > 0 && a.bankRows > 0 &&
-                    a.mapRows > 0, "imageMerge operands");
-        imageMergeKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
-        checkLaunch("imageMerge");
     }
     void zeroBank(void *destination, std::size_t bytes, void *stream) const override
     {

@@ -150,6 +150,14 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
         },
         [&](const HCExpand &a) {
             add(a.input, rows, sz(a.hidden), Access::Input, "input");
+            if (const auto &image = a.image)
+            {
+                require(image->ids.count > 0, "image expansion requires the sentinel ids");
+                addIntInput(image->tokens, rows, "tokens");
+                addIntInput(image->positions, rows, "positions");
+                add(image->bank, sz(image->bankRows), sz(a.hidden), Access::Input, "image_bank");
+                add(image->map, sz(image->mapRows), 1, Access::Input, "image_row_map");
+            }
             add(a.output, rows, sz(a.hc) * sz(a.hidden), Access::Output, "output");
         },
         [&](const HeadNormRope &a) {
@@ -255,15 +263,6 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             }
             require(a.tokens.has_value() == (a.imageIds.count > 0), "image-span attention requires tokens and sentinel ids");
             if (a.tokens) addIntInput(*a.tokens, rows, "tokens");
-        },
-        [&](const ImageMerge &a) {
-            require(a.imageIds.count > 0, "image merge requires the sentinel ids");
-            addIntInput(a.tokens, rows, "tokens");
-            addIntInput(a.positions, rows, "positions");
-            add(a.bank, sz(a.bankRows), sz(a.width), Access::Input, "image_bank");
-            add(a.map, sz(a.mapRows), 1, Access::Input, "image_row_map");
-            add(a.embedding, rows, sz(a.width), Access::Input, "input", AliasPolicy::ExactOutputAliasAllowed);
-            add(a.embedding, rows, sz(a.width), Access::Output, "output");
         },
         [&](const AdvanceSequenceFrontier &a) {
             require(device().is_gpu(), "sequence frontier publication is a GPU cache operation");
@@ -373,7 +372,11 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
             kernels_->hcWrite(args, stream);
         },
         [&](const HCExpand &a) {
-            const deepseek4::HCExpandArgs args{rows, a.hc, a.hidden, f(a.input), out(a.output)};
+            deepseek4::PromptImageEmbedding operands;
+            if (const auto &image = a.image)
+                operands = {image->bankRows, image->mapRows, image->ids, intInput(image->tokens),
+                            intInput(image->positions), f(image->bank), pointer<const std::int32_t>(image->map, Access::Input)};
+            const deepseek4::HCExpandArgs args{rows, a.hc, a.hidden, f(a.input), out(a.output), operands};
 #ifdef HAVE_CUDA
             if (params_.hcWork == Params::HCWork::NativeCounted)
                 return deepseek4::cuda::recordCountedHCExpand(args, stream);
@@ -416,11 +419,6 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                                        a.tokens ? intInput(*a.tokens) : nullptr,
                                        a.imageIds}, stream);
         },
-        [&](const ImageMerge &a) {
-            kernels_->imageMerge({rows, a.width, a.bankRows, a.mapRows, a.imageIds, intInput(a.tokens),
-                                  intInput(a.positions), f(a.bank), pointer<const std::int32_t>(a.map, Access::Input),
-                                  out(a.embedding)}, stream);
-        },
         [&](const AdvanceSequenceFrontier &a) {
             // Exactly one device-resident frontier advance per forward, ordered
             // after the terminal layer on this stage's stream; no host count.
@@ -448,8 +446,7 @@ bool DeepSeekV4PrimitiveStage::allowsZeroOutput() const
            std::holds_alternative<RawStore>(params_.operation) ||
            std::holds_alternative<IndexerTopK>(params_.operation) ||
            std::holds_alternative<Route>(params_.operation) ||
-           std::holds_alternative<AdvanceSequenceFrontier>(params_.operation) ||
-           std::holds_alternative<ImageMerge>(params_.operation);
+           std::holds_alternative<AdvanceSequenceFrontier>(params_.operation);
 }
 
 ComputeStageType DeepSeekV4PrimitiveStage::type() const
@@ -466,8 +463,7 @@ ComputeStageType DeepSeekV4PrimitiveStage::type() const
         [](const SparseAttention &) { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; },
         [](const GroupedProjection &) { return ComputeStageType::DEEPSEEK_V4_GROUPED_PROJECTION; },
         [](const Route &) { return ComputeStageType::DEEPSEEK_V4_ROUTE; },
-        [](const AdvanceSequenceFrontier &) { return ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER; },
-        [](const ImageMerge &) { return ComputeStageType::DEEPSEEK_V4_IMAGE_MERGE; }}, params_.operation);
+        [](const AdvanceSequenceFrontier &) { return ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER; }}, params_.operation);
 }
 
 std::size_t DeepSeekV4PrimitiveStage::estimatedFlops() const
@@ -485,8 +481,7 @@ std::size_t DeepSeekV4PrimitiveStage::estimatedFlops() const
         [=](const SparseAttention &a) { return rows * a.heads * (a.window + a.topK) * a.format.headDim * 4; },
         [=](const GroupedProjection &a) { return rows * a.groups * a.rank * a.groupWidth * 2; },
         [=](const Route &a) { return rows * a.experts * 8; },
-        [=](const AdvanceSequenceFrontier &) { return std::size_t{0}; },
-        [=](const ImageMerge &) { return std::size_t{0}; }}, params_.operation);
+        [=](const AdvanceSequenceFrontier &) { return std::size_t{0}; }}, params_.operation);
 }
 
 std::size_t DeepSeekV4PrimitiveStage::estimatedMemoryBytes() const

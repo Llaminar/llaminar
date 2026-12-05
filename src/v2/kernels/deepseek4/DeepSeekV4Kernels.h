@@ -123,16 +123,6 @@ struct HCWriteArgs
     float *output = nullptr;        ///< [rows, hc, H]; may alias @c trunk exactly.
 };
 
-/** @brief Broadcast an H-wide embedding into the hc-copy trunk. */
-struct HCExpandArgs
-{
-    RowExtent extent;               ///< Live token rows.
-    int hc = 4;                     ///< Residual copies.
-    int hidden = 0;                 ///< Width H.
-    const float *input = nullptr;   ///< [rows, H].
-    float *output = nullptr;        ///< [rows, hc, H], distinct from input.
-};
-
 /**
  * @brief Per-head RMS normalization, partial RoPE and optional QAT rounding, in place.
  * @details y = rms(x) * gain (gain optional), then rotate trailing channels at
@@ -357,25 +347,45 @@ DSV4_HD ImageSpanExtent imageSpanExtent(const std::int32_t *tokens, int rows, in
     return e;
 }
 
-/**
- * @brief Overwrite image-sentinel embedding rows from the request image bank.
- * @details Row r with a sentinel token and ``map[positions[r]] = v > 0`` takes
- * ``bank[v - 1]`` (the learned START/PAD/NEWLINE/END vector or an encoded
- * IMAGE row); every other row keeps its token embedding. ``map`` is zero
- * outside the admitted request's image blocks.
- */
-struct ImageMergeArgs
+/** @brief Optional participant-local image bank consumed by HC expansion. */
+struct PromptImageEmbedding
 {
-    RowExtent extent;                        ///< Live token rows.
-    int width = 0;                           ///< d_model.
-    int bankRows = 0;                        ///< Admitted bank rows.
-    int mapRows = 0;                         ///< Admitted map rows (context).
-    ImageSentinelIds imageIds;
+    int bankRows = 0;                         ///< Admitted bank rows.
+    int mapRows = 0;                          ///< Admitted map rows (context).
+    ImageSentinelIds ids;
     const std::int32_t *tokens = nullptr;    ///< [rows] token ids.
     const std::int32_t *positions = nullptr; ///< [rows] absolute positions.
-    const float *bank = nullptr;             ///< [bankRows, width].
+    const float *bank = nullptr;             ///< [bankRows, hidden].
     const std::int32_t *map = nullptr;       ///< [mapRows] bank row + 1, 0 = token embedding.
-    float *embedding = nullptr;              ///< [rows, width], updated in place.
+
+    /** @return True when expansion must consume the image bank. */
+    DSV4_HD bool enabled() const noexcept { return ids.count > 0; }
+    /** @return True for a complete image operand or a completely absent operand. */
+    DSV4_HD bool valid() const noexcept
+    {
+        return enabled() ? tokens && positions && bank && map && bankRows > 0 && mapRows > 0 :
+            !tokens && !positions && !bank && !map && !bankRows && !mapRows && !ids.count;
+    }
+    /** @return 0 for vocabulary, bank row + 1 for a mapped sentinel, or -1 for invalid coordinates. */
+    DSV4_HD int sourceRow(int row) const noexcept
+    {
+        if (!ids.contains(tokens[row])) return 0;
+        const int position = positions[row];
+        if (position < 0 || position >= mapRows) return -1;
+        const int mapped = map[position];
+        return mapped >= 0 && mapped <= bankRows ? mapped : -1;
+    }
+};
+
+/** @brief Select the exact admitted embedding, then broadcast it into the hc-copy trunk. */
+struct HCExpandArgs
+{
+    RowExtent extent;               ///< Live token rows.
+    int hc = 4;                     ///< Residual copies.
+    int hidden = 0;                 ///< Width H.
+    const float *input = nullptr;   ///< [rows, H] reconstructed vocabulary embedding, read-only.
+    float *output = nullptr;        ///< [rows, hc, H], distinct from input.
+    PromptImageEmbedding image{};  ///< Optional bank read; never rewrite the vocabulary embedding.
 };
 
 /** @brief Which compressed entries a query attends to. */
@@ -539,8 +549,6 @@ public:
     virtual void groupedProjection(const GroupedProjectionArgs &args, void *stream) const = 0;
     /** @brief sqrt(softplus) score or hash MoE routing. */
     virtual void route(const SqrtSoftplusRouteArgs &args, void *stream) const = 0;
-    /** @brief Overwrite image-sentinel embedding rows from the request image bank. */
-    virtual void imageMerge(const ImageMergeArgs &args, void *stream) const = 0;
     /**
      * @brief Zero a persistent state bank once at setup, before any capture.
      * @param destination Execution-device bytes (4-byte aligned).

@@ -66,3 +66,61 @@ TEST_F(DeepSeekV4CUDAKernels, CountedHCReplay)
         EXPECT_EQ(download(live), (std::vector<std::int32_t>{877, active, 991}));
     }
 }
+
+/** @test Vision uses the same work node as text HC; row maps can change without recapture. */
+TEST_F(DeepSeekV4CUDAKernels, CountedImageHCExpansionReplay)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    constexpr int n = 7, hidden = 93, hc = 4, bankRows = 3, mapRows = 19;
+    constexpr float guard = -1973.f;
+    const auto vocabulary = randomVector(n * hidden, 534);
+    const auto imageRows = randomVector(bankRows * hidden, 318);
+    const std::vector<std::int32_t> ids{7, 1000, 1002, 1003, 1004, 1002, 8};
+    const std::vector<std::int32_t> positions{10, 11, 12, 13, 14, 15, 16};
+    const std::vector<std::int32_t> first{2, 1, 2, 3, 1, 0, 3};
+    const std::vector<std::int32_t> changed{3, 3, 1, 2, 3, 2, 1};
+    const std::vector<std::int32_t> cleared(n, 0);
+    DeviceBuffer<float> tokenRows(vocabulary.size()), bank(imageRows.size()), trunk(n * hidden * hc);
+    DeviceBuffer<std::int32_t> live(1), tokens(n), pos(n), map(mapRows);
+    upload(tokenRows, vocabulary); upload(bank, imageRows); upload(tokens, ids); upload(pos, positions);
+    const HCExpandArgs args{{n, live.data}, hc, hidden, tokenRows.data, trunk.data,
+        {bankRows, mapRows, {1000, 5}, tokens.data, pos.data, bank.data, map.data}};
+    llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+    ASSERT_TRUE(graph.beginCapture());
+    backend::recordCountedHCExpand(args, stream_);
+    ASSERT_TRUE(graph.endCapture());
+    ASSERT_EQ(graph.computeNodeCount(), 2u);
+    ASSERT_TRUE(graph.instantiate());
+    ASSERT_EQ(graph.loweredLiveLaunchSiteCount(), 1u);
+
+    const auto verify = [&](int active, const std::vector<std::int32_t> &entries, bool captured) {
+        SCOPED_TRACE(active);
+        std::vector<std::int32_t> mapWords(mapRows, -1); // unowned positions must not be read
+        std::copy(entries.begin(), entries.end(), mapWords.begin() + positions.front());
+        std::vector<float> expected(trunk.count, guard);
+        for (int r = 0; r < active; ++r)
+        {
+            // Text rows 0 and 6 keep vocabulary even when their map is nonzero.
+            const int replacement = r == 0 || r == n - 1 ? 0 : entries[r];
+            const auto source = replacement ? imageRows.data() + (replacement - 1) * hidden : vocabulary.data() + r * hidden;
+            for (int copy = 0; copy < hc; ++copy)
+                std::copy_n(source, hidden, expected.data() + (r * hc + copy) * hidden);
+        }
+        upload(map, mapWords); upload(live, std::vector<std::int32_t>{active});
+        upload(trunk, std::vector<float>(trunk.count, guard));
+        if (captured) ASSERT_TRUE(graph.launch());
+        else { auto fixed = args; fixed.extent = {active, nullptr}; gpu_->hcExpand(fixed, stream_); }
+        const auto actual = download(trunk);
+        EXPECT_EQ(std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)), 0);
+        EXPECT_EQ(download(tokenRows), vocabulary);
+        EXPECT_EQ(download(bank), imageRows);
+    };
+    verify(n, first, false);
+    verify(n, first, true);
+    verify(3, changed, true);
+    verify(0, changed, true);
+    verify(2, cleared, true);
+    verify(n, changed, true);
+}

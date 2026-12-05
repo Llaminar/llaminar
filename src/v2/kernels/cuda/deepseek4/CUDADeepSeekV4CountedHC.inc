@@ -70,9 +70,11 @@ namespace llaminar2::deepseek4::cuda
 
     void recordCountedHCExpand(const HCExpandArgs &args, void *stream)
     {
-        cuda_detail::require(args.input && args.output && args.input != args.output &&
+        cuda_detail::require(args.input && args.output && args.input != args.output && args.image.valid() &&
             args.hc > 0 && args.hc <= 4, "counted HC expand operands");
-        recordCountedHC(static_cast<cudaStream_t>(stream), reinterpret_cast<const void *>(&cuda_detail::hcExpandKernel<true>),
+        const auto function = args.image.enabled() ? &cuda_detail::hcExpandKernel<true, true> :
+            &cuda_detail::hcExpandKernel<true, false>;
+        recordCountedHC(static_cast<cudaStream_t>(stream), reinterpret_cast<const void *>(function),
             args, cuda_detail::kThreads, CountedHCWork::HiddenColumns);
     }
 }

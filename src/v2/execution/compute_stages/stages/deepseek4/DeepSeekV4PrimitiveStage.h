@@ -62,11 +62,21 @@ public:
         int hc, hidden;
         Qwen4ExpFloatBinding block, post, comb, trunk, output;
     };
-    /** @brief Expand embeddings into the trunk. */
+    /** @brief Optional participant-local publication of prompt image embeddings. */
+    struct HCImageEmbedding
+    {
+        int bankRows, mapRows;
+        deepseek4::ImageSentinelIds ids;
+        Qwen4ExpIntInput tokens, positions;
+        Qwen4ExpFloatBinding bank; ///< [bankRows, hidden] admitted live input.
+        Qwen4ExpIntBinding map;    ///< [mapRows] bank row + 1 (0 = vocabulary lookup).
+    };
+    /** @brief Expand the selected vocabulary or prompt-image row into the trunk. */
     struct HCExpand
     {
         int hc, hidden;
         Qwen4ExpFloatBinding input, output;
+        std::optional<HCImageEmbedding> image;
     };
     /** @brief In-place per-head RMS (optional gain), partial RoPE and optional QAT rounding. */
     struct HeadNormRope
@@ -150,20 +160,6 @@ public:
         deepseek4::ImageSentinelIds imageIds{};
     };
     /**
-     * @brief Vision: overwrite image-sentinel embedding rows from the request bank.
-     * @details The bank and its position map are request-admission inputs; the
-     * embedding is updated in place before the hyper-connection expansion.
-     */
-    struct ImageMerge
-    {
-        int width, bankRows, mapRows;
-        deepseek4::ImageSentinelIds imageIds;
-        Qwen4ExpIntInput tokens, positions;
-        Qwen4ExpFloatBinding bank;                  ///< [bankRows, width].
-        Qwen4ExpIntBinding map;                     ///< [mapRows] bank row + 1 (0 = token embedding).
-        Qwen4ExpFloatBinding embedding;             ///< [M, width], in place.
-    };
-    /**
      * @brief Publish the forward's real rows to the canonical cache sequence frontier (GPU).
      * @details DeepSeek-V4 attention state lives in model-owned banks, so the
      * cache holds no attention layers and no append advances its frontier.
@@ -202,7 +198,7 @@ public:
     /** @brief Closed operation set; absent operands cannot be represented. */
     using Operation = std::variant<HCRead, HCWrite, HCExpand, HeadNormRope, CompressorStore, CompressorPool,
                                    RawStore, IndexerTopK, SparseAttention, GroupedProjection, Route,
-                                   AdvanceSequenceFrontier, ImageMerge>;
+                                   AdvanceSequenceFrontier>;
     /** @brief Immutable graph configuration. */
     struct Params
     {
