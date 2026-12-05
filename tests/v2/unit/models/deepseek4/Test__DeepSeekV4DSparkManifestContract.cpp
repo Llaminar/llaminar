@@ -7,6 +7,8 @@
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.h"
 #include "tensors/BlockStructures.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
@@ -797,6 +799,71 @@ protected:
     /** @return No runtime observations. */
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
 };
+}
+
+TEST(DeepSeekV4DSparkWeightPlan, CPUExactTargetStorageRejectsMissingWrongAndAliasedRoots)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    auto model = deepSeekV4MetadataFixture();
+    const auto draft = draftDirectory(model);
+    const DeepSeekV4DSparkManifest manifest(model, draft);
+    const DeepSeekV4Config target(model);
+    const auto device = DeviceId::cpu();
+    constexpr int width = 3, contextLimit = 256;
+    EXPECT_THROW((void)DSparkCPUExactTargetStorage(manifest, target, device, contextLimit, 0), std::invalid_argument);
+    EXPECT_THROW((void)DSparkCPUExactTargetStorage(manifest, target, device, contextLimit, manifest.window() + 1), std::invalid_argument);
+    EXPECT_THROW((void)DSparkCPUExactTargetStorage(manifest, target, DeviceId::cuda(0), contextLimit, width), std::invalid_argument);
+    const DSparkCPUExactTargetStorage storage(manifest, target, device, contextLimit, width);
+    ASSERT_EQ(storage.pending()->geometry().maxRows, width);
+    ASSERT_EQ(storage.pending()->bankLayout().contextLimit(), contextLimit);
+    std::vector<GraphArenaStorageEntry> roots(storage.pending()->entries().begin(), storage.pending()->entries().end());
+    roots.insert(roots.end(), storage.operands().begin(), storage.operands().end());
+    EXPECT_EQ(storage.operands().back().descriptor.shape, (std::vector<std::size_t>{width, static_cast<std::size_t>(target.vocab())}));
+    initCPUBackend(-1);
+    MPIContext mpi(0, 1);
+    TensorFactory factory(mpi);
+    constexpr auto owner = PhysicalMemoryOwner::ActivationArena;
+    const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
+        .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
+    enum class Layout { Exact, MissingPosition, ShortLogits, AliasedPositions };
+    for (const auto layout : {Layout::Exact, Layout::MissingPosition, Layout::ShortLogits, Layout::AliasedPositions})
+    {
+        SCOPED_TRACE(static_cast<int>(layout));
+        PhysicalMemoryPlanBuilder plan;
+        auto actual = roots;
+        for (auto &entry : actual)
+        {
+            if (layout == Layout::ShortLogits && entry.id == B::ALL_POSITION_LOGITS) --entry.descriptor.shape[0];
+            plan.add(resource, owner, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, owner).physicalBytes());
+        }
+        auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+        BufferArena aliasOwner({.factory = &factory, .physical_memory_authority = memory});
+        BufferArena arena({.factory = &factory, .physical_memory_authority = memory});
+        if (layout == Layout::AliasedPositions)
+        {
+            // Alias-group metadata alone does not force the legacy CPU arena
+            // to share backing. Import the same admitted physical root twice.
+            ASSERT_TRUE(aliasOwner.registerBuffer(B::MTP_VERIFIER_INPUT_TOKENS, storage.operands().front().descriptor));
+            ASSERT_TRUE(aliasOwner.allocate());
+            auto shared = dynamic_cast<TensorBase &>(*aliasOwner.getTensor(B::MTP_VERIFIER_INPUT_TOKENS)).shared_from_this();
+            ASSERT_TRUE(arena.registerExternalBuffer(B::MTP_VERIFIER_INPUT_TOKENS, shared));
+            ASSERT_TRUE(arena.registerExternalBuffer(B::MTP_VERIFIER_POSITION_IDS, shared));
+        }
+        for (const auto &entry : actual)
+        {
+            if ((layout == Layout::MissingPosition && entry.id == B::MTP_VERIFIER_POSITION_IDS) ||
+                arena.isRegistered(entry.id))
+                continue;
+            ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
+        }
+        EXPECT_THROW(storage.requireMaterialized(arena), std::invalid_argument);
+        ASSERT_TRUE(arena.allocate());
+        if (layout == Layout::AliasedPositions)
+            ASSERT_EQ(arena.getTensor(B::MTP_VERIFIER_POSITION_IDS)->raw_data(), arena.getTensor(B::MTP_VERIFIER_INPUT_TOKENS)->raw_data());
+        if (layout == Layout::Exact) EXPECT_NO_THROW(storage.requireMaterialized(arena));
+        else EXPECT_THROW(storage.requireMaterialized(arena), std::invalid_argument);
+    }
 }
 
 TEST(DeepSeekV4DSparkWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuffix)

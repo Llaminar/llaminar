@@ -28,7 +28,7 @@
 
 namespace llaminar2
 {
-namespace deepseek4 { class DeepSeekV4DSparkManifest; }
+namespace deepseek4 { class DeepSeekV4DSparkManifest; class DSparkCPUExactTargetFamily; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) graph builder. */
@@ -114,6 +114,7 @@ private:
     deepseek4::ImageSentinelIds imageSentinelIds() const;
     /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
     std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
+    friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
     struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
     using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest> cpu_capture_;

@@ -10485,6 +10485,21 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerif
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
     V2_Integration_DeepSeekV4CPUVerifierBankStageContract)
 
+set(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY "" CACHE PATH
+    "Directory with the authenticated target.gguf, draft.gguf and context.json for the native DSpark target replay")
+if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
+    add_executable(v2_test_deepseek4_cpu_exact_target_forward
+        integration/models/deepseek4/Test__DeepSeekV4CPUExactTargetForward.cpp)
+    target_link_libraries(v2_test_deepseek4_cpu_exact_target_forward PRIVATE llaminar2_core GTest::gtest)
+    add_v2_test(V2_Integration_DeepSeekV4CPUExactTargetForwardReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
+            --gtest_filter=DeepSeekV4CPUExactTargetForwardReplay.OriginalGroupedLogitsHCTapeAndBanksMatchSingletonHistory
+        LABELS "V2;Integration;DeviceFree;CPU;DeepSeekV4;MTP;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUExactTargetForwardReplay)
+endif()
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
