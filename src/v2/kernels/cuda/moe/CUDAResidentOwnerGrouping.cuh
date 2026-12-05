@@ -47,6 +47,7 @@ namespace llaminar2
          * @param a Original router/runtime/descriptor owners and admitted dimensions.
          * @param rows Exact active prefix after the router join.
          * @pre All lanes of uniform 256-thread CTAs in one cooperative parent participate.
+         * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
         __device__ void resetResidentOwnerCounts(const ResidentOwnerGrouping &a, unsigned rows);
 
@@ -55,6 +56,7 @@ namespace llaminar2
          * @param a Same binding used to clear counts, with the original captured runtime.
          * @param rows Same exact active prefix.
          * @pre Counts have globally joined; runtime execution-bank ownership is unchanged.
+         * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
         __device__ void countResidentOwnerRoutes(const ResidentOwnerGrouping &a, unsigned rows);
 

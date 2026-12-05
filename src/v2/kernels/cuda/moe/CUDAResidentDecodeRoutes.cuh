@@ -41,6 +41,7 @@ namespace llaminar2
          * @pre The scored route planes are complete. Exactly one CTA calls this role uniformly.
          * @details The parent joins this publication before any sibling CTA reads the local ledger.
          * A CPU-owned slot is left inactive only in the explicitly declared colocated service role.
+         * @post Every warp of the calling CTA is reconverged, so aligned barriers may follow.
          */
         __device__ void publishResidentDecodeRoutePlan(const ResidentDecodeRoutes &routes);
 
