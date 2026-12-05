@@ -1722,6 +1722,26 @@ namespace llaminar2
         return scratch_row;
     }
 
+    QwenGraphBase::TerminalHeadInput QwenGraphBase::addTerminalHeadInputToGraph(
+        ComputeGraph &graph, const ForwardInput &input, const std::string &upstream, DeviceId device)
+    {
+        // Hybrid Q16's live residual is the source; the terminal view is FP32
+        // and must retain the actual producer even when row selection aliases it.
+        TensorBase *source = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
+            ? buffers_.layer_buffers.residual : buffers_.current_hidden;
+        const BufferId source_id = source == buffers_.layer_buffers.residual
+            ? BufferId::RESIDUAL : BufferId::HIDDEN_STATE;
+        TensorBase *const normalized = buffers_.layer_buffers.normalized;
+        const int rows = input.batch_size * input.seq_len;
+        const auto norm = addFinalNormToGraph(graph, source, normalized, upstream, rows, device,
+                                              source_id, input.sequence_lengths_device);
+        std::string producer = norm;
+        TensorBase *const selected = maybeAddLMHeadRowSelect(graph, norm, normalized, rows,
+            input.real_seq_len, input.bucket_seq_len, device, producer,
+            input.sequence_lengths_device, input.seq_len);
+        return {.rows = selected, .producer = std::move(producer)};
+    }
+
     // =============================================================================
     // GraphConfig Helper Methods
     // =============================================================================
@@ -2438,45 +2458,7 @@ namespace llaminar2
             setup_timing.end(3, category_started);
         }
 
-        // -------------------------------------------------------------------------
-        // Stage 3: Final RMSNorm
-        // -------------------------------------------------------------------------
-        // IMPORTANT:
-        // - In HybridQ16, the live activation stream is Q16_1 in buffers_.layer_buffers.residual.
-        // - Our Q16_1 RMSNorm kernel is Q16_1 input -> FP32 output.
-        // Therefore final_norm must:
-        //   1) read from the correct activation stream (residual for HybridQ16)
-        //   2) write out-of-place into the FP32 normalized buffer
-        TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                           ? buffers_.layer_buffers.residual
-                                           : buffers_.current_hidden;
-        const BufferId final_norm_input_id =
-            (final_norm_input == buffers_.layer_buffers.residual)
-                ? BufferId::RESIDUAL
-                : BufferId::HIDDEN_STATE;
-
-        prev_node = addFinalNormToGraph(
-            graph,
-            final_norm_input,
-            buffers_.layer_buffers.normalized,
-            prev_node,
-            total_tokens,
-            device,
-            final_norm_input_id,
-            input.sequence_lengths_device);
-
-        std::string lm_head_dependency = prev_node;
-        TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-            graph,
-            prev_node,
-            buffers_.layer_buffers.normalized,
-            total_tokens,
-            input.real_seq_len,
-            input.bucket_seq_len,
-            device,
-            lm_head_dependency,
-            input.sequence_lengths_device,
-            input.seq_len);
+        const auto [lm_head_input, lm_head_dependency] = addTerminalHeadInputToGraph(graph, input, prev_node, device);
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)
@@ -2807,37 +2789,7 @@ namespace llaminar2
         // -------------------------------------------------------------------------
         if (has_lm_head)
         {
-            // Final RMSNorm
-            TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                               ? buffers_.layer_buffers.residual
-                                               : buffers_.current_hidden;
-            const BufferId final_norm_input_id =
-                (final_norm_input == buffers_.layer_buffers.residual)
-                    ? BufferId::RESIDUAL
-                    : BufferId::HIDDEN_STATE;
-
-            prev_node = addFinalNormToGraph(
-                graph,
-                final_norm_input,
-                buffers_.layer_buffers.normalized,
-                prev_node,
-                total_tokens,
-                device,
-                final_norm_input_id,
-                input.sequence_lengths_device);
-
-            std::string lm_head_dependency = prev_node;
-            TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-                graph,
-                prev_node,
-                buffers_.layer_buffers.normalized,
-                total_tokens,
-                input.real_seq_len,
-                input.bucket_seq_len,
-                device,
-                lm_head_dependency,
-                input.sequence_lengths_device,
-                input.seq_len);
+            const auto [lm_head_input, lm_head_dependency] = addTerminalHeadInputToGraph(graph, input, prev_node, device);
 
             // LM Head (with optional Column-Parallel + AllGather)
             bool use_column_parallel =
@@ -3220,37 +3172,8 @@ namespace llaminar2
                     throw std::runtime_error("LM head weights not initialized for unified PP graph");
                 }
 
-                // Final RMSNorm
-                TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                                   ? buffers_.layer_buffers.residual
-                                                   : buffers_.current_hidden;
-                const BufferId final_norm_input_id =
-                    (final_norm_input == buffers_.layer_buffers.residual)
-                        ? BufferId::RESIDUAL
-                        : BufferId::HIDDEN_STATE;
-
-                prev_node = addFinalNormToGraph(
-                    graph,
-                    final_norm_input,
-                    buffers_.layer_buffers.normalized,
-                    prev_node,
-                    total_tokens,
-                    stage_device,
-                    final_norm_input_id,
-                    input.sequence_lengths_device);
-
-                std::string lm_head_dependency = prev_node;
-                TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-                    graph,
-                    prev_node,
-                    buffers_.layer_buffers.normalized,
-                    total_tokens,
-                    input.real_seq_len,
-                    input.bucket_seq_len,
-                    stage_device,
-                    lm_head_dependency,
-                    input.sequence_lengths_device,
-                    input.seq_len);
+                const auto [lm_head_input, lm_head_dependency] = addTerminalHeadInputToGraph(
+                    graph, input, prev_node, stage_device);
 
                 // LM Head
                 bool use_column_parallel = useColumnParallelLMHeadForGraph(buffers_.logits_local);

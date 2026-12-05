@@ -1105,6 +1105,27 @@ namespace llaminar2
             int request_row_stride = 0,
             BufferId input_buffer_id = BufferId::NORMALIZED) const;
 
+        /** @brief The physical LM-head input and its exact graph producer. */
+        struct TerminalHeadInput
+        {
+            TensorBase *rows;          ///< Normalized or selected arena-owned rows, never newly allocated here.
+            std::string producer;      ///< Last stage that publishes the selected view.
+        };
+
+        /**
+         * @brief Append terminal normalization and select the LM-head row view.
+         * @param graph Participant-local graph that owns the terminal stages.
+         * @param input Original forward row geometry and optional device-owned lengths.
+         * @param upstream Producer of the final activation stream.
+         * @param device Participant that owns the head and its arena.
+         * @return Bound input rows and the dependency required by their consumer.
+         * @details Full, partial, and unified PP forwards use the same policy.
+         *          Standalone head graphs already receive normalized rows and do
+         *          not enter this builder.
+         */
+        [[nodiscard]] TerminalHeadInput addTerminalHeadInputToGraph(
+            ComputeGraph &graph, const ForwardInput &input, const std::string &upstream, DeviceId device);
+
         /**
          * @brief Append the typed graph-owned MTP verifier transaction.
          *
