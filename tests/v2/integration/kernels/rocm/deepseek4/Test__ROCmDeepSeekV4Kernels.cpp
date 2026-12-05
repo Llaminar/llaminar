@@ -3,7 +3,7 @@
  * @brief Native ROCm DeepSeek-V4 corpus oracle suite (CPU bundle reference).
  *
  * Mirrors the CUDA oracle suite for the operations the HIP corpus implements:
- *  - hcRead / hcWrite / hcExpand vs the CPU bundle (byte exact),
+ *  - HC read/write CPU parity plus byte-exact native replay and expansion,
  *  - rawStore byte-exact packing with the last-window overwrite rule,
  *  - compressorPool chunking invariance (ratio 4 and 128, both streams),
  *  - indexerTopK bit-identical scores, tie-to-lowest-id selection and
@@ -245,7 +245,8 @@ TEST_F(ROCmDeepSeekV4Kernels, FloatingDecodeOutputAndHCReplay)
     }
 }
 
-TEST_F(ROCmDeepSeekV4Kernels, HyperConnectionsMatchCPU)
+/** @test Match the CPU HC formula and reproduce the same native reductions byte-for-byte after capture. */
+TEST_F(ROCmDeepSeekV4Kernels, HyperConnectionArithmeticReplay)
 {
     const int rows = 4, hc = 3, hidden = 64;
     auto trunk = randomVector(static_cast<std::size_t>(rows) * hc * hidden, 41, 1.0f);
@@ -264,32 +265,75 @@ TEST_F(ROCmDeepSeekV4Kernels, HyperConnectionsMatchCPU)
     DeviceBuffer<float> dTrunk(trunk.size()), dMixes(mixes.size()), dScale(scale.size()), dBase(base.size());
     DeviceBuffer<float> dGain(gain.size()), dMixed(cpuMixed.size()), dOut(cpuOut.size()), dPost(cpuPost.size());
     DeviceBuffer<float> dComb(cpuComb.size());
-    gpu_->hcRead({{rows, nullptr}, hc, hidden, false, 1e-6f, 1e-6f, 12, upload(dTrunk, trunk), upload(dMixes, mixes),
-                  upload(dScale, scale), upload(dBase, base), upload(dGain, gain), 1e-6f, dMixed.data, dOut.data,
-                  dPost.data, dComb.data}, stream_);
-    HIP_OK(hipStreamSynchronize(stream_));
-    EXPECT_EQ(download(dMixed), cpuMixed);
-    EXPECT_EQ(download(dOut), cpuOut);
-    EXPECT_EQ(download(dPost), cpuPost);
-    EXPECT_EQ(download(dComb), cpuComb);
+    const HCReadArgs read{{rows, nullptr}, hc, hidden, false, 1e-6f, 1e-6f, 12, upload(dTrunk, trunk),
+        upload(dMixes, mixes), upload(dScale, scale), upload(dBase, base), upload(dGain, gain), 1e-6f,
+        dMixed.data, dOut.data, dPost.data, dComb.data};
 
     auto block = randomVector(rows * hidden, 46, 1.0f);
     std::vector<float> cpuWrite(rows * hc * hidden);
     cpu_->hcWrite({{rows, nullptr}, hc, hidden, block.data(), cpuPost.data(), cpuComb.data(), trunk.data(),
                    cpuWrite.data()}, nullptr);
     DeviceBuffer<float> dBlock(block.size()), dWrite(cpuWrite.size());
-    gpu_->hcWrite({{rows, nullptr}, hc, hidden, upload(dBlock, block), dPost.data, dComb.data, dTrunk.data,
-                   dWrite.data}, stream_);
-    HIP_OK(hipStreamSynchronize(stream_));
-    EXPECT_EQ(download(dWrite), cpuWrite);
+    const HCWriteArgs write{{rows, nullptr}, hc, hidden, upload(dBlock, block), dPost.data, dComb.data,
+        dTrunk.data, dWrite.data};
 
     auto input = randomVector(rows * hidden, 47, 1.0f);
     std::vector<float> cpuExpand(rows * hc * hidden);
     cpu_->hcExpand({{rows, nullptr}, hc, hidden, input.data(), cpuExpand.data()}, nullptr);
     DeviceBuffer<float> dInput(input.size()), dExpand(cpuExpand.size());
-    gpu_->hcExpand({{rows, nullptr}, hc, hidden, upload(dInput, input), dExpand.data}, stream_);
-    HIP_OK(hipStreamSynchronize(stream_));
-    EXPECT_EQ(download(dExpand), cpuExpand);
+    const HCExpandArgs expand{{rows, nullptr}, hc, hidden, upload(dInput, input), dExpand.data};
+    const auto publish = [&] {
+        gpu_->hcRead(read, stream_);
+        gpu_->hcWrite(write, stream_);
+        gpu_->hcExpand(expand, stream_);
+    };
+    publish();
+    // CPU RMS accumulates in binary64 with sqrt/divide; HIP uses a fixed
+    // binary32 CTA tree and v_rsq_f32. Those different contracts do not have
+    // identical rounding. Keep the existing cross-backend RMS error scale;
+    // byte identity is required for the same native arithmetic below.
+    const auto cpuParity = [](const auto &got, const auto &ref) {
+        ASSERT_EQ(got.size(), ref.size());
+        for (std::size_t i = 0; i < got.size(); ++i)
+            EXPECT_NEAR(got[i], ref[i], 2e-5f * std::max(1.0f, std::fabs(ref[i]))) << "element " << i;
+    };
+    const auto fixedMixed = download(dMixed), fixedOut = download(dOut), fixedPost = download(dPost);
+    const auto fixedComb = download(dComb), fixedWrite = download(dWrite), fixedExpand = download(dExpand);
+    cpuParity(fixedMixed, cpuMixed);
+    cpuParity(fixedOut, cpuOut);
+    cpuParity(fixedPost, cpuPost);
+    cpuParity(fixedComb, cpuComb);
+    cpuParity(fixedWrite, cpuWrite);
+    EXPECT_EQ(std::memcmp(fixedExpand.data(), cpuExpand.data(), cpuExpand.size() * sizeof(float)), 0);
+
+    CapturedGraph captured;
+    HIP_OK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+    publish();
+    HIP_OK(hipStreamEndCapture(stream_, &captured.graph));
+    HIP_OK(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0));
+    for (const float poison : {-7.0f, -11.0f})
+    {
+        const std::vector<float> hiddenInit(dOut.count, poison), postInit(dPost.count, poison);
+        const std::vector<float> combInit(dComb.count, poison), trunkInit(dWrite.count, poison);
+        upload(dMixed, hiddenInit);
+        upload(dOut, hiddenInit);
+        upload(dPost, postInit);
+        upload(dComb, combInit);
+        upload(dWrite, trunkInit);
+        upload(dExpand, trunkInit);
+        HIP_OK(hipGraphLaunch(captured.exec, stream_));
+        const auto checkBytes = [&](const auto &buffer, const auto &ref) {
+            const auto got = download(buffer);
+            ASSERT_EQ(got.size(), ref.size());
+            EXPECT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)), 0);
+        };
+        checkBytes(dMixed, fixedMixed);
+        checkBytes(dOut, fixedOut);
+        checkBytes(dPost, fixedPost);
+        checkBytes(dComb, fixedComb);
+        checkBytes(dWrite, fixedWrite);
+        checkBytes(dExpand, fixedExpand);
+    }
 }
 
 TEST_F(ROCmDeepSeekV4Kernels, RawStorePacksByteExactAndKeepsTheLastWindow)
