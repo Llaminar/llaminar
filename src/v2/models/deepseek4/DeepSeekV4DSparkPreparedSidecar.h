@@ -119,6 +119,7 @@ private:
     friend class DSparkCPUCommittedContextGraph;
     friend class DSparkCUDACommittedContext;
     friend class DSparkCUDADraftIngress;
+    friend class DSparkCUDABlockAttention;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;

@@ -12,6 +12,8 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/ops/CUDAEmbeddingKernelT.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
@@ -41,7 +43,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
+#include <cstring>
 #include <cstdlib>
+#include <set>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -500,13 +505,15 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
     }
 }
 
+#include "DeepSeekV4DSparkCUDABlockAttentionReplay.inc"
+
 /** @brief Each fixture lane tests one independently publishable owner contract. */
-enum class Proof { Weights, Tape, CommittedContext, DraftIngress };
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
     const bool joined = proof == Proof::CommittedContext, tape = proof == Proof::Tape || joined;
-    const bool ingress = proof == Proof::DraftIngress;
+    const bool ingress = proof == Proof::DraftIngress, attention = proof == Proof::DraftAttention;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -597,6 +604,17 @@ void verifyOriginalCUDAOwners(Proof proof)
             ingressBytes + sizeof(std::int32_t) + outputs[2].descriptor.sizeBytes());
         plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, ingressOracle.totalPhysicalBytes());
     }
+    std::vector<GraphArenaStorageEntry> attentionRoots;
+    std::size_t attentionBytes = 0;
+    if (attention)
+    {
+        const auto roots = DSparkCUDABlockAttention::declareActivations(quote.manifest(), device);
+        attentionRoots.assign(roots.begin(), roots.end());
+        attentionRoots.push_back(DSparkCUDADraftIngress::declareOutputs(quote.manifest(), device).front());
+        attentionRoots.push_back(ringStorage);
+        for (const auto &entry : attentionRoots) attentionBytes += entry.descriptor.sizeBytes();
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, attentionBytes);
+    }
     source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
     retirement.admitted = true;
     model->concreteWeightManager()->installPhysicalMemoryAuthority(memory);
@@ -625,6 +643,29 @@ void verifyOriginalCUDAOwners(Proof proof)
         EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
         EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
+        if (attention)
+        {
+            auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
+            ASSERT_TRUE(runner);
+            const auto draftOwner = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
+            const auto before = memory->claimedBytes(device, arenaOwner, fresh);
+            const auto &native = worker.worker();
+            native->submitAndWait([&] {
+                BufferArena arena({.factory = runner->tensorFactory(), .physical_memory_authority = memory});
+                const auto stream = native->defaultStream();
+                for (const auto &entry : attentionRoots)
+                {
+                    const auto type = entry.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
+                    auto root = TransferEngine::instance().admitGPUActivationRoot(entry.descriptor.shape, type, worker, stream);
+                    ASSERT_TRUE(arena.registerExternalBuffer(entry.id, std::move(root)));
+                }
+                ASSERT_TRUE(arena.allocate());
+                EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, attentionBytes);
+                ASSERT_NO_FATAL_FAILURE(replayCUDADraftBlockAttention(arena, draftOwner, worker));
+            });
+            EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh), before);
+        }
         if (ingress)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
@@ -716,5 +757,11 @@ TEST(CUDADeepSeekV4DSparkCommittedContextReplay, OriginalNativeSuffixJoinsBefore
 TEST(CUDADeepSeekV4DSparkDraftIngressReplay, OriginalTargetVocabularyAndControllerOwnDraftRows)
 {
     verifyOriginalCUDAOwners(Proof::DraftIngress);
+}
+
+/** @test Replay the exact fixed draft rows with their original per-layer sink and live packed window. */
+TEST(CUDADeepSeekV4DSparkDraftBlockAttentionReplay, OriginalLayerOwnsPackedWindowAndSinks)
+{
+    verifyOriginalCUDAOwners(Proof::DraftAttention);
 }
 } // namespace llaminar2::test
