@@ -273,13 +273,22 @@ __global__ __launch_bounds__(256,1) void consumeFused(
     }
     __syncthreads();
     if(!s_ok)return;
+    constexpr std::uint64_t kMaxLdsNativeBytes = 4096u;
+    alignas(16) __shared__ std::uint32_t s_native[kMaxLdsNativeBytes / 4u];
     const std::uint64_t bytes=s_nativeBytes;
+    const bool use_lds = (bytes <= kMaxLdsNativeBytes);
     for(std::uint64_t word=threadIdx.x;word<bytes/4;word+=256)
-        reinterpret_cast<std::uint32_t *>(a.nativeScratch)[word]=
-            fresh(reinterpret_cast<const std::uint32_t *>(a.channel.nativeRows)+word);
+    {
+        const std::uint32_t w = fresh(reinterpret_cast<const std::uint32_t *>(a.channel.nativeRows)+word);
+        reinterpret_cast<std::uint32_t *>(a.nativeScratch)[word] = w;
+        if(use_lds) s_native[word] = w;
+    }
     if(threadIdx.x<bytes%4)
-        reinterpret_cast<unsigned char *>(a.nativeScratch)[bytes/4*4+threadIdx.x]=
-            fresh(reinterpret_cast<const unsigned char *>(a.channel.nativeRows)+bytes/4*4+threadIdx.x);
+    {
+        const unsigned char b = fresh(reinterpret_cast<const unsigned char *>(a.channel.nativeRows)+bytes/4*4+threadIdx.x);
+        reinterpret_cast<unsigned char *>(a.nativeScratch)[bytes/4*4+threadIdx.x] = b;
+        if(use_lds) reinterpret_cast<unsigned char *>(s_native)[bytes/4*4+threadIdx.x] = b;
+    }
     __threadfence_block();
     __syncthreads();
     if(threadIdx.x==0)
@@ -288,9 +297,25 @@ __global__ __launch_bounds__(256,1) void consumeFused(
         release(&a.channel.acknowledgement->consumedSequence,s_issued);
     }
     const std::uint64_t size=s_idCount*static_cast<std::uint64_t>(width);
-    for(std::uint64_t i=threadIdx.x;i<size;i+=256)
-        a.output[i]=lookup_detail::decode<Format>(
-            a.nativeScratch+(i/width)*a.channel.rowBytes,static_cast<int>(i%width),tables);
+    const std::byte *decode_src = use_lds ? reinterpret_cast<const std::byte *>(s_native) : a.nativeScratch;
+    const unsigned uwidth = static_cast<unsigned>(width);
+    if(size <= 0xFFFFFFFFULL)
+    {
+        const unsigned usize = static_cast<unsigned>(size);
+        for(unsigned i=threadIdx.x;i<usize;i+=256u)
+        {
+            const unsigned row = i / uwidth;
+            const unsigned col = i - row * uwidth;
+            a.output[i]=lookup_detail::decode<Format>(
+                decode_src+static_cast<std::size_t>(row)*a.channel.rowBytes,static_cast<int>(col),tables);
+        }
+    }
+    else
+    {
+        for(std::uint64_t i=threadIdx.x;i<size;i+=256)
+            a.output[i]=lookup_detail::decode<Format>(
+                decode_src+(i/width)*a.channel.rowBytes,static_cast<int>(i%width),tables);
+    }
 }
 /** @brief Publish explicit complete-parent service close after all response acknowledgements. */
 __global__ void terminalClose(ImmutableLookupCloseArgs a)

@@ -97,13 +97,61 @@ __device__ __forceinline__ void branchNormBody(BranchRMSNormArgs a)
  __shared__ float sums[kThreads];
  branch_norm_native::task(a.input,a.gain,a.output,a.hidden,a.epsilon,task,sums);
 }
+#if defined(QFN_ROCM)
+__global__ __launch_bounds__(kThreads, 4) void normKernel(BranchRMSNormArgs a)
+{
+    const auto task = static_cast<std::size_t>(blockIdx.x);
+    if (task / 4 >= static_cast<std::size_t>(liveRows(a.extent))) return;
+    __shared__ float sums[kThreads];
+    constexpr unsigned kMaxRegStrides = 10u;
+    const unsigned hidden = static_cast<unsigned>(a.hidden);
+    if (__builtin_expect(hidden <= kMaxRegStrides * kThreads, 1))
+    {
+        const unsigned lane = threadIdx.x;
+        const auto base = task * hidden;
+        const float *in_row = a.input + base;
+        const float *gain_row = a.gain + (task % 4) * hidden;
+        float *out_row = a.output + base;
+        float vals[kMaxRegStrides];
+        float partial = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < kMaxRegStrides; ++k)
+        {
+            const unsigned ch = lane + k * kThreads;
+            if (ch < hidden)
+            {
+                const float v = in_row[ch];
+                vals[k] = v;
+                partial = fmaf(v, v, partial);
+            }
+        }
+        const float sum = branch_norm_native::squareSum<
+            branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(partial, sums, lane, true);
+        const float inverse = branch_norm_native::normalizationInverse(sum, a.hidden, a.epsilon);
+#pragma unroll
+        for (unsigned k = 0; k < kMaxRegStrides; ++k)
+        {
+            const unsigned ch = lane + k * kThreads;
+            if (ch < hidden)
+                out_row[ch] = branch_norm_native::normalizedElement(vals[k], inverse, gain_row[ch]);
+        }
+        return;
+    }
+    branch_norm_native::task(a.input, a.gain, a.output, a.hidden, a.epsilon, task, sums);
+}
+#else
 __global__ __launch_bounds__(kThreads, 2) void normKernel(BranchRMSNormArgs a)
 {
     branchNormBody(a);
 
 }
+#endif
 /** @brief Retain original norm producer grid and publish each branch's exact K32 blocks. */
+#if defined(QFN_ROCM)
+__global__ __launch_bounds__(kThreads,4) void normSingleQ8Kernel(BranchRMSNormSingleQ8Args args) {
+#else
 __global__ __launch_bounds__(kThreads,2) void normSingleQ8Kernel(BranchRMSNormSingleQ8Args args) {
+#endif
  const auto a=args.norm;
  const auto task=static_cast<std::size_t>(blockIdx.x);
  if(task/4>=static_cast<std::size_t>(liveRows(a.extent)))return;
@@ -126,64 +174,92 @@ __global__ __launch_bounds__(kThreads,2) void normSingleQ8Kernel(BranchRMSNormSi
      const float *in_row = a.input + base;
      const float *gain_row = a.gain + (task % 4) * hidden;
      float *out_row = a.output + base;
-     const bool vec4 = ((hidden & 3u) == 0u) &&
+     const bool vec4_q8 = ((hidden & 31u) == 0u) &&
          (((reinterpret_cast<std::uintptr_t>(in_row) |
             reinterpret_cast<std::uintptr_t>(gain_row) |
-            reinterpret_cast<std::uintptr_t>(out_row)) & 15u) == 0u);
-     float partial = 0.0f;
-     if (__builtin_expect(vec4, 1))
+            reinterpret_cast<std::uintptr_t>(out_row)) & 15u) == 0u) &&
+         ((reinterpret_cast<std::uintptr_t>(args.codes + base) & 3u) == 0u);
+     if (__builtin_expect(vec4_q8, 1))
      {
          const unsigned vh = hidden >> 2;
          const auto *in4 = reinterpret_cast<const float4 *>(in_row);
          auto *lds4 = reinterpret_cast<float4 *>(post_lds);
-         for (unsigned i = lane; i < vh; i += kThreads)
-             lds4[i] = in4[i];
-         __syncthreads();
+         float4 cache[3];
+#pragma unroll
+         for (unsigned k = 0; k < 3; ++k)
+         {
+             const unsigned i = lane + k * kThreads;
+             if (i < vh)
+             {
+                 const float4 v = in4[i];
+                 lds4[i] = v;
+                 cache[k] = v;
+             }
+         }
+         asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+         float partial = 0.0f;
          for (unsigned ch = lane; ch < hidden; ch += kThreads)
          {
              const float v = post_lds[ch];
              partial = fmaf(v, v, partial);
          }
-     }
-     else
-     {
-         for (unsigned ch = lane; ch < hidden; ch += kThreads)
+         const float sum = branch_norm_native::squareSum<
+             branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(partial, sums, lane, true);
+         const float inverse = branch_norm_native::normalizationInverse(sum, a.hidden, a.epsilon);
+         const auto *gain4 = reinterpret_cast<const float4 *>(gain_row);
+         auto *out4 = reinterpret_cast<float4 *>(out_row);
+         auto *code4 = reinterpret_cast<std::uint32_t *>(args.codes + base);
+         float *sc_out = args.scales + base / 32u;
+         const unsigned lane8 = lane & 7u;
+#pragma unroll
+         for (unsigned k = 0; k < 3; ++k)
          {
-             const float v = in_row[ch];
-             post_lds[ch] = v;
-             partial = fmaf(v, v, partial);
+             const unsigned i = lane + k * kThreads;
+             if (i < vh)
+             {
+                 const float4 p = cache[k];
+                 const float4 g = gain4[i];
+                 const float4 nv = make_float4(
+                     branch_norm_native::normalizedElement(p.x, inverse, g.x),
+                     branch_norm_native::normalizedElement(p.y, inverse, g.y),
+                     branch_norm_native::normalizedElement(p.z, inverse, g.z),
+                     branch_norm_native::normalizedElement(p.w, inverse, g.w));
+                 out4[i] = nv;
+                 float maximum = fmaxf(fmaxf(fabsf(nv.x), fabsf(nv.y)), fmaxf(fabsf(nv.z), fabsf(nv.w)));
+                 maximum = fmaxf(maximum, __shfl_xor(maximum, 4, 8));
+                 maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 8));
+                 maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 8));
+                 const float scale = rocm::decode_equivalent::q8Scale(maximum);
+                 const float inv_s = 1.0f / scale;
+                 if (lane8 == 0u) sc_out[i >> 3] = scale;
+                 const std::uint32_t q0 = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                     rocm::decode_equivalent::quantizeQ8(nv.x, inv_s)));
+                 const std::uint32_t q1 = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                     rocm::decode_equivalent::quantizeQ8(nv.y, inv_s)));
+                 const std::uint32_t q2 = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                     rocm::decode_equivalent::quantizeQ8(nv.z, inv_s)));
+                 const std::uint32_t q3 = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                     rocm::decode_equivalent::quantizeQ8(nv.w, inv_s)));
+                 code4[i] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+             }
          }
+         return;
+     }
+     float partial = 0.0f;
+     for (unsigned ch = lane; ch < hidden; ch += kThreads)
+     {
+         const float v = in_row[ch];
+         post_lds[ch] = v;
+         partial = fmaf(v, v, partial);
      }
      const float sum = branch_norm_native::squareSum<
          branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(partial, sums, lane, true);
      const float inverse = branch_norm_native::normalizationInverse(sum, a.hidden, a.epsilon);
-     if (__builtin_expect(vec4, 1))
+     for (unsigned ch = lane; ch < hidden; ch += kThreads)
      {
-         const unsigned vh = hidden >> 2;
-         auto *lds4 = reinterpret_cast<float4 *>(post_lds);
-         const auto *gain4 = reinterpret_cast<const float4 *>(gain_row);
-         auto *out4 = reinterpret_cast<float4 *>(out_row);
-         for (unsigned i = lane; i < vh; i += kThreads)
-         {
-             const float4 p = lds4[i];
-             const float4 g = gain4[i];
-             const float4 nv = make_float4(
-                 branch_norm_native::normalizedElement(p.x, inverse, g.x),
-                 branch_norm_native::normalizedElement(p.y, inverse, g.y),
-                 branch_norm_native::normalizedElement(p.z, inverse, g.z),
-                 branch_norm_native::normalizedElement(p.w, inverse, g.w));
-             out4[i] = nv;
-             lds4[i] = nv;
-         }
-     }
-     else
-     {
-         for (unsigned ch = lane; ch < hidden; ch += kThreads)
-         {
-             const float nv = branch_norm_native::normalizedElement(post_lds[ch], inverse, gain_row[ch]);
-             out_row[ch] = nv;
-             post_lds[ch] = nv;
-         }
+         const float nv = branch_norm_native::normalizedElement(post_lds[ch], inverse, gain_row[ch]);
+         out_row[ch] = nv;
+         post_lds[ch] = nv;
      }
      __syncthreads();
      const unsigned q_lane = lane & 31u, q_warp = lane >> 5;
@@ -952,16 +1028,26 @@ __global__ __launch_bounds__(kThreads, 2) void nextWindowHashKernel(
     output[i]=static_cast<std::int64_t>(hash%policy.moduli[head]+policy.offsets[head]);
 }
 /** @brief Fixed-lane similarity reduction followed by coalesced gated-value stores. */
+#if defined(QFN_ROCM)
+__global__ __launch_bounds__(kThreads, 4) void gateKernel(PLEGateArgs a)
+#else
 __global__ __launch_bounds__(kThreads, 2) void gateKernel(PLEGateArgs a)
+#endif
 {
     const auto task = static_cast<std::size_t>(blockIdx.x);
     if (task / 4 >= static_cast<std::size_t>(liveRows(a.extent))) return;
-    const auto base = task * a.hidden;
+    const unsigned hidden = static_cast<unsigned>(a.hidden);
+    const auto base = task * hidden;
     const unsigned lane = threadIdx.x;
     float partial = 0.0f;
-    for (unsigned channel = lane; channel < static_cast<unsigned>(a.hidden); channel += kThreads)
+    for (unsigned channel = lane; channel < hidden; channel += kThreads)
         partial = fmaf(a.normalizedKey[base + channel], a.normalizedQuery[base + channel], partial);
     __shared__ float sums[kThreads];
+#if defined(QFN_ROCM)
+    // WaveOwnsBothRoots preserves the exact 256-lane __fadd_rn tree order in 2 LDS-only barriers (down from 8).
+    const float total = branch_norm_native::squareSum<
+        branch_norm_native::SquareSumPublication::WaveOwnsBothRoots>(partial, sums, lane, true);
+#else
     sums[lane] = partial;
     __syncthreads();
 #pragma unroll
@@ -970,12 +1056,29 @@ __global__ __launch_bounds__(kThreads, 2) void gateKernel(PLEGateArgs a)
         if (lane < stride) sums[lane] = __fadd_rn(sums[lane], sums[lane + stride]);
         __syncthreads();
     }
-    const float similarity = sums[0] / sqrtf(static_cast<float>(a.hidden));
+    const float total = sums[0];
+#endif
+    const float similarity = total / sqrtf(static_cast<float>(a.hidden));
     const float sign = similarity > 0 ? 1.0f : (similarity < 0 ? -1.0f : 0.0f);
     const float gate = sigmoid(sign * sqrtf(fmaxf(fabsf(similarity), 1e-6f)));
-    const auto valueBase = (task / 4) * a.hidden;
-    for (unsigned channel = lane; channel < static_cast<unsigned>(a.hidden); channel += kThreads)
-        a.gated[base + channel] = gate * a.value[valueBase + channel];
+    const auto valueBase = (task / 4) * hidden;
+    const float *val_row = a.value + valueBase;
+    float *out_row = a.gated + base;
+    if (__builtin_expect(((hidden & 3u) == 0u) &&
+        (((reinterpret_cast<std::uintptr_t>(val_row) | reinterpret_cast<std::uintptr_t>(out_row)) & 15u) == 0u), 1))
+    {
+        const unsigned vh = hidden >> 2;
+        const auto *val4 = reinterpret_cast<const float4 *>(val_row);
+        auto *out4 = reinterpret_cast<float4 *>(out_row);
+        for (unsigned i = lane; i < vh; i += kThreads)
+        {
+            const float4 v = val4[i];
+            out4[i] = make_float4(gate * v.x, gate * v.y, gate * v.z, gate * v.w);
+        }
+        return;
+    }
+    for (unsigned channel = lane; channel < hidden; channel += kThreads)
+        out_row[channel] = gate * val_row[channel];
 }
 /** @brief Evaluate four chronological dilated taps without candidate-row dependence. */
 __global__ __launch_bounds__(kThreads, 2) void convKernel(PLEConvArgs a)
@@ -1008,6 +1111,20 @@ __global__ __launch_bounds__(kThreads, 2) void commitConvKernel(ConvHistoryCommi
     const auto channel = i % channels;
     a.outputHistory[i] = source < 0 ? a.priorHistory[(source + 9) * channels + channel]
                                   : a.candidates[source * channels + channel];
+}
+/** @brief Coalesced 2D float4 history-tail commit with zero 64-bit divisions. */
+__global__ __launch_bounds__(kThreads, 4) void commitConvKernel2DVec4(ConvHistoryCommitArgs a)
+{
+    const unsigned vc = static_cast<unsigned>(a.channels >> 2);
+    const unsigned col = blockIdx.x * kThreads + threadIdx.x;
+    if (col >= vc) return;
+    const unsigned dst_slot = blockIdx.y;
+    const auto accepted = static_cast<std::ptrdiff_t>(acceptedRows(a.prefix));
+    const auto source = accepted - 9 + static_cast<std::ptrdiff_t>(dst_slot);
+    const float4 v = source < 0
+        ? reinterpret_cast<const float4 *>(a.priorHistory)[static_cast<std::size_t>(source + 9) * vc + col]
+        : reinterpret_cast<const float4 *>(a.candidates)[static_cast<std::size_t>(source) * vc + col];
+    reinterpret_cast<float4 *>(a.outputHistory)[static_cast<std::size_t>(dst_slot) * vc + col] = v;
 }
 /** @brief Publish two raw token IDs; all other GPU lanes remain inactive. */
 __global__ __launch_bounds__(kThreads, 2) void commitTokenKernel(TokenHistoryCommitArgs a)
@@ -1221,6 +1338,18 @@ public:
     void commitConvHistory(const ConvHistoryCommitArgs &a, void *stream) const override
     {
         detail::validate(a);
+        const bool vec4 = ((a.channels & 3) == 0) &&
+            (((reinterpret_cast<std::uintptr_t>(a.priorHistory) |
+               reinterpret_cast<std::uintptr_t>(a.candidates) |
+               reinterpret_cast<std::uintptr_t>(a.outputHistory)) & 15u) == 0u);
+        if (vec4)
+        {
+            const unsigned vc = static_cast<unsigned>(a.channels >> 2);
+            const dim3 grid((vc + kThreads - 1u) / kThreads, 9u);
+            commitConvKernel2DVec4<<<grid, kThreads, 0, explicitStream(stream)>>>(a);
+            checkLaunch();
+            return;
+        }
         commitConvKernel<<<blocks(static_cast<std::size_t>(9) * a.channels), kThreads, 0,
                            explicitStream(stream)>>>(a);
         checkLaunch();

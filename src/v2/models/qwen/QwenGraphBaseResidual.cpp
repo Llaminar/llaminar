@@ -462,11 +462,15 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         readBuffers(buffers_.layer_buffers, hidden, input_buffer_id,
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
-    if (device.is_gpu() && rows > 1 && forward_input_construction_ &&
-        forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
-        (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
-         forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition) &&
-        !dependency.empty())
+    const bool lower_tail_write_norm = !dependency.empty() && forward_input_construction_ &&
+        ((device.is_gpu() && rows > 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)) ||
+         (device.is_rocm() && rows == 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+          forward_input_construction_->execution_role == ForwardExecutionRole::MainInference));
+    if (lower_tail_write_norm)
     {
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);
     }

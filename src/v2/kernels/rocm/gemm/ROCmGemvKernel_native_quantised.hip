@@ -1254,6 +1254,42 @@ __global__ __launch_bounds__(MaxThreads, MinBlocksPerCU) void gemv_native_q8_fus
 }
 
 /**
+ * @brief High-occupancy zero-LDS 64-thread NT Q8_0 M=1 partials producer for narrow-N HC-down.
+ *
+ * Launches `dim3(N / 32, partitions, 1)` single-wave64 CTAs (e.g. `10 x 16 = 160` CTAs across
+ * all 60 CUs on MI50) with zero LDS, zero barriers, 3-in-flight NT `int4` weight loads, and
+ * L1/scalar-cached activation reads, writing partition-major partials directly to L2 for the
+ * exact `nativeM1HCDownReducePublish` epilogue (0-ULP bit-identical).
+ */
+template<bool HasWork>
+__global__ __launch_bounds__(64, 8) void gemv_native_q8_nt_partials_kernel_t(
+    const int8_t* __restrict__ A, const uint8_t* __restrict__ payload,
+    const uint16_t* __restrict__ scales, float* __restrict__ partials,
+    const float* __restrict__ block_scales, int N, int K, int partitions,
+    llaminar2::ProjectionRowWork work)
+{
+    if constexpr (HasWork)
+        if (!llaminar2::projectionWorkRowIsActiveUniform(work, 0)) return;
+
+    const unsigned lane = threadIdx.x;
+    const unsigned col_local = lane >> 1;
+    const unsigned half = lane & 1u;
+    const int part = static_cast<int>(blockIdx.y);
+    const int blocks = K >> 5;
+    const int per = (blocks + partitions - 1) / partitions;
+    const int b0 = part * per;
+    const int b1 = min(b0 + per, blocks);
+    const int col = (static_cast<int>(blockIdx.x) << 5) + static_cast<int>(col_local);
+    const int n_safe = (col < N) ? col : (N - 1);
+
+    const float part_val = rocm_q8_accum_nt_3deep(
+        reinterpret_cast<const int4*>(A), block_scales,
+        payload, scales, N, n_safe, half, b0, b1);
+    if (half == 0u && col < N)
+        partials[static_cast<size_t>(part) * static_cast<size_t>(N) + static_cast<size_t>(col)] = part_val;
+}
+
+/**
  * @brief High-occupancy kb==1 cached Q6_K M=1 GEMV with pure-VALU v_perm_b32 decode,
  * overlapped payload+metadata loads, and wave-uniform superblock-d caching (zero LDS, zero partials).
  */
@@ -1689,6 +1725,12 @@ void launchNativeQuantisedSerialGeometry(
         }
 
         bool used_fused_kb = false;
+        llaminar2::rocm::NativeQ8SerialKernelLaunch actual_producer{};
+        const auto make_launch = [](const void *function, const char *name, int gx, int gy, int threads)
+        {
+            return llaminar2::rocm::NativeQ8SerialKernelLaunch{
+                function, name, gx, gy, 1, threads, 1, 1};
+        };
         if constexpr(FMT==NATIVE_QUANTISED_Q8_0&&CPT==1&&(TN==64||TN==128))
         {
             if(loads==Loads::K32ContributionTile4x32)
@@ -1705,12 +1747,13 @@ void launchNativeQuantisedSerialGeometry(
                     A,payload,meta.primary,output,partials,scale_a,block_scales,N,K,kb,work);
             else if(loads==Loads::Original)
             {
-                if(!g_native_q8_serial_scope&&!prepared&&!deferred&&
-                   kb>=1&&kb<=16&&N>=128&&(K&31)==0&&K>0&&K<=12288&&
-                   ((reinterpret_cast<std::uintptr_t>(A)&15u)==0u)&&
-                   ((reinterpret_cast<std::uintptr_t>(payload)&15u)==0u))
+                const size_t blocks = static_cast<size_t>(K >> 5);
+                const bool aligned_nt = ((reinterpret_cast<std::uintptr_t>(A)&15u)==0u)&&
+                    ((reinterpret_cast<std::uintptr_t>(payload)&15u)==0u);
+                if(!g_native_q8_serial_scope&&!prepared&&!deferred&&aligned_nt&&
+                   (K&31)==0&&K>0&&K<=12288&&
+                   ((kb==1&&N>=128)||(kb>=2&&kb<=16&&N>=512&&blocks>=static_cast<size_t>(kb))))
                 {
-                    const size_t blocks = static_cast<size_t>(K >> 5);
                     const size_t base_lds = (blocks << 1) * sizeof(int4) + blocks * sizeof(float);
                     if(kb==1)
                     {
@@ -1718,30 +1761,61 @@ void launchNativeQuantisedSerialGeometry(
                         hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_kb1_nt_kernel_t<HasWork>),
                             dim3(grid_ctas,1,1),dim3(128,1,1),base_lds,static_cast<hipStream_t>(stream),
                             A,payload,meta.primary,output,scale_a,block_scales,N,K,work);
+                        actual_producer = make_launch(
+                            reinterpret_cast<const void*>(gemv_native_q8_kb1_nt_kernel_t<HasWork>),
+                            HasWork ? "gemv_native_q8_kb1_nt_kernel_t<true>" : "gemv_native_q8_kb1_nt_kernel_t<false>",
+                            grid_ctas, 1, 128);
                     }
                     else
                     {
                         const int grid_ctas = (N + 31) / 32;
                         const size_t dyn_lds = base_lds + static_cast<size_t>(kb) * 32u * sizeof(float);
-                        if(kb<=4)
+                        if(kb<=4) {
                             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_fused_kb_kernel_t<256,4,HasWork>),
                                 dim3(grid_ctas,1,1),dim3(64*kb,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                                 A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,work);
-                        else if(kb<=8)
+                            actual_producer = make_launch(
+                                reinterpret_cast<const void*>(gemv_native_q8_fused_kb_kernel_t<256,4,HasWork>),
+                                "gemv_native_q8_fused_kb_kernel_t<256,4>", grid_ctas, 1, 64 * kb);
+                        } else if(kb<=8) {
                             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_fused_kb_kernel_t<512,2,HasWork>),
                                 dim3(grid_ctas,1,1),dim3(64*kb,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                                 A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,work);
-                        else
+                            actual_producer = make_launch(
+                                reinterpret_cast<const void*>(gemv_native_q8_fused_kb_kernel_t<512,2,HasWork>),
+                                "gemv_native_q8_fused_kb_kernel_t<512,2>", grid_ctas, 1, 64 * kb);
+                        } else {
                             hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_fused_kb_kernel_t<1024,1,HasWork>),
                                 dim3(grid_ctas,1,1),dim3(64*kb,1,1),dyn_lds,static_cast<hipStream_t>(stream),
                                 A,payload,meta.primary,output,scale_a,block_scales,N,K,kb,work);
+                            actual_producer = make_launch(
+                                reinterpret_cast<const void*>(gemv_native_q8_fused_kb_kernel_t<1024,1,HasWork>),
+                                "gemv_native_q8_fused_kb_kernel_t<1024,1>", grid_ctas, 1, 64 * kb);
+                        }
                     }
                     used_fused_kb = true;
                 }
+                else if(!g_native_q8_serial_scope&&!prepared&&deferred&&aligned_nt&&
+                   kb>=2&&kb<=16&&N>=64&&(K&31)==0&&K>0&&block_scales)
+                {
+                    const int grid_ctas = (N + 31) / 32;
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_nt_partials_kernel_t<HasWork>),
+                        dim3(grid_ctas,kb,1),dim3(64,1,1),0,static_cast<hipStream_t>(stream),
+                        A,payload,meta.primary,partials,block_scales,N,K,kb,work);
+                    actual_producer = make_launch(
+                        reinterpret_cast<const void*>(gemv_native_q8_nt_partials_kernel_t<HasWork>),
+                        HasWork ? "gemv_native_q8_nt_partials_kernel_t<true>" : "gemv_native_q8_nt_partials_kernel_t<false>",
+                        grid_ctas, kb, 64);
+                }
                 else if(!g_native_q8_serial_scope&&!prepared&&kb==1&&N>=16384)
+                {
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_q8_pair_int4_kernel_t<TN,HasWork>),
                         dim3(grid_n,kb,1),dim3(TN*2,1,1),0,static_cast<hipStream_t>(stream),
                         A,payload,meta.primary,output,partials,scale_a,block_scales,N,K,kb,work);
+                    actual_producer = make_launch(
+                        reinterpret_cast<const void*>(gemv_native_q8_pair_int4_kernel_t<TN,HasWork>),
+                        "gemv_native_q8_pair_int4_kernel_t", grid_n, kb, TN * 2);
+                }
                 else
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv_native_quantised_kernel_t<TN,CPT,FMT,HasWork>),
                         dim3(grid_n,kb,1),block,0,static_cast<hipStream_t>(stream),
@@ -1832,8 +1906,11 @@ void launchNativeQuantisedSerialGeometry(
             .blocks_per_partition = b_per, .nonempty_partitions = nonempty,
             .partial_elements = kb > 1 ? std::size_t(kb) * N : 0u,
             .stream = stream,
-            .producer = launch(symbols.producer, symbols.producer_name,grid_n,kb,producer_spec.block_threads),
-            .reducer = kb > 1 && !deferred ? launch(symbols.reducer, symbols.reducer_name,1+(N-1)/TN,1,TN/CPT)
+            .producer = actual_producer.function
+                ? actual_producer
+                : launch(symbols.producer, symbols.producer_name,grid_n,kb,producer_spec.block_threads),
+            .reducer = (kb > 1 && !deferred && !used_fused_kb)
+                ? launch(symbols.reducer, symbols.reducer_name,1+(N-1)/TN,1,TN/CPT)
                 : llaminar2::rocm::NativeQ8SerialKernelLaunch{}};
     }
     });
