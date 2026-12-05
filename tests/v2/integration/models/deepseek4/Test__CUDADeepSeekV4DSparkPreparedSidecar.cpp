@@ -7,6 +7,17 @@
  * the cold paired target graph's same-store HC tape publication contract.
  */
 #include "backends/BackendManager.h"
+#include "backends/IGPUGraphCapture.h"
+#include "backends/cuda/CUDAGraphCapture.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/DeviceGraphExecutor.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
+#include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
+#include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.h"
 #include "backends/HardwareInventory.h"
 #include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
@@ -26,9 +37,18 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <cuda_runtime_api.h>
+
+/** @brief Independent original fixed-shape CUDA arithmetic used only as a control. */
+extern "C" bool cudaNativeQuantisedPrefill_fp32_withPolicy(const std::int8_t *, const std::uint8_t *,
+    llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes, float *, const float *, const std::int32_t *,
+    int, int, int, float, float, const float *, const float *, std::uint8_t, std::uint8_t, int, void *, CUDAPrefillContext *);
 
 namespace llaminar2::test
 {
@@ -50,11 +70,231 @@ struct OriginalSourceRetirement
         catch (...) { std::terminate(); }
     }
 };
+/** @brief Native replay and independent exact-row control for the two production publication nodes. */
+void replayCUDACommittedContext(ComputeGraph &observed, const std::string &predecessor, ForwardInput input,
+    BufferArena &arena, const deepseek4::DeepSeekV4DSparkPreparedSidecar &draft, IWorkerGPUContext &worker,
+    const std::shared_ptr<PhysicalMemoryAuthority> &memory, const SerialWorkspaceFamilyPlan &plan)
+{
+    using namespace deepseek4;
+    using B = BufferId;
+    const auto &m = draft.manifest();
+    const auto device = draft.device();
+    auto *backend = getBackendFor(device);
+    const auto stream = static_cast<cudaStream_t>(input.device_state_publication_stream);
+    auto context = IDeviceContext::create(device, 1);
+    ASSERT_TRUE(backend && stream && context);
+    const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
+    const auto upload = [&](B id, const void *p, std::size_t bytes) {
+        ASSERT_LE(bytes, tensor(id).size_bytes());
+        ASSERT_TRUE(backend->hostToDeviceOnStream(tensor(id).gpu_data_ptr(), p, bytes, device.ordinal, stream));
+        arena.markWritten(id, device, stream);
+    };
+    constexpr const char *contextName = "dspark_cuda_counted_committed_context";
+    const auto terminal = observed.terminalNode();
+    auto *suffix = observed.getNode(contextName), *frontier = observed.getNode(terminal);
+    ASSERT_TRUE(suffix && frontier && suffix != frontier);
+    EXPECT_EQ(suffix->dependencies, (std::vector<std::string>{predecessor}));
+    EXPECT_EQ(frontier->dependencies, (std::vector<std::string>{contextName}));
+    EXPECT_EQ(frontier->stage->type(), ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER);
+    const auto *sites = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(suffix->stage.get());
+    ASSERT_TRUE(sites);
+    const auto nSites = sites->cudaLiveArrivalSites();
+    ASSERT_GT(nSites, 0u);
+
+    constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
+    constexpr auto execution = PhysicalMemoryOwner::ExecutionWorkspace;
+    const auto before = memory->claimedBytes(device, execution, fresh);
+    auto workspace = std::make_unique<DeviceWorkspaceManager>(device, plan.totalPhysicalBytes(), memory);
+    ASSERT_TRUE(workspace->allocateSerialFamily(plan));
+    ASSERT_EQ(memory->claimedBytes(device, execution, fresh) - before, plan.totalPhysicalBytes());
+    dynamic_cast<IWorkspaceConsumer &>(*suffix->stage).bindWorkspace(workspace.get());
+    ComputeGraph fragment;
+    fragment.addNode(contextName, std::move(suffix->stage), device);
+    fragment.addNode(terminal, std::move(frontier->stage), device);
+    fragment.addDependency(terminal, contextName);
+    fragment.setTerminalNode(terminal);
+
+    const auto root = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY"));
+    ASSERT_EQ(sha256FileHex(root / "context.json"), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
+    const auto trace = nlohmann::json::parse(std::ifstream(root / "context.json"));
+    const auto tape = trace.at("features").get<std::vector<std::vector<float>>>();
+    const auto layout = m.contextLayout();
+    ASSERT_EQ(trace.at("endpoints"), nlohmann::json({4,19,20}));
+    ASSERT_EQ(trace.at("window"), layout.window());
+    ASSERT_EQ(tape.size(), 20u);
+    std::vector<std::uint8_t> initial(layout.ringBytes(), 0x5a), seen(initial.size()), want(initial.size());
+    std::vector<float> captureRows(static_cast<std::size_t>(layout.window()) * m.captureWidth(), -777.f);
+    std::vector<std::int32_t> positions(input.seq_len, -1);
+    std::array<std::int32_t, 2> geometry{0, input.seq_len};
+    auto *const cacheCount = input.kv_cache->deviceSequenceCachedTokenCountPtr();
+    ASSERT_TRUE(cacheCount);
+    const auto synchronize = [&] { return backend->synchronizeStream(stream, device.ordinal); };
+    ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_GEOMETRY, geometry.data(), sizeof(geometry)));
+    ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_POSITION_IDS, positions.data(), positions.size() * sizeof(int)));
+    ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
+    ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_RING, initial.data(), initial.size()));
+
+    auto native = worker.createGraphCapture(stream);
+    auto *cudaGraph = dynamic_cast<CUDAGraphCapture *>(native.get());
+    ASSERT_TRUE(cudaGraph);
+    DeviceGraphExecutor executor;
+    executor.setArena(&arena);
+    ASSERT_TRUE(executor.captureRetainedGraphFragment(fragment, context.get(), native.get(), "DSpark committed suffix and frontier"));
+    ASSERT_TRUE(native->instantiate());
+    EXPECT_EQ(cudaGraph->loweredLiveLaunchSiteCount(), nSites);
+    ::testing::Test::RecordProperty("committed_suffix_graph_nodes", std::to_string(native->nodeCount()));
+
+    // The oracle uses the same prepared original payload, but ordinary fixed
+    // activation packing, projection, normalization and store. It cannot
+    // select the counted implementation. These calls run only in this test.
+    auto fixedPrefill = std::unique_ptr<CUDAPrefillContext, decltype(&cudaPrefillContext_destroy)>{
+        cudaPrefillContext_create(device.ordinal), cudaPrefillContext_destroy};
+    ASSERT_TRUE(fixedPrefill);
+    constexpr auto partials = GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS;
+    cudaPrefillContext_bindWorkspace(fixedPrefill.get(), static_cast<float *>(workspace->getBuffer(partials)),
+        workspace->getBufferSize(partials));
+    auto *const a = static_cast<std::int8_t *>(workspace->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+    auto *const sa = static_cast<float *>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+    auto *const fc = static_cast<float *>(workspace->getBuffer("dspark.context.fc_rows"));
+    auto *const kv = static_cast<float *>(workspace->getBuffer("dspark.context.kv_rows"));
+    auto *const pos = static_cast<const std::int32_t *>(tensor(B::PREFILL_CHUNK_POSITION_IDS).gpu_data_ptr());
+    const auto kernels = createCUDADeepSeekV4Kernels();
+    ASSERT_TRUE(a && sa && fc && kv && kernels);
+    std::uint8_t *control = nullptr;
+    ASSERT_EQ(cudaMalloc(reinterpret_cast<void **>(&control), initial.size()), cudaSuccess);
+    const auto controlOwner = std::unique_ptr<std::uint8_t, decltype(&cudaFree)>(control, cudaFree);
+    using G = DSparkGlobalWeight;
+    using S = DSparkStageWeight;
+    const auto pack = [&](const float *values, int used, int width) {
+        return cudaQuantGemm_quantizeActivationsBlockwise_rows(values, a, sa, used, width, device.ordinal, stream, nullptr);
+    };
+    const auto project = [&](ITensorGemm &kernel, int used, float *out) {
+        DeviceNativeQuantisedMatrixDesc matrix{};
+        if (!kernel.inspectPreparedNativeQuantisedMatrixDesc(matrix)) return false;
+        return cudaNativeQuantisedPrefill_fp32_withPolicy(a, matrix.payload, native_quantised_scale::metadataPlanes(matrix), out, sa,
+            nullptr, used, matrix.n, matrix.k, 1.f, 0.f, nullptr, nullptr, matrix.codebook_id, matrix.arithmeticPolicyCodebookId(),
+            device.ordinal, stream, fixedPrefill.get());
+    };
+    const auto gain = [](const WeightBinding &w, int width) {
+        if (!w.tensor || w.tensor->native_type() != TensorType::FP32 ||
+            w.tensor->size_bytes() != static_cast<std::size_t>(width) * sizeof(float))
+            throw std::invalid_argument("Fixed CUDA context oracle requires the original FP32 norm gain, not the projection payload");
+        return static_cast<const float *>(w.tensor->gpu_data_ptr());
+    };
+
+    const int pitch = std::min(input.seq_len, m.window()), dim = m.kvFormat().headDim;
+    const auto schedule = cuda::DSparkCommittedQ8Schedule::quote(dim, m.hidden(), pitch,
+        cudaHardwareMetadata().at(device.ordinal).sm_count);
+    const auto observe = [&](auto &bytes, const void *ptr) {
+        return backend->deviceToHostOnStream(bytes.data(), ptr, bytes.size() * sizeof(bytes[0]), device.ordinal, stream);
+    };
+    for (const auto counts : {std::array{19,0,1,0}, std::array{4,15,0,1}})
+    {
+        int base = 0;
+        ASSERT_TRUE(input.kv_cache->importModelStateFrontier(0, 0, stream));
+        ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_RING, initial.data(), initial.size()));
+        ASSERT_TRUE(backend->hostToDeviceOnStream(control, initial.data(), initial.size(), device.ordinal, stream));
+        ASSERT_TRUE(synchronize());
+        for (const int count : counts)
+        {
+            SCOPED_TRACE(::testing::Message() << "frontier " << base << ", count " << count);
+            geometry[0] = count;
+            const int used = std::min(count, m.window()), first = count - used;
+            std::fill(positions.begin(), positions.end(), -1);
+            std::fill(captureRows.begin(), captureRows.end(), -777.f);
+            for (int i = 0; i < count; ++i) positions[i] = base + i;
+            for (int i = 0; i < used; ++i)
+            {
+                const auto &features = tape.at(base + first + i);
+                ASSERT_EQ(features.size(), static_cast<std::size_t>(m.captureWidth()));
+                std::copy(features.begin(), features.end(), captureRows.begin() + i * m.captureWidth());
+            }
+            ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_GEOMETRY, geometry.data(), sizeof(geometry)));
+            ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_POSITION_IDS, positions.data(), positions.size() * sizeof(int)));
+            ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
+            ASSERT_TRUE(native->launch());
+            if (used)
+            {
+                const RowExtent shape{used, nullptr};
+                std::vector<std::uint32_t> gotFC(static_cast<std::size_t>(used) * m.hidden()), expectedFC(gotFC.size());
+                ASSERT_TRUE(observe(gotFC, fc));
+                std::vector<std::uint8_t> gotA(static_cast<std::size_t>(used) * m.hidden()), expectedA(gotA.size());
+                std::vector<std::uint32_t> gotScale(gotA.size() / 32u), expectedScale(gotScale.size());
+                std::vector<float> gotKV(schedule.partialElements ? schedule.partialElements : static_cast<std::size_t>(used) * dim);
+                ASSERT_TRUE(observe(gotA, a));
+                ASSERT_TRUE(observe(gotScale, sa));
+                ASSERT_TRUE(observe(gotKV, schedule.partialElements ? workspace->getBuffer(partials) : kv));
+                ASSERT_TRUE(pack(static_cast<const float *>(tensor(B::DSPARK_CONTEXT_CAPTURE).gpu_data_ptr()), used, m.captureWidth()));
+                ASSERT_TRUE(project(draft.globalGemm(G::MainProjection), used, fc));
+                kernels->headNormRope({.extent = shape, .heads = 1, .headDim = m.hidden(), .normalize = true, .eps = m.normEps(),
+                    .gain = gain(draft.global(G::MainNorm), m.hidden()), .rope = RopePolicy{.ropeDim = 0}, .data = fc}, stream);
+                ASSERT_TRUE(backend->deviceToHostOnStream(expectedFC.data(), fc, expectedFC.size() * sizeof(expectedFC[0]), device.ordinal, stream));
+                ASSERT_TRUE(synchronize());
+                const auto fcErr = std::mismatch(gotFC.begin(), gotFC.end(), expectedFC.begin());
+                if (fcErr.first != gotFC.end())
+                    ADD_FAILURE() << "first mismatched normalized FC word at " << (fcErr.first - gotFC.begin())
+                                  << ": " << *fcErr.first << " != " << *fcErr.second;
+                ASSERT_TRUE(pack(fc, used, m.hidden()));
+                ASSERT_TRUE(observe(expectedA, a));
+                ASSERT_TRUE(observe(expectedScale, sa));
+                ASSERT_TRUE(synchronize());
+                EXPECT_EQ(gotA == expectedA, true) << "native KV int8 activation";
+                EXPECT_EQ(gotScale == expectedScale, true) << "native KV scale activation";
+                for (std::size_t l = 0; l < m.stages(); ++l)
+                {
+                    ASSERT_TRUE(project(draft.stageGemm(l, S::KV), used, kv));
+                    if (l + 1 == m.stages())
+                    {
+                        std::vector<float> referenceKV(static_cast<std::size_t>(used) * dim);
+                        ASSERT_TRUE(observe(referenceKV, kv));
+                        ASSERT_TRUE(synchronize());
+                        std::size_t mismatches = 0;
+                        for (std::size_t i = 0; i < referenceKV.size(); ++i)
+                        {
+                            float value = gotKV[i];
+                            if (schedule.partialElements)
+                            {
+                                value = 0.f;
+                                for (int p = 0; p < schedule.partitions; ++p)
+                                    value += gotKV[i + static_cast<std::size_t>(p) * pitch * dim];
+                            }
+                            mismatches += std::bit_cast<std::uint32_t>(value) != std::bit_cast<std::uint32_t>(referenceKV[i]);
+                        }
+                        EXPECT_EQ(mismatches, 0u) << "last KV projection before epilogue, partition count " << schedule.partitions;
+                    }
+                    kernels->headNormRope({.extent = shape, .heads = 1, .headDim = m.kvFormat().headDim,
+                        .normalize = true, .eps = m.normEps(), .gain = gain(draft.stage(l, S::KVNorm), dim),
+                        .rope = m.rope(), .positions = pos + first, .data = kv}, stream);
+                    kernels->rawStore({.extent = shape, .format = m.kvFormat(), .window = m.window(), .positions = pos + first,
+                        .kv = kv, .ring = control + l * layout.stageBytes()}, stream);
+                }
+            }
+            int seenFrontier = -1;
+            ASSERT_TRUE(backend->deviceToHostOnStream(&seenFrontier, cacheCount, sizeof(seenFrontier), device.ordinal, stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(seen.data(), tensor(B::DSPARK_RING).gpu_data_ptr(), seen.size(), device.ordinal, stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(want.data(), control, want.size(), device.ordinal, stream));
+            ASSERT_TRUE(synchronize());
+            base += count;
+            EXPECT_EQ(seenFrontier, base);
+            const auto ringErr = std::mismatch(seen.begin(), seen.end(), want.begin());
+            if (ringErr.first != seen.end())
+                ADD_FAILURE() << "first mismatched packed KV byte at " << (ringErr.first - seen.begin())
+                              << ": " << +*ringErr.first << " != " << +*ringErr.second;
+        }
+    }
+    native.reset();
+    fragment = ComputeGraph{};
+    workspace.reset();
+    EXPECT_EQ(memory->claimedBytes(device, execution, fresh), before);
+}
+
 /** @brief Borrow the original arena machine and compare cold peer graph definitions with/without an HC tape. */
 void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena &arena,
     const std::shared_ptr<ModelContext> &model, const std::shared_ptr<IMPIContext> &mpi,
-    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar, int bucket, void *stream)
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar, int bucket, IWorkerGPUContext &worker,
+    const std::shared_ptr<PhysicalMemoryAuthority> &memory, const SerialWorkspaceFamilyPlan &workspace)
 {
+    void *const stream = worker.defaultStream();
     const auto device = sidecar->device();
     using B = BufferId;
     auto *cache = original.inferenceState().kv_cache.get();
@@ -105,7 +345,9 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
         });
         definition->setBuffers(bindings);
     }
-    ASSERT_NO_THROW(paired.sealCUDAPrefillHCTape(sidecar));
+    const bool joined = workspace.totalPhysicalBytes() != 0;
+    if (joined) ASSERT_NO_THROW(paired.sealCUDAPairedPrefill(sidecar));
+    else ASSERT_NO_THROW(paired.sealCUDAPrefillHCTape(sidecar));
     EXPECT_THROW(paired.sealCUDAPrefillHCTape(sidecar), std::invalid_argument);
     EXPECT_THROW(paired.setArena(graph->arena()), std::invalid_argument);
     auto foreign = input;
@@ -115,6 +357,12 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
     EXPECT_THROW((void)paired.buildForwardGraph(foreign, unused), std::invalid_argument);
     auto control = ordinary.buildForwardGraph(input, unused);
     auto observed = paired.buildForwardGraph(input, unused);
+    if (joined)
+    {
+        ASSERT_EQ(observed.getExecutionOrder().size(), control.getExecutionOrder().size() + 1u);
+        ASSERT_NO_FATAL_FAILURE(replayCUDACommittedContext(observed, control.terminalNode(), input, arena, *sidecar, worker, memory, workspace));
+        return;
+    }
     ASSERT_EQ(control.getExecutionOrder(), observed.getExecutionOrder());
     ASSERT_EQ(control.terminalNode(), observed.terminalNode());
     std::size_t tapes = 0;
@@ -135,8 +383,11 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
 }
 
 /** @brief Prepare actual original weights once and exercise the selected independent owner contract. */
-void verifyOriginalCUDAOwners(bool tape)
+enum class Proof { Weights, Tape, CommittedContext };
+
+void verifyOriginalCUDAOwners(Proof proof)
 {
+    const bool tape = proof != Proof::Weights, joined = proof == Proof::CommittedContext;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -204,7 +455,16 @@ void verifyOriginalCUDAOwners(bool tape)
     const PhysicalMemoryAllocatorIdentity deviceOwner{0, device}, hostOwner{0, DeviceId::cpu()};
     auto plan = quote.extendColdPlan(ordinaryPlan.physicalPlan(), deviceOwner, hostOwner);
     const auto tapeStorage = DeepSeekV4Graph::declareCUDAPrefillHCTape(quote.manifest(), device);
+    SerialWorkspaceFamilyPlan workspace;
     if (tape) plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, tapeStorage.descriptor.sizeBytes());
+    const auto ringStorage = DSparkCUDACommittedContext::declareRing(quote.manifest(), device);
+    if (joined)
+    {
+        workspace = DeviceWorkspaceManager::planSerialFamily({DSparkCUDACommittedContext::quoteWorkspace(quote.manifest(), device, activations)});
+        ASSERT_TRUE(workspace.valid());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, ringStorage.descriptor.sizeBytes());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, workspace.totalPhysicalBytes());
+    }
     source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
     retirement.admitted = true;
     model->concreteWeightManager()->installPhysicalMemoryAuthority(memory);
@@ -256,10 +516,18 @@ void verifyOriginalCUDAOwners(bool tape)
                     TensorType::FP32, worker, stream);
                 ASSERT_TRUE(root);
                 ASSERT_TRUE(view.registerExternalBuffer(tapeStorage.id, root));
+                if (joined)
+                {
+                    auto ring = TransferEngine::instance().admitGPUActivationRoot(ringStorage.descriptor.shape,
+                        TensorType::INT32, worker, stream);
+                    ASSERT_TRUE(ring);
+                    ASSERT_TRUE(view.registerExternalBuffer(ringStorage.id, std::move(ring)));
+                }
                 ASSERT_TRUE(view.allocate());
-                EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, tapeStorage.descriptor.sizeBytes());
+                EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before,
+                    tapeStorage.descriptor.sizeBytes() + (joined ? ringStorage.descriptor.sizeBytes() : 0u));
                 ASSERT_NO_FATAL_FAILURE(verifyCUDAPrefillHCTapeOwner(*runner, view, model, mpi, retainedDraft,
-                    activations, stream));
+                    activations, *native, memory, workspace));
             });
         }
     }
@@ -272,12 +540,18 @@ void verifyOriginalCUDAOwners(bool tape)
 /** @test The original source closes serial load staging and draft weight lifetimes. */
 TEST(CUDADeepSeekV4DSparkPreparedSidecarLifecycle, OriginalPairClaimsRetiresExactNativeWeights)
 {
-    verifyOriginalCUDAOwners(false);
+    verifyOriginalCUDAOwners(Proof::Weights);
 }
 
 /** @test Only manifested native FFN terminals publish the PMA-backed tape, with original graph topology. */
 TEST(CUDADeepSeekV4DSparkPrefillHCTapeContract, OriginalTicketAndArenaOwnSelectedPackedWrites)
 {
-    verifyOriginalCUDAOwners(true);
+    verifyOriginalCUDAOwners(Proof::Tape);
+}
+
+/** @test Replay the recorded tiny source through one retained FC/KV and frontier transaction. */
+TEST(CUDADeepSeekV4DSparkCommittedContextReplay, OriginalNativeSuffixJoinsBeforeFrontier)
+{
+    verifyOriginalCUDAOwners(Proof::CommittedContext);
 }
 } // namespace llaminar2::test

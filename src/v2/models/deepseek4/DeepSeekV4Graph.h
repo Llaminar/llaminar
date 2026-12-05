@@ -73,6 +73,12 @@ public:
      */
     void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
     /**
+     * @brief Seal the counted prefill's original tape → FC/KV → frontier transaction.
+     * @param sidecar Native paired source and immutable prepared operands on the admitted CUDA endpoint.
+     * @details The canonical arena already owns the fully accounted tape and packed ring.
+     */
+    void sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
+    /**
      * @brief Build the requested forward only after validating the exact verifier leaf contract.
      * @param input Original forward scope, including the borrowed committed cache for verification.
      * @param output Existing forward publication destination.
@@ -141,6 +147,8 @@ private:
     friend class DeviceGraphOrchestrator; ///< Retires all program and workspace borrowers before the arena.
     /** @brief Authenticate original request, chunk, and cache pointer lineage without reading device counts. */
     void requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const;
+    /** @brief Join the paired ring writes before the sole original cache-frontier publisher. */
+    void appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const;
     /** @brief Withdraw the paired definition after all its executable borrowers retire. */
     void retireCPUPairedPrefill() noexcept;
     struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
@@ -149,5 +157,7 @@ private:
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_; ///< Only an admitted ordinary target binds the joined prefill.
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cuda_prefill_tape_; ///< Immutable original pair owns the tape geometry.
+    enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
+    CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
 };
 } // namespace llaminar2

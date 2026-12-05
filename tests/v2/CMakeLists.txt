@@ -10640,7 +10640,7 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
         add_executable(v2_test_cuda_deepseek4_dspark_prepared_sidecar
             integration/models/deepseek4/Test__CUDADeepSeekV4DSparkPreparedSidecar.cpp
             e2e/parity/gtest_mpi_main.cpp)
-        target_link_libraries(v2_test_cuda_deepseek4_dspark_prepared_sidecar PRIVATE llaminar2_core GTest::gtest)
+        target_link_libraries(v2_test_cuda_deepseek4_dspark_prepared_sidecar PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkPreparedSidecarLifecycle
             COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
                 --gtest_filter=CUDADeepSeekV4DSparkPreparedSidecarLifecycle.OriginalPairClaimsRetiresExactNativeWeights
@@ -10653,8 +10653,15 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Contract"
             ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCommittedContextReplay
+            COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
+                --gtest_filter=CUDADeepSeekV4DSparkCommittedContextReplay.OriginalNativeSuffixJoinsBeforeFrontier
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay;ByteExact"
+            ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkPreparedSidecarLifecycle
-            V2_Integration_CUDA_DeepSeekV4DSparkPrefillHCTapeContract)
+            V2_Integration_CUDA_DeepSeekV4DSparkPrefillHCTapeContract
+            V2_Integration_CUDA_DeepSeekV4DSparkCommittedContextReplay)
     endif()
 endif()
 

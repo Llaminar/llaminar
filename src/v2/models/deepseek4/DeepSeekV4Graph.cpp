@@ -30,6 +30,7 @@
 #include "DeepSeekV4DSparkCPUTargetCapture.h"
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
+#include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "loaders/ModelContext.h"
 #include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
@@ -212,6 +213,20 @@ void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::Dee
 #endif
 }
 
+void DeepSeekV4Graph::sealCUDAPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+    if (!sidecar || !arena_ || !arena_->isAllocated() || !model_ctx_)
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs an original admitted model and arena");
+    const auto ring = deepseek4::DSparkCUDACommittedContext::declareRing(sidecar->manifest(), sidecar->device());
+    const auto source = model_ctx_->nativeContextPreparation();
+    const auto *root = dynamic_cast<const TensorBase *>(arena_->getTensor(ring.id));
+    if (!source || !root || root->native_type() != TensorType::INT32 || root->shape() != ring.descriptor.shape)
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill needs its exact original packed ring root");
+    TransferEngine::instance().requireGPUActivationRoot(*root, *source->memory(), sidecar->device());
+    sealCUDAPrefillHCTape(std::move(sidecar));
+    cuda_prefill_publication_ = CUDAPrefillPublication::JoinedContext;
+}
+
 void DeepSeekV4Graph::retireCPUPairedPrefill() noexcept
 {
     if (!cpu_prefill_sidecar_) return;
@@ -291,7 +306,37 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
              Qwen4ExpNativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
              {root(B::DSPARK_RING), B::DSPARK_RING}});
     }
+    if (cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        appendCUDAPairedPrefill(graph, input);
     return graph;
+}
+
+void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const ForwardInput &input) const
+{
+    const auto predecessor = graph.terminalNode();
+    const auto *edge = graph.getNode(predecessor);
+    if (!edge || edge->device != input.device || !input.kv_cache || !input.kv_cache->auxiliaryState() ||
+        input.kv_cache->first_layer_index() != 0 || input.kv_cache->n_layers() != config_.n_layers)
+        throw std::invalid_argument("DeepSeek-V4 paired CUDA prefill cannot replace its original target/cache authority");
+    auto context = deepseek4::DSparkCUDACommittedContext::makeStage(cuda_prefill_tape_, *arena_, input.seq_len);
+    const auto contextName = context->name();
+    graph.addNode(contextName, std::move(context), input.device);
+    graph.addDependency(contextName, predecessor);
+
+    // Every selected HC store precedes the original terminal. The paired
+    // context store must complete before the sole cache frontier is visible.
+    using B = BufferId;
+    using Stage = DeepSeekV4PrimitiveStage;
+    const auto bind = [&](B id) { return Qwen4ExpIntInput{Qwen4ExpIntBinding{
+        dynamic_cast<TensorBase &>(*arena_->getTensor(id)), id}}; };
+    const auto terminal = "layer" + std::to_string(config_.n_layers - 1) + "_sequence_frontier";
+    graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{.device_id = input.device,
+        .rows = {input.seq_len, bind(B::PREFILL_CHUNK_GEOMETRY)},
+        .operation = Stage::AdvanceSequenceFrontier{input.kv_cache, config_.n_layers - 1, bind(B::PREFILL_CHUNK_POSITION_IDS)}}), input.device);
+    graph.addDependency(terminal, contextName);
+    graph.setTerminalNode(terminal);
 }
 
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
@@ -710,7 +755,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // forward's real rows to its device frontier exactly once (GPU). CPU
     // execution keeps positions in the orchestrator's host state.
     const int terminal_layer = config_.pp_layer_offset + config_.n_layers - 1;
-    if (kv_cache && device.is_gpu() && layer_idx == terminal_layer)
+    const bool pairedFrontier = cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
+        forward_input_construction_ && modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
+        modelForwardInput().graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration;
+    if (kv_cache && device.is_gpu() && layer_idx == terminal_layer && !pairedFrontier)
         bank_writers.push_back(prim(prefix + "sequence_frontier", Stage::AdvanceSequenceFrontier{kv_cache, layer_idx,
             positions}, {prefix + "attention"}));
 

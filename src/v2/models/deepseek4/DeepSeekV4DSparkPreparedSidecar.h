@@ -90,6 +90,20 @@ public:
         return *kernel;
     }
 
+    /**
+     * @brief Borrow the original prepared per-layer matrix from the sidecar's own store.
+     * @param layer Exact manifested draft stage ordinal.
+     * @param role Source-authenticated matrix role; non-GEMM roles reject.
+     */
+    ITensorGemm &stageGemm(std::size_t layer, DSparkStageWeight role) const
+    {
+        const auto &binding = stage(layer, role);
+        auto *kernel = binding.prepared ? manager_->preparedWeightStore()->gemmKernel(*binding.prepared) : nullptr;
+        if (!kernel)
+            throw std::invalid_argument("DeepSeek-V4 DSpark: draft layer role has no original prepared GEMM");
+        return *kernel;
+    }
+
     /** @return The original authenticated sidecar geometry borrowed by its local graph. */
     const DeepSeekV4DSparkManifest &manifest() const noexcept { return *target_->concreteLoader().dsparkManifest(); }
     /** @return Exact admitted participant; never supplied a second time by a graph caller. */
@@ -103,6 +117,7 @@ private:
     /** @brief Publish only scoped native draft operands that do not have a packed provider. */
     void publishCUDARawOperands(const DSparkPairedWeightRequirements &quote, const PreparedGPUContextUsePermit &original);
     friend class DSparkCPUCommittedContextGraph;
+    friend class DSparkCUDACommittedContext;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;
