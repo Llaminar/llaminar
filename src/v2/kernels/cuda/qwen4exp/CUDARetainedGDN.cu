@@ -17,6 +17,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
+#include "kernels/cuda/qwen4exp/CUDARetainedQuantisedSubTile.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -97,78 +98,25 @@ namespace
         dst_codes[lane] = static_cast<int8_t>(q);
     }
 
-    /**
-     * @brief Compute one 8-column x 1-partition Q8_0 sub-tile with 256B coalesced warp loads
-     *        and 2-block software pipelining (4 lanes/col x int2 = 256B = 2 full 128B sectors).
-     */
-    __device__ __forceinline__ float accumulateQ8SubTile8(
-        const DeviceNativeQuantisedMatrixDesc &w,
-        const uint16_t *w_scales,
-        const int8_t *act_codes,
-        const float *act_scales,
-        unsigned col_sub,
-        unsigned blk_begin,
-        unsigned blk_end,
-        unsigned lane)
+    enum class GDNCodebookMode : uint8_t
     {
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned col_in_sub = lane >> 2; // 0..7
-        const unsigned q_part = lane & 3u;     // 0..3 (8 bytes = int2 per lane)
-        const unsigned col = col_sub + col_in_sub;
-        const bool valid_col = col < n;
-        if (blk_begin >= blk_end)
-            return 0.0f;
-
-        unsigned elem = blk_begin * n + col;
-        int2 w_cur = valid_col
-            ? reinterpret_cast<const int2 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[q_part]
-            : make_int2(0, 0);
-        uint16_t sc_cur = (q_part == 0u && valid_col) ? w_scales[elem] : 0u;
-
-        float sum = 0.0f;
-#pragma unroll 1
-        for (unsigned b = blk_begin; b < blk_end; ++b)
-        {
-            int2 w_next = make_int2(0, 0);
-            uint16_t sc_next = 0u;
-            if (b + 1u < blk_end)
-            {
-                const unsigned next_elem = elem + n;
-                if (valid_col)
-                {
-                    w_next = reinterpret_cast<const int2 *>(
-                        w.payload + static_cast<std::size_t>(next_elem) * 32u)[q_part];
-                    if (q_part == 0u)
-                        sc_next = w_scales[next_elem];
-                }
-            }
-            const int2 a2 = reinterpret_cast<const int2 *>(act_codes + b * 32u)[q_part];
-            int d = __dp4a(w_cur.x, a2.x, 0);
-            d = __dp4a(w_cur.y, a2.y, d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            d += __shfl_xor_sync(0xffffffffu, d, 2);
-            if (q_part == 0u && valid_col)
-            {
-                const float ws = __half2float(__ushort_as_half(sc_cur));
-                sum = __fadd_rn(sum,
-                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-            }
-            w_cur = w_next;
-            sc_cur = sc_next;
-            elem += n;
-        }
-        return sum;
-    }
+        Q8Only = 0,
+        Q6_Q8 = 1,
+        Q5_Q8 = 2,
+        Q6_Q6 = 3,
+        Q5_Q5 = 4,
+        General = 5
+    };
 
     /**
-     * @brief Zero-imbalance 32-column Q8_0 projection (4 sub-tiles x kb partitions across 8 warps).
+     * @brief Zero-imbalance 32-column Q8_0 / Q6_K / Q5_K projection (4 sub-tiles x kb partitions across 8 warps).
      *
      * For QKV (kb=10): 40 warp-tasks / 8 warps = 5 tasks/warp (100% balanced).
      * For Z   (kb=14): 56 warp-tasks / 8 warps = 7 tasks/warp (100% balanced).
      * Optionally fuses causal 4-tap ShortConv1d + SiLU directly from registers.
      */
-    template <bool InlineConv>
-    __device__ __forceinline__ void completeQ8Tile32(
+    template <uint8_t CodebookId, bool InlineConv>
+    __device__ __forceinline__ void completeFastTile32(
         const CUDARetainedGDNProjection &proj,
         unsigned col_base,
         const int8_t *act_codes,
@@ -182,27 +130,53 @@ namespace
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5;
         const unsigned lane = tid & 31u;
-        const unsigned col_in_sub = lane >> 2;
-        const unsigned q_part = lane & 3u;
-
         const auto &w = proj.weights;
         const unsigned n = static_cast<unsigned>(w.n);
         const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
         const unsigned kb = static_cast<unsigned>(proj.k_partitions);
         const unsigned bps = static_cast<unsigned>(proj.blocks_per_partition);
-        const auto *w_scales = static_cast<const uint16_t *>(w.scales);
 
-        const unsigned total_warp_tasks = 4u * kb;
-        for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+        if constexpr (CodebookId == 19u)
         {
-            const unsigned p = task >> 2;
-            const unsigned st = task & 3u;
-            const unsigned blk_begin = p * bps;
-            const unsigned blk_end = min(blocks, blk_begin + bps);
-            const float sum = accumulateQ8SubTile8(
-                w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
-            if (q_part == 0u)
-                partials[p][st * 8u + col_in_sub] = sum;
+            const unsigned col_in_sub = lane >> 2;
+            const unsigned q_part = lane & 3u;
+            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+            const unsigned total_warp_tasks = 4u * kb;
+            for (unsigned task = warp; task < total_warp_tasks; task += 8u)
+            {
+                const unsigned p = task >> 2;
+                const unsigned st = task & 3u;
+                const unsigned blk_begin = p * bps;
+                const unsigned blk_end = min(blocks, blk_begin + bps);
+                const float sum = subtile_detail::accumulateQ8SubTile8Pipelined(
+                    w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
+                if (q_part == 0u)
+                    partials[p][st * 8u + col_in_sub] = sum;
+            }
+        }
+        else
+        {
+            // 1-lane/col vectorized Q6_K/Q5_K: 32 contiguous cols/warp (768B/640B coalesced,
+            // 0 shuffles, 100% active metadata & FP32 publication, 4 CTAs/SM).
+            const unsigned col = col_base + lane;
+            for (unsigned p = warp; p < kb; p += 8u)
+            {
+                const unsigned blk_begin = p * bps;
+                const unsigned blk_end = min(blocks, blk_begin + bps);
+                float sum;
+                if constexpr (CodebookId == 8u)
+                {
+                    sum = subtile_detail::accumulateQ6KLaneRange(
+                        w, act_codes, act_scales, col, blk_begin, blk_end);
+                }
+                else
+                {
+                    static_assert(CodebookId == 7u);
+                    sum = subtile_detail::accumulateQ5KLaneRange(
+                        w, act_codes, act_scales, col, blk_begin, blk_end);
+                }
+                partials[p][lane] = sum;
+            }
         }
         __syncthreads();
 
@@ -241,10 +215,12 @@ namespace
     }
 
     /**
-     * @brief Single-wave coalesced Q8_0 projection for up to 16 columns using 2 lanes/col int4
-     *        (1 warp covers all cols_per_cta <= 16 of 1 K-partition in 1 pass, 1 shuffle/block).
+     * @brief Single-wave coalesced Q8_0 / Q6_K / Q5_K projection for up to 16 columns using
+     *        2 lanes/col (1 warp covers all cols_per_cta <= 16 of 1 K-partition in 1 pass,
+     *        with 2-block software pipelining on Q8_0).
      */
-    __device__ __forceinline__ void completeQ8TileDynamic16(
+    template <uint8_t CodebookId>
+    __device__ __forceinline__ void completeFastTileDynamic16(
         const CUDARetainedGDNProjection &proj,
         unsigned col_base,
         unsigned col_count,
@@ -253,51 +229,52 @@ namespace
         float (*partials)[16])
     {
         const unsigned tid = threadIdx.x;
-        const unsigned warp = tid >> 5;
-        const unsigned lane = tid & 31u;
-        const unsigned col_in_tile = lane >> 1; // 0..15
-        const unsigned half_part = lane & 1u;   // 0..1 (16B = int4 per lane)
-
         const auto &w = proj.weights;
         const unsigned n = static_cast<unsigned>(w.n);
         const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
         const unsigned kb = static_cast<unsigned>(proj.k_partitions);
         const unsigned bps = static_cast<unsigned>(proj.blocks_per_partition);
-        const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-        const unsigned col = col_base + col_in_tile;
-        const bool valid_col = (col_in_tile < col_count) && (col < n);
 
-        for (unsigned p = warp; p < kb; p += 8u)
+        if constexpr (CodebookId == 19u)
         {
-            const unsigned blk_begin = p * bps;
-            const unsigned blk_end = min(blocks, blk_begin + bps);
-            float sum = 0.0f;
-            if (blk_begin < blk_end)
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned col_in_tile = lane >> 1; // 0..15
+            const unsigned half_part = lane & 1u;   // 0..1
+            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+            for (unsigned p = warp; p < kb; p += 8u)
             {
-                unsigned elem = blk_begin * n + col;
-#pragma unroll 1
-                for (unsigned b = blk_begin; b < blk_end; ++b)
-                {
-                    const int4 w4 = valid_col
-                        ? reinterpret_cast<const int4 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[half_part]
-                        : make_int4(0, 0, 0, 0);
-                    const int4 a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u)[half_part];
-                    int d = __dp4a(w4.x, a4.x, 0);
-                    d = __dp4a(w4.y, a4.y, d);
-                    d = __dp4a(w4.z, a4.z, d);
-                    d = __dp4a(w4.w, a4.w, d);
-                    d += __shfl_xor_sync(0xffffffffu, d, 1);
-                    if (half_part == 0u && valid_col)
-                    {
-                        const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                        sum = __fadd_rn(sum,
-                            device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-                    }
-                    elem += n;
-                }
+                const unsigned blk_begin = p * bps;
+                const unsigned blk_end = min(blocks, blk_begin + bps);
+                const float sum = subtile_detail::accumulateQ8SubTile16Pipelined(
+                    w, w_scales, act_codes, act_scales, col_base, col_count, blk_begin, blk_end, lane);
+                if (half_part == 0u && col_in_tile < col_count)
+                    partials[p][col_in_tile] = sum;
             }
-            if (half_part == 0u && col_in_tile < col_count)
-                partials[p][col_in_tile] = sum;
+        }
+        else
+        {
+            const unsigned half_warp = tid >> 4;
+            const unsigned col_in_tile = tid & 15u;
+            const unsigned col = col_base + col_in_tile;
+            for (unsigned p = half_warp; p < kb; p += 16u)
+            {
+                const unsigned blk_begin = p * bps;
+                const unsigned blk_end = min(blocks, blk_begin + bps);
+                float sum = 0.0f;
+                if (col_in_tile < col_count)
+                {
+                    if constexpr (CodebookId == 8u)
+                        sum = subtile_detail::accumulateQ6KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                    else
+                    {
+                        static_assert(CodebookId == 7u);
+                        sum = subtile_detail::accumulateQ5KLaneRange(w, act_codes, act_scales, col, blk_begin, blk_end);
+                    }
+                }
+                if (col_in_tile < col_count)
+                    partials[p][col_in_tile] = sum;
+            }
         }
         __syncthreads();
 
@@ -562,13 +539,22 @@ namespace
     /**
      * @brief Complete cooperative CUDA Full GDN Attention megakernel.
      *
-     * `GeneralCodebooks == false`: 4-CTA/SM (`<=64` regs, 0 spills) specialized Q8_0 path.
-     * `GeneralCodebooks == true`: 2-CTA/SM (0 spills) complete all-18-codebook general path.
+     * Specialized 4-CTA/SM (`<=64` regs, 0 spills) modes cover all 14 Unsloth mixes
+     * (`Q8Only`, `Q6_Q8`, `Q5_Q8`, `Q6_Q6`, `Q5_Q5`) while keeping HC Prefix on the
+     * 4-CTA/SM L2-prefetched Q8_0 path. `General` provides complete all-19-codebook coverage.
      */
-    template <GDNRecurrenceStateLayout StateLayout, bool GeneralCodebooks = false>
-    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 4)
+    template <GDNRecurrenceStateLayout StateLayout, GDNCodebookMode Mode>
+    __global__ __launch_bounds__(kThreads, Mode == GDNCodebookMode::General ? 2 : 4)
     void cudaRetainedGDNKernel(const __grid_constant__ CUDARetainedGDNInvocation args)
     {
+        constexpr bool kGeneral = (Mode == GDNCodebookMode::General);
+        constexpr uint8_t kQkvCb =
+            (Mode == GDNCodebookMode::Q8Only) ? 19u :
+            (Mode == GDNCodebookMode::Q6_Q8 || Mode == GDNCodebookMode::Q6_Q6) ? 8u : 7u;
+        constexpr uint8_t kOutCb =
+            (Mode == GDNCodebookMode::Q6_Q6) ? 8u :
+            (Mode == GDNCodebookMode::Q5_Q5) ? 7u : 19u;
+
         __shared__ CUDARetainedGDNShared shared;
         auto grid = cooperative_groups::this_grid();
         const unsigned tid = threadIdx.x;
@@ -594,7 +580,7 @@ namespace
         // Phase 1: Complete POST/HC prefix (Write or PublishedTrunk, Norm,
         //          single-sync HC Down + overlapped 4-CTA Injection, HC Up, Read).
         // -----------------------------------------------------------------
-        moe::publishRetainedHCPrefix<false, false, kHidden, true, GeneralCodebooks>(
+        moe::publishRetainedHCPrefix<false, false, kHidden, true, kGeneral>(
             args.hc, shared.hc, grid, nullptr, hc_down_done);
 
         // -----------------------------------------------------------------
@@ -629,7 +615,7 @@ namespace
                 {
                     if (tile < qkv_tiles)
                     {
-                        if constexpr (GeneralCodebooks)
+                        if constexpr (kGeneral)
                         {
                             completeGeneralTile32<true>(
                                 args.qkv, tile << 5, shared.p2.act_codes, shared.p2.act_scales,
@@ -638,7 +624,7 @@ namespace
                         }
                         else
                         {
-                            completeQ8Tile32<true>(
+                            completeFastTile32<kQkvCb, true>(
                                 args.qkv, tile << 5, shared.p2.act_codes, shared.p2.act_scales,
                                 shared.p2.partials, args.conv_weight, args.conv_bias,
                                 args.conv_state, args.gdn_recurrence_in);
@@ -646,7 +632,7 @@ namespace
                     }
                     else
                     {
-                        if constexpr (GeneralCodebooks)
+                        if constexpr (kGeneral)
                         {
                             completeGeneralTile32<false>(
                                 args.z, (tile - qkv_tiles) << 5, shared.p2.act_codes, shared.p2.act_scales,
@@ -654,7 +640,7 @@ namespace
                         }
                         else
                         {
-                            completeQ8Tile32<false>(
+                            completeFastTile32<kQkvCb, false>(
                                 args.z, (tile - qkv_tiles) << 5, shared.p2.act_codes, shared.p2.act_scales,
                                 shared.p2.partials);
                         }
@@ -1052,14 +1038,14 @@ namespace
             {
                 const unsigned col_base = tile * cols_per_cta;
                 const unsigned col_count = min(cols_per_cta, ssm_n - col_base);
-                if constexpr (GeneralCodebooks)
+                if constexpr (kGeneral)
                 {
                     completeGeneralTileDynamic16(args.ssm_out, col_base, col_count,
                         shared.p4.act_codes, shared.p4.act_scales, shared.p4.partials);
                 }
                 else
                 {
-                    completeQ8TileDynamic16(args.ssm_out, col_base, col_count,
+                    completeFastTileDynamic16<kOutCb>(args.ssm_out, col_base, col_count,
                         shared.p4.act_codes, shared.p4.act_scales, shared.p4.partials);
                 }
             }
@@ -1184,18 +1170,50 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
         throw std::invalid_argument("CUDARetainedGDN has invalid GDN operands or scratch");
     }
 
-    const bool all_q8 = isCanonicalQ8Matrix(hc.down) && isCanonicalQ8Matrix(hc.up.weights) &&
-                        isCanonicalQ8Matrix(invocation.qkv.weights) &&
-                        isCanonicalQ8Matrix(invocation.z.weights) &&
-                        isCanonicalQ8Matrix(invocation.ssm_out.weights);
+    const bool hc_q8 = isCanonicalQ8Matrix(hc.down) && isCanonicalQ8Matrix(hc.up.weights);
+    const bool qkv_z_q8 = isCanonicalQ8Matrix(invocation.qkv.weights) && isCanonicalQ8Matrix(invocation.z.weights);
+    const bool qkv_z_q6 = invocation.qkv.weights.codebook_id == 8u && invocation.z.weights.codebook_id == 8u;
+    const bool qkv_z_q5 = invocation.qkv.weights.codebook_id == 7u && invocation.z.weights.codebook_id == 7u;
+    const bool out_q8 = isCanonicalQ8Matrix(invocation.ssm_out.weights);
+    const bool out_q6 = invocation.ssm_out.weights.codebook_id == 8u;
+    const bool out_q5 = invocation.ssm_out.weights.codebook_id == 7u;
+
+    GDNCodebookMode mode = GDNCodebookMode::General;
+    if (hc_q8)
+    {
+        if (qkv_z_q8 && out_q8)
+            mode = GDNCodebookMode::Q8Only;
+        else if (qkv_z_q6 && out_q8)
+            mode = GDNCodebookMode::Q6_Q8;
+        else if (qkv_z_q5 && out_q8)
+            mode = GDNCodebookMode::Q5_Q8;
+        else if (qkv_z_q6 && out_q6)
+            mode = GDNCodebookMode::Q6_Q6;
+        else if (qkv_z_q5 && out_q5)
+            mode = GDNCodebookMode::Q5_Q5;
+    }
+
     const bool value_major = (invocation.state_layout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous);
-    const void *entry = all_q8
-        ? (value_major
-               ? reinterpret_cast<const void *>(&cudaRetainedGDNKernel<GDNRecurrenceStateLayout::ValueMajorKeyContiguous, false>)
-               : reinterpret_cast<const void *>(&cudaRetainedGDNKernel<GDNRecurrenceStateLayout::KeyMajorValueContiguous, false>))
-        : (value_major
-               ? reinterpret_cast<const void *>(&cudaRetainedGDNKernel<GDNRecurrenceStateLayout::ValueMajorKeyContiguous, true>)
-               : reinterpret_cast<const void *>(&cudaRetainedGDNKernel<GDNRecurrenceStateLayout::KeyMajorValueContiguous, true>));
+    auto select_entry = [&]<GDNRecurrenceStateLayout Layout>() -> const void * {
+        switch (mode)
+        {
+        case GDNCodebookMode::Q8Only:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q8Only>);
+        case GDNCodebookMode::Q6_Q8:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q6_Q8>);
+        case GDNCodebookMode::Q5_Q8:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q8>);
+        case GDNCodebookMode::Q6_Q6:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q6_Q6>);
+        case GDNCodebookMode::Q5_Q5:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q5>);
+        default:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::General>);
+        }
+    };
+    const void *entry = value_major
+        ? select_entry.template operator()<GDNRecurrenceStateLayout::ValueMajorKeyContiguous>()
+        : select_entry.template operator()<GDNRecurrenceStateLayout::KeyMajorValueContiguous>();
 
     // Reserve up to 8 SMs for co-resident graph services and collectives so cooperative grid.sync()
     // never starves or deadlocks under multi-rank/multi-stream overlap.
