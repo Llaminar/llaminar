@@ -17,31 +17,40 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 {
     using namespace grouped_verifier;
 
-    /** @brief Direct split store epilogue for Wq: [row, h * 512 + d] -> Q (0..255) & fa_gate (256..511). */
-    struct SplitQGateStore
+    /** @brief Unified Q/K/V store epilogue (eliminates 3x template code bloat in QSA Phase 4). */
+    struct QSAQkvStore
     {
-        float *Q = nullptr;
+        float *primary = nullptr;
         float *fa_gate = nullptr;
-        int q_row_stride = 0; ///< local_q_heads * 256
+        int stride = 0;
+        bool split_q_gate = false;
         __device__ __forceinline__ void operator()(int row, int col, float val) const noexcept
         {
-            const int head = col >> 9;
-            const int local = col & 511;
-            const std::size_t dst_off =
-                static_cast<std::size_t>(row) * static_cast<std::size_t>(q_row_stride) +
-                static_cast<std::size_t>(head) * 256u +
-                static_cast<std::size_t>(local & 255);
-            if (local < 256)
-                Q[dst_off] = val;
+            if (__builtin_amdgcn_readfirstlane(static_cast<unsigned>(split_q_gate)))
+            {
+                const int head = col >> 9;
+                const int local = col & 511;
+                const std::size_t dst_off =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(stride) +
+                    static_cast<std::size_t>(head) * 256u +
+                    static_cast<std::size_t>(local & 255);
+                if (local < 256)
+                    primary[dst_off] = val;
+                else
+                    fa_gate[dst_off] = val;
+            }
             else
-                fa_gate[dst_off] = val;
+            {
+                primary[static_cast<std::size_t>(row) * static_cast<std::size_t>(stride) +
+                        static_cast<std::size_t>(col)] = val;
+            }
         }
     };
 
-    /** @brief Shared LDS union for QSA Pre-Attention (8 KB total). */
+    /** @brief Shared LDS union for QSA Pre-Attention (20.5 KB total, <= 21.3 KB -> 3 CTAs/CU). */
     union VerifierQSAPreShared
     {
-        float fold[2048];
+        float fold[5248];
         struct
         {
             float head_buf[256];
@@ -109,7 +118,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             }
         }
 #if !defined(__GFX9__)
-        __syncthreads();
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 #endif
         if (tid < 64)
         {
@@ -130,7 +139,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             if (do_rope)
                 *reinterpret_cast<float4 *>(lds_head + tid * 4) = v;
         }
-        __syncthreads();
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
         if (tid < 64)
         {
             if (do_rope)
@@ -162,14 +171,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             *reinterpret_cast<float4 *>(head_ptr + tid * 4) = v;
             if (write_fp16_kv)
             {
-                auto *dst_h = reinterpret_cast<__half *>(kv_dst) + tid * 4;
-                dst_h[0] = __float2half_rn(v.x);
-                dst_h[1] = __float2half_rn(v.y);
-                dst_h[2] = __float2half_rn(v.z);
-                dst_h[3] = __float2half_rn(v.w);
+                auto *dst_h2 = reinterpret_cast<uint2 *>(kv_dst) + tid;
+                *dst_h2 = make_uint2(packHalf2BitsExact(v.x, v.y), packHalf2BitsExact(v.z, v.w));
             }
         }
-        __syncthreads();
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
     }
 
     /**
@@ -179,7 +185,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      * @tparam QkvCB Fixed codebook for Wq/Wk/Wv (19/8/7/5), or -1 for all-19 universal.
      */
     template <int HcCB, int QkvCB>
+#if defined(__GFX9__)
     __global__ __launch_bounds__(kThreads, (HcCB >= 0 && QkvCB >= 0) ? 3 : 2)
+#else
+    __global__ __launch_bounds__(kThreads, 2)
+#endif
     void groupedVerifierQSAPreKernel(GroupedVerifierQSAPreInvocation inv)
     {
         __shared__ VerifierQSAPreShared shared;
@@ -272,54 +282,124 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             inv.hc, hc_sc, live, decoder, shared.fold, barrier_phase);
 
         // =====================================================================
-        // Phase 4: Wq (direct split Q/fa_gate) + Wk + Wv + qsa_key + optional qsa_query
+        // Phase 4: Packed Single-Wave Wq + Wk + Wv + qsa_key + qsa_query (152 tiles!)
+        //          1.00x HBM2 weight read, LDS-staged Q8, HoistedSuperblock, zero idle CUs!
         // =====================================================================
         const int H = inv.hc.hidden;
         const int q_stride = inv.local_q_heads * 256;
         const int kv_stride = inv.local_kv_heads * 256;
 
-        orderedQuantisedProjMultiRow<QkvCB, false>(
-            inv.wq.quantised, inv.wq.k_partitions, live, inv.wq.n, H,
-            hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-            SplitQGateStore{inv.Q_out, inv.fa_gate_out, q_stride});
-        orderedQuantisedProjMultiRow<QkvCB, false>(
-            inv.wk.quantised, inv.wk.k_partitions, live, kv_stride, H,
-            hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-            DirectRowMajorStore{inv.K_out, kv_stride});
-        orderedQuantisedProjMultiRow<QkvCB, false>(
-            inv.wv.quantised, inv.wv.k_partitions, live, kv_stride, H,
-            hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-            DirectRowMajorStore{inv.V_out, kv_stride});
-
-        if (inv.has_qsa_indexer)
+        if constexpr (HcCB >= 0 && QkvCB >= 0)
         {
-            if (inv.qsa_key.encoding == WeightEncoding::NativeQuantised)
-            {
-                orderedQuantisedProjMultiRow<HcCB, false>(
-                    inv.qsa_key.quantised, inv.qsa_key.k_partitions, live, 128, H,
-                    hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-                    DirectRowMajorStore{inv.raw_key_out, 128});
-            }
-            else
-            {
-                floatingProjMultiRow(inv.qsa_key, live, inv.hc.mixed_out, inv.raw_key_out, shared.fold);
-            }
+            const int t_q = (inv.wq.n + 15) >> 4;
+            const int t_k = (kv_stride + 15) >> 4;
+            const int t_v = (kv_stride + 15) >> 4;
+            const int t_qkv = t_q + t_k + t_v;
+            const bool run_key = inv.has_qsa_indexer;
+            const bool run_query =
+                inv.has_qsa_indexer && inv.has_query_proj &&
+                (!inv.query_ranking_only_guard ||
+                 (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
+            const bool key_is_q = run_key && (inv.qsa_key.encoding == WeightEncoding::NativeQuantised);
+            const bool qry_is_q = run_query && (inv.qsa_query.encoding == WeightEncoding::NativeQuantised);
+            const int t_key_f = (run_key && !key_is_q) ? ((128 + 4) / 5) : 0;   // 5 cols/task -> 26 tasks
+            const int t_qry_f = (run_query && !qry_is_q) ? ((512 + 4) / 5) : 0; // 5 cols/task -> 103 tasks (224+129=353<=360: 2 waves!)
+            const int t_total = t_qkv + t_key_f + t_qry_f;
 
-            const bool run_query = inv.has_query_proj &&
-                                   (!inv.query_ranking_only_guard ||
-                                    (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
-            if (run_query)
+            for (int tile = static_cast<int>(blockIdx.x); tile < t_total; tile += static_cast<int>(grid_size))
             {
-                if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+                if (tile < t_qkv)
                 {
-                    orderedQuantisedProjMultiRow<HcCB, false>(
-                        inv.qsa_query.quantised, inv.qsa_query.k_partitions, live, 512, H,
-                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-                        DirectRowMajorStore{inv.query_out, 512});
+                    const bool is_q = (tile < t_q);
+                    const bool is_k = (!is_q && tile < t_q + t_k);
+                    const auto &op = is_q ? inv.wq : (is_k ? inv.wk : inv.wv);
+                    const int n_cols = is_q ? inv.wq.n : kv_stride;
+                    const int col_base = (is_q ? tile : (is_k ? (tile - t_q) : (tile - t_q - t_k))) << 4;
+                    const QSAQkvStore st{
+                        is_q ? inv.Q_out : (is_k ? inv.K_out : inv.V_out),
+                        inv.fa_gate_out,
+                        is_q ? q_stride : kv_stride,
+                        is_q};
+                    orderedQuantisedProj1xWeight16Tile<QkvCB, false, 512>(
+                        op.quantised, op.k_partitions, live, col_base, n_cols, H,
+                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold, st);
                 }
                 else
                 {
-                    floatingProjMultiRow(inv.qsa_query, live, inv.hc.mixed_out, inv.query_out, shared.fold);
+                    const bool is_key = (tile < t_qkv + t_key_f);
+                    const auto &op = is_key ? inv.qsa_key : inv.qsa_query;
+                    float *dst = is_key ? inv.raw_key_out : inv.query_out;
+                    const int n_cols = is_key ? 128 : 512;
+                    const int local_t = is_key ? (tile - t_qkv) : (tile - t_qkv - t_key_f);
+                    const int c0 = local_t * 5;
+                    const int c1 = (c0 + 5 < n_cols) ? (c0 + 5) : n_cols;
+                    for (int c = c0; c < c1; ++c)
+                        floatingProj1ColAllRows(op, c, live, inv.hc.mixed_out, dst, shared.fold, tid);
+                }
+            }
+            if (__builtin_expect(key_is_q || qry_is_q, 0))
+            {
+                const int t_kq = key_is_q ? ((128 + 15) >> 4) : 0;
+                const int t_qq = qry_is_q ? ((512 + 15) >> 4) : 0;
+                for (int tile = static_cast<int>(blockIdx.x); tile < t_kq + t_qq; tile += static_cast<int>(grid_size))
+                {
+                    const bool is_key = (tile < t_kq);
+                    const auto &op = is_key ? inv.qsa_key : inv.qsa_query;
+                    float *dst = is_key ? inv.raw_key_out : inv.query_out;
+                    const int n_cols = is_key ? 128 : 512;
+                    const int local_t = is_key ? tile : (tile - t_kq);
+                    orderedQuantisedProj1xWeight16Tile<HcCB, false, 512>(
+                        op.quantised, op.k_partitions, live, local_t << 4, n_cols, H,
+                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                        DirectRowMajorStore{dst, n_cols});
+                }
+            }
+        }
+        else
+        {
+            orderedQuantisedProjMultiRow<QkvCB, false>(
+                inv.wq.quantised, inv.wq.k_partitions, live, inv.wq.n, H,
+                hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                QSAQkvStore{inv.Q_out, inv.fa_gate_out, q_stride, true});
+            orderedQuantisedProjMultiRow<QkvCB, false>(
+                inv.wk.quantised, inv.wk.k_partitions, live, kv_stride, H,
+                hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                DirectRowMajorStore{inv.K_out, kv_stride});
+            orderedQuantisedProjMultiRow<QkvCB, false>(
+                inv.wv.quantised, inv.wv.k_partitions, live, kv_stride, H,
+                hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                DirectRowMajorStore{inv.V_out, kv_stride});
+
+            if (inv.has_qsa_indexer)
+            {
+                if (inv.qsa_key.encoding == WeightEncoding::NativeQuantised)
+                {
+                    orderedQuantisedProjMultiRow<HcCB, false>(
+                        inv.qsa_key.quantised, inv.qsa_key.k_partitions, live, 128, H,
+                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                        DirectRowMajorStore{inv.raw_key_out, 128});
+                }
+                else
+                {
+                    floatingProjMultiRow(inv.qsa_key, live, inv.hc.mixed_out, inv.raw_key_out, shared.fold);
+                }
+
+                const bool run_query = inv.has_query_proj &&
+                                       (!inv.query_ranking_only_guard ||
+                                        (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
+                if (run_query)
+                {
+                    if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+                    {
+                        orderedQuantisedProjMultiRow<HcCB, false>(
+                            inv.qsa_query.quantised, inv.qsa_query.k_partitions, live, 512, H,
+                            hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                            DirectRowMajorStore{inv.query_out, 512});
+                    }
+                    else
+                    {
+                        floatingProjMultiRow(inv.qsa_query, live, inv.hc.mixed_out, inv.query_out, shared.fold);
+                    }
                 }
             }
         }
@@ -378,15 +458,12 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                                               static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
                                               static_cast<std::size_t>(kh) * 256u;
                         const float4 vv = *reinterpret_cast<const float4 *>(v_head + tid * 4);
-                        auto *dst_v = reinterpret_cast<__half *>(
-                                          static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
-                                      tid * 4;
-                        dst_v[0] = __float2half_rn(vv.x);
-                        dst_v[1] = __float2half_rn(vv.y);
-                        dst_v[2] = __float2half_rn(vv.z);
-                        dst_v[3] = __float2half_rn(vv.w);
+                        auto *dst_v2 = reinterpret_cast<uint2 *>(
+                                           static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
+                                       tid;
+                        *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
                     }
-                    __syncthreads();
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 }
             }
         }
@@ -417,10 +494,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      *        Exact sigmoid fa_gate * attn + SingleQ8 -> exact serial-M1 Wo projection.
      */
     template <int WoCB>
-    __global__ __launch_bounds__(kThreads, (WoCB == 19) ? 4 : ((WoCB >= 0) ? 3 : 2))
+    __global__ __launch_bounds__(kThreads, (WoCB >= 0) ? 3 : 2)
     void groupedVerifierQSAPostKernel(GroupedVerifierQSAPostInvocation inv)
     {
-        __shared__ float lds_fold[2048];
+        __shared__ float lds_fold[3968]; // 15,872 B <= 16 KB (4 CTAs/CU), holds 384 K32 blocks (stride<=6 x 8p x 8r)!
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         if (live == 0)
             return;
@@ -461,7 +538,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         gridBarrier(bar, grid_size, barrier_phase);
 
         rocm_q8_residual::NativeDecoder decoder(inv.iq_tables);
-        orderedQuantisedProjMultiRow<WoCB, false>(
+        orderedQuantisedProj1xWeight16<WoCB, false, 384>(
             inv.wo.quantised, inv.wo.k_partitions, live, inv.hidden, inv.feature_dim,
             attn_q8, attn_meta, decoder, lds_fold,
             DirectRowMajorStore{inv.attn_proj_out, inv.hidden});
