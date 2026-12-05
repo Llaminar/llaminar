@@ -94,11 +94,12 @@ namespace llaminar2
     /**
      * @brief Exact ROCm small-payload direct-push launch geometry for FP16/FP32ViaFP16 collectives.
      *
-     * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 3-wave 192-thread
-     * Mode 2 CTAs (1,536 elements/block, 16B Half8 bursts), cutting PCIe atomic flag
-     * writes while keeping multi-wave uncached HBM2 latency hiding and exact ascending
-     * rank order. Because `ceil(elements / 1536) <= ceil(elements / 1024)`, every layout
-     * admitted for `elements` automatically owns sufficient flag lanes for Mode 2.
+     * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 5-wave 320-thread
+     * Mode 2 CTAs (2,560 elements/block, 16B Half8 bursts), fitting H=2,560 hidden-state
+     * allreduces into a single CTA with zero idle threads, halving remote PCIe release
+     * flag atomics and eliminating inter-CTA straggler tail skew while keeping exact
+     * ascending rank order. Because `ceil(elements / 2560) <= ceil(elements / 1024)`,
+     * every layout admitted for `elements` automatically owns sufficient flag lanes for Mode 2.
      *
      * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) and single-shot FP32 allgathers
      * (`launchROCmPeerPushAllGatherFP32`) always stay in Mode 1 (`PeerPushLayout::blocksFor`,
@@ -106,7 +107,7 @@ namespace llaminar2
      * two-phase read/reduce stall of 2xFloat4 while sharing Mode 1 epochs with AllGather
      * so decode never pays a Mode 1 <-> Mode 2 transition barrier.
      */
-    inline constexpr std::size_t rocmPeerPushSmallThreads = 192u;
+    inline constexpr std::size_t rocmPeerPushSmallThreads = 320u;
     inline constexpr std::size_t rocmPeerPushSmallElementsPerBlock = 8u * rocmPeerPushSmallThreads;
     inline constexpr std::size_t rocmPeerPushSmallMaxElements = 32768u;
 
