@@ -43,4 +43,14 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
             "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_mk_test_name})
+
+    set(cpu_strip_test_name "V2_Integration_CPUGroupedMoESkewedWholeExpertStripReplay_${cpu_mk_isa}")
+    add_v2_test(${cpu_strip_test_name}
+        COMMAND $<TARGET_FILE:v2_test_retained_cpu_megakernel_replay>
+            --gtest_filter=RetainedCPUMegakernelReplay.GroupedMoESkewedWholeExpertStripReplay
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MoE;ByteExact;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 20
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_strip_test_name})
 endforeach()

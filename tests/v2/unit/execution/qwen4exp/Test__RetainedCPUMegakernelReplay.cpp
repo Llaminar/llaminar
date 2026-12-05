@@ -1007,6 +1007,93 @@ TEST(RetainedCPUMegakernelReplay, MoEMegakernelsModelClampReplay)
     }
 }
 
+/**
+ * @test Skewed prefill splits whole-expert ownership only at native row tiles.
+ * @details Replay a 67-row hot expert plus sparse peers on an odd three-worker
+ * team. Reuse dirty Q8 scratch and an indexed Down bank across shrink/regrowth.
+ * The original per-row projection trees and clamped SwiGLU are the oracle.
+ */
+TEST(RetainedCPUMegakernelReplay, GroupedMoESkewedWholeExpertStripReplay)
+{
+    using Kernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    using cpu::native_quantised::CPUProjectionOutputRows;
+    constexpr int width = 256, blocks = width / Q8_1Block::BLOCK_SIZE;
+    constexpr int experts = 6, uniqueRows = 7, capacity = 82, stride = width + 1;
+    constexpr float guard = -1409.125f, clamp = 0.125f;
+    constexpr auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    const auto &gateFormat = quantizedVerifierFormat("IQ2_S");
+    const auto &downFormat = quantizedVerifierFormat("IQ3_XXS");
+    const auto g = gateFormat.create({width, width}, 17019u);
+    const auto u = gateFormat.create({width, width}, 17033u);
+    const auto d = downFormat.create({width, width}, 17047u);
+    Kernel gate(g.get(), 0, -1, policy), up(u.get(), 0, -1, policy), down(d.get(), 0, -1, policy);
+    ASSERT_TRUE(gate.isValid() && up.isValid() && down.isValid());
+
+    auto input = makeDeterministicFloats(uniqueRows * width, 5019u);
+    const auto multiplier = composedMoEVerifierInputMultiplier(*g, *u, 1.5f);
+    for (auto &x : input) x *= multiplier;
+    std::vector<Q8_1Block> original(uniqueRows * blocks);
+    cpu::native_quantised::quantize_activations_to_q8_1(input.data(), original.data(), uniqueRows, width, blocks, policy);
+    NativeQuantisedTestPartialStorage pg(gate.packedWeights(), 1), pu(up.packedWeights(), 1), pd(down.packedWeights(), 1);
+    std::vector<float> gRow(width), uRow(width), expectedDown(uniqueRows * width);
+    std::array<std::vector<Q8_1Block>, uniqueRows> expectedPack;
+    bool didClamp = false;
+    for (int i = 0; i < uniqueRows; ++i)
+    {
+        runGemvOracle(gate.packedWeights(), original.data() + i * blocks, gRow.data(), pg.span(), 1);
+        runGemvOracle(up.packedWeights(), original.data() + i * blocks, uRow.data(), pu.span(), 1);
+        expectedPack[i] = clampedSwiGLUQ8Oracle(gRow, uRow, width, clamp, &didClamp);
+        runGemvOracle(down.packedWeights(), expectedPack[i].data(), expectedDown.data() + i * width, pd.span(), 1);
+    }
+    ASSERT_TRUE(didClamp);
+
+    llaminar::v2::ThreadCountGuard team(3);
+    std::vector<float> gateScratch(capacity * width), upScratch(capacity * width);
+    std::vector<float> bank(2 * capacity * stride, guard);
+    std::vector<Q8_1Block> activation(capacity * blocks);
+    constexpr std::array large{67, 5, 4, 3, 2, 1};
+    constexpr std::array small{3, 1, 1, 1, 1, 1};
+    static_assert(67 + 5 + 4 + 3 + 2 + 1 == capacity);
+    for (const auto &roster : {large, small, large})
+    {
+        std::fill(bank.begin(), bank.end(), guard);
+        const auto initialPack = activation;
+        auto expectedBank = bank;
+        auto pack = initialPack;
+        std::array<int, capacity> slots{}, map{};
+        std::array<Desc, 2 * experts> gu{};
+        std::array<Desc, experts> dd{};
+        int offset = 0;
+        for (int e = 0; e < experts; ++e)
+        {
+            for (int r = 0; r < roster[e]; ++r)
+            {
+                const int flat = offset + r;
+                const int slot = 2 * flat;
+                const int src = (r * 3 + e) % uniqueRows;
+                slots[flat] = slot;
+                map[flat] = src;
+                std::copy_n(expectedDown.data() + src * width, width, expectedBank.data() + slot * stride);
+                std::copy_n(expectedPack[src].data(), blocks, pack.data() + flat * blocks);
+            }
+            constexpr auto prefill = cpu::native_quantised::ProjectionRowsPurpose::Prefill;
+            gu[2 * e] = {.kernel = &gate, .input_q8 = original.data(), .output = gateScratch.data() + offset * width,
+                .rows = roster[e], .n = width, .ldc = width, .purpose = prefill};
+            gu[2 * e + 1] = {.kernel = &up, .input_q8 = original.data(), .output = upScratch.data() + offset * width,
+                .rows = roster[e], .n = width, .ldc = width, .purpose = prefill};
+            dd[e] = {.kernel = &down, .input_q8 = activation.data() + offset * blocks, .output = bank.data(),
+                .rows = roster[e], .n = width, .ldc = stride, .purpose = prefill,
+                .output_rows = CPUProjectionOutputRows::indexed(bank, stride, width, std::span(slots).subspan(offset, roster[e]))};
+            offset += roster[e];
+        }
+        ASSERT_TRUE(Kernel::execute_moe_grouped_fused_ffn(gu, original.data(), uniqueRows, blocks, std::span(map).first(offset),
+            width, activation.data(), offset, width, blocks, dd, std::nullopt, clamp));
+        EXPECT_EQ(std::memcmp(bank.data(), expectedBank.data(), bank.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(activation.data(), pack.data(), activation.size() * sizeof(Q8_1Block)), 0);
+    }
+}
+
 /** @test NativeCPUCollectiveProgram AUTO selects UPI for arbitrary same-node counts and MPI cross-node. */
 TEST(RetainedCPUMegakernelReplay, NativeCPUCollectiveProgramAutoSelectsUPIOnSameNode)
 {

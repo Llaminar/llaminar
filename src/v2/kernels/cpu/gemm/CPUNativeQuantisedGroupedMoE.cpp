@@ -40,6 +40,43 @@ namespace
         return isa == ISALevel::NEON || isa == ISALevel::NEONDotProd;
     }
 
+    /**
+     * @brief Bound skewed native ARM prefill strips in complete four-row tiles.
+     * @param down One validated route-row span per locally active expert.
+     * @param workers Actual original workshare team width.
+     * @param isa Admitted runtime instruction family.
+     * @return Positive strip extent, a multiple of the projection's native row tile.
+     *
+     * The whole-expert path owns all columns of a strip through Down. A hot
+     * expert with more than one mean worker's tile budget should not keep
+     * the rest of the team waiting behind a 64-row task. Four tiles retain
+     * coarse work and weight reuse; only the last strip may have a row tail.
+     * The canonical per-row K tree, phase ownership and output views do not move.
+     */
+    int wholeExpertStripRows(std::span<const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc> down,
+                             int workers, ISALevel isa) noexcept
+    {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa) && workers > 1 &&
+            std::all_of(down.begin(), down.end(), [](const auto &d) { return d.purpose == ProjectionRowsPurpose::Prefill; }))
+        {
+            constexpr std::size_t rowTile = 4;
+            constexpr std::size_t minimumTiles = 4;
+            static_assert(kStripMaxRows % rowTile == 0);
+            std::size_t tiles = 0;
+            for (const auto &d : down)
+                tiles += 1u + (static_cast<std::size_t>(d.rows) - 1u) / rowTile;
+            const auto ideal = 1u + (tiles - 1u) / static_cast<std::size_t>(workers);
+            return static_cast<int>(rowTile * std::clamp(ideal, minimumTiles, kStripMaxRows / rowTile));
+        }
+#else
+        (void)down;
+        (void)workers;
+        (void)isa;
+#endif
+        return kStripMaxRows;
+    }
+
     struct Phase1StripTask
     {
         int expert_idx;
@@ -880,6 +917,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
     std::array<TileConfigCacheEntry, 16> tile_cache{};
     size_t tile_cache_count = 0;
+    const int whole_expert_rows = use_single_pass_expert_fused
+        ? wholeExpertStripRows(down_descriptors, workers, isa) : 0;
 
     if (use_single_pass_expert_fused)
     {
@@ -896,10 +935,11 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
 
             const int rows = down_descriptors[e].rows;
-            for (int strip_begin = 0; strip_begin < rows; strip_begin += kStripMaxRows)
+            for (int strip_begin = 0; strip_begin < rows;)
             {
-                const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
+                const int strip_rows = std::min(whole_expert_rows, rows - strip_begin);
                 single_pass_tasks.push_back({static_cast<int>(e), strip_begin, strip_rows});
+                strip_begin += strip_rows;
             }
             row_cursor += rows;
         }
@@ -1247,6 +1287,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
              {"hidden_width", std::to_string(hidden_width)},
              {"intermediate", std::to_string(intermediate)},
              {"isa", isaLevelName(isa)},
+             {"whole_expert_strip_rows", std::to_string(whole_expert_rows)},
              {"team_lifetime", "single_omp_fused_moe_ffn"}});
         PerfStatsCollector::addCounter(
             "kernel",
