@@ -132,7 +132,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
      * @tparam OutCB Fixed codebook for GDN ssm_out (19/8/7/5, or -1 for all-19 universal).
      */
     template <int HcCB, int QkvCB, int OutCB>
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, (HcCB >= 0 && QkvCB >= 0 && OutCB >= 0) ? 3 : 2)
     void groupedVerifierGDNKernel(GroupedVerifierGDNInvocation inv)
     {
         __shared__ VerifierGDNShared shared;

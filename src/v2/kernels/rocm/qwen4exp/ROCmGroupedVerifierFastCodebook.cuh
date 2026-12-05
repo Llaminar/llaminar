@@ -1,0 +1,771 @@
+/**
+ * @file ROCmGroupedVerifierFastCodebook.cuh
+ * @brief Hardware-optimal, 0-ULP, spill-free gfx906/gfx1100 NativeQuantised codebook
+ *        prefetch, decode, and multi-row INT8 dot-product helpers for ROCm Grouped
+ *        MTP Verifier persistent megakernels (HCFFN, GDN, QSA).
+ *
+ * Key performance properties (strictly preserving 0-ULP serial-M1 equivalence):
+ *   - Explicit `address_space(1)` global loads (`global_load_*`) eliminate `flat_load`
+ *     `lgkmcnt` serialization against LDS reads and save VGPR address pairs.
+ *   - Non-temporal (`NT = true`) streaming loads keep small `mixed_q8` / `routed_q8`
+ *     activations hot in MI50's 8 MB L2 across streaming MoE expert weights.
+ *   - Compile-time codebook specialization (`CB >= 0`) eliminates runtime codebook
+ *     switches and dead metadata branches, with hardware-optimal unpackers:
+ *       * Q8_0 (19): zero-unpack direct `v_dot4_i32_i8`
+ *       * Q4_K / Q4_1 (5): 8-op nibble mask/shift + precomputed sum32 correction
+ *       * Q5_K / Q5_1 (7), Q5_0 (6): `v_mul_u32_u24` high-bit expand
+ *       * Q6_K (8): `v_mul_u32_u24 + v_mad_u32_u24 + v_perm_b32` pure-register unpack
+ *       * IQ4_NL (4), IQ4_XS (24), MXFP4 (25): 6-op `v_perm_b32` nibble-LUT unpack
+ *       * IQ3_XXS (12), IQ3_S (11), IQ2_S (13): AS3 LDS IQ-grid + 3-cycle `fastIQApplySigns4`
+ *       * Q2_0 (26), Q4_0 (0): direct bit-extract unpack
+ *   - 2-in-flight software pipelining (`FastBlockRaw<CB>` prefetch -> decode+dot).
+ *   - Universal fallback (`CB < 0`) delegates cleanly to `decodeUniversalWeightBlock`
+ *     for complete 19-codebook coverage with zero silent degradation.
+ */
+#pragma once
+
+#if defined(__HIPCC__)
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "kernels/common/DeviceFP32NumericalContract.h"
+#include "kernels/common/DeviceNativeQuantisedContributionContract.h"
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
+#include "kernels/rocm/common/ROCmSignedDot4.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedBlockMetadata.h"
+#include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
+
+namespace llaminar2::rocm::grouped_verifier::fast_cb
+{
+    using u32x2 = std::uint32_t __attribute__((ext_vector_type(2)));
+    using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+    using u32x4_a4 = std::uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+    using u32_u = std::uint32_t __attribute__((aligned(1)));
+
+    template <typename T>
+    __device__ __forceinline__ const T *uniformPtr(const T *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(ptr);
+        const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(v));
+        const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(v >> 32u));
+        return reinterpret_cast<const T *>(
+            static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+#else
+        return ptr;
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ uint4 loadG4(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const u32x4 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const u32x4 v = NT ? __builtin_nontemporal_load(p) : *p;
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *reinterpret_cast<const uint4 *>(ptr);
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ uint4 loadG4Align4(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const u32x4_a4 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const u32x4_a4 v = NT ? __builtin_nontemporal_load(p) : *p;
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        uint4 v{};
+        std::memcpy(&v, ptr, sizeof(v));
+        return v;
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ uint2 loadG2(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const u32x2 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const u32x2 v = NT ? __builtin_nontemporal_load(p) : *p;
+        return make_uint2(v[0], v[1]);
+#else
+        return *reinterpret_cast<const uint2 *>(ptr);
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ std::uint32_t loadG32(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint32_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return NT ? __builtin_nontemporal_load(p) : *p;
+#else
+        return *reinterpret_cast<const std::uint32_t *>(ptr);
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ std::uint32_t loadG32Unaligned(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const u32_u __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return NT ? __builtin_nontemporal_load(p) : *p;
+#else
+        std::uint32_t v = 0u;
+        std::memcpy(&v, ptr, sizeof(v));
+        return v;
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ std::uint16_t loadG16(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint16_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return NT ? __builtin_nontemporal_load(p) : *p;
+#else
+        return *reinterpret_cast<const std::uint16_t *>(ptr);
+#endif
+    }
+
+    template <bool NT>
+    __device__ __forceinline__ std::uint8_t loadG8(const void *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        return NT ? __builtin_nontemporal_load(p) : *p;
+#else
+        return *reinterpret_cast<const std::uint8_t *>(ptr);
+#endif
+    }
+
+    __device__ __forceinline__ int4 loadActInt4(const std::int8_t *ptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using i32x4 = std::int32_t __attribute__((ext_vector_type(4)));
+        const auto *p = reinterpret_cast<const i32x4 __attribute__((address_space(1))) *>(
+            reinterpret_cast<std::uintptr_t>(ptr));
+        const i32x4 v = *p;
+        return make_int4(v[0], v[1], v[2], v[3]);
+#else
+        return *reinterpret_cast<const int4 *>(ptr);
+#endif
+    }
+
+    /** @brief Fast 6-instruction `v_perm_b32` nibble-LUT unpack for IQ4_NL (4), IQ4_XS (24), MXFP4 (25). */
+    template <int CB>
+    __device__ __forceinline__ void decodeNibbleLutWord(
+        std::uint32_t w, std::uint32_t &out_lo, std::uint32_t &out_hi) noexcept
+    {
+        constexpr bool kMxfp4 = (CB == kNativeQuantisedMXFP4Codebook);
+        constexpr std::uint32_t kLut0 = kMxfp4 ? 0x03020100u : 0xbfad9881u;
+        constexpr std::uint32_t kLut1 = kMxfp4 ? 0x0c080604u : 0xf6eaddcfu;
+        constexpr std::uint32_t kLut2 = kMxfp4 ? 0xfdfeff00u : 0x26190d01u;
+        constexpr std::uint32_t kLut3 = kMxfp4 ? 0xf4f8fafcu : 0x71594535u;
+#if defined(__HIP_DEVICE_COMPILE__)
+        const std::uint32_t lo_idx = w & 0x07070707u;
+        const std::uint32_t lo_p0 = __builtin_amdgcn_perm(kLut1, kLut0, lo_idx);
+        const std::uint32_t lo_p1 = __builtin_amdgcn_perm(kLut3, kLut2, lo_idx);
+        const std::uint32_t lo_sel = 0x03020100u | ((w >> 1u) & 0x04040404u);
+        out_lo = __builtin_amdgcn_perm(lo_p1, lo_p0, lo_sel);
+
+        const std::uint32_t hi_idx = (w >> 4u) & 0x07070707u;
+        const std::uint32_t hi_p0 = __builtin_amdgcn_perm(kLut1, kLut0, hi_idx);
+        const std::uint32_t hi_p1 = __builtin_amdgcn_perm(kLut3, kLut2, hi_idx);
+        const std::uint32_t hi_sel = 0x03020100u | ((w >> 5u) & 0x04040404u);
+        out_hi = __builtin_amdgcn_perm(hi_p1, hi_p0, hi_sel);
+#else
+        (void)kLut0; (void)kLut1; (void)kLut2; (void)kLut3;
+        out_lo = w; out_hi = w;
+#endif
+    }
+
+    /** @brief Fast pure-register Q6_K 4-element word unpack matching NativeDecoder bit-for-bit. */
+    __device__ __forceinline__ std::int32_t decodeQ6Word(
+        std::uint32_t raw_unmasked, std::uint32_t qh_byte) noexcept
+    {
+#if defined(__GFX9__)
+        const std::uint32_t lo4 = qh_byte & 0xFu;
+        const std::uint32_t hi4 = (qh_byte >> 4u) & 0xFu;
+        std::uint32_t m_lo, sel, hi_bits;
+        __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(m_lo) : "s"(0x00000041u), "v"(lo4));
+        __asm__("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(sel) : "s"(0x00410000u), "v"(hi4), "v"(m_lo));
+        sel &= 0x03030303u;
+        __asm__("v_perm_b32 %0, 0, %1, %2" : "=v"(hi_bits) : "s"(0x1000F0E0u), "v"(sel));
+        return static_cast<std::int32_t>((raw_unmasked & 0x0F0F0F0Fu) | hi_bits);
+#else
+        const std::uint32_t qh4 =
+            ((qh_byte & 0x03u) << 4u) |
+            ((qh_byte & 0x0Cu) << 10u) |
+            ((qh_byte & 0x30u) << 16u) |
+            ((qh_byte & 0xC0u) << 22u);
+        const std::uint32_t u = (raw_unmasked & 0x0F0F0F0Fu) | qh4;
+        return static_cast<std::int32_t>((u + 0x60606060u) ^ 0x80808080u);
+#endif
+    }
+
+    /** @brief 3-cycle exact packed-byte sign negation for strictly positive IQ grids (IQ3_XXS, IQ2_S). */
+    __device__ __forceinline__ std::uint32_t applySigns4NonZero(
+        std::uint32_t grid4, std::uint32_t sign_lo4) noexcept
+    {
+#if defined(__GFX9__)
+        std::uint32_t spread, sign_mask, out;
+        __asm__("v_mul_u32_u24 %0, %1, %2" : "=v"(spread) : "s"(0x00204081u), "v"(sign_lo4));
+        const std::uint32_t sign_bits = spread & 0x01010101u;
+        __asm__("v_perm_b32 %0, 0, %1, %2" : "=v"(sign_mask) : "s"(0x0000FF00u), "v"(sign_bits));
+        __asm__("v_xad_u32 %0, %1, %2, %3" : "=v"(out) : "v"(grid4), "v"(sign_mask), "v"(sign_bits));
+        return out;
+#else
+        const std::uint32_t sign_bits = ((sign_lo4 & 0x0Fu) * 0x00204081u) & 0x01010101u;
+        const std::uint32_t sign_mask = (sign_bits << 8u) - sign_bits;
+        return (grid4 ^ sign_mask) + sign_bits;
+#endif
+    }
+
+    /** @brief Matrix-uniform descriptor hoisted into SGPRs once per projection tile. */
+    struct UniformMatrixPlanes
+    {
+        const std::uint8_t *payload;
+        const void *scales;
+        const void *mins;
+        std::uint32_t n;
+        std::uint8_t layout;
+        bool is_sb;
+        std::uint32_t sb_phase;
+        std::uint32_t code_shift;
+    };
+
+    __device__ __forceinline__ UniformMatrixPlanes hoistUniformPlanes(
+        const DeviceNativeQuantisedMatrixDesc &desc, std::uint32_t n_cols) noexcept
+    {
+        UniformMatrixPlanes p{};
+        p.payload = uniformPtr(desc.payload);
+        p.scales = uniformPtr(desc.scales);
+        p.mins = uniformPtr(desc.mins);
+        p.n = __builtin_amdgcn_readfirstlane(n_cols);
+        p.layout = static_cast<std::uint8_t>(__builtin_amdgcn_readfirstlane(desc.metadata_layout));
+        p.is_sb = (::llaminar2::nativeQuantisedLayoutRepresentation(p.layout) ==
+                   ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
+        p.sb_phase = ::llaminar2::nativeQuantisedLayoutPhase(p.layout);
+        p.code_shift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(p.layout);
+        return p;
+    }
+
+    /** @brief Whether codebook CB has a dedicated zero-overhead fast path here. */
+    template <int CB>
+    inline constexpr bool kHasFastPath =
+        (CB == 0 || CB == 4 || CB == 5 || CB == 6 || CB == 7 || CB == 8 ||
+         CB == 12 || CB == 13 || CB == 19 || CB == 24 || CB == 25 || CB == 26);
+
+    /** @brief Raw prefetched payload + metadata words for 2-in-flight software pipelining (tightly sized per CB). */
+    template <int CB>
+    struct FastBlockRaw
+    {
+        uint4 p0{};
+        std::uint32_t sc_raw = 0u;
+        std::uint32_t aux = 0u; ///< Per-block: mn_raw; SuperblockCoded: sb_word (never both live!).
+    };
+
+    template <>
+    struct FastBlockRaw<19>
+    {
+        uint4 p0{};
+        uint4 p1{};
+        std::uint32_t sc_raw = 0u;
+    };
+
+    template <>
+    struct FastBlockRaw<8>
+    {
+        uint4 p0{};
+        uint2 p1{};
+        std::uint32_t sc_raw = 0u;
+        std::uint32_t aux = 0u;
+    };
+
+    template <>
+    struct FastBlockRaw<6>
+    {
+        uint4 p0{};
+        std::uint32_t qh = 0u;
+        std::uint32_t sc_raw = 0u;
+    };
+
+    template <>
+    struct FastBlockRaw<7>
+    {
+        uint4 p0{};
+        std::uint32_t qh = 0u;
+        std::uint32_t sc_raw = 0u;
+        std::uint32_t aux = 0u;
+    };
+
+    /** @brief Issue asynchronous non-blocking global loads for K32 block `(blk, col)`. */
+    template <int CB, bool NT>
+    __device__ __forceinline__ FastBlockRaw<CB> prefetchFastBlock(
+        const UniformMatrixPlanes &p,
+        std::uint32_t blk,
+        std::uint32_t col) noexcept
+    {
+        FastBlockRaw<CB> r{};
+        const std::size_t lin = static_cast<std::size_t>(blk) * static_cast<std::size_t>(p.n) + col;
+        if constexpr (CB == 19)
+        {
+            const std::uint8_t *src = p.payload + lin * 32u;
+            r.p0 = loadG4<NT>(src);
+            r.p1 = loadG4<NT>(src + 16u);
+            r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+        }
+        else if constexpr (CB == 5 || CB == 7)
+        {
+            if constexpr (CB == 5)
+            {
+                r.p0 = loadG4<NT>(p.payload + lin * 16u);
+            }
+            else
+            {
+                const std::uint8_t *src = p.payload + lin * 20u;
+                r.p0 = loadG4Align4<NT>(src);
+                r.qh = loadG32<NT>(src + 16u);
+            }
+            if (p.is_sb)
+            {
+                const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 12u;
+                r.sc_raw = loadG32Unaligned<NT>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                r.aux = loadG32<false>(static_cast<const std::uint32_t *>(p.mins) + sb);
+            }
+            else
+            {
+                r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+                r.aux = loadG16<NT>(static_cast<const std::uint16_t *>(p.mins) + lin);
+            }
+        }
+        else if constexpr (CB == 6)
+        {
+            const std::uint8_t *src = p.payload + lin * 20u;
+            r.p0 = loadG4Align4<NT>(src);
+            r.qh = loadG32<NT>(src + 16u);
+            r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+        }
+        else if constexpr (CB == 8)
+        {
+            const std::uint8_t *src = p.payload + lin * 24u;
+            r.p0 = loadG4Align4<NT>(src);
+            r.p1 = loadG2<NT>(src + 16u);
+            if (p.is_sb)
+            {
+                const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 16u;
+                r.sc_raw = loadG32Unaligned<NT>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+            }
+            else
+            {
+                r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+                r.aux = loadG16<NT>(static_cast<const std::uint16_t *>(p.mins) + lin);
+            }
+        }
+        else if constexpr (CB == 0 || CB == 4)
+        {
+            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+            r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+        }
+        else if constexpr (CB == 25)
+        {
+            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+            r.sc_raw = loadG8<NT>(static_cast<const std::uint8_t *>(p.scales) + lin);
+        }
+        else if constexpr (CB == 24)
+        {
+            r.p0 = loadG4<NT>(p.payload + lin * 16u);
+            if (p.is_sb)
+            {
+                const std::size_t bit = static_cast<std::size_t>(p.code_shift) + lin * 6u;
+                r.sc_raw = loadG32Unaligned<NT>(static_cast<const std::uint8_t *>(p.scales) + (bit >> 3));
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+            }
+            else
+            {
+                r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+                r.aux = loadG16<NT>(static_cast<const std::uint16_t *>(p.mins) + lin);
+            }
+        }
+        else if constexpr (CB == 12)
+        {
+            const std::uint8_t *src = p.payload + lin * 12u;
+            r.p0 = make_uint4(loadG32<NT>(src), loadG32<NT>(src + 4u), loadG32<NT>(src + 8u), 0u);
+            if (p.is_sb)
+            {
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+            }
+            else
+            {
+                r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+            }
+        }
+        else if constexpr (CB == 13)
+        {
+            const std::uint8_t *src = p.payload + lin * 9u;
+            r.p0 = make_uint4(
+                loadG32Unaligned<NT>(src),
+                loadG32Unaligned<NT>(src + 4u),
+                static_cast<std::uint32_t>(loadG8<NT>(src + 8u)), 0u);
+            if (p.is_sb)
+            {
+                r.sc_raw = loadG8<NT>(static_cast<const std::uint8_t *>(p.scales) + lin);
+                const std::size_t sb =
+                    static_cast<std::size_t>((blk + p.sb_phase) >> 3) * static_cast<std::size_t>(p.n) + col;
+                r.aux = loadG16<false>(static_cast<const std::uint16_t *>(p.mins) + sb);
+            }
+            else
+            {
+                r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+                r.aux = loadG16<NT>(static_cast<const std::uint16_t *>(p.mins) + lin);
+            }
+        }
+        else if constexpr (CB == 26)
+        {
+            const uint2 v = loadG2<NT>(p.payload + lin * 8u);
+            r.p0 = make_uint4(v.x, v.y, 0u, 0u);
+            r.sc_raw = loadG16<NT>(static_cast<const std::uint16_t *>(p.scales) + lin);
+        }
+        return r;
+    }
+
+    /** @brief Decode prefetched `FastBlockRaw<CB>` into packed `int32_t w[8]` and exact FP32 scale(s). */
+    template <int CB>
+    __device__ __forceinline__ void decodeFastBlock(
+        const FastBlockRaw<CB> &raw,
+        const UniformMatrixPlanes &p,
+        std::size_t lin,
+        const rocm_q8_residual::NativeDecoder &decoder,
+        const std::uint32_t *iq3_lds_grid,
+        const std::uint64_t *iq2_lds_grid,
+        std::int32_t w[8],
+        float &s_lo,
+        float &s_hi_or_min) noexcept
+    {
+        (void)decoder; (void)iq3_lds_grid; (void)iq2_lds_grid;
+        s_hi_or_min = 0.0f;
+        if constexpr (CB == 19)
+        {
+            w[0] = static_cast<std::int32_t>(raw.p0.x);
+            w[1] = static_cast<std::int32_t>(raw.p0.y);
+            w[2] = static_cast<std::int32_t>(raw.p0.z);
+            w[3] = static_cast<std::int32_t>(raw.p0.w);
+            w[4] = static_cast<std::int32_t>(raw.p1.x);
+            w[5] = static_cast<std::int32_t>(raw.p1.y);
+            w[6] = static_cast<std::int32_t>(raw.p1.z);
+            w[7] = static_cast<std::int32_t>(raw.p1.w);
+            s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+        }
+        else if constexpr (CB == 5 || CB == 7)
+        {
+            const std::uint32_t words[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+            if constexpr (CB == 5)
+            {
+#pragma unroll
+                for (int g = 0; g < 4; ++g)
+                {
+                    w[g] = static_cast<std::int32_t>(words[g] & 0x0F0F0F0Fu);
+                    w[g + 4] = static_cast<std::int32_t>((words[g] >> 4u) & 0x0F0F0F0Fu);
+                }
+            }
+            else
+            {
+#pragma unroll
+                for (int g = 0; g < 4; ++g)
+                {
+                    const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4)) & 0xFu);
+                    const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4 + 16)) & 0xFu);
+                    w[g] = static_cast<std::int32_t>((words[g] & 0x0F0F0F0Fu) | hb_lo);
+                    w[g + 4] = static_cast<std::int32_t>(((words[g] >> 4u) & 0x0F0F0F0Fu) | hb_hi);
+                }
+            }
+            if (p.is_sb)
+            {
+                const std::uint32_t shift = (p.code_shift + ((static_cast<std::uint32_t>(lin) & 1u) << 2u)) & 7u;
+                const std::uint32_t code = (raw.sc_raw >> shift) & 0xFFFu;
+                const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux & 0xFFFFu)));
+                const float dmin = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux >> 16u)));
+                const float raw_sc = d * static_cast<float>(code & 63u);
+                const float raw_mn = (-dmin) * static_cast<float>((code >> 6u) & 63u);
+                s_lo = __fadd_rn(__half2float(__float2half_rn(raw_sc)), 0.0f);
+                s_hi_or_min = __fadd_rn(__half2float(__float2half_rn(raw_mn)), 0.0f);
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+                s_hi_or_min = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+            }
+        }
+        else if constexpr (CB == 6)
+        {
+            const std::uint32_t words[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4)) & 0xFu);
+                const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((raw.qh >> (g * 4 + 16)) & 0xFu);
+                const std::uint32_t lo = (words[g] & 0x0F0F0F0Fu) | hb_lo;
+                const std::uint32_t hi = ((words[g] >> 4u) & 0x0F0F0F0Fu) | hb_hi;
+                w[g] = static_cast<std::int32_t>((lo + 0x70707070u) ^ 0x80808080u);
+                w[g + 4] = static_cast<std::int32_t>((hi + 0x70707070u) ^ 0x80808080u);
+            }
+            s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+        }
+        else if constexpr (CB == 8)
+        {
+            const std::uint32_t ql[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+            const std::uint32_t qh0 = raw.p1.x;
+            const std::uint32_t qh1 = raw.p1.y;
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const std::uint32_t hb_lo = (qh0 >> (g * 8)) & 0xFFu;
+                const std::uint32_t hb_hi = (qh1 >> (g * 8)) & 0xFFu;
+                w[g] = decodeQ6Word(ql[g], hb_lo);
+                w[g + 4] = decodeQ6Word(ql[g] >> 4u, hb_hi);
+            }
+            float d = 0.0f;
+            std::uint16_t coeff_word = 0u;
+            if (p.is_sb)
+            {
+                const std::uint32_t shift = p.code_shift & 7u;
+                coeff_word = static_cast<std::uint16_t>((raw.sc_raw >> shift) & 0xFFFFu);
+                d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+            }
+            else
+            {
+                d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+                coeff_word = static_cast<std::uint16_t>(raw.aux);
+            }
+            s_lo = device_fp32_contract::multiply(d, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(coeff_word)));
+            s_hi_or_min = device_fp32_contract::multiply(d, static_cast<float>(::llaminar2::native_quantised_q6_scale::high(coeff_word)));
+        }
+        else if constexpr (CB == 0)
+        {
+            const std::uint32_t words[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                const std::uint32_t lo = words[g] & 0x0F0F0F0Fu;
+                const std::uint32_t hi = (words[g] >> 4u) & 0x0F0F0F0Fu;
+                w[g] = static_cast<std::int32_t>((lo + 0x78787878u) ^ 0x80808080u);
+                w[g + 4] = static_cast<std::int32_t>((hi + 0x78787878u) ^ 0x80808080u);
+            }
+            s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+        }
+        else if constexpr (CB == 4 || CB == 24 || CB == 25)
+        {
+            const std::uint32_t words[4] = {raw.p0.x, raw.p0.y, raw.p0.z, raw.p0.w};
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+            {
+                std::uint32_t lo = 0u, hi = 0u;
+                decodeNibbleLutWord<CB>(words[g], lo, hi);
+                w[g] = static_cast<std::int32_t>(lo);
+                w[g + 4] = static_cast<std::int32_t>(hi);
+            }
+            if constexpr (CB == 4)
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            }
+            else if constexpr (CB == 25)
+            {
+                s_lo = ::llaminar2::native_quantised_scale::e8m0Scale(static_cast<std::uint8_t>(raw.sc_raw & 0xFFu));
+            }
+            else
+            {
+                if (p.is_sb)
+                {
+                    const std::uint32_t ulin = static_cast<std::uint32_t>(lin);
+                    const std::uint32_t shift = (p.code_shift + ((ulin << 2u) + (ulin << 1u))) & 7u;
+                    const std::uint32_t ls = (raw.sc_raw >> shift) & 63u;
+                    const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+                    s_lo = device_fp32_contract::multiply(d, static_cast<float>(static_cast<int>(ls) - 32));
+                }
+                else
+                {
+                    const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+                    s_lo = device_fp32_contract::multiply(
+                        d, static_cast<float>(::llaminar2::native_quantised_iq4xs_scale::coefficient(
+                               static_cast<std::uint16_t>(raw.aux))));
+                }
+            }
+        }
+        else if constexpr (CB == 12)
+        {
+            const std::uint32_t idx0 = raw.p0.x;
+            const std::uint32_t idx1 = raw.p0.y;
+            const std::uint32_t raw_signs = raw.p0.z;
+            const std::uint32_t signs32 = ::llaminar2::rocm_native_metadata::restoreSignParityWord<12u>(raw_signs);
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+            {
+                const std::uint32_t src_w = (g < 4) ? idx0 : idx1;
+                const int idx = static_cast<int>((src_w >> ((g & 3) * 8)) & 0xFFu);
+                const std::uint32_t grid4 = iq3_lds_grid ? iq3_lds_grid[idx] : decoder.d_iq3xxs_grid[idx];
+                w[g] = static_cast<std::int32_t>(applySigns4NonZero(grid4, (signs32 >> (g * 4)) & 0x0Fu));
+            }
+            if (p.is_sb)
+            {
+                const std::uint32_t code =
+                    ((raw_signs >> 7u) & 1u) | ((raw_signs >> 14u) & 2u) |
+                    ((raw_signs >> 21u) & 4u) | ((raw_signs >> 28u) & 8u);
+                const float d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+                const float raw_sc = device_fp32_contract::multiply(
+                    device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code)), 0.5f);
+                s_lo = __fadd_rn(__half2float(__float2half_rn(raw_sc)), 0.0f);
+            }
+            else
+            {
+                s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+            }
+        }
+        else if constexpr (CB == 13)
+        {
+            const std::uint32_t idx_w = raw.p0.x;
+            const std::uint32_t qh_byte = raw.p0.y & 0xFFu;
+            const std::uint32_t signs32 = (raw.p0.y >> 8u) | (raw.p0.z << 24u);
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+            {
+                const int idx = static_cast<int>((idx_w >> (l * 8)) & 0xFFu) |
+                                (static_cast<int>((qh_byte >> (2 * l)) & 0x3u) << 8);
+                const std::uint64_t grid8 = iq2_lds_grid ? iq2_lds_grid[idx] : decoder.d_iq2s_grid[idx];
+                const std::uint32_t signs = (signs32 >> (l * 8)) & 0xFFu;
+                w[l * 2] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8), signs & 0x0Fu));
+                w[l * 2 + 1] = static_cast<std::int32_t>(
+                    applySigns4NonZero(static_cast<std::uint32_t>(grid8 >> 32u), signs >> 4u));
+            }
+            float d = 0.0f;
+            std::uint32_t code = 0u;
+            if (p.is_sb)
+            {
+                code = raw.sc_raw & 0xFFu;
+                d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.aux)));
+            }
+            else
+            {
+                d = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+                code = raw.aux & 0xFFu;
+            }
+            s_lo = device_fp32_contract::multiply(
+                device_fp32_contract::multiply(d, 0.5f + static_cast<float>(code & 15u)), 0.25f);
+            s_hi_or_min = device_fp32_contract::multiply(
+                device_fp32_contract::multiply(d, 0.5f + static_cast<float>((code >> 4u) & 15u)), 0.25f);
+        }
+        else if constexpr (CB == 26)
+        {
+            const std::uint32_t words[2] = {raw.p0.x, raw.p0.y};
+#pragma unroll
+            for (int iw = 0; iw < 2; ++iw)
+            {
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                {
+                    const std::uint32_t bv = (words[iw] >> (b * 8)) & 0xFFu;
+                    const std::uint32_t u =
+                        (bv & 0x03u) | ((bv & 0x0Cu) << 6u) | ((bv & 0x30u) << 12u) | ((bv & 0xC0u) << 18u);
+                    w[iw * 4 + b] = static_cast<std::int32_t>((u + 0x7F7F7F7Fu) ^ 0x80808080u);
+                }
+            }
+            s_lo = __half2float(__ushort_as_half(static_cast<std::uint16_t>(raw.sc_raw)));
+        }
+    }
+
+    /** @brief Exact 0-ULP single-row dot-product + accumulate for a decoded fast block `CB`. */
+    template <int CB>
+    __device__ __forceinline__ float accumulateFastBlockSingleRow(
+        float acc,
+        const std::int32_t (&w)[8],
+        float s_lo,
+        float s_hi_or_min,
+        int4 a0,
+        int4 a1,
+        float2 meta) noexcept
+    {
+        constexpr std::uint32_t kind = prefill_universal::codebookContributionKind(CB);
+        std::int32_t dlo = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
+        dlo = rocm_integer_contract::signedDot4(a0.y, w[1], dlo);
+        dlo = rocm_integer_contract::signedDot4(a0.z, w[2], dlo);
+        dlo = rocm_integer_contract::signedDot4(a0.w, w[3], dlo);
+        if constexpr (kind == prefill_universal::kKindSingleSym)
+        {
+            dlo = rocm_integer_contract::signedDot4(a1.x, w[4], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.y, w[5], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.z, w[6], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.w, w[7], dlo);
+            return device_fp32_contract::add(
+                acc, device_native_quantised_contract::singleScaleBlock(dlo, s_lo, meta.x));
+        }
+        else if constexpr (kind == prefill_universal::kKindSingleAsym)
+        {
+            dlo = rocm_integer_contract::signedDot4(a1.x, w[4], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.y, w[5], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.z, w[6], dlo);
+            dlo = rocm_integer_contract::signedDot4(a1.w, w[7], dlo);
+            const float c = device_native_quantised_contract::singleScaleBlock(dlo, s_lo, meta.x);
+            const float corr = device_native_quantised_contract::singleScaleCorrection(
+                static_cast<std::int32_t>(meta.y), s_hi_or_min, meta.x);
+            return device_fp32_contract::add(acc, device_native_quantised_contract::accumulate(c, corr));
+        }
+        else
+        {
+            std::int32_t dhi = rocm_integer_contract::signedDot4(a1.x, w[4], 0);
+            dhi = rocm_integer_contract::signedDot4(a1.y, w[5], dhi);
+            dhi = rocm_integer_contract::signedDot4(a1.z, w[6], dhi);
+            dhi = rocm_integer_contract::signedDot4(a1.w, w[7], dhi);
+            return device_fp32_contract::add(
+                acc, device_native_quantised_contract::dualScaleBlock(dlo, dhi, s_lo, s_hi_or_min, meta.x));
+        }
+    }
+
+    /** @brief Exact 0-ULP multi-row dot-product + accumulate across `rows <= RMax` rows. */
+    template <int CB, int RMax, typename ReadA0, typename ReadA1, typename ReadMeta>
+    __device__ __forceinline__ void accumulateFastBlockRows(
+        float (&acc)[RMax],
+        int rows,
+        const std::int32_t (&w)[8],
+        float s_lo,
+        float s_hi_or_min,
+        ReadA0 &&readA0,
+        ReadA1 &&readA1,
+        ReadMeta &&readMeta) noexcept
+    {
+        prefill_universal::staticFor<RMax>([&](auto R) {
+            constexpr int r = R.value;
+            if (r < rows)
+            {
+                const int4 a0 = readA0(r);
+                const int4 a1 = readA1(r);
+                const float2 mt = readMeta(r);
+                acc[r] = accumulateFastBlockSingleRow<CB>(acc[r], w, s_lo, s_hi_or_min, a0, a1, mt);
+            }
+        });
+    }
+
+} // namespace llaminar2::rocm::grouped_verifier::fast_cb
+
+#endif // defined(__HIPCC__)

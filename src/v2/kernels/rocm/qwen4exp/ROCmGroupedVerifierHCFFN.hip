@@ -43,7 +43,9 @@ namespace
     {
         needs_iq = false;
         uses_compat = false;
-        const bool inj_floating = inv.hc.injection.encoding != WeightEncoding::NativeQuantised;
+        const bool inj_ok =
+            inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+            inv.hc.injection.quantised.codebook_id == 19;
         const int hcd = inv.hc.hc_down.quantised.codebook_id;
         const int hcu = inv.hc.hc_up.quantised.codebook_id;
         const int sh_g = inv.shared_gate.quantised.codebook_id;
@@ -52,7 +54,7 @@ namespace
         const int r_gu = singleCodebookFromMask(inv.routed_gate_up_codebook_mask);
         const int r_dn = singleCodebookFromMask(inv.routed_down_codebook_mask);
 
-        if (inj_floating && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        if (inj_ok && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
             if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn))
                 return fn;
@@ -169,7 +171,7 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     }
 
     const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(max_blocks_per_cu, 2));
+                              static_cast<unsigned>(std::min(max_blocks_per_cu, 4));
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);

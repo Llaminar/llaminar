@@ -29,7 +29,8 @@ namespace
     {
         needs_iq = false;
         const bool aux_ok =
-            inv.hc.injection.encoding != WeightEncoding::NativeQuantised &&
+            (inv.hc.injection.encoding != WeightEncoding::NativeQuantised ||
+             inv.hc.injection.quantised.codebook_id == 19) &&
             (!inv.has_qsa_indexer ||
              ((inv.qsa_key.encoding != WeightEncoding::NativeQuantised || inv.qsa_key.quantised.codebook_id == 19) &&
               (!inv.has_query_proj || inv.qsa_query.encoding != WeightEncoding::NativeQuantised ||
@@ -113,7 +114,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 2)));
+                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 4)));
     admission.block_threads = static_cast<unsigned>(kThreads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;
@@ -173,7 +174,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 2)));
+                                         static_cast<unsigned>(std::min(max_blocks_per_cu, 4)));
     admission.block_threads = static_cast<unsigned>(kThreads);
     admission.device_ordinal = device_ordinal;
     return hipSuccess;

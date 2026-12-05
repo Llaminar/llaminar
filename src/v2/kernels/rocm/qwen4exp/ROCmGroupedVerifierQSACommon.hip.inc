@@ -179,7 +179,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      * @tparam QkvCB Fixed codebook for Wq/Wk/Wv (19/8/7/5), or -1 for all-19 universal.
      */
     template <int HcCB, int QkvCB>
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, (HcCB >= 0 && QkvCB >= 0) ? 3 : 2)
     void groupedVerifierQSAPreKernel(GroupedVerifierQSAPreInvocation inv)
     {
         __shared__ VerifierQSAPreShared shared;
@@ -417,7 +417,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      *        Exact sigmoid fa_gate * attn + SingleQ8 -> exact serial-M1 Wo projection.
      */
     template <int WoCB>
-    __global__ __launch_bounds__(kThreads, 2)
+    __global__ __launch_bounds__(kThreads, (WoCB == 19) ? 4 : ((WoCB >= 0) ? 3 : 2))
     void groupedVerifierQSAPostKernel(GroupedVerifierQSAPostInvocation inv)
     {
         __shared__ float lds_fold[2048];

@@ -105,7 +105,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
     }
 
     const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(max_blocks_per_cu, 2));
+                              static_cast<unsigned>(std::min(max_blocks_per_cu, 4));
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);
