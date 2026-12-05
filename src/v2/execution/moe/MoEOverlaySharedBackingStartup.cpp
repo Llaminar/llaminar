@@ -8,6 +8,7 @@
  * ordinary physical rejection is drained through Abort before any mapping.
  */
 #include "MoEOverlaySharedBackingStartup.h"
+#include "MoEOverlayAnonymousBackingChannel.h"
 #include "MoEOverlayMPIFatal.h"
 #include "interfaces/IMPIContext.h"
 #include "interfaces/IMPITopology.h"
@@ -103,7 +104,8 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
     std::span<const int> participants,const std::string &basename,std::uint64_t bytes)
 {
     const auto *topology=context.topology();
-    if((epoch.kind!=MoEOverlaySharedBackingKind::ActivationRows && epoch.kind!=MoEOverlaySharedBackingKind::DeviceControllerFabric &&
+    const bool sealed=epoch.kind==MoEOverlaySharedBackingKind::SealedActivationRows;
+    if((!sealed && epoch.kind!=MoEOverlaySharedBackingKind::DeviceControllerFabric &&
         epoch.kind!=MoEOverlaySharedBackingKind::PlanningHostDevice &&
         epoch.kind!=MoEOverlaySharedBackingKind::PipelineActivation) ||
        !topology || !epoch.node_namespace || !epoch.generation || !bytes || basename.empty() || basename.size()>255 ||
@@ -120,6 +122,15 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
     std::string failure;
     try {root=MPISessionOwner::sharedDirectory();if(!root)failure="Owned shared backing requires llaminar_mpi_session around external mpirun";}
     catch(const std::exception &error) {failure=error.what();}
+    // A single owning rank never exchanges a file name or maps across
+    // processes. Use its anonymous shared inode directly, not the named
+    // inter-rank mount (which may have a much smaller independent quota).
+    if(participants.size()==1u) {
+        if(!failure.empty())throw std::runtime_error(failure);
+        if(!root || context.rank()!=creator || participants.front()!=creator)
+            throw std::logic_error("Rank-local shared backing requires its exact original creator");
+        return root->createAnonymousMemory(basename,bytes);
+    }
     MPISessionOwner::SharedFile file;
     Declaration declaration;
     declaration.kind=static_cast<std::uint64_t>(epoch.kind);declaration.node=epoch.node_namespace;
@@ -128,12 +139,18 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
     declaration.bytes=bytes;declaration.name_bytes=basename.size();
     if(root)declaration.root=root->identity();
     if(context.rank()==creator) {
+        std::optional<detail::AnonymousBackingListener> listener;
         if(failure.empty())try {
-            file=root->createExclusive(basename);
-            if(bytes>static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
-                throw std::invalid_argument("Owned shared backing extent exceeds native off_t");
-            if(::ftruncate(file.descriptor(),static_cast<off_t>(bytes))!=0)
-                throw std::system_error(errno,std::generic_category(),"Cannot size exact original owned shared backing");
+            if(sealed) {
+                file=root->createAnonymousMemory(basename,bytes);
+                listener.emplace();
+            } else {
+                file=root->createExclusive(basename);
+                if(bytes>static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+                    throw std::invalid_argument("Owned shared backing extent exceeds native off_t");
+                if(::ftruncate(file.descriptor(),static_cast<off_t>(bytes))!=0)
+                    throw std::system_error(errno,std::generic_category(),"Cannot size exact original owned shared backing");
+            }
             file.requireExtent(bytes);declaration.file=file.identity();
         } catch(const std::exception &error) {failure=error.what();}
         declaration.phase=static_cast<std::uint64_t>(failure.empty()?Phase::Created:Phase::Failed);
@@ -142,6 +159,16 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
             declaration.target=static_cast<std::uint64_t>(participant);
             send(context,&declaration,sizeof(declaration),participant,deadline);
             send(context,basename.data(),basename.size(),participant,deadline);
+            if(sealed && declaration.phase==static_cast<std::uint64_t>(Phase::Created)) {
+                const auto &endpoint=listener->endpoint();
+                send(context,&endpoint,sizeof(endpoint),participant,deadline);
+                std::uint64_t peer=0;
+                if(receive(context,&peer,sizeof(peer),participant,deadline)!=sizeof(peer))
+                    fatal(context,"anonymous backing peer has partial/wrong live extent");
+                if(peer)try { listener->publish(file.descriptor(),peer,deadline); }
+                    catch(const std::exception &error) {failure=error.what();rejected=true;}
+                else rejected=true;
+            }
             Reply acknowledgement;
             if(receive(context,&acknowledgement,sizeof(acknowledgement),participant,deadline)!=sizeof(acknowledgement))
                 fatal(context,"startup ACK has partial/wrong live extent");
@@ -169,9 +196,21 @@ MPISessionOwner::SharedFile establishMoEOverlaySharedBacking(
            std::memcmp(name.data(),basename.data(),basename.size()) ||
            (received.phase!=static_cast<std::uint64_t>(Phase::Created) && received.phase!=static_cast<std::uint64_t>(Phase::Failed)))
             fatal(context,"startup declaration has malformed/stale channel, epoch, role, name or extent");
-        if(failure.empty())try {
-            if(received.root!=root->identity())throw std::runtime_error("Owned shared backing participants have different original directories");
-            if(received.phase!=static_cast<std::uint64_t>(Phase::Created))throw std::runtime_error("Original shared backing creator failed before publication");
+        const bool created=received.phase==static_cast<std::uint64_t>(Phase::Created);
+        if(failure.empty() && received.root!=root->identity())
+            failure="Owned shared backing participants have different original directories";
+        if(failure.empty() && !created)failure="Original shared backing creator failed before publication";
+        if(sealed && created) {
+            detail::AnonymousBackingEndpoint endpoint;
+            if(receive(context,&endpoint,sizeof(endpoint),creator,deadline)!=sizeof(endpoint))
+                fatal(context,"anonymous backing endpoint has partial/wrong live extent");
+            const std::uint64_t peer=failure.empty()?static_cast<std::uint64_t>(::getpid()):0;
+            send(context,&peer,sizeof(peer),creator,deadline);
+            if(failure.empty())try {
+                auto imported=detail::AnonymousBackingListener::acquire(endpoint,deadline);
+                file=root->adoptAnonymousMemory(imported.release(),basename,received.file,bytes);
+            } catch(const std::exception &error) {failure=error.what();}
+        } else if(!sealed && failure.empty())try {
             file=root->openExisting(basename,received.file,bytes);
         } catch(const std::exception &error) {failure=error.what();}
         const Reply acknowledgement=reply(received,failure.empty()?Phase::Accepted:Phase::Rejected);

@@ -37,6 +37,9 @@ namespace llaminar2
     class TensorBase;
     class MappedHostTransferRegion;
     class MappedHostTransferArena;
+    class MoEOverlayHostedDispatchArena;
+    struct MoEOverlayHostedDispatchPackLaunch;
+    struct MoEOverlayRoutePlacementDeviceBinding;
     struct MoEOverlayCanonicalRouteTicketControl;
     struct DeviceMoEOverlayEpochTicket;
 
@@ -101,7 +104,9 @@ namespace llaminar2
         float *hidden_rows_fp32 = nullptr;
         float *return_rows_fp32 = nullptr;
 
+        /** @return Whether fixed storage and the released row/epoch metadata are valid, including an authenticated empty dispatch. */
         bool isValid() const noexcept;
+        /** @return Whether the positive dense return prefix is complete. Empty canonical work uses its sequenced receipt. */
         bool returnPayloadReady() const noexcept;
     };
 
@@ -136,6 +141,22 @@ namespace llaminar2
             const void *hidden_rows = nullptr;
             size_t hidden_bytes = 0u;
         };
+
+        /**
+         * @brief Bind original mapped addresses for a device-selected hosted dispatch.
+         * @param payload Fixed original router and activation source views.
+         * @param placement Exact request placement bank owner.
+         * @param arena Original device-owned rosters and admitted serial row scratch.
+         * @return Complete capture binding, retaining the same CPU publication protocol.
+         * @throws std::invalid_argument For foreign ownership, geometry or incomplete byte ranges.
+         */
+        [[nodiscard]] MoEOverlayHostedDispatchPackLaunch bindCapturedHostedDispatch(
+            const CapturedDevicePayload &payload,
+            const MoEOverlayRoutePlacementDeviceBinding &placement,
+            const MoEOverlayHostedDispatchArena &arena) const;
+
+        /** @brief Exact mapped payload size (not communication extent) for a positive bucket geometry. */
+        [[nodiscard]] static std::size_t mappedPayloadBytes(int bucket_rows, int top_k, int d_model);
 
         MoEOverlayDispatchTicketStorage() = default;
         ~MoEOverlayDispatchTicketStorage();

@@ -3,9 +3,134 @@
  * @brief CUDAMoEKernel grouped decode, grouped prefill, floating MoE, and retained HC/FFN execution.
  */
 #include "CUDAMoEKernelInternal.h"
+#include "execution/local_execution/device/WorkspaceBufferLease.h"
+#include "execution/moe/MoERuntimeTable.h"
 
 namespace llaminar2
 {
+    /** @copydoc CUDAMoEKernel::bindResidentExpertPrefillWorkspace */
+    ResidentExpertPrefillWorkspace CUDAMoEKernel::bindResidentExpertPrefillWorkspace(
+        DeviceMoERuntimeTable &placement, int layer, int gateUpTable, int downTable,
+        int rows, int topK, std::uint64_t workspaceGeneration, DeviceMoEProjectionSet projections)
+    {
+        constexpr const char *context = "resident expert prefill workspace";
+        const bool sharded = projections == DeviceMoEProjectionSet::IntermediateShard;
+        if (!workspace_ || !workspaceGeneration || workspace_->id() != workspaceGeneration ||
+            bound_workspace_id_ != workspaceGeneration || workspace_->device() != deviceId() ||
+            placement.deviceId() != deviceId() || !placement.containsModelLayer(layer) ||
+            (!sharded && projections != DeviceMoEProjectionSet::CompleteExpert) ||
+            placement.movableProjections() != projections ||
+            gateUpTable < 0 || static_cast<std::size_t>(gateUpTable) >= grouped_gateup_desc_tables_.size() ||
+            downTable < 0 || static_cast<std::size_t>(downTable) >= grouped_down_desc_tables_.size() ||
+            rows <= 0 || topK <= 0 || rows > std::numeric_limits<int>::max() / topK || !getStream() ||
+            rejectCudaPersistentMetadataMutationDuringCapture(getStream(), context))
+            throw std::runtime_error("CUDA resident prefill requires its cold original rank-local runtime and workspace");
+
+        const auto &gateUp = grouped_gateup_desc_tables_[gateUpTable];
+        const auto &down = grouped_down_desc_tables_[downTable];
+        const int slots = rows * topK;
+        const int experts = gateUp.num_experts, width = gateUp.d_model, intermediate = gateUp.intermediate;
+        const auto &state = placement.hostLayerState(layer);
+        auto *const runtime = placement.deviceLayerState(layer);
+        if (!gateUp.valid || !gateUp.deviceReady() || !gateUp.workspace_publication ||
+            !down.valid || !down.deviceReady() || !down.workspace_publication ||
+            (sharded ? gateUp.descriptor_source != MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable :
+                (gateUp.descriptor_source != MoEDecodeDescriptorSource::RuntimePlacementTable &&
+                 gateUp.descriptor_source != MoEDecodeDescriptorSource::StaticDescriptorTable)) ||
+            down.descriptor_source != gateUp.descriptor_source ||
+            (gateUp.weight_format != DeviceMoEWeightFormat::NativeQuantised &&
+                !deviceMoEWeightFormatIsFloating(gateUp.weight_format)) || down.weight_format != gateUp.weight_format ||
+            experts <= 0 || experts != down.num_experts || topK > experts || width <= 0 || width % 32 ||
+            down.d_model != width || intermediate <= 0 || down.intermediate != intermediate ||
+            (gateUp.weight_format == DeviceMoEWeightFormat::NativeQuantised && intermediate % 32) ||
+            !runtime || state.intermediate_shard.enabled() != sharded ||
+            (sharded && (state.intermediate_shard.modelColumns() != static_cast<unsigned>(width) ||
+                state.intermediate_shard.localIntermediateColumns() != static_cast<unsigned>(intermediate))) ||
+            state.expert_count != static_cast<unsigned>(experts) ||
+            state.top_k != static_cast<unsigned>(topK) || state.prefill_token_capacity < static_cast<unsigned>(rows) ||
+            state.prefill_route_capacity < static_cast<unsigned>(slots) || !state.route_expert_ids || !state.route_weights ||
+            !state.route_participant_ids || !state.expert_counts || !state.expert_offsets ||
+            !state.grouped_token_ids || !state.grouped_route_weights)
+            throw std::runtime_error("CUDA resident prefill requires original descriptor leases and row-plan banks");
+
+        if (!ensureGroupingBufferCapacity(slots, experts) || !ensureGroupedPrefillScratchCapacity(slots, width, intermediate))
+            throw std::runtime_error("CUDA resident prefill is missing its original admitted grouping and projection scratch");
+        const auto expertExtent = static_cast<std::size_t>(experts), slotExtent = static_cast<std::size_t>(slots);
+        const auto hiddenExtent = static_cast<std::size_t>(rows) * width, swigluExtent = slotExtent * intermediate;
+        // Keep each exact named physical range alive; the manager may own
+        // different extension blocks for descriptors and activation scratch.
+        const auto retain = [&](const char *name, const auto *data, std::size_t count)
+        {
+            const auto view = reinterpret_cast<std::uintptr_t>(data);
+            const auto base = reinterpret_cast<std::uintptr_t>(workspace_->getBuffer(name));
+            if (!base || view < base)
+                throw std::runtime_error("CUDA resident prefill workspace view lost its physical root");
+            auto lease = workspace_->retainBuffer(name, view - base, count * sizeof(*data));
+            if (lease->device() != deviceId() || lease->data() != data)
+                throw std::runtime_error("CUDA resident prefill leased a different physical view");
+            return lease;
+        };
+        ResidentExpertPrefillWorkspace views{
+            .runtime = runtime, .counts = {state.expert_counts, expertExtent},
+            .offsets = {state.expert_offsets, expertExtent}, .slots = {state.grouped_token_ids, slotExtent},
+            .inverse = {d_group_original_to_grouped_, slotExtent}, .weights = {state.grouped_route_weights, slotExtent},
+            .compactDown = {d_prefill_gate_, slotExtent * width}, .projection = {},
+            .activation = ExpertSwiGLUActivationPolicy::fromOperandLimit(swiglu_limit_),
+            .generation = workspaceGeneration,
+            .physical = {
+                retain(MoEWorkspaceBuffers::GROUP_ORIGINAL_TO_GROUPED, d_group_original_to_grouped_, slotExtent),
+                retain(MoEWorkspaceBuffers::PREFILL_GATE, d_prefill_gate_, slotExtent * width),
+            },
+        };
+        // The original fixed-stride runtime descriptor slots are the only
+        // mutable descriptor writes. Keep the span type until native lowering.
+        const auto table = [&]<class T>(const char *name, std::size_t wsSlot) -> std::span<T> {
+            // Slot stride reserves the larger native descriptor even for a
+            // floating table. Bind that original offset before interpreting
+            // the within-slot densely published physical format.
+            static_assert(sizeof(T) <= sizeof(DeviceNativeQuantisedMatrixDesc));
+            static_assert(alignof(DeviceNativeQuantisedMatrixDesc) % alignof(T) == 0);
+            DeviceNativeQuantisedMatrixDesc *slotBase = nullptr;
+            if (!bindGroupedDescriptorTableSlot(name, wsSlot, experts, &slotBase, context))
+                throw std::runtime_error("CUDA resident prefill lost an original descriptor table lease");
+            auto *const address = reinterpret_cast<T *>(slotBase);
+            views.physical.push_back(retain(name, address, expertExtent));
+            return {address, expertExtent};
+        };
+        if (gateUp.weight_format == DeviceMoEWeightFormat::NativeQuantised)
+        {
+            if (!ensureGroupedImmaDirectoryCapacity(slots, experts))
+                throw std::runtime_error("CUDA resident prefill is missing its original packed live directory");
+            const auto directory = cuda::moe::GroupedImmaDirectoryStorage::forGeometry(slotExtent, expertExtent);
+            auto *const directoryBase = d_prefill_imma_directory_ - cuda::moe::GroupedImmaDirectoryStorage::kTileOffset;
+            using Desc = DeviceNativeQuantisedMatrixDesc;
+            views.projection = ResidentPackedPrefillProjection{
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_GATE_DESC_TABLE, gateUp.workspace_slot),
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_UP_DESC_TABLE, gateUp.workspace_slot),
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_DOWN_DESC_TABLE, down.workspace_slot),
+                {directoryBase, directory.words()}, {d_prefill_A_int8_, hiddenExtent}, {d_prefill_swiglu_int8_, swigluExtent},
+                {d_prefill_A_scales_, hiddenExtent / 32u}, {d_prefill_swiglu_scales_, swigluExtent / 32u}};
+            views.physical.push_back(retain(MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY, directoryBase, directory.words()));
+            views.physical.push_back(retain(MoEWorkspaceBuffers::PREFILL_A_INT8, d_prefill_A_int8_, hiddenExtent));
+            views.physical.push_back(retain(MoEWorkspaceBuffers::PREFILL_A_SCALES, d_prefill_A_scales_, hiddenExtent / 32u));
+            views.physical.push_back(retain(MoEWorkspaceBuffers::PREFILL_SWIGLU_INT8, d_prefill_swiglu_int8_, swigluExtent));
+            views.physical.push_back(retain(MoEWorkspaceBuffers::PREFILL_SWIGLU_SCALES, d_prefill_swiglu_scales_, swigluExtent / 32u));
+        }
+        else
+        {
+            // Gate/Up now publishes its FP32 SwiGLU in the second original
+            // grouped bank. Down exclusively owns the first bank (compact).
+            using Desc = DeviceMoEFloatingMatrixDesc;
+            views.projection = ResidentFloatingPrefillProjection{
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_GATE_DESC_TABLE, gateUp.workspace_slot),
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_UP_DESC_TABLE, gateUp.workspace_slot),
+                table.template operator()<Desc>(MoEWorkspaceBuffers::CUDA_RUNTIME_PREFILL_DOWN_DESC_TABLE, down.workspace_slot),
+                {d_prefill_up_, swigluExtent}, gateUp.weight_format};
+            views.physical.push_back(retain(MoEWorkspaceBuffers::PREFILL_UP, d_prefill_up_, swigluExtent));
+        }
+        return views;
+    }
+
     bool CUDAMoEKernel::updateGroupedExpertGateUpDescriptorTables(
         int descriptor_table_id,
         const DeviceNativeQuantisedMatrixDesc *gate_descs,
@@ -965,7 +1090,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                         num_experts,
                         gateup_table.weight_format,
                         device_ordinal_,
-                        producer_stream, execution);
+                        producer_stream, execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -1233,7 +1358,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     device_ordinal_,
-                    producer_stream, execution);
+                    producer_stream, execution, CUDAMoERuntimeGateContract{}, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -1475,7 +1600,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                         num_experts,
                         gateup_table.weight_format,
                         device_ordinal_,
-                        producer_stream, execution);
+                        producer_stream, execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -1769,7 +1894,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                     prefill_policy.imma_down_columns,
                     prefill_policy.imma_gateup_schedule,
                     device_ordinal_,
-                    producer_stream, execution, gate_contract);
+                    producer_stream, execution, gate_contract, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -2421,7 +2546,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   table.num_experts,
                   table.weight_format,
                   device_ordinal_,
-                  stream)
+                  stream,
+                  swiglu_limit_)
             : cudaMoE_grouped_swiglu_down_native_quantised_decode_table_kpart(
                   d_gate_ptrs,
                   d_up_ptrs,
@@ -2440,7 +2566,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   table.codebook_id,
                   k_partitions,
                   device_ordinal_,
-                  stream);
+                  stream, CUDAMoEDecodeDownInput::FloatGateUp, swiglu_limit_);
         if (ok)
         {
             markDeviceWritten(output, device, stream);
@@ -2808,7 +2934,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             table.codebook_id,
             k_partitions,
             device_ordinal_,
-            stream);
+            stream, CUDAMoEDecodeDownInput::FloatGateUp, swiglu_limit_);
         if (ok)
         {
             markDeviceWritten(output, device, stream);
@@ -3624,7 +3750,7 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   gateup_k_partitions,
                   device_ordinal_,
                   stream,
-                  {d_decode_swiglu_int8_, d_decode_swiglu_scales_});
+                  {d_decode_swiglu_int8_, d_decode_swiglu_scales_, swiglu_limit_});
         if (!gateup_ok)
             return false;
 
@@ -3643,7 +3769,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   down_table.num_experts,
                   down_table.weight_format,
                   device_ordinal_,
-                  stream)
+                  stream,
+                  swiglu_limit_)
             : cudaMoE_grouped_swiglu_down_native_quantised_decode_table_kpart(
                   nullptr,
                   nullptr,
@@ -3663,7 +3790,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
                   down_k_partitions,
                   device_ordinal_,
                   stream,
-                  CUDAMoEDecodeDownInput::PublishedSwiGLU);
+                  CUDAMoEDecodeDownInput::PublishedSwiGLU,
+                  swiglu_limit_);
         if (!down_ok)
             return false;
 
@@ -3951,7 +4079,8 @@ if (seq_len <= 0 || d_model <= 0 || intermediate <= 0 || num_experts <= 0 || top
             table.codebook_id,
             k_partitions,
             device_ordinal_,
-            stream);
+            stream,
+            swiglu_limit_);
 
         if (ok)
         {

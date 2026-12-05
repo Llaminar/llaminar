@@ -30,6 +30,7 @@
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -985,6 +986,16 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
+                if (profile.deepseek_v4)
+                {
+                    const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
+                    if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
+                        !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
+                            [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
+                        throw std::invalid_argument("DeepSeek-V4 overlay BOM lacks the original dense TP assignment");
+                    config.bindTensorParallelAssignment(retained->forRank(config.shard_index));
+                    return;
+                }
                 std::vector<float> weights = configured_weights;
                 if (weights.empty())
                     weights.assign(devices.size(), 1.0f);
@@ -1477,6 +1488,29 @@ namespace llaminar2
                 }
             }
 
+            // An ordinary colocated DeepSeek continuation owns one exclusive
+            // directory shared between serial publisher stages, not per graph
+            // bucket. The host part is a temporary cold roster upload only.
+            if (const auto ordinary = profile.deepseek_v4 && family.max_mtp_draft_depth == 0 && family.mtp_source_layers.empty()
+                    ? deepseek4::OrdinaryResidentRequest::from(family.max_request_count, rank_plan.runtime.mtp) : std::nullopt)
+            {
+                const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
+                    ? MoEExpertTransferMode::DenseFullSequence : MoEExpertTransferMode::SparseTokenRows;
+                if (!input.cluster_inventory)
+                    throw std::invalid_argument("DeepSeek-V4 hosted dispatch planning requires the original execution communicator");
+                if (const auto hosted = ordinary->hostedTopology(overlay_plan, rank_plan.rank,
+                        input.cluster_inventory->world_size, transfer))
+                {
+                    const MoEOverlayHostedDispatchArenaGeometry outbound{
+                        family.first_model_layer, family.main_layer_count,
+                        input.activation_channel_row_capacity, static_cast<std::uint32_t>(hosted->cpu_members.size())};
+                    physical_plan_builder.add(resourceFor(hosted->source), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.bytes());
+                    physical_plan_builder.add(resourceFor(DeviceId::cpu()), PhysicalMemoryOwner::ExecutionWorkspace,
+                        outbound.directoryOffset());
+                }
+            }
+
             // Setup probes execute serially through one original reusable
             // calibration graph owner per GPU. Scratch and native handles retire
             // before the next class/phase; the one ProcessRuntime slot remains.
@@ -1742,6 +1776,12 @@ namespace llaminar2
                     .add(
                         PhysicalMemoryOwner::ActivationTransportStaging,
                         activation_staging_bytes);
+                // The request vision tower: device weights/workspace on the
+                // continuation GPU, host request/load bytes on the rank's one
+                // host resource (cpu:0, like the other per-rank host owners).
+                if (input.vision_tower && (device == DeviceId::cpu() || device.is_gpu()))
+                    for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                        additions.add(owner, input.vision_tower->bytesFor(device, owner));
                 physical_plan_builder.add(additions.build());
             }
 

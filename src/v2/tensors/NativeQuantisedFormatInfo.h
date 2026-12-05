@@ -42,12 +42,18 @@ namespace llaminar2
 
     /** @brief Q2_0 physical codebook: 8-byte packed 2-bit payload (q - 1 in {-1,0,+1,+2}) + FP16 scale. */
     inline constexpr std::uint8_t kNativeQuantisedQ2_0Codebook = 26;
+    /** @brief Common physical K32 execution decoder for the three source Q8 tuples. */
+    inline constexpr std::uint8_t kNativeQuantisedQ8ExecutionCodebook = 19;
+    /** @brief Preserved source identity of Q8_1 after normalization, never a separate decoder. */
+    inline constexpr std::uint8_t kNativeQuantisedQ8_1SourceCodebook = 20;
+    /** @brief Preserved source identity of Q8_K after normalization, never a separate decoder. */
+    inline constexpr std::uint8_t kNativeQuantisedQ8_KSourceCodebook = 21;
 
     /**
      * @brief Map a physical codebook to the codebook whose tuned dispatch policy it reuses.
      * @param codebook Physical or source codebook.
      * @return 4 for the IQ4-shaped nibble-LUT tuples (IQ4_XS source scale, MXFP4),
-     *         0 for Q2_0 (single-scale nibble-LUT policy), otherwise @p codebook unchanged.
+     *         0 for Q2_0, 19 for the normalized Q8 tuples, otherwise @p codebook unchanged.
      */
     [[nodiscard]] inline constexpr uint8_t nativeQuantisedPolicyCodebook(uint8_t codebook) noexcept
     {
@@ -55,6 +61,8 @@ namespace llaminar2
             return uint8_t{4};
         if (codebook == kNativeQuantisedQ2_0Codebook)
             return uint8_t{0};
+        if (codebook == kNativeQuantisedQ8_1SourceCodebook || codebook == kNativeQuantisedQ8_KSourceCodebook)
+            return kNativeQuantisedQ8ExecutionCodebook;
         return codebook;
     }
 
@@ -186,9 +194,9 @@ namespace llaminar2
         inline constexpr NativeQuantisedFormatInfo IQ4_NL{
             4, 16, false, false, false, 127.0f};
         inline constexpr NativeQuantisedFormatInfo Q8_0{
-            19, 32, false, false, false, 127.0f};
+            kNativeQuantisedQ8ExecutionCodebook, 32, false, false, false, 127.0f};
         inline constexpr NativeQuantisedFormatInfo Q8_1{
-            20, 32, false, false, false, 127.0f};
+            kNativeQuantisedQ8_1SourceCodebook, 32, false, false, false, 127.0f};
         inline constexpr NativeQuantisedFormatInfo Q4_0{
             0, 16, false, false, false, 8.0f};
         inline constexpr NativeQuantisedFormatInfo Q4_1{
@@ -208,7 +216,7 @@ namespace llaminar2
         inline constexpr NativeQuantisedFormatInfo Q4_K{
             5, 16, true, true, false, 15.0f};
         inline constexpr NativeQuantisedFormatInfo Q8_K{
-            21, 32, false, true, false, 127.0f};
+            kNativeQuantisedQ8_KSourceCodebook, 32, false, true, false, 127.0f};
         inline constexpr NativeQuantisedFormatInfo IQ4_XS{
             4, 16, false, true, false, 127.0f};
         inline constexpr NativeQuantisedFormatInfo IQ2_XXS{

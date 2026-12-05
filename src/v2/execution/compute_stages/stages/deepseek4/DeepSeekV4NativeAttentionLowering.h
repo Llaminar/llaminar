@@ -1,0 +1,26 @@
+/**
+ * @file DeepSeekV4NativeAttentionLowering.h
+ * @brief Contraction of original retained counted prefill and fixed-decode attention/state roles.
+ *
+ * The model names the three original operations. The reusable CUDA lowerer
+ * handles device geometry, storage and graph ownership; no projection, FFN
+ * or CPU work moves behind the attention boundary.
+ */
+#pragma once
+
+#include "DeepSeekV4DecodeIngressLowering.h"
+
+namespace llaminar2::deepseek4
+{
+    /** @brief Original per-layer consumer frontiers behind completed ingress. */
+    struct NativeAttentionRegion
+    {
+        std::optional<GraphNodeRef> indexer;
+        GraphNodeRef sparse, raw;
+        enum class RawPublication { WithinAttention, WithinOutputProjection };
+        RawPublication rawPublication = RawPublication::WithinAttention;
+    };
+
+    /** @brief Replace the original local attention region after authenticating the phase's device authority and exact edges. */
+    void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &rows, const NativeAttentionRegion &region);
+}

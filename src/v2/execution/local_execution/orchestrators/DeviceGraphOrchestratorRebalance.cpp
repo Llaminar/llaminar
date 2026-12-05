@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
 namespace llaminar2
 {
@@ -1616,11 +1618,22 @@ namespace llaminar2
             });
         }
 
+        std::vector<WorkspaceGraphParticipant> paired_participants;
+        const auto *participants = &exact_serial_participants;
+        if (dspark_cpu_program_ && !forward_workspace_family_materialized_)
+        {
+            if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
+                throw std::logic_error("DSpark CPU workspace must seal before the original serial continuation executes");
+            hints.serial_family_max_compact_rows = dspark_cpu_cold_->workspace()->targetWidth();
+            paired_participants = exact_serial_participants;
+            dspark_cpu_program_->appendWorkspaceParticipants(paired_participants);
+            participants = &paired_participants;
+        }
         WorkspaceBudgetConfig workspace_budget;
         if (!workspace_allocator_->allocateForGraphFamily(
                 graph,
                 primary_role,
-                exact_serial_participants,
+                *participants,
                 hints,
                 extras,
                 workspace_budget))
@@ -2728,6 +2741,28 @@ namespace llaminar2
                           << (static_cast<int>(hybrid_config_storage->layer_types.size()) -
                               hybrid_config_storage->countKVLayers())
                           << " GDN layers");
+            }
+            else if (config.attention_state_owner == AttentionStateOwner::ModelBanks)
+            {
+                /*
+                 * The model's arena banks own every layer's attention state
+                 * (DeepSeek-V4 raw window, compressor state, packed pools).
+                 * The canonical cache is the zero-payload hybrid of
+                 * model_state layers: it still owns the sequence frontier
+                 * (device head/count rows, request reset) that position
+                 * publication consumes, but no KV slab or GDN bank. The
+                 * graph's terminal layer advances that frontier on GPU.
+                 */
+                hybrid_config_storage = std::make_unique<HybridKVCacheConfig>();
+                hybrid_config_storage->first_layer_index = std::max(0, kv_config.first_layer_index);
+                hybrid_config_storage->layer_types.assign(
+                    static_cast<size_t>(std::max(0, n_layers)), kHybridModelStateLayerType);
+                hybrid_config_storage->n_heads = config.n_heads;
+                hybrid_config_storage->local_n_heads = config.local_n_heads;
+                hybrid_config_storage->local_head_start = config.head_start;
+                kv_config.hybrid_config = hybrid_config_storage.get();
+                LOG_DEBUG("[DeviceGraphOrchestrator] Model-owned attention state: frontier-only cache with "
+                          << hybrid_config_storage->countModelStateLayers() << " model_state layers");
             }
             kv_config.max_seq_len = max_seq_len;
             kv_config.n_kv_heads = n_kv_heads;

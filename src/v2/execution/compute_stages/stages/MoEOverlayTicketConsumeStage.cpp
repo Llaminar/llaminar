@@ -61,6 +61,9 @@ namespace llaminar2
         const bool has_canonical_ticket =
             params_.canonical_route_ticket_storage != nullptr;
         const bool metadata_only = has_canonical_ticket && params_.canonical_route_ticket_storage->metadataOnly();
+        if (cudaLiveArrivalSites() && (!params_.device_id.is_cuda() || !has_canonical_ticket || metadata_only ||
+            params_.canonical_route_ticket_storage->routeCapacity() <= kCUDACanonicalTicketBoundedSlots))
+            return false;
         if (!params_.device_id.is_gpu() || params_.layer_idx < 0 ||
             params_.bucket_rows <= 0 || params_.d_model <= 0 ||
             (metadata_only ? params_.output != nullptr :
@@ -105,10 +108,63 @@ namespace llaminar2
                ticket.header->d_model == params_.d_model;
     }
 
+    std::size_t MoEOverlayTicketConsumeStage::cudaLiveArrivalSites() const noexcept
+    {
+        return params_.canonical_work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows ? 1u : 0u;
+    }
+
+    std::uint64_t MoEOverlayTicketConsumeStage::graphCaptureVariantSignature() const
+    {
+        if (!cudaLiveArrivalSites()) return 0u;
+        if (!params_.canonical_route_ticket_storage || !params_.output)
+            throw std::logic_error("Canonical route ingress cannot identify missing owner bindings");
+        const auto &ticket = *params_.canonical_route_ticket_storage;
+        std::uint64_t value = 14695981039346656037ull;
+        const auto mix = [&](std::uint64_t word) { value = (value ^ word) * 1099511628211ull; };
+        mix(static_cast<std::uint8_t>(params_.canonical_work));
+        mix(static_cast<std::uint64_t>(params_.device_id.ordinal));
+        mix(static_cast<std::uint64_t>(params_.layer_idx));
+        mix(ticket.routeCapacity());
+        mix(static_cast<std::uint64_t>(ticket.dModel()));
+        mix(params_.output_fixed_point_int32_bits);
+        mix(reinterpret_cast<std::uintptr_t>(&ticket));
+        mix(reinterpret_cast<std::uintptr_t>(ticket.controlDeviceAlias()));
+        mix(reinterpret_cast<std::uintptr_t>(ticket.originalRouteSlotsDeviceAlias()));
+        mix(reinterpret_cast<std::uintptr_t>(ticket.compactRouteSlotsDeviceAlias()));
+        mix(reinterpret_cast<std::uintptr_t>(ticket.contributionRowsDeviceAlias()));
+        // The native capture controller seals the resident arena generation separately.
+        mix(reinterpret_cast<std::uintptr_t>(params_.output));
+        return value;
+    }
+
     bool MoEOverlayTicketConsumeStage::hasFixedTicketContract() const noexcept
     {
         return hasStaticTicketContract() &&
             (!params_.output || params_.output->gpu_data_ptr());
+    }
+
+    MoEOverlayCanonicalRouteTicketConsumeLaunch MoEOverlayTicketConsumeStage::boundCanonicalRouteTicket() const
+    {
+        if (!hasFixedTicketContract() || !consumesCanonicalRouteTicket())
+            throw std::invalid_argument("Canonical route ingress requires its original admitted mapped and device banks");
+        const auto &storage = *params_.canonical_route_ticket_storage;
+        return {
+            .control = storage.controlDeviceAlias(),
+            .original_route_slots =
+                storage.metadataOnly() ? nullptr : storage.originalRouteSlotsDeviceAlias(),
+            .compact_route_slots =
+                storage.metadataOnly() ? nullptr : storage.compactRouteSlotsDeviceAlias(),
+            .compact_preweighted_contributions_fp32 =
+                storage.contributionRowsDeviceAlias(),
+            .canonical_route_contributions_fp32 =
+                params_.output ? static_cast<float *>(params_.output->gpu_data_ptr()) : nullptr,
+            .route_capacity = storage.routeCapacity(),
+            .d_model = params_.d_model,
+            .payload = storage.metadataOnly() ? MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion
+                                              : MoEOverlayCanonicalRouteTicketPayload::CanonicalRows,
+            .output_fixed_point_int32_bits = params_.output_fixed_point_int32_bits ? 1u : 0u,
+            .work = params_.canonical_work,
+        };
     }
 
     bool MoEOverlayTicketConsumeStage::execute(IDeviceContext *ctx)
@@ -131,27 +187,14 @@ namespace llaminar2
         {
             const auto &storage =
                 *params_.canonical_route_ticket_storage;
+            if (cudaLiveArrivalSites() && !isGraphCaptureActive())
+                throw std::logic_error("Counted canonical route ingress requires its retained CUDA graph owner");
             if (!isGraphCaptureActive() && !storage.payloadReady())
             {
                 LOG_ERROR("[MoEOverlayTicketConsumeStage] Colocated CPU canonical route ticket is not release-published");
                 return false;
             }
-            MoEOverlayCanonicalRouteTicketConsumeLaunch launch{
-                .control = storage.controlDeviceAlias(),
-                .original_route_slots =
-                    storage.metadataOnly() ? nullptr : storage.originalRouteSlotsDeviceAlias(),
-                .compact_route_slots =
-                    storage.metadataOnly() ? nullptr : storage.compactRouteSlotsDeviceAlias(),
-                .compact_preweighted_contributions_fp32 =
-                    storage.contributionRowsDeviceAlias(),
-                .canonical_route_contributions_fp32 =
-                    params_.output ? static_cast<float *>(params_.output->gpu_data_ptr()) : nullptr,
-                .route_capacity = storage.routeCapacity(),
-                .d_model = params_.d_model,
-                .payload = storage.metadataOnly() ? MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion
-                                                  : MoEOverlayCanonicalRouteTicketPayload::CanonicalRows,
-                .output_fixed_point_int32_bits = params_.output_fixed_point_int32_bits ? 1u : 0u,
-            };
+            const auto launch = boundCanonicalRouteTicket();
             if (!moe_kernel_ ||
                 !moe_kernel_->consumeMoEOverlayCanonicalRouteTicket(
                     MoEKernelLaunchContext{.stream = stream}, launch))

@@ -24,7 +24,7 @@ TEST(GEMMArenaReshapeCaptureIdentity, CapturesRootBufferDeviceCapacityAndShape)
 {
     const Identity original;
     EXPECT_NE(original.signature(), 0u);
-    for (int field = 0; field < 6; ++field) {
+    for (int field = 0; field < 7; ++field) {
         Identity changed = original;
         if (field == 0) changed.input.root = reinterpret_cast<const TensorBase *>(0x3000);
         if (field == 1) changed.input.buffer = BufferId::Q_PROJ;
@@ -32,6 +32,7 @@ TEST(GEMMArenaReshapeCaptureIdentity, CapturesRootBufferDeviceCapacityAndShape)
         if (field == 3) changed.output.bytes += 4;
         if (field == 4) changed.input.shape = {4, 8};
         if (field == 5) changed.base = 2;
+        if (field == 6) changed.output.byte_offset = 32;
         EXPECT_NE(changed.signature(), original.signature()) << field;
     }
 }

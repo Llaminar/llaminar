@@ -931,7 +931,16 @@ namespace llaminar2
                 std::shared_ptr<TensorParallelConfig> tp_config;
                 if (dense_tp_enabled)
                 {
-                    if(model_ctx_->architecture()=="qwen4exp")
+                    if (model_ctx_->architecture() == "deepseek4")
+                    {
+                        const auto &retained = config_.retained_local_tp_assignment;
+                        if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
+                            !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
+                                [](const auto &address, const auto &member) { return address.toLocalDeviceId() == member.device; }))
+                            throw std::invalid_argument("DeepSeek-V4 prepared weights require the original admitted dense TP assignment");
+                        tp_config = std::make_shared<TensorParallelConfig>(*retained);
+                    }
+                    else if(model_ctx_->architecture()=="qwen4exp")
                     {
                         const auto *directory=model_ctx_->ggufDirectory();
                         if(!directory)throw std::invalid_argument("QFN TP weight assignment lacks original source directory");
@@ -953,7 +962,8 @@ namespace llaminar2
                                 *tp_ctx_, n_heads, n_kv_heads, d_ff, vocab_size));
                 }
 
-                if (tp_config && usesNativeSharedExpertTP(config_.moe_routed_expert_plan.get()))
+                if (tp_config && model_ctx_->architecture() != "deepseek4" &&
+                    usesNativeSharedExpertTP(config_.moe_routed_expert_plan.get()))
                 {
                     // The sealed loader owns both selected source directories
                     // and whether the paired predictor can be materialized.
@@ -1061,11 +1071,18 @@ namespace llaminar2
         // =====================================================================
         {
             const size_t hidden_size = model_ctx_->embeddingLength();
-            const auto collective_bom =
-                CollectiveMemoryEstimator::localTP(
-                    config_.max_seq_len,
-                    static_cast<int>(hidden_size),
-                    tp_ctx_->backend());
+            // DeepSeek-V4 dense TP admission authenticates native CUDA FP32
+            // transport before this communicator is constructed. Never reserve
+            // a conversion image for that graph's full context.
+            const auto wire = [&] {
+                if (model_ctx_->architecture() != "deepseek4" || tp_ctx_->backend() != CollectiveBackendType::NCCL)
+                    return LocalTPWireContract::IncludesFP16Conversion;
+                if (config_.tp_allreduce_precision_override != "fp32")
+                    throw std::invalid_argument("DeepSeek-V4 dense TP requires its admitted FP32 transport contract");
+                return LocalTPWireContract::NativeFP32Only;
+            }();
+            const auto collective_bom = CollectiveMemoryEstimator::localTP(
+                config_.max_seq_len, static_cast<int>(hidden_size), tp_ctx_->backend(), wire);
 
             std::shared_ptr<PhysicalMemoryAuthority> memory_authority;
             if (const auto concrete_model =

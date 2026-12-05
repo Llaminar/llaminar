@@ -166,13 +166,35 @@ inline PerfStatsCollector::Tags cacheTags(const GraphConfig &config,DeviceId dev
     if (!interval || !cache.hasPhysicalMemoryLease() || cache.kv_head_start()!=interval->first ||
         cache.local_n_kv_heads()!=interval->count || !authority.contains(device))
         throw std::invalid_argument("constructed query cache differs from its actual assignment/lease");
-    const int layer=firstRestorablePrefixLayer(cache);
-    if(layer<0)throw std::invalid_argument("actual query cache has no original attention layer");
-    const auto layout=cache.logicalBlockLayout(layer,1);
-    if (layout.kv_head_start!=interval->first || layout.local_kv_heads!=interval->count ||
-        layout.head_dim!=config.head_dim)
-        throw std::invalid_argument("actual cache payload layout differs from its query assignment");
     auto tags=baseTags("graph_cache_pma");
+    if (config.attention_state_owner == AttentionStateOwner::ModelBanks)
+    {
+        // The canonical cache still owns the admitted sequence frontier and
+        // query interval, but cannot report K/V head geometry for payload it
+        // does not own. Check each original layer, never infer a slab from
+        // the first restorable frontier layer (which also exists without K/V).
+        const auto *auxiliary=cache.auxiliaryState();
+        if (cache.n_layers() <= 0 || !auxiliary || auxiliary->device()!=device)
+            throw std::invalid_argument("model-bank query cache lacks its bound auxiliary state");
+        for (int i=0; i<cache.n_layers(); ++i)
+        {
+            const auto layout=cache.logicalBlockLayout(cache.first_layer_index()+i,1);
+            if (layout.local_kv_heads || layout.head_dim || layout.k_bytes || layout.v_bytes)
+                throw std::invalid_argument("model-bank frontier cache owns unexpected attention payload");
+        }
+        tags.insert({{"attention_state_owner","ModelBanks"},{"payload_first","0"},{"payload_count","0"}});
+    }
+    else
+    {
+        const int layer=firstRestorablePrefixLayer(cache);
+        if(layer<0)throw std::invalid_argument("actual query cache has no original attention layer");
+        const auto layout=cache.logicalBlockLayout(layer,1);
+        if (layout.kv_head_start!=interval->first || layout.local_kv_heads!=interval->count ||
+            layout.head_dim!=config.head_dim)
+            throw std::invalid_argument("actual cache payload layout differs from its query assignment");
+        tags.insert({{"attention_state_owner","KVCache"},
+            {"payload_first",std::to_string(layout.kv_head_start)},{"payload_count",std::to_string(layout.local_kv_heads)}});
+    }
     tags.merge(assignmentTags(config.tp_config->forRank(config.tp_device_idx),config.tp_config->worldSize(),
         config.n_heads,config.n_kv_heads,config.head_dim));
     bool found=false;
@@ -189,7 +211,6 @@ inline PerfStatsCollector::Tags cacheTags(const GraphConfig &config,DeviceId dev
     if(!found)throw std::invalid_argument("actual cache PMA observation lacks its KV owner");
     tags.insert({{"k",std::to_string(config.d_model)},{"world_rank",std::to_string(authority.worldRank())},
         {"cache_first",std::to_string(cache.kv_head_start())},{"cache_count",std::to_string(cache.local_n_kv_heads())},
-        {"payload_first",std::to_string(layout.kv_head_start)},{"payload_count",std::to_string(layout.local_kv_heads)},
         {"admission_identity",admissionIdentity(authority.admission().get())}});
     return tags;
 }

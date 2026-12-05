@@ -23,6 +23,7 @@
  */
 #include "planning/PlanningObservedResource.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "backends/NativeContextPreparation.h"
@@ -581,6 +582,16 @@ namespace llaminar2
             for (const auto &participant : participants)
                 devices.push_back(participant.toLocalDeviceId());
 
+            if (profile.deepseek_v4)
+            {
+                const auto &retained = request.plan.runtime.retained_local_tp_assignment;
+                if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
+                    !std::equal(devices.begin(), devices.end(), retained->assignments().begin(),
+                        [](DeviceId device, const DeviceShardingAssignment &member) { return device == member.device; }))
+                    throw std::invalid_argument("DeepSeek-V4 rank BOM lacks the original dense TP assignment");
+                cfg.bindTensorParallelAssignment(retained->forRank(cfg.shard_index));
+                return;
+            }
             std::vector<float> weights = configured_weights;
             if (weights.empty())
                 weights.assign(devices.size(), 1.0f);
@@ -748,13 +759,23 @@ namespace llaminar2
                     cfg.last_layer < profile.mainLayerCount() - 1
                     ? MTPGenerationParentRole::PipelineFollower
                     : MTPGenerationParentRole::Controller;
-                const auto graph_inventory = resolveCapturedServingGraphMemoryInventory(
+                auto graph_inventory = resolveCapturedServingGraphMemoryInventory(
                     configured_prefill_buckets,
                     request.plan.runtime.mtp,
                     family,
                     parent_role,
                     generation_domain,
                     query_programs);
+                // The ordinary rank planner sees only the native complete
+                // local owner. ExpertOverlay has its own typed inventory.
+                if (cfg.device.is_cuda() && profile.deepseek_v4 &&
+                    deepseek4::OrdinaryResidentRequest::from(cfg.batch_size, request.plan.runtime.mtp) &&
+                    !graph_inventory.mtp_graph_owners.retainsGraphCapacity() && !request.plan.usesLocalTP() &&
+                    !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() && !request.plan.usesPipelineParallel() &&
+                    cfg.total_shards == 1 && cfg.first_layer == 0 &&
+                    (cfg.last_layer < 0 || cfg.last_layer == profile.mainLayerCount() - 1))
+                    graph_inventory.resident_deepseek_cuda = CapturedServingGraphMemoryInventory::ResidentDeepSeekCUDA{
+                        profile.deepseek_v4->layers, profile.deepseek_v4->csa_layers};
                 cfg.captured_serving_graphs = graph_inventory;
                 if (cfg.graph_snapshot_memory.valid())
                 {

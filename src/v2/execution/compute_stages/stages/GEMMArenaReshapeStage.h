@@ -13,7 +13,7 @@
 #include <bit>
 namespace llaminar2
 {
-/** @brief Existing prepared projection plus stage-owned whole-storage FP32 shape handles. */
+/** @brief Existing prepared projection plus stage-owned FP32 matrix handles. */
 class GEMMArenaReshapeStage final : public GEMMStage
 {
 public:
@@ -82,7 +82,7 @@ public:
         const FP32ArenaReshape::DeclarationIdentity &input,
         const FP32ArenaReshape::DeclarationIdentity &output, uint64_t base_variant)
     {
-        uint64_t signature = 0x4650333252530001ULL;
+        uint64_t signature = 0x4650333252530002ULL;
         const auto mix = [&](uint64_t value) {
             signature ^= value + 0x9e3779b97f4a7c15ULL + (signature << 6) + (signature >> 2);
         };
@@ -90,7 +90,7 @@ public:
         const auto declaration = [&](const auto &value) {
             pointer(value.root); mix(static_cast<uint64_t>(value.buffer));
             mix(static_cast<uint64_t>(value.device.type)); mix(value.device.ordinal);
-            mix(value.bytes); for (size_t dimension : value.shape) mix(dimension);
+            mix(value.bytes); mix(value.byte_offset); for (size_t dimension : value.shape) mix(dimension);
         };
         declaration(input); declaration(output); mix(base_variant);
         mix(params.m); mix(params.n); mix(params.k);

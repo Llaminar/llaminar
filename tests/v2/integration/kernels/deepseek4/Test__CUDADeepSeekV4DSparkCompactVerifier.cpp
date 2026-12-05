@@ -1,0 +1,210 @@
+/**
+ * @file Test__CUDADeepSeekV4DSparkCompactVerifier.cpp
+ * @brief Replay independent compact p/q and position-keyed outcomes on native CUDA leaves.
+ *
+ * Only this diagnostic moves observed values from device to host. It checks
+ * retained launch extents too: empty work records no kernel, a smaller leaf
+ * never submits capacity rows, and its untouched output remains poisoned.
+ */
+#include "DeepSeekV4DSparkVerificationReplay.generated.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
+#include <cuda_runtime_api.h>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <limits>
+#include <span>
+#include <stdexcept>
+
+namespace llaminar2::test
+{
+namespace
+{
+using namespace deepseek4;
+using Json = nlohmann::json;
+
+/** @brief Fail closed if diagnostic native execution or observation is unavailable. */
+void check(cudaError_t status)
+{
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+/** @brief Own the exact fixture device extent outside all retained replays. */
+template <class T, std::size_t N> class DeviceBuffer
+{
+public:
+    /** @brief Reserve this one test root on the selected native device. */
+    DeviceBuffer() { check(cudaMalloc(reinterpret_cast<void **>(&pointer_), N * sizeof(T))); }
+    DeviceBuffer(const DeviceBuffer &) = delete;
+    /** @brief Retire the root after the observed streams and retained leaves. */
+    ~DeviceBuffer() { if (pointer_ && cudaFree(pointer_) != cudaSuccess) std::terminate(); }
+    /** @return Stable typed device address, never host-accessible. */
+    T *data() const noexcept { return pointer_; }
+    /** @brief Publish fixture inputs before launching any retained consumer. */
+    void upload(std::span<const T, N> values) const { check(cudaMemcpy(pointer_, values.data(), N * sizeof(T), cudaMemcpyHostToDevice)); }
+    /** @return Completed diagnostic readback of this exact test root. */
+    std::array<T, N> read() const
+    {
+        std::array<T, N> out{};
+        check(cudaMemcpy(out.data(), pointer_, N * sizeof(T), cudaMemcpyDeviceToHost));
+        return out;
+    }
+private:
+    T *pointer_ = nullptr;
+};
+
+/** @brief Lexical explicit test stream for every graph definition and its terminal observation. */
+struct TestStream
+{
+    cudaStream_t handle = nullptr;
+    /** @brief Make an independent non-default test timeline. */
+    TestStream() { check(cudaStreamCreateWithFlags(&handle, cudaStreamNonBlocking)); }
+    /** @brief Retire stream only after all retained leaf consumers are gone. */
+    ~TestStream() { if (cudaStreamDestroy(handle) != cudaSuccess) std::terminate(); }
+};
+
+/** @brief Retain one exact live geometry without recapturing across requests. */
+class VerifierLeaf
+{
+public:
+    /** @brief Capture the actual native definition, then prove its submitted block geometry. */
+    VerifierLeaf(cudaStream_t stream, int rows, const std::function<void()> &record) : stream_(stream)
+    {
+        check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+        record();
+        check(cudaStreamEndCapture(stream_, &graph_));
+        std::size_t count = 0;
+        check(cudaGraphGetNodes(graph_, nullptr, &count));
+        if (count != (rows > 0 ? 1u : 0u)) throw std::logic_error("unexpected native compact-verifier node count");
+        if (rows > 0)
+        {
+            cudaGraphNode_t kernel{};
+            check(cudaGraphGetNodes(graph_, &kernel, &count));
+            cudaKernelNodeParams params{};
+            check(cudaGraphKernelNodeGetParams(kernel, &params));
+            if (params.gridDim.x != static_cast<unsigned>(rows) || params.gridDim.y != 1 || params.gridDim.z != 1)
+                throw std::logic_error("compact-verifier native grid contains inactive work");
+        }
+        check(cudaGraphInstantiate(&executable_, graph_, 0));
+    }
+    VerifierLeaf(const VerifierLeaf &) = delete;
+    /** @brief Retire the immutable recorded graph family after the last observation. */
+    ~VerifierLeaf()
+    {
+        if (cudaGraphExecDestroy(executable_) != cudaSuccess || cudaGraphDestroy(graph_) != cudaSuccess) std::terminate();
+    }
+    /** @brief Execute precisely this leaf and join its terminal diagnostic result. */
+    void run() const
+    {
+        check(cudaGraphLaunch(executable_, stream_));
+        check(cudaStreamSynchronize(stream_));
+    }
+private:
+    cudaStream_t stream_;
+    cudaGraph_t graph_ = nullptr;
+    cudaGraphExec_t executable_ = nullptr;
+};
+} // namespace
+
+TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, OriginalPairLawsAndRetainedLiveGrid)
+{
+    check(cudaSetDevice(0));
+    const auto source = Json::parse(dsv4::kDSparkVerificationReplay);
+    ASSERT_EQ(source.at("schema"), "llaminar.deepseek4.dspark.verification.v1");
+    constexpr int full = 5, pWidth = 4, qWidth = 3, pCapacity = 6, qCapacity = 4, pStride = 7, qStride = 5;
+    const auto &rows = source.at("rows");
+    ASSERT_EQ(rows.size(), full);
+    const auto vocab = source.at("vocab").get<int>();
+    std::array<std::int32_t, full * pStride> pIds{};
+    std::array<std::int32_t, full * qStride> qIds{};
+    std::array<float, full * pStride> pMass{};
+    std::array<float, full * qStride> qMass{};
+    pIds.fill(std::numeric_limits<std::int32_t>::max());
+    qIds.fill(std::numeric_limits<std::int32_t>::max());
+    pMass.fill(std::numeric_limits<float>::quiet_NaN());
+    qMass.fill(std::numeric_limits<float>::quiet_NaN());
+    std::array<std::int32_t, full> tokens{};
+    std::array<DSparkVerificationDraws, full> draws{};
+    for (int i = 0; i < full; ++i)
+    {
+        const auto &r = rows.at(i);
+        const auto p = r.at("target_ids").get<std::array<std::int32_t, pWidth>>();
+        const auto q = r.at("draft_ids").get<std::array<std::int32_t, qWidth>>();
+        const auto pv = r.at("target_probs").get<std::array<float, pWidth>>();
+        const auto qv = r.at("draft_probs").get<std::array<float, qWidth>>();
+        std::ranges::copy(p, pIds.begin() + i * pStride);
+        std::ranges::copy(q, qIds.begin() + i * qStride);
+        std::ranges::copy(pv, pMass.begin() + i * pStride);
+        std::ranges::copy(qv, qMass.begin() + i * qStride);
+        tokens[i] = r.at("proposal");
+        draws[i] = {r.at("accept_draw"), r.at("residual_draw")};
+    }
+    DeviceBuffer<std::int32_t, pIds.size()> idsP;
+    DeviceBuffer<std::int32_t, qIds.size()> idsQ;
+    DeviceBuffer<float, pMass.size()> massP;
+    DeviceBuffer<float, qMass.size()> massQ;
+    DeviceBuffer<std::int32_t, full> proposal;
+    DeviceBuffer<std::int32_t, 1> activeP, activeQ, frontier;
+    DeviceBuffer<std::uint64_t, 1> seed;
+    DeviceBuffer<DSparkVerificationRow, full> output;
+    DeviceBuffer<DSparkVerificationDraws, full> literal;
+    idsP.upload(pIds); idsQ.upload(qIds); massP.upload(pMass); massQ.upload(qMass); proposal.upload(tokens); literal.upload(draws);
+    activeP.upload(std::array<std::int32_t, 1>{pWidth});
+    activeQ.upload(std::array<std::int32_t, 1>{qWidth});
+    TestStream stream;
+    const auto input = [&](int live) {
+        return DSparkCompactVerifyArgs{live, vocab, {idsP.data(), massP.data(), pCapacity, pStride, activeP.data()},
+            {idsQ.data(), massQ.data(), qCapacity, qStride, activeQ.data()}, proposal.data(), output.data()};
+    };
+    const auto recordSeeded = [&](int live) {
+        return VerifierLeaf(stream.handle, live, [&] {
+            runCUDADeepSeekV4DSparkCompactVerifier(input(live), {seed.data(), frontier.data()}, stream.handle);
+        });
+    };
+    auto fullLeaf = recordSeeded(full), smallLeaf = recordSeeded(1), emptyLeaf = recordSeeded(0);
+    VerifierLeaf literalLeaf(stream.handle, full, [&] {
+        replayCUDADeepSeekV4DSparkCompactVerifier(input(full), literal.data(), stream.handle);
+    });
+    std::array<DSparkVerificationRow, full> poison;
+    poison.fill({DSparkVerificationDecision::Invalid, -31337, -2.0});
+    const auto verify = [&](VerifierLeaf &leaf, int live, const Json &expected) {
+        output.upload(poison);
+        leaf.run();
+        const auto values = output.read();
+        for (int i = 0; i < full; ++i)
+        {
+            SCOPED_TRACE(i);
+            if (i < live)
+            {
+                const auto &want = expected.at(i);
+                EXPECT_EQ(values[i].token, want.at("token").get<int>());
+                EXPECT_EQ(values[i].decision, want.at("accepted").get<bool>() ? DSparkVerificationDecision::Accepted
+                                                                             : DSparkVerificationDecision::Corrected);
+                EXPECT_DOUBLE_EQ(values[i].acceptProbability, want.at("acceptance").get<double>());
+            }
+            else
+            {
+                EXPECT_EQ(values[i].token, poison[i].token);
+                EXPECT_EQ(values[i].decision, poison[i].decision);
+                EXPECT_EQ(values[i].acceptProbability, poison[i].acceptProbability);
+            }
+        }
+    };
+    const auto &seeded = source.at("seeded_verifier");
+    ASSERT_EQ(seeded.at("schema"), "llaminar.deepseek4.dspark.seeded_verifier.v1");
+    for (const auto &scenario : seeded.at("cases"))
+    {
+        frontier.upload(std::array<std::int32_t, 1>{scenario.at("frontier")});
+        seed.upload(std::array<std::uint64_t, 1>{scenario.at("seed")});
+        verify(fullLeaf, full, scenario.at("expected"));
+        verify(smallLeaf, 1, scenario.at("expected"));
+        verify(emptyLeaf, 0, scenario.at("expected"));
+        verify(fullLeaf, full, scenario.at("expected"));
+    }
+    Json literalExpected = Json::array();
+    for (const auto &row : rows) literalExpected.push_back(row.at("expected"));
+    verify(literalLeaf, full, literalExpected);
+}
+} // namespace llaminar2::test

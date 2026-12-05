@@ -66,6 +66,24 @@
 
 namespace llaminar2
 {
+    /**
+     * @brief Prefix-cache key tokens of a multimodal prompt.
+     * @details Prefix keys hash token ids, but every image uses the same
+     * sentinel ids. Each position whose embedding is replaced by a prompt row
+     * is keyed instead by an FNV-1a hash of its sentinel id and the row's
+     * content hash (PromptEmbeddingRows::rowContentHash: exact FP32 bytes for
+     * host rows, the producing image inputs for device-produced rows), mapped
+     * to a negative id that no vocabulary token uses.
+     * Forwards always consume the real tokens; only lookup and harvest keys
+     * use this vector, so equal images share prefix state and different
+     * images never do.
+     * @param tokens Real prompt token ids.
+     * @param rows The request's replacement rows and position map.
+     * @return Same length as @p tokens.
+     */
+    std::vector<int32_t> promptEmbeddingPrefixKeyTokens(
+        const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows);
+
     class GlobalTPContext;
     class CapturedTransferRankSession;
     enum class MTPRankParticipation;
@@ -298,6 +316,7 @@ namespace llaminar2
         // =====================================================================
 
         bool prefill(const std::vector<int32_t> &tokens) override;
+        bool setNextPromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
         bool supportsPrefillBatch(int request_batch) const override;
         bool prefillBatch(
             const std::vector<std::vector<int32_t>> &token_batches) override;
@@ -310,6 +329,8 @@ namespace llaminar2
             int max_new_tokens,
             const SamplingParams &sampling) override;
         void setDecodeStepTokenBudget(int max_tokens) override;
+        /** @brief Bind an explicit intermediate-vs-terminal public output window. */
+        void setDecodeStepBudget(DecodeStepBudget budget) override;
         bool maybeApplyMoERebalance(uint64_t committed_tokens) override;
         uint64_t moeRuntimeMovementEpoch() const override;
 
@@ -359,6 +380,10 @@ namespace llaminar2
         PrefixRuntimeStateSnapshot prefixStateProbe(
             const PrefixProbeCapturePolicy &capture_policy = PrefixProbeCapturePolicy::fromEnvironment()) const override;
         DeviceId primaryDeviceId() const override;
+        std::shared_ptr<PhysicalMemoryAuthority> physicalMemoryAuthority() const override
+        {
+            return physical_memory_authority_;
+        }
 
         // =====================================================================
         // IOrchestrationRunner: Advanced
@@ -1528,6 +1553,8 @@ namespace llaminar2
         ClusterInventory cluster_inventory_;
         /** Root-published metadata retained for placement and canonical BOM construction. */
         std::optional<PlanningModelMetadata> planning_model_metadata_;
+        /** Original prepared-source and graph BOM, retired before the model loader it borrows. */
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_requirements_;
 
         // Dependencies (injected or created)
         std::unique_ptr<IExecutionPlanBuilder> plan_builder_;
@@ -1738,6 +1765,10 @@ namespace llaminar2
         std::shared_ptr<CapturedTransferRankSession> rank_pipeline_transfer_session_;
         // Execution infrastructure
         std::unique_ptr<IInferenceRunner> runner_;
+        /// Multimodal rows of the next prefill(); moved out (consumed) by it.
+        std::shared_ptr<const PromptEmbeddingRows> next_prompt_embedding_rows_;
+        /// Atomic prefill spans of the request being prefilled (absolute positions).
+        std::vector<std::pair<int, int>> prompt_atomic_spans_;
 
         /**
          * @brief Typed setup policy for graph-resident diagnostic copies.
@@ -2248,7 +2279,12 @@ namespace llaminar2
         };
         std::vector<BatchedDecodeRequestState> batched_request_states_;
         bool batched_decode_active_{false};
-        int decode_step_token_budget_{0};                               // Optional per-step cap used by generate(); 0 means unlimited
+        int decode_step_token_budget_{0};                               // Optional per-step cap; 0 means no authored count.
+        std::optional<DecodeStepBudgetBoundary> decode_step_boundary_; ///< Required by the paired block controller.
+        /** @brief Check the compact target policy before any paired request state is mutated. */
+        void requireDSparkRequestSampling(const SamplingParams &sampling) const;
+        /** @return Whether the admitted paired program still borrows this request's policy. */
+        bool hasAdmittedDSparkCPURequest() const noexcept;
         bool mpi_coordinated_mode_{false};
         /**
          * @brief Sole authority for the coordinated command protocol.

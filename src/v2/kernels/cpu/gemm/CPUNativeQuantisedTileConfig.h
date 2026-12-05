@@ -561,4 +561,16 @@ namespace llaminar2::cpu::native_quantised
         return config;
     }
 
+    /**
+     * @brief Return whether a serial-M1 geometry owns independent K partials.
+     *
+     * `computeTileConfig()` uses both zero and one to describe a full-K
+     * launch, depending on which geometry probe produced the configuration.
+     * Keep this predicate as the sole interpretation of that integer.
+     */
+    inline bool nativeQuantisedUsesKPartitions(int k_tiles)
+    {
+        return k_tiles > 1;
+    }
+
 } // namespace llaminar2::cpu::native_quantised

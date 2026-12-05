@@ -1,0 +1,67 @@
+/**
+ * @file DeepSeekV4VerifierSparseAttention.h
+ * @brief Participant-local sparse target attention over a speculative frame.
+ *
+ * The verified slice contains generated text input positions. The committed
+ * prefix may include images and owns their already packed keys. Query rows do
+ * not reinterpret generated token IDs as an image span.
+ */
+#pragma once
+
+#include "DeepSeekV4Kernels.h"
+#include "DeepSeekV4SpeculativeBankGeometry.h"
+
+#include <cstddef>
+#include <span>
+
+namespace llaminar2::deepseek4
+{
+/** @brief Two physically separate read-only owners for one packed bank. */
+struct DeepSeekV4VerifierPackedKeys
+{
+    std::span<const std::uint8_t> committed;
+    std::span<const std::uint8_t> pending;
+};
+
+/** @brief Exact host views for one grouped serial-arithmetic attention invocation. */
+struct DeepSeekV4CPUVerifierSparseAttention
+{
+    DeepSeekV4VerifierFrame frame;            ///< Original CPU frontier and exact anchor/proposal width.
+    int heads;                               ///< Original number of local query heads.
+    PackedKVEntryFormat format;               ///< Original raw and compression KV record geometry.
+    float scale;                             ///< Original softmax scale.
+    RopePolicy rope;                          ///< Original rotary policy (output de-rotation).
+    int ratio;                               ///< Native mask: no pool (0), CSA (4) or HCA (128).
+    int topK;                                ///< Exact CSA selector stride, zero otherwise.
+    std::span<const float> queries;           ///< [rows, heads, D], already normalized/rotated.
+    std::span<const float> currentKeys;       ///< [rows, D]; only used for each query's own unmaterialized raw key.
+    std::span<const float> sinks;             ///< [heads] original sink logits.
+    DeepSeekV4VerifierPackedKeys raw;         ///< Committed: entire ring; pending: preceding leaf keys (rows - 1).
+    DeepSeekV4VerifierPackedKeys pool;        ///< Compact committed and pending visible compressed keys (no inactive suffix).
+    std::span<const std::int32_t> selected;   ///< [rows, topK] ascending original CSA pool IDs, trailing -1.
+    std::span<float> output;                  ///< [rows, heads, D], no alias with any key or query owner.
+};
+
+/**
+ * @brief Pack exact grouped QAT values into pending raw records, with no committed-ring mutation.
+ * @param frame Exact target invocation bounds and number of projection rows.
+ * @param format Original raw KV format, including native scale/rotary/padding bytes.
+ * @param currentKeys Fresh per-input KV projections [rows, headDim].
+ * @param pendingRaw Exact distinct output view [rows, entryBytes], in original position order.
+ * @details Retain all live rows even across a window wrap: previous pending
+ * rows can be needed by another row of the same leaf, and only the accepted
+ * prefix later chooses which packed rows to leave in the original ring.
+ */
+void runCPUDeepSeekV4VerifierPackRaw(DeepSeekV4VerifierFrame frame, PackedKVEntryFormat format,
+    std::span<const float> currentKeys, std::span<std::uint8_t> pendingRaw);
+
+/**
+ * @brief Compute all live verifier row/head tasks with the ordinary CPU serial arithmetic.
+ * @param args Exact native operand views from one target layer's original owners.
+ * @details Raw history is packed, including keys earlier in this same leaf.
+ * Only the query's own raw key uses current projection scratch. Pool records
+ * may appear exactly at their native completion boundary. Workers never write
+ * either bank. There is one grouped workshare, not a series of serial calls.
+ */
+void runCPUDeepSeekV4VerifierSparseAttention(const DeepSeekV4CPUVerifierSparseAttention &args);
+} // namespace llaminar2::deepseek4

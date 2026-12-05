@@ -14,6 +14,7 @@
  */
 
 #include "ComputeGraph.h"
+#include "ICapturedCoResidentStage.h"
 #include "../../moe/MoEExpertOverlayExecutionPlan.h"
 #include "../../../backends/ReadAheadNativeResourceFamily.h"
 #include "../../../utils/Logger.h"
@@ -24,6 +25,20 @@
 
 namespace llaminar2
 {
+    void ComputeGraph::bindCoResidentProcessors(NativeCoResidencyReservation reservation)
+    {
+        if (co_residency_)
+        {
+            if (*co_residency_ != reservation)
+                throw std::logic_error("Retained graph auxiliary processor reservation changed");
+            return;
+        }
+        for (const auto &node : nodes_)
+            if (auto *stage = dynamic_cast<ICapturedCoResidentStage *>(node->stage.get()))
+                stage->bindCoResidentProcessors(reservation);
+        co_residency_ = reservation;
+    }
+
 
     // =============================================================================
     // ComputeGraph Implementation
@@ -72,6 +87,11 @@ namespace llaminar2
         return *this;
     }
 
+    ComputeGraph &ComputeGraph::replaceColdLocalStage(const std::string &name, std::unique_ptr<IComputeStage> replacement)
+    {
+        return contractLocalRegion({name}, name, std::move(replacement), {}, LocalRegionCapturePolicy::Unannotated, nullptr, true);
+    }
+
     ComputeGraph &ComputeGraph::replaceClosedLocalRegion(const std::vector<std::string> &region,
         const std::string &terminal,std::unique_ptr<IComputeStage> replacement)
     {
@@ -90,6 +110,22 @@ namespace llaminar2
         const std::string &terminal,std::unique_ptr<IComputeStage> replacement,
         std::span<const LocalRegionExport> exports,LocalRegionCapturePolicy capture_policy)
     {
+        return contractLocalRegion(region, terminal, std::move(replacement), exports, capture_policy, nullptr);
+    }
+
+    ComputeGraph &ComputeGraph::replaceHostedLocalRegion(const std::vector<std::string> &region,
+        const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
+        std::span<const LocalRegionExport> exports, const HostedLocalRegionTicket &ticket)
+    {
+        return contractLocalRegion(region, terminal, std::move(replacement), exports,
+            LocalRegionCapturePolicy::HeterogeneousTicketLocal, &ticket);
+    }
+
+    ComputeGraph &ComputeGraph::contractLocalRegion(const std::vector<std::string> &region,
+        const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
+        std::span<const LocalRegionExport> exports, LocalRegionCapturePolicy capture_policy,
+        const HostedLocalRegionTicket *hosted, bool single_stage)
+    {
         const auto require=[](bool condition,const char *message) {
             if(!condition)throw std::invalid_argument(message);
         };
@@ -102,7 +138,7 @@ namespace llaminar2
                 requiresSingleNativeExecutable(nativeCaptureEnvelope())),
             "Ticket-local or wave-annotated fusion requires its matching graph capture envelope");
         auto *sink=getNode(terminal);
-        require(region.size()>1 && members.size()==region.size() && members.contains(terminal) &&
+        require((single_stage ? region.size() == 1 : region.size() > 1) && members.size()==region.size() && members.contains(terminal) &&
             sink && sink->stage && replacement && replacement->device()==sink->device &&
             !replacement->isCollectiveStage(),
             "Local region fusion requires distinct original nodes, one retained sink and a local replacement");
@@ -112,6 +148,97 @@ namespace llaminar2
         require(topology_generation_!=std::numeric_limits<std::uint64_t>::max(),
             "Local region fusion topology generation exhausted");
         const auto touched=[&](const std::string &name){return members.contains(name);};
+        std::unordered_set<std::string> host_members;
+        std::optional<GraphHeterogeneousTicketUnitContract> moved_cutpoint;
+        if (hosted)
+        {
+            require(ownsHeterogeneousTicketBoundary(nativeCaptureEnvelope()) && sink->device.is_cuda() &&
+                !hosted->service.empty() && hosted->dispatch != hosted->acquire && hosted->acquire != hosted->cutpoint &&
+                touched(hosted->dispatch) && touched(hosted->acquire) && touched(hosted->cutpoint),
+                "Resident ticket requires its original CUDA authority and opposing packet frontiers");
+            const auto *const cut = getNode(hosted->cutpoint);
+            const auto *const acquire = getNode(hosted->acquire);
+            require(cut && acquire && cut->heterogeneous_ticket_unit_contract && !sink->heterogeneous_ticket_unit_contract &&
+                cut->heterogeneous_ticket_unit_contract->disposition == GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary,
+                "Resident ticket requires one original pre-service cutpoint and one unsealed terminal");
+            moved_cutpoint = *cut->heterogeneous_ticket_unit_contract;
+            require(!moved_cutpoint->retained_service, "Resident ticket may not contract an already owned CPU service");
+            moved_cutpoint->retained_service = RetainedConcurrentTicketService{hosted->service};
+            const auto &entry = hosted->service.front();
+            const auto &last = hosted->service.back();
+            require(hosted->dispatch == hosted->cutpoint || hasPath(hosted->dispatch, hosted->cutpoint),
+                "Resident dispatch must already precede its original cutpoint");
+            std::unordered_set<std::string> submission_fences;
+            for (const auto &name : hosted->submission_fences)
+                require(touched(name) && name != hosted->dispatch && name != hosted->cutpoint &&
+                    hasPath(name, hosted->cutpoint) && submission_fences.insert(name).second,
+                    "Resident service fence must name a distinct original CUDA predecessor of the cutpoint");
+            bool original_submission = false;
+            bool original_dispatch = false;
+            bool original_cpu_publication = false;
+            for (const auto &name : hosted->service)
+            {
+                const auto *const node = getNode(name);
+                require(node && node->stage && node->device.is_cpu() && node->stage->isManualGraphBoundary() &&
+                    node->stage->manualGraphBoundaryScheduling() == ManualGraphBoundaryScheduling::ConcurrentTicketService &&
+                    !node->completed && !node->weights_cohered && !node->graph_capture_wave && !node->heterogeneous_ticket_unit_contract &&
+                    !touched(name) && !host_members.contains(name),
+                    "Resident ticket service must be a distinct original concurrent CPU stage");
+                const auto buffers = node->stage->bufferContract();
+                const bool publishes = node->stage->concurrentManualFailureRole() == ConcurrentManualFailureRole::DeviceIngressPublisher;
+                require(buffers.allArenaReads().empty() && buffers.allWrites().empty() &&
+                    publishes == (name == hosted->return_publisher),
+                    "Resident ticket service may touch only mapped views and must name the sole original return publisher");
+                original_cpu_publication |= publishes;
+                bool input = false;
+                for (const auto &edge : dependencyEdges(name))
+                {
+                    if (name == entry && (edge.producer == hosted->dispatch || edge.producer == hosted->cutpoint))
+                    {
+                        // The original DAG gives DataFlow precedence if a
+                        // completion edge also names the sealed submission cut.
+                        const bool submit = edge.producer == hosted->cutpoint &&
+                            (edge.kind == GraphDependencyKind::HostSubmissionOrder || edge.kind == GraphDependencyKind::DataFlow);
+                        const bool packet = edge.producer == hosted->dispatch &&
+                            (edge.kind == GraphDependencyKind::DataFlow || submit);
+                        require(submit || packet, "Resident CPU service has an incompatible original dispatch edge");
+                        original_submission |= submit;
+                        original_dispatch |= packet;
+                        input = true;
+                    }
+                    else if (name == entry && submission_fences.erase(edge.producer))
+                    {
+                        require(edge.kind == GraphDependencyKind::DataFlow || edge.kind == GraphDependencyKind::ScratchOrder,
+                            "Resident CPU service cannot retire an independent submission or collective edge");
+                        input = true;
+                    }
+                    else
+                    {
+                        require(host_members.contains(edge.producer) &&
+                            (edge.kind == GraphDependencyKind::DataFlow || edge.kind == GraphDependencyKind::ScratchOrder),
+                            "Resident CPU service depends on outside work or a nonlocal ordering edge");
+                        input = true;
+                    }
+                }
+                require(input, "Resident CPU service is disconnected from the original producer");
+                host_members.insert(name);
+            }
+            const auto return_edges = dependencyEdges(hosted->acquire);
+            require(original_submission && original_dispatch && original_cpu_publication && submission_fences.empty() &&
+                std::find(return_edges.begin(), return_edges.end(), GraphDependencyEdge{last, GraphDependencyKind::DataFlow}) != return_edges.end(),
+                "Resident CPU service is missing its original submission, dispatch, fence, publisher or return-completion edge");
+            // The producer releases before the protocol completion stage
+            // retires the CPU lease. Both remain independently submitted.
+            // A closed CPU-only ancestry rejects unrelated work that would
+            // otherwise be hidden under the same submission label.
+            for (const auto &name : hosted->service)
+                require(name == last || hasPath(name, last), "Resident CPU service has an unrelated host branch");
+            for (const auto &node : nodes_)
+                for (const auto &producer : node->dependencies)
+                    if (host_members.contains(producer) && !host_members.contains(node->name))
+                        require(producer == last && node.get() == acquire,
+                            "Resident CPU return must have a single original mapped acquisition outside the service");
+        }
         const auto changesCompletion=[&](const std::string &name) {
             return touched(name) || std::any_of(exports.begin(),exports.end(),[&](const auto &output) {
                 return std::find(output.consumers.begin(),output.consumers.end(),name)!=output.consumers.end();
@@ -141,12 +268,13 @@ namespace llaminar2
                 "Local region fusion cannot absorb missing stages, foreign participants or collectives");
             const auto &wave=node->graph_capture_wave;
             const auto &unit=node->heterogeneous_ticket_unit_contract;
-            const bool retained_cutpoint=ticket_local && node==sink && unit &&
+            const bool retained_cutpoint=ticket_local && unit &&
+                (hosted ? name == hosted->cutpoint : node == sink) &&
                 unit->disposition==GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary;
             if(node->completed || node->weights_cohered || node->is_final_output ||
                 (wave && (!wave_local || wave->participation!=GraphCaptureWaveParticipation::Active ||
                     !wave->passive_following_identities.empty())) ||
-                (unit && !retained_cutpoint) || name==terminal_node_)
+                (unit && !retained_cutpoint) || (name == terminal_node_ && node != sink))
                 throw std::invalid_argument("Local region fusion cannot absorb live or sealed capture node '"+name+"'");
         }
         std::unordered_map<std::string,std::unordered_set<std::string>> published;
@@ -159,8 +287,11 @@ namespace llaminar2
             for(const auto &name:output.consumers)
             {
                 const auto *reader=getNode(name);
+                // The exact set of allowed pre-service edges was checked
+                // above, including the optional coalesced completion fences.
+                const bool service_reader = hosted && name == hosted->service.front();
                 require(!touched(name) && reader && reader->stage &&
-                    reader->device==sink->device && reader->stage->device()==sink->device &&
+                    (service_reader || (reader->device==sink->device && reader->stage->device()==sink->device)) &&
                     !reader->completed && !reader->weights_cohered &&
                     (wave_local || !reader->graph_capture_wave) &&
                     (ticket_local || !reader->heterogeneous_ticket_unit_contract) &&
@@ -220,6 +351,10 @@ namespace llaminar2
                     const auto kind = kindOf(*node, di);
                     if(!touched(dependency))
                     {
+                        // The sealed resident stage acquires this very ticket
+                        // mid-grid. A device completion edge would deadlock
+                        // against the CPU service's submission predecessor.
+                        if (hosted && node->name == hosted->acquire && dependency == hosted->service.back()) continue;
                         const auto it = std::find(dependencies.begin(),dependencies.end(),dependency);
                         if(it==dependencies.end())
                         {
@@ -244,7 +379,8 @@ namespace llaminar2
                 for(std::size_t di=0; di<node->dependencies.size(); ++di)
                 {
                     const auto &dependency = node->dependencies[di];
-                    const auto kind = kindOf(*node, di);
+                    const auto kind = hosted && node->name == hosted->service.front() && touched(dependency)
+                        ? GraphDependencyKind::HostSubmissionOrder : kindOf(*node, di);
                     const auto &producer=touched(dependency)?terminal:dependency;
                     const auto it = std::find(edges.begin(),edges.end(),producer);
                     if(it==edges.end())
@@ -314,6 +450,7 @@ namespace llaminar2
         // sink keeps its identity and outside edges while removed stages retire.
         sink->stage=std::move(replacement);
         if(wave_local)sink->graph_capture_wave.reset();
+        if (moved_cutpoint) sink->heterogeneous_ticket_unit_contract = std::move(moved_cutpoint);
         sink->dependencies.swap(dependencies);
         sink->dependency_kinds.swap(dependency_kinds);
         for(auto &[node,edges,kinds]:rewritten)
@@ -514,10 +651,68 @@ namespace llaminar2
                 node_name + "' requires a non-empty identity");
         }
 
+        if (contract.retained_service)
+            throw std::invalid_argument("Concurrent ticket service membership requires authenticated hosted contraction");
         nodes_[it->second]->heterogeneous_ticket_unit_contract =
             std::move(contract);
         noteTopologyMutation();
         return *this;
+    }
+
+    /** @copydoc ComputeGraph::retainedConcurrentTicketRecordingOrder */
+    std::vector<std::string> ComputeGraph::retainedConcurrentTicketRecordingOrder() const
+    {
+        if (!ownsHeterogeneousTicketBoundary(nativeCaptureEnvelope()))
+            throw std::logic_error("Concurrent ticket recording order requires the heterogeneous authority graph");
+        const auto &source = getExecutionOrder();
+        std::unordered_set<std::string> enrolled;
+        for (const auto &name : source)
+        {
+            const auto &marker = getNode(name)->heterogeneous_ticket_unit_contract;
+            if (!marker || !marker->retained_service) continue;
+            const auto &service = marker->retained_service->ordered_nodes;
+            if (marker->disposition != GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary ||
+                service.empty())
+                throw std::logic_error("Concurrent ticket marker has no authenticated manual chain");
+            for (const auto &entry : service)
+            {
+                const auto *const node = getNode(entry);
+                if (!node || !node->stage || !node->device.is_cpu() ||
+                    node->stage->manualGraphBoundaryScheduling() != ManualGraphBoundaryScheduling::ConcurrentTicketService ||
+                    !enrolled.insert(entry).second)
+                    throw std::logic_error("Concurrent ticket marker has an invalid or repeated manual stage: " + entry);
+            }
+        }
+        if (enrolled.empty()) return source;
+        std::vector<std::string> order;
+        order.reserve(source.size());
+        for (const auto &name : source)
+        {
+            if (enrolled.contains(name)) continue;
+            order.push_back(name);
+            const auto &marker = getNode(name)->heterogeneous_ticket_unit_contract;
+            if (marker && marker->retained_service)
+            {
+                const auto &service = marker->retained_service->ordered_nodes;
+                order.insert(order.end(), service.begin(), service.end());
+            }
+        }
+        // Reordering a valid DAG linearization is legal only if all original
+        // prerequisites still precede their consumers. In particular a CPU
+        // service must not need a later captured GPU producer to get started.
+        std::unordered_set<std::string> available;
+        available.reserve(order.size());
+        for (const auto &name : order)
+        {
+            const auto *const node = getNode(name);
+            if (!available.insert(name).second ||
+                std::any_of(node->dependencies.begin(), node->dependencies.end(),
+                    [&](const std::string &parent) { return !available.contains(parent); }))
+                throw std::logic_error("Concurrent ticket order would move '" + name + "' before an original dependency");
+        }
+        if (order.size() != source.size())
+            throw std::logic_error("Concurrent ticket order dropped an original graph stage");
+        return order;
     }
 
     ComputeGraph &ComputeGraph::moveHeterogeneousTicketTransactionTerminal(
@@ -1437,6 +1632,7 @@ namespace llaminar2
         fast_schedule_.clear();
         order_dirty_ = true;
         execution_stages_dirty_ = true;
+        co_residency_.reset();
         native_transaction_capture_contract_.reset();
         native_capture_envelope_ = GraphNativeCaptureEnvelope::Ordinary;
         executable_memory_class_ = GPUGraphExecutableClass::General;
@@ -1477,6 +1673,9 @@ namespace llaminar2
 
     ComputeGraph &ComputeGraph::merge(ComputeGraph &&other, const std::string &connect_from)
     {
+        if ((co_residency_ && co_residency_->reserved_processors) ||
+            (other.co_residency_ && other.co_residency_->reserved_processors))
+            throw std::logic_error("A graph with a native auxiliary processor budget is already a complete parent");
         if(other.read_ahead_branch_)
             throw std::logic_error("Read-ahead graphs must be retained as complete native parents, not merged into another topology");
         for (auto &branch : other.concurrent_side_branches_)

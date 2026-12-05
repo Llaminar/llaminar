@@ -17,6 +17,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/NativeCounter64.h"
+#include "kernels/cuda/gemm/CUDARetainedKpartProjection.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 
 #include <cooperative_groups.h>
@@ -35,7 +36,7 @@ namespace
     constexpr unsigned kHidden = 2560u;
     constexpr unsigned kLowRank = 320u;
     constexpr unsigned kThreads = 256u;
-    constexpr unsigned kMaxKPartitions = 32u;
+    constexpr unsigned kMaxKPartitions = retained_projection::kPartitionChunk;
     constexpr unsigned kMaxOutElems = kMaxCUDARetainedQSAQHeads * 256u; // 6144
     constexpr unsigned kMaxOutBlocks = kMaxCUDARetainedQSAQHeads * 8u;  // 192
 
@@ -89,111 +90,7 @@ namespace
     static_assert(sizeof(CUDARetainedQSAPostShared) <= 12288u,
         "CUDARetainedQSAPostShared must fit 4 CTAs/SM inside default 48 KB SMEM");
 
-    /** @brief Exact CUDA blockwise Q8 quantization matching quantize_activations_blockwise_kernel. */
-    __device__ __forceinline__ void qsaQuantizeBlockwiseWarp32(
-        float val, int8_t *dst_codes, float *dst_scale, unsigned lane)
-    {
-        float abs_val = fabsf(val);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1)
-            abs_val = fmaxf(abs_val, __shfl_xor_sync(0xffffffffu, abs_val, mask));
-        const float scale = (abs_val > 0.0f) ? (abs_val / 127.0f) : 1.0f;
-        const float inv_scale = 1.0f / scale;
-        if (lane == 0u)
-            *dst_scale = scale;
-        const float qval = val * inv_scale;
-        const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, qval))));
-        dst_codes[lane] = static_cast<int8_t>(q);
-    }
-
-    /** @brief Coalesced 256B/warp 8-column Q8_0 sub-tile (zero register spills). */
-    __device__ __forceinline__ float qsaAccumulateQ8SubTile8(
-        const DeviceNativeQuantisedMatrixDesc &w,
-        const uint16_t *w_scales,
-        const int8_t *act_codes,
-        const float *act_scales,
-        unsigned col_sub,
-        unsigned blk_begin,
-        unsigned blk_end,
-        unsigned lane)
-    {
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned col_in_sub = lane >> 2;
-        const unsigned q_part = lane & 3u;
-        const unsigned col = col_sub + col_in_sub;
-        const bool valid_col = col < n;
-        if (blk_begin >= blk_end)
-            return 0.0f;
-
-        unsigned elem = blk_begin * n + col;
-        float sum = 0.0f;
-#pragma unroll 1
-        for (unsigned b = blk_begin; b < blk_end; ++b)
-        {
-            const int2 w2 = valid_col
-                ? reinterpret_cast<const int2 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[q_part]
-                : make_int2(0, 0);
-            const int2 a2 = reinterpret_cast<const int2 *>(act_codes + b * 32u)[q_part];
-            int d = __dp4a(w2.x, a2.x, 0);
-            d = __dp4a(w2.y, a2.y, d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            d += __shfl_xor_sync(0xffffffffu, d, 2);
-            if (q_part == 0u && valid_col)
-            {
-                const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                sum = __fadd_rn(sum,
-                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-            }
-            elem += n;
-        }
-        return sum;
-    }
-
-    /** @brief Coalesced 512B/warp 16-column Q8_0 sub-tile (2 lanes/col int4, zero register spills). */
-    __device__ __forceinline__ float qsaAccumulateQ8SubTile16(
-        const DeviceNativeQuantisedMatrixDesc &w,
-        const uint16_t *w_scales,
-        const int8_t *act_codes,
-        const float *act_scales,
-        unsigned col_sub,
-        unsigned blk_begin,
-        unsigned blk_end,
-        unsigned lane)
-    {
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned col_in_sub = lane >> 1; // 0..15
-        const unsigned half_part = lane & 1u;  // 0..1 (16B int4 per lane)
-        const unsigned col = col_sub + col_in_sub;
-        const bool valid_col = col < n;
-        if (blk_begin >= blk_end)
-            return 0.0f;
-
-        unsigned elem = blk_begin * n + col;
-        float sum = 0.0f;
-#pragma unroll 1
-        for (unsigned b = blk_begin; b < blk_end; ++b)
-        {
-            const int4 w4 = valid_col
-                ? reinterpret_cast<const int4 *>(w.payload + static_cast<std::size_t>(elem) * 32u)[half_part]
-                : make_int4(0, 0, 0, 0);
-            const int4 a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u)[half_part];
-            int d = __dp4a(w4.x, a4.x, 0);
-            d = __dp4a(w4.y, a4.y, d);
-            d = __dp4a(w4.z, a4.z, d);
-            d = __dp4a(w4.w, a4.w, d);
-            d += __shfl_xor_sync(0xffffffffu, d, 1);
-            if (half_part == 0u && valid_col)
-            {
-                const float ws = __half2float(__ushort_as_half(w_scales[elem]));
-                sum = __fadd_rn(sum,
-                    device_native_quantised_contract::singleScaleBlock(d, ws, act_scales[b]));
-            }
-            elem += n;
-        }
-        return sum;
-    }
-
-    /** @brief Complete 32-column Q8_0 projection tile, optionally deinterleaving Wq directly into Q + fa_gate. */
+    /** @brief Publish the shared native tile into QSA's original output or interleaved query/gate views. */
     template <bool GeneralCodebooks>
     __device__ __forceinline__ void qsaCompleteTile32(
         const CUDARetainedQSAProjection &proj,
@@ -205,97 +102,11 @@ namespace
         float *dst_q,
         float *dst_gate)
     {
-        const unsigned tid = threadIdx.x;
-        const unsigned warp = tid >> 5;
-        const unsigned lane = tid & 31u;
-        const auto &w = proj.weights;
-        const unsigned n = static_cast<unsigned>(w.n);
-        const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
-        const unsigned kb = static_cast<unsigned>(proj.k_partitions);
-        const unsigned bps = static_cast<unsigned>(proj.blocks_per_partition);
-
-        float total = 0.0f;
-#pragma unroll 1
-        for (unsigned p_base = 0u; p_base < kb; p_base += kMaxKPartitions)
-        {
-            const unsigned chunk = min(kMaxKPartitions, kb - p_base);
-            if constexpr (!GeneralCodebooks)
-            {
-                const auto *w_scales = static_cast<const uint16_t *>(w.scales);
-                if ((chunk & 3u) == 0u)
-                {
-                    // 512B/warp LDG.E.128 path (2 sub-tiles x 16 cols, 1 shuffle/block).
-                    const unsigned col_in_sub = lane >> 1;
-                    const unsigned half_part = lane & 1u;
-                    const unsigned total_warp_tasks = 2u * chunk;
-#pragma unroll 1
-                    for (unsigned task = warp; task < total_warp_tasks; task += 8u)
-                    {
-                        const unsigned dp = task >> 1;
-                        const unsigned p = p_base + dp;
-                        const unsigned st = task & 1u;
-                        const unsigned blk_begin = p * bps;
-                        const unsigned blk_end = min(blocks, blk_begin + bps);
-                        const float sum = qsaAccumulateQ8SubTile16(
-                            w, w_scales, act_codes, act_scales, col_base + st * 16u, blk_begin, blk_end, lane);
-                        if (half_part == 0u)
-                            partials[dp][st * 16u + col_in_sub] = sum;
-                    }
-                }
-                else
-                {
-                    const unsigned col_in_sub = lane >> 2;
-                    const unsigned q_part = lane & 3u;
-                    const unsigned total_warp_tasks = 4u * chunk;
-#pragma unroll 1
-                    for (unsigned task = warp; task < total_warp_tasks; task += 8u)
-                    {
-                        const unsigned dp = task >> 2;
-                        const unsigned p = p_base + dp;
-                        const unsigned st = task & 3u;
-                        const unsigned blk_begin = p * bps;
-                        const unsigned blk_end = min(blocks, blk_begin + bps);
-                        const float sum = qsaAccumulateQ8SubTile8(
-                            w, w_scales, act_codes, act_scales, col_base + st * 8u, blk_begin, blk_end, lane);
-                        if (q_part == 0u)
-                            partials[dp][st * 8u + col_in_sub] = sum;
-                    }
-                }
-            }
-            else
-            {
-                const unsigned col = col_base + lane;
-                const bool valid_col = col < n;
-#pragma unroll 1
-                for (unsigned dp = warp; dp < chunk; dp += 8u)
-                {
-                    const unsigned p = p_base + dp;
-                    const unsigned blk_begin = p * bps;
-                    const unsigned blk_end = min(blocks, blk_begin + bps);
-                    float sum = 0.0f;
-                    if (valid_col)
-                    {
-#pragma unroll 1
-                        for (unsigned b = blk_begin; b < blk_end; ++b)
-                        {
-                            sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
-                                w, b, col, act_codes + b * 32u, act_scales[b]));
-                        }
-                    }
-                    partials[dp][lane] = sum;
-                }
-            }
-            __syncthreads();
-
-            if (warp == 0u && (col_base + lane) < n)
-            {
-#pragma unroll 1
-                for (unsigned dp = 0u; dp < chunk; ++dp)
-                    total = __fadd_rn(total, partials[dp][lane]);
-            }
-            __syncthreads();
-        }
-
+        const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+        const unsigned n = static_cast<unsigned>(proj.weights.n);
+        const float total = retained_projection::foldTile32<GeneralCodebooks>(proj.weights,
+            static_cast<unsigned>(proj.k_partitions), static_cast<unsigned>(proj.blocks_per_partition),
+            col_base, act_codes, act_scales, partials);
         if (warp == 0u)
         {
             const unsigned col = col_base + lane;
@@ -400,7 +211,7 @@ namespace
 #pragma unroll 1
                         for (unsigned b = blk_begin; b < blk_end; ++b)
                         {
-                            sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
+                            sum = __fadd_rn(sum, retained_projection::retainedNativeQuantisedBlockDynamic(
                                 w, b, col, act_codes + b * 32u, act_scales[b]));
                         }
                     }
@@ -508,9 +319,23 @@ namespace
         return val * inv_rms * gamma[tid];
     }
 
+    /**
+     * @brief Allocation target for exact QSA ingress; launch sizing still queries native occupancy.
+     * @tparam GeneralCodebooks Whether this entry includes original mixed-format leaves.
+     * @details SM90 spills a word in the exact Q8 wave at a 64-register cap.
+     * Keep that wave resident without private memory; other ISAs retain their target.
+     */
+    template<bool GeneralCodebooks>
+    inline constexpr int kQSAPreTargetCTAs = GeneralCodebooks ? 2 :
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        3;
+#else
+        4;
+#endif
+
     /** @brief Resident cooperative CUDA QSA Pre-Attention megakernel. */
     template <bool GeneralCodebooks>
-    __global__ __launch_bounds__(kThreads, GeneralCodebooks ? 2 : 4)
+    __global__ __launch_bounds__(kThreads, kQSAPreTargetCTAs<GeneralCodebooks>)
     void cudaRetainedQSAPreAttentionKernel(const __grid_constant__ CUDARetainedQSAPreInvocation inv)
     {
         __shared__ CUDARetainedQSAPreShared shared;
@@ -552,7 +377,7 @@ namespace
             for (unsigned b = warp; b < kHidden / 32u; b += 8u)
             {
                 const float val = mixed[b * 32u + lane];
-                qsaQuantizeBlockwiseWarp32(
+                retained_projection::quantizeDenseK32Warp(
                     val, shared.proj.act_codes + b * 32u, shared.proj.act_scales + b, lane);
             }
             __syncthreads();
@@ -926,7 +751,7 @@ namespace
 
             const unsigned warp = tid >> 5;
             const unsigned lane = tid & 31u;
-            qsaQuantizeBlockwiseWarp32(
+            retained_projection::quantizeDenseK32Warp(
                 result, wo_codes_global + (head * 256u + warp * 32u),
                 wo_scales_global + (head * 8u + warp), lane);
             __syncthreads();

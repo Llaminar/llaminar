@@ -20,6 +20,8 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/cuda/gemm/CUDACanonicalKpartFold.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedPrefillHostPolicy.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedWorkspaceHardware.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <array>
@@ -47,6 +49,46 @@ extern "C"
          float *, const float *, int, int, float, float,
         const float *, const float *, uint8_t, int, void *, CUDAGemvContext *,
         CUDARowMajorWeights **);
+}
+
+/** @test Serial dispatch and prefill workspace admit the same source policies without another physical decoder. */
+TEST(CUDACanonicalArithmeticPolicy, NormalizedQ8SourcesKeepTheOriginalSchedule)
+{
+    using namespace llaminar2::native_quantised_formats;
+    struct Shape { int n, k, sms; };
+    for (const auto shape : {Shape{137, 256, 48}, Shape{4096, 4096, 48}, Shape{512, 2048, 84}, Shape{129280, 4096, 128}})
+    {
+        SCOPED_TRACE(shape.n);
+        int originalOrdered = -1, originalPartitions = 0;
+        ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(Q8_0.codebook_id, shape.n, shape.k,
+            shape.sms, &originalOrdered, &originalPartitions));
+        ASSERT_GT(originalPartitions, 0);
+        const auto hw = llaminar2::cuda::NativeQuantisedWorkspaceHardware::checked(0, shape.sms);
+        std::size_t originalBytes = 0;
+        int originalPlan = 0, originalRows = 0;
+        ASSERT_TRUE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(Q8_0.codebook_id,
+            Q8_0.codebook_id, 53, shape.n, shape.k, hw, &originalBytes, &originalPlan, &originalRows));
+        for (const auto source : {Q8_1.codebook_id, Q8_K.codebook_id})
+        {
+            SCOPED_TRACE(static_cast<int>(source));
+            int ordered = -1, partitions = 0;
+            ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(source, shape.n, shape.k,
+                shape.sms, &ordered, &partitions));
+            EXPECT_EQ(ordered, originalOrdered);
+            EXPECT_EQ(partitions, originalPartitions);
+            std::size_t bytes = 0;
+            int plan = 0, rows = 0;
+            ASSERT_TRUE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(Q8_0.codebook_id,
+                source, 53, shape.n, shape.k, hw, &bytes, &plan, &rows));
+            EXPECT_EQ(bytes, originalBytes);
+            EXPECT_EQ(plan, originalPlan);
+            EXPECT_EQ(rows, originalRows);
+            EXPECT_FALSE(llaminar2::cuda::nativeQuantisedPrefillWorkspaceEnvelopeForHardware(source,
+                source, 53, shape.n, shape.k, hw, &bytes, &plan, &rows));
+        }
+        EXPECT_FALSE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(255, shape.n, shape.k,
+            shape.sms, &originalOrdered, &originalPartitions));
+    }
 }
 
 namespace

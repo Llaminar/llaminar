@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
 namespace llaminar2
 {
@@ -998,6 +1000,7 @@ namespace llaminar2
               std::move(deps.reusable_execution_workspaces)),
           physical_memory_authority_(
               std::move(deps.physical_memory_authority)),
+          dspark_cpu_cold_(std::move(deps.dspark_cpu)),
           memory_authority_mode_(memory_authority_mode)
     {
         if (!injected_model_ctx_)
@@ -1438,6 +1441,9 @@ namespace llaminar2
 
             for (auto &cache : layer_graph_cache_)
                 cache.invalidate();
+            // All ordinary prefill borrowers and paired program leaves retire
+            // before their original arena or physical source can disappear.
+            retireDSparkCPUProgram();
 
             mtp_sidecar_depth0_cache_.invalidate();
             mtp_sidecar_depth0_device_token_cache_.invalidate();
@@ -2879,6 +2885,8 @@ namespace llaminar2
          * retry faults can overwhelm a ROCm secondary interrupt ring.
          */
 
+        if (dspark_cpu_cold_ && arena_)
+            throw std::logic_error("DeepSeek-V4 DSpark CPU cannot replace its original paired arena");
         if (pipeline_maintenance_admission_)
             throw std::logic_error("Arena replacement cannot retain an original pipeline maintenance admission family");
         // Reinitialization replaces the arena and therefore invalidates every
@@ -2944,6 +2952,13 @@ namespace llaminar2
             LOG_DEBUG("[DeviceGraphOrchestrator] Registered arena root: '" << entry.descriptor.name
                 << "' -> " << bufferIdName(entry.id) << " [" << arena_->getRows(entry.id)
                 << "x" << arena_->getCols(entry.id) << "]");
+        }
+        if (const auto &paired = dspark_cpu_cold_)
+        {
+            if (!physical_memory_authority_ || paired->participant() !=
+                PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original admitted rank and NUMA arena");
+            paired->arena().registerIn(*arena_);
         }
 
         // =====================================================================

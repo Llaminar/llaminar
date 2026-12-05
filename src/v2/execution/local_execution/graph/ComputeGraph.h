@@ -19,6 +19,7 @@
 #include "../../../backends/GPUGraphMemoryContract.h"
 #include "IRetainedGraphStorageBoundary.h"
 #include "ReadAheadScheduling.h"
+#include "kernels/common/NativeCooperativeKernel.h"
 #include <stdexcept>
 #include <cstdint>
 #include <memory>
@@ -44,6 +45,23 @@ namespace llaminar2
     {
         std::string producer; ///< Original interior producer, distinct from the retained terminal.
         std::vector<std::string> consumers; ///< Exact existing outside readers on this participant.
+    };
+
+    /**
+     * @brief Two opposing mapped ticket roles replaced by a single resident producer/consumer.
+     *
+     * The CPU service survives contraction. GPU-to-CPU becomes submission
+     * order, not device completion. CPU-to-GPU is consumed by the replacement's
+     * original system-acquire, not an ordinary capture-time dependency.
+     */
+    struct HostedLocalRegionTicket
+    {
+        std::string dispatch;      ///< Original GPU mapped publisher inside the region.
+        std::string cutpoint;     ///< Original BeforeManualBoundary, moved to the new GPU terminal.
+        std::string acquire;      ///< Original GPU canonical return consumer inside the region.
+        std::string return_publisher; ///< Sole CPU owner of the release, before any final CPU-only retirement.
+        std::vector<std::string> service; ///< Topologically ordered colocated CPU service through its final retirement.
+        std::vector<std::string> submission_fences; ///< Exact additional original pre-service completion edges already ordered before the cut.
     };
 
     /** @brief Capture lifecycle under which a cold local region may be contracted. */
@@ -115,12 +133,19 @@ namespace llaminar2
         TransactionTerminal, ///< Name the final unit without creating an empty successor.
     };
 
+    /** @brief Exact participant-local manual chain authenticated by hosted region contraction. */
+    struct RetainedConcurrentTicketService
+    {
+        std::vector<std::string> ordered_nodes; ///< Original dependency order, including device ingress publication and lease retirement.
+    };
+
     /** @brief Identity and closure semantics for one heterogeneous captured unit. */
     struct GraphHeterogeneousTicketUnitContract
     {
         std::string identity; ///< Cross-participant identity of the captured unit being closed.
         GraphHeterogeneousTicketUnitDisposition disposition =
             GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary; ///< Whether another captured unit must follow.
+        std::optional<RetainedConcurrentTicketService> retained_service; ///< Logical contiguity for the separate CPU service program, not a CUDA completion edge.
     };
 
     /**
@@ -438,6 +463,13 @@ namespace llaminar2
         void planReadAheadRecordingStream(void* recording);
         /** @brief Freeze the source-derived native-unit join before preparation/cache identity. */
         void resolveReadAheadJoin();
+        /**
+         * @brief Seal the exact parent auxiliary processor budget before native stage admission.
+         * @param reservation Physical processor holdback of the captured auxiliary branch.
+         * @throws std::logic_error When an existing graph is asked to use a different budget.
+         */
+        void bindCoResidentProcessors(NativeCoResidencyReservation reservation);
+
         /** @brief Seal only the actual native capture owner's recording stream. */
         void sealReadAheadRecordingStream(void* actual)
         {if(read_ahead_branch_)read_ahead_recording_binding_.seal(actual);}
@@ -500,6 +532,9 @@ namespace llaminar2
         ComputeGraph &replaceProducerAndBypassSuccessor(const std::string &producer,
             const std::string &successor,std::unique_ptr<IComputeStage> replacement);
 
+        /** @brief Replace one unsealed stage while preserving its exact dependency edges and identity. */
+        ComputeGraph &replaceColdLocalStage(const std::string &name, std::unique_ptr<IComputeStage> replacement);
+
         /**
          * @brief Replace a declared cold local region while retaining its sole external output node.
          * @param region Exact original node names, including the retained terminal.
@@ -536,6 +571,23 @@ namespace llaminar2
         ComputeGraph &replaceClosedLocalRegion(const std::vector<std::string> &region,
             const std::string &terminal,std::unique_ptr<IComputeStage> replacement,
             std::span<const LocalRegionExport> exports,LocalRegionCapturePolicy capture_policy);
+        /**
+         * @brief Contract a local producer/consumer through its independent mapped CPU service.
+         * @param region Exact original local compute and mapped device roles to retire.
+         * @param terminal Original GPU completion identity which survives.
+         * @param replacement Local resident stage that owns both original mapped device roles.
+         * @param exports Exact original interior publications.
+         * @param ticket Closed set of concurrent CPU service stages and original packet frontiers.
+         * @details Only the one identified mapped return edge may stop acting
+         * as an ordinary DAG dependency. The CPU chain may wait only on the
+         * resident submission and other members of the same host service.
+         * A different GPU ancestor, collective, ordinary host boundary, or
+         * additional return consumer prevents this contraction.
+         */
+        ComputeGraph &replaceHostedLocalRegion(const std::vector<std::string> &region,
+            const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
+            std::span<const LocalRegionExport> exports, const HostedLocalRegionTicket &ticket);
+
         /** @copydoc replaceClosedLocalRegion
          * @details The original strict policy requires unannotated member and reader nodes.
          */
@@ -686,6 +738,15 @@ namespace llaminar2
         ComputeGraph &setHeterogeneousTicketUnitContract(
             const std::string &node_name,
             GraphHeterogeneousTicketUnitContract contract);
+
+        /**
+         * @brief Keep each authenticated CPU program contiguous at its logical cutpoint.
+         * @return Stable topological recording order with original GPU order unchanged.
+         * @throws std::logic_error If the sealed service has lost ownership or the schedule violates an original edge.
+         * @note This orders capture templates and CPU program declarations only; the retained GPU
+         *       parent does not wait on CPU completion events added by this planner.
+         */
+        [[nodiscard]] std::vector<std::string> retainedConcurrentTicketRecordingOrder() const;
 
         /**
          * @brief Move the sole heterogeneous transaction terminal to a new leaf.
@@ -944,6 +1005,11 @@ namespace llaminar2
         bool hasFastSchedule() const { return !fast_schedule_.empty(); }
 
     private:
+        /** @brief Validate and install one ordinary or independently hosted contraction atomically. */
+        ComputeGraph &contractLocalRegion(const std::vector<std::string> &region,
+            const std::string &terminal, std::unique_ptr<IComputeStage> replacement,
+            std::span<const LocalRegionExport> exports, LocalRegionCapturePolicy policy,
+            const HostedLocalRegionTicket *hosted, bool single_stage = false);
         /** @brief Advance the capture identity after one declarative mutation. */
         void noteTopologyMutation();
 
@@ -955,6 +1021,7 @@ namespace llaminar2
         bool execution_stages_dirty_ = true;                    ///< Invalidated whenever graph topology/ownership changes.
         std::vector<FastScheduleEntry> fast_schedule_;   ///< Pre-computed decode schedule
         std::string terminal_node_;                      ///< Explicit terminal node (set by sub-graph builders)
+        std::optional<NativeCoResidencyReservation> co_residency_; ///< Immutable native occupancy identity.
         std::optional<GraphNativeTransactionCaptureContract> native_transaction_capture_contract_; ///< Graph-scoped logical parent identity, never inherited from a merged child.
         GraphNativeCaptureEnvelope native_capture_envelope_ =
             GraphNativeCaptureEnvelope::Ordinary;        ///< Typed graph-wide capture lifecycle selected by lowering.

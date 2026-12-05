@@ -1,0 +1,49 @@
+/**
+ * @file CUDADeepSeekV4PrefillGridControl.h
+ * @brief One participant/layer's TP prefill sizing across unchanged compute and collective edges.
+ */
+#pragma once
+
+#include "backends/DeviceId.h"
+#include "kernels/common/DeviceRowRange.h"
+#include <cstdint>
+#include <memory>
+
+namespace llaminar2::deepseek4::cuda
+{
+    class PrefillIngressProgram;
+    class NativeAttentionProgram;
+    class PrefillAttentionPartialProgram;
+    class PackedPrefillPostAttentionProgram;
+
+    /**
+     * @brief Cold program roster, populated before recording starts.
+     * @details The original chunk publication supplies one stable count and position bank.
+     * No role accepts a later publication. The first recording contributes the controller;
+     * later recordings contribute only their original work nodes on their original edges.
+     */
+    class DenseTPPrefillGridControl final
+    {
+    public:
+        DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected);
+        ~DenseTPPrefillGridControl();
+        DenseTPPrefillGridControl(const DenseTPPrefillGridControl &) = delete;
+        DenseTPPrefillGridControl &operator=(const DenseTPPrefillGridControl &) = delete;
+
+        void bind(const PrefillIngressProgram &, void *stream, std::uint64_t generation);
+        void bind(const NativeAttentionProgram &, void *stream, std::uint64_t generation);
+        void bind(const PrefillAttentionPartialProgram &, void *stream, std::uint64_t generation);
+        void bind(const PackedPrefillPostAttentionProgram &, void *stream, std::uint64_t generation);
+
+        enum class Role { Ingress, Attention, Projection, Post };
+        /** @brief Withdraw one sealed image after the executable retires, before releasing the stage's leases. */
+        void retire(Role) noexcept;
+        /** @return Stable native topology and role, without hashing mutable bindings or live state. */
+        [[nodiscard]] std::uint64_t captureSignature(Role) const noexcept;
+        void record(Role, void *stream, std::uint64_t generation) const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+}

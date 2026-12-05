@@ -138,9 +138,9 @@ namespace llaminar2::moe_activation_packet_device
         const std::uint64_t *address) noexcept
     {
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system> reference(
+        ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> reference(
             *const_cast<std::uint64_t *>(address));
-        return reference.load(cuda::memory_order_acquire);
+        return reference.load(::cuda::memory_order_acquire);
 #elif defined(__HIP_DEVICE_COMPILE__)
         return __hip_atomic_load(
             address,
@@ -156,9 +156,9 @@ namespace llaminar2::moe_activation_packet_device
         const std::uint32_t *address) noexcept
     {
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system> reference(
+        ::cuda::atomic_ref<std::uint32_t, ::cuda::thread_scope_system> reference(
             *const_cast<std::uint32_t *>(address));
-        return reference.load(cuda::memory_order_acquire);
+        return reference.load(::cuda::memory_order_acquire);
 #elif defined(__HIP_DEVICE_COMPILE__)
         return __hip_atomic_load(address, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
@@ -171,9 +171,9 @@ namespace llaminar2::moe_activation_packet_device
         const std::uint64_t *address) noexcept
     {
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system> reference(
+        ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> reference(
             *const_cast<std::uint64_t *>(address));
-        return reference.load(cuda::memory_order_relaxed);
+        return reference.load(::cuda::memory_order_relaxed);
 #elif defined(__HIP_DEVICE_COMPILE__)
         return __hip_atomic_load(
             address,
@@ -197,7 +197,7 @@ namespace llaminar2::moe_activation_packet_device
 #endif
         }
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+        ::cuda::atomic_thread_fence(::cuda::memory_order_acquire, ::cuda::thread_scope_system);
 #elif defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 #endif
@@ -208,9 +208,9 @@ namespace llaminar2::moe_activation_packet_device
         const MoEOverlayActivationTimelinePublishDeviceBinding &binding) noexcept
     {
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system> reference(
+        ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> reference(
             *binding.signal);
-        reference.store(binding.value, cuda::memory_order_release);
+        reference.store(binding.value, ::cuda::memory_order_release);
 #elif defined(__HIP_DEVICE_COMPILE__)
         __hip_atomic_store(
             binding.signal,
@@ -232,9 +232,9 @@ namespace llaminar2::moe_activation_packet_device
         const MoEOverlayActivationTimelinePublishDeviceBinding &binding) noexcept
     {
 #if defined(__CUDA_ARCH__)
-        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system> reference(
+        ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> reference(
             *binding.signal);
-        reference.store(binding.value, cuda::memory_order_relaxed);
+        reference.store(binding.value, ::cuda::memory_order_relaxed);
 #elif defined(__HIP_DEVICE_COMPILE__)
         __hip_atomic_store(
             binding.signal,
@@ -3823,22 +3823,17 @@ namespace llaminar2::moe_activation_packet_device
     }
 
     /**
-     * @brief Wait for one CPU publication without occupying a payload-sized grid.
-     *
-     * Only one thread waits. The following exact-stream materialization node
-     * cannot begin until its acquire succeeds, leaving unrelated maintenance
-     * work runnable while the CPU is still producing the expert contribution.
-     * The producer retains the immutable ticket until the final acknowledgement.
+     * @brief The elected lane acquires the next CPU publication and its immutable payload.
+     * @param control Original system-visible publisher/consumer sequence pair.
+     * @details The producer retains its ticket until the final acknowledgement.
      */
-    static __global__ void awaitCanonicalRouteTicketKernel(
-        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    static __device__ __forceinline__ void awaitCanonicalRouteTicket(
+        const MoEOverlayCanonicalRouteTicketControl *control)
     {
-        if (blockIdx.x != 0u || threadIdx.x != 0u)
-            return;
         do
         {
-            const auto consumed = loadSystemAcquire64(&launch.control->consumed_sequence);
-            const auto published = loadSystemAcquire64(&launch.control->published_sequence);
+            const auto consumed = loadSystemAcquire64(&control->consumed_sequence);
+            const auto published = loadSystemAcquire64(&control->published_sequence);
             if (published > consumed && published - consumed == 1u)
                 return;
 #if defined(__CUDA_ARCH__)
@@ -3848,6 +3843,23 @@ namespace llaminar2::moe_activation_packet_device
 #endif
         } while (true);
     }
+
+    /** @brief Acquire before the separately scheduled multi-CTA payload or metadata-only acknowledgement. */
+    static __global__ void awaitCanonicalRouteTicketKernel(MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        if (blockIdx.x == 0u && threadIdx.x == 0u)
+            awaitCanonicalRouteTicket(launch.control);
+    }
+
+    /** @brief One CTA's acquired-ticket state and current original/compact route coordinates. */
+    struct CanonicalTicketMaterializationScratch
+    {
+        std::uint64_t liveEntries;
+        std::uint32_t ticketValid;
+        std::uint32_t fixedPoint;
+        std::int32_t originalSlot;
+        std::int32_t compactSlot;
+    };
 
     /**
      * @brief Materialize one acquired colocated CPU canonical-route ticket.
@@ -3859,13 +3871,17 @@ namespace llaminar2::moe_activation_packet_device
      * The kernel performs only a route-slot permutation
      * into continuation VRAM; the following canonical reducer remains the sole
      * floating-point fold authority.
+     * @tparam StandaloneGrid Validate the exact submitted CTA count of a separately dispatched payload.
+     * @param launch Immutable original CPU ticket and destination bank.
+     * @param scratch Exclusive CTA scratch, reusable only after the current boundary joins.
      */
-    static __global__ void materializeCanonicalRouteTicketKernel(
-        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    template<bool StandaloneGrid>
+    static __device__ __forceinline__ void materializeCanonicalRouteTicketRows(
+        const MoEOverlayCanonicalRouteTicketConsumeLaunch &launch, CanonicalTicketMaterializationScratch &scratch)
     {
-        __shared__ std::uint64_t block_live_entries;
-        __shared__ std::uint32_t block_ticket_valid;
-        __shared__ std::uint32_t block_fixed_point;
+        auto &block_live_entries = scratch.liveEntries;
+        auto &block_ticket_valid = scratch.ticketValid;
+        auto &block_fixed_point = scratch.fixedPoint;
         const auto control = snapshotPeerPublishedBlock(launch.control);
         if (threadIdx.x == 0u)
         {
@@ -3904,11 +3920,22 @@ namespace llaminar2::moe_activation_packet_device
                     : control.live_entry_count;
         }
         __syncthreads();
+#if defined(__CUDA_ARCH__)
+        if (StandaloneGrid && launch.work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows)
+        {
+            // Every issued block owns at least one entry. Zero and abort
+            // have no payload body; the separate acknowledgement still runs.
+            const auto need = block_live_entries < kCUDACanonicalTicketPayloadTileLimit
+                ? block_live_entries : kCUDACanonicalTicketPayloadTileLimit;
+            if (!block_ticket_valid || !need || gridDim.x != need || gridDim.y != 1u || gridDim.z != 1u)
+                __trap();
+        }
+#endif
         if (block_ticket_valid == 0u)
             return;
 
-        __shared__ std::int32_t original_slot;
-        __shared__ std::int32_t compact_slot;
+        auto &original_slot = scratch.originalSlot;
+        auto &compact_slot = scratch.compactSlot;
         // One block owns a complete route row. The mapped indices are read
         // once per row, rather than twice per output element across PCIe.
         // No arithmetic changes: every payload element still has one writer.
@@ -4027,15 +4054,22 @@ namespace llaminar2::moe_activation_packet_device
         }
     }
 
+    /** @brief Standalone payload adapter; its enclosing graph owns acquire and acknowledgement. */
+    static __global__ void materializeCanonicalRouteTicketKernel(MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        __shared__ CanonicalTicketMaterializationScratch scratch;
+        materializeCanonicalRouteTicketRows<true>(launch, scratch);
+    }
+
     /**
      * @brief Single-block fused materialization and release-acknowledgement for
      *        one-row canonical CPU route tickets (`route_capacity <= 32`).
      *
-     * Snapshots the 64-byte mapped control record once across the block,
-     * coalesces all live slot indices into shared memory, copies every live
-     * route row across all threads, and after a block barrier publishes the
-     * system-release acknowledgement without a second kernel launch or serial
-     * control re-read.
+     * On CUDA this sole transaction CTA acquires the ticket before the
+     * block snapshots its 64-byte mapped control record. Coalesced live slot
+     * indices and immutable payload are read only after acquisition. A block
+     * barrier joins the copies before system-release acknowledgement. HIP
+     * retains the existing separate exact-stream acquire node.
      */
     static __global__ void materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel(
         MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
@@ -4048,6 +4082,14 @@ namespace llaminar2::moe_activation_packet_device
         __shared__ std::int32_t shared_original_slots[32];
         __shared__ std::int32_t shared_compact_slots[32];
 
+#if defined(__CUDA_ARCH__)
+        // No resident payload grid polls on the CPU. The only required
+        // transaction CTA waits, and the other kernel arms retain their own
+        // stream and GPU resource admission, even for an empty publication.
+        if (threadIdx.x == 0u)
+            awaitCanonicalRouteTicket(launch.control);
+        __syncthreads();
+#endif
         const auto control = snapshotPeerPublishedBlock(launch.control);
         if (threadIdx.x == 0u)
         {
@@ -4264,16 +4306,14 @@ namespace llaminar2::moe_activation_packet_device
     /**
      * @brief Release-acknowledge a completely materialized CPU route payload.
      *
-     * Backends enqueue this warp-coalesced node immediately after every
-     * multi-row or metadata-only @ref materializeCanonicalRouteTicketKernel
-     * launch on the same exact stream. Using a block snapshot turns eight
-     * serial uncached PCIe reads into one coalesced cache-line fetch.
+     * Using a block snapshot turns eight serial uncached PCIe reads into one
+     * coalesced cache-line fetch. The enclosing transaction owns one CTA and
+     * must have joined every device payload read before this release.
+     * @param launch Original immutable CPU ticket and exact contribution span.
      */
-    static __global__ void acknowledgeCanonicalRouteTicketKernel(
-        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    static __device__ __forceinline__ void acknowledgeCanonicalRouteTicket(
+        const MoEOverlayCanonicalRouteTicketConsumeLaunch &launch)
     {
-        if (blockIdx.x != 0u)
-            return;
         const auto control = snapshotPeerPublishedBlock(launch.control);
         if (threadIdx.x != 0u)
             return;
@@ -4304,6 +4344,13 @@ namespace llaminar2::moe_activation_packet_device
                 .signal = &launch.control->consumed_sequence,
                 .value = control.published_sequence,
             });
+    }
+
+    /** @brief Exact standalone release after the whole original payload grid, or metadata acquire. */
+    static __global__ void acknowledgeCanonicalRouteTicketKernel(MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        if (blockIdx.x == 0u)
+            acknowledgeCanonicalRouteTicket(launch);
     }
 
     /**

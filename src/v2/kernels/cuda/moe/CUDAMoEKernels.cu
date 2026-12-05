@@ -4,6 +4,11 @@
  */
 #include "CUDAMoEDecodeRouterBody.cuh"
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
+#include "CUDAOriginalFloatingExpertDot.cuh"
+#include "CUDAShardedFFNFold.h"
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
+
+#include <limits>
 
 namespace
 {
@@ -14,7 +19,8 @@ namespace
         int8_t *__restrict__ A_int8,
         float *__restrict__ scales_A_blockwise,
         int num_active,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int slot = blockIdx.x;
         if (slot >= num_active)
@@ -36,7 +42,7 @@ namespace
         {
             const int block_start = block_idx * kBlockSize;
             publish_decode_swiglu_q8(gate[block_start + lane], up[block_start + lane],
-                row_int8 + block_start, row_scales + block_idx, lane);
+                row_int8 + block_start, row_scales + block_idx, lane, swiglu_limit);
         }
     }
 
@@ -226,7 +232,7 @@ namespace
             const int lane = threadIdx.x & 31;
             const auto index = static_cast<size_t>(slot) * N + n - lane;
             publish_decode_swiglu_q8(gate_sum, up_sum,
-                swiglu.codes + index, swiglu.scales + index / 32, lane);
+                swiglu.codes + index, swiglu.scales + index / 32, lane, swiglu.swiglu_limit);
         }
         else
         {
@@ -480,43 +486,9 @@ namespace
                            gate.n == intermediate && gate.k == d_model &&
                            up.n == intermediate && up.k == d_model;
 
-        float gate_sum = 0.0f;
-        float up_sum = 0.0f;
-        if (ready)
-        {
-            const size_t weight_base =
-                static_cast<size_t>(n) * static_cast<size_t>(d_model);
-            for (int k = static_cast<int>(threadIdx.x);
-                 k < d_model;
-                 k += kThreads)
-            {
-                const float activation = hidden[k];
-                gate_sum = fmaf(
-                    activation,
-                    load_floating_moe_weight(
-                        gate.data, weight_base + static_cast<size_t>(k), format),
-                    gate_sum);
-                up_sum = fmaf(
-                    activation,
-                    load_floating_moe_weight(
-                        up.data, weight_base + static_cast<size_t>(k), format),
-                    up_sum);
-            }
-        }
-        gate_sums[threadIdx.x] = gate_sum;
-        up_sums[threadIdx.x] = up_sum;
-        __syncthreads();
-        for (int stride = kThreads / 2; stride > 0; stride >>= 1)
-        {
-            if (static_cast<int>(threadIdx.x) < stride)
-            {
-                gate_sums[threadIdx.x] = moe_accumulate_rn(
-                    gate_sums[threadIdx.x], gate_sums[threadIdx.x + stride]);
-                up_sums[threadIdx.x] = moe_accumulate_rn(
-                    up_sums[threadIdx.x], up_sums[threadIdx.x + stride]);
-            }
-            __syncthreads();
-        }
+        static_assert(kThreads == llaminar2::cuda::moe::original_floating::kThreads);
+        llaminar2::cuda::moe::original_floating::gateUp(
+            hidden, gate, up, n, format, gate_sums, up_sums, ready);
         if (threadIdx.x == 0 && valid)
         {
             gate_outputs[route][n] = ready ? gate_sums[0] : 0.0f;
@@ -545,7 +517,8 @@ namespace
         int d_model,
         int intermediate,
         int num_experts,
-        llaminar2::DeviceMoEWeightFormat format)
+        llaminar2::DeviceMoEWeightFormat format,
+        float swiglu_limit)
     {
         __shared__ float sums[kThreads];
         const int n = static_cast<int>(blockIdx.x);
@@ -567,40 +540,10 @@ namespace
                 down = down_descs[expert];
             const bool ready = valid && down.data &&
                                down.n == d_model && down.k == intermediate;
-            float sum = 0.0f;
-            if (ready)
-            {
-                const size_t weight_base =
-                    static_cast<size_t>(n) * static_cast<size_t>(intermediate);
-                for (int k = static_cast<int>(threadIdx.x);
-                     k < intermediate;
-                     k += kThreads)
-                {
-                    const float gate = gate_rows[route][k];
-                    const float up = up_rows[route][k];
-                    const float swiglu =
-                        llaminar2::device_swiglu_contract::swigluValue(
-                            gate, up);
-                    sum = fmaf(
-                        swiglu,
-                        load_floating_moe_weight(
-                            down.data,
-                            weight_base + static_cast<size_t>(k),
-                            format),
-                        sum);
-                }
-            }
-            sums[threadIdx.x] = sum;
-            __syncthreads();
-            for (int stride = kThreads / 2; stride > 0; stride >>= 1)
-            {
-                if (static_cast<int>(threadIdx.x) < stride)
-                {
-                    sums[threadIdx.x] = moe_accumulate_rn(
-                        sums[threadIdx.x], sums[threadIdx.x + stride]);
-                }
-                __syncthreads();
-            }
+            static_assert(kThreads == llaminar2::cuda::moe::original_floating::kThreads);
+            llaminar2::cuda::moe::original_floating::down(
+                ready ? gate_rows[route] : nullptr, ready ? up_rows[route] : nullptr,
+                down, n, format, swiglu_limit, sums, ready);
             if (threadIdx.x == 0)
             {
                 const float projected = ready ? sums[0] : 0.0f;
@@ -647,7 +590,8 @@ namespace
         int intermediate,
         int d_model,
         int num_experts,
-        llaminar2::DeviceMoEWeightFormat format)
+        llaminar2::DeviceMoEWeightFormat format,
+        float swiglu_limit)
     {
         namespace warp = llaminar2::device_moe_floating_warp;
         const int lane = threadIdx.x % warp::width;
@@ -665,37 +609,14 @@ namespace
         const bool ready = gate.data && up.data &&
                            gate.n == intermediate && gate.k == d_model &&
                            up.n == intermediate && up.k == d_model;
-        float gate_sums[warp::partitions_per_lane]{};
-        float up_sums[warp::partitions_per_lane]{};
-        if (ready)
-        {
-            const float *row = hidden + static_cast<size_t>(original_slot / top_k) * d_model;
-            const size_t weight_base = static_cast<size_t>(n) * d_model;
-            // Register p emulates original thread lane+32*p. Moving between
-            // columns changes scheduling, never that thread's FMA order.
-            for (int base = 0; base < d_model; base += warp::partitions)
-            {
-    #pragma unroll
-                for (int partition = 0; partition < warp::partitions_per_lane; ++partition)
-                {
-                    const int k = base + lane + partition * warp::width;
-                    if (k < d_model)
-                    {
-                        const float activation = row[k];
-                        gate_sums[partition] = fmaf(activation,
-                            load_floating_moe_weight(gate.data, weight_base + k, format), gate_sums[partition]);
-                        up_sums[partition] = fmaf(activation,
-                            load_floating_moe_weight(up.data, weight_base + k, format), up_sums[partition]);
-                    }
-                }
-            }
-        }
-        const float gate_sum = warp::reduce(gate_sums);
-        const float up_sum = warp::reduce(up_sums);
+        namespace original = llaminar2::cuda::moe::original_floating;
+        const float *const row = hidden + static_cast<size_t>(original_slot / top_k) * d_model;
+        const auto [gate_sum, up_sum] = ready ? original::projectWarp<true>(gate, up, n, format, [&](int k) { return row[k]; })
+                                             : original::WarpResult{0.f, 0.f};
         if (lane == 0)
         {
             const size_t index = static_cast<size_t>(grouped_slot) * intermediate + n;
-            grouped_swiglu[index] = ready ? llaminar2::device_swiglu_contract::swigluValue(gate_sum, up_sum) : 0.0f;
+            grouped_swiglu[index] = ready ? llaminar2::device_swiglu_contract::swigluValue(gate_sum, up_sum, swiglu_limit) : 0.0f;
         }
     }
 
@@ -750,21 +671,9 @@ namespace
                     output_sum = moe_accumulate_rn(output_sum, 0.0f);
                 continue;
             }
-            float sums[warp::partitions_per_lane]{};
-            const size_t row_base = static_cast<size_t>(grouped_slot) * intermediate;
-            const size_t weight_base = static_cast<size_t>(n) * intermediate;
-            for (int base = 0; base < intermediate; base += warp::partitions)
-            {
-    #pragma unroll
-                for (int partition = 0; partition < warp::partitions_per_lane; ++partition)
-                {
-                    const int k = base + lane + partition * warp::width;
-                    if (k < intermediate)
-                        sums[partition] = fmaf(grouped_swiglu[row_base + k],
-                            load_floating_moe_weight(down.data, weight_base + k, format), sums[partition]);
-                }
-            }
-            const float sum = warp::reduce(sums);
+            const float *const row = grouped_swiglu + static_cast<size_t>(grouped_slot) * intermediate;
+            const float sum = llaminar2::cuda::moe::original_floating::projectWarp<false>(
+                down, {}, n, format, [&](int k) { return row[k]; }).first;
             if (lane == 0)
                 output_sum = grouped_weights
                     ? moe_accumulate_rn(output_sum, moe_weight_route_rn(grouped_weights[grouped_slot], sum))
@@ -1252,7 +1161,32 @@ namespace
             static_cast<size_t>(n)] = sum;
     }
 
+    /** @brief Fold original route slots in order and add the shared partial in the same pass. */
+    __global__ void ungatedShardFoldKernel(llaminar2::cuda::moe::UngatedShardFold a, unsigned column_tiles)
+    {
+        const auto row = blockIdx.x / column_tiles;
+        const auto column = (blockIdx.x % column_tiles) * blockDim.x + threadIdx.x;
+        if (column >= static_cast<unsigned>(a.hidden)) return;
+        const auto out = std::size_t(row) * a.hidden + column;
+        const auto sum = llaminar2::device_ordered_route_fold::sum(
+            a.routes + std::size_t(row) * a.top_k * a.hidden + column, a.hidden, a.top_k);
+        a.routed[out] = sum;
+        a.combined[out] = __fadd_rn(a.shared[out], sum);
+    }
+
+#if CUDART_VERSION >= 13000
+    /** @brief The original count controls launch extent; zero live rows disable the fold. */
+    __global__ void selectUngatedShardFoldGrid(cudaGraphDeviceNode_t handle, llaminar2::DeviceRowRange rows,
+        unsigned column_tiles)
+    {
+        const auto blocks = static_cast<unsigned>(rows.activeRows()) * column_tiles;
+        if (blocks && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
+        if (cudaGraphKernelNodeSetEnabled(handle, blocks != 0u) != cudaSuccess) __trap();
+    }
+#endif
 } // namespace
+
+#include "CUDAResidentPackedExpertDecode.inc"
 
 extern "C"
 {
@@ -1317,7 +1251,8 @@ extern "C"
         int num_experts,
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
-        void *stream)
+        void *stream,
+        float swiglu_limit)
     {
         if (!d_gate_rows || !d_up_rows || !d_down_descs || !d_expert_ids ||
             (!d_route_weights && (d_output || !d_canonical_routes)) ||
@@ -1348,7 +1283,8 @@ extern "C"
                 d_model,
                 intermediate,
                 num_experts,
-                format);
+                format,
+                swiglu_limit);
         return finishLaunch(
             "cudaMoE_grouped_swiglu_down_floating_decode_table");
     }
@@ -1381,7 +1317,8 @@ extern "C"
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
         void *stream,
-        const llaminar2::MoEPrefillProjectionExecution &execution)
+        const llaminar2::MoEPrefillProjectionExecution &execution,
+        float swiglu_limit)
     {
         const bool raw_cohort =
             execution.routeWeighting() == llaminar2::MoEExpertRouteWeighting::CompletedCohort;
@@ -1423,7 +1360,8 @@ extern "C"
                     intermediate,
                     d_model,
                     num_experts,
-                    format);
+                    format,
+                    swiglu_limit);
             if (!finishLaunch("cudaMoE_grouped_floating_prefill_gate_up"))
                 return false;
         }
@@ -1699,7 +1637,8 @@ extern "C"
         int k_partitions,
         int device_idx,
         void *stream,
-        llaminar2::CUDAMoEDecodeDownInput input)
+        llaminar2::CUDAMoEDecodeDownInput input,
+        float swiglu_limit)
     {
         const bool valid_k_partitions =
             k_partitions ==
@@ -1727,7 +1666,8 @@ extern "C"
         if (input == DownInput::FloatGateUp)
         {
             grouped_swiglu_quantize_blockwise_kernel<<<num_active, kThreads, 0, cuda_stream>>>(
-                d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate);
+                d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate,
+                swiglu_limit);
             if (!finishLaunch("cudaMoE_grouped_swiglu_quantize"))
                 return false;
         }
@@ -1848,7 +1788,8 @@ extern "C"
         uint8_t codebook_id,
         int k_partitions,
         int device_idx,
-        void *stream)
+        void *stream,
+        float swiglu_limit)
     {
         const bool valid_k_partitions =
             k_partitions ==
@@ -1865,7 +1806,8 @@ extern "C"
         cudaSetDevice(device_idx);
         cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
         grouped_swiglu_quantize_blockwise_kernel<<<num_active, kThreads, 0, cuda_stream>>>(
-            d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate);
+            d_gate_ptrs, d_up_ptrs, d_expert_ids, d_swiglu_int8, d_swiglu_scales, num_active, intermediate,
+            swiglu_limit);
         if (!finishLaunch("cudaMoE_grouped_swiglu_runtime_quantize"))
             return false;
 
@@ -2055,6 +1997,39 @@ namespace
 
 namespace llaminar2::cuda::moe
 {
+    bool launchUngatedShardFold(UngatedShardFold args, void *stream)
+    {
+        const auto native = static_cast<cudaStream_t>(stream);
+        if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+            args.hidden <= 0 || args.top_k <= 0 || !args.routes || !args.shared || !args.routed || !args.combined)
+            return false;
+        constexpr unsigned threads = 256;
+        auto tiles = (static_cast<unsigned>(args.hidden) + threads - 1) / threads;
+        const auto rows = static_cast<unsigned>(args.rows.physicalRows());
+        if (rows > static_cast<unsigned>(std::numeric_limits<int>::max()) / tiles) return false;
+        if (!args.rows.countOwner())
+        {
+            ungatedShardFoldKernel<<<rows * tiles, threads, 0, native>>>(args, tiles);
+            return finishLaunch("ungated FFN shard fold");
+        }
+#if CUDART_VERSION >= 13000
+        cudaGraphDeviceNode_t handle{};
+        void *control_args[]{&handle, &args.rows, &tiles};
+        void *work_args[]{&args, &tiles};
+        cudaKernelNodeParams control{}, work{};
+        control.func = reinterpret_cast<void *>(selectUngatedShardFoldGrid);
+        control.gridDim = control.blockDim = dim3(1);
+        control.kernelParams = control_args;
+        work.func = reinterpret_cast<void *>(ungatedShardFoldKernel);
+        work.gridDim = dim3(1); // Must be updated before every native submission.
+        work.blockDim = dim3(threads);
+        work.kernelParams = work_args;
+        return appendCUDADeferredKernelLaunch(native, control, std::size(control_args), work) == cudaSuccess;
+#else
+        return false;
+#endif
+    }
+
     /** @copydoc RetainedGroupedFFNProgram::prepare */
     RetainedGroupedFFNProgram RetainedGroupedFFNProgram::prepare(DeviceId device,
         RetainedGroupedFFNRange range, void* stream, uint64_t generation)

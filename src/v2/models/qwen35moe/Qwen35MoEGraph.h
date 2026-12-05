@@ -17,6 +17,7 @@
 #include "../../execution/moe/MoEOverlayReturnLayout.h"
 #include "../../execution/moe/MoEProjectionArenaGeometry.h"
 #include "../../execution/moe/MoEIntermediateShardArenaGeometry.h"
+#include "../../execution/moe/MoEOverlayHostedDispatchArena.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -253,6 +254,9 @@ namespace llaminar2
             const int32_t *sequence_lengths_device, const int32_t *absolute_position_ids_device,
             const Qwen4ExpPredictorResidualBinding *predictor);
 
+        /** @return Whether this model declares one complete CUDA-local expert body for the current ordinary graph. */
+        virtual bool declaresResidentLocalWholeExperts(DeviceId) const { return false; }
+
         ComputeGraph buildDeviceMoERebalanceMaintenanceGraph(
             DeviceId device) override;
 
@@ -367,6 +371,13 @@ namespace llaminar2
         mirroredLayerCheckpoints() const;
 
     protected:
+        /**
+         * @brief Admit the same ordinary CUDA host-ticket owner for attention and routed publication.
+         * @param device Exact continuation candidate; sibling devices do not borrow its directory.
+         * @return Original topology only for a sealed ordinary DeepSeek-V4 forward.
+         */
+        [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchTopologyForForward(DeviceId device) const;
+
         /**
          * @brief Declare original epoch storage before prepared-weight publication.
          * @param device Exact allocator owned by the admitted model context.
@@ -719,6 +730,19 @@ namespace llaminar2
          */
         std::shared_ptr<MappedHostTransferArena>
         mappedOverlayTicketArenaForDevice(DeviceId device);
+
+        /**
+         * @brief Retain the original serial hosted publication storage, only for the admitted CUDA root.
+         * @param topology Certificate already consumed by forward selection and physical memory planning.
+         * @param owners Original topology/CPU cohort source.
+         * @return Stable original arena, never the storage of a different transport or rank.
+         * @throws std::logic_error When the prepared store has lost the certified physical owner.
+         */
+        std::shared_ptr<const MoEOverlayHostedDispatchArena> hostedDispatchArenaForContinuation(
+            const MoEOverlayHostedDispatchTopology &topology, const MoEExpertOwnerMap &owners);
+
+        /** One serial owner across layers and the ordinary graph family (never shared with MTP). */
+        std::shared_ptr<const MoEOverlayHostedDispatchArena> moe_hosted_dispatch_arena_;
 
         std::unordered_map<std::string, std::unique_ptr<MoERuntimeTable>> moe_runtime_tables_;
         /** One geometrically registered mapped ticket arena per exact GPU. */

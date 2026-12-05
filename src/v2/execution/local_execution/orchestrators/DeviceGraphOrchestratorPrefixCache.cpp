@@ -1,8 +1,9 @@
 /**
  * @file DeviceGraphOrchestratorPrefixCache.cpp
- * @brief DeviceGraphOrchestrator method shard (41846..46667).
+ * @brief Retain original prefix cache identity and runtime/transfer observations.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 
 namespace llaminar2
 {
@@ -4546,6 +4547,33 @@ namespace llaminar2
                                  {"terminal_hidden_bytes", std::to_string(prefix_layout_.terminal_hidden_bytes)},
                              }
                            : std::vector<PrefixFingerprintField>{{"enabled", "false"}};
+        if (const auto &draft = prefix_layout_.dspark_endpoint)
+        {
+            // Pair and packing identity are immutable. Sampling law and RNG
+            // start fresh after restore and are not encoded as prefix state.
+            const auto *model = dynamic_cast<const ModelContext *>(injected_model_ctx_.get());
+            const auto *loader = model ? &model->concreteLoader() : nullptr;
+            const auto *manifest = loader ? loader->dsparkManifest() : nullptr;
+            const auto identity = loader ? loader->dsparkArtifactIdentity() : std::nullopt;
+            if (!manifest || !identity || !dspark_cpu_cold_ ||
+                manifest != &dspark_cpu_cold_->weights().manifest() ||
+                loader->predictorMaterialization() != SharedPredictorMaterialization::Active ||
+                draft->geometry() != manifest->contextLayout())
+                throw std::logic_error("DSpark prefix fingerprint lost the original paired source or layout");
+            const auto format = manifest->kvFormat();
+            const auto &geometry = draft->geometry();
+            material.mtp.push_back({"dspark.pair_revision", std::string(*identity)});
+            material.mtp.push_back({"dspark.endpoint_version", std::to_string(PrefixDSparkEndpointLayout::kWireVersion)});
+            material.mtp.push_back({"dspark.context_capacity", std::to_string(draft->contextCapacity())});
+            material.mtp.push_back({"dspark.window", std::to_string(geometry.window())});
+            material.mtp.push_back({"dspark.stages", std::to_string(geometry.stages())});
+            material.mtp.push_back({"dspark.entry_bytes", std::to_string(geometry.entryBytes())});
+            material.mtp.push_back({"dspark.head_dim", std::to_string(format.headDim)});
+            material.mtp.push_back({"dspark.rotary_dim", std::to_string(format.ropeDim)});
+            const auto layers = manifest->targetLayers();
+            for (std::size_t i = 0; i < layers.size(); ++i)
+                material.mtp.push_back({"dspark.capture." + std::to_string(i), std::to_string(layers[i])});
+        }
 
         const bool model_is_moe = isPrefixCacheMoEModel();
         if (model_is_moe)

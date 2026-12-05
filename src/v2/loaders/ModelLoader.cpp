@@ -24,6 +24,8 @@
 #include "BoundedGPUExpertSource.h"
 #include "WeightIdentity.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
+#include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "utils/Sha256.h"
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
@@ -453,6 +455,8 @@ namespace llaminar2
             return TensorType::MXFP4;
         case GGUFTensorType::Q2_0:
             return TensorType::Q2_0;
+        case GGUFTensorType::I32:
+            return TensorType::INT32;
         default:
             throw std::invalid_argument(
                 "[ModelLoader] Unsupported GGUF tensor type " +
@@ -502,6 +506,8 @@ namespace llaminar2
             return 2;
         case GGUFTensorType::BF16:
             return 2;
+        case GGUFTensorType::I32:
+            return 4;
         case GGUFTensorType::Q4_0:
             return 18;
         case GGUFTensorType::Q4_1:
@@ -648,6 +654,29 @@ namespace llaminar2
     // GGUF LOADER
     // =============================================================================
 
+    /** @brief Keeps duplicate block names in their original draft namespace for its entire lifetime. */
+    struct ModelLoader::DSparkSource
+    {
+        std::unique_ptr<ModelLoader> loader;
+        deepseek4::DeepSeekV4DSparkManifest manifest;
+        std::string artifact_identity;
+
+        /** @brief Authenticate the exact child directory and seal its ordered source revision at setup. */
+        DSparkSource(const ModelLoader &target, std::unique_ptr<ModelLoader> draft)
+            : loader(std::move(draft)), manifest(target.getModel(), loader->getModel())
+        {
+            // Prefix identity uses the same source revision convention as the SSD
+            // archive namespace. Do not query path revisions on later requests.
+            const auto paths = target.artifactPaths();
+            std::vector<std::filesystem::path> pair(paths.begin(), paths.end());
+            for (const auto &path : loader->artifactPaths()) pair.emplace_back(path);
+            std::string error;
+            const auto identity = sha256FileSetIdentityHex(pair, &error);
+            if (!identity) throw std::invalid_argument("DeepSeek-V4 DSpark source revision is unavailable: " + error);
+            artifact_identity = *identity;
+        }
+    };
+
     ModelLoader::ModelLoader(TensorFactory *factory)
         : factory_(factory), loaded_(false)
     {
@@ -684,21 +713,34 @@ namespace llaminar2
     void ModelLoader::bindSharedPredictor(const SharedPredictorGGUFSource &source, SharedPredictorMaterialization materialization)
     {
         std::lock_guard lock(source_mutex_);
-        if (!loaded_ || predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
+        if (!loaded_ || predictor_loader_ || dspark_source_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
+        const bool block_dspark = model_.architecture == "deepseek4";
         auto candidate = std::make_unique<ModelLoader>(factory_);
-        candidate->setUseMmap(use_mmap_);
+        // Disabled DSpark authenticates metadata and keeps the file identity, not a payload mapping.
+        candidate->setUseMmap(use_mmap_ && (!block_dspark || materialization == SharedPredictorMaterialization::Active));
         candidate->setSkipMmapCacheEviction(skip_mmap_cache_eviction_);
-        // Parsing authenticates metadata only; predictor payload is admitted by the existing weight owner.
         candidate->setPayloadAccessPattern(payload_access_pattern_ == ModelPayloadAccessPattern::DenseCpuResident
             ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
         candidate->loadModel(source.path());
-        auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
+        if (block_dspark)
+        {
+            // V4 target and draft both contain blk.* roles. Never install the draft as a main
+            // name-based source: even identical roles must resolve to their own file and context.
+            candidate->sealTensorSources();
+            dspark_source_ = std::make_unique<DSparkSource>(*this, std::move(candidate));
+        }
+        else
+        {
+            auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
+            predictor_manifest_ = std::move(manifest);
+            predictor_loader_ = std::move(candidate);
+        }
         predictor_materialization_ = materialization;
-        predictor_manifest_ = std::move(manifest);
-        predictor_loader_ = std::move(candidate);
+        // Publish the completed pair only after both source ownership and policy are set.
+        if (block_dspark) tensor_sources_sealed_.store(true, std::memory_order_release);
     }
 
     void ModelLoader::sealTensorSources()
@@ -728,10 +770,10 @@ namespace llaminar2
         SharedPredictorMaterialization materialization) const
     {
         std::lock_guard lock(source_mutex_);
-        if(bool(predictor_loader_)!=requested.has_value() ||
-           (predictor_loader_ && predictor_loader_->file_path_!=requested->path()))
+        const auto *retained = dspark_source_ ? dspark_source_->loader.get() : predictor_loader_.get();
+        if (bool(retained) != requested.has_value() || (retained && retained->file_path_ != requested->path()))
             throw std::invalid_argument("Preloaded ModelContext shared predictor source does not match --mtp-model");
-        if(predictor_loader_ && predictor_materialization_!=materialization)
+        if (retained && predictor_materialization_ != materialization)
             throw std::invalid_argument("Preloaded ModelContext shared predictor materialization policy does not match active MTP");
     }
 
@@ -745,13 +787,30 @@ namespace llaminar2
         return predictor_manifest_.get();
     }
 
+    const deepseek4::DeepSeekV4DSparkManifest *ModelLoader::dsparkManifest() const noexcept
+    {
+        return dspark_source_ ? &dspark_source_->manifest : nullptr;
+    }
+
+    std::optional<std::string_view> ModelLoader::dsparkArtifactIdentity() const noexcept
+    {
+        return dspark_source_ ? std::optional<std::string_view>{dspark_source_->artifact_identity} : std::nullopt;
+    }
+
+    ModelLoader &ModelLoader::requireActiveDSparkSource()
+    {
+        if (!dspark_source_ || predictor_materialization_ != SharedPredictorMaterialization::Active)
+            throw std::logic_error("DSpark preparation requires an active authenticated draft source");
+        return *dspark_source_->loader;
+    }
+
     std::vector<std::string> ModelLoader::artifactPaths() const
     {
         auto paths = model_.split_paths;
         if (paths.empty() && !file_path_.empty()) paths.push_back(file_path_);
-        if (predictor_loader_)
+        if (const auto *source = dspark_source_ ? dspark_source_->loader.get() : predictor_loader_.get())
         {
-            const auto predictor_paths = predictor_loader_->artifactPaths();
+            const auto predictor_paths = source->artifactPaths();
             paths.insert(paths.end(), predictor_paths.begin(), predictor_paths.end());
         }
         return paths;
@@ -1241,6 +1300,17 @@ namespace llaminar2
                 : std::make_shared<FP16Tensor>(shape, std::move(fp16_storage));
             break;
 
+        case GGUFTensorType::I32:
+        {
+            // Integer tables (DeepSeek-V4 token-id hash routing) keep exact
+            // native INT32 values; they are never dequantized or packed.
+            AlignedVector<int32_t> values;
+            values.resize_uninitialized(raw.size() / sizeof(int32_t));
+            std::memcpy(values.data(), raw.data(), values.size() * sizeof(int32_t));
+            tensor = std::make_shared<INT32Tensor>(shape, std::move(values));
+            break;
+        }
+
         case GGUFTensorType::BF16:
             tensor = factory_
                 ? std::shared_ptr<TensorBase>(factory_->createBF16Owned(shape, std::move(bf16_storage)))
@@ -1524,16 +1594,20 @@ namespace llaminar2
             return nullptr;
         }
 
-        // Validate tensor is 2D
-        if (info->dimensions.size() != 2)
+        // An original FP32 vector has one scalar per logical output row.
+        // Read exactly the selected elements rather than materializing a full
+        // vector and copying a second owner (e.g. DeepSeek-V4 sinks).
+        const bool scalar_rows = info->dimensions.size() == 1 && info->type == GGUFTensorType::F32 &&
+            weight_precision == WeightPrecision::NATIVE;
+        if (info->dimensions.size() != 2 && !scalar_rows)
         {
-            LOG_ERROR("[ModelLoader] Row slicing requires 2D tensor, got "
+            LOG_ERROR("[ModelLoader] Row slicing requires a 2D tensor or native FP32 vector, got "
                       << info->dimensions.size() << "D for: " << tensor_name);
             return nullptr;
         }
 
         size_t total_rows = info->dimensions[0];
-        size_t cols = info->dimensions[1];
+        size_t cols = scalar_rows ? 1 : info->dimensions[1];
 
         // Validate row range
         if (row_start >= total_rows || row_end > total_rows || row_start >= row_end)
@@ -1571,7 +1645,7 @@ namespace llaminar2
         // Calculate slice byte range
         size_t slice_offset = row_start * bytes_per_row;
         size_t slice_bytes = slice_rows * bytes_per_row;
-        std::vector<size_t> slice_shape = {slice_rows, cols};
+        const auto slice_shape = scalar_rows ? std::vector<size_t>{slice_rows} : std::vector<size_t>{slice_rows, cols};
 
         LOG_TRACE("[ModelLoader] Row slice " << tensor_name << ": rows [" << row_start << ", " << row_end
                                              << "), " << slice_bytes << " bytes (of " << info->size_bytes << " total)");
@@ -3395,6 +3469,10 @@ namespace llaminar2
             else if (tensor.type == GGUFTensorType::BF16)
             {
                 tensor.size_bytes = n_elems * 2;
+            }
+            else if (tensor.type == GGUFTensorType::I32)
+            {
+                tensor.size_bytes = n_elems * 4;
             }
             else if (tensor.isQuantized())
             {

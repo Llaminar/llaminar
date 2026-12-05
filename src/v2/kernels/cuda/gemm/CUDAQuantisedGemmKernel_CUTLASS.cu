@@ -27,6 +27,7 @@
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include <cuda_runtime.h>
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
+#include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
 #include <stdexcept>
 #include <iostream>
 #include <cmath>
@@ -156,29 +157,10 @@ namespace
         {
             const int k_start = b * BLOCKWISE_BLOCK_SIZE;
 
-            // Coalesced load: each lane reads one element
-            float val = row_fp32[k_start + lane];
-
-            // Warp-level max_abs reduction via shuffle
-            float abs_val = fabsf(val);
-#pragma unroll
-            for (int mask = 16; mask > 0; mask >>= 1)
-            {
-                abs_val = fmaxf(abs_val, __shfl_xor_sync(0xFFFFFFFF, abs_val, mask));
-            }
-
-            float scale = (abs_val > 0.0f) ? (abs_val / 127.0f) : 1.0f;
-            float inv_scale = 1.0f / scale;
-
-            if (lane == 0)
-                row_scales[b] = scale;
-
-            // Quantize, coalesced write, and optionally record the quantized
-            // block sum. Asymmetric NativeQuantised prefill uses this sum for the
-            // min correction instead of recomputing it for every output tile.
-            float qval = val * inv_scale;
-            const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, qval))));
-            row_int8[k_start + lane] = static_cast<int8_t>(q);
+            // The producer and resident projections publish the identical
+            // original dense K32 rounding and physical layout.
+            const int32_t q = llaminar2::cuda::retained_projection::quantizeDenseK32Warp(
+                row_fp32[k_start + lane], row_int8 + k_start, row_scales + b, static_cast<unsigned>(lane));
 
             if (sums_A_blockwise)
             {

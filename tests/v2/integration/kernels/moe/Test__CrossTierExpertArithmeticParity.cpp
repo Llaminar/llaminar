@@ -275,6 +275,60 @@ TEST(
         device,
         stream.get());
 }
+
+/** @brief Isolate the native arithmetic contract at the observed Flash expert width. */
+class CUDADeepSeekV4CrossTierArithmetic : public ::testing::TestWithParam<const char *> {};
+
+/**
+ * @test Compare independent CPU and CUDA programs at 4096x2048 with a clamp.
+ *
+ * The observed checkpoint mixes these source formats by projection role.
+ * This fixture isolates each format on identical model-free source bytes;
+ * it does not claim reciprocal migration or resident post integration.
+ */
+TEST_P(CUDADeepSeekV4CrossTierArithmetic, ClampedProjectionBytesMatch)
+{
+    using namespace llaminar2;
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    if (!backend || backend->deviceCount() <= 0)
+        GTEST_SKIP() << "No CUDA device available";
+    ScopedBackendStream stream(device);
+    const auto &formats = test::quantizedMoEVerifierFormats();
+    const auto match = std::find_if(formats.begin(), formats.end(), [&](const auto &format) {
+        return format.label == GetParam();
+    });
+    ASSERT_NE(match, formats.end()) << GetParam();
+    const auto index = static_cast<std::size_t>(match - formats.begin());
+    test::runCPUToGPUAllFormatExpertArithmeticParity(
+        "CUDA", device, stream.get(), formats, 1.0f,
+        test::CrossTierArithmeticFormatRange{.begin = index, .end = index + 1u},
+        ExpertSwiGLUActivationPolicy::fromOperandLimit(7.0f),
+        test::CrossTierArithmeticGeometry{.hidden = 4096, .intermediate = 2048});
+}
+
+INSTANTIATE_TEST_SUITE_P(ObservedSourceFormats, CUDADeepSeekV4CrossTierArithmetic,
+    ::testing::Values("IQ2_S", "IQ3_S", "IQ3_XXS", "MXFP4"),
+    [](const ::testing::TestParamInfo<const char *> &info) { return std::string(info.param); });
+
+class CUDAClampedExpertArithmetic : public ::testing::TestWithParam<int> {};
+
+TEST_P(CUDAClampedExpertArithmetic, AllQuantizedFormatsMatchCPU)
+{
+    using namespace llaminar2;
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    if (!backend || backend->deviceCount() <= 0)
+        GTEST_SKIP() << "No CUDA device available";
+    ScopedBackendStream stream(device);
+    const auto &formats = test::quantizedMoEVerifierFormats();
+    ASSERT_EQ(formats.size(), native_quantised_formats::kAllSourceFormats.size());
+    test::runCPUToGPUAllFormatExpertArithmeticParity(
+        "CUDA", device, stream.get(), formats, 1.0f, std::nullopt,
+        ExpertSwiGLUActivationPolicy::fromOperandLimit(static_cast<float>(GetParam())));
+}
+
+INSTANTIATE_TEST_SUITE_P(OperandLimits, CUDAClampedExpertArithmetic, ::testing::Values(7, 10));
 #endif
 
 #ifdef HAVE_ROCM
@@ -324,4 +378,33 @@ TEST_P(ROCmCrossTierExpertArithmeticParity, QuantizedExpertFormatsAreByteExactAc
 
 INSTANTIATE_TEST_SUITE_P(FormatGroups, ROCmCrossTierExpertArithmeticParity,
     ::testing::Range(std::size_t{0}, kROCmArithmeticFormatGroups));
+
+class ROCmClampedExpertArithmetic : public ::testing::TestWithParam<std::tuple<int, std::size_t>> {};
+
+TEST_P(ROCmClampedExpertArithmetic, QuantizedFormatsMatchCPU)
+{
+    using namespace llaminar2;
+    const auto device = DeviceId::rocm(0);
+    auto *backend = getBackendFor(device);
+    if (!backend || backend->deviceCount() <= 0)
+        GTEST_SKIP() << "No ROCm device available";
+    ScopedBackendStream stream(device);
+    const auto &formats = test::quantizedMoEVerifierFormats();
+    ASSERT_EQ(formats.size(), native_quantised_formats::kAllSourceFormats.size());
+    const auto [limit, group] = GetParam();
+    test::runCPUToGPUAllFormatExpertArithmeticParity(
+        "ROCm", device, stream.get(), formats, 1.0f,
+        test::CrossTierArithmeticFormatRange{
+            .begin = formats.size() * group / kROCmArithmeticFormatGroups,
+            .end = formats.size() * (group + 1) / kROCmArithmeticFormatGroups},
+        ExpertSwiGLUActivationPolicy::fromOperandLimit(static_cast<float>(limit)));
+}
+
+INSTANTIATE_TEST_SUITE_P(OperandLimits, ROCmClampedExpertArithmetic,
+    ::testing::Combine(::testing::Values(7, 10),
+        ::testing::Range(std::size_t{0}, kROCmArithmeticFormatGroups)),
+    [](const auto &info) {
+        return "Limit" + std::to_string(std::get<0>(info.param)) +
+               "Group" + std::to_string(std::get<1>(info.param));
+    });
 #endif

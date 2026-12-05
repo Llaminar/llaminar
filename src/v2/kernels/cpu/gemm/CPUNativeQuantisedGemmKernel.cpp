@@ -1305,7 +1305,8 @@ namespace llaminar2::cpu::native_quantised
         std::span<float> partial_storage,
         FusedOutputJobOwnership gate_up_ownership,
         FusedOutputJobOwnership down_ownership,
-        std::optional<GroupedDownRouteOrder> down_route_order)
+        std::optional<GroupedDownRouteOrder> down_route_order,
+        float swiglu_limit)
 {
         if (!gate_up_descriptors || gate_up_count <= 0 ||
             !down_descriptors || down_count <= 0 ||
@@ -1389,7 +1390,8 @@ namespace llaminar2::cpu::native_quantised
                 route_rows,
                 intermediate,
                 activation_blocks_per_row,
-                gate_up_descriptors[0].kernel->numerical_policy_);
+                gate_up_descriptors[0].kernel->numerical_policy_,
+                swiglu_limit);
 
             if (!multiply_batched_preq_decode_equivalent(
                     down_descriptors,

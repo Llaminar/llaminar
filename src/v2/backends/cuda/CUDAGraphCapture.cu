@@ -2330,17 +2330,50 @@ namespace llaminar2
         *found = this;
     }
 
+    /** @copydoc llaminar2::appendCUDADeferredKernelLaunch */
     cudaError_t appendCUDADeferredKernelLaunch(cudaStream_t stream, const cudaKernelNodeParams &control,
-        std::size_t control_argument_count, const cudaKernelNodeParams &work)
+        std::size_t control_argument_count, const cudaKernelNodeParams &work, CUDACapturedKernelGrid grid)
+    {
+        const CUDACapturedKernelWork one{work, grid};
+        return appendCUDADeferredKernelChain(stream, control, control_argument_count, {&one, 1u});
+    }
+
+    /** @copydoc llaminar2::appendCUDADeferredKernelChain */
+    cudaError_t appendCUDADeferredKernelChain(cudaStream_t stream, const cudaKernelNodeParams &control,
+        std::size_t control_argument_count, std::span<const CUDACapturedKernelWork> work)
+    {
+        return appendCUDASharedDeferredKernelChain(stream, {}, 0, &control, control_argument_count, work);
+    }
+
+    /** @copydoc llaminar2::appendCUDASharedDeferredKernelChain */
+    cudaError_t appendCUDASharedDeferredKernelChain(cudaStream_t stream,
+        const std::shared_ptr<const CUDASharedDeferredKernelGroup> &group, std::size_t first_role,
+        const cudaKernelNodeParams *control, std::size_t control_argument_count,
+        std::span<const CUDACapturedKernelWork> work)
     {
 #if CUDART_VERSION < 13000
-        (void)stream; (void)control; (void)control_argument_count; (void)work;
+        (void)stream; (void)group; (void)first_role; (void)control; (void)control_argument_count; (void)work;
         return cudaErrorNotSupported;
 #else
-        if (!stream || !control.func || !work.func || control.extra || !control.kernelParams ||
-            !control_argument_count || !control.kernelParams[0] ||
-            *static_cast<const cudaGraphDeviceNode_t *>(control.kernelParams[0]) != 0)
+        const auto roles = group ? group->roles : work.size();
+        if (!stream || work.empty() || first_role >= roles || work.size() > roles - first_role ||
+            (!group && first_role) || ((first_role == 0) != (control != nullptr)))
             return cudaErrorInvalidValue;
+        if (control)
+        {
+            if (!control->func || control->extra || !control->kernelParams || control_argument_count < roles)
+                return cudaErrorInvalidValue;
+            for (std::size_t i = 0; i < roles; ++i)
+                if (!control->kernelParams[i] ||
+                    *static_cast<const cudaGraphDeviceNode_t *>(control->kernelParams[i]) != 0)
+                    return cudaErrorInvalidValue;
+        }
+        else if (control_argument_count)
+            return cudaErrorInvalidValue;
+        for (const auto &kernel : work)
+            if (!kernel.params.func || (kernel.grid != CUDACapturedKernelGrid::Ordinary &&
+                kernel.grid != CUDACapturedKernelGrid::Cooperative))
+                return cudaErrorInvalidValue;
         int driver = 0;
         auto err = cudaDriverGetVersion(&driver);
         if (err != cudaSuccess || driver < 13000)
@@ -2376,21 +2409,49 @@ namespace llaminar2
         }
         if (!owner)
             return cudaErrorStreamCaptureUnsupported;
+        auto &sites = owner->deferredLaunchSites();
+        auto existing = sites.end();
+        if (group)
+            existing = std::find_if(sites.begin(), sites.end(), [&](const auto &site) {
+                return site.scope == destination && site.group == group;
+            });
+        if ((!first_role && existing != sites.end()) ||
+            (first_role && (existing == sites.end() || existing->path.size() != 1u ||
+                            existing->definitions() != first_role || existing->group_stream != stream)))
+            return cudaErrorInvalidValue;
 
-        // Keep the pair in one child: the surrounding event and collective DAG
-        // remains untouched and native clone lookups never infer a node by order.
-        cudaGraph_t pair{};
-        cudaGraphNode_t gate{}, kernel{}, anchor{};
-        err = cudaGraphCreate(&pair, 0);
-        if (err == cudaSuccess) err = cudaGraphAddKernelNode(&gate, pair, nullptr, 0, &control);
-        if (err == cudaSuccess) err = cudaGraphAddKernelNode(&kernel, pair, &gate, 1, &work);
-        if (err == cudaSuccess) err = cudaGraphAddChildGraphNode(&anchor, destination, incoming, count, pair);
-        if (pair && cudaGraphDestroy(pair) != cudaSuccess)
+        // Keep each contribution on its original edges. Later children contain
+        // work only; fresh handles are not attached until the complete DAG is known.
+        cudaGraph_t chain{};
+        cudaGraphNode_t producer{}, anchor{};
+        err = cudaGraphCreate(&chain, 0);
+        if (err == cudaSuccess && control) err = cudaGraphAddKernelNode(&producer, chain, nullptr, 0, control);
+        for (const auto &role : work)
+        {
+            if (err != cudaSuccess) break;
+            cudaGraphNode_t kernel{};
+            err = cudaGraphAddKernelNode(&kernel, chain, producer ? &producer : nullptr, producer ? 1u : 0u, &role.params);
+            if (err == cudaSuccess && role.grid == CUDACapturedKernelGrid::Cooperative)
+            {
+                // Every clone inherits this site's original cooperation.
+                cudaKernelNodeAttrValue cooperative{};
+                cooperative.cooperative = 1;
+                err = cudaGraphKernelNodeSetAttribute(kernel, cudaKernelNodeAttributeCooperative, &cooperative);
+            }
+            producer = kernel;
+        }
+        if (err == cudaSuccess) err = cudaGraphAddChildGraphNode(&anchor, destination, incoming, count, chain);
+        if (chain && cudaGraphDestroy(chain) != cudaSuccess)
             std::terminate();
         if (err == cudaSuccess)
             err = cudaStreamUpdateCaptureDependencies(stream, &anchor, nullptr, 1, cudaStreamSetCaptureDependencies);
         if (err == cudaSuccess)
-            owner->deferredLaunchSites().push_back({destination, {anchor}, control_argument_count});
+        {
+            if (existing == sites.end())
+                sites.push_back({destination, {anchor}, control_argument_count, work.size(), group, group ? stream : nullptr, {}});
+            else
+                existing->continuations.push_back({{anchor}, work.size()});
+        }
         return err;
 #endif
     }
@@ -2398,16 +2459,29 @@ namespace llaminar2
     cudaError_t CUDAGraphCapture::mapDeferredLaunchSite(const DeferredLaunchSite &site,
         cudaGraph_t destination, DeferredLaunchSite &mapped)
     {
-        mapped = {destination, {}, site.control_argument_count};
-        mapped.path.reserve(site.path.size());
-        for (auto original : site.path)
+        mapped = {destination, {}, site.control_argument_count, site.work_kernel_count,
+                  site.group, site.group_stream, {}};
+        const auto map_path = [destination](const auto &originals, auto &clones) -> cudaError_t {
+            cudaGraph_t scope = destination;
+            clones.reserve(originals.size());
+            for (auto original : originals)
+            {
+                cudaGraphNode_t clone{};
+                const auto find = cudaGraphNodeFindInClone(&clone, original, scope);
+                if (find != cudaSuccess) return find;
+                clones.push_back(clone);
+                const auto child = cudaGraphChildGraphNodeGetGraph(clone, &scope);
+                if (child != cudaSuccess) return child;
+            }
+            return cudaSuccess;
+        };
+        auto status = map_path(site.path, mapped.path);
+        if (status != cudaSuccess) return status;
+        for (const auto &part : site.continuations)
         {
-            cudaGraphNode_t clone{};
-            const auto find = cudaGraphNodeFindInClone(&clone, original, destination);
-            if (find != cudaSuccess) return find;
-            mapped.path.push_back(clone);
-            const auto child = cudaGraphChildGraphNodeGetGraph(clone, &destination);
-            if (child != cudaSuccess) return child;
+            mapped.continuations.push_back({{}, part.work_kernel_count});
+            status = map_path(part.path, mapped.continuations.back().path);
+            if (status != cudaSuccess) return status;
         }
         return cudaSuccess;
     }
@@ -2417,7 +2491,9 @@ namespace llaminar2
     {
         if (source.definition_consumed_ || &source == this ||
             std::any_of(source.deferredLaunchSites().begin(), source.deferredLaunchSites().end(),
-                [&](const auto &site) { return site.scope != source.graph(); }))
+                [&](const auto &site) {
+                    return site.scope != source.graph() || (site.group && site.definitions() != site.group->roles);
+                }))
             return cudaErrorNotSupported;
         const auto status = cudaGraphAddChildGraphNode(node, destination, dependencies, count, source.graph());
         if (status != cudaSuccess || source.deferredLaunchSites().empty())
@@ -2432,46 +2508,20 @@ namespace llaminar2
             if (result != cudaSuccess) return result;
             mapped.scope = destination;
             mapped.path.insert(mapped.path.begin(), *node);
+            for (auto &part : mapped.continuations)
+                part.path.insert(part.path.begin(), *node);
             deferredLaunchSites().push_back(std::move(mapped));
         }
         return cudaSuccess;
     }
 
-#if CUDART_VERSION >= 13000
-    namespace
-    {
-        /** @brief A fresh native node identity may bind one control producer, once. */
-        class CUDASingleImportUpdateBinding final
-        {
-        public:
-            explicit CUDASingleImportUpdateBinding(cudaGraphDeviceNode_t handle) : handle_(handle) {}
-            CUDASingleImportUpdateBinding(const CUDASingleImportUpdateBinding &) = delete;
-            CUDASingleImportUpdateBinding &operator=(const CUDASingleImportUpdateBinding &) = delete;
-            CUDASingleImportUpdateBinding(CUDASingleImportUpdateBinding &&other) noexcept
-                : handle_(std::exchange(other.handle_, nullptr)) {}
-            CUDASingleImportUpdateBinding &operator=(CUDASingleImportUpdateBinding &&) = delete;
-
-            /** @brief Seal this exact handle into the owner-local control node. */
-            [[nodiscard]] cudaError_t bind(cudaGraphNode_t control_node, cudaKernelNodeParams params,
-                std::size_t argument_count) &&
-            {
-                auto handle = std::exchange(handle_, nullptr);
-                if (!handle) return cudaErrorNotSupported;
-                std::vector<void *> arguments(params.kernelParams, params.kernelParams + argument_count);
-                arguments[0] = &handle;
-                params.kernelParams = arguments.data();
-                return cudaGraphKernelNodeSetParams(control_node, &params);
-            }
-
-        private:
-            cudaGraphDeviceNode_t handle_;
-        };
-    }
-#endif
-
     std::size_t CUDAGraphCapture::liveLaunchReservationBytes() const
     {
-        return quoteCUDALiveLaunchReservationBytes(deferredLaunchSites().size());
+        // Quote real mutable native bindings, not the number of selectors
+        // or the number of importable children that own those bindings.
+        std::size_t bindings = 0u;
+        for (const auto &site : deferredLaunchSites()) bindings += site.definitions();
+        return quoteCUDALiveLaunchReservationBytes(bindings);
     }
 
     cudaError_t CUDAGraphCapture::instantiateDeferredLaunches()
@@ -2508,6 +2558,34 @@ namespace llaminar2
         // checks, which do not reject a raw clone of every enclosing graph.
         definition_consumed_ = consumes_definition;
         std::unordered_set<cudaGraphDeviceNode_t> handles;
+        const auto is_completion = [](const cudaGraphEdgeData &edge) {
+            return !edge.from_port && !edge.to_port && !edge.type &&
+                std::all_of(std::begin(edge.reserved), std::end(edge.reserved), [](auto byte) { return byte == 0; });
+        };
+        // A common stream/order in the source is not proof after CUDA DAG
+        // composition. Require a full-completion path between sibling anchors.
+        const auto require_completion = [&](cudaGraphNode_t producer, cudaGraphNode_t consumer) -> cudaError_t {
+            std::vector<cudaGraphNode_t> pending{consumer};
+            std::unordered_set<cudaGraphNode_t> visited;
+            while (!pending.empty())
+            {
+                const auto current = pending.back();
+                pending.pop_back();
+                if (current == producer) return cudaSuccess;
+                if (!visited.insert(current).second) continue;
+                std::size_t n = 0;
+                auto err = cudaGraphNodeGetDependencies(current, nullptr, nullptr, &n);
+                if (err != cudaSuccess) return err;
+                if (!n) continue;
+                std::vector<cudaGraphNode_t> parents(n);
+                std::vector<cudaGraphEdgeData> edges(n);
+                err = cudaGraphNodeGetDependencies(current, parents.data(), edges.data(), &n);
+                if (err != cudaSuccess) return err;
+                for (std::size_t i = 0; i < n; ++i)
+                    if (is_completion(edges[i])) pending.push_back(parents[i]);
+            }
+            return cudaErrorInvalidValue;
+        };
         const auto lower = [&]() -> cudaError_t
         {
             for (const auto &site : deferredLaunchSites())
@@ -2521,35 +2599,90 @@ namespace llaminar2
                     const auto find = mapDeferredLaunchSite(site, definition, mapped);
                     if (find != cudaSuccess) return find;
                 }
-                if (mapped.path.empty()) return cudaErrorInvalidValue;
-                cudaGraph_t pair{};
-                auto err = cudaGraphChildGraphNodeGetGraph(mapped.path.back(), &pair);
+                const auto definitions = mapped.definitions();
+                if (mapped.path.empty() || !mapped.work_kernel_count ||
+                    (mapped.group && mapped.group->roles != definitions) ||
+                    mapped.control_argument_count < definitions) return cudaErrorInvalidValue;
+                // Validate the captured control frontier before mutating any
+                // work definition. Each continuation is in the same scope as
+                // the preceding child and cannot execute before it completes.
+                auto prior_anchor = mapped.path.back();
+                for (const auto &part : mapped.continuations)
+                {
+                    if (!part.work_kernel_count || part.path.size() != mapped.path.size() ||
+                        !std::equal(mapped.path.begin(), std::prev(mapped.path.end()), part.path.begin()))
+                        return cudaErrorInvalidValue;
+                    const auto status = require_completion(prior_anchor, part.path.back());
+                    if (status != cudaSuccess) return status;
+                    prior_anchor = part.path.back();
+                }
+                cudaGraph_t chain{};
+                auto err = cudaGraphChildGraphNodeGetGraph(mapped.path.back(), &chain);
                 if (err != cudaSuccess) return err;
                 std::size_t nodes = 0;
-                err = cudaGraphGetNodes(pair, nullptr, &nodes);
-                if (err != cudaSuccess || nodes != 2u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
-                cudaGraphNode_t gate{}, work{};
+                err = cudaGraphGetNodes(chain, nullptr, &nodes);
+                if (err != cudaSuccess) return err;
+                if (nodes != mapped.work_kernel_count + 1u) return cudaErrorInvalidValue;
+                cudaGraphNode_t gate{};
                 std::size_t one = 1u;
-                err = cudaGraphGetRootNodes(pair, &gate, &one);
-                if (err != cudaSuccess || one != 1u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
-                err = cudaGraphNodeGetDependentNodes(gate, &work, nullptr, &one);
+                err = cudaGraphGetRootNodes(chain, &gate, &one);
                 if (err != cudaSuccess || one != 1u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
                 cudaKernelNodeParams control{};
                 err = cudaGraphKernelNodeGetParams(gate, &control);
+                if (err != cudaSuccess || !control.kernelParams) return err == cudaSuccess ? cudaErrorInvalidValue : err;
+                std::vector<void *> arguments(control.kernelParams, control.kernelParams + mapped.control_argument_count);
+                std::vector<cudaGraphDeviceNode_t> ordered(definitions);
+                std::size_t i = 0;
+                const auto bind_chain = [&](cudaGraphNode_t previous, cudaGraphNode_t first,
+                                            std::size_t count) -> cudaError_t {
+                    for (std::size_t n = 0; n < count; ++n, ++i)
+                    {
+                        if (!arguments[i] || *static_cast<const cudaGraphDeviceNode_t *>(arguments[i]) != 0)
+                            return cudaErrorNotSupported;
+                        cudaGraphNode_t work = first;
+                        if (previous)
+                        {
+                            std::size_t one = 1;
+                            cudaGraphEdgeData edge{};
+                            const auto next = cudaGraphNodeGetDependentNodes(previous, &work, &edge, &one);
+                            if (next != cudaSuccess) return next;
+                            if (one != 1 || !is_completion(edge)) return cudaErrorInvalidValue;
+                        }
+                        cudaKernelNodeAttrValue attr{};
+                        attr.deviceUpdatableKernelNode.deviceUpdatable = 1;
+                        auto status = cudaGraphKernelNodeSetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attr);
+                        if (status == cudaSuccess)
+                            status = cudaGraphKernelNodeGetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attr);
+                        if (status != cudaSuccess) return status;
+                        ordered[i] = attr.deviceUpdatableKernelNode.devNode;
+                        if (!attr.deviceUpdatableKernelNode.deviceUpdatable ||
+                            !ordered[i] || !handles.insert(ordered[i]).second) return cudaErrorNotSupported;
+                        arguments[i] = &ordered[i];
+                        previous = work;
+                    }
+                    std::size_t exits = 0;
+                    const auto status = cudaGraphNodeGetDependentNodes(previous, nullptr, nullptr, &exits);
+                    return status == cudaSuccess && exits ? cudaErrorInvalidValue : status;
+                };
+                err = bind_chain(gate, nullptr, mapped.work_kernel_count);
                 if (err != cudaSuccess) return err;
-                if (!control.kernelParams || !control.kernelParams[0] ||
-                    *static_cast<const cudaGraphDeviceNode_t *>(control.kernelParams[0]) != 0)
-                    return cudaErrorNotSupported;
-                cudaKernelNodeAttrValue attribute{};
-                attribute.deviceUpdatableKernelNode.deviceUpdatable = 1;
-                err = cudaGraphKernelNodeSetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute);
-                if (err == cudaSuccess)
-                    err = cudaGraphKernelNodeGetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute);
-                if (err != cudaSuccess) return err;
-                auto handle = attribute.deviceUpdatableKernelNode.devNode;
-                if (!attribute.deviceUpdatableKernelNode.deviceUpdatable ||
-                    !handle || !handles.insert(handle).second) return cudaErrorNotSupported;
-                err = CUDASingleImportUpdateBinding(handle).bind(gate, control, mapped.control_argument_count);
+                for (const auto &part : mapped.continuations)
+                {
+                    err = cudaGraphChildGraphNodeGetGraph(part.path.back(), &chain);
+                    if (err != cudaSuccess) return err;
+                    err = cudaGraphGetNodes(chain, nullptr, &nodes);
+                    if (err != cudaSuccess) return err;
+                    if (nodes != part.work_kernel_count) return cudaErrorInvalidValue;
+                    cudaGraphNode_t root{};
+                    one = 1;
+                    err = cudaGraphGetRootNodes(chain, &root, &one);
+                    if (err != cudaSuccess) return err;
+                    if (one != 1) return cudaErrorInvalidValue;
+                    err = bind_chain(nullptr, root, part.work_kernel_count);
+                    if (err != cudaSuccess) return err;
+                }
+                control.kernelParams = arguments.data();
+                err = cudaGraphKernelNodeSetParams(gate, &control);
                 if (err != cudaSuccess) return err;
             }
             auto err = cudaGraphInstantiateWithFlags(&exec_, definition, cudaGraphInstantiateFlagUseNodePriority);

@@ -20,11 +20,13 @@
 #include "execution/mtp/MTPWeightManifest.h"
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "loaders/ModelLoader.h"
+#include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "loaders/WeightIdentity.h"
 #include "loaders/NativeWeightLoadStaging.h"
 #include "tensors/NativeWeightSourceRange.h"
 #include "tensors/TensorFactory.h"
 #include "utils/MPIContext.h"
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -34,8 +36,44 @@ namespace llaminar2
     namespace
     {
         constexpr std::array<uint8_t, 4> kDescriptorMagic{'L', 'P', 'M', 1};
+        constexpr std::array<uint8_t, 4> kPairedDescriptorMagic{'L', 'P', 'M', 2};
         constexpr size_t kDescriptorHeaderBytes = 8;
+        constexpr size_t kPairDigestBytes = 64;
+        constexpr size_t kPairHeaderBytes = 16 + kPairDigestBytes;
 
+        /** @brief Project capabilities from the original authenticated source, never guessed from weight names. */
+        DSparkPlanningPair describeDSparkPair(const ModelLoader &loader)
+        {
+            const auto *manifest = loader.dsparkManifest();
+            const auto artifact = loader.dsparkArtifactIdentity();
+            if (!manifest || !artifact || loader.predictorManifest() || loader.ggufPredictorDirectory())
+                throw std::invalid_argument("Planning metadata requires the original DSpark target and separate draft pair");
+            return {static_cast<std::uint32_t>(manifest->stages()), static_cast<std::uint32_t>(manifest->blockSize()),
+                static_cast<std::uint32_t>(manifest->window()), static_cast<std::uint32_t>(manifest->contextLimit()), std::string(*artifact)};
+        }
+
+        /** @brief Pair fields use the same explicit little-endian integer wire as the main layer count. */
+        void writeU32(std::vector<uint8_t> &bytes, size_t offset, std::uint32_t value)
+        {
+            for (unsigned byte = 0; byte < 4; ++byte) bytes[offset + byte] = static_cast<uint8_t>(value >> (8 * byte));
+        }
+
+        /** @brief Decode one integer only after verifying the complete fixed-size header. */
+        std::uint32_t readU32(std::span<const uint8_t> bytes, size_t offset)
+        {
+            std::uint32_t result = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) result |= static_cast<std::uint32_t>(bytes[offset + byte]) << (8 * byte);
+            return result;
+        }
+    }
+
+    bool DSparkPlanningPair::validForTarget(int targetContext) const noexcept
+    {
+        constexpr auto ceiling = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+        return targetContext > 0 && stages > 0 && stages <= ceiling && blockRows > 0 && window > 0 &&
+            contextLimit <= static_cast<std::uint32_t>(targetContext) && blockRows <= contextLimit && window <= contextLimit &&
+            window <= ceiling - blockRows && artifactIdentity.size() == kPairDigestBytes &&
+            std::ranges::all_of(artifactIdentity, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     }
 
     PlanningTensorIndex::PlanningTensorIndex(ModelMemoryProfile profile):profile_(std::move(profile))
@@ -173,34 +211,68 @@ namespace llaminar2
         return PlanningModelMetadata(ModelMemoryProfile::fromLoader(loader), layers);
     }
 
+    PlanningModelMetadata PlanningModelMetadata::fromDSparkTarget(const ModelLoader &loader)
+    {
+        auto pair = describeDSparkPair(loader);
+        auto profile = ModelMemoryProfile::fromGGUF(loader.getModel());
+        if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || !pair.validForTarget(profile.max_seq_len))
+            throw std::invalid_argument("DSpark planning source is not an unchanged DeepSeek-V4 target and bounded draft");
+        const int layers = profile.mainLayerCount();
+        PlanningModelMetadata metadata(std::move(profile), layers);
+        metadata.dspark_pair_.emplace(std::move(pair));
+        return metadata;
+    }
+
+    void PlanningModelMetadata::requireOriginalDSparkPair(const ModelLoader &loader) const
+    {
+        if (!dspark_pair_ || *dspark_pair_ != describeDSparkPair(loader))
+            throw std::invalid_argument("Planning DSpark source revision or draft geometry changed before paired admission");
+    }
+
     std::vector<uint8_t> PlanningModelMetadata::serialize() const
     {
         auto payload = memoryProfile().serialize();
-        std::vector<uint8_t> bytes(kDescriptorHeaderBytes);
-        std::copy(kDescriptorMagic.begin(), kDescriptorMagic.end(), bytes.begin());
-        const auto layers = static_cast<uint32_t>(main_layer_count_);
-        // Explicit byte order keeps descriptor identity independent of the
-        // initiating host's integer layout. The profile owns its own version.
-        for (unsigned byte = 0; byte < 4; ++byte)
-            bytes[4 + byte] = static_cast<uint8_t>(layers >> (8 * byte));
+        const auto &magic = dspark_pair_ ? kPairedDescriptorMagic : kDescriptorMagic;
+        std::vector<uint8_t> bytes(kDescriptorHeaderBytes + (dspark_pair_ ? kPairHeaderBytes : 0));
+        std::copy(magic.begin(), magic.end(), bytes.begin());
+        writeU32(bytes, 4, static_cast<std::uint32_t>(main_layer_count_));
+        if (const auto &pair = dspark_pair_)
+        {
+            const auto start = kDescriptorHeaderBytes;
+            writeU32(bytes, start, pair->stages);
+            writeU32(bytes, start + 4, pair->blockRows);
+            writeU32(bytes, start + 8, pair->window);
+            writeU32(bytes, start + 12, pair->contextLimit);
+            std::copy(pair->artifactIdentity.begin(), pair->artifactIdentity.end(), bytes.begin() + start + 16);
+        }
         bytes.insert(bytes.end(), payload.begin(), payload.end());
         return bytes;
     }
 
     PlanningModelMetadata PlanningModelMetadata::deserialize(std::span<const uint8_t> bytes)
     {
-        if (bytes.size() <= kDescriptorHeaderBytes ||
-            !std::equal(kDescriptorMagic.begin(), kDescriptorMagic.end(), bytes.begin()))
+        if (bytes.size() <= kDescriptorHeaderBytes)
+            throw std::runtime_error("Truncated planning model descriptor header");
+        const bool paired = std::equal(kPairedDescriptorMagic.begin(), kPairedDescriptorMagic.end(), bytes.begin());
+        const auto header = kDescriptorHeaderBytes + (paired ? kPairHeaderBytes : 0);
+        if (bytes.size() <= header || (!paired && !std::equal(kDescriptorMagic.begin(), kDescriptorMagic.end(), bytes.begin())))
             throw std::runtime_error("Invalid or stale planning model descriptor header");
-        uint32_t layers = 0;
-        for (unsigned byte = 0; byte < 4; ++byte)
-            layers |= static_cast<uint32_t>(bytes[4 + byte]) << (8 * byte);
+        const auto layers = readU32(bytes, 4);
         if (layers > static_cast<uint32_t>(std::numeric_limits<int>::max()))
             throw std::runtime_error("Planning main-layer count exceeds supported geometry");
-        return PlanningModelMetadata(
-            ModelMemoryProfile::deserialize(bytes.data() + kDescriptorHeaderBytes,
-                                            bytes.size() - kDescriptorHeaderBytes),
-            static_cast<int>(layers));
+        PlanningModelMetadata metadata(ModelMemoryProfile::deserialize(bytes.data() + header, bytes.size() - header), static_cast<int>(layers));
+        if (paired)
+        {
+            const auto start = kDescriptorHeaderBytes;
+            DSparkPlanningPair pair{readU32(bytes, start), readU32(bytes, start + 4), readU32(bytes, start + 8),
+                readU32(bytes, start + 12), std::string(bytes.begin() + start + 16, bytes.begin() + header)};
+            const auto &profile = metadata.memoryProfile();
+            if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || metadata.mainLayerCount() != profile.mainLayerCount() ||
+                !pair.validForTarget(profile.max_seq_len))
+                throw std::runtime_error("Planning DSpark descriptor has invalid source geometry or identity");
+            metadata.dspark_pair_.emplace(std::move(pair));
+        }
+        return metadata;
     }
 
     /** @brief One destruction-ordered metadata transaction with stable borrowed addresses. */
@@ -214,28 +286,31 @@ namespace llaminar2
         PlanningModelMetadata metadata;
 
         /** @brief Bind process-local metadata infrastructure before reading once. */
-        Storage(const std::string &model_path, const std::optional<SharedPredictorGGUFSource> &predictor_source)
+        Storage(const std::string &model_path, const std::optional<SharedPredictorGGUFSource> &predictor_source,
+            PlanningPairPublication publication)
             : path(model_path), predictor(predictor_source), local_context(MPIContextFactory::self()), factory(*local_context),
-              loader(&factory), metadata(read(loader, model_path, predictor)) {}
+              loader(&factory), metadata(read(loader, model_path, predictor, publication)) {}
 
         /** @return Metadata from this exact loader, without touching weight payloads. */
         static PlanningModelMetadata read(ModelLoader &loader, const std::string &path,
-            const std::optional<SharedPredictorGGUFSource> &predictor)
+            const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
         {
             loader.setUseMmap(false);
             if (!loader.loadModel(path))
                 throw std::runtime_error("Cannot read planning metadata from " + path);
             if (predictor) loader.bindSharedPredictor(*predictor, SharedPredictorMaterialization::Active);
             loader.sealTensorSources();
+            if (publication == PlanningPairPublication::IncludeDSparkCapability && loader.dsparkManifest())
+                return PlanningModelMetadata::fromDSparkTarget(loader);
             return PlanningModelMetadata::fromLoader(loader);
         }
     };
 
     PlanningModelSource::PlanningModelSource(const std::string &model_path,
-        const std::optional<SharedPredictorGGUFSource> &predictor)
+        const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
     {
         if (model_path.empty()) throw std::invalid_argument("Planning requires a GGUF model path");
-        storage_ = std::make_unique<Storage>(model_path, predictor);
+        storage_ = std::make_unique<Storage>(model_path, predictor, publication);
     }
     PlanningModelSource::~PlanningModelSource() = default;
     PlanningModelSource::PlanningModelSource(PlanningModelSource &&) noexcept = default;
@@ -425,9 +500,9 @@ namespace llaminar2
     }
 
     PlanningModelMetadata readPlanningModelMetadata(const std::string &model_path,
-        const std::optional<SharedPredictorGGUFSource> &predictor)
+        const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
     {
-        return PlanningModelSource(model_path, predictor).metadata();
+        return PlanningModelSource(model_path, predictor, publication).metadata();
     }
 
     PlanningModelMetadata exchangePlanningModelMetadata(

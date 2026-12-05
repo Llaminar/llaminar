@@ -3,6 +3,7 @@
  * @brief CUDA MoE grouped NativeQuantised prefill kernels, resource inspection, and prefill pipeline launcher.
  */
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
+#include "CUDAExpertQ8Activation.cuh"
 
 namespace
 {
@@ -40,27 +41,10 @@ namespace
         if (block_idx >= blocks_per_row || col >= K)
             return;
 
-        const float value = hidden[static_cast<size_t>(slot) * K + col];
-
-        // Warp-local absmax reduction (each warp owns its own 32-element block).
-        float abs_value =
-            llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                value, 0.0f);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1)
-            abs_value =
-                llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                    abs_value, __shfl_xor_sync(0xffffffffu, abs_value, mask));
-
-        const float scale =
-            llaminar2::device_q8_activation_contract::scale(abs_value);
-        if (lane == 0)
-            scales_A_blockwise[static_cast<size_t>(slot) * blocks_per_row + block_idx] = scale;
-
-        A_int8[static_cast<size_t>(slot) * K + col] =
-            static_cast<int8_t>(
-                llaminar2::device_q8_activation_contract::quantize(
-                    value, scale));
+        const auto packet = static_cast<std::size_t>(slot) * blocks_per_row + block_idx;
+        llaminar2::cuda::moe::publishExpertK32(
+            hidden[static_cast<std::size_t>(slot) * K + col], A_int8 + packet * 32u,
+            scales_A_blockwise + packet, lane);
     }
 
 
@@ -89,7 +73,8 @@ namespace
         int8_t *__restrict__ swiglu_int8,
         float *__restrict__ swiglu_scales,
         int N,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int n = blockIdx.x * kTileN + threadIdx.x;
         const int token_group = blockIdx.y;
@@ -193,7 +178,10 @@ namespace
 
             const int slot = first_slot + m;
             // Inactive lanes (n >= N) contribute 0 to the warp absmax and skip the write.
-            const float value = active ? (silu(gate_acc[m]) * up_acc[m]) : 0.0f;
+            float gate_value = gate_acc[m];
+            float up_value = up_acc[m];
+            llaminar2::device_swiglu_contract::clampOperands(gate_value, up_value, swiglu_limit);
+            const float value = active ? (silu(gate_value) * up_value) : 0.0f;
 
             float abs_value =
 
@@ -226,7 +214,8 @@ namespace
         int8_t *__restrict__ A_int8,
         float *__restrict__ scales_A_blockwise,
         int total_slots,
-        int K)
+        int K,
+        float swiglu_limit)
     {
         const int block_idx = blockIdx.x;
         const int slot = logical_row_from_grid_yz();
@@ -236,8 +225,10 @@ namespace
             return;
 
         const size_t idx = static_cast<size_t>(slot) * K + col;
-        const float g = gate[idx];
-        const float value = silu(g) * up[idx];
+        float g = gate[idx];
+        float u = up[idx];
+        llaminar2::device_swiglu_contract::clampOperands(g, u, swiglu_limit);
+        const float value = silu(g) * u;
 
         float abs_value =
 
@@ -656,6 +647,22 @@ namespace
         CodebookId == native_formats::IQ2_XS.codebook_id;
 
     /**
+     * @brief CTA budget of the bounded QFN gate tile for the architecture being compiled.
+     *
+     * The 16-CTA (64-register) budget is spill-free for every bounded codebook
+     * on SM80, SM86, SM89 and SM90. On SM120 and SM121 the IQ2_S tile needs 72
+     * registers, so its largest spill-free budget is 14 CTAs. Runtime dispatch
+     * admits the bounded tile only on SM86, whose code is unchanged.
+     */
+    template <uint8_t CodebookId>
+    inline constexpr int kQFNBoundedGateMinBlocks =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
+        CodebookId == native_formats::IQ2_S.codebook_id ? 14 : 16;
+#else
+        16;
+#endif
+
+    /**
      * @brief Launch the ordered scatter with the general register budget.
      * @copydetails grouped_native_quantised_gate_up_ordered_kpart_scatter
      */
@@ -694,7 +701,7 @@ namespace
      */
     template <uint8_t CodebookId, int Pitch, int Packets, NativeMoEDotOrder PacketOrder,
               int ExactTile, unsigned RoutesPerToken, bool PlanValidated>
-    __global__ __launch_bounds__(64, 16)
+    __global__ __launch_bounds__(64, kQFNBoundedGateMinBlocks<CodebookId>)
     void grouped_native_quantised_gate_up_ordered_kpart_scatter_kernel_bounded(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A_blockwise,
@@ -779,7 +786,8 @@ namespace
         float *__restrict__ swiglu_scales,
         int original_slot_base,
         int tile_route_slots,
-        int N)
+        int N,
+        float swiglu_limit)
     {
         static_assert(!ShareSigmoid || FixedColumns > 0);
         constexpr int kTileN = 32;
@@ -823,6 +831,8 @@ namespace
             }
         }
 
+        // DeepSeek-V4 operand clamp: exact min/max, a no-op for a non-positive limit.
+        llaminar2::device_swiglu_contract::clampOperands(gate_sum, up_sum, swiglu_limit);
         const float value = [&] {
             if constexpr (ShareSigmoid)
                 return qfn_shared_sigmoid_silu(gate_sum) * up_sum;
@@ -1608,6 +1618,7 @@ extern "C"
      * @param stream Exact non-null producer stream embedded by graph capture.
      * @param execution Phase and full-source/local-column arithmetic identity.
      * @param gate_contract Validation contract borrowed from the ordered runtime publisher.
+     * @param swiglu_limit Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
      * @return true after all launches have been enqueued without launch errors.
      */
     bool cudaMoE_grouped_prefill_pipeline(
@@ -1663,7 +1674,8 @@ extern "C"
         int device_idx,
         void *stream,
         const llaminar2::MoEPrefillProjectionExecution &execution,
-        llaminar2::CUDAMoERuntimeGateContract gate_contract)
+        llaminar2::CUDAMoERuntimeGateContract gate_contract,
+        float swiglu_limit)
     {
         // One LUT family producer handles both factor programs; each actual
         // descriptor remains untouched and selects its own source scale.
@@ -1855,7 +1867,8 @@ extern "C"
                         imma_gateup_columns,
                         imma_gateup_schedule,
                         device_idx,
-                        stream))
+                        stream,
+                        swiglu_limit))
                 {
                     return false;
                 }
@@ -2025,7 +2038,7 @@ extern "C"
                             <<<reduce_grid, reduce_block, 0, cuda_stream>>>(
                                 d_gate_partials, d_up_partials, d_original_to_grouped,
                                 d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-                                original_slot_base, tile_route_slots, intermediate);
+                                original_slot_base, tile_route_slots, intermediate, swiglu_limit);
                     };
                     if (use_fixed_qfn && kTileN == 64 && gate_contract.enabled())
                         publish.template operator()<kQFNDecodeGateUpN, true>();
@@ -2070,7 +2083,7 @@ extern "C"
             <<<grid, block, 0, cuda_stream>>>(                                                         \
                 gateup_input, gateup_scales, source_rows, d_gate_desc_table, d_up_desc_table,          \
                 d_group_counts, d_group_offsets, d_active_expert_ids, active_expert_slots,             \
-                d_scratch_swiglu_int8, d_scratch_swiglu_scales, intermediate, d_model)
+                d_scratch_swiglu_int8, d_scratch_swiglu_scales, intermediate, d_model, swiglu_limit)
     #define LAUNCH_GROUPED_GATEUP_PREFILL(CB)                                                         \
         do {                                                                                          \
             if (fuse_swiglu) {                                                                        \
@@ -2148,7 +2161,7 @@ extern "C"
                 grouped_prefill_swiglu_quantize_blockwise_kernel<<<grid, block, 0, cuda_stream>>>(
                     d_scratch_gate, d_scratch_up,
                     d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-                    total_slots, intermediate);
+                    total_slots, intermediate, swiglu_limit);
                 if (!finishGroupedPrefillLaunch("cudaMoE_grouped_swiglu_quantize_prefill", cuda_stream))
                     return false;
             }

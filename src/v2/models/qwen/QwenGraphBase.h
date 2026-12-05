@@ -38,6 +38,7 @@
 #include "../../execution/compute_stages/stages/AttentionConsumerBinding.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#include "ResidualBlockRead.h"
 #include "../../execution/local_execution/device/DeviceContext.h"
 #include "../../execution/config/ExecutionPolicy.h"
 #include "../../memory/BufferArena.h"
@@ -426,6 +427,7 @@ namespace llaminar2
             DeviceId device; ///< Execution participant chosen for this layer.
             const std::string &input_boundary; ///< Preceding producer, empty at graph entry.
             const std::string &attention_terminal; ///< Original attention-to-FFN join.
+            const std::string &ffn_terminal; ///< Original completion of the composed residual branch.
         };
 
         /**
@@ -1103,6 +1105,27 @@ namespace llaminar2
             int request_row_stride = 0,
             BufferId input_buffer_id = BufferId::NORMALIZED) const;
 
+        /** @brief The physical LM-head input and its exact graph producer. */
+        struct TerminalHeadInput
+        {
+            TensorBase *rows;          ///< Normalized or selected arena-owned rows, never newly allocated here.
+            std::string producer;      ///< Last stage that publishes the selected view.
+        };
+
+        /**
+         * @brief Append terminal normalization and select the LM-head row view.
+         * @param graph Participant-local graph that owns the terminal stages.
+         * @param input Original forward row geometry and optional device-owned lengths.
+         * @param upstream Producer of the final activation stream.
+         * @param device Participant that owns the head and its arena.
+         * @return Bound input rows and the dependency required by their consumer.
+         * @details Full, partial, and unified PP forwards use the same policy.
+         *          Standalone head graphs already receive normalized rows and do
+         *          not enter this builder.
+         */
+        [[nodiscard]] TerminalHeadInput addTerminalHeadInputToGraph(
+            ComputeGraph &graph, const ForwardInput &input, const std::string &upstream, DeviceId device);
+
         /**
          * @brief Append the typed graph-owned MTP verifier transaction.
          *
@@ -1258,7 +1281,7 @@ namespace llaminar2
          * capability for ordinary residual addition or a read-only KV probe.
          * @throws std::invalid_argument For an invalid workload tag, before graph mutation.
          */
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> addPreAttentionNorm(
+        std::optional<ResidualBlockRead> addPreAttentionNorm(
             ComputeGraph &graph,
             const std::string &prefix,
             ActivationBuffers &buffers,
@@ -1283,7 +1306,7 @@ namespace llaminar2
          * @param block Attention or FFN role selecting a paired weight bundle.
          * @return Capability required to append the corresponding branch write.
          */
-        Qwen4ExpHyperconnectionBuilder::BlockRead addBranchBlockRead(
+        ResidualBlockRead addBranchBlockRead(
             ComputeGraph &graph, const std::string &prefix, ActivationBuffers &buffers,
             int layer_idx, int rows, DeviceId device, ResidualBlock block,
             const Qwen4ExpPredictorResidualBinding *predictor = nullptr);
@@ -1308,8 +1331,21 @@ namespace llaminar2
          * @param dependency Final block/collective producer of ATTN_PROJ.
          * @return Updated-trunk producer consumed by the following block.
          */
+        /** @brief DeepSeek-V4 Sinkhorn block read (mix GEMM + split/read/norm stage). */
+        DeepSeekV4BlockRead addDeepSeekV4BlockRead(ComputeGraph &graph, const std::string &prefix,
+            ActivationBuffers &buffers, int layer_idx, int rows, DeviceId device, ResidualBlock block);
+        /** @brief DeepSeek-V4 Sinkhorn trunk write consuming its paired read. */
+        std::string addDeepSeekV4BlockWrite(ComputeGraph &graph, DeepSeekV4BlockRead &&read,
+            ActivationBuffers &buffers, const std::string &dependency);
+        /** @brief DeepSeek-V4 terminal head read (pre mix + output RMSNorm) published as final_norm. */
+        std::string addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase *hidden, TensorBase *normalized_out,
+            const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id);
+        /** @brief Hyper-connection mix projection of the flattened trunk into DSV4_HC_MIXES. */
+        std::string addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node, const WeightBinding *fn,
+            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows);
+
         std::string addBranchBlockWrite(ComputeGraph &graph,
-            Qwen4ExpHyperconnectionBuilder::BlockRead &&read,
+            ResidualBlockRead &&read,
             ActivationBuffers &buffers, const std::string &dependency,
             const Qwen4ExpPredictorTrunkTarget *predictor_output = nullptr);
 
@@ -1351,7 +1387,7 @@ namespace llaminar2
         /** @brief Identity of the compute-width vocabulary lookup/allreduce output. */
         BufferId embeddingBufferId() const noexcept
         {
-            return config_.flash_next ? BufferId::QFN_EMBEDDING_ROWS : BufferId::HIDDEN_STATE;
+            return config_.usesResidualTrunk() ? BufferId::QFN_EMBEDDING_ROWS : BufferId::HIDDEN_STATE;
         }
 
         /**

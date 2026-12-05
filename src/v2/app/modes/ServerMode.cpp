@@ -411,7 +411,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             flushPerfStatsFromEnv();
             return 1;
@@ -421,6 +421,18 @@ namespace llaminar2
     // Global signal handling for clean shutdown
     static std::atomic<bool> g_shutdown_requested{false};
     static httplib::Server *g_server_ptr = nullptr;
+
+    /** @brief Withdraw the signal handler's service reference before destroying its endpoint owner. */
+    class ActiveHttpServer final
+    {
+    public:
+        /** @brief Publish the bound lexical HTTP owner for this process. */
+        explicit ActiveHttpServer(httplib::Server &server) noexcept { g_server_ptr = &server; }
+        ActiveHttpServer(const ActiveHttpServer &) = delete;
+        ActiveHttpServer &operator=(const ActiveHttpServer &) = delete;
+        /** @brief Retire the reference on bind failure, exceptions and normal service completion. */
+        ~ActiveHttpServer() { g_server_ptr = nullptr; }
+    };
 
     static void signal_handler(int /*sig*/)
     {
@@ -662,7 +674,7 @@ namespace llaminar2
                               << " entering MPI worker loop for inference participation");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             exportTerminalMovement(*runner);
             flushPerfStatsFromEnv();
             return 0;
@@ -679,7 +691,7 @@ namespace llaminar2
             LOG_ERROR("Server mode requires a model with a chat template.");
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
-            runner->shutdown();
+            ctx.shutdownInference();
             flushPerfStatsFromEnv();
             return 1;
         }
@@ -693,7 +705,7 @@ namespace llaminar2
                 << runner->lastError());
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
-            runner->shutdown();
+            ctx.shutdownInference();
             flushPerfStatsFromEnv();
             return 1;
         }
@@ -701,156 +713,152 @@ namespace llaminar2
         // Extract model name from path for response metadata
         std::string model_name = std::filesystem::path(config.model_path).stem().string();
 
-        ChatCompletionHandler handler(*runner, *tokenizer, model_name);
-        SerializedInferenceExecutor inference_executor;
-        httplib::Server svr;
-        g_server_ptr = &svr;
-        RequestLogState request_log_state;
+        // The handler owns an image encoder lease. Its endpoints and joined
+        // request executor must leave scope before exclusive model retirement.
+        const int service_status = [&]() -> int {
+            ChatCompletionHandler handler(*runner, *tokenizer, model_name, ctx.image_encoder);
+            SerializedInferenceExecutor inference_executor;
+            httplib::Server svr;
+            ActiveHttpServer active_server(svr);
+            RequestLogState request_log_state;
 
-        // The dedicated worker retains model/OpenMP ownership. HTTP waiters
-        // cannot consume the capacity reserved for passive control requests.
-        configureInferenceHttpServer(svr, inference_executor);
+            // The dedicated worker retains model/OpenMP ownership. HTTP waiters
+            // cannot consume the capacity reserved for passive control requests.
+            configureInferenceHttpServer(svr, inference_executor);
 
-        // Install signal handlers for graceful shutdown
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-#ifdef SIGPIPE
-        // HTTP clients can close a connection while the server is still
-        // writing a response. Treat that as an ordinary request failure path
-        // instead of letting the process die from SIGPIPE.
-        std::signal(SIGPIPE, SIG_IGN);
-#endif
+            // Install signal handlers for graceful shutdown
+            std::signal(SIGINT, signal_handler);
+            std::signal(SIGTERM, signal_handler);
+    #ifdef SIGPIPE
+            // HTTP clients can close a connection while the server is still
+            // writing a response. Treat that as an ordinary request failure path
+            // instead of letting the process die from SIGPIPE.
+            std::signal(SIGPIPE, SIG_IGN);
+    #endif
 
-        svr.set_pre_routing_handler(
-            [&request_log_state](const httplib::Request &req, httplib::Response &) {
-                request_log_state.start(req);
-                return httplib::Server::HandlerResponse::Unhandled;
-            });
+            svr.set_pre_routing_handler(
+                [&request_log_state](const httplib::Request &req, httplib::Response &) {
+                    request_log_state.start(req);
+                    return httplib::Server::HandlerResponse::Unhandled;
+                });
 
-        // CORS headers for Open WebUI and other browser-based clients
-        svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
-                                 {"Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"},
-                                 {"Access-Control-Allow-Headers", "Content-Type, Authorization"}});
+            // CORS headers for Open WebUI and other browser-based clients
+            svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
+                                     {"Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"},
+                                     {"Access-Control-Allow-Headers", "Content-Type, Authorization"}});
 
-        // Handle CORS preflight
-        svr.Options("/v1/chat/completions",
-                    [](const httplib::Request &, httplib::Response &res)
+            // Handle CORS preflight
+            svr.Options("/v1/chat/completions",
+                        [](const httplib::Request &, httplib::Response &res)
+                        {
+                            res.status = 204;
+                        });
+
+            // ─── GET /health ─────────────────────────────────────────────
+            svr.Get("/health", [](const httplib::Request &, httplib::Response &res)
                     {
-                        res.status = 204;
-                    });
+                json response = {{"status", "ok"}};
+                res.set_content(response.dump(), "application/json"); });
 
-        // ─── GET /health ─────────────────────────────────────────────
-        svr.Get("/health", [](const httplib::Request &, httplib::Response &res)
-                {
-            json response = {{"status", "ok"}};
-            res.set_content(response.dump(), "application/json"); });
+            // ─── GET /v1/models ──────────────────────────────────────────
+            // OpenAI clients commonly discover a server's usable model before
+            // presenting it in their UI.  The response is immutable for this
+            // server lifetime because its model was admitted before bind(2).
+            registerOpenAIModelDiscoveryEndpoint(svr, model_name);
+            HttpProcessStatsOptions process_options;
+            process_options.filesystems.push_back(std::filesystem::absolute(config.model_path).parent_path());
+            if (runner->executionPlan().runtime.prefix_cache.enabled &&
+                runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
+                process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
+            registerRuntimeStatsEndpoint(svr, handler, inference_executor, model_name,
+                serverRuntimeDescription(runner->executionPlan(), runner->config(), mpi_ctx->world_size()),
+                [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
+                    logServedRequest(req, res, request_log_state);
+                }, std::make_shared<HttpProcessStats>(std::move(process_options)));
 
-        // ─── GET /v1/models ──────────────────────────────────────────
-        // OpenAI clients commonly discover a server's usable model before
-        // presenting it in their UI.  The response is immutable for this
-        // server lifetime because its model was admitted before bind(2).
-        registerOpenAIModelDiscoveryEndpoint(svr, model_name);
-        HttpProcessStatsOptions process_options;
-        process_options.filesystems.push_back(std::filesystem::absolute(config.model_path).parent_path());
-        if (runner->executionPlan().runtime.prefix_cache.enabled &&
-            runner->executionPlan().runtime.prefix_cache.disk_budget_bytes != 0)
-            process_options.filesystems.push_back(runner->executionPlan().runtime.prefix_cache.disk_dir);
-        registerRuntimeStatsEndpoint(svr, handler, inference_executor, model_name,
-            serverRuntimeDescription(runner->executionPlan(), runner->config(), mpi_ctx->world_size()),
-            [&request_log_state](const httplib::Request &req, const httplib::Response &res) {
-                logServedRequest(req, res, request_log_state);
-            }, std::make_shared<HttpProcessStats>(std::move(process_options)));
-
-        if (shutdownEndpointEnabled())
-        {
-            svr.Post("/admin/shutdown",
-                     [](const httplib::Request &, httplib::Response &res)
-                     {
-                         json response = {{"status", "shutting_down"}};
-                         res.status = 202;
-                         res.set_content(response.dump(), "application/json");
-
-                         std::thread([] {
-                             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                             g_shutdown_requested.store(true);
-                             if (g_server_ptr)
-                                 g_server_ptr->stop();
-                         }).detach();
-                     });
-        }
-
-        // ─── POST /v1/chat/completions ───────────────────────────────
-
-        registerChatCompletionEndpoint(svr, handler, inference_executor,
-            [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
-                request_log_state.attachStreamedResponseBody(request, std::move(body));
-            });
-
-        // Bind the socket before announcing readiness. cpp-httplib combines
-        // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()
-        // enters the blocking accept loop.
-        const std::string serve_endpoint = config.serve_host + ":" + std::to_string(config.serve_port);
-        LOG_INFO("Llaminar server starting on " << serve_endpoint);
-
-        if (!svr.bind_to_port(config.serve_host, config.serve_port))
-        {
-            if (!g_shutdown_requested.load())
+            if (shutdownEndpointEnabled())
             {
-                LOG_ERROR("Failed to start server on " << serve_endpoint);
+                svr.Post("/admin/shutdown",
+                         [](const httplib::Request &, httplib::Response &res)
+                         {
+                             json response = {{"status", "shutting_down"}};
+                             res.status = 202;
+                             res.set_content(response.dump(), "application/json");
+
+                             std::thread([] {
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                                 g_shutdown_requested.store(true);
+                                 if (g_server_ptr)
+                                     g_server_ptr->stop();
+                             }).detach();
+                         });
             }
-            if (mpi_coordinated)
-                runner->shutdownMPIWorkers();
-            runner->shutdown();
-            flushPerfStatsFromEnv();
-            return 1;
-        }
 
-        LOG_INFO("Llaminar is ready and serving on " << serve_endpoint);
+            // ─── POST /v1/chat/completions ───────────────────────────────
 
-        // Report RSS at server-ready point (after arena + KV cache init)
-#ifdef __linux__
-        {
-            ::malloc_trim(0); // Return freed init memory to OS
-            std::ifstream proc_status("/proc/self/status");
-            std::string line;
-            while (std::getline(proc_status, line))
+            registerChatCompletionEndpoint(svr, handler, inference_executor,
+                [&request_log_state](const httplib::Request &request, std::shared_ptr<std::string> body) {
+                    request_log_state.attachStreamedResponseBody(request, std::move(body));
+                });
+
+            // Bind the socket before announcing readiness. cpp-httplib combines
+            // bind(2) and listen(2) in bind_to_port(), then listen_after_bind()
+            // enters the blocking accept loop.
+            const std::string serve_endpoint = config.serve_host + ":" + std::to_string(config.serve_port);
+            LOG_INFO("Llaminar server starting on " << serve_endpoint);
+
+            if (!svr.bind_to_port(config.serve_host, config.serve_port))
             {
-                if (line.compare(0, 6, "VmRSS:") == 0 ||
-                    line.compare(0, 8, "RssAnon:") == 0)
+                if (!g_shutdown_requested.load())
                 {
-                    LOG_INFO("[ServerReady] " << line);
+                    LOG_ERROR("Failed to start server on " << serve_endpoint);
                 }
-            }
-        }
-#endif
-
-        if (!listenInferenceHttpServer(svr))
-        {
-            if (!g_shutdown_requested.load())
-            {
-                LOG_ERROR("Server stopped unexpectedly while serving on " << serve_endpoint);
-                if (mpi_coordinated)
-                    runner->shutdownMPIWorkers();
-                runner->shutdown();
-                flushPerfStatsFromEnv();
                 return 1;
             }
-        }
 
-        // All HTTP workers have drained their responses. Join inference before
-        // retiring model/MPI owners; no maintenance or GPU cancellation occurs.
-        inference_executor.shutdown();
-        LOG_INFO("Server shut down.");
-        g_server_ptr = nullptr;
+            LOG_INFO("Llaminar is ready and serving on " << serve_endpoint);
+
+            // Report RSS at server-ready point (after arena + KV cache init)
+    #ifdef __linux__
+            {
+                ::malloc_trim(0); // Return freed init memory to OS
+                std::ifstream proc_status("/proc/self/status");
+                std::string line;
+                while (std::getline(proc_status, line))
+                {
+                    if (line.compare(0, 6, "VmRSS:") == 0 ||
+                        line.compare(0, 8, "RssAnon:") == 0)
+                    {
+                        LOG_INFO("[ServerReady] " << line);
+                    }
+                }
+            }
+    #endif
+
+            if (!listenInferenceHttpServer(svr))
+            {
+                if (!g_shutdown_requested.load())
+                {
+                    LOG_ERROR("Server stopped unexpectedly while serving on " << serve_endpoint);
+                    return 1;
+                }
+            }
+
+            // All HTTP workers have drained their responses. Join inference before
+            // retiring model/MPI owners; no maintenance or GPU cancellation occurs.
+            inference_executor.shutdown();
+            LOG_INFO("Server shut down.");
+            return 0;
+        }();
 
         // Release every follower from the coordinated command loop.
         if (mpi_coordinated)
             runner->shutdownMPIWorkers();
 
-        runner->shutdown();
-        exportTerminalMovement(*runner);
+        ctx.shutdownInference();
+        if (service_status == 0) exportTerminalMovement(*runner);
         flushPerfStatsFromEnv();
-        return 0;
+        return service_status;
     }
     catch (const std::exception &e)
     {

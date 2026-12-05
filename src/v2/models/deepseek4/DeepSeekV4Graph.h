@@ -1,0 +1,135 @@
+/**
+ * @file DeepSeekV4Graph.h
+ * @brief Participant-local DeepSeek-V4 graph over shared MoE stages and DeepSeek-V4 primitives.
+ *
+ * Every main layer is
+ *   Sinkhorn HC read -> compressed sparse MQA attention -> HC write ->
+ *   Sinkhorn HC read -> sqrt-softplus MoE (+ shared expert) -> HC write
+ * with the residual trunk (hc x d) carried in HIDDEN_STATE. Embedding expansion,
+ * the block read/write pairing and the terminal head read reuse the
+ * QwenGraphBase residual-trunk hooks introduced for Qwen4Exp. Projections use
+ * ordinary prepared GEMM stages; DeepSeek-V4 arithmetic and position-indexed
+ * state banks use DeepSeekV4PrimitiveStage. Raw kv is also appended to the
+ * canonical KV cache so the request frontier, positions and reset lifecycle are
+ * owned by the same authority as every other model.
+ *
+ * Scope of this first implementation: one participant (CPU or CUDA), one
+ * request per graph, no prefix-cache state archive and no MTP/DSpark drafter.
+ */
+#pragma once
+
+#include "../qwen35moe/Qwen35MoEGraph.h"
+#include "DeepSeekV4BufferLayout.h"
+#include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
+
+#include <optional>
+#include <variant>
+
+namespace llaminar2
+{
+class DeviceGraphOrchestrator;
+namespace deepseek4 { class DeepSeekV4DSparkManifest; class DeepSeekV4DSparkPreparedSidecar; class DSparkCPUExactTargetFamily; }
+struct DeepSeekV4AttentionShard;
+
+/** @brief DeepSeek-V4 (deepseek4 GGUF) graph builder. */
+class DeepSeekV4Graph final : public Qwen35MoEGraph
+{
+public:
+    /** @brief Construct a declaration; the production factory injects its model context next. */
+    explicit DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi = nullptr);
+
+    std::string architectureName() const override { return "deepseek4"; }
+    GraphSchema getSchema() const override;
+    GraphResolverConfig getResolverConfig(int seq_len) const override;
+    void setArena(BufferArena *arena) override;
+    /**
+     * @brief Seal the original target builder's CPU HC tape before its first forward definition.
+     * @param manifest Exact active pair owned by this model's source loader.
+     * @details The original arena is already admitted and materialized. This
+     * only records the tape producer; it does not select or enable a runner policy.
+     */
+    void sealCPUTargetCapture(std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest> manifest);
+    /**
+     * @brief Seal the ordinary CPU prefill's original draft-context publication before any forward is built.
+     * @param sidecar Exact prepared draft source on this original admitted target participant and arena.
+     * @details This binds the manifested tape plus FC/KV and ring actors. The request owner still owns placement,
+     * prefill geometry, and frontier publication. It cannot be applied to a tentative verifier builder.
+     */
+    void sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
+    /**
+     * @brief Build the requested forward only after validating the exact verifier leaf contract.
+     * @param input Original forward scope, including the borrowed committed cache for verification.
+     * @param output Existing forward publication destination.
+     * @return Participant-local ordinary or explicitly requested tentative graph.
+     */
+    ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
+    /**
+     * @brief Validate the frontier-only cache and publish the carried state banks.
+     * @details The raw window ring and FP32 compressor state are read by a
+     * graph before it overwrites them (they carry the previous chunk's rows),
+     * so they are graph-external inputs that must be device-valid before the
+     * first transaction. They are zeroed and published once here, before any
+     * capture; their bytes are never read for positions this request has not
+     * written, so request reset needs no further publication. The pools are
+     * always produced in-graph before their readers.
+     */
+    void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
+
+private:
+    /**
+     * @brief Attach the prefix-archive owner of this graph's attention banks to its canonical cache.
+     * @param cache Frontier-only cache of model_state layers.
+     * @param publicationStream Exact stream that materialized the banks; null for CPU.
+     */
+    void attachAuxiliaryState(IKVCache &cache, void *publicationStream) const;
+
+public:
+
+    /** @brief DeepSeek-V4 compressed sparse attention block (one participant). */
+    ComputeGraph buildAttentionGraph(
+        const LayerWeights &layer,
+        ActivationBuffers &buffers,
+        int layer_idx,
+        int seq_len,
+        int batch_size,
+        IKVCache *kv_cache,
+        const int *position_ids,
+        DeviceId device,
+        const std::vector<int> *sequence_lengths = nullptr,
+        const void *position_ids_device = nullptr,
+        const int32_t *sequence_lengths_device = nullptr) override;
+
+private:
+    /** @copydoc Qwen35MoEGraph::buildFFNGraph */
+    ComputeGraph buildFFNGraph(const LayerWeights &layer, ActivationBuffers &buffers, int layer_idx, int seq_len,
+        int batch_size, DeviceId device, void *device_state_publication_stream, const std::int32_t *sequence_lengths_device,
+        const std::int32_t *absolute_position_ids_device) override;
+
+    /** @copydoc QwenGraphBase::postLayerComposition */
+    void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
+    /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
+    bool declaresResidentLocalWholeExperts(DeviceId device) const override;
+    /** @return Whole-group attention geometry from the same participant assignment as the arena and prepared source. */
+    [[nodiscard]] DeepSeekV4AttentionShard attentionShard(DeviceId device) const;
+    /** @return Whether this graph retains a declared multi-participant dense attention domain. */
+    [[nodiscard]] bool hasDenseAttentionTP() const;
+    /** @brief State-bank geometry derived from the admitted raw-ring allocation. */
+    DeepSeekV4StateLayout stateLayout() const;
+    /** @return The vision image bank and position map of a vision checkpoint. */
+    std::optional<PromptEmbeddingBank> promptEmbeddingBank() const override;
+    /** @return Vision sentinel ids of a vision checkpoint, or the disabled set for text-only. */
+    deepseek4::ImageSentinelIds imageSentinelIds() const;
+    /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
+    std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
+    friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
+    friend class DeviceGraphOrchestrator; ///< Retires all program and workspace borrowers before the arena.
+    /** @brief Withdraw the paired definition after all its executable borrowers retire. */
+    void retireCPUPairedPrefill() noexcept;
+    struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
+    struct CPUPairedDefinitionRetired {}; ///< The original CPU pair cannot bind a replacement arena or execute again.
+    using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
+    std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_; ///< Only an admitted ordinary target binds the joined prefill.
+};
+} // namespace llaminar2

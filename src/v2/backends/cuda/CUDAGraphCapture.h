@@ -218,13 +218,6 @@ namespace llaminar2
         IfElse, ///< Non-zero and zero each own a non-empty body.
     };
 
-    /** @brief Native grid semantics for a node recorded inside a CUDA conditional body. */
-    enum class CUDACapturedKernelGrid : std::uint8_t
-    {
-        Ordinary,
-        Cooperative,
-    };
-
     /**
      * @brief Fluently append one device-selected conditional transaction to an active stream capture.
      *
@@ -580,15 +573,37 @@ namespace llaminar2
         /** @copydoc IGPUGraphCapture::appendActiveCaptureChild */
         [[nodiscard]] bool appendActiveCaptureChild(const IGPUGraphCapture &child) override;
 
-        friend cudaError_t appendCUDADeferredKernelLaunch(cudaStream_t,
-            const cudaKernelNodeParams &, std::size_t, const cudaKernelNodeParams &);
+        friend cudaError_t appendCUDADeferredKernelChain(cudaStream_t,
+            const cudaKernelNodeParams &, std::size_t, std::span<const CUDACapturedKernelWork>);
 
-        /** @brief One authenticated child path, relative to a root or a native conditional body. */
+        friend cudaError_t appendCUDASharedDeferredKernelChain(cudaStream_t,
+            const std::shared_ptr<const CUDASharedDeferredKernelGroup> &, std::size_t,
+            const cudaKernelNodeParams *, std::size_t, std::span<const CUDACapturedKernelWork>);
+
+        /** @brief One later sibling child; its root is work, not a second selector. */
+        struct DeferredLaunchContinuation
+        {
+            std::vector<cudaGraphNode_t> path;
+            std::size_t work_kernel_count;
+        };
+
+        /** @brief One selector and its authenticated work children, relative to one native scope. */
         struct DeferredLaunchSite
         {
             cudaGraph_t scope;
             std::vector<cudaGraphNode_t> path;
             std::size_t control_argument_count;
+            std::size_t work_kernel_count;
+            std::shared_ptr<const CUDASharedDeferredKernelGroup> group;
+            cudaStream_t group_stream = nullptr;
+            std::vector<DeferredLaunchContinuation> continuations;
+
+            [[nodiscard]] std::size_t definitions() const noexcept
+            {
+                auto count = work_kernel_count;
+                for (const auto &part : continuations) count += part.work_kernel_count;
+                return count;
+            }
         };
 
         /** @return Deferred sites owned with the native graph definition, including timeline views. */

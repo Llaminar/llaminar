@@ -11,6 +11,7 @@
  */
 
 #pragma once
+#include "../../PromptEmbeddingRows.h"
 #include "snapshots/SnapshotInfo.h"
 
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
@@ -27,6 +28,7 @@
 #include "../../../backends/DeviceId.h"
 #include "../../../snapshots/SnapshotPublication.h"
 #include "../../../snapshots/SnapshotRowPartition.h"
+#include "../../config/DecodeStepBudget.h"
 #include "../../InferenceReadiness.h"
 #include "../../mtp/DeviceGenerationContract.h"
 #include "../../mtp/DeviceGenerationExecutionPolicy.h"
@@ -3099,6 +3101,16 @@ namespace llaminar2
             return true;
         }
 
+        /**
+         * @brief Stage the next request's prompt-embedding replacement rows (multimodal input).
+         * @param rows Immutable rows, or null for a text-only request (clears prior rows).
+         * @return False when this runner cannot apply non-null rows; never drops them silently.
+         */
+        virtual bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
+        {
+            return !rows;
+        }
+
         virtual bool configureMTPRequestPenaltyPolicy(
             const MTPRequestPenaltyPolicy &policy)
         {
@@ -3521,6 +3533,8 @@ namespace llaminar2
          * @brief Limit how many tokens the next decode step may accept.
          */
         virtual void setDecodeStepTokenBudget(int /*max_tokens*/) {}
+        /** @brief Bind a typed single-request benchmark response boundary. */
+        virtual void setDecodeStepBudget(DecodeStepBudget budget) { setDecodeStepTokenBudget(budget.tokens()); }
 
         /**
          * @brief Execute one high-level decode step.

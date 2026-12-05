@@ -23,6 +23,7 @@
 #include "collective/CollectiveTimeoutPolicy.h"
 #include "interfaces/IMPIContext.h"
 #include "transfer/TransferEngine.h"
+#include "MoEOverlayHostedDispatchArena.h"
 #include "tensors/Tensors.h"
 #include "utils/DebugEnv.h"
 
@@ -52,8 +53,11 @@ namespace llaminar2
         if (magic != kMagic || abi_version != kABIVersion ||
             workspace_generation == 0 || layer_idx < 0 ||
             bucket_row_capacity <= 0 || top_k <= 0 || d_model <= 0 ||
-            logical_row_count <= 0 ||
+            logical_row_count < 0 ||
             logical_row_count > bucket_row_capacity ||
+            // A released empty dispatch is an epoch-bound metadata-only
+            // transaction. It is not the producer's negative-row failure.
+            (logical_row_count == 0 && residency_epoch == 0u) ||
             return_logical_row_count < 0 ||
             return_logical_row_count > bucket_row_capacity)
         {
@@ -81,7 +85,10 @@ namespace llaminar2
 
     bool MoEOverlayDispatchTicket::returnPayloadReady() const noexcept
     {
-        return isValid() &&
+        // Zero cannot prove dense payload completion: the CPU resets this
+        // word to zero before it begins. Empty hosted transactions retire
+        // through their sequenced canonical metadata receipt instead.
+        return isValid() && header->logical_row_count > 0 &&
                header->return_logical_row_count ==
                    header->logical_row_count;
     }
@@ -127,7 +134,35 @@ namespace llaminar2
                              alignment - remainder,
                              "alignment");
         }
+        /** @brief Capacity accounting for the original mapped ticket ABI, never a transfer extent. */
+        struct OriginalDispatchTicketLayout
+        {
+            size_t routes, indices, weights, hidden, returned, bytes;
+        };
+
+        /** @brief Prove every mapped ticket plane and derive its stable aligned address. */
+        OriginalDispatchTicketLayout originalDispatchTicketLayout(int rows, int top_k, int width)
+        {
+            if (rows <= 0 || top_k <= 0 || width <= 0)
+                throw std::invalid_argument("MoE overlay ticket requires positive row/slot/column capacity");
+            const auto routes = checkedTicketProduct(rows, top_k, "route capacity");
+            if (routes > static_cast<size_t>(std::numeric_limits<std::int32_t>::max()))
+                throw std::invalid_argument("MoE overlay dispatch ticket route capacity exceeds INT32 ABI");
+            const auto row_bytes = checkedTicketProduct(checkedTicketProduct(rows, width, "hidden capacity"),
+                sizeof(float), "hidden rows");
+            const auto route_bytes = checkedTicketProduct(routes, sizeof(float), "route ids/weights");
+            const auto ids = alignTicketOffset(sizeof(MoEOverlayDispatchTicketHeader), alignof(float));
+            const auto weights = checkedTicketAdd(ids, route_bytes, "route ids");
+            const auto hidden = checkedTicketAdd(weights, route_bytes, "route weights");
+            const auto returned = checkedTicketAdd(hidden, row_bytes, "hidden rows");
+            return {routes, ids, weights, hidden, returned, checkedTicketAdd(returned, row_bytes, "return rows")};
+        }
     } // namespace
+
+    std::size_t MoEOverlayDispatchTicketStorage::mappedPayloadBytes(int bucket_rows, int top_k, int d_model)
+    {
+        return originalDispatchTicketLayout(bucket_rows, top_k, d_model).bytes;
+    }
 
     MoEOverlayDispatchTicketStorage::~MoEOverlayDispatchTicketStorage()
     {
@@ -199,44 +234,8 @@ namespace llaminar2
         if (captured_request_epoch && !source_device.is_gpu())
             throw std::invalid_argument("Captured dispatch epoch requires a GPU source");
 
-        const size_t row_count = static_cast<size_t>(bucket_rows);
-        const size_t route_count = checkedTicketProduct(
-            row_count, static_cast<size_t>(top_k), "route capacity");
-        if (route_count >
-            static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-        {
-            throw std::invalid_argument(
-                "MoE overlay dispatch ticket route capacity exceeds INT32 ABI");
-        }
-        const size_t hidden_count = checkedTicketProduct(
-            row_count, static_cast<size_t>(d_model), "hidden capacity");
-
-        size_t offset = sizeof(MoEOverlayDispatchTicketHeader);
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t routing_indices_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(route_count, sizeof(float), "route ids"),
-            "route ids");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t routing_weights_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(route_count, sizeof(float), "route weights"),
-            "route weights");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t hidden_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(hidden_count, sizeof(float), "hidden rows"),
-            "hidden rows");
-        offset = alignTicketOffset(offset, alignof(float));
-        const size_t return_rows_offset = offset;
-        offset = checkedTicketAdd(
-            offset,
-            checkedTicketProduct(hidden_count, sizeof(float), "return rows"),
-            "return rows");
-        allocation_bytes_ = offset;
+        const auto layout = originalDispatchTicketLayout(bucket_rows, top_k, d_model);
+        allocation_bytes_ = layout.bytes;
         construction_intent_ = intent;
         source_device_ = source_device;
         layer_idx_ = layer_idx;
@@ -300,14 +299,10 @@ namespace llaminar2
         auto *const base = static_cast<std::byte *>(allocation_);
         ticket_.header =
             reinterpret_cast<MoEOverlayDispatchTicketHeader *>(base);
-        ticket_.routing_indices_fp32 = reinterpret_cast<float *>(
-            base + routing_indices_offset);
-        ticket_.routing_weights_fp32 = reinterpret_cast<float *>(
-            base + routing_weights_offset);
-        ticket_.hidden_rows_fp32 = reinterpret_cast<float *>(
-            base + hidden_offset);
-        ticket_.return_rows_fp32 = reinterpret_cast<float *>(
-            base + return_rows_offset);
+        ticket_.routing_indices_fp32 = reinterpret_cast<float *>(base + layout.indices);
+        ticket_.routing_weights_fp32 = reinterpret_cast<float *>(base + layout.weights);
+        ticket_.hidden_rows_fp32 = reinterpret_cast<float *>(base + layout.hidden);
+        ticket_.return_rows_fp32 = reinterpret_cast<float *>(base + layout.returned);
 
         *ticket_.header = MoEOverlayDispatchTicketHeader{
             .magic = MoEOverlayDispatchTicketHeader::kMagic,
@@ -316,7 +311,7 @@ namespace llaminar2
             .residency_epoch = 0,
             .layer_idx = layer_idx,
             .bucket_row_capacity = bucket_rows,
-            .route_capacity = static_cast<int32_t>(route_count),
+            .route_capacity = static_cast<int32_t>(layout.routes),
             .top_k = top_k,
             .d_model = d_model,
             .logical_row_count = bucket_rows,
@@ -392,6 +387,56 @@ namespace llaminar2
                    0u, sizeof(std::uint64_t)) &&
                (reinterpret_cast<std::uintptr_t>(publication_timeline_) &
                 (alignof(std::uint64_t) - 1u)) == 0u;
+    }
+
+    MoEOverlayHostedDispatchPackLaunch MoEOverlayDispatchTicketStorage::bindCapturedHostedDispatch(
+        const CapturedDevicePayload &payload, const MoEOverlayRoutePlacementDeviceBinding &placement,
+        const MoEOverlayHostedDispatchArena &arena) const
+    {
+        const auto &geometry = arena.geometry();
+        const auto &operands = arena.operands();
+        if (!source_device_.is_cuda() || isWorkspaceDeclaration() || !hasValidBoundIdentity() ||
+            !placement.valid() || placement.ticket != captured_request_epoch_ || !geometry.members ||
+            !operands.isBound() || operands.device() != source_device_ || bucket_rows_ > geometry.row_capacity)
+            throw std::invalid_argument("Hosted dispatch requires its original CUDA ticket, exact epoch and admitted device operands");
+        const auto routes = static_cast<std::size_t>(bucket_rows_) * top_k_ * sizeof(float);
+        const auto hidden = static_cast<std::size_t>(bucket_rows_) * d_model_ * sizeof(float);
+        const auto directory_bytes = MoEOverlayHostedDispatchStorageLayout::forGeometry(0u, bucket_rows_).directory_bytes;
+        const auto roster_offset = geometry.rosterOffset(layer_idx_);
+        const auto directory_offset = geometry.directoryOffset();
+        if (payload.route_bytes != routes || payload.hidden_bytes != hidden ||
+            !operands.contains(roster_offset, geometry.rosterStride()) ||
+            !operands.contains(directory_offset, directory_bytes))
+            throw std::invalid_argument("Hosted dispatch transfer or scratch capacity does not match the admitted ticket geometry");
+        const auto alias = [&](const void *offset_from, std::size_t bytes)
+        {
+            const auto base = reinterpret_cast<std::uintptr_t>(allocation_);
+            const auto address = reinterpret_cast<std::uintptr_t>(offset_from);
+            if (address < base || !payload_region_->contains(address - base, bytes))
+                throw std::out_of_range("Hosted dispatch field exceeds the original mapped ticket");
+            return payload_region_->deviceAlias(source_device_, address - base);
+        };
+        const auto release = TransferEngine::instance().bindMappedTimelineKernelPublish64(
+            *publication_region_, 0u, 1u, source_device_);
+        MoEOverlayHostedDispatchPackLaunch launch{
+            .routes = {static_cast<const float *>(payload.routing_indices),
+                       static_cast<const float *>(payload.routing_weights), payload.logical_row_count,
+                       bucket_rows_, top_k_, placement.expert_count, layer_idx_},
+            .placement = placement,
+            .consumers = static_cast<const MoEOverlaySharedDispatchTarget *>(operands.deviceData(roster_offset)),
+            .consumer_count = geometry.members,
+            .hidden = {static_cast<const float *>(payload.hidden_rows),
+                       static_cast<float *>(alias(ticket_.hidden_rows_fp32, hidden)),
+                       directory_bytes ? static_cast<std::int32_t *>(operands.mutableDeviceData(directory_offset)) : nullptr,
+                       bucket_rows_, d_model_},
+            .published_experts = static_cast<float *>(alias(ticket_.routing_indices_fp32, routes)),
+            .published_weights = static_cast<float *>(alias(ticket_.routing_weights_fp32, routes)),
+            .published_live_rows = static_cast<std::int32_t *>(alias(&ticket_.header->logical_row_count, sizeof(std::int32_t))),
+            .published_epoch = static_cast<std::uint64_t *>(alias(&ticket_.header->residency_epoch, sizeof(std::uint64_t))),
+            .publication = {release.deviceSignal(), release.value()},
+        };
+        if (!launch.valid()) throw std::invalid_argument("Hosted dispatch lacks immutable source or publication operands");
+        return launch;
     }
 
     bool MoEOverlayDispatchTicketStorage::enqueueCapturedPayload(

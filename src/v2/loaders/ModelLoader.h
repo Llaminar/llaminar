@@ -40,6 +40,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -50,6 +51,7 @@ namespace llaminar2
     class TensorBase;
     class IMPIContext;
     class Qwen4ExpSidecarManifest;
+    namespace deepseek4 { class DeepSeekV4DSparkManifest; }
 
     // =============================================================================
     // GGUF TYPE DEFINITIONS
@@ -114,6 +116,7 @@ namespace llaminar2
         IQ3_S = 21,
         IQ2_S = 22,
         IQ4_XS = 23,
+        I32 = 26, ///< Integer tables such as DeepSeek-V4 token-id hash routing.
         IQ1_M = 29,
         MXFP4 = 39, ///< OCP MXFP4: E8M0 exponent + 32 FP4 E2M1 codes (17 bytes / 32 values).
         Q2_0 = 42
@@ -361,7 +364,7 @@ namespace llaminar2
         /** @return Ordered complete main shard set followed by the explicitly selected predictor shards. */
         std::vector<std::string> artifactPaths() const;
 
-        /** @return Exact separate predictor directory, or nullptr for a main-only model. */
+        /** @return Original Flash Next predictor directory paired with predictorManifest(), or nullptr. */
         const GGUFModel *ggufPredictorDirectory() const noexcept override;
 
         /** @return Sealed active/inactive preparation policy for the admitted source. */
@@ -378,8 +381,22 @@ namespace llaminar2
             SharedPredictorMaterialization materialization) const;
 
 
-        /** @return Authenticated predictor policies/native source manifest, or nullptr. */
+        /** @return Recurrent Qwen4Exp predictor manifest, or nullptr. */
         const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override;
+
+        /** @return Authenticated DSpark pair, including for metadata-only binding, or nullptr. */
+        const deepseek4::DeepSeekV4DSparkManifest *dsparkManifest() const noexcept;
+
+        /** @return Startup-sealed ordered target/draft filesystem revision, absent without a pair. */
+        std::optional<std::string_view> dsparkArtifactIdentity() const noexcept;
+
+        /**
+         * @brief Borrow the original separate loader for DSpark weight quotation and preparation.
+         * @return Sealed draft source, whose lifetime is owned by this target loader.
+         * @throws std::logic_error If the target does not own an active DSpark source.
+         * @note DSpark block names overlap the main directory and never enter its name lookup.
+         */
+        ModelLoader &requireActiveDSparkSource();
 
 
         /**
@@ -685,6 +702,8 @@ namespace llaminar2
         SharedPredictorMaterialization predictor_materialization_ = SharedPredictorMaterialization::Inactive;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
+        struct DSparkSource;
+        std::unique_ptr<DSparkSource> dspark_source_; ///< Separate namespace, not routed by main tensor name.
 
         // State
         bool loaded_ = false;

@@ -517,6 +517,27 @@ namespace llaminar2
         return true;
     }
 
+    bool ROCmMoEKernel::clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit)
+    {
+        if (limit <= 0.0f)
+            return true;
+        if (!gate || !up || count <= 0 || gate->numel() < static_cast<size_t>(count) ||
+            up->numel() < static_cast<size_t>(count))
+            return false;
+        void *stream = getStream();
+        const DeviceId device = DeviceId::rocm(device_ordinal_);
+        if (!stream || !requireTensorOnDevice(gate, device, stream, "gate", "SwiGLU operand clamp") ||
+            !requireTensorOnDevice(up, device, stream, "up", "SwiGLU operand clamp"))
+            return false;
+        if (!hipMoE_clamp_swiglu_operands(static_cast<float *>(gate->gpu_data_ptr()),
+                                        static_cast<float *>(up->gpu_data_ptr()),
+                                        count, device_ordinal_, stream, limit))
+            return false;
+        markDeviceWritten(gate, device, stream);
+        markDeviceWritten(up, device, stream);
+        return true;
+    }
+
     void ROCmMoEKernel::swiGLUFromTensors(ITensor *gate, ITensor *up, int count)
     {
         if (!setMoEDevice(device_ordinal_, "swiGLUFromTensors"))
@@ -1892,7 +1913,7 @@ namespace llaminar2
                   table.codebook_id,
                   table.policy_codebook_mask,
                   device_ordinal_,
-                  getStream());
+                  getStream(), nullptr, swiglu_limit_);
 
         if (ok)
         {
@@ -2075,7 +2096,7 @@ namespace llaminar2
             table.codebook_id,
             table.policy_codebook_mask,
             device_ordinal_,
-            getStream());
+            getStream(), nullptr, swiglu_limit_);
 
         if (ok)
         {
@@ -3124,7 +3145,7 @@ namespace llaminar2
                   gateup_table.codebook_id,
                   gateup_table.policy_codebook_mask,
                   device_ordinal_,
-                  stream,gateUpCompletionForCall(gateup_descriptor_table_id,top_k));
+                  stream,gateUpCompletionForCall(gateup_descriptor_table_id,top_k), swiglu_limit_);
         if (!gateup_ok)
             return false;
 
@@ -3159,7 +3180,7 @@ namespace llaminar2
                   down_table.num_experts,
                   down_table.weight_format,
                   device_ordinal_,
-                  stream)
+                  stream, swiglu_limit_)
             : rocmMoE_grouped_swiglu_down_native_quantised_decode_table(
                   d_down_gate_ptrs,
                   d_down_up_ptrs,
@@ -3179,7 +3200,7 @@ namespace llaminar2
                   down_table.codebook_id,
                   down_table.policy_codebook_mask,
                   device_ordinal_,
-                  stream,down_completion);
+                  stream, down_completion, swiglu_limit_);
         if (!down_ok)
             return false;
 
@@ -3325,7 +3346,7 @@ namespace llaminar2
                   table.num_experts,
                   table.weight_format,
                   device_ordinal_,
-                  getStream())
+                  getStream(), swiglu_limit_)
             : rocmMoE_grouped_swiglu_down_native_quantised_decode_table(
                   d_gate_ptrs,
                   d_up_ptrs,
@@ -3345,7 +3366,7 @@ namespace llaminar2
                   table.codebook_id,
                   table.policy_codebook_mask,
                   device_ordinal_,
-                  getStream());
+                  getStream(), nullptr, swiglu_limit_);
 
         if (ok)
         {
@@ -3504,7 +3525,7 @@ namespace llaminar2
             table.codebook_id,
             table.policy_codebook_mask,
             device_ordinal_,
-            getStream());
+            getStream(), nullptr, swiglu_limit_);
 
         if (ok)
             markDeviceWritten(output, device, getStream());
@@ -3596,7 +3617,7 @@ namespace llaminar2
             table.codebook_id,
             table.policy_codebook_mask,
             device_ordinal_,
-            getStream());
+            getStream(), swiglu_limit_);
 
         if (ok)
         {
@@ -3721,7 +3742,7 @@ namespace llaminar2
             intermediate,
             codebook_id,
             device_ordinal_,
-            getStream());
+            getStream(), swiglu_limit_);
 
         if (ok)
         {

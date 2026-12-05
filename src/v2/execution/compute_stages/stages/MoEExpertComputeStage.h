@@ -11,7 +11,9 @@
  */
 
 #pragma once
+
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include "../../../loaders/ExpertGemmRegistry.h"
 #include "../../moe/MoEOverlayParticipantResidency.h"
 
@@ -65,6 +67,7 @@ namespace llaminar2
     class DeviceMoERebalanceTransferState;
     class MoEOverlayNodeLocalRouteExchange;
     class MoEOverlayPersistentGraphStorage;
+    struct ResidentExpertPrefillWorkspace;
 
     /**
      * @brief Setup-owned CPU grouped-MoE scratch shared by one serial graph family.
@@ -327,6 +330,8 @@ namespace llaminar2
             TensorBase *up_exps = nullptr;   ///< [num_experts, intermediate, d_model]
             TensorBase *down_exps = nullptr; ///< [num_experts, d_model, intermediate]
             int expert_intermediate = 0;
+            /// DeepSeek-V4 SwiGLU operand clamp (`swiglu_clamp_exp`); 0 = plain SwiGLU.
+            ExpertSwiGLUActivationPolicy swiglu_activation;
 
             /**
              * @brief Authority used to resolve executable expert matrices.
@@ -506,6 +511,7 @@ namespace llaminar2
              * layer when this is enabled.
              */
             bool combine_shared_expert_in_verifier = false;
+            ExpertSwiGLUActivationPolicy shared_swiglu_activation;
             TensorBase *shared_gate_w = nullptr;
             TensorBase *shared_up_w = nullptr;
             TensorBase *shared_down_w = nullptr;
@@ -863,6 +869,21 @@ namespace llaminar2
 
         /** @return Immutable graph-declared parameters for declarative local-region lowering. */
         [[nodiscard]] const Params &declaration() const noexcept { return params_; }
+
+#ifdef HAVE_CUDA
+        /**
+         * @brief Prepare original whole-expert operand banks for a resident ordinary prefill consumer.
+         * @param rows The exact counted phase binding; count owner and capacity must match this stage.
+         * @param ctx Original CUDA participant context.
+         * @param stream Original explicit capture stream, before recording begins.
+         * @return Original grouped scratch and descriptor views with physical leases; the prepared
+         *         kernel owner and the graph runtime table must outlive the reader.
+         * @throws std::runtime_error On unprepared, foreign or mismatched route/workspace authority.
+         * @note This resource transition does not execute the retired grouping or projection kernels.
+         */
+        [[nodiscard]] ResidentExpertPrefillWorkspace prepareOriginalResidentPrefillOperands(
+            const DeviceRowRange &rows, IDeviceContext &ctx, void *stream);
+#endif
 
         /**
          * @brief Test whether an ownership publication would change this stage.
@@ -2182,6 +2203,8 @@ namespace llaminar2
             int intermediate = 0;
             SharedExpertOutputRole output_role = SharedExpertOutputRole::CompleteContribution;
             MoEOverlayServicePhaseHint phase = MoEOverlayServicePhaseHint::Auto; ///< Required for a local-partial graph.
+            /// DeepSeek-V4 SwiGLU operand clamp (`swiglu_clamp_shexp`); 0 = plain SwiGLU.
+            ExpertSwiGLUActivationPolicy swiglu_activation;
 
             BufferId input_buffer_id = BufferId::NORMALIZED;
             BufferId output_buffer_id = BufferId::MOE_SHARED_EXPERT_OUTPUT;

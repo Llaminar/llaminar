@@ -25,6 +25,7 @@
  * admission, including explicit phase-split and retained MTP mailboxes.
  */
 
+#include "execution/PromptEmbeddingAdmission.h"
 #include "execution/qwen4exp/PooledImmutableParticipantExecutionPolicy.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "execution/qwen4exp/PooledImmutableLocalHotTransportGeometry.h"

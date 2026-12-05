@@ -29,6 +29,17 @@ namespace llaminar2
         std::optional<LocalRegionCapturePolicy> capture_policy; ///< Defaults to @ref ComputeGraph::defaultLocalRegionCapturePolicy().
     };
 
+    /** @brief Original independently serviced mapped endpoints inside one participant-local region. */
+    struct HostedMegakernelService
+    {
+        GraphNodeRef dispatch; ///< Original packet producer.
+        GraphNodeRef cutpoint; ///< Original native cut before manual service.
+        GraphNodeRef acquire;  ///< Original mapped CPU return consumer.
+        GraphNodeRef return_publisher; ///< CPU stage publishing the exact system-visible return.
+        std::vector<GraphNodeRef> service; ///< Original CPU chain, including protocol retirement following publication.
+        std::vector<GraphNodeRef> submission_fences; ///< Exact original entry edges ordered before the original cut.
+    };
+
     /**
      * @brief Atomically validate and contract a declared local region into one megakernel node.
      * @param graph Participant-local ComputeGraph under cold construction.
@@ -38,5 +49,15 @@ namespace llaminar2
      *         collectives/manual boundaries inside the region, or cycles introduced by contraction.
      */
     GraphNodeRef lowerLocalMegakernelRegion(ComputeGraph &graph, LocalMegakernelRegionSpec spec);
+
+    /**
+     * @brief Retire the local stages around an authenticated concurrent CPU service.
+     * @param graph Original heterogeneous CUDA-authority DAG, not a follower DAG.
+     * @param spec Participant-local replacement; the retained service policy is fixed by the graph.
+     * @param service The exact original boundary witnesses in this graph.
+     * @return Existing replacement completion identity; CPU now follows its submission only.
+     */
+    GraphNodeRef lowerHostedMegakernelRegion(ComputeGraph &graph, LocalMegakernelRegionSpec spec,
+        HostedMegakernelService service);
 
 } // namespace llaminar2

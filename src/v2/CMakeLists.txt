@@ -419,6 +419,7 @@ if(HAVE_CUDA)
         # decode: eight complete, deterministic modules behind one host-only
         # dispatcher that owns the public ABI and the launch-policy state.
         kernels/cuda/gemm/CUDANativeQuantisedPrefillDispatch.cu
+        kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard1.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard2.cu
@@ -475,6 +476,9 @@ if(HAVE_CUDA)
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
+        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
@@ -1780,6 +1784,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayNodeLocalRankBatchTransport.cpp
     execution/moe/MoEOverlayNodeLocalRouteExchange.cpp
     execution/moe/MoEOverlaySparseCollective.cpp
+    execution/moe/MoEOverlayHostedDispatchArena.cpp
     execution/moe/MoEOverlayParticipantResidency.cpp
     execution/moe/SocketAwareRebalancer.cpp
     execution/moe/MoERebalanceController.cpp
@@ -1800,6 +1805,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
     execution/prefix_cache/PrefixArchivePersistence.cpp
+    execution/PromptEmbeddingAdmission.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
     execution/prefix_cache/PrefixRestoreMetadata.cpp
     execution/prefix_cache/PrefixCacheFingerprint.cpp
@@ -1858,6 +1864,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2033,6 +2040,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     collective/NativeCPUCollectiveProgram.cpp
     app/MPIProcessSession.cpp
     app/RuntimeInitPhase.cpp
+    app/PromptImageEncoderFactory.cpp
     # Subcommands
     app/commands/CommandMPI.cpp
     app/commands/BenchmarkCommand.cpp
@@ -2140,6 +2148,40 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/qwen4exp/Qwen4ExpKernels.cpp
     kernels/common/DiagnosticSnapshotCopy.cpp
     kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
+    kernels/deepseek4/DeepSeekV4Kernels.cpp
+    kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4CPUVerifierBankStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
+    models/deepseek4/DeepSeekV4Config.cpp
+    models/deepseek4/DeepSeekV4DSparkManifest.cpp
+    models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
+    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
+    models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUExactTarget.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
+    models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
+    models/deepseek4/DeepSeekV4ImagePreprocess.cpp
+    models/deepseek4/DeepSeekV4VisionEncoder.cpp
+    models/deepseek4/DeepSeekV4DeviceVisionTower.cpp
+    models/deepseek4/DeepSeekV4PromptImages.cpp
+    models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
+    models/deepseek4/DeepSeekV4BufferLayout.cpp
+    models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
+    models/deepseek4/DeepSeekV4Graph.cpp
+    models/deepseek4/DeepSeekV4AuxiliaryState.cpp
     kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp
@@ -2233,6 +2275,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/Sampler.cpp
     utils/Sha256.cpp
     utils/ChatTemplate.cpp
+    multimodal/ImageIO.cpp
+    utils/DeepSeekV4ChatEncoding.cpp
+    utils/PythonJson.cpp
     utils/ChatUI.cpp
     utils/ToolCallParser.cpp
     utils/PerfStatsCollector.cpp

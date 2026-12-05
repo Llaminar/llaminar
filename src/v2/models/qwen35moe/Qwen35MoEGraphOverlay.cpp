@@ -1,9 +1,14 @@
 /**
  * @file Qwen35MoEGraphOverlay.cpp
  * @brief ExpertOverlay routed lowering and shared-expert/residual finalization for Qwen35MoEGraph.
+ *
+ * The model's canonical prefill return policy is declared before endpoint
+ * construction so CPU publication and the continuation fold agree.
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "execution/moe/MoEOverlayHostedDispatchArena.h"
+#include "models/deepseek4/DeepSeekV4PrefillWirePolicy.h"
 
 namespace llaminar2
 {
@@ -46,6 +51,14 @@ namespace llaminar2
         const bool mapped_decode_shared_overlap = ctx.mapped_decode_shared_overlap;
         IMoERuntimeTable *const moe_runtime_table = ctx.moe_runtime_table;
         const bool ordinary_prefill_graph = ctx.ordinary_prefill_graph;
+        // DeepSeek-V4 folds exact weighted FP32 products in original FP32
+        // router-slot order. Quantizing and prefolding just the CPU subset
+        // would change the layer arithmetic when a route changes owner.
+        const auto prefill_return_wire = config_.deepseek_v4
+            ? deepseek4::kPrefillReturnWire
+            : MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+        const bool permits_prefill_fixed_point =
+            prefill_return_wire == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
         const MoEOverlayNodeLocalRouteTransport node_local_route_transport = ctx.node_local_route_transport;
         ILocalTPContext *const local_tp_ctx = ctx.local_tp_ctx;
         IGlobalTPContext *const global_tp_ctx = ctx.global_tp_ctx;
@@ -301,6 +314,8 @@ namespace llaminar2
                         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, *owner_map_lifetime,
                             source, layer_idx, device_state_publication_stream);
                         MoEIntermediateShardPipelineParams local;
+                        if (config_.deepseek_v4)
+                            local.swiglu_activation = config_.deepseek_v4->layer(layer_idx).routedSwiGLU;
                         local.family = declaration->family();
                         local.runtime = runtime;
                         local.kernel_owner = routed_pipeline_kernel_owner;
@@ -494,6 +509,7 @@ namespace llaminar2
                 std::string dispatch_dependency =
                     prefix + "moe_routing";
                 bool host_dispatch_path_materialized = false;
+                bool owns_counted_hosted_dispatch = false;
                 const auto ensure_host_dispatch_path = [&]()
                 {
                     if (host_dispatch_path_materialized)
@@ -502,6 +518,10 @@ namespace llaminar2
                         requiresSingleNativeExecutable(graph.nativeCaptureEnvelope()))
                         throw std::logic_error(
                             "Captured device-owned expert routing cannot create a host dispatch endpoint");
+                    const auto hosted = hostedDispatchTopologyForForward(device);
+                    if (hosted && (batch_size != 1 || mtp_sidecar_context || predictor || distributed_overlay ||
+                        !sparse_graph_contract.ownsDispatchAuthority() || !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope())))
+                        throw std::logic_error("DeepSeek-V4 admitted hosted continuation lost its original sparse ticket authority");
                     if (sparse_graph_contract.ownsDispatchAuthority() &&
                         device.is_gpu())
                     {
@@ -550,6 +570,31 @@ namespace llaminar2
                         ticket_params.top_k = config_.moe.top_k;
                         ticket_params.d_model = config_.d_model;
                         ticket_params.ticket_storage = dispatch_ticket_storage;
+
+                        // Original co-located CPU service needs the route records
+                        // of each live token but hidden bytes only for rows it
+                        // will compute. An MPI relay is a different consumer.
+                        if (hosted)
+                        {
+                            if (!moe_runtime_table)
+                                throw std::logic_error("Original hosted dispatch has no device placement authority");
+                            const auto placement = moe_runtime_table->overlayRoutePlacementBinding(layer_idx);
+                            if (!placement.valid())
+                                throw std::logic_error("Original hosted dispatch cannot acquire its placement bank");
+                            const auto rows = modelExtensionRows(total_tokens, device);
+                            if (rows.liveRows)
+                            {
+                                const auto *count = std::get_if<Qwen4ExpNativeIntInput>(&rows.liveRows->value);
+                                if (!count || count->owner != device || count->capacity != 1 || !count->data)
+                                    throw std::logic_error("Hosted dispatch lost the original device live-row scalar");
+                                ticket_params.active_row_count_device = count->data;
+                            }
+                            else
+                                ticket_params.active_row_count_device = nullptr;
+                            ticket_params.retained_hosted_dispatch = {placement,
+                                hostedDispatchArenaForContinuation(*hosted, *owner_map_lifetime)};
+                            owns_counted_hosted_dispatch = true;
+                        }
 
                         dispatch_ticket_publish_name =
                             prefix + "moe_overlay_ticket_publish";
@@ -1228,6 +1273,8 @@ namespace llaminar2
                     local_params.d_model = config_.d_model;
                     local_params.expert_intermediate = expert_intermediate;
                     local_params.layer_idx = layer_idx;
+                    local_params.swiglu_activation = config_.deepseek_v4
+                        ? config_.deepseek_v4->layer(layer_idx).routedSwiGLU : ExpertSwiGLUActivationPolicy{};
                     local_params.expert_mask = std::move(participant_mask);
                     local_params.prepared_store = prepared_weight_store_;
                     local_params.physical_memory_authority = prepared_weight_store_
@@ -2292,6 +2339,8 @@ namespace llaminar2
                             local_params.d_model = config_.d_model;
                             local_params.expert_intermediate = expert_intermediate;
                             local_params.layer_idx = layer_idx;
+                            local_params.swiglu_activation = config_.deepseek_v4
+                                ? config_.deepseek_v4->layer(layer_idx).routedSwiGLU : ExpertSwiGLUActivationPolicy{};
                             local_params.expert_mask = std::move(participant_mask);
                             local_params.prepared_store = prepared_weight_store_;
                             local_params.physical_memory_authority = prepared_weight_store_
@@ -2413,7 +2462,7 @@ namespace llaminar2
                                             ? nullptr : mappedOverlayTicketArenaForDevice(device),
                                         joint_contributor ? MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion
                                                           : MoEOverlayCanonicalRouteTicketPayload::CanonicalRows);
-                                if (ordinary_prefill_graph && !mtp_sidecar_context &&
+                                if (permits_prefill_fixed_point && ordinary_prefill_graph && !mtp_sidecar_context &&
                                     total_tokens > 1 && !mapped_intermediate_shards &&
                                     !joint_contributor)
                                 {
@@ -3001,7 +3050,7 @@ namespace llaminar2
                     return true;
                 }();
                 const bool fold_uses_fixed_point_canonical_routes =
-                    captured_local_tp_continuation &&
+                    permits_prefill_fixed_point && captured_local_tp_continuation &&
                     node_local_route_transport ==
                         MoEOverlayNodeLocalRouteTransport::MappedSparse &&
                     ordinary_prefill_graph && !mtp_sidecar_context &&
@@ -3033,8 +3082,13 @@ namespace llaminar2
                         consume_params.bucket_rows = total_tokens;
                         consume_params.top_k = config_.moe.top_k;
                         consume_params.d_model = config_.d_model;
-                        consume_params.canonical_route_ticket_storage =
-                            pending.storage;
+                        consume_params.canonical_route_ticket_storage = pending.storage;
+                        // A bounded CTA or contributor-completion ticket has no
+                        // mutable body. Larger payloads use the CPU's exact
+                        // released live count, never the canonical bank size.
+                        if (owns_counted_hosted_dispatch && !pending.storage->metadataOnly() &&
+                            pending.storage->routeCapacity() > kCUDACanonicalTicketBoundedSlots)
+                            consume_params.canonical_work = MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows;
 
                         const std::string consume_name =
                             prefix +
@@ -4639,6 +4693,8 @@ namespace llaminar2
 
             SharedExpertFFNStage::Params shared_params;
             shared_params.device_id = shared_device;
+            shared_params.swiglu_activation = config_.deepseek_v4
+                ? config_.deepseek_v4->layer(layer_idx).sharedSwiGLU : ExpertSwiGLUActivationPolicy{};
             shared_params.input = buffers.normalized;
             shared_params.gate_w = layer.shared_expert_gate;
             shared_params.up_w = layer.shared_expert_up;

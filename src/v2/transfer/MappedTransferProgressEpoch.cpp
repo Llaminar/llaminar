@@ -167,6 +167,7 @@ namespace llaminar2
     {
         if (!config_.device.is_cuda()) return {};
         return {.authority_identity = this, .device = device(),
+            .co_residency = NativeCoResidencyReservation::reserveProcessors(kMappedTransferCapturedServiceBlocks),
             .create = [epoch = shared_from_this()]
             { return std::make_unique<CapturedBranch>(epoch); }};
     }

@@ -1,0 +1,321 @@
+/**
+ * @file DeepSeekV4PrefillIngressReplay.inc
+ * @brief Replay original fixed-format operands and live position prefixes through the retained ingress.
+ *
+ * The scope is its numerical and compact-bank cut, not complete serving. The
+ * original separate arithmetic and pool/carry programs serve as controls;
+ * dirty guards authenticate empty and shrinking native replay.
+ */
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
+#include <tuple>
+
+/** @test W, HCA and CSA ingress retain FP32 and compact publications across one changing device count. */
+TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
+{
+    namespace backend = llaminar2::deepseek4::cuda;
+    namespace projection = llaminar2::cuda;
+    int ordinal = -1;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    const auto device = llaminar2::DeviceId::cuda(ordinal);
+    ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
+    ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
+    constexpr int hidden = 256, hc = 4, mixWidth = (2 + hc) * hc, heads = 3, dim = 128;
+    constexpr int rank = 128, idxHeads = 2, idxDim = 128, wide = 2 * dim;
+    constexpr int capacity = 19;
+    DeviceBuffer<std::int32_t> count(3);
+    const RowExtent row{capacity, count.data + 1};
+    const auto live = llaminar2::DeviceRowRange::deviceCounted(capacity, count.data + 1);
+    enum Region { Mixes, Normalized, Post, Comb, QueryA, QueryB, RawKV, CompKV, CompScore,
+                  IndexKV, IndexScore, IndexWeights, IndexQuery, RegionCount };
+    const std::array<int, RegionCount> widths{mixWidth, hidden, hc, hc * hc, rank, heads * dim, dim,
+        wide, wide, 2 * idxDim, 2 * idxDim, idxHeads, idxHeads * idxDim};
+    std::array<std::unique_ptr<DeviceBuffer<float>>, RegionCount> banks;
+    for (unsigned i = 0u; i < RegionCount; ++i)
+        banks[i] = std::make_unique<DeviceBuffer<float>>(capacity * widths[i] + 2u);
+    const auto ptr = [&](Region region) { return banks[region]->data + 1; };
+    DeviceBuffer<float> trunk(capacity * hc * hidden), scale(3), base(mixWidth), gain(hidden), queryGain(rank), rawGain(dim);
+    DeviceBuffer<float> reducedFFN(capacity * hidden);
+    upload(reducedFFN, randomVector(reducedFFN.count, 1114, 0.125f));
+    DeviceBuffer<std::int32_t> positions(capacity);
+    DeviceBuffer<float> matrix(heads * dim * hc * hidden), partials(capacity * 2u * dim * hidden / 32u);
+    DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
+    DeviceBuffer<std::int8_t> codes(capacity * hidden);
+    DeviceBuffer<float> scales(capacity * hidden / 32);
+    DeviceBuffer<std::int32_t> sums(scales.count);
+    DeviceBuffer<const float *> aRefs(1), bRefs(1);
+    DeviceBuffer<float *> cRefs(1);
+    upload(matrix, randomVector(matrix.count, 942, 0.02f));
+    std::vector<std::uint16_t> half(halfMatrix.count);
+    const auto halfReference = randomVector(half.size(), 921, 0.03f);
+    for (std::size_t word = 0; word < half.size(); ++word)
+        half[word] = static_cast<std::uint16_t>(qat::bitsOf(halfReference[word]) >> 16);
+    upload(halfMatrix, half);
+    upload(scale, std::vector<float>{0.25f, 0.50f, 0.375f});
+    upload(base, randomVector(base.count, 934, 0.05f));
+    upload(gain, std::vector<float>(gain.count, 0.875f));
+    upload(queryGain, std::vector<float>(queryGain.count, 1.125f));
+    upload(rawGain, std::vector<float>(rawGain.count, 0.93125f));
+    const auto positiveRope = RopePolicy::make(64, 10000.0f, 0, 1.0f, 32.0f, 1.0f);
+    const RopePolicy noRope{};
+    const auto projected = [&](Region r, int width) {
+        return backend::DecodeProjectionOutput{projection::FloatingDecodeProjection{
+            projection::FloatingDecodeProjection::Encoding::FP32, matrix.data, widths[r], width}, ptr(r), widths[r]};
+    };
+    const auto nativeA = llaminar2::test::quantizedVerifierFormat("Q8_0").create({rank, hidden}, 207);
+    auto preparedA = llaminar2::test::makeGpuPreparedGemm(nativeA.get(), device, "dsv4.qfn.ingress.queryA");
+    const auto nativeKV = llaminar2::test::quantizedVerifierFormat("Q4_K").create({dim, hidden}, 208);
+    auto preparedKV = llaminar2::test::makeGpuPreparedGemm(nativeKV.get(), device, "dsv4.qfn.ingress.rawKV");
+    llaminar2::DeviceNativeQuantisedMatrixDesc aDesc, kvDesc;
+    ASSERT_TRUE(preparedA.kernel->inspectPreparedNativeQuantisedMatrixDesc(aDesc));
+    ASSERT_TRUE(preparedKV.kernel->inspectPreparedNativeQuantisedMatrixDesc(kvDesc));
+    const std::unique_ptr<CUDAPrefillContext, decltype(&cudaPrefillContext_destroy)> context(
+        cudaPrefillContext_create(ordinal), cudaPrefillContext_destroy);
+    ASSERT_TRUE(context);
+    cudaPrefillContext_bindWorkspace(context.get(), partials.data, partials.count * sizeof(float));
+
+    const auto project = [&](const backend::DecodeProjectionOutput &p, const float *input, int width, int rows) {
+        if (const auto *native = std::get_if<projection::NativeDecodeProjection>(&p.weights))
+        {
+            const auto &w = native->weights;
+            ASSERT_TRUE(cudaQuantGemm_quantizeActivationsBlockwiseWithSums(input, codes.data, scales.data, sums.data,
+                rows, width, ordinal, stream_));
+            ASSERT_TRUE(cudaNativeQuantisedPrefill_fp32_withPolicy(codes.data, w.payload,
+                llaminar2::native_quantised_scale::metadataPlanes(w), p.output, scales.data, sums.data,
+                rows, p.columns, width, 1.0f, 0.0f, nullptr, nullptr, w.codebook_id, w.arithmeticPolicyCodebookId(),
+                ordinal, stream_, context.get()));
+        }
+        else
+        {
+            using Enc = projection::FloatingDecodeProjection::Encoding;
+            const auto &w = std::get<projection::FloatingDecodeProjection>(p.weights);
+            const float *hostA[]{input};
+            const float *hostB[]{static_cast<const float *>(w.weights)};
+            float *hostC[]{p.output};
+            ASSERT_TRUE(cudaFp32_stage_batched_projection_pointers(aRefs.data, bRefs.data, cRefs.data,
+                hostA, hostB, hostC, 1, ordinal, stream_));
+            if (w.encoding == Enc::FP32)
+                ASSERT_TRUE(cudaFp32_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                    rows, p.columns, width, 1, ordinal, stream_));
+            else
+                ASSERT_TRUE(cudaFp32x16_tiny_batched_projection(aRefs.data, bRefs.data, cRefs.data,
+                    rows, p.columns, width, 1, w.encoding == Enc::BF16 ? 1 : 0, ordinal, stream_));
+        }
+    };
+    /** @brief One original carried replay image with poisoned guards around the exact writable views. */
+    struct CompactArchive
+    {
+        CompressorGeometry geometry;
+        DeviceBuffer<float> kv, score, ape;
+        DeviceBuffer<std::uint8_t> pooled;
+        std::vector<float> initialKV, initialScore;
+        std::vector<std::uint8_t> initialPool;
+
+        explicit CompactArchive(CompressorGeometry g)
+            : geometry(g), kv(g.stateRows() * g.projectionWidth() + 2), score(kv.count),
+              ape(g.ratio * g.projectionWidth()), pooled(g.poolRows * g.entryBytes() + 32),
+              initialKV(randomVector(kv.count, 1104, 0.125f)), initialScore(randomVector(score.count, 1105, 0.25f)),
+              initialPool(pooled.count, 0xD5u) {}
+    };
+    for (const int ratio : {0, 128, 4})
+    {
+        SCOPED_TRACE(ratio);
+        backend::DecodeIngressBinding inv{
+            .mixes = projected(Mixes, hc * hidden),
+            .read = {.extent = row, .hc = hc, .hidden = hidden, .trunk = trunk.data, .mixes = ptr(Mixes),
+                     .scale = scale.data, .base = base.data, .gain = gain.data, .output = ptr(Normalized),
+                     .post = ptr(Post), .comb = ptr(Comb)},
+            .queryA = {projection::NativeDecodeProjection{aDesc}, ptr(QueryA), rank},
+            .queryBottleneck = {row, 1, rank, true, 1e-6f, queryGain.data, noRope, false, ActivationQuant::None,
+                                positions.data, ptr(QueryA)},
+            .queryB = {projection::FloatingDecodeProjection{projection::FloatingDecodeProjection::Encoding::BF16,
+                        halfMatrix.data, heads * dim, rank}, ptr(QueryB), heads * dim},
+            .queryFinish = {row, heads, dim, true, 1e-6f, nullptr, positiveRope, false, ActivationQuant::None,
+                            positions.data, ptr(QueryB)},
+            .rawKV = {projection::NativeDecodeProjection{kvDesc}, ptr(RawKV), dim},
+            .rawFinish = {row, 1, dim, true, 1e-6f, rawGain.data, positiveRope, false, ActivationQuant::FP8NopeBF16Rope,
+                          positions.data, ptr(RawKV)},
+            .codes = {codes.data, codes.count}, .scales = {scales.data, scales.count}};
+        if (ratio != 0)
+        {
+            auto a = projected(CompKV, hidden);
+            auto b = projected(CompScore, hidden);
+            if (ratio == 128)
+            {
+                a.columns = b.columns = dim;
+                std::get<projection::FloatingDecodeProjection>(a.weights).columns = dim;
+                std::get<projection::FloatingDecodeProjection>(b.weights).columns = dim;
+            }
+            inv.compressor = backend::DecodeCompressorInputs{a, b};
+        }
+        if (ratio == 4)
+            inv.indexer = backend::DecodeIndexerInputs{
+                {projected(IndexKV, hidden), projected(IndexScore, hidden)}, projected(IndexWeights, hidden),
+                projected(IndexQuery, rank), {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
+                    ActivationQuant::HadamardFP4, positions.data, ptr(IndexQuery)}};
+        std::optional<CompactArchive> compressed, indexer;
+        if (ratio) compressed.emplace(CompressorGeometry{ratio, dim, 4224 / ratio, CompressedStream::Attention, 64});
+        if (ratio == 4) indexer.emplace(CompressorGeometry{4, idxDim, 1056, CompressedStream::Indexer, 0});
+        const auto bindArchive = [&](CompactArchive &a, const backend::DecodeCompressorInputs &projection) {
+            upload(a.ape, randomVector(a.ape.count, 1106, 0.03f));
+            auto *const kv = a.kv.data + 1, *const score = a.score.data + 1;
+            return backend::IngressCompactStateBinding{{row, a.geometry, positions.data, projection.kv.output,
+                projection.score.output, a.ape.data, kv, score, rawGain.data, 1.e-6f,
+                positiveRope, a.pooled.data + 16}, kv, score};
+        };
+        backend::PrefillIngressBinding binding{live, inv};
+        if (ratio == 4)
+        {
+            binding.priorFFN = HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
+            auto foreignPrior = binding;
+            foreignPrior.priorFFN->extent.liveRows = count.data;
+            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreignPrior, 9u), std::invalid_argument);
+        }
+        if (compressed) binding.compressedAttention = bindArchive(*compressed, *inv.compressor);
+        if (indexer) binding.compressedIndexer = bindArchive(*indexer, inv.indexer->compressor);
+        auto foreign = binding;
+        foreign.operators.rawFinish.extent.liveRows = count.data;
+        EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+        if (compressed)
+        {
+            foreign = binding;
+            ++foreign.compressedAttention->stateKV;
+            EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, foreign, 9u), std::invalid_argument);
+        }
+        // Replay the same archived state through the physically reserved
+        // competitive ingress case as well as the unreserved W/HCA cases.
+        const auto reserve = ratio == 4
+            ? llaminar2::NativeCoResidencyReservation::reserveProcessors(1u)
+            : llaminar2::NativeCoResidencyReservation::none();
+        EXPECT_THROW(backend::PrefillIngressProgram::prepare(device, binding, 9u,
+            llaminar2::NativeCoResidencyReservation::reserveProcessors(~0u)), std::invalid_argument);
+        const auto candidateProgram = backend::PrefillIngressProgram::prepare(device, binding, 9u, reserve);
+        llaminar2::CUDAGraphCapture candidate(stream_, ordinal);
+        EXPECT_THROW(candidateProgram.record(stream_, 8u), std::invalid_argument);
+        ASSERT_TRUE(candidate.beginCapture());
+        candidateProgram.record(stream_, 9u);
+        ASSERT_TRUE(candidate.endCapture());
+        EXPECT_EQ(candidate.computeNodeCount(), 2u);
+        ASSERT_TRUE(candidate.instantiate());
+        EXPECT_EQ(candidate.loweredLiveLaunchSiteCount(), 1u);
+
+        // The fixed-format operators are the arithmetic oracle, not the legacy
+        // shape-selected cuBLAS FP32 path. Every positive frame borrows a true
+        // recorded row prefix at its original positions; empty is no work.
+        for (const auto [rows, seed, start] : {std::tuple{19, 349, 3}, {7, 351, 2052}, {0, 0, 0},
+                                               {1, 352, 2176}, {19, 349, 3}, {0, 0, 0}, {8, 353, 4092}})
+        {
+            SCOPED_TRACE(rows);
+            const auto record = randomVector(trunk.count, seed, 0.23f);
+            constexpr float sentinel = -911.125f;
+            constexpr std::int32_t guard = 2039832847;
+            const auto reset = [&] {
+                for (auto &bank : banks) upload(*bank, std::vector<float>(bank->count, sentinel));
+                if (binding.priorFFN)
+                {
+                    for (auto region : {Post, Comb})
+                    {
+                        auto data = std::vector<float>(banks[region]->count, sentinel);
+                        std::fill_n(data.data() + 1, rows * widths[region], 0.25f);
+                        upload(*banks[region], data);
+                    }
+                }
+                for (auto *archive : {compressed ? &*compressed : nullptr, indexer ? &*indexer : nullptr})
+                    if (archive)
+                    {
+                        upload(archive->kv, archive->initialKV);
+                        upload(archive->score, archive->initialScore);
+                        upload(archive->pooled, archive->initialPool);
+                    }
+            };
+            const auto snapshot = [&] {
+                std::vector<std::vector<std::uint8_t>> bytes;
+                const auto append = [&](const auto &buffer) {
+                    const auto copy = download(buffer);
+                    const auto *const begin = reinterpret_cast<const std::uint8_t *>(copy.data());
+                    bytes.emplace_back(begin, begin + copy.size() * sizeof(copy[0]));
+                };
+                for (auto *archive : {compressed ? &*compressed : nullptr, indexer ? &*indexer : nullptr})
+                    if (archive)
+                    {
+                        append(archive->kv); append(archive->score); append(archive->pooled);
+                    }
+                return bytes;
+            };
+            const auto replayPosition = [&] {
+                std::vector<std::int32_t> pos(positions.count, -1);
+                for (int i = 0; i < rows; ++i) pos[i] = start + i;
+                return pos;
+            }();
+            upload(trunk, record);
+            upload(positions, replayPosition);
+            reset();
+            if (rows != 0)
+            {
+                auto oracle = inv;
+                const RowExtent fixed{rows, nullptr};
+                oracle.read.extent = fixed;
+                oracle.queryBottleneck.extent = fixed;
+                oracle.queryFinish.extent = fixed;
+                oracle.rawFinish.extent = fixed;
+                if (binding.priorFFN)
+                {
+                    auto hc = *binding.priorFFN;
+                    hc.extent = fixed;
+                    gpu_->hcWrite(hc, stream_);
+                }
+                ASSERT_NO_FATAL_FAILURE(project(oracle.mixes, trunk.data, hc * hidden, rows));
+                gpu_->hcRead(oracle.read, stream_);
+                ASSERT_NO_FATAL_FAILURE(project(oracle.queryA, ptr(Normalized), hidden, rows));
+                ASSERT_NO_FATAL_FAILURE(project(oracle.rawKV, ptr(Normalized), hidden, rows));
+                gpu_->headNormRope(oracle.queryBottleneck, stream_);
+                gpu_->headNormRope(oracle.rawFinish, stream_);
+                ASSERT_NO_FATAL_FAILURE(project(oracle.queryB, ptr(QueryA), rank, rows));
+                gpu_->headNormRope(oracle.queryFinish, stream_);
+                if (oracle.compressor)
+                {
+                    ASSERT_NO_FATAL_FAILURE(project(oracle.compressor->kv, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(project(oracle.compressor->score, ptr(Normalized), hidden, rows));
+                }
+                if (auto &i = oracle.indexer)
+                {
+                    i->queryFinish.extent = fixed;
+                    ASSERT_NO_FATAL_FAILURE(project(i->compressor.kv, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(project(i->compressor.score, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(project(i->weights, ptr(Normalized), hidden, rows));
+                    ASSERT_NO_FATAL_FAILURE(project(i->query, ptr(QueryA), rank, rows));
+                    gpu_->headNormRope(i->queryFinish, stream_);
+                }
+                for (const auto *state : {&binding.compressedAttention, &binding.compressedIndexer})
+                    if (*state)
+                    {
+                        const auto &s = **state;
+                        auto pool = s.pool;
+                        pool.extent = fixed;
+                        gpu_->compressorPool(pool, stream_);
+                        gpu_->compressorStore({fixed, pool.geometry, pool.positions, pool.kv, pool.score,
+                            pool.ape, s.stateKV, s.stateScore}, stream_);
+                    }
+            }
+            const auto archiveOracle = snapshot();
+            std::array<std::vector<float>, RegionCount> original;
+            for (unsigned i = 0u; i < RegionCount; ++i) original[i] = download(*banks[i]);
+            const auto trunkOracle = download(trunk);
+            reset();
+            upload(trunk, record);
+            upload(count, std::vector<std::int32_t>{guard, rows, guard});
+            ASSERT_TRUE(candidate.launch());
+            EXPECT_EQ(download(trunk), trunkOracle);
+            EXPECT_EQ(download(count), (std::vector<std::int32_t>{guard, rows, guard}));
+            EXPECT_EQ(download(positions), replayPosition);
+            EXPECT_EQ(snapshot(), archiveOracle) << "compact banks including old carry, interval bytes and guards";
+            for (unsigned i = 0u; i < RegionCount; ++i)
+            {
+                const auto actual = download(*banks[i]);
+                EXPECT_EQ(std::memcmp(original[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                EXPECT_EQ(actual.front(), sentinel) << i;
+                EXPECT_TRUE(std::all_of(actual.begin() + 1u + rows * widths[i], actual.end(),
+                    [](float value) { return value == sentinel; })) << i;
+            }
+        }
+    }
+}

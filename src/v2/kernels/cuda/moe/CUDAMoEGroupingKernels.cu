@@ -3,6 +3,9 @@
  * @brief CUDA MoE token grouping, active-expert compaction, prefill LLEP assignment, and descriptor materialization kernels.
  */
 #include "CUDAMoERebalanceCommon.cuh"
+#include "CUDAResidentOwnerGrouping.cuh"
+#include "CUDAResidentDecodeRoutes.cuh"
+#include "CUDAStableExpertRowScatter.cuh"
 
 namespace
 {
@@ -210,9 +213,9 @@ namespace
         uint32_t local_bit,
         int expert,
         int num_experts,
-        DeviceNativeQuantisedMatrixDesc *__restrict__ gate_descs,
-        DeviceNativeQuantisedMatrixDesc *__restrict__ up_descs,
-        DeviceNativeQuantisedMatrixDesc *__restrict__ down_descs,
+        void *__restrict__ gate_descs,
+        void *__restrict__ up_descs,
+        void *__restrict__ down_descs,
         llaminar2::DeviceMoEWeightFormat expected_format,
         llaminar2::DeviceMoEProjectionSet expected_projections,
         llaminar2::CUDAMoERuntimeGateContract gate_contract = {})
@@ -246,15 +249,12 @@ namespace
                 FAIL_FAST_INCOMPLETE_LLEP_TRANSFER("QFN Gate/Up runtime plan has incompatible native operands");
                 return false;
             }
-            gate_descs[expert] = local_ready
-                                     ? desc.gate
-                                     : DeviceNativeQuantisedMatrixDesc{};
-            up_descs[expert] = local_ready
-                                   ? desc.up
-                                   : DeviceNativeQuantisedMatrixDesc{};
-            down_descs[expert] = local_ready
-                                     ? desc.down
-                                     : DeviceNativeQuantisedMatrixDesc{};
+            auto *const packedGate = static_cast<DeviceNativeQuantisedMatrixDesc *>(gate_descs);
+            auto *const packedUp = static_cast<DeviceNativeQuantisedMatrixDesc *>(up_descs);
+            auto *const packedDown = static_cast<DeviceNativeQuantisedMatrixDesc *>(down_descs);
+            packedGate[expert] = local_ready ? desc.gate : DeviceNativeQuantisedMatrixDesc{};
+            packedUp[expert] = local_ready ? desc.up : DeviceNativeQuantisedMatrixDesc{};
+            packedDown[expert] = local_ready ? desc.down : DeviceNativeQuantisedMatrixDesc{};
         }
         else
         {
@@ -1702,6 +1702,21 @@ namespace
                 1ULL);
         }
     }
+    /** @brief Bind original standalone diagnostics to the shared stable scatter. */
+    __device__ __forceinline__ void scatterRuntimeExpertRows(DeviceMoELayerRuntimeView *runtime,
+        int *original_to_grouped, int current_slots, int max_slots, int expert,
+        llaminar2::device_integer_scan::Scratch<kThreads> &scan)
+    {
+        llaminar2::cuda::moe::scatterStableExpertRows<kThreads, true>(
+            runtime, original_to_grouped, current_slots, max_slots, expert, scan,
+            [&](int prefix, int count) {
+                printf("runtime_group_scan_scatter_invalid_range "
+                       "participant=%u expert=%d prefix=%d count=%d max_slots=%d\n",
+                       runtime->participant_id, expert, prefix, count, max_slots);
+                FAIL_FAST_INCOMPLETE_LLEP_TRANSFER(
+                    "runtime grouped route prefix exceeds the published capacity");
+            });
+    }
 
     /**
      * @brief Publish expert offsets and scatter routes in one deterministic launch.
@@ -1741,64 +1756,7 @@ namespace
             return;
 
         __shared__ llaminar2::device_integer_scan::Scratch<kThreads> scan;
-        int preceding_count = 0;
-        for (int preceding_expert = static_cast<int>(threadIdx.x);
-             preceding_expert < expert; preceding_expert += kThreads)
-            preceding_count += runtime->expert_counts[preceding_expert];
-        const int prefix = llaminar2::device_integer_scan::exclusive(preceding_count, scan).total;
-        const int count = runtime->expert_counts[expert];
-        if (prefix < 0 || count < 0 || prefix + count > max_slots)
-        {
-            if (threadIdx.x == 0)
-            {
-                printf("runtime_group_scan_scatter_invalid_range "
-                       "participant=%u expert=%d prefix=%d count=%d max_slots=%d\n",
-                       runtime->participant_id,
-                       expert,
-                       prefix,
-                       count,
-                       max_slots);
-                FAIL_FAST_INCOMPLETE_LLEP_TRANSFER(
-                    "runtime grouped route prefix exceeds the published capacity");
-            }
-            return;
-        }
-        if (threadIdx.x == 0)
-            runtime->expert_offsets[expert] = prefix;
-        // Empty experts still publish their prefix, but do not rescan every
-        // route. This return is block-uniform after the cooperative prefix.
-        if (count == 0)
-            return;
-        const int expert_end = prefix + count;
-        const int participant_id = static_cast<int>(runtime->participant_id);
-        int running_count = 0;
-
-        // Slots beyond current_slots cannot be retained. The preceding clear
-        // owns padded outputs; grouping need not read that unused capacity.
-        for (int chunk_start = 0; chunk_start < current_slots; chunk_start += kThreads)
-        {
-            const int slot = chunk_start + threadIdx.x;
-            const int keep =
-                slot < current_slots &&
-                runtime->route_expert_ids[slot] == expert &&
-                runtime->route_participant_ids[slot] == participant_id;
-
-            const auto local = llaminar2::device_integer_scan::exclusive(keep, scan);
-
-            if (keep)
-            {
-                const int dest = prefix + running_count + local.exclusive;
-                if (dest < expert_end)
-                {
-                    runtime->grouped_token_ids[dest] = slot;
-                    runtime->grouped_route_weights[dest] = runtime->route_weights[slot];
-                    original_to_grouped[slot] = dest;
-                }
-            }
-            // Every lane carries the same chunk total. Prefixes keep the exact
-            // ascending route order without a lane-zero flag scan.
-            running_count += local.total;
-        }
+        scatterRuntimeExpertRows(runtime, original_to_grouped, current_slots, max_slots, expert, scan);
     }
 
     __global__ void prefill_llep_count_expert_routes_runtime_kernel(
@@ -3024,6 +2982,251 @@ namespace
     }
 
 } // namespace
+
+namespace llaminar2::cuda::moe
+{
+namespace
+{
+    /** @brief Resolve only the retained original execution bank, trap without a diagnostic call frame. */
+    __device__ __forceinline__ std::uint32_t residentDecodeBank(const DeviceMoELayerRuntimeView *runtime,
+        int experts, int topK, RoutedExpertRowExecutionPolicy role)
+    {
+        if (!runtime || runtime->intermediate_shard.enabled() != (role == RoutedExpertRowExecutionPolicy::IntermediateShardLocal) ||
+            runtime->participant_id >= runtime->participant_count ||
+            !runtime_participant_bit(runtime->participant_id) || experts <= 0 || experts > kDeviceMoEMaxExperts ||
+            topK <= 0 || topK > kMaxTopK || topK > experts) __trap();
+        const auto bank = runtime_execution_bank(runtime);
+        if (!runtime_shape_ok(runtime, bank, experts, topK)) __trap();
+        return bank;
+    }
+}
+
+/** @copydoc llaminar2::cuda::moe::detail::publishResidentDecodeRoutePlanLanes */
+__device__ void detail::publishResidentDecodeRoutePlanLanes(const ResidentDecodeRoutes &routes)
+{
+    const auto slot = static_cast<int>(threadIdx.x);
+    if (slot >= routes.topK) return;
+    auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(routes.runtime);
+    const auto index = residentDecodeBank(runtime, routes.experts, routes.topK, routes.ownership);
+    const bool sharded = routes.ownership == RoutedExpertRowExecutionPolicy::IntermediateShardLocal;
+    if (!routes.ids || !routes.weights || !runtime_route_assignment_ledger_ok(runtime, routes.topK) ||
+        (routes.ownership != RoutedExpertRowExecutionPolicy::FullyReplicatedLocal &&
+         routes.ownership != RoutedExpertRowExecutionPolicy::ParticipantAssigned && !sharded) ||
+        (sharded && (routes.peer != ResidentDecodePeer::DeviceOnly || routes.publishHistogram)) ||
+        (routes.peer != ResidentDecodePeer::DeviceOnly && routes.peer != ResidentDecodePeer::ColocatedCPU)) __trap();
+    const auto &bank = runtime_placement_banks(runtime)[index];
+    const auto value = routes.ids[slot];
+    if (!(value >= 0.f && value < static_cast<float>(routes.experts))) __trap();
+    const int id = static_cast<int>(value);
+    if (value != static_cast<float>(id)) __trap();
+    const auto participant = static_cast<int>(runtime->participant_id);
+    int assigned;
+    if (sharded)
+    {
+        const auto row = runtime_intermediate_shard_row(runtime, bank, id);
+        if (row.disposition != MoEIntermediateShardRowDisposition::Local) __trap();
+        assigned = row.participant;
+    }
+    else assigned = routes.ownership == RoutedExpertRowExecutionPolicy::FullyReplicatedLocal
+        ? participant : runtime_expert_owner(bank, id);
+    const bool local = assigned == participant;
+    if ((!local && (routes.peer != ResidentDecodePeer::ColocatedCPU || assigned != -1)) ||
+        (routes.ownership == RoutedExpertRowExecutionPolicy::ParticipantAssigned &&
+         runtime_multi_resident_expert_count(bank) != 0u)) __trap();
+    if (local)
+    {
+        const auto &w = bank.experts[id];
+        const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+        if (!bank.local_compute_mask[id] || (!sharded && !(bank.resident_participant_mask[id] & runtime_participant_bit(participant))) ||
+            w.local_slot < 0 || w.weight_format != routes.expectedFormat || !deviceMoEExpertProjectionReady(w, projections)) __trap();
+    }
+    runtime->topk_expert_ids[slot] = local ? id : -1;
+    runtime->topk_weights[slot] = local ? routes.weights[slot] : 0.0f;
+    runtime->route_participant_ids[slot] = assigned;
+    if (routes.publishHistogram && runtime_histogram_admits_rows(*runtime))
+    {
+        auto *const selected = runtime_selected_histogram(*runtime, 0u);
+        auto *const executed = runtime_local_histogram(*runtime, 0u);
+        if (!selected || !executed) __trap();
+        atomicAdd(reinterpret_cast<unsigned long long *>(selected + id), 1ull);
+        if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + id), 1ull);
+    }
+}
+
+/** @copydoc llaminar2::cuda::moe::residentDecodeLocalSlotIds */
+__device__ const int *residentDecodeLocalSlotIds(const ResidentDecodeRoutes &routes)
+{
+    const auto *const runtime = reinterpret_cast<const DeviceMoELayerRuntimeView *>(routes.runtime);
+    if (!runtime || routes.topK <= 0 || routes.topK > kMaxTopK) __trap();
+    return runtime->topk_expert_ids;
+}
+
+namespace
+{
+    /** @return Original complete expert descriptor from this parent\'s published local slot. */
+    __device__ __forceinline__ const DeviceMoEExpertDescriptorView &residentLocalDecodeExpert(
+        const ResidentDecodeRoutes &routes, int slot)
+    {
+        const auto *const runtime = reinterpret_cast<const DeviceMoELayerRuntimeView *>(routes.runtime);
+        const auto index = residentDecodeBank(runtime, routes.experts, routes.topK, routes.ownership);
+        if (slot < 0 || slot >= routes.topK) __trap();
+        const int id = runtime->topk_expert_ids[slot];
+        if (id < 0 || id >= routes.experts) __trap();
+        return runtime_placement_banks(runtime)[index].experts[id];
+    }
+}
+
+/** @copydoc llaminar2::cuda::moe::residentDecodeLocalProjection */
+__device__ const DeviceNativeQuantisedMatrixDesc *residentDecodeLocalProjection(
+    const ResidentDecodeRoutes &routes, int slot, ResidentDecodeProjection projection)
+{
+    const auto &w = residentLocalDecodeExpert(routes, slot);
+    switch (projection)
+    {
+        case ResidentDecodeProjection::Gate: return &w.gate;
+        case ResidentDecodeProjection::Up: return &w.up;
+        case ResidentDecodeProjection::Down: return &w.down;
+    }
+    __trap();
+    return nullptr;
+}
+
+__device__ /** @copydoc llaminar2::cuda::moe::residentDecodeLocalFloatingProjection */
+__device__ const DeviceMoEFloatingMatrixDesc *residentDecodeLocalFloatingProjection(
+    const ResidentDecodeRoutes &routes, int slot, ResidentDecodeProjection projection)
+{
+    const auto &w = residentLocalDecodeExpert(routes, slot);
+    switch (projection)
+    {
+        case ResidentDecodeProjection::Gate: return &w.floating_gate;
+        case ResidentDecodeProjection::Up: return &w.floating_up;
+        case ResidentDecodeProjection::Down: return &w.floating_down;
+    }
+    __trap();
+    return nullptr;
+}
+
+/** @copydoc llaminar2::cuda::moe::detail::resetResidentOwnerCountsLanes */
+__device__ void detail::resetResidentOwnerCountsLanes(const ResidentOwnerGrouping &a, unsigned rows)
+{
+    auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
+    if (!runtime || !rows || !a.ids || !a.weights || !a.originalToGrouped || !a.gate || !a.up || !a.down ||
+        a.experts <= 0 || a.experts > kDeviceMoEMaxExperts || a.topK <= 0 || a.topK > kMaxTopK ||
+        runtime->participant_id >= kDeviceMoEMaxParticipants ||
+        runtime->intermediate_shard.enabled() != (a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard) ||
+        rows > static_cast<unsigned>(INT32_MAX) / static_cast<unsigned>(a.topK) ||
+        rows > runtime->prefill_route_capacity / static_cast<unsigned>(a.topK) ||
+        !runtime->route_expert_ids || !runtime->route_weights || !runtime->route_participant_ids ||
+        !runtime->expert_counts || !runtime->expert_offsets || !runtime->grouped_token_ids || !runtime->grouped_route_weights ||
+        runtime->expert_counts != a.counts || runtime->expert_offsets != a.offsets ||
+        runtime->grouped_token_ids != a.slots || runtime->grouped_route_weights != a.groupedWeights)
+        __trap();
+    const auto stride = gridDim.x * blockDim.x;
+    const auto first = blockIdx.x * blockDim.x + threadIdx.x;
+    for (auto e = first; e < static_cast<unsigned>(a.experts); e += stride)
+        runtime->expert_counts[e] = 0;
+}
+
+/** @copydoc llaminar2::cuda::moe::detail::countResidentOwnerRoutesLanes */
+__device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGrouping &a, unsigned rows)
+{
+    auto *const runtime = reinterpret_cast<DeviceMoELayerRuntimeView *>(a.runtime);
+    const auto execution = runtime_execution_bank(runtime);
+    if (execution > 1u) __trap();
+    const auto &bank = runtime_placement_banks(runtime)[execution];
+    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+    const auto stride = gridDim.x * blockDim.x;
+    const auto first = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto live = rows * static_cast<unsigned>(a.topK);
+    const int participant = static_cast<int>(runtime->participant_id);
+    // Use the writer bank of the original request, including its quarantine
+    // bit. Epoch retirement cannot rebind the writer until this grid joins.
+    if (a.demand != MoEGroupedPlanDemand::None && a.demand != MoEGroupedPlanDemand::OrdinaryPrefill) __trap();
+    const bool recordDemand = a.demand == MoEGroupedPlanDemand::OrdinaryPrefill && runtime_histogram_admits_rows(*runtime);
+    auto *const selected = recordDemand ? runtime_selected_histogram(*runtime, 1u) : nullptr;
+    auto *const executed = recordDemand ? runtime_local_histogram(*runtime, 1u) : nullptr;
+    if (recordDemand && (!selected || !executed)) __trap();
+    for (auto slot = first; slot < live; slot += stride)
+    {
+        const int e = static_cast<int>(a.ids[slot]);
+        if (e < 0 || e >= a.experts || static_cast<float>(e) != a.ids[slot]) __trap();
+        int owner;
+        if (sharded)
+        {
+            const auto original = runtime_intermediate_shard_row(runtime, bank, e);
+            if (original.disposition == MoEIntermediateShardRowDisposition::Invalid) __trap();
+            owner = original.participant;
+        }
+        else
+            owner = a.ownership == ResidentWholeExpertOwnership::FullyReplicated ? participant : runtime_expert_owner(bank, e);
+        // A CPU expert's original descriptor has no owner in the homogeneous
+        // CUDA domain. Its complete cross-domain owner is the epoch-bound
+        // outbound ticket, not an invented GPU participant.
+        if (owner < -1 || (owner == -1 && a.ownership != ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers) ||
+            (owner >= 0 && static_cast<unsigned>(owner) >= runtime->participant_count)) __trap();
+        const bool local = owner == participant;
+        if (local && !prefill_static_local_runtime_ready(runtime, e, a.experts, projections)) __trap();
+        runtime->route_expert_ids[slot] = e;
+        runtime->route_weights[slot] = local ? a.weights[slot] : 0.0f;
+        runtime->route_participant_ids[slot] = owner;
+        a.originalToGrouped[slot] = -1;
+        // Integer counts commute; the next phase still scatters each expert's
+        // routes in their original ascending slot order, independent of CTA arrival.
+        if (local) atomicAdd(runtime->expert_counts + e, 1);
+        if (recordDemand)
+        {
+            atomicAdd(reinterpret_cast<unsigned long long *>(selected + e), 1ull);
+            if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + e), 1ull);
+        }
+    }
+}
+
+/**
+ * @brief Publish descriptors needed by this CTA's positive-count expert.
+ * @param a Original typed descriptor destinations.
+ * @param bank The original acquired placement bank.
+ * @param expert Valid positive-count expert coordinate owned by this CTA.
+ * @param localBit Original participant membership bit.
+ * @details Unconsumed experts never reach this publication. Assign directly
+ * from the acquired bank without materializing a ternary zero/descriptor
+ * temporary in a relocatable function.
+ */
+__device__ __forceinline__ void publishCountedResidentDescriptors(const ResidentOwnerGrouping &a,
+    const DeviceMoEPlacementBankView &bank, unsigned expert, unsigned localBit)
+{
+    const auto &desc = bank.experts[expert];
+    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+    // F-shard membership was authenticated by the original closed-family
+    // selector. Unlike a complete-expert replica, it has no resident bit.
+    if (!bank.local_compute_mask[expert] || (!sharded && !(bank.resident_participant_mask[expert] & localBit)) ||
+        desc.local_slot < 0 || desc.weight_format != a.format ||
+        !deviceMoEExpertProjectionReady(desc, projections)) __trap();
+    if (a.format == DeviceMoEWeightFormat::NativeQuantised)
+    {
+        static_cast<DeviceNativeQuantisedMatrixDesc *>(a.gate)[expert] = desc.gate;
+        static_cast<DeviceNativeQuantisedMatrixDesc *>(a.up)[expert] = desc.up;
+        static_cast<DeviceNativeQuantisedMatrixDesc *>(a.down)[expert] = desc.down;
+    }
+    else
+    {
+        static_cast<DeviceMoEFloatingMatrixDesc *>(a.gate)[expert] = desc.floating_gate;
+        static_cast<DeviceMoEFloatingMatrixDesc *>(a.up)[expert] = desc.floating_up;
+        static_cast<DeviceMoEFloatingMatrixDesc *>(a.down)[expert] = desc.floating_down;
+    }
+}
+
+/** @copydoc llaminar2::cuda::moe::publishResidentOwnerDescriptors */
+__device__ void publishResidentOwnerDescriptors(const ResidentOwnerGrouping &a, unsigned expert)
+{
+    const auto *const runtime = reinterpret_cast<const DeviceMoELayerRuntimeView *>(a.runtime);
+    const auto execution = runtime_execution_bank(runtime);
+    if (execution > 1u || expert >= static_cast<unsigned>(a.experts) || !runtime->expert_counts[expert]) __trap();
+    publishCountedResidentDescriptors(a, runtime_placement_banks(runtime)[execution], expert,
+        1u << runtime->participant_id);
+}
+} // namespace llaminar2::cuda::moe
 
 extern "C"
 {

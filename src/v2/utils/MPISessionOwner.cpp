@@ -1,6 +1,6 @@
 /**
  * @file MPISessionOwner.cpp
- * @brief Linux pidfd/control-channel ownership for MPI runtime artifacts.
+ * @brief Exact Linux process/control-channel ownership for MPI runtime artifacts.
  *
  * A clean, detached guardian owns launcher descendants using the existing OS
  * parent/subreaper relationship. It releases only its fresh private directories
@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -46,8 +47,11 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -129,6 +133,75 @@ namespace
         int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
         if (fd < 0) fail("cannot acquire exact parent pidfd");
         return FD(fd);
+    }
+    /** @brief Explicit kernel identity policy; absence never probes and falls back. */
+    enum class ProcessIdentity { Pidfd, ProcDirectory };
+    /** @return Operator-admitted policy, identical at the proxy, guardian and managed entry. */
+    ProcessIdentity identityPolicy()
+    {
+        const char *value = processEnvironmentValue(EnvironmentKey::ProcessIdentityPolicy);
+        if (!value || std::string_view(value) == "pidfd") return ProcessIdentity::Pidfd;
+        if (std::string_view(value) == "proc-directory") return ProcessIdentity::ProcDirectory;
+        throw std::invalid_argument("LLAMINAR_MPI_PROCESS_IDENTITY must be pidfd or proc-directory");
+    }
+    /** @brief Inspect only the task bound to the original procfs FD, including a retained zombie. */
+    bool procAlive(int directory, pid_t expected)
+    {
+        struct statfs filesystem{};
+        if (::fstatfs(directory, &filesystem) != 0) fail("cannot authenticate process directory");
+        if (filesystem.f_type != PROC_SUPER_MAGIC)
+            throw std::runtime_error("MPI process identity is not a procfs directory");
+        FD stat(::openat(directory, "stat", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (stat.value < 0) {
+            if (errno == ESRCH || errno == ENOENT) return false;
+            fail("cannot read original process state");
+        }
+        std::array<char,4096> line{};
+        std::size_t length = 0;
+        for (;;) {
+            if (length == line.size()) throw std::runtime_error("MPI process state exceeds parser bound");
+            const auto n = ::read(stat.value, line.data()+length, line.size()-length);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == ESRCH || errno == ENOENT)) return false;
+            if (n < 0) fail("cannot read original process state");
+            if (!n) break;
+            length += n;
+        }
+        const std::string_view record(line.data(),length);
+        const auto first = record.find(' '), last = record.rfind(')');
+        pid_t actual = -1;
+        if (first == record.npos || last == record.npos || last+3 >= length ||
+            record[first+1] != '(' || record[last+1] != ' ' || record[last+3] != ' ' ||
+            std::from_chars(line.data(),line.data()+first,actual).ptr != line.data()+first || actual != expected)
+            throw std::runtime_error("MPI process state does not identify the original task");
+        const char state = record[last+2];
+        return state != 'Z' && state != 'X' && state != 'x';
+    }
+    /** @return Readable original self proc directory, admitted only in its own PID namespace. */
+    FD selfProcessHandle(ProcessIdentity policy)
+    {
+        if (policy == ProcessIdentity::Pidfd) return processHandle(::getpid());
+        // A parent-mounted procfs can index unrelated PIDs for our wait results.
+        // Linux NSpid enumerates the mount namespace's PID view down to ours.
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        bool admitted = false;
+        while (std::getline(status,line)) {
+            if (!line.starts_with("NSpid:")) continue;
+            std::istringstream ids(line.substr(6));
+            pid_t pid, extra;
+            admitted = (ids >> pid) && pid == ::getpid() && !(ids >> extra);
+            break;
+        }
+        if (!admitted) throw std::runtime_error("MPI proc-directory ownership requires local PID-namespace procfs");
+        FD exact(::open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (exact.value < 0) fail("cannot acquire exact self proc directory");
+        // O_PATH is deliberately insufficient: this kernel's signal syscall
+        // only accepts a readable task-directory FD (or an anonymous pidfd).
+        if (::syscall(SYS_pidfd_send_signal, exact.value, 0, nullptr, 0) != 0)
+            fail("proc-directory ownership requires exact descriptor signalling");
+        if (!procAlive(exact.value,::getpid())) throw std::runtime_error("MPI original task already retired");
+        return exact;
     }
     /** @brief Mask only lifecycle signals and consume them through an exact descriptor. */
     struct Signals {
@@ -654,34 +727,48 @@ namespace
         return pid;
     }
     /** @brief Signal only actual child identities, never a reused numeric process group. */
-    void signalChildren(int signal, std::map<pid_t,int> &sent)
+    void signalChildren(ProcessIdentity policy, int signal, std::map<pid_t,int> &sent)
     {
         std::ifstream children("/proc/self/task/" + std::to_string(::getpid()) + "/children");
         pid_t child;
         while (children >> child) {
             if (sent.contains(child) && sent.at(child) == signal) continue;
-            const int handle = static_cast<int>(::syscall(SYS_pidfd_open, child, 0));
-            if (handle < 0) { if (errno == ESRCH) continue; fail("cannot acquire exact child identity"); }
-            FD exact(handle);
             siginfo_t state{};
-            if (::waitid(P_PIDFD, handle, &state, WEXITED|WNOHANG|WNOWAIT) != 0) {
+            // In proc mode the single-threaded subreaper alone can reap this
+            // child, with SIGCHLD forced waitable. A successful WNOWAIT check
+            // pins the child relationship across the numeric proc lookup: even
+            // an exiting child retains its PID until this guardian reaps it.
+            if (policy == ProcessIdentity::ProcDirectory &&
+                ::waitid(P_PID, child, &state, WEXITED|WNOHANG|WNOWAIT) != 0) {
+                if (errno == ECHILD) continue;
+                fail("cannot authenticate wait-owned child before proc lookup");
+            }
+            FD exact(policy == ProcessIdentity::Pidfd
+                ? static_cast<int>(::syscall(SYS_pidfd_open, child, 0))
+                : ::open(("/proc/"+std::to_string(child)).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (exact.value < 0) {
+                if (errno == ESRCH && policy == ProcessIdentity::Pidfd) continue;
+                fail("cannot acquire exact child identity");
+            }
+            if (policy == ProcessIdentity::Pidfd &&
+                ::waitid(P_PIDFD, exact.value, &state, WEXITED|WNOHANG|WNOWAIT) != 0) {
                 if (errno == ECHILD) continue;
                 fail("cannot authenticate guardian child relationship");
             }
-            if (::syscall(SYS_pidfd_send_signal, handle, signal, nullptr, 0) != 0 && errno != ESRCH)
+            if (::syscall(SYS_pidfd_send_signal, exact.value, signal, nullptr, 0) != 0 && errno != ESRCH)
                 fail("cannot signal exact guardian child");
             sent[child] = signal;
         }
         if (!children.eof()) throw std::runtime_error("Cannot inspect exact guardian-owned children");
     }
     /** @brief Wait/reap the actual owned subtree; never delete while a descendant remains. */
-    RetiredCommand runCommand(const std::vector<std::string> &command, int control, int parent_pidfd, const Roots &roots, const std::filesystem::path &executable)
+    RetiredCommand runCommand(const std::vector<std::string> &command, int control, ProcessIdentity policy, int parent_handle, pid_t parent, const Roots &roots, const std::filesystem::path &executable)
     {
         if (::prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) fail("cannot retain daemon child ownership");
         const auto paths=roots.ready();
         publishEnvironment(paths);
         Signals signals;
-        auto owner = processHandle(::getpid());
+        auto owner = selfProcessHandle(policy);
         FD borrowed(::fcntl(owner.value,F_DUPFD_CLOEXEC,64));
         if (borrowed.value < 0) fail("cannot retain original session-owner borrow");
         FD temporary(::fcntl(roots.temporary.directory.value,F_DUPFD_CLOEXEC,64));
@@ -720,7 +807,9 @@ namespace
                 errno = observed->error; fail("cannot certify child process retirement");
             }
             if (command_done && !stopping) stopping = std::chrono::steady_clock::now();
-            pollfd events[] = {{parent_alive ? control : -1, POLLIN|POLLHUP, 0}, {parent_alive ? parent_pidfd : -1, POLLIN, 0}, {signals.descriptor.value, POLLIN, 0}};
+            pollfd events[] = {{parent_alive ? control : -1, POLLIN|POLLHUP, 0},
+                {parent_alive && policy == ProcessIdentity::Pidfd ? parent_handle : -1, POLLIN, 0},
+                {signals.descriptor.value, POLLIN, 0}};
             if (::poll(events, 3, 50) < 0 && errno != EINTR) fail("cannot await owned launcher");
             if (events[0].revents && parent_alive) {
                 Packet packet;
@@ -728,30 +817,32 @@ namespace
                 else if (packet.kind == Kind::Signal &&
                          (packet.value == SIGTERM || packet.value == SIGINT || packet.value == SIGHUP || packet.value == SIGQUIT)) {
                     if (!requested_signal) requested_signal = packet.value;
-                    signalChildren(packet.value, sent);
+                    signalChildren(policy,packet.value,sent);
                     if (!stopping) stopping = std::chrono::steady_clock::now();
                 } else throw std::runtime_error("Unexpected launcher guardian control");
             }
-            if (events[1].revents) parent_alive = false;
+            // A duplicated control endpoint does not extend the proxy lifetime.
+            if (events[1].revents || (parent_alive && policy == ProcessIdentity::ProcDirectory &&
+                !procAlive(parent_handle,parent))) parent_alive = false;
             for (int signal; (signal = signals.next()) != 0;) {
                 if (signal != SIGCHLD) {
                     if (!requested_signal) requested_signal = signal;
-                    signalChildren(signal, sent);
+                    signalChildren(policy,signal,sent);
                     if (!stopping) stopping = std::chrono::steady_clock::now();
                 }
             }
-            if (!parent_alive && !stopping) { stopping = std::chrono::steady_clock::now(); signalChildren(SIGTERM, sent); }
+            if (!parent_alive && !stopping) { stopping = std::chrono::steady_clock::now(); signalChildren(policy,SIGTERM,sent); }
             const auto now = std::chrono::steady_clock::now();
             if (stopping && !killed) {
                 // Adopted daemon children can appear after the original child exits.
-                signalChildren(requested_signal ? requested_signal : SIGTERM, sent);
-                if (now-*stopping >= kRetirementGrace) { signalChildren(SIGKILL, sent); killed = now; }
+                signalChildren(policy,requested_signal ? requested_signal : SIGTERM,sent);
+                if (now-*stopping >= kRetirementGrace) { signalChildren(policy,SIGKILL,sent); killed = now; }
             }
             if (killed) {
                 // Killing a launcher reparents its surviving descendants to
                 // this subreaper. Each newly adopted exact child needs the
                 // same terminal signal before retirement can be certified.
-                signalChildren(SIGKILL, sent);
+                signalChildren(policy,SIGKILL,sent);
                 if (now-*killed >= kKilledGrace)
                     throw std::runtime_error("MPI children did not retire after SIGKILL; owned backing retained");
             }
@@ -763,10 +854,13 @@ namespace
         // This descriptor was acquired by the original parent before spawn.
         // Reopening a numeric parent PID here could attach to a reused PID.
         FD exact_parent(kParentHandle);
+        const auto policy = identityPolicy();
         ucred peer{}; socklen_t peer_bytes = sizeof(peer);
         if (::getsockopt(control, SOL_SOCKET, SO_PEERCRED, &peer, &peer_bytes) != 0 ||
             peer.pid != parent || peer.uid != ::geteuid())
             throw std::runtime_error("MPI guardian lost its original control peer");
+        if (policy == ProcessIdentity::ProcDirectory && !procAlive(exact_parent.value,parent))
+            throw std::runtime_error("MPI proxy retired before guardian admission");
         Roots roots(base);
         const auto paths = roots.ready();
         bool published = false;
@@ -774,7 +868,7 @@ namespace
             sendPacket(control, paths);
             roots.temporary.publish(); roots.shared.publish();
             published = true;
-            auto retired = runCommand(command, control, exact_parent.value, roots, executable);
+            auto retired = runCommand(command, control, policy, exact_parent.value, parent, roots, executable);
             roots.retire(std::move(retired.receipt));
             // A killed owner has closed the channel; cleanup still succeeds independently.
             Packet done{.kind=Kind::Done, .value=retired.status};
@@ -822,7 +916,7 @@ namespace
         args.insert(args.end(),{"--session-base",base.string(),"--"});
         args.insert(args.end(), command.begin(), command.end());
         sigset_t empty; sigemptyset(&empty);
-        auto exact_parent = processHandle(::getpid());
+        auto exact_parent = selfProcessHandle(identityPolicy());
         FD inherited_control(::fcntl(child.value,F_DUPFD_CLOEXEC,64));
         FD inherited_parent(::fcntl(exact_parent.value,F_DUPFD_CLOEXEC,64));
         if (inherited_control.value < 0 || inherited_parent.value < 0) fail("cannot retain guardian handoff descriptors");
@@ -975,7 +1069,11 @@ namespace
             return NativeSharedRoot{std::move(shared_fd),shared_path,shared_identity};
         }
         /** @brief Reuse the same exact-opened-root authentication before native MPI initialization. */
-        void requireNativeRankPublication() { (void)authenticateNativeRankRoots(); }
+        void requireNativeRankPublication()
+        {
+            if (!authenticateNativeRankRoots() && identityPolicy() == ProcessIdentity::ProcDirectory)
+                throw BrokenBorrow("proc-directory policy requires canonical native MPI root publication");
+        }
         /** @return Present valid original loan; all-absent fresh main entries can create a distinct scope. */
         std::optional<OriginalBorrow> managedProcess()
         {
@@ -992,16 +1090,23 @@ namespace
                 }
                 return std::nullopt;
             }
-            std::array<char,64> target{};
-            const std::string descriptor="/proc/self/fd/"+std::to_string(kOwnerBorrow);
-            const auto length=::readlink(descriptor.c_str(),target.data(),target.size()-1);
-            if(length<=0 || std::string_view(target.data(),length)!="anon_inode:[pidfd]")
-                throw BrokenBorrow("immutable loan lost its original guardian pidfd");
-            std::ifstream identity("/proc/self/fdinfo/" + std::to_string(kOwnerBorrow));
-            std::string line; pid_t owner = -1;
-            while(std::getline(identity,line)) if(line.starts_with("Pid:")) owner=std::stoi(line.substr(4));
-            pollfd alive{kOwnerBorrow,POLLIN,0};
-            if(owner!=original->guardian || ::poll(&alive,1,0)!=0)throw BrokenBorrow("original guardian has retired or changed identity");
+            if (identityPolicy() == ProcessIdentity::ProcDirectory) {
+                bool alive;
+                try { alive = procAlive(kOwnerBorrow,original->guardian); }
+                catch (const std::runtime_error &error) { throw BrokenBorrow(error.what()); }
+                if (!alive) throw BrokenBorrow("original proc-directory guardian has retired");
+            } else {
+                std::array<char,64> target{};
+                const std::string descriptor="/proc/self/fd/"+std::to_string(kOwnerBorrow);
+                const auto length=::readlink(descriptor.c_str(),target.data(),target.size()-1);
+                if(length<=0 || std::string_view(target.data(),length)!="anon_inode:[pidfd]")
+                    throw BrokenBorrow("immutable loan lost its original guardian pidfd");
+                std::ifstream identity("/proc/self/fdinfo/" + std::to_string(kOwnerBorrow));
+                std::string line; pid_t owner = -1;
+                while(std::getline(identity,line)) if(line.starts_with("Pid:")) owner=std::stoi(line.substr(4));
+                pollfd alive{kOwnerBorrow,POLLIN,0};
+                if(owner!=original->guardian || ::poll(&alive,1,0)!=0)throw BrokenBorrow("original guardian has retired or changed identity");
+            }
             const char *temporary=processEnvironmentValue(EnvironmentKey::TemporaryDirectory), *shared=processEnvironmentValue(EnvironmentKey::VaderBackingDirectory);
             requireDirectory(kTemporaryBorrow,temporary,original->witness.temporary);
             requireDirectory(kSharedBorrow,shared,original->witness.shared);
@@ -1025,7 +1130,7 @@ namespace
             if(bytes<=0 || !std::string_view(record.data(),bytes).starts_with("guardian_pid="))
                 throw BrokenBorrow("original owner marker is malformed");
             const pid_t expected=std::stoi(std::string(record.data()+13));
-            if(owner!=expected)throw BrokenBorrow("foreign guardian identity");
+            if(original->guardian!=expected)throw BrokenBorrow("foreign guardian identity");
             return original;
         }
     }
@@ -1109,6 +1214,57 @@ namespace
         file->original={actual.st_dev,actual.st_ino,actual.st_uid};
         return SharedFile(std::move(file));
     }
+    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::createAnonymousMemory(
+        const std::string &label, std::uint64_t bytes) const
+    {
+        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate anonymous backing");
+        state_->requireName(label);
+        if(!bytes || bytes>static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+            throw std::invalid_argument("Anonymous shared memory extent exceeds native off_t");
+        auto file=std::make_unique<SharedFile::State>();
+        file->directory=state_;
+        file->path="memfd:"+label;
+        // The inode is never looked up by name. Do not fault pages here: the
+        // mapping's original PMA/NUMA owner places each range before pinning.
+        file->unlinked=true;
+        file->descriptor=::memfd_create(label.c_str(),MFD_CLOEXEC|MFD_ALLOW_SEALING);
+        if(file->descriptor<0)throw std::system_error(errno,std::generic_category(),"cannot create exact anonymous shared backing");
+        if(::ftruncate(file->descriptor,static_cast<off_t>(bytes))!=0 ||
+           ::fcntl(file->descriptor,F_ADD_SEALS,F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)!=0)
+            throw std::system_error(errno,std::generic_category(),"cannot size/seal exact anonymous shared backing");
+        struct stat actual{};
+        if(::fstat(file->descriptor,&actual)!=0 || !S_ISREG(actual.st_mode) || actual.st_uid!=::geteuid() || actual.st_nlink!=0)
+            throw std::runtime_error("Shared backing did not retain an anonymous regular inode");
+        file->original={actual.st_dev,actual.st_ino,actual.st_uid};
+        SharedFile result(std::move(file));
+        result.requireExtent(bytes);
+        return result;
+    }
+    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::adoptAnonymousMemory(
+        int descriptor, const std::string &label, SharedIdentity creator, std::uint64_t bytes) const
+    {
+        std::unique_ptr<SharedFile::State> file;
+        try { file=std::make_unique<SharedFile::State>(); }
+        catch (...) { if(descriptor>=0)::close(descriptor); throw; }
+        file->descriptor=descriptor;
+        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate received backing");
+        state_->requireName(label);
+        file->directory=state_;file->path="memfd:"+label;file->unlinked=true;
+        const int seals=::fcntl(descriptor,F_GET_SEALS);
+        const int flags=::fcntl(descriptor,F_GETFD);
+        const int access=::fcntl(descriptor,F_GETFL);
+        constexpr int required=F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+        struct stat actual{};
+        if(seals<0 || (seals&required)!=required || (seals&F_SEAL_WRITE) || flags<0 || !(flags&FD_CLOEXEC) ||
+           access<0 || (access&O_ACCMODE)!=O_RDWR || ::fstat(descriptor,&actual)!=0 || !S_ISREG(actual.st_mode) ||
+           actual.st_uid!=::geteuid() || actual.st_nlink!=0 ||
+           SharedIdentity{actual.st_dev,actual.st_ino,actual.st_uid}!=creator)
+            throw std::runtime_error("Received anonymous backing has foreign inode, access or seals");
+        file->original=creator;
+        SharedFile result(std::move(file));
+        result.requireExtent(bytes);
+        return result;
+    }
     MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::openExisting(const std::string &basename, SharedIdentity creator,
         std::uint64_t expected_bytes) const
     {
@@ -1158,8 +1314,8 @@ namespace
     void MPISessionOwner::SharedFile::unlink()
     {
         if(!state_)throw std::logic_error("Moved owned shared backing cannot retire a name");
+        if(state_->unlinked)return; // Retired named backing or an originally anonymous inode.
         state_->directory->requireName(state_->basename);
-        if(state_->unlinked)return;
         struct stat original{},current{};
         if(::fstat(state_->descriptor,&original)!=0 ||
            SharedIdentity{original.st_dev,original.st_ino,original.st_uid}!=state_->original)

@@ -4535,6 +4535,78 @@ namespace llaminar2
         return true;
     }
 
+    bool DeviceGraphOrchestrator::stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows)
+    {
+        const auto bank = graph_builder_ ? graph_builder_->promptEmbeddingBank() : std::nullopt;
+        if (!bank)
+        {
+            if (rows)
+                LOG_ERROR("[DeviceGraphOrchestrator] This model has no prompt-embedding bank; multimodal rows are rejected");
+            return !rows;
+        }
+        if (rows && rows->valid() && rows->source() == PromptEmbeddingRowSource::Device)
+        {
+            // Device-produced rows: the producer must own this participant's
+            // device, and its complete payload is checked before staging, so
+            // admission never fails midway and a rejected request leaves the
+            // owed map unchanged. There is no host-tower substitute.
+            const auto &device_rows = *rows->device_rows;
+            if (device_rows.encoder->device() != state_.device_id)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Prompt-embedding rows are produced on "
+                          << device_rows.encoder->device().toString() << ", not on this participant "
+                          << state_.device_id.toString());
+                return false;
+            }
+            try
+            {
+                device_rows.encoder->validate(device_rows.images);
+            }
+            catch (const std::exception &error)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Device prompt-embedding producer rejected the request: "
+                          << error.what());
+                return false;
+            }
+        }
+        const std::size_t row_count = rows ? rows->rowCount() : 0;
+        const std::size_t positions = rows ? rows->position_rows.size() : 0;
+        if (!prompt_embedding_staging_.stage(std::move(rows),
+                {.width = bank->width,
+                 .row_capacity = bank->rows->numel() / static_cast<std::size_t>(bank->width),
+                 .map_capacity = bank->map->numel()}))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Prompt-embedding rows exceed the admitted bank"
+                      << " rows=" << row_count << " positions=" << positions);
+            return false;
+        }
+        if (!state_.device_id.is_gpu())
+        {
+            // CPU execution is synchronous and host-owned: the previous
+            // request's forwards completed before this admission.
+            const auto &words = prompt_embedding_staging_.mapWords();
+            std::copy(words.begin(), words.end(), static_cast<std::int32_t *>(bank->map->raw_mutable_data()));
+            if (const auto *staged = prompt_embedding_staging_.rows())
+                std::copy(staged->rows.begin(), staged->rows.end(), static_cast<float *>(bank->rows->raw_mutable_data()));
+            prompt_embedding_staging_.markPublished(/*retain_rows=*/false);
+        }
+        return true;
+    }
+
+    bool DeviceGraphOrchestrator::admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream)
+    {
+        if (!prompt_embedding_staging_.pending())
+            return true;
+        const auto bank = graph_builder_->promptEmbeddingBank();
+        if (!bank)
+            return false;
+        // Map words, then host-row upload or in-place device encoding, then
+        // publication, all on this admission stream; the readiness event
+        // published after this call orders every graph reader.
+        return admitPromptEmbeddingBankOnStream(prompt_embedding_staging_,
+            {.rows = bank->rows, .map = bank->map, .width = bank->width}, backend, state_.device_id, stream);
+    }
+
     bool DeviceGraphOrchestrator::admitRequestInputsOnDevice(
         const int *tokens,
         const int *position_ids,
@@ -4760,6 +4832,11 @@ namespace llaminar2
                 "request_input_admission"))
         {
             LOG_ERROR("[DeviceGraphOrchestrator] GPU request-input admission could not publish its complete arena transaction");
+            return false;
+        }
+        if (!decode_position && !admitPromptEmbeddingRowsOnDevice(*backend, stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] GPU request-input admission could not publish its prompt-embedding rows");
             return false;
         }
         if (!publishMTPRequestStopTokensOnDevice(

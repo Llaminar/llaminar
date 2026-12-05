@@ -267,6 +267,26 @@ namespace llaminar2::cuda::moe
                 (total_slots + kGroupedImmaTileRows - 1) /
                     kGroupedImmaTileRows);
     }
+
+    /**
+     * @brief Physical layout of the original graph-owned grouped IMMA directory bank.
+     * @details The first word belongs to the in-grid extent publisher. The
+     * standalone directory owns the same tile plane but never reads that
+     * extent word; its separately ordered launch retains its current ABI.
+     */
+    struct GroupedImmaDirectoryStorage
+    {
+        static constexpr std::size_t kTileOffset = 1u;
+        std::size_t tileCapacity; ///< Maximum representable entries; not an issued work extent.
+
+        /** @brief Quote one spectrum-complete arena bank from original slot and expert axes. */
+        [[nodiscard]] static constexpr GroupedImmaDirectoryStorage forGeometry(std::size_t slots, std::size_t experts) noexcept
+        {
+            return {groupedImmaDirectoryEntries(slots, experts)};
+        }
+        /** @return Allocation extent including the dedicated logical count publication. */
+        [[nodiscard]] constexpr std::size_t words() const noexcept { return kTileOffset + tileCapacity; }
+    };
 } // namespace llaminar2::cuda::moe
 
 extern "C"
@@ -375,6 +395,7 @@ extern "C"
      * @param schedule Capture-time projection-to-warp ownership policy.
      * @param device_idx CUDA ordinal owning every pointer.
      * @param stream Exact non-null producer stream.
+     * @param swiglu_limit Positive DeepSeek-V4 operand clamp, or 0 for plain SwiGLU.
      * @return true when every required specialization launch was accepted.
      */
     bool cudaMoEGroupedImma_projectGateUpSwiGlu(
@@ -398,7 +419,8 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaColumns columns,
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule,
         int device_idx,
-        void *stream);
+        void *stream,
+        float swiglu_limit);
 
     /**
      * @brief Inspect one compiled codebook specialization without launching it.

@@ -8,6 +8,8 @@
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "../../../execution/moe/MoEOverlaySparseCollective.h"
+#include "../../../execution/moe/MoEOverlayActivationPacketABI.h"
+#include "../../../execution/moe/ICUDANativeArrivalCaptureStage.h"
 #include "../../../memory/BufferId.h"
 
 #include <memory>
@@ -27,7 +29,7 @@ namespace llaminar2
      * readiness is consequently validated only by live direct execution and by
      * the typed manual-segment publication contract, never while recording.
      */
-    class MoEOverlayTicketConsumeStage final : public IComputeStage
+    class MoEOverlayTicketConsumeStage final : public IComputeStage, public ICUDANativeArrivalCaptureStage
     {
     public:
         struct Params
@@ -50,6 +52,7 @@ namespace llaminar2
                 canonical_route_ticket_storage;
             /** True when downstream GPU reducer folds bit-cast int32 fixed-point rows. */
             bool output_fixed_point_int32_bits = false;
+            MoEOverlayCanonicalRouteTicketWork canonical_work = MoEOverlayCanonicalRouteTicketWork::OriginalProtocol;
         };
 
         static_assert(StageParamsRequired<Params>);
@@ -88,8 +91,18 @@ namespace llaminar2
         StageBufferRequirements getBufferRequirements() const override;
         StageBufferContract bufferContract() const override;
         StageDumpInfo buildDumpInfoImpl() const override;
+        /** @copydoc ICUDANativeArrivalCaptureStage::cudaLiveArrivalSites */
+        [[nodiscard]] std::size_t cudaLiveArrivalSites() const noexcept override;
+        /** @brief Seal the fixed ticket interpretation and mapped operands in capture identity. */
+        [[nodiscard]] std::uint64_t graphCaptureVariantSignature() const override;
 
         const Params &params() const noexcept { return params_; }
+
+        /**
+         * @brief Borrow the original mapped return and canonical continuation destination.
+         * @return Exact capture-stable aliases; no selection, launch, or live readiness probe.
+         */
+        [[nodiscard]] MoEOverlayCanonicalRouteTicketConsumeLaunch boundCanonicalRouteTicket() const;
 
     private:
         /**

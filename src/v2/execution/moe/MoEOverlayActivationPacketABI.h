@@ -293,6 +293,18 @@ namespace llaminar2
     static_assert(
         std::is_trivially_copyable_v<MoEOverlayCanonicalRouteTicketControl>);
 
+    /** @brief The issued-work policy of the original colocated CPU return owner. */
+    enum class MoEOverlayCanonicalRouteTicketWork : std::uint8_t
+    {
+        OriginalProtocol,         ///< Fixed or contributor-completion transport without a mutable work node.
+        RetainedLiveCanonicalRows, ///< Capture-owned exact active route extent; one native mutable handle.
+    };
+
+    /** Largest canonical ticket handled by one CUDA CTA including its bounded acquire and acknowledgement. */
+    inline constexpr std::size_t kCUDACanonicalTicketBoundedSlots = 32u;
+    /** Measured lane concurrency bound; live entries beyond it reuse actual payload CTAs in order. */
+    inline constexpr unsigned kCUDACanonicalTicketPayloadTileLimit = 256u;
+
     /**
      * @brief Captured GPU materialization of one colocated CPU route ticket.
      *
@@ -314,6 +326,7 @@ namespace llaminar2
         MoEOverlayCanonicalRouteTicketPayload payload = MoEOverlayCanonicalRouteTicketPayload::CanonicalRows;
         /** Nonzero when downstream reducer expects bit-cast int32 fixed-point values (FixedPoint32Adaptive16). */
         std::uint32_t output_fixed_point_int32_bits = 0u;
+        MoEOverlayCanonicalRouteTicketWork work = MoEOverlayCanonicalRouteTicketWork::OriginalProtocol;
 
         /** @return Whether this original contributor owns only the terminal acknowledgement. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool metadataOnly() const noexcept
@@ -326,6 +339,9 @@ namespace llaminar2
              * validation must not dereference that alias: the device kernel
              * acquires and authenticates the record after publication. */
             return control && route_capacity > 0u && d_model > 0 &&
+                (work == MoEOverlayCanonicalRouteTicketWork::OriginalProtocol ||
+                    (work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows && !metadataOnly() &&
+                        route_capacity > kCUDACanonicalTicketBoundedSlots)) &&
                 (metadataOnly() ?
                     !original_route_slots && !compact_route_slots &&
                     !compact_preweighted_contributions_fp32 && !canonical_route_contributions_fp32 :

@@ -3,9 +3,51 @@
  * @brief MoEExpertComputeStage prefill, decode-equivalent verifier, and LLEP routing execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#ifdef HAVE_CUDA
+#include "kernels/cuda/moe/CUDAMoEKernel.h"
+#endif
 
 namespace llaminar2
 {
+#ifdef HAVE_CUDA
+    /** @copydoc MoEExpertComputeStage::prepareOriginalResidentPrefillOperands */
+    ResidentExpertPrefillWorkspace MoEExpertComputeStage::prepareOriginalResidentPrefillOperands(
+        const DeviceRowRange &rows, IDeviceContext &ctx, void *stream)
+    {
+        const auto row = rows.captureIdentity();
+        auto *const table = dynamic_cast<DeviceMoERuntimeTable *>(params_.moe_runtime_table);
+        if (!params_.device_id.is_cuda() || ctx.deviceId() != params_.device_id ||
+            !bound_workspace_ || bound_workspace_->device() != params_.device_id ||
+            reinterpret_cast<std::uintptr_t>(stream) <= 2u || isGraphCaptureActive() ||
+            params_.service_phase == MoEOverlayServicePhaseHint::GroupedVerifier ||
+            !row.count || row.count != params_.active_row_count_device || rows.physicalRows() != params_.seq_len ||
+            row.first_physical_row != 0 || row.repeats_per_row != 1 || row.count_capacity != params_.seq_len ||
+            params_.force_decode_equivalent_verifier_prefill || params_.force_grouped_verifier_prefill_for_decode ||
+            params_.routed_assignment_policy != RoutedExpertAssignmentPolicy::StaticOwner ||
+            !params_.runtime_decode_has_explicit_owner_metadata ||
+            params_.weight_descriptor_source == MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable ||
+            params_.prefill_llep_tp_ctx ||
+            !table || table->deviceId() != params_.device_id || !table->containsModelLayer(params_.layer_idx) ||
+            !table->hasPrefillRouteScratchCapacity(params_.layer_idx, params_.seq_len))
+            throw std::runtime_error("Resident prefill needs an original admitted counted whole-expert stage and its exact runtime workspace");
+
+        setGPUStream(stream);
+        auto *const native = dynamic_cast<CUDAMoEKernel *>(ensureMoEKernel());
+        const auto initialExperts = fixedTopologyPrefillExpertIds();
+        // The authenticated count (not the older M=1 service cost hint)
+        // selects prefill. Reuse the original grouped slot leases; only the
+        // acquired runtime bank supplies live pointers to the resident tiles.
+        if (!native || initialExperts.empty() || !ensureGemmEnginesForExperts(initialExperts) ||
+            !ensureGroupedGateUpDescriptorTable(native, params_.d_model, params_.expert_intermediate) ||
+            !ensureGroupedDownDescriptorTable(native, params_.d_model, params_.expert_intermediate))
+            throw std::runtime_error("Resident prefill could not prepare the original whole-expert descriptor sources");
+        // The enclosing native phase owns histogram preparation. This
+        // operand adapter only retains the original projection workspace.
+        return native->bindResidentExpertPrefillWorkspace(*table, params_.layer_idx,
+            grouped_gateup_desc_table_id_, grouped_down_desc_table_id_, params_.seq_len, params_.top_k,
+            bound_workspace_->id(), DeviceMoEProjectionSet::CompleteExpert);
+    }
+#endif
 
     bool MoEExpertComputeStage::ensureGroupedGateUpDescriptorTable(
         IMoEKernel *kernel, int d_model, int intermediate)
@@ -1089,7 +1131,8 @@ namespace llaminar2
                       "shared grouped verifier setup failed");
             return false;
         }
-        if (!kernel->executeGroupedPrefillPipeline(
+        kernel->setExpertSwiGLUActivationPolicy(params_.shared_swiglu_activation);
+        const bool shared_ok = kernel->executeGroupedPrefillPipeline(
                 params_.input,
                 combined_shared_output_.get(),
                 combined_shared_gateup_desc_table_id_,
@@ -1098,7 +1141,9 @@ namespace llaminar2
                 d_model,
                 intermediate,
                 /*num_experts=*/1,
-                /*top_k=*/1))
+                /*top_k=*/1);
+        kernel->setExpertSwiGLUActivationPolicy(params_.swiglu_activation);
+        if (!shared_ok)
         {
             LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
                       "shared grouped verifier failed");

@@ -13,6 +13,7 @@
 #include "config/TensorParallelConfig.h"
 #include "execution/local_execution/graph/GraphSchema.h"
 #include "loaders/WeightIdentity.h"
+#include "tensors/NativeWeightSourceWindow.h"
 #include <cstddef>
 #include <optional>
 
@@ -53,13 +54,17 @@ namespace llaminar2
         size_t elements() const noexcept { return elements_; }
         /** @return Exact matrix geometry if the source describes a matrix, otherwise absence. */
         const std::optional<WeightShardMatrix> &matrix() const noexcept { return matrix_; }
+        /** @return Exact original native window when the schema requires indivisible encoded blocks. */
+        const std::optional<NativeWeightSourceWindow> &nativeWindow() const noexcept { return native_window_; }
     private:
         friend class WeightShardGeometryResolver;
         /** @brief Only the validating resolver may publish complete geometry. */
-        WeightShardGeometry(size_t elements, std::optional<WeightShardMatrix> matrix)
-            : elements_(elements), matrix_(matrix) {}
+        WeightShardGeometry(size_t elements, std::optional<WeightShardMatrix> matrix,
+                            std::optional<NativeWeightSourceWindow> native_window = {})
+            : elements_(elements), matrix_(matrix), native_window_(native_window) {}
         size_t elements_;
         std::optional<WeightShardMatrix> matrix_;
+        std::optional<NativeWeightSourceWindow> native_window_;
     };
 
     /** @brief Original source identity is distinct from equal logical matrix dimensions. */

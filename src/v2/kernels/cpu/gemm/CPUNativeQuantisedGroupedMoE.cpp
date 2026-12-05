@@ -12,6 +12,8 @@
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedScalarReference.h"
+#include "CPUNativeQuantisedTileConfig.h"
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cpu/primitives/GPUAlignedExpertQ8Primitives.h"
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
 #include "utils/CPUFeatures.h"
@@ -31,6 +33,49 @@ namespace
 {
     constexpr int kStripMaxRows = 64;
     constexpr int kChunkCols = 64;
+
+    /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
+    [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
+    {
+        return isa == ISALevel::NEON || isa == ISALevel::NEONDotProd;
+    }
+
+    /**
+     * @brief Bound skewed native ARM prefill strips in complete four-row tiles.
+     * @param down One validated route-row span per locally active expert.
+     * @param workers Actual original workshare team width.
+     * @param isa Admitted runtime instruction family.
+     * @return Positive strip extent, a multiple of the projection's native row tile.
+     *
+     * The whole-expert path owns all columns of a strip through Down. A hot
+     * expert with more than one mean worker's tile budget should not keep
+     * the rest of the team waiting behind a 64-row task. Four tiles retain
+     * coarse work and weight reuse; only the last strip may have a row tail.
+     * The canonical per-row K tree, phase ownership and output views do not move.
+     */
+    int wholeExpertStripRows(std::span<const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc> down,
+                             int workers, ISALevel isa) noexcept
+    {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa) && workers > 1 &&
+            std::all_of(down.begin(), down.end(), [](const auto &d) { return d.purpose == ProjectionRowsPurpose::Prefill; }))
+        {
+            constexpr std::size_t rowTile = 4;
+            constexpr std::size_t minimumTiles = 4;
+            static_assert(kStripMaxRows % rowTile == 0);
+            std::size_t tiles = 0;
+            for (const auto &d : down)
+                tiles += 1u + (static_cast<std::size_t>(d.rows) - 1u) / rowTile;
+            const auto ideal = 1u + (tiles - 1u) / static_cast<std::size_t>(workers);
+            return static_cast<int>(rowTile * std::clamp(ideal, minimumTiles, kStripMaxRows / rowTile));
+        }
+#else
+        (void)down;
+        (void)workers;
+        (void)isa;
+#endif
+        return kStripMaxRows;
+    }
 
     struct Phase1StripTask
     {
@@ -95,6 +140,10 @@ namespace
 #if defined(__AVX2__)
         __m256i lut256 = _mm256_setzero_si256();
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref packed.
+        multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+#endif
     };
 
     inline PreparedMatrixInfo prepareMatrixInfoCached(
@@ -112,6 +161,18 @@ namespace
         info.is_nibble = packed.usesNibbleLUT();
         info.is_signed_int8 = packed.usesSignedInt8SingleScale() && !packed.is_asymmetric;
         info.is_compact_ms = packed.usesCompactMultiScale();
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(activeISALevel()))
+        {
+            // The native tile owns the canonical K tree of native serial decode.
+            info.neon_view = CPUNativeNEONMoEChunk::admit(packed);
+            info.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+            info.k_tiles = CPUNativeNEONMoEChunk::partitions(info.neon_view.get());
+            info.k_blocks_per_tile = (info.k_blocks + info.k_tiles - 1) / info.k_tiles;
+            (void)n; (void)k; (void)workers; (void)cache; (void)tile_cache; (void)tile_cache_count;
+            return info;
+        }
+#endif
 
         const TileConfigCacheKey key{
             packed.codebook_id,
@@ -372,6 +433,14 @@ namespace
         int cols,
         ISALevel isa) noexcept
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            // Native four-row tiles plus one tail tile, each with the serial K tree.
+            CPUNativeNEONMoEChunk::strip(m.neon_dot, m.neon_view.get(), row_ptrs, out_buf, strip_rows, chunk);
+            return;
+        }
+#endif
         const auto &packed = *m.packed;
         const int k_blocks = m.k_blocks;
         const int k_tiles = m.k_tiles;
@@ -703,9 +772,26 @@ namespace
         Q8_1Block *dst_q8,
         int cols,
         CPUProjectionNumericalPolicy policy,
-        ISALevel isa) noexcept
+        ISALevel isa,
+        float swiglu_limit) noexcept
     {
         alignas(64) float swiglu_vals[kChunkCols];
+        alignas(64) float clamped_gate[kChunkCols];
+        alignas(64) float clamped_up[kChunkCols];
+        if (swiglu_limit > 0.0f)
+        {
+            // Exact min/max on chunk-local copies, identical to the serial
+            // swiglu_quantize_activations_to_q8_1 program; the fused strip's
+            // gate/up rows stay unmodified for any later reader.
+            for (int c = 0; c < cols; ++c)
+            {
+                clamped_gate[c] = gate_vals[c];
+                clamped_up[c] = up_vals[c];
+                device_swiglu_contract::clampOperands(clamped_gate[c], clamped_up[c], swiglu_limit);
+            }
+            gate_vals = clamped_gate;
+            up_vals = clamped_up;
+        }
         if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             primitives::compute_swiglu_gpu_aligned_expert_serial(gate_vals, up_vals, swiglu_vals, cols);
         else
@@ -742,7 +828,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
     int intermediate,
     int activation_blocks_per_row,
     std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
-    std::optional<GroupedDownRouteOrder> down_route_order)
+    std::optional<GroupedDownRouteOrder> down_route_order,
+    float swiglu_limit)
 {
     const size_t num_experts = down_descriptors.size();
     if (num_experts == 0u || gate_up_descriptors.size() != 2u * num_experts ||
@@ -830,6 +917,8 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
     std::array<TileConfigCacheEntry, 16> tile_cache{};
     size_t tile_cache_count = 0;
+    const int whole_expert_rows = use_single_pass_expert_fused
+        ? wholeExpertStripRows(down_descriptors, workers, isa) : 0;
 
     if (use_single_pass_expert_fused)
     {
@@ -846,10 +935,11 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 down_descriptors[e].kernel->packed_, hidden_width, intermediate, workers, cache, tile_cache, tile_cache_count);
 
             const int rows = down_descriptors[e].rows;
-            for (int strip_begin = 0; strip_begin < rows; strip_begin += kStripMaxRows)
+            for (int strip_begin = 0; strip_begin < rows;)
             {
-                const int strip_rows = std::min(kStripMaxRows, rows - strip_begin);
+                const int strip_rows = std::min(whole_expert_rows, rows - strip_begin);
                 single_pass_tasks.push_back({static_cast<int>(e), strip_begin, strip_rows});
+                strip_begin += strip_rows;
             }
             row_cursor += rows;
         }
@@ -900,7 +990,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         Q8_1Block *dst_q8 = activation_q8 +
                             static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                             q8_chunk_offset;
-                        quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa);
+                        quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                     }
                 }
 
@@ -1028,7 +1118,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                         static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                         q8_chunk_offset;
                     quantizeSwiGLUChunkToQ8(
-                        gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, swiglu_policy, isa);
+                        gate_scratch_ptr + row_off, up_scratch_ptr + row_off, dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                 }
             }
             // Implicit barrier publishes all activation_q8 rows.
@@ -1139,7 +1229,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                     Q8_1Block *dst_q8 = activation_q8 +
                         static_cast<size_t>(base_route + r) * static_cast<size_t>(activation_blocks_per_row) +
                         q8_chunk_offset;
-                    quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa);
+                    quantizeSwiGLUChunkToQ8(gate_buf[r], up_buf[r], dst_q8, cols, swiglu_policy, isa, swiglu_limit);
                 }
             }
             // Implicit OpenMP barrier at the end of Phase 1 publishes all activation_q8 rows.
@@ -1197,6 +1287,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
              {"hidden_width", std::to_string(hidden_width)},
              {"intermediate", std::to_string(intermediate)},
              {"isa", isaLevelName(isa)},
+             {"whole_expert_strip_rows", std::to_string(whole_expert_rows)},
              {"team_lifetime", "single_omp_fused_moe_ffn"}});
         PerfStatsCollector::addCounter(
             "kernel",

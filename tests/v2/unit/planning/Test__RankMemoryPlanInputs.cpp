@@ -222,6 +222,35 @@ TEST(RankMemoryPlanInputs, BackendAndDegreeSweepPreservesExactTPAndEveryOwner)
         }
 }
 
+/** @test The singleton native DeepSeek-V4 graph BOM never aliases a sharded or speculative owner. */
+TEST(RankMemoryPlanInputs, DeepSeekV4ResidentCUDARequiresCompleteOrdinarySingleton)
+{
+    const auto setModel = [](Fixture &f) {
+        f.model.architecture = "deepseek4";
+        f.model.deepseek_v4 = DeepSeekV4MemoryGeometry{.layers = 4, .csa_layers = 2};
+        f.plan.runtime.mtp.enabled = false;
+        f.plan.runtime.mtp.graph_capacity_draft_tokens = 0;
+    };
+    Fixture single(DeviceType::CUDA, 1);
+    setModel(single);
+    auto charge = buildRankMemoryPlanInputs(single.request());
+    ASSERT_EQ(charge.size(), 1u);
+    const auto &native = charge.front().captured_serving_graphs.resident_deepseek_cuda;
+    ASSERT_TRUE(native);
+    EXPECT_EQ(native->layers, 4u);
+    EXPECT_EQ(native->selected_layers, 2u);
+    single.plan.first_layer = 1;
+    EXPECT_FALSE(buildRankMemoryPlanInputs(single.request()).front().captured_serving_graphs.resident_deepseek_cuda);
+    single.plan.first_layer = 0;
+    single.plan.runtime.mtp.graph_capacity_draft_tokens = 2;
+    EXPECT_FALSE(buildRankMemoryPlanInputs(single.request()).front().captured_serving_graphs.resident_deepseek_cuda);
+    Fixture tp(DeviceType::CUDA, 2);
+    setModel(tp);
+    // A TP degree is not an admitted original source shard assignment. Fail
+    // before inventing a rank BOM or silently pricing it as a singleton.
+    EXPECT_THROW((void)buildRankMemoryPlanInputs(tp.request()), std::invalid_argument);
+}
+
 /** @test Disabled speculation still retains its declared per-request seed rows. */
 TEST(RankMemoryPlanInputs, SeedCapacityTracksRetainedRequestsAcrossBackendsAndTP)
 {

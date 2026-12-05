@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include "../../../../mocks/MockComputeStage.h"
 #include "execution/local_execution/model/LayerExecutor.h"
+#include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "execution/compute_stages/ComputeStages.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "tensors/Tensors.h"
@@ -34,6 +35,35 @@
 
 using namespace llaminar2;
 using namespace llaminar2::testing;
+
+/** @test The original graph seals its auxiliary budget before cold stage preparation. */
+TEST(CapturedCoResidentProcessorContract, BindsBeforePrepareAndRejectsRetargeting)
+{
+    struct PreparedObserver final : MockComputeStage, ICapturedCoResidentStage
+    {
+        NativeCoResidencyReservation prepare() { return sealCoResidentProcessors(); }
+    };
+    const auto budget = NativeCoResidencyReservation::reserveProcessors(1);
+    const auto unreserved = NativeCoResidencyReservation::none();
+    ComputeGraph graph;
+    auto observed = std::make_unique<PreparedObserver>();
+    auto *stage = observed.get();
+    graph.addNode("cooperative", std::move(observed), DeviceId::cpu());
+    graph.bindCoResidentProcessors(budget);
+    EXPECT_EQ(stage->prepare(), budget);
+    EXPECT_NO_THROW(graph.bindCoResidentProcessors(budget));
+    EXPECT_THROW(graph.bindCoResidentProcessors(unreserved), std::logic_error);
+    EXPECT_THROW(stage->bindCoResidentProcessors(unreserved), std::logic_error);
+    EXPECT_THROW(graph.merge(ComputeGraph{}, "cooperative"), std::logic_error);
+
+    graph.clear();
+    auto standalone = std::make_unique<PreparedObserver>();
+    stage = standalone.get();
+    graph.addNode("standalone", std::move(standalone), DeviceId::cpu());
+    EXPECT_EQ(stage->prepare(), unreserved);
+    EXPECT_THROW(stage->bindCoResidentProcessors(budget), std::logic_error);
+    graph.bindCoResidentProcessors(unreserved);
+}
 
 /** @test Independent peer sends all run before ordered shared-destination writes. */
 TEST(MoEOverlayRankBatchGraphSchedule, ForksEveryPeerBeforeOrderedReturns)

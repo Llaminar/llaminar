@@ -81,6 +81,7 @@
 namespace llaminar2
 {
     class IGlobalTPContext;
+    namespace deepseek4 { class DSparkCPUColdExecutionRequirements; }
 
     class RetainedHostServiceDeclarations;
 
@@ -115,6 +116,8 @@ namespace llaminar2
     {
         int max_seq_len = 4096;
         int activation_seq_len = 0;
+        /** Original admitted paired CPU plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
         /// Exact frozen CPU endpoint/worker root declarations retained with admission.
         std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         /// Immutable admitted participant programs, copied into both factory paths.

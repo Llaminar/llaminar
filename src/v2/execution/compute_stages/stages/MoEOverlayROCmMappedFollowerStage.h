@@ -27,6 +27,7 @@
 #include "utils/FNV1a.h"
 #include "utils/Logger.h"
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -64,6 +65,8 @@ namespace llaminar2
             std::uint32_t gate_execution_mask = 0u;
             std::uint32_t down_execution_mask = 0u;
             bool observe_histogram = true;
+            /// Positive DeepSeek-V4 routed SwiGLU operand clamp, or 0 for plain SwiGLU.
+            float routed_swiglu_limit = 0.0f;
             std::string stage_name;
         };
 
@@ -255,6 +258,7 @@ namespace llaminar2
                 .down_execution_mask = params_.down_execution_mask,
                 .has_admission_acquire = params_.stage_ordinal == 0u ? std::uint8_t{1u} : std::uint8_t{0u},
                 .observe_histogram = params_.observe_histogram ? std::uint8_t{1u} : std::uint8_t{0u},
+                .routed_swiglu_limit = params_.routed_swiglu_limit,
             };
 
             const std::uint64_t generation = reinterpret_cast<std::uintptr_t>(scratch_base);
@@ -334,6 +338,7 @@ namespace llaminar2
             mix(static_cast<std::uint64_t>(params_.top_k));
             mix(params_.gate_execution_mask);
             mix(params_.down_execution_mask);
+            mix(std::bit_cast<std::uint32_t>(params_.routed_swiglu_limit));
             mix(reinterpret_cast<std::uintptr_t>(params_.runtime_layer));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.control_device));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.grant_device));

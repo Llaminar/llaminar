@@ -235,6 +235,7 @@ namespace llaminar2
         config.max_seq_len = runtime.max_seq_len;
         config.resident_graph_rows = runtime.resident_graph_rows;
         config.attention_participants = runtime.attention_participants;
+        config.retained_local_tp_assignment = runtime.retained_local_tp_assignment;
         config.cpu_serial_expert_storage = runtime.cpu_serial_expert_storage;
         config.ordinary_terminal_projection = runtime.ordinary_terminal_projection;
         config.batch_size = runtime.batch_size;

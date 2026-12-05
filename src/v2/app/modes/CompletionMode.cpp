@@ -45,7 +45,7 @@ namespace llaminar2
             {
                 if (notify_workers)
                     ctx.runner->abortMPIWorkers(detail);
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             return 1;
         }
@@ -75,7 +75,7 @@ namespace llaminar2
                              << " entering MPI worker loop for completion inference");
             runner->setMPICoordinatedMode(true);
             runner->runMPIWorkerLoop();
-            runner->shutdown();
+            ctx.shutdownInference();
             return 0;
         }
 
@@ -90,7 +90,7 @@ namespace llaminar2
             {
                 runner->shutdownMPIWorkers();
             }
-            runner->shutdown();
+            ctx.shutdownInference();
             return exit_code;
         };
 
@@ -180,7 +180,8 @@ namespace llaminar2
 
             const int remaining_budget =
                 (max_tokens == INT_MAX) ? 0 : (max_tokens - generated_tokens);
-            runner->setDecodeStepTokenBudget(remaining_budget);
+            if (remaining_budget > 0) runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(remaining_budget));
+            else runner->setDecodeStepTokenBudget(0);
             GenerationResult result = runner->decodeStep();
             runner->setDecodeStepTokenBudget(0);
 

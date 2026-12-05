@@ -822,7 +822,8 @@ TEST(Test__DiskPrefixStorageBackend, MetadataSelectionRetainsVersionAndRecency)
 /** @test An incompatible archive is rejected intact rather than reinterpreted or erased. */
 TEST(Test__DiskPrefixStorageBackend, MetadataFormatRejectsLegacyArchiveIntact)
 {
-    for (const char version : {1, 2, 3, 4})
+    // Version 5 stored per-attention-layer auxiliary strides; v6 packs blocks.
+    for (const char version : {1, 2, 3, 4, 5})
     {
         SCOPED_TRACE(static_cast<unsigned>(version));
         const auto directory = tempDir();
@@ -844,7 +845,7 @@ TEST(Test__DiskPrefixStorageBackend, MetadataFormatRejectsLegacyArchiveIntact)
             DiskPrefixStorageBackend reopened(archivePath(directory), 1024u, kModelArtifactIdentity);
             EXPECT_FALSE(reopened.ready());
             EXPECT_NE(reopened.initializationError().find("header"), std::string::npos);
-            EXPECT_NE(reopened.initializationError().find("expected 5; use a fresh cache directory"), std::string::npos);
+            EXPECT_NE(reopened.initializationError().find("expected 6; use a fresh cache directory"), std::string::npos);
         }
         std::ifstream retained(archivePath(directory), std::ios::binary);
         const std::string after((std::istreambuf_iterator<char>(retained)), {});
@@ -2389,8 +2390,169 @@ TEST(Test__DiskPrefixStorageBackend, CPUFixedEpochMalformedCommittedLayoutPreser
 
 namespace
 {
+    /** @return Minimal model-owned DeepSeek-V4 target archive with three auxiliary layers. */
+    PrefixPayloadLayout dsparkArchiveTarget()
+    {
+        PrefixPayloadLayout target;
+        target.block_size = 8;
+        target.total_layers = target.model_state_layers = 3;
+        target.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, 16, 48, true};
+        target.terminal_logits_bytes = 16;
+        target.includes_terminal_logits = true;
+        return target;
+    }
+
+    /** @return Same target with the independently packed draft endpoint and a bounded context. */
+    PrefixPayloadLayout dsparkArchiveRecord(int frontier)
+    {
+        auto layout = dsparkArchiveTarget();
+        layout.dspark_endpoint.emplace(deepseek4::DeepSeekV4DSparkContextLayout(512, 4, 3, 200), 128, frontier);
+        return layout;
+    }
+
     /** @brief Typed persisted-layout cases sharing the committed record invariant. */
     enum class CommittedArchiveFixtureLayout { PackedCPU, OpaqueCPU, PureAttention };
+}
+
+/** @test Existing v6 and DSpark v7 records reopen with disjoint geometry and exact selected byte extents. */
+TEST(Test__DiskPrefixStorageBackend, DSparkEndpointLifecycle)
+{
+    const auto directory = tempDir();
+    const auto target = dsparkArchiveTarget();
+    const auto layout = dsparkArchiveRecord(7);
+    const auto &draft = *layout.dspark_endpoint;
+    const auto &geometry = draft.geometry();
+    const auto key = makePrefixCacheKey(201u, 13u, 1, 4, {5, 6, 7});
+    const auto target_key = makePrefixCacheKey(202u, 0u, 0, 0, {1, 2});
+    const auto block = layout.main_auxiliary.blockBytes();
+    const auto offset = layout.dsparkEndpointOffset();
+    ASSERT_EQ(offset, target.modelAuxiliaryBytes());
+    ASSERT_EQ(layout.dsparkEndpointBytes(), 4u * 3u * 200u);
+    EXPECT_EQ(draft.atFrontier(2).bytes(), 2u * 3u * 200u);
+    EXPECT_EQ(draft.atFrontier(0).bytes(), 0u);
+    EXPECT_THROW(draft.atFrontier(129), std::invalid_argument);
+    EXPECT_FALSE(target.compatiblePayloadShape(layout));
+    EXPECT_TRUE(layout.compatiblePayloadShape(dsparkArchiveRecord(8)));
+    std::vector<uint8_t> original(geometry.ringBytes());
+    for (size_t byte = 0; byte < original.size(); ++byte) original[byte] = byte % 251u;
+    const size_t budget = layout.totalBytes() + target.totalBytes();
+    std::string error;
+    {
+        RamPrefixStorageBackend ram(budget);
+        auto ordinary = ram.allocate(target_key, target);
+        auto paired = ram.allocate(key, layout);
+        ASSERT_TRUE(ordinary.valid() && paired.valid());
+        ordinary.has_terminal_logits = paired.has_terminal_logits = true;
+        std::fill_n(static_cast<uint8_t *>(ordinary.model_auxiliary_payload), target.modelAuxiliaryBytes(), 0x31);
+        auto *auxiliary = static_cast<uint8_t *>(paired.model_auxiliary_payload);
+        std::fill_n(auxiliary, offset, 0x6a);
+        geometry.forEachEndpointRun(draft.frontier(), [&](const deepseek4::DSparkArchiveRun &run) {
+            std::memcpy(auxiliary + offset + run.archiveOffset, original.data() + run.ringOffset, run.bytes);
+        });
+        auto wrong = paired;
+        wrong.layout.dspark_endpoint = draft.atFrontier(6);
+        DiskPrefixStorageBackend writer(archivePath(directory), budget, kModelArtifactIdentity);
+        ASSERT_TRUE(writer.ready()) << writer.initializationError();
+        EXPECT_FALSE(writer.writeBlock(wrong, nullptr, nullptr, &error));
+        EXPECT_NE(error.find("record frontier"), std::string::npos);
+        ASSERT_TRUE(writer.writeBlock(ordinary, nullptr, nullptr, &error)) << error;
+        ASSERT_TRUE(writer.writeBlock(paired, nullptr, nullptr, &error)) << error;
+    }
+    const auto onDisk = authoredJournalBytes(archivePath(directory));
+    const auto first = authoredJournalRecordRegions(onDisk, 80u);
+    const auto second = first[2].offset + first[2].bytes;
+    EXPECT_EQ(static_cast<unsigned char>(onDisk[88]), 6u);
+    EXPECT_EQ(static_cast<unsigned char>(onDisk[second + 8]), 7u);
+    EXPECT_FALSE(authoredCPUArchiveLayout(archivePath(directory), target_key.fingerprint).contains("dspark_endpoint"));
+
+    {
+        auto disk = std::make_shared<DiskPrefixStorageBackend>(archivePath(directory), budget, kModelArtifactIdentity);
+        ASSERT_TRUE(disk->ready()) << disk->initializationError();
+        PrefixBlockHandle v6;
+        ASSERT_TRUE(disk->readBlock(target_key, target, &v6, &error)) << error;
+        EXPECT_FALSE(v6.layout.dspark_endpoint);
+        EXPECT_EQ(v6.layout.modelAuxiliaryBytes(), target.modelAuxiliaryBytes());
+        EXPECT_FALSE(disk->captureLookupSource(target_key, layout, &error));
+        EXPECT_FALSE(disk->captureLookupSource(key, target, &error));
+        EXPECT_FALSE(disk->captureLookupSource(key, dsparkArchiveRecord(8), &error));
+        auto wrongPair = key;
+        ++wrongPair.fingerprint;
+        EXPECT_FALSE(disk->captureLookupSource(wrongPair, layout, &error));
+
+        auto rows = disk->captureLookupSource(key, layout, &error);
+        auto whole = disk->captureLookupSource(key, layout, &error);
+        ASSERT_TRUE(rows && whole) << error;
+        ASSERT_TRUE(disk->selectHydrationSections(*rows, PrefixPayloadReadSet::SequenceRows, &error)) << error;
+        ASSERT_TRUE(disk->selectHydrationSections(*whole, PrefixPayloadReadSet::WholeArchive, &error)) << error;
+        RamPrefixStorageBackend blocks(block), complete(layout.totalBytes());
+        PrefixBlockHandle block_only, restored;
+        ASSERT_TRUE(disk->hydrateSelected(*rows, blocks, &block_only, &error)) << error;
+        EXPECT_EQ(rows->hydratedPayloadBytes(), block);
+        EXPECT_EQ(block_only.layout.modelAuxiliaryBytes(), block);
+        EXPECT_EQ(block_only.layout.dsparkEndpointBytes(), 0u);
+        EXPECT_EQ(blocks.usedBytes(), block);
+        ASSERT_TRUE(disk->hydrateSelected(*whole, complete, &restored, &error)) << error;
+        ASSERT_EQ(restored.layout, layout);
+        EXPECT_EQ(whole->hydratedPayloadBytes(), layout.totalBytes());
+        const auto *auxiliary = static_cast<const uint8_t *>(restored.model_auxiliary_payload);
+        ASSERT_NE(auxiliary, nullptr);
+        EXPECT_TRUE(std::all_of(auxiliary, auxiliary + offset, [](uint8_t b) { return b == 0x6a; }));
+        std::vector<uint8_t> imported(geometry.ringBytes(), 0xa5);
+        geometry.forEachEndpointRun(restored.layout.dspark_endpoint->frontier(), [&](const deepseek4::DSparkArchiveRun &run) {
+            std::memcpy(imported.data() + run.ringOffset, auxiliary + offset + run.archiveOffset, run.bytes);
+        });
+        EXPECT_EQ(imported, original);
+        ASSERT_EQ(restored.layout.dspark_endpoint->frontier(), 7);
+    }
+    std::string foreign_artifact = kModelArtifactIdentity;
+    foreign_artifact[0] = foreign_artifact[0] == '0' ? '1' : '0';
+    DiskPrefixStorageBackend wrong_artifact(archivePath(directory), budget, foreign_artifact);
+    EXPECT_FALSE(wrong_artifact.ready());
+    std::filesystem::remove_all(directory);
+}
+
+/** @test Reject corrupted metadata or a truncated payload before a DSpark endpoint can hydrate. */
+TEST(Test__DiskPrefixStorageBackend, DSparkEndpointRejectsCorruptOrTruncatedRecords)
+{
+    for (int defect = 0; defect < 6; ++defect)
+    {
+        SCOPED_TRACE(defect);
+        const auto directory = tempDir();
+        const auto key = makePrefixCacheKey(203u, 13u, 1, 4, {5, 6, 7});
+        const auto layout = dsparkArchiveRecord(7);
+        {
+            RamPrefixStorageBackend ram(layout.totalBytes());
+            auto original = ram.allocate(key, layout);
+            ASSERT_TRUE(original.valid());
+            original.has_terminal_logits = true;
+            DiskPrefixStorageBackend writer(archivePath(directory), layout.totalBytes(), kModelArtifactIdentity);
+            std::string error;
+            ASSERT_TRUE(writer.writeBlock(original, nullptr, nullptr, &error)) << error;
+        }
+        const auto payload = singlePayloadPath(archivePath(directory));
+        if (defect == 5)
+            std::filesystem::resize_file(payload, std::filesystem::file_size(payload) - 1u);
+        else
+            reauthorCPUArchiveMetadata(archivePath(directory), key.fingerprint, [&](auto &record) {
+                auto &descriptor = record["dspark_endpoint"];
+                if (defect == 0) descriptor["version"] = 91u;
+                if (defect == 1) descriptor["frontier"] = 6u;
+                if (defect == 2) descriptor["stages"] = std::numeric_limits<uint64_t>::max();
+                if (defect == 3) record.erase("dspark_endpoint");
+                if (defect == 4) descriptor["entry_bytes"] = 199u;
+            });
+        const auto corrupt = authoredJournalBytes(archivePath(directory));
+        {
+            auto invalid = std::make_shared<DiskPrefixStorageBackend>(archivePath(directory), layout.totalBytes(), kModelArtifactIdentity);
+            std::string error;
+            EXPECT_FALSE(invalid->captureLookupSource(key, layout, &error));
+            EXPECT_FALSE(invalid->ready());
+            EXPECT_FALSE(invalid->initializationError().empty());
+            EXPECT_EQ(authoredJournalBytes(archivePath(directory)), corrupt);
+            EXPECT_TRUE(std::filesystem::exists(payload));
+        }
+        std::filesystem::remove_all(directory);
+    }
 }
 
 /**

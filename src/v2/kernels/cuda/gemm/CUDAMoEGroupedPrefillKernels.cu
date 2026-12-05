@@ -21,6 +21,7 @@
  */
 
 #include "CUDAMoEGroupedPrefillKernels.h"
+#include "CUDAGroupedSwiGLUEpilogue.cuh"
 
 #include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
@@ -40,6 +41,8 @@ namespace
     constexpr int kRows = llaminar2::cuda::moe::kGroupedImmaTileRows;
     constexpr int kColumnsPerWarp = 8;
     constexpr int kQuantBlock = 32;
+
+
 
     /** Compile-time resources derived from one arithmetic-neutral CTA width. */
     template <int ColumnsPerBlock>
@@ -800,300 +803,15 @@ namespace
             return;
         }
 
-        const auto descriptor = descriptors[expert];
-        if (!llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(descriptor.codebook_id))
-            return;
-        if (!descriptorMatches<CodebookId>(descriptor, N, K) ||
-            k_partitions <= 0)
-        {
-            failFastInvalidGroupedImmaState();
-            return;
-        }
-
-        const int active_rows = min(kRows, count - local_first_row);
-        const int grouped_row_base = group_offset + local_first_row;
-        const int warp = static_cast<int>(threadIdx.x) >> 5;
-        const int lane = static_cast<int>(threadIdx.x) & 31;
-        const int column_base =
-            (static_cast<int>(blockIdx.x) * Geometry::projection_warps + warp) *
-            kColumnsPerWarp;
-
-        // Stream the narrow dominant formats through lane-owned shared slots.
-        // The partition totals and integer MMA results must not stay live across
-        // metadata decoding; the 128-lane plane stride keeps accesses bank-local.
-        constexpr bool kStreamContributions =
-            ColumnsPerBlock == 32 && (CodebookId == 4 || CodebookId == 13);
-        constexpr int kStreamThreads = Geometry::projection_threads;
-        // CB13 reuses the retired warp-private B tile for two high-dot planes;
-        // only the remaining two high-dot planes need dedicated storage.
-        constexpr int kStreamDotPlanes = CodebookId == 13 ? 6 : 4;
-        __shared__ float streamed_sums[
-            kStreamContributions ? 8 * kStreamThreads : 1];
-        __shared__ int32_t streamed_dots[
-            kStreamContributions ? kStreamDotPlanes * kStreamThreads : 1];
-        const int stream_lane = static_cast<int>(threadIdx.x);
-        constexpr bool kStageIQ4Metadata =
-            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut && ColumnsPerBlock == 32;
-        constexpr int kScaleColumns =
-            Geometry::projection_warps * kColumnsPerWarp;
-        constexpr int kOperandBytes =
-            kRows * kQuantBlock +
-            Geometry::projection_warps * kColumnsPerWarp * kQuantBlock;
-        constexpr int kStagedMetadataWords =
-            kStageIQ4Metadata ? kScaleColumns : 0;
-        static_assert((kOperandBytes % sizeof(uint32_t)) == 0);
-        __shared__ __align__(16) uint32_t shared_storage[
-            kOperandBytes / sizeof(uint32_t) + kStagedMetadataWords];
-        auto *shared_bytes = reinterpret_cast<int8_t *>(shared_storage);
-        int8_t *shared_a = shared_bytes;
-        int8_t *shared_b =
-            shared_bytes + kRows * kQuantBlock +
-            warp * kColumnsPerWarp * kQuantBlock;
-        uint32_t *shared_weight_scales =
-            shared_storage + kOperandBytes / sizeof(uint32_t);
-
-        constexpr int kPayloadBytes =
-            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::
-                payload_bytes;
-        const auto weight_meta = ::llaminar2::native_quantised_scale::metadataPlanes(descriptor);
-        const int blocks_per_row = K / kQuantBlock;
-        const int blocks_per_partition =
-            (blocks_per_row + k_partitions - 1) / k_partitions;
-        float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        if constexpr (kStreamContributions)
-        {
-#pragma unroll
-            for (int element = 0; element < 4; ++element)
-                streamed_sums[element * kStreamThreads + stream_lane] = 0.0f;
-        }
-
-        for (int partition = 0; partition < k_partitions; ++partition)
-        {
-            float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if constexpr (kStreamContributions)
-            {
-#pragma unroll
-                for (int element = 0; element < 4; ++element)
-                    streamed_sums[(4 + element) * kStreamThreads + stream_lane] = 0.0f;
-            }
-            const int block_begin = partition * blocks_per_partition;
-            const int block_end = min(
-                blocks_per_row,
-                block_begin + blocks_per_partition);
-
-            for (int block = block_begin; block < block_end; ++block)
-            {
-                /*
-                 * Threads 0..31 issue exactly the 32 aligned vector loads that
-                 * cover a 16x32 activation tile. Tail rows are explicit zeroes,
-                 * so `ldmatrix` always observes a complete physical fragment.
-                 */
-                if (threadIdx.x < 32)
-                {
-                    const int local_row =
-                        static_cast<int>(threadIdx.x) >> 1;
-                    const int half = static_cast<int>(threadIdx.x) & 1;
-                    int4 activation = make_int4(0, 0, 0, 0);
-                    if (local_row < active_rows)
-                    {
-                        const int grouped_row = grouped_row_base + local_row;
-                        activation = *reinterpret_cast<const int4 *>(
-                            A_int8 + static_cast<size_t>(grouped_row) * K +
-                            block * kQuantBlock + half * sizeof(int4));
-                    }
-                    *reinterpret_cast<int4 *>(
-                        shared_a + local_row * kQuantBlock +
-                        half * sizeof(int4)) = activation;
-                }
-
-                decodeMmaWeightFragment<CodebookId>(
-                    descriptor,
-                    shared_b,
-                    block,
-                    N,
-                    column_base,
-                    lane);
-                if constexpr (kStageIQ4Metadata)
-                {
-                    if (lane < kColumnsPerWarp)
-                    {
-                        const int column = column_base + lane;
-                        uint32_t scale_bits = 0;
-                        if (column < N)
-                        {
-                            // The slot carries the normalized staged word (low 16 bits).
-                            const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
-                                weight_meta, ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N));
-                            scale_bits = words.primary;
-                            if constexpr (llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_source_scale)
-                                if (descriptor.codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook)
-                                    scale_bits |= uint32_t{words.secondary} << 16;
-                        }
-                        shared_weight_scales[
-                            warp * kColumnsPerWarp + lane] = scale_bits;
-                    }
-                }
-                __syncthreads();
-
-                uint32_t a_fragment[4];
-                uint32_t b_fragment[2];
-                loadMmaA(
-                    a_fragment,
-                    reinterpret_cast<const int *>(shared_a),
-                    lane);
-                loadMmaB(
-                    b_fragment,
-                    reinterpret_cast<const int *>(shared_b),
-                    lane);
-
-                int32_t dot_lo[4] = {0, 0, 0, 0};
-                int32_t dot_hi[4] = {0, 0, 0, 0};
-                if constexpr (llaminar2::cuda_native_quantised::
-                                  CodebookTraits<CodebookId>::is_dual_scale)
-                {
-                    const uint32_t b_lo[2] = {b_fragment[0], 0u};
-                    const uint32_t b_hi[2] = {0u, b_fragment[1]};
-                    mmaM16N8K32(dot_lo, a_fragment, b_lo);
-                    mmaM16N8K32(dot_hi, a_fragment, b_hi);
-                }
-                else
-                {
-                    mmaM16N8K32(dot_lo, a_fragment, b_fragment);
-                }
-
-                if constexpr (kStreamContributions)
-                {
-                    if constexpr (CodebookId == 13)
-                    {
-                        // All lanes have loaded B into registers before any lane
-                        // overwrites it. Each warp owns a disjoint aligned 256B
-                        // tile: exactly two planes of 32 signed int32 dots. A is
-                        // separate and remains live for the contribution helper.
-                        __syncwarp();
-                    }
-#pragma unroll
-                    for (int element = 0; element < 4; ++element)
-                    {
-                        streamed_dots[element * kStreamThreads + stream_lane] = dot_lo[element];
-                        if constexpr (CodebookId == 13)
-                        {
-                            if (element < 2)
-                                reinterpret_cast<int32_t *>(shared_b)[element * 32 + lane] = dot_hi[element];
-                            else
-                                streamed_dots[(2 + element) * kStreamThreads + stream_lane] = dot_hi[element];
-                        }
-                    }
-                }
-
-                // The four fragment elements read their metadata under one uniform
-                // representation branch, so their loads overlap instead of each
-                // element waiting behind its own branch (loadBlockMetadataAs()).
-                const auto accumulate_elements = [&](auto metadata_form)
-                {
-    #pragma unroll (kStreamContributions ? 1 : 4)
-                    for (int element = 0; element < 4; ++element)
-                    {
-                        const int local_row = mmaFragmentRow(lane, element);
-                        const int column =
-                            column_base + mmaFragmentColumn(lane, element);
-                        if (local_row >= active_rows || column >= N)
-                            continue;
-
-                        const int grouped_row = grouped_row_base + local_row;
-                        const float activation_scale = scales_A[
-                            static_cast<size_t>(grouped_row) * blocks_per_row +
-                            block];
-                        const int32_t low_dot = kStreamContributions
-                            ? streamed_dots[element * kStreamThreads + stream_lane]
-                            : dot_lo[element];
-                        int32_t high_dot = 0;
-                        if constexpr (kStreamContributions && CodebookId == 13)
-                            high_dot = element < 2
-                                ? reinterpret_cast<const int32_t *>(shared_b)[element * 32 + lane]
-                                : streamed_dots[(2 + element) * kStreamThreads + stream_lane];
-                        else if constexpr (!kStreamContributions)
-                            high_dot = dot_hi[element];
-                        const float previous = kStreamContributions
-                            ? streamed_sums[(4 + element) * kStreamThreads + stream_lane]
-                            : partial[element];
-                        float contribution;
-                        if constexpr (kStageIQ4Metadata)
-                        {
-                            const int scale_index =
-                                warp * kColumnsPerWarp +
-                                mmaFragmentColumn(lane, element);
-                            contribution = contributionFromStagedSymmetricMma<CodebookId>(
-                                    low_dot,
-                                    activation_scale,
-                                    shared_weight_scales[scale_index], descriptor.codebook_id);
-                        }
-                        else
-                        {
-                            const size_t linear =
-                                static_cast<size_t>(block) * N + column;
-                            const uint8_t *payload =
-                                descriptor.payload + linear * kPayloadBytes;
-                            contribution = contributionFromMma<CodebookId, decltype(metadata_form)>(
-                                    shared_a + local_row * kQuantBlock,
-                                    low_dot,
-                                    high_dot,
-                                    payload,
-                                    weight_meta,
-                                    ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N),
-                                    activation_scale, descriptor.codebook_id);
-                        }
-                        const float next = __fadd_rn(previous, contribution);
-                        if constexpr (kStreamContributions)
-                            streamed_sums[(4 + element) * kStreamThreads + stream_lane] = next;
-                        else
-                            partial[element] = next;
-                    }
-                };
-                if constexpr (kStageIQ4Metadata)
-                    accumulate_elements(::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadFormTag<
-                                        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::PerBlock>{});
-                else
-                    ::llaminar2::native_quantised_scale::withMetadataRepresentation<CodebookId>(weight_meta,
-                                                                                               accumulate_elements);
-                // Retire every contribution read (including CB13's aliased B
-                // dots) before the next block decodes fresh operand bytes.
-                __syncthreads();
-            }
-
-#pragma unroll
-            for (int element = 0; element < 4; ++element)
-            {
-                if constexpr (kStreamContributions)
-                    streamed_sums[element * kStreamThreads + stream_lane] = __fadd_rn(
-                        streamed_sums[element * kStreamThreads + stream_lane],
-                        streamed_sums[(4 + element) * kStreamThreads + stream_lane]);
-                else
-                    total[element] = __fadd_rn(total[element], partial[element]);
-            }
-        }
-
-#pragma unroll
-        for (int element = 0; element < 4; ++element)
-        {
-            const int local_row = mmaFragmentRow(lane, element);
-            const int column =
-                column_base + mmaFragmentColumn(lane, element);
-            if (local_row < active_rows && column < N)
-            {
-                float value = kStreamContributions
-                    ? streamed_sums[element * kStreamThreads + stream_lane]
-                    : total[element];
-                if (route_weights)
-                {
-                    value = __fmul_rn(
-                        route_weights[grouped_row_base + local_row], value);
-                }
-                output[
-                    static_cast<size_t>(grouped_row_base + local_row) * N +
-                    column] = value;
-            }
-        }
+#define LLAMINAR_IMMA_COLUMN_TILE static_cast<int>(blockIdx.x)
+#define LLAMINAR_IMMA_DOWN_SUMS __shared__ float streamed_sums[kStreamContributions ? 8 * kStreamThreads : 1]
+#define LLAMINAR_IMMA_DOWN_DOTS __shared__ int32_t streamed_dots[kStreamContributions ? kStreamDotPlanes * kStreamThreads : 1]
+#define LLAMINAR_IMMA_DOWN_STORAGE __shared__ __align__(16) uint32_t shared_storage[kOperandBytes / sizeof(uint32_t) + kStagedMetadataWords]
+#include "CUDAMoEGroupedDownTileBody.inc"
+#undef LLAMINAR_IMMA_DOWN_STORAGE
+#undef LLAMINAR_IMMA_DOWN_DOTS
+#undef LLAMINAR_IMMA_DOWN_SUMS
+#undef LLAMINAR_IMMA_COLUMN_TILE
     }
 
     /**
@@ -1133,7 +851,8 @@ namespace
         int total_slots,
         int N,
         int K,
-        int k_partitions)
+        int k_partitions,
+        float swiglu_limit)
     {
         using Geometry = ParallelGateUpGeometry<ColumnsPerBlock>;
         const int directory_index = directoryIndexFromGrid();
@@ -1162,259 +881,13 @@ namespace
             return;
         }
 
-        /*
-         * Gate/up table upload permits only equal or explicit IQ4 peers. Testing
-         * the exact gate id gives every thread the same specialization
-         * decision and makes the early exit safe before any CTA barrier.
-         */
-        if (!llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(gate_descriptors[expert].codebook_id))
-            return;
-
-        const int warp = static_cast<int>(threadIdx.x) >> 5;
-        const int lane = static_cast<int>(threadIdx.x) & 31;
-        const bool is_up_projection =
-            warp >= Geometry::Projection::projection_warps;
-        const int projection_warp = is_up_projection
-                                        ? warp -
-                                              Geometry::Projection::
-                                                  projection_warps
-                                        : warp;
-        const auto descriptor = is_up_projection
-                                    ? up_descriptors[expert]
-                                    : gate_descriptors[expert];
-        if (!pairedDescriptorMatches<CodebookId>(descriptor, N, K) || k_partitions <= 0)
-        {
-            failFastInvalidGroupedImmaState();
-            return;
-        }
-
-        const int active_rows = min(kRows, count - local_first_row);
-        const int grouped_row_base = group_offset + local_first_row;
-        // Decode once per CTA. Keep the tiny integer map explicitly shared:
-        // holding several row roles in every lane's registers spills the wide
-        // codebook specializations. Volatile keeps each lookup's lifetime local
-        // to its load; it is not a coherence or synchronization substitute.
-        __shared__ volatile int original_rows[kRows];
-        if (int(threadIdx.x) < active_rows)
-            original_rows[threadIdx.x] = source_rows.sourceRow(grouped_row_base + threadIdx.x);
-        __syncthreads();
-        const int column_base =
-            (static_cast<int>(blockIdx.x) *
-                 Geometry::Projection::projection_warps +
-             projection_warp) *
-            kColumnsPerWarp;
-
-        static_assert(
-            (Geometry::gate_up_shared_bytes % sizeof(uint32_t)) == 0);
-        __shared__ __align__(16) uint32_t shared_storage[
-            Geometry::gate_up_shared_bytes / sizeof(uint32_t)];
-        auto *shared_bytes = reinterpret_cast<int8_t *>(shared_storage);
-        int8_t *shared_a = shared_bytes;
-        int8_t *shared_b =
-            shared_bytes + kRows * kQuantBlock +
-            warp * kColumnsPerWarp * kQuantBlock;
-
-        constexpr int kPayloadBytes =
-            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::
-                payload_bytes;
-        const auto weight_meta = ::llaminar2::native_quantised_scale::metadataPlanes(descriptor);
-        const int blocks_per_row = K / kQuantBlock;
-        const int blocks_per_partition =
-            (blocks_per_row + k_partitions - 1) / k_partitions;
-        float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        for (int partition = 0; partition < k_partitions; ++partition)
-        {
-            float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const int block_begin = partition * blocks_per_partition;
-            const int block_end = min(
-                blocks_per_row,
-                block_begin + blocks_per_partition);
-
-            for (int block = block_begin; block < block_end; ++block)
-            {
-                if (threadIdx.x < 32)
-                {
-                    const int local_row = static_cast<int>(threadIdx.x) >> 1;
-                    const int half = static_cast<int>(threadIdx.x) & 1;
-                    int4 activation = make_int4(0, 0, 0, 0);
-                    if (local_row < active_rows)
-                    {
-                        activation = *reinterpret_cast<const int4 *>(
-                            A_int8 + static_cast<size_t>(original_rows[local_row]) * K +
-                            block * kQuantBlock + half * sizeof(int4));
-                    }
-                    *reinterpret_cast<int4 *>(
-                        shared_a + local_row * kQuantBlock +
-                        half * sizeof(int4)) = activation;
-                }
-
-                decodeMmaWeightFragment<CodebookId>(
-                    descriptor,
-                    shared_b,
-                    block,
-                    N,
-                    column_base,
-                    lane);
-                __syncthreads();
-
-                uint32_t a_fragment[4];
-                uint32_t b_fragment[2];
-                loadMmaA(
-                    a_fragment,
-                    reinterpret_cast<const int *>(shared_a),
-                    lane);
-                loadMmaB(
-                    b_fragment,
-                    reinterpret_cast<const int *>(shared_b),
-                    lane);
-
-                int32_t dot_lo[4] = {0, 0, 0, 0};
-                int32_t dot_hi[4] = {0, 0, 0, 0};
-                if constexpr (llaminar2::cuda_native_quantised::
-                                  CodebookTraits<CodebookId>::is_dual_scale)
-                {
-                    const uint32_t b_lo[2] = {b_fragment[0], 0u};
-                    const uint32_t b_hi[2] = {0u, b_fragment[1]};
-                    mmaM16N8K32(dot_lo, a_fragment, b_lo);
-                    mmaM16N8K32(dot_hi, a_fragment, b_hi);
-                }
-                else
-                {
-                    mmaM16N8K32(dot_lo, a_fragment, b_fragment);
-                }
-
-#pragma unroll
-                for (int element = 0; element < 4; ++element)
-                {
-                    const int local_row = mmaFragmentRow(lane, element);
-                    const int column =
-                        column_base + mmaFragmentColumn(lane, element);
-                    if (local_row >= active_rows || column >= N)
-                        continue;
-
-                    const size_t linear =
-                        static_cast<size_t>(block) * N + column;
-                    const uint8_t *payload =
-                        descriptor.payload + linear * kPayloadBytes;
-                    const float activation_scale = scales_A[
-                        static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
-                        block];
-                    const float contribution = contributionFromMma<CodebookId>(
-                        shared_a + local_row * kQuantBlock,
-                        dot_lo[element],
-                        dot_hi[element],
-                        payload,
-                        weight_meta,
-                                ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N),
-                        activation_scale, descriptor.codebook_id);
-                    partial[element] = __fadd_rn(
-                        partial[element],
-                        contribution);
-                }
-                __syncthreads();
-            }
-
-#pragma unroll
-            for (int element = 0; element < 4; ++element)
-            {
-                total[element] = __fadd_rn(
-                    total[element],
-                    partial[element]);
-            }
-        }
-
-        /*
-         * The final loop barrier makes the operand lifetime end uniformly.
-         * Reuse the same shared allocation for gate/up FP32 fragments so this
-         * fusion does not trade global traffic for a larger residency burden.
-         */
-        float *shared_projections =
-            reinterpret_cast<float *>(shared_storage);
-        const int projection = is_up_projection ? 1 : 0;
-#pragma unroll
-        for (int element = 0; element < 4; ++element)
-        {
-            const int local_row = mmaFragmentRow(lane, element);
-            const int local_column =
-                projection_warp * kColumnsPerWarp +
-                mmaFragmentColumn(lane, element);
-            const int column =
-                static_cast<int>(blockIdx.x) * ColumnsPerBlock + local_column;
-            if (local_row < active_rows && column < N)
-            {
-                shared_projections[
-                    (projection * kRows + local_row) * ColumnsPerBlock +
-                    local_column] = total[element];
-            }
-        }
-        __syncthreads();
-
-        constexpr int kQuantBlocksPerCta = ColumnsPerBlock / kQuantBlock;
-        const int output_blocks_per_row =
-            (N + kQuantBlock - 1) / kQuantBlock;
-        const int quantization_tasks = active_rows * kQuantBlocksPerCta;
-        for (int task = warp; task < quantization_tasks;
-             task += Geometry::gate_up_warps)
-        {
-            const int local_row = task / kQuantBlocksPerCta;
-            const int local_quant_block = task % kQuantBlocksPerCta;
-            const int quant_column =
-                static_cast<int>(blockIdx.x) * ColumnsPerBlock +
-                local_quant_block * kQuantBlock + lane;
-            const bool quant_column_active = quant_column < N;
-            const int fragment_index =
-                local_row * ColumnsPerBlock +
-                local_quant_block * kQuantBlock + lane;
-            const float gate = quant_column_active
-                                   ? shared_projections[fragment_index]
-                                   : 0.0f;
-            const float up = quant_column_active
-                                 ? shared_projections[
-                                       kRows * ColumnsPerBlock + fragment_index]
-                                 : 0.0f;
-            // Grouping and the weight codebook must not select a different
-            // activation program. Reuse the serial decode contract so every
-            // supported weight format publishes the same SwiGLU FP32 word.
-            const float value = quant_column_active
-                                    ? llaminar2::device_swiglu_contract::
-                                          swigluValue(gate, up)
-                                    : 0.0f;
-
-            float abs_value =
-
-                llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-
-                    value, 0.0f);
-#pragma unroll
-            for (int mask = 16; mask > 0; mask >>= 1)
-            {
-                abs_value = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
-                    abs_value,
-                    __shfl_xor_sync(0xffffffffu, abs_value, mask));
-            }
-
-            const float scale =
-                llaminar2::device_q8_activation_contract::scale(abs_value);
-            if (quant_column_active)
-            {
-                const int grouped_row = grouped_row_base + local_row;
-                if (lane == 0)
-                {
-                    swiglu_scales[
-                        static_cast<size_t>(grouped_row) *
-                            output_blocks_per_row +
-                        static_cast<int>(blockIdx.x) * kQuantBlocksPerCta +
-                        local_quant_block] = scale;
-                }
-                swiglu_int8[
-                    static_cast<size_t>(grouped_row) * N + quant_column] =
-                    static_cast<int8_t>(
-                        llaminar2::device_q8_activation_contract::quantize(
-                            value,
-                            scale));
-            }
-        }
+#define LLAMINAR_IMMA_COLUMN_TILE static_cast<int>(blockIdx.x)
+#define LLAMINAR_IMMA_ORIGINAL_ROWS __shared__ volatile int original_rows[kRows]
+#define LLAMINAR_IMMA_PARALLEL_STORAGE __shared__ __align__(16) uint32_t shared_storage[Geometry::gate_up_shared_bytes / sizeof(uint32_t)]
+#include "CUDAMoEGroupedParallelGateUpTileBody.inc"
+#undef LLAMINAR_IMMA_PARALLEL_STORAGE
+#undef LLAMINAR_IMMA_ORIGINAL_ROWS
+#undef LLAMINAR_IMMA_COLUMN_TILE
     }
 
     /**
@@ -1423,10 +896,10 @@ namespace
      * A warp owns eight output columns for both projections. It decodes the two
      * B fragments into disjoint shared ranges, loads the common A fragment once,
      * and evaluates the fixed partition tree without an intervening
-     * publication. Only the exact SwiGLU value enters shared memory for the
-     * unchanged 32-column blockwise quantizer.
+     * publication. The clamped epilogue stages both projections in shared memory
+     * so its activation work does not extend the MMA register lifetimes.
      */
-    template <uint8_t CodebookId, int ColumnsPerBlock>
+    template <uint8_t CodebookId, int ColumnsPerBlock, bool Clamp>
     __global__ __launch_bounds__(
         PairedGateUpGeometry<ColumnsPerBlock>::gate_up_threads,
         PairedGateUpGeometry<ColumnsPerBlock>::
@@ -1447,7 +920,8 @@ namespace
         int total_slots,
         int N,
         int K,
-        int k_partitions)
+        int k_partitions,
+        float swiglu_limit)
     {
         using Geometry = PairedGateUpGeometry<ColumnsPerBlock>;
         const int directory_index = directoryIndexFromGrid();
@@ -1510,9 +984,11 @@ namespace
             CodebookId == 13 && ColumnsPerBlock == 32;
         constexpr int kStagedMetadataWords =
             kStageIQ2SMetadata ? 2 * kScaleColumns + kRows : 0;
-        __shared__ __align__(16) uint32_t shared_storage[
-            Geometry::gate_up_shared_bytes / sizeof(uint32_t) +
-            kStagedMetadataWords];
+        constexpr int kProjectionWords = kRows * ColumnsPerBlock;
+        constexpr int kSharedWords = Clamp ? 2 * kProjectionWords
+                                           : Geometry::gate_up_shared_bytes / sizeof(uint32_t);
+        static_assert(kSharedWords * sizeof(uint32_t) >= Geometry::gate_up_operand_bytes);
+        __shared__ __align__(16) uint32_t shared_storage[kSharedWords + kStagedMetadataWords];
         auto *shared_bytes = reinterpret_cast<int8_t *>(shared_storage);
         int8_t *shared_a = shared_bytes;
         constexpr int kWarpWeightBytes = kColumnsPerWarp * kQuantBlock;
@@ -1525,7 +1001,7 @@ namespace
 
         uint32_t *shared_gate_scale_pairs =
             shared_storage +
-            Geometry::gate_up_shared_bytes / sizeof(uint32_t);
+            kSharedWords;
         uint32_t *shared_up_scale_pairs =
             shared_gate_scale_pairs + kScaleColumns;
         float *shared_activation_scales = reinterpret_cast<float *>(
@@ -1905,12 +1381,17 @@ namespace
                 static_cast<int>(blockIdx.x) * ColumnsPerBlock + local_column;
             if (local_row < active_rows && column < N)
             {
-                // Keep the paired schedule byte-identical to serial decode and
-                // to the parallel gate/up schedule for every weight codebook.
-                shared_values[local_row * ColumnsPerBlock + local_column] =
-                    llaminar2::device_swiglu_contract::swigluValue(
-                        gate_total[element],
-                        up_total[element]);
+                const int index = local_row * ColumnsPerBlock + local_column;
+                if constexpr (Clamp)
+                {
+                    shared_values[index] = gate_total[element];
+                    shared_values[kProjectionWords + index] = up_total[element];
+                }
+                else
+                {
+                    shared_values[index] = llaminar2::device_swiglu_contract::swigluValue(
+                        gate_total[element], up_total[element]);
+                }
             }
         }
         __syncthreads();
@@ -1931,9 +1412,16 @@ namespace
             const int fragment_index =
                 local_row * ColumnsPerBlock +
                 local_quant_block * kQuantBlock + lane;
-            const float value = quant_column_active
-                                    ? shared_values[fragment_index]
-                                    : 0.0f;
+            float value = 0.0f;
+            if (quant_column_active)
+            {
+                if constexpr (Clamp)
+                    value = llaminar2::device_swiglu_contract::swigluValue(
+                        shared_values[fragment_index],
+                        shared_values[kProjectionWords + fragment_index], swiglu_limit);
+                else
+                    value = shared_values[fragment_index];
+            }
             float abs_value =
                 llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
                     value, 0.0f);
@@ -2061,6 +1549,7 @@ namespace
         int N,
         int K,
         int k_partitions,
+        float swiglu_limit,
         bool &launched)
     {
         if ((codebook_mask & (uint32_t{1} << CodebookId)) == 0)
@@ -2085,12 +1574,15 @@ namespace
             total_slots,
             N,
             K,
-            k_partitions);
+            k_partitions,
+            swiglu_limit);
         launched = true;
         return cudaGetLastError() == cudaSuccess;
     }
 
-    /** Launch one paired gate/up specialization when its mask bit exists. */
+    /** Launch one paired gate/up specialization when its mask bit exists.
+     * @tparam Clamp Whether this codebook can carry DeepSeek-V4's operand clamp;
+     *        non-clamped instantiation keeps the original register budget. */
     template <uint8_t CodebookId, int ColumnsPerBlock>
     bool launchCodebookPairedGateUpSwiGlu(
         uint32_t codebook_mask,
@@ -2112,13 +1604,39 @@ namespace
         int N,
         int K,
         int k_partitions,
+        float swiglu_limit,
         bool &launched)
     {
         if ((codebook_mask & (uint32_t{1} << CodebookId)) == 0)
             return true;
-        groupedImmaPairedGateUpSwiGluKernel<
-            CodebookId,
-            ColumnsPerBlock><<<
+        if (swiglu_limit > 0.0f)
+        {
+            groupedImmaPairedGateUpSwiGluKernel<CodebookId, ColumnsPerBlock, true><<<
+                grid,
+                PairedGateUpGeometry<ColumnsPerBlock>::gate_up_threads,
+                0,
+                stream>>>(
+                A_int8,
+                scales_A,
+                source_rows,
+                gate_descriptors,
+                up_descriptors,
+                group_counts,
+                group_offsets,
+                directory,
+                swiglu_int8,
+                swiglu_scales,
+                directory_entries,
+                num_experts,
+                total_slots,
+                N,
+                K,
+                k_partitions,
+                swiglu_limit);
+            launched = true;
+            return cudaGetLastError() == cudaSuccess;
+        }
+        groupedImmaPairedGateUpSwiGluKernel<CodebookId, ColumnsPerBlock, false><<<
             grid,
             PairedGateUpGeometry<ColumnsPerBlock>::gate_up_threads,
             0,
@@ -2138,7 +1656,8 @@ namespace
             total_slots,
             N,
             K,
-            k_partitions);
+            k_partitions,
+            swiglu_limit);
         launched = true;
         return cudaGetLastError() == cudaSuccess;
     }
@@ -2225,7 +1744,8 @@ namespace
         int total_slots,
         int N,
         int K,
-        int k_partitions)
+        int k_partitions,
+        float swiglu_limit)
     {
         dim3 grid;
         if (!makeProjectionGrid(N, directory_entries, ColumnsPerBlock, grid))
@@ -2239,7 +1759,7 @@ namespace
                 codebook_mask, grid, stream, A_int8, scales_A, source_rows,     \
                 gate_descriptors, up_descriptors, group_counts, group_offsets,  \
                 directory, swiglu_int8, swiglu_scales, directory_entries,       \
-                num_experts, total_slots, N, K, k_partitions, launched))         \
+                num_experts, total_slots, N, K, k_partitions, swiglu_limit, launched))         \
         {                                                                        \
             return false;                                                        \
         }                                                                        \
@@ -2289,7 +1809,8 @@ namespace
         int total_slots,
         int N,
         int K,
-        int k_partitions)
+        int k_partitions,
+        float swiglu_limit)
     {
         dim3 grid;
         if (!makeProjectionGrid(N, directory_entries, ColumnsPerBlock, grid))
@@ -2299,11 +1820,11 @@ namespace
 #define LAUNCH_PAIRED_GATE_UP_CODEBOOK(CB)                                      \
     do                                                                           \
     {                                                                            \
-        if (!launchCodebookPairedGateUpSwiGlu<CB, ColumnsPerBlock>(              \
+        if (!launchCodebookPairedGateUpSwiGlu<CB, ColumnsPerBlock>(               \
                 codebook_mask, grid, stream, A_int8, scales_A, source_rows,     \
                 gate_descriptors, up_descriptors, group_counts, group_offsets,  \
                 directory, swiglu_int8, swiglu_scales, directory_entries,       \
-                num_experts, total_slots, N, K, k_partitions, launched))         \
+                num_experts, total_slots, N, K, k_partitions, swiglu_limit, launched))         \
         {                                                                        \
             return false;                                                        \
         }                                                                        \
@@ -2333,6 +1854,8 @@ namespace
         return launched;
     }
 } // namespace
+
+#include "CUDAResidentGroupedExpertTiles.inc"
 
 extern "C" bool cudaMoEGroupedImma_buildDirectory(
     const int *d_group_counts,
@@ -2460,7 +1983,8 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     llaminar2::cuda::moe::GroupedImmaColumns columns,
     llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule,
     int device_idx,
-    void *stream)
+    void *stream,
+    float swiglu_limit)
 {
     codebook_mask = llaminar2::cuda_native_quantised::native_quantised_iq4_launch_mask(codebook_mask);
     if (!d_A_int8 || !d_scales_A || !d_gate_desc_table ||
@@ -2495,13 +2019,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions)
+                         total_slots, N, K, k_partitions, swiglu_limit)
                    : launchGroupedImmaGateUpTable<32>(
                          codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions);
+                         total_slots, N, K, k_partitions, swiglu_limit);
     case GroupedImmaColumns::Columns64:
         return paired
                    ? launchGroupedImmaPairedGateUpTable<64>(
@@ -2509,13 +2033,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions)
+                         total_slots, N, K, k_partitions, swiglu_limit)
                    : launchGroupedImmaGateUpTable<64>(
                          codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions);
+                         total_slots, N, K, k_partitions, swiglu_limit);
     case GroupedImmaColumns::Columns128:
         return paired
                    ? launchGroupedImmaPairedGateUpTable<128>(
@@ -2523,13 +2047,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions)
+                         total_slots, N, K, k_partitions, swiglu_limit)
                    : launchGroupedImmaGateUpTable<128>(
                          codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
-                         total_slots, N, K, k_partitions);
+                         total_slots, N, K, k_partitions, swiglu_limit);
     case GroupedImmaColumns::Columns256:
         return false;
     }
@@ -2628,7 +2152,8 @@ namespace
                 &attributes,
                 groupedImmaPairedGateUpSwiGluKernel<
                     CodebookId,
-                    ColumnsPerBlock>) != cudaSuccess)
+                    ColumnsPerBlock,
+                    false>) != cudaSuccess)
         {
             (void)cudaGetLastError();
             return false;
@@ -2639,7 +2164,8 @@ namespace
                 &active_blocks,
                 groupedImmaPairedGateUpSwiGluKernel<
                     CodebookId,
-                    ColumnsPerBlock>,
+                    ColumnsPerBlock,
+                    false>,
                 PairedGateUpGeometry<ColumnsPerBlock>::gate_up_threads,
                 0) != cudaSuccess)
         {

@@ -18,7 +18,12 @@
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "memory/CPUGroupedMoEStorageLayout.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "planning/PersistentStateMemoryEstimator.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "models/qwen/LayerGraphIdentity.h"
@@ -465,9 +470,11 @@ bool isRoutedExpertWeight(std::string_view name)
 /** @brief Whether a tensor is prepared through the quantized NativeQuantised GEMM. */
 bool isQuantizedMatrixWeight(const TensorSizeInfo& tensor)
 {
+    // Integer tables (e.g. DeepSeek-V4 INT32 hash routing) are lookups, not projections.
     return tensor.K > 0u && tensor.elements >= tensor.K &&
            tensor.elements % tensor.K == 0u &&
-           !tensor.quant_type.empty() && !isFloatingWeight(tensor);
+           !tensor.quant_type.empty() && !isFloatingWeight(tensor) &&
+           tensor.quant_type != "I32" && tensor.quant_type != "INT32";
 }
 
 /** @brief Whether a matrix supplies the terminal vocabulary projection. */
@@ -674,7 +681,8 @@ bool workspaceOwnsTensorImpl(
     const WorkspaceMemoryGeometry& geometry)
 {
     const auto role = workspaceSourceRole(tensor,profile,geometry);
-    if (role == WeightRole::ImmutableRowTable || isImmutableFP32WeightRole(role)) return false;
+    if (role == WeightRole::ImmutableRowTable || isImmutableFP32WeightRole(role) ||
+        isDeepSeekV4NativeOperandRole(role)) return false;
     if (tensor.layer_index < 0)
     {
         if ((workspaceSourceRole(tensor,profile,geometry)==WeightRole::Embedding))
@@ -741,6 +749,23 @@ WorkspaceMatrixShape localWorkspaceMatrixShape(
     {
         const auto [mode, dimension] =
             sharding.getModeAndDimension(tensor.name);
+        if (isDeepSeekV4AttentionShardDimension(dimension))
+        {
+            if (!geometry.has_exact_tensor_parallel_assignment)
+                throw std::invalid_argument("DeepSeek-V4 TP workspace requires the original participant assignment");
+            // These are the already projected fields of the typed participant,
+            // not a new N/K split. The same source rectangle drives the loader
+            // and prepared-weight BOM as well as this workspace consumer.
+            const DeviceShardingAssignment participant{.device = geometry.device,
+                .head_start = geometry.local_query_head_start, .head_count = geometry.local_query_heads,
+                .kv_head_start = geometry.local_kv_head_start, .kv_head_count = geometry.local_kv_heads,
+                .local_rank = geometry.shard_index};
+            const auto local = WeightShardGeometryResolver(profile, geometry.device, geometry.shard_index,
+                geometry.total_shards, participant).resolve(tensor);
+            if (!local.matrix()) return {}; // Raw sink vector has no projection workspace.
+            return {.output_columns = checkedWorkspaceDimension(local.matrix()->rows, "DeepSeek-V4 local N"),
+                .input_columns = checkedWorkspaceDimension(local.matrix()->columns, "DeepSeek-V4 local K")};
+        }
         if (mode != WeightShardingMode::Replicate)
         {
             const auto source_ffn = dimension == WeightDimensionType::FFNHidden
@@ -925,11 +950,9 @@ std::pair<int, int> compactRoutedExpertWorkspaceRows(
  * shapes. All serial down operations share one named maximum-sized transform;
  * quantized projections independently merge one Q8 input-bank name.
  */
-size_t exactCPUProjectionWorkspaceBytes(
-    const ModelMemoryProfile& profile, const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
+WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryProfile& profile,
+    const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema, int groupedRows)
 {
-    if (!geometry.device.is_cpu())
-        return 0u;
     WorkspaceRequirements requirements;
     const WeightShardingConfig *sharding = nullptr;
     bool has_terminal = false;
@@ -937,6 +960,8 @@ size_t exactCPUProjectionWorkspaceBytes(
     const int rows = checkedWorkspaceDimension(checkedMultiply(
         static_cast<size_t>(std::max(1, geometry.batch_size)),
         static_cast<size_t>(std::max(1, geometry.resident_graph_rows)), "CPU SwiGLU rows"), "CPU SwiGLU rows");
+    const int projectionRows = groupedRows ? groupedRows : rows;
+    const int terminalRows = groupedRows ? groupedRows : std::max({1, geometry.batch_size, geometry.mtp_target_query_rows});
     // Local ExpertOverlay work remains sparse even on the continuation. Its
     // per-route bank is merged by name with dense scratch, never added as an
     // independently guessed reserve. Explicit capacities are already batched.
@@ -961,8 +986,8 @@ size_t exactCPUProjectionWorkspaceBytes(
                 throw std::runtime_error("CPU Q8 admission requires complete projection geometry");
             const int ordinary_rows = isTerminalProjectionWeight(tensor.name) ||
                 isRetainedMTPSidecarLayer(tensor, profile, geometry)
-                ? std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}) : rows;
-            const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,rows);
+                ? terminalRows : projectionRows;
+            const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,projectionRows);
             const auto serial_shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false);
             requirements.merge(Qwen4ExpProjectionWorkspace::requirements(geometry.device,
                 geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
@@ -991,7 +1016,7 @@ size_t exactCPUProjectionWorkspaceBytes(
             isRoutedExpertWeight(tensor.name) && compact_expert_rows > 0
                 ? compact_expert_rows
                 : (isRetainedMTPSidecarLayer(tensor, profile, geometry)
-                    ? std::max(1, geometry.mtp_target_query_rows) : rows),
+                    ? std::max(1, geometry.mtp_target_query_rows) : projectionRows),
             shape.input_columns));
     }
     if (weightScopeOwnsTerminal(geometry.weight_components) && !has_terminal && tied_embedding)
@@ -1008,11 +1033,60 @@ size_t exactCPUProjectionWorkspaceBytes(
             throw std::runtime_error("CPU tied-output admission requires complete projection geometry");
         const auto serial_shape = localWorkspaceMatrixShape(terminal, profile, geometry, *sharding, false);
         requirements.merge(CPUProjectionWorkspaceContract::sourceNative(terminal.quant_type,
-            {.rows = std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}),
+            {.rows = terminalRows,
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
-    return requirements.total_bytes_with_alignment();
+    return requirements;
+}
+
+/** @brief Quote target and DSpark invocation scratch with the native serial layout compiler. */
+size_t exactCPUProjectionWorkspaceBytes(const ModelMemoryProfile& profile,
+    const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
+{
+    const auto &paired = geometry.dspark_cpu_workspace;
+    if (paired)
+    {
+        paired->requireOriginal(profile, geometry.device, geometry.max_context_rows);
+        if (!geometry.device.is_cpu() || geometry.total_shards != 1 || geometry.batch_size != 1 ||
+            geometry.first_layer != 0 || (geometry.last_layer != -1 && geometry.last_layer != profile.mainLayerCount() - 1) ||
+            geometry.apportioned_routed_experts || geometry.compact_routed_expert_token_rows || geometry.mtp_target_query_rows ||
+            geometry.generation_request_capacity != 1 || geometry.weight_components != WeightComponentScope::EmbeddingAndTerminal)
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace requires the original serial continuation family");
+    }
+    if (!geometry.device.is_cpu()) return 0u;
+    auto target = exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, 0);
+    if (!paired) return target.total_bytes_with_alignment();
+
+    const int workers = geometry.device_compute_units;
+    const auto execution = geometry.cpu_execution;
+    const int width = paired->targetWidth();
+    target.cpu_grouped_moe_storage = std::make_shared<const CPUGroupedMoEStorageLayout>(CPUGroupedMoEStorageLayout::declare(
+        std::max(geometry.resident_graph_rows, width), profile.d_model, profile.expert_feed_forward_length,
+        profile.expert_count, profile.expert_used_count, geometry.device));
+    // Exact CPU leaves share a dead-on-handoff invocation ABI. Do not merge
+    // by name any backing whose contents may outlive its graph invocation.
+    std::vector<WorkspaceRequirements> participants;
+    const auto append = [&](WorkspaceRequirements requirements) {
+        for (const auto &buffer : requirements.buffers)
+            if ((buffer.name != kCPUProjectionQ8 && buffer.name != kCPUProjectionPartials && buffer.name != kCPUSwiGLUInput) ||
+                buffer.alignment != 64 || buffer.regime != WorkspaceExecutionRegime::Any ||
+                buffer.content_lifetime != WorkspaceContentLifetime::ParticipantExecution)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace has a foreign scratch identity: " + buffer.name);
+        participants.push_back(std::move(requirements));
+    };
+    target.merge(paired->contextRequirements(paired->prefillSuffixRows(geometry.resident_graph_rows), workers, execution));
+    append(std::move(target));
+    append(paired->draftRequirements(workers, execution));
+    for (int rows = 1; rows <= width; ++rows)
+    {
+        append(exactCPUProjectionWorkspaceRequirements(profile, geometry, schema, rows));
+        append(paired->contextRequirements(rows, workers, execution));
+    }
+    const auto layout = DeviceWorkspaceManager::planSerialFamily(participants);
+    if (!layout.valid())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace family: " + layout.error);
+    return layout.totalPhysicalBytes();
 }
 
 /** @return Original exact source without repeated directory scans on retained-source inputs. */
@@ -1673,12 +1747,12 @@ size_t maximumFloatingProjectionColumns(
             routed && geometry.apportioned_routed_experts;
         if (!whole_overlay_expert && sharding != nullptr)
         {
-            const WeightShardingMode mode = sharding->getMode(tensor.name);
-            if (mode == WeightShardingMode::ColumnParallel ||
-                mode == WeightShardingMode::RowParallel)
+            const auto [mode, dimension] = sharding->getModeAndDimension(tensor.name);
+            if (isDeepSeekV4AttentionShardDimension(dimension))
+                columns = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false).output_columns;
+            else if (mode == WeightShardingMode::ColumnParallel || mode == WeightShardingMode::RowParallel)
             {
-                const size_t shards =
-                    static_cast<size_t>(geometry.total_shards);
+                const size_t shards = static_cast<size_t>(geometry.total_shards);
                 columns = (columns + shards - 1) / shards;
             }
         }
@@ -1763,6 +1837,14 @@ bool hasFullAttentionLayer(
     int first_layer,
     int last_layer)
 {
+    // Model-owned attention state (DeepSeek-V4) has no full-attention cache
+    // layer: no RoPE ABI, attention member or KV conversion consumer exists.
+    if (profile.totalLayerCount() > 0 &&
+        PersistentStateMemoryEstimator::layerStateKind(
+            profile, std::clamp(first_layer, 0, profile.totalLayerCount() - 1)) ==
+            LayerStateKind::ModelOwned)
+        return false;
+
     const bool explicit_full_attention = std::any_of(
         profile.tensors.begin(),
         profile.tensors.end(),
@@ -1851,6 +1933,11 @@ WorkspaceRequirements exactAttentionMemberRequirements(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    // DeepSeek-V4 builds no AttentionComputeStage: its sparse MQA kernel owns
+    // arena-declared scratch (DeepSeekV4BufferLayout), so no FA2/split-decode
+    // workspace exists to admit.
+    if (profile.deepseek_v4)
+        return {};
     const bool has_exact_local_query_heads =
         geometry.local_query_heads > 0;
     if (geometry.device_compute_units <= 0 || geometry.batch_size <= 0 ||
@@ -2061,6 +2148,10 @@ size_t exactKVConversionWorkspaceBytes(
         throw std::runtime_error(
             "KV workspace planning requires positive batch, context, head, and TP geometry");
     }
+    // DeepSeek-V4's model-owned attention banks publish no KV precision-
+    // conversion scratch; every other model keeps the canonical pair, even
+    // when its full-attention evidence is carried by a single layer marker.
+    const bool main_converts = !profile.deepseek_v4;
 
     const int local_kv_heads =
         geometry.local_kv_heads > 0
@@ -2073,8 +2164,9 @@ size_t exactKVConversionWorkspaceBytes(
         static_cast<size_t>(local_kv_heads),
         static_cast<size_t>(profile.head_dim),
         "KV conversion local width");
-    WorkspaceRequirements requirements =
-        kv_cache_workspace::conversionRequirements({
+    WorkspaceRequirements requirements;
+    if (main_converts)
+        requirements = kv_cache_workspace::conversionRequirements({
             .configured_batch_size = geometry.batch_size,
             .configured_context_rows = geometry.max_context_rows,
             .requested_graph_rows = geometry.resident_graph_rows,

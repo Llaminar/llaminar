@@ -1,0 +1,52 @@
+/**
+ * @file DeepSeekV4PostAttentionLowering.h
+ * @brief Participant-local post-attention lowering from the original layer cut.
+ *
+ * The model declares placement and phases only. This backend binder consumes
+ * their original arena, runtime table and explicit ticket roles, and neither
+ * rebuilds placement nor creates a private CPU transaction.
+ */
+#pragma once
+
+#include "DeepSeekV4DecodeIngressLowering.h"
+
+namespace llaminar2::deepseek4
+{
+    /** @brief Exact original output and FFN retirement references in the composed graph. */
+    struct PostAttentionFrontier
+    {
+        GraphNodeRef grouped, projection, attentionWrite, ffnWrite;
+        GraphNodeRef projectionSum; ///< Explicit rank-local FP32 sum; never contracted into a compute stage.
+        GraphNodeRef ffnSum; ///< Present only for the distributed local-F cut, where HC write consumes this sum.
+    };
+
+    /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
+    struct AttentionProjectionFrontier
+    {
+        GraphNodeRef grouped, projection, sum, attentionWrite;
+        GraphNodeRef raw; ///< Optional original counted raw store ordered after attention.
+    };
+
+    /**
+     * @brief Contract the participant's projection producers only, preserving the explicit native sum.
+     * @param graph Original local attention DAG with its collective and downstream HC consumer.
+     * @param rows The exact captured decode row or counted chunk owner.
+     * @param frontier Edges that must preserve local partial → native sum → HC publication.
+     */
+    void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
+        const AttentionProjectionFrontier &frontier);
+
+    /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
+    enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
+
+    /**
+     * @brief Contract the original CUDA output/FFN region with the declared execution boundary.
+     * @param graph Original cold merged attention/FFN declaration.
+     * @param rows The exact ordinary decode or counted prefill owner, not a bucket-size test.
+     * @param frontiers Original output projection chain and final paired HC write.
+     * @param boundary Exact physical service policy; a missing CPU ticket cannot become a singleton.
+     * @throws std::invalid_argument If the graph lacks the complete original operands or ticket witness.
+     */
+    void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows,
+        const PostAttentionFrontier &frontiers, PostAttentionBoundary boundary);
+}

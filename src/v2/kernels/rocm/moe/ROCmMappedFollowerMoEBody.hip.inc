@@ -1132,7 +1132,7 @@ namespace llaminar2::rocm::mapped_follower_moe
                             if (lane < 4u && (wave_row + lane) < count)
                             {
                                 asGlobal(gate_partials_out)[std::size_t(k) * F + tile + wave_row + lane] =
-                                    decode_equivalent::swigluValue(gg, uu);
+                                    decode_equivalent::swigluValue(gg, uu, LLAMINAR_FOLLOWER_FIELD(routed_swiglu_limit));
                             }
                         }
                         if (paired_fast && (tile + 64u < last || k + cohorts < live_entries))

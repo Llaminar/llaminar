@@ -12,14 +12,44 @@
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeQuantisedScalarReference.h"
+#include "CPUNativeQuantisedTileConfig.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 
 namespace llaminar2::cpu::native_quantised
 {
 namespace
 {
-    inline void computeSwiGLU64(const float *gate, const float *up, float *out, CPUProjectionNumericalPolicy policy) noexcept
+    /** @return Whether the runtime ISA executes the native AArch64 tiles (not the explicit scalar reference). */
+    [[maybe_unused]] constexpr bool nativeNEONISA(ISALevel isa) noexcept
     {
+        return isa == ISALevel::NEON || isa == ISALevel::NEONDotProd;
+    }
+
+    /**
+     * @brief Evaluate one 64-column SwiGLU tile with the optional DeepSeek-V4 operand clamp.
+     *
+     * A positive @p swiglu_limit clamps tile-local operand copies by exact
+     * min/max (device_swiglu_contract::clampOperands) before the unchanged
+     * SwiGLU program, matching swiglu_quantize_activations_to_q8_1 byte for
+     * byte; the published gate/up rows are never modified.
+     */
+    inline void computeSwiGLU64(const float *gate, const float *up, float *out, CPUProjectionNumericalPolicy policy,
+                                float swiglu_limit) noexcept
+    {
+        alignas(64) float clamped_gate[64];
+        alignas(64) float clamped_up[64];
+        if (swiglu_limit > 0.0f)
+        {
+            for (int c = 0; c < 64; ++c)
+            {
+                clamped_gate[c] = gate[c];
+                clamped_up[c] = up[c];
+                device_swiglu_contract::clampOperands(clamped_gate[c], clamped_up[c], swiglu_limit);
+            }
+            gate = clamped_gate;
+            up = clamped_up;
+        }
         if (policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
             primitives::compute_swiglu_gpu_aligned_expert_serial(gate, up, out, 64);
         else
@@ -52,6 +82,13 @@ namespace
 
     inline void addOrdered64Floats(float *dst, const float *src, ISALevel isa) noexcept
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            CPUNativeNEONMoEChunk::foldOrdered64(dst, src);
+            return;
+        }
+#endif
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512)
         {
@@ -114,6 +151,10 @@ struct CPUNativeQuantisedGemmKernel::PreparedMoERow
 #if defined(__AVX2__)
     __m256i lut256; ///< Immutable AVX2 codebook lookup for entries that consume nibbles.
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    CPUNativeNEONMoEChunk::AdmittedView neon_view; ///< Admitted native view of the prepared matrix.
+    multi_scale::NEONByteDot neon_dot; ///< Admitted native integer family.
+#endif
     int blocks; ///< Exact 32-element Q8_1 K-block count (`K / 32`).
     int partitions; ///< Ordered K-partition count from MoEProjectionNumericalContract.
     ISALevel isa; ///< Active runtime ISA resolved on the invoking owner.
@@ -133,6 +174,14 @@ void CPUNativeQuantisedGemmKernel::preparedMoERowTile(const PreparedMoERow &row,
     const int partitions = row.partitions;
     const int bpt = (blocks + partitions - 1) / partitions;
     float *output = row.output + chunk * columns;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(row.isa))
+    {
+        // The native tile owns the canonical K tree of the prepared matrix.
+        CPUNativeNEONMoEChunk::rows<1>(row.neon_dot, row.neon_view.get(), {row.input}, {output}, chunk);
+        return;
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     if (row.isa >= ISALevel::AVX512)
     {
@@ -185,6 +234,21 @@ template<bool Nibble>
 void CPUNativeQuantisedGemmKernel::preparedMoERowPartitionRange(const PreparedMoERow &row, int chunk,
     int p_start, int p_end, float *dst, bool fold_into_dst)
 {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(row.isa))
+    {
+        // A folded range is one native range tile; each materialized partition is
+        // a one-partition tile, folded later in partition order by the owner.
+        const auto view = row.neon_view.get();
+        if (fold_into_dst)
+            CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input, dst, chunk, p_start, p_end - p_start);
+        else
+            for (int p = p_start; p < p_end; ++p)
+                CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input,
+                    dst + static_cast<size_t>(p - p_start) * 64u, chunk, p, 1);
+        return;
+    }
+#endif
     const int bpt = (row.blocks + row.partitions - 1) / row.partitions;
     auto run_single_partition = [&](int kb_start, int kb_end, float *out)
     {
@@ -271,15 +335,26 @@ bool CPUNativeQuantisedGemmKernel::prepareMoERows(std::span<const BatchedPrequan
             weights.N != width || weights.K != k ||
             member.purpose != ProjectionRowsPurpose::Decode || member.verifier_schedule != VerifierRowsPolicy::Auto)
             return false;
-        const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-            weights.preparedFootprint(), weights.codebook_id,
-            weights.numerical_policy, width, k, workers, cache).k_tiles);
+        PreparedMoERow plan{};
+        int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(isa))
+        {
+            // The native tile's canonical tree is the serial decode tree on AArch64.
+            plan.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+            plan.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+            resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(plan.neon_view.get());
+        }
+        else
+#endif
+            resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+                weights.preparedFootprint(), weights.codebook_id,
+                weights.numerical_policy, width, k, workers, cache).k_tiles);
         if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
             resolved_k_tiles != gpu_aligned_partitions)
             return false;
         const bool nibble = weights.usesNibbleLUT();
         const bool needs_lut = nibble && nibbleDecodeKind(weights.codebook_id) == NibbleDecodeKind::LUT;
-        PreparedMoERow plan{};
         plan.weights = &weights;
         plan.input = member.input_q8;
         plan.output = member.output;
@@ -353,7 +428,8 @@ bool CPUNativeQuantisedGemmKernel::runPreparedFixedMoETilesSplitK(
     int intermediate,
     int gate_partitions,
     int workers,
-    ISALevel isa)
+    ISALevel isa,
+    float swiglu_limit)
 {
     static_assert(KSplit == 2 || KSplit == 4);
     constexpr int columns_per_task = 64;
@@ -417,7 +493,7 @@ bool CPUNativeQuantisedGemmKernel::runPreparedFixedMoETilesSplitK(
             fold_tile(gate_dst, partials.data() + gate_tile * static_cast<size_t>(tail_parts) * columns_per_task);
             fold_tile(up_dst, partials.data() + up_tile * static_cast<size_t>(tail_parts) * columns_per_task);
             alignas(64) float values[columns_per_task];
-            computeSwiGLU64(gate_dst, up_dst, values, down_plans[route].weights->numerical_policy);
+            computeSwiGLU64(gate_dst, up_dst, values, down_plans[route].weights->numerical_policy, swiglu_limit);
             auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
             quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
         }
@@ -430,7 +506,7 @@ bool CPUNativeQuantisedGemmKernel::runPreparedFixedMoETilesSplitK(
 std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
     std::span<const BatchedPrequantizedProjectionDesc> gate,
     std::span<const BatchedPrequantizedProjectionDesc> down, std::span<Q8_1Block> activation,
-    int hidden, int intermediate, int workers)
+    int hidden, int intermediate, int workers, float swiglu_limit)
 {
     constexpr int columns_per_task = 64;
     const int tasks_per_route = intermediate / columns_per_task;
@@ -464,9 +540,9 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
         ? selectStandaloneGateUpKSplit(gate_tiles, gate_partitions, workers, kStandaloneSplitKMaxFloats)
         : 1;
     if (k_split == 4)
-        return runPreparedFixedMoETilesSplitK<4>(gate_plans, down_plans, activation, hidden, intermediate, gate_partitions, workers, isa);
+        return runPreparedFixedMoETilesSplitK<4>(gate_plans, down_plans, activation, hidden, intermediate, gate_partitions, workers, isa, swiglu_limit);
     if (k_split == 2)
-        return runPreparedFixedMoETilesSplitK<2>(gate_plans, down_plans, activation, hidden, intermediate, gate_partitions, workers, isa);
+        return runPreparedFixedMoETilesSplitK<2>(gate_plans, down_plans, activation, hidden, intermediate, gate_partitions, workers, isa, swiglu_limit);
 
     const int activation_tasks = static_cast<int>(down.size()) * tasks_per_route;
     const int fused_peak = 2 * ((activation_tasks + workers - 1) / workers);
@@ -493,7 +569,7 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
                 u_row.tile(u_row, chunk);
                 alignas(64) float values[columns_per_task];
                 computeSwiGLU64(g_row.output + offset, u_row.output + offset, values,
-                                down_plans[route].weights->numerical_policy);
+                                down_plans[route].weights->numerical_policy, swiglu_limit);
                 auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
                 quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
             }
@@ -509,7 +585,7 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
                 alignas(64) float values[columns_per_task];
                 computeSwiGLU64(gate_plans[2 * route].output + offset,
                     gate_plans[2 * route + 1].output + offset, values,
-                    down_plans[route].weights->numerical_policy);
+                    down_plans[route].weights->numerical_policy, swiglu_limit);
                 auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
                 quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
             }
@@ -523,7 +599,7 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::runPreparedFixedMoETiles(
 
 std::optional<bool> CPUNativeQuantisedGemmKernel::tryExecuteStandaloneMoEOneRow(std::span<const BatchedPrequantizedProjectionDesc> gate,
     std::span<const BatchedPrequantizedProjectionDesc> down, std::span<Q8_1Block> activation,
-    int hidden, int intermediate)
+    int hidden, int intermediate, float swiglu_limit)
 {
     if (gate.size() == 2 * down.size())
     {
@@ -532,7 +608,7 @@ std::optional<bool> CPUNativeQuantisedGemmKernel::tryExecuteStandaloneMoEOneRow(
         {
             requireDisjointIndexedBatchedOutputs(gate);
             requireDisjointIndexedBatchedOutputs(down);
-            const auto result = runPreparedFixedMoETiles(gate, down, activation, hidden, intermediate, workers);
+            const auto result = runPreparedFixedMoETiles(gate, down, activation, hidden, intermediate, workers, swiglu_limit);
             if (result.value_or(false) && PerfStatsCollector::isDomainEnabled("kernel"))
                 PerfStatsCollector::addCounter("kernel", "cpu_native_quantised_moe_prepared_phase_plans",
                     2.0, "gemm", "cpu");
@@ -567,6 +643,13 @@ namespace
         const int partitions = row.partitions;
         const int bpt = (blocks + partitions - 1) / partitions;
         float *output = row.output + chunk * columns;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (nativeNEONISA(row.isa))
+        {
+            CPUNativeNEONMoEChunk::rows<1>(row.neon_dot, row.neon_view.get(), {row.input}, {output}, chunk);
+            return;
+        }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         if (row.isa >= ISALevel::AVX512)
         {
@@ -617,6 +700,21 @@ namespace
     void planRowEntryPartitionRange(const PlanRowEntry &row, int chunk,
         int p_start, int p_end, float *dst, bool fold_into_dst)
     {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (nativeNEONISA(row.isa))
+        {
+            // A folded range is one native range tile; each materialized partition is
+            // a one-partition tile, folded later in partition order by the owner.
+            const auto view = row.neon_view.get();
+            if (fold_into_dst)
+                CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input, dst, chunk, p_start, p_end - p_start);
+            else
+                for (int p = p_start; p < p_end; ++p)
+                    CPUNativeNEONMoEChunk::range(row.neon_dot, view, row.input,
+                        dst + static_cast<size_t>(p - p_start) * 64u, chunk, p, 1);
+            return;
+        }
+#endif
         const int bpt = (row.blocks + row.partitions - 1) / row.partitions;
         auto run_single = [&](int kb_start, int kb_end, float *out)
         {
@@ -713,15 +811,25 @@ namespace
                 member.purpose != ProjectionRowsPurpose::Decode ||
                 member.verifier_schedule != VerifierRowsPolicy::Auto)
                 return false;
-            const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-                weights.preparedFootprint(), weights.codebook_id,
-                weights.numerical_policy, width, k, workers, cache).k_tiles);
+            PlanRowEntry entry{};
+            int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (nativeNEONISA(isa))
+            {
+                entry.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+                entry.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+                resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(entry.neon_view.get());
+            }
+            else
+#endif
+                resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+                    weights.preparedFootprint(), weights.codebook_id,
+                    weights.numerical_policy, width, k, workers, cache).k_tiles);
             if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
                 resolved_k_tiles != gpu_aligned_partitions)
                 return false;
             const bool nibble = weights.usesNibbleLUT();
             const bool needs_lut = nibble && nibbleDecodeKind(weights.codebook_id) == NibbleDecodeKind::LUT;
-            PlanRowEntry entry{};
             entry.weights = &weights;
             entry.input = member.input_q8;
             entry.output = member.output;
@@ -771,9 +879,19 @@ bool CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowEntry(
         return false;
     const auto &cache = CPUExecutionGeometry::local().cache;
     const int eff_workers = std::max(1, workers);
-    const int resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
-        weights.preparedFootprint(), weights.codebook_id,
-        weights.numerical_policy, width, k, eff_workers, cache).k_tiles);
+    int resolved_k_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(isa))
+    {
+        out.neon_view = CPUNativeNEONMoEChunk::admit(weights);
+        out.neon_dot = neon_execution::instruction(ISAPath::AUTO);
+        resolved_k_tiles = CPUNativeNEONMoEChunk::partitions(out.neon_view.get());
+    }
+    else
+#endif
+        resolved_k_tiles = std::max(1, serialTileConfigForPreparedProjection(
+            weights.preparedFootprint(), weights.codebook_id,
+            weights.numerical_policy, width, k, eff_workers, cache).k_tiles);
     if (weights.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert &&
         resolved_k_tiles != gpu_aligned_partitions)
         return false;
@@ -816,6 +934,17 @@ bool CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
     plan.valid = false;
     if (!supportsStandaloneMoEOneRowInTeam(hidden, intermediate, route_count))
         return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nativeNEONISA(isa))
+    {
+        // Cached entries outlive one invocation: re-admit each matrix's current
+        // sealed publication so a tile never reads a stale or replaced view.
+        for (size_t entry = 0; entry < 2u * route_count; ++entry)
+            plan.gate_plans[entry].neon_view = CPUNativeNEONMoEChunk::admit(*plan.gate_plans[entry].weights);
+        for (size_t entry = 0; entry < route_count; ++entry)
+            plan.down_plans[entry].neon_view = CPUNativeNEONMoEChunk::admit(*plan.down_plans[entry].weights);
+    }
+#endif
     const int eff_workers = std::max(1, workers);
     const int tasks_per_route = intermediate / 64;
     const int gate_tiles = static_cast<int>(2u * route_count) * tasks_per_route;
@@ -843,7 +972,8 @@ bool CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
     std::span<const BatchedPrequantizedProjectionDesc> down,
     int hidden, int intermediate,
     int workers, ISALevel isa,
-    size_t splitk_partials_capacity)
+    size_t splitk_partials_capacity,
+    float swiglu_limit)
 {
     static_assert(StandaloneMoEOneRowPlan::kMaxRoutes >= kDeviceMoEMaxTopK);
     plan.valid = false;
@@ -873,6 +1003,7 @@ bool CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
         ? selectStandaloneGateUpKSplit(gate_tiles, gate_partitions, eff_workers, usable_splitk)
         : 1;
     plan.isa = isa;
+    plan.swiglu_limit = swiglu_limit;
     plan.valid = true;
     return true;
 }
@@ -1055,7 +1186,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
                     splitk_partials + (up_tile * static_cast<size_t>(tail_parts) + static_cast<size_t>(p)) * columns_per_task, isa);
             }
             alignas(64) float values[columns_per_task];
-            computeSwiGLU64(gate_dst, up_dst, values, down_plans[route].weights->numerical_policy);
+            computeSwiGLU64(gate_dst, up_dst, values, down_plans[route].weights->numerical_policy, plan.swiglu_limit);
             auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
             quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
         }
@@ -1086,7 +1217,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             u_row.tile(u_row, chunk);
             alignas(64) float values[columns_per_task];
             computeSwiGLU64(g_row.output + offset, u_row.output + offset, values,
-                            down_plans[route].weights->numerical_policy);
+                            down_plans[route].weights->numerical_policy, plan.swiglu_limit);
             auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
             quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
         }
@@ -1110,7 +1241,7 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             alignas(64) float values[columns_per_task];
             computeSwiGLU64(active_gate_plans[2 * route].output + offset,
                 active_gate_plans[2 * route + 1].output + offset, values,
-                down_plans[route].weights->numerical_policy);
+                down_plans[route].weights->numerical_policy, plan.swiglu_limit);
             auto *q8 = activation.data() + route * blocks_per_route + offset / Q8_1Block::BLOCK_SIZE;
             quantize64ValuesToTwoQ8Blocks(values, q8, down_plans[route].weights->numerical_policy, isa);
         }
@@ -1124,13 +1255,14 @@ bool CPUNativeQuantisedGemmKernel::executeStandaloneMoEOneRowInTeam(
     std::span<const BatchedPrequantizedProjectionDesc> down,
     std::span<Q8_1Block> activation,
     int hidden, int intermediate,
-    float *splitk_partials, size_t splitk_partials_capacity)
+    float *splitk_partials, size_t splitk_partials_capacity,
+    float swiglu_limit)
 {
     StandaloneMoEOneRowPlan plan{};
     if (!prepareStandaloneMoEOneRowPlan(
             plan, gate, down, hidden, intermediate,
             std::max(1, omp_get_num_threads()), activeISALevel(),
-            splitk_partials ? splitk_partials_capacity : 0u))
+            splitk_partials ? splitk_partials_capacity : 0u, swiglu_limit))
         return false;
     return executePreparedStandaloneMoEOneRowInTeam(
         plan, activation, splitk_partials, splitk_partials_capacity);

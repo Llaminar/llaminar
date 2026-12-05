@@ -10,11 +10,14 @@
  * boundary, and this partial operation supplies no complete-FFN timing evidence.
  */
 #pragma once
+
+#include "kernels/common/ExpertSwiGLUActivationPolicy.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "execution/config/RoutedExpertPolicy.h"
 #include "execution/moe/MoEGroupedPlanDemand.h"
 #include "execution/moe/DeviceMoEOverlayServiceTelemetry.h"
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 #include "kernels/common/NativeTileCompletion.h"
 #include "memory/BufferId.h"
 #include "TPAllreduceStage.h"
@@ -26,6 +29,8 @@ namespace llaminar2
 {
     class ComputeGraph;
     class DeviceMoERuntimeTable;
+    class DeviceWorkspaceManager;
+    class IComputeStage;
     class FrozenModelWeightSet;
     class TensorParallelConfig;
     class ITensor;
@@ -41,6 +46,13 @@ namespace llaminar2
         BufferId id = BufferId::HIDDEN_STATE;
     };
 
+    /** @brief Explicit ungated epilogue for models whose shared expert has no input sigmoid. */
+    struct MoEIntermediateShardUngatedSharedFold
+    {
+        MoEIntermediateShardTensorBinding shared;
+        MoEIntermediateShardTensorBinding combined;
+    };
+
     /** @brief Immutable row execution shape, independent of the number of currently live rows. */
     enum class MoEIntermediateShardRowMode { Decode, Grouped };
 
@@ -52,6 +64,7 @@ namespace llaminar2
         std::shared_ptr<MoERoutedPipelineKernelOwner> kernel_owner;
         int rows = 0;
         int top_k = 0;
+        ExpertSwiGLUActivationPolicy swiglu_activation;
         MoEIntermediateShardRowMode row_mode = MoEIntermediateShardRowMode::Grouped;
         LocalGPUExpertKernelPolicy verifier_kernel_policy = LocalGPUExpertKernelPolicy::Generic;
         MoEGateUpPublicationPolicy gate_up_publication=MoEGateUpPublicationPolicy::Staged; ///< Explicit ordinary native M1 tile publication; other paths remain Staged.
@@ -69,7 +82,33 @@ namespace llaminar2
         MoEIntermediateShardTensorBinding routing_weights;
         MoEIntermediateShardTensorBinding route_partials; ///< FP32 [rows,top_k,H], not a wire payload.
         MoEIntermediateShardTensorBinding output; ///< FP32 [rows,H] for a local fold; absent for route slots.
+        std::optional<MoEIntermediateShardUngatedSharedFold> ungated_shared_fold;
     };
+
+#ifdef HAVE_CUDA
+    struct ResidentExpertPrefillWorkspace;
+
+    /** @brief Retain the original validated local F-shard source after retiring its fragmented launch nodes. */
+    class ICUDAMoEResidentShardSource
+    {
+    public:
+        virtual ~ICUDAMoEResidentShardSource() = default;
+        [[nodiscard]] virtual const MoEIntermediateShardPipelineParams &declaration() const noexcept = 0;
+        [[nodiscard]] virtual int localIntermediate() const noexcept = 0;
+        [[nodiscard]] virtual int layerIndex() const noexcept = 0;
+        [[nodiscard]] virtual DeviceMoEWeightFormat weightFormat() const noexcept = 0;
+        [[nodiscard]] virtual ResidentExpertPrefillWorkspace prepareResident(
+            DeviceWorkspaceManager &workspace, void *stream) = 0;
+        virtual void validatePreparedStorage() const = 0;
+        virtual void invalidate() = 0;
+    };
+
+    /** @brief Return only the source of the authentic original local F fold, never a lookalike stage. */
+    [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(const IComputeStage &fold);
+    /** @brief Match the other original stage to the same sealed source. */
+    [[nodiscard]] bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute,
+        const ICUDAMoEResidentShardSource &source);
+#endif
 
     /**
      * @brief Closed original prepared-service route provenance, unavailable to serving builders.
@@ -200,7 +239,7 @@ namespace llaminar2
         const TensorParallelConfig *shared_partition = nullptr; ///< Original dense/shared TP assignment; absent only for an original SingleDevice full source.
         MoEIntermediateShardTensorBinding local_combined; ///< Distinct admitted FP32 H bank, reduced in place.
         TPAllreduceStage::Params final_sum; ///< Original transport/sidebands; must declare CanonicalRankOrder and FP32.
-        std::string prefix; ///< Unique graph identity for the local gate-add and final sum.
+        std::string prefix; ///< Unique graph identity for the local combine and final sum.
     };
 
     /** @brief Complete FFN publication only after the declared native ordered sum. */

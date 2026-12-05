@@ -53,6 +53,7 @@
 namespace llaminar2
 {
 class PlanningTensorIndex;
+namespace deepseek4 { class DSparkCPUColdExecutionRequirements; }
 class IMPIContext;
 struct MoERoutedExpertPlacementPlan;
 
@@ -183,6 +184,14 @@ struct CapturedServingGraphMemoryInventory
     /** Present only when the complete ordinary request program is retained. */
     std::optional<OrdinaryGenerationGraphPlan> ordinary_generation;
 
+    /** @brief Original singleton CUDA layer roster naming the resident mutable-work family. */
+    struct ResidentDeepSeekCUDA
+    {
+        std::size_t layers; ///< Complete admitted main model, not carried MTP layers.
+        std::size_t selected_layers; ///< CSA subset with its independently sized shortlist.
+    };
+    std::optional<ResidentDeepSeekCUDA> resident_deepseek_cuda;
+
     /** @return true when this declaration names at least one executable. */
     [[nodiscard]] bool enabled() const noexcept
     {
@@ -251,6 +260,8 @@ struct DevicePlanConfig
 {
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
+    /** One original CPU paired source, activation and serial workspace declaration. */
+    std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
     /** Immutable event-program certificate source; production selects installed rows lazily.
      * Recorded bounds can only originate from the named closed replay fixture.
      * This is a BOM input, never a mutable catalog, allocation balance or mode flag.

@@ -8,12 +8,14 @@
  */
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
+#include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
 
 #include "kernels/IHybridKVCache.h"
 #include "kernels/IKVCache.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace llaminar2
 {
@@ -28,21 +30,66 @@ namespace llaminar2
         }
     }
 
-    size_t PrefixAuxiliaryPayloadLayout::blockBytes(int attention_layers) const
+    size_t PrefixAuxiliaryPayloadLayout::blockBytes() const
     {
-        if (attention_layers < 0 || (!kind && (bytes_per_attention_layer || endpoint_bytes || includes_endpoint)) ||
-            (kind && *kind != CacheAuxiliaryStateKind::QwenFlashNext))
+        if ((!kind && (block_bytes || endpoint_bytes || includes_endpoint)) ||
+            (kind && *kind != CacheAuxiliaryStateKind::QwenFlashNext && *kind != CacheAuxiliaryStateKind::DeepSeekV4))
             throw std::invalid_argument("prefix auxiliary section requires its exact supported model identity");
-        if (attention_layers != 0 && bytes_per_attention_layer >
-            std::numeric_limits<size_t>::max() / static_cast<size_t>(attention_layers))
-            throw std::overflow_error("prefix auxiliary block extent overflow");
-        return static_cast<size_t>(attention_layers) * bytes_per_attention_layer;
+        return block_bytes;
+    }
+
+    PrefixDSparkEndpointLayout::PrefixDSparkEndpointLayout(deepseek4::DeepSeekV4DSparkContextLayout geometry,
+        int context_capacity, int frontier)
+        : geometry_(std::move(geometry)), context_capacity_(context_capacity), frontier_(frontier)
+    {
+        if (context_capacity_ <= 0 || context_capacity_ > geometry_.contextLimit() ||
+            frontier_ < 0 || frontier_ > context_capacity_)
+            throw std::invalid_argument("DSpark prefix endpoint exceeds the original admitted context");
+    }
+
+    PrefixDSparkEndpointLayout PrefixDSparkEndpointLayout::atFrontier(int frontier) const
+    {
+        return PrefixDSparkEndpointLayout(geometry_, context_capacity_, frontier);
+    }
+
+    std::size_t PrefixDSparkEndpointLayout::bytes() const
+    {
+        return geometry_.endpoint(frontier_).totalBytes;
+    }
+
+    bool PrefixDSparkEndpointLayout::compatibleGeometry(const PrefixDSparkEndpointLayout &other) const noexcept
+    {
+        return geometry_ == other.geometry_ && context_capacity_ == other.context_capacity_;
+    }
+
+    size_t PrefixPayloadLayout::dsparkEndpointOffset() const
+    {
+        const auto blocks = addBytes(main_auxiliary.blockBytes(), mtp_auxiliary.blockBytes());
+        return addBytes(addBytes(blocks, main_auxiliary.endpointBytes()), mtp_auxiliary.endpointBytes());
+    }
+
+    size_t PrefixPayloadLayout::dsparkEndpointBytes() const
+    {
+        if (!dspark_endpoint) return 0;
+        if (main_auxiliary.kind != CacheAuxiliaryStateKind::DeepSeekV4 || mtp_auxiliary.kind ||
+            fa_layers != 0 || gdn_layers != 0 || mtp_layers != 0 || includes_mtp_state ||
+            !(device.is_cpu() || device.is_cuda()))
+            throw std::invalid_argument("DSpark prefix endpoint requires the original DeepSeek-V4 target-only cache structure");
+        return main_auxiliary.includes_endpoint ? dspark_endpoint->bytes() : 0;
+    }
+
+    void PrefixPayloadLayout::projectDSparkEndpoint(int frontier, bool include_endpoint)
+    {
+        if (!dspark_endpoint) return;
+        if (include_endpoint && frontier <= 0)
+            throw std::invalid_argument("Paired prefix endpoint needs a positive original frontier");
+        dspark_endpoint = dspark_endpoint->atFrontier(include_endpoint ? frontier : 0);
+        main_auxiliary.includes_endpoint = include_endpoint;
     }
 
     size_t PrefixPayloadLayout::modelAuxiliaryBytes() const
     {
-        const auto blocks = addBytes(main_auxiliary.blockBytes(fa_layers), mtp_auxiliary.blockBytes(mtp_layers));
-        return addBytes(addBytes(blocks, main_auxiliary.endpointBytes()), mtp_auxiliary.endpointBytes());
+        return addBytes(dsparkEndpointOffset(), dsparkEndpointBytes());
     }
 
     void applyPrefixAuxiliaryLayout(PrefixPayloadLayout &layout, const IKVCache &main_cache,
@@ -52,7 +99,7 @@ namespace llaminar2
         if (sequence < 0 || first_token < 0 || token_count < 0 || logical_prefix < first_token ||
             token_count > logical_prefix - first_token)
             throw std::invalid_argument("prefix auxiliary range lies outside immutable logical prefix");
-        const auto project = [&](const IKVCache &cache, int attention_layers, int begin, int count, int frontier)
+        const auto project = [&](const IKVCache &cache, int begin, int count, int frontier)
         {
             PrefixAuxiliaryPayloadLayout result;
             const auto *owner = cache.auxiliaryState();
@@ -60,25 +107,23 @@ namespace llaminar2
             if (owner->device() != layout.device)
                 throw std::invalid_argument("prefix auxiliary state belongs to another physical participant");
             result.kind = owner->kind();
-            for (int index = 0; index < attention_layers; ++index)
-            {
-                const int layer = prefixFALayerForIndex(cache, index);
-                if (layer < 0) throw std::invalid_argument("prefix auxiliary FA ordinal lacks exact global layer identity");
-                const auto bytes = owner->blockArchiveBytes({layer, sequence, begin, count});
-                if (index != 0 && bytes != result.bytes_per_attention_layer)
-                    throw std::invalid_argument("prefix auxiliary pool layer strides differ within one archive");
-                result.bytes_per_attention_layer = bytes;
-            }
+            // Layers pack in archive order; each contributes only the pool
+            // rows its own ratio completes in this range.
+            const int layers = prefixAuxiliaryArchiveLayerCount(cache);
+            for (int index = 0; index < layers; ++index)
+                result.block_bytes = addBytes(result.block_bytes,
+                    owner->blockArchiveBytes({prefixAuxiliaryArchiveLayer(cache, index), sequence, begin, count}));
             result.endpoint_bytes = owner->endpointArchiveBytes(sequence, frontier);
             result.includes_endpoint = include_endpoint;
-            (void)result.blockBytes(attention_layers);
+            (void)result.blockBytes();
             return result;
         };
-        layout.main_auxiliary = project(main_cache, layout.fa_layers, first_token, token_count, logical_prefix);
+        layout.main_auxiliary = project(main_cache, first_token, token_count, logical_prefix);
         if(mtp_cache)layout.mtp_origin=mtp_cache->stateOwnership().shifted_origin;
         const auto shifted=mtpShiftedBlockRange(first_token,token_count,layout.mtp_origin);
-        layout.mtp_auxiliary = mtp_cache ? project(*mtp_cache,layout.mtp_layers,
+        layout.mtp_auxiliary = mtp_cache ? project(*mtp_cache,
             shifted.first,shifted.count,mtpShiftedPrefixRows(logical_prefix,layout.mtp_origin)) : PrefixAuxiliaryPayloadLayout{};
+        layout.projectDSparkEndpoint(logical_prefix, include_endpoint);
         (void)layout.modelAuxiliaryBytes();
     }
 
@@ -107,6 +152,29 @@ namespace llaminar2
         return -1;
     }
 
+    int prefixAuxiliaryArchiveLayerCount(const IKVCache &kv_cache)
+    {
+        const auto *hybrid = dynamic_cast<const IHybridKVCache *>(&kv_cache);
+        return hybrid ? kv_cache.n_layers() - hybrid->gdnLayerCount() : kv_cache.n_layers();
+    }
+
+    int prefixAuxiliaryArchiveLayer(const IKVCache &kv_cache, int ordinal)
+    {
+        if (ordinal < 0 || ordinal >= prefixAuxiliaryArchiveLayerCount(kv_cache))
+            return -1;
+        const auto *hybrid = dynamic_cast<const IHybridKVCache *>(&kv_cache);
+        if (!hybrid)
+            return kv_cache.first_layer_index() + ordinal;
+        int seen = 0;
+        for (int offset = 0; offset < kv_cache.n_layers(); ++offset)
+        {
+            const int global_layer = kv_cache.first_layer_index() + offset;
+            if (hybrid->isGDNLayer(global_layer)) continue;
+            if (seen++ == ordinal) return global_layer;
+        }
+        return -1;
+    }
+
     int firstRestorablePrefixLayer(const IKVCache &kv_cache)
     {
         const int fa_layer = prefixFALayerForIndex(kv_cache, 0);
@@ -130,8 +198,12 @@ namespace llaminar2
 
     bool PrefixPayloadLayout::hasRestorableMainState() const
     {
-        if (total_layers <= 0 || fa_layers < 0 || gdn_layers < 0 ||
-            fa_layers + gdn_layers != total_layers)
+        if (total_layers <= 0 || fa_layers < 0 || gdn_layers < 0 || model_state_layers < 0 ||
+            fa_layers + gdn_layers + model_state_layers != total_layers)
+            return false;
+        // Model-state layers carry no cache payload; only their model owner
+        // can archive them, and it must own every such layer's endpoint.
+        if (model_state_layers > 0 && !main_auxiliary.kind)
             return false;
         if (fa_layers > 0 &&
             (bytes_per_fa_layer_k == 0 || bytes_per_fa_layer_v == 0))
@@ -195,10 +267,13 @@ namespace llaminar2
 
     bool PrefixPayloadLayout::compatiblePayloadShape(const PrefixPayloadLayout &other) const
     {
-        return main_auxiliary.kind == other.main_auxiliary.kind &&
+        return dspark_endpoint.has_value() == other.dspark_endpoint.has_value() &&
+               (!dspark_endpoint || dspark_endpoint->compatibleGeometry(*other.dspark_endpoint)) &&
+               main_auxiliary.kind == other.main_auxiliary.kind &&
                mtp_auxiliary.kind == other.mtp_auxiliary.kind && block_size == other.block_size &&
                first_layer_index == other.first_layer_index && total_layers == other.total_layers &&
                fa_layers == other.fa_layers && gdn_layers == other.gdn_layers &&
+               model_state_layers == other.model_state_layers &&
                local_kv_heads == other.local_kv_heads && kv_head_start == other.kv_head_start &&
                head_dim == other.head_dim && k_precision == other.k_precision &&
                v_precision == other.v_precision && kv_layout == other.kv_layout &&
@@ -274,6 +349,7 @@ namespace llaminar2
         const auto *hybrid = dynamic_cast<const IHybridKVCache *>(&kv_cache);
         layout.fa_layers = hybrid ? hybrid->kvLayerCount() : kv_cache.n_layers();
         layout.gdn_layers = hybrid ? hybrid->gdnLayerCount() : 0;
+        layout.model_state_layers = hybrid ? kv_cache.n_layers() - layout.fa_layers - layout.gdn_layers : 0;
 
         if (hybrid)
         {
@@ -328,7 +404,7 @@ namespace llaminar2
             PrefixAuxiliaryPayloadLayout result;
             if (geometry.empty()) return result;
             result.kind = CacheAuxiliaryStateKind::QwenFlashNext;
-            result.bytes_per_attention_layer = Geometry::blockBytes(first, count);
+            result.block_bytes = Geometry::multiply(geometry.sparse_layers, Geometry::blockBytes(first, count));
             result.endpoint_bytes = geometry.endpointBytes(prefix);
             result.includes_endpoint = true;
             return result;
@@ -367,9 +443,42 @@ namespace llaminar2
         return maximum;
     }
 
+    PrefixPayloadLayout deepSeekV4PrefixCapacityLayout(const PrefixPayloadLayout &base,
+        const deepseek4::DeepSeekV4ArchiveGeometry &geometry)
+    {
+        if (base.block_size <= 0 || base.fa_layers != 0 || base.gdn_layers != 0 || base.mtp_layers != 0 ||
+            base.includes_mtp_state)
+            throw std::invalid_argument(
+                "DeepSeek-V4 prefix capacity owns only model-state layers and no shifted predictor");
+        geometry.validate();
+        PrefixPayloadLayout maximum = base;
+        maximum.main_auxiliary = {CacheAuxiliaryStateKind::DeepSeekV4, geometry.maximumBlockBytes(base.block_size),
+            geometry.maximumEndpointBytes(), true};
+        maximum.mtp_auxiliary = {};
+        if (maximum.dspark_endpoint)
+        {
+            if (maximum.dspark_endpoint->contextCapacity() != geometry.contextTokens)
+                throw std::invalid_argument("DSpark prefix capacity does not match the admitted target archive context");
+            maximum.dspark_endpoint = maximum.dspark_endpoint->largest();
+        }
+        (void)maximum.totalBytes();
+        return maximum;
+    }
+
     PrefixPayloadLayout prefixPayloadCapacityLayout(const PrefixPayloadLayout &base,
         const IKVCache &main, const IKVCache *mtp)
     {
+        if (const auto *owner = main.auxiliaryState();
+            owner && owner->kind() == CacheAuxiliaryStateKind::DeepSeekV4)
+        {
+            // DeepSeek-V4 has no predictor cache. Its largest record pairs the
+            // largest block (pool rows of every ratio) with the largest
+            // endpoint (window ring plus carried compressor rows).
+            const auto *dsv4 = dynamic_cast<const DeepSeekV4AuxiliaryState *>(owner);
+            if (!dsv4 || mtp)
+                throw std::invalid_argument("DeepSeek-V4 prefix capacity requires its typed owner and no predictor cache");
+            return deepSeekV4PrefixCapacityLayout(base, dsv4->archiveGeometry());
+        }
         const auto project = [](const IKVCache &cache)
         {
             const auto *owner = cache.auxiliaryState();
