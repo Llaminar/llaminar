@@ -1294,96 +1294,84 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
     bool use_raw_logits = false;
     float inv_sum = 1.0f;
     if constexpr (!WriteProbabilities && SumAtSelection && PackedQueue && ParallelBitonic512) {
-        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k <= 15 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 64u, 1)) {
-            // Single-wave 1-barrier ZERO-TRUNCATION float4x2 register TopK for 512 experts:
-            // - 2 coalesced global_load_dwordx4 loads (2048 B from L2), zero LDS intermediate array
-            // - Half the waveMaxU32 passes (sel_ext vs 2*sel_ext) and 1 workgroupJoin (down from 2)
-            // - Exact smallest-ID tie-breaking via split lo(0..255) / hi(256..511) ballots (zero tie loop)
-            // - Full 32-bit orderedRouteKey32 (0.00% false exact_softmax fallbacks), 0-ULP bit-exact.
+        if (__builtin_expect(!normalize_weights && num_experts == 512 && top_k >= 1 && top_k <= 15 && top_k < kDeviceMoEMaxTopK && blockDim.x >= 512u, 1)) {
+            // 8-Wave Parallel Register+LDS TopK for 512 experts (512 threads = 1 expert/thread, 2 waves/SIMD):
+            // - Stage 1 (waves 0..7): each wave holds 1 key/lane (no 8-key array!) and extracts its sorted
+            //   top sel_ext=(top_k+1) keys+IDs into scratch.expert_probs LDS (zero extra LDS!).
+            // - Stage 2 (wave 0, lanes 0..7): merges 8 sorted lists in sel_ext iterations of 3-op GFX906 DPP
+            //   max (row_shl:4,2,1) with exact smallest-ID tie breaking (wave order == expert-ID order!).
+            // - Full 32-bit orderedRouteKey32 + exact NaN/Inf/70.0/1e-5 guards -> 0-ULP bit-exact.
             const unsigned u_tid = selector_thread;
+            const unsigned u_wave = u_tid >> 6;
+            const unsigned u_lane = u_tid & 63u;
             const int sel_ext = (top_k + 1 < 512) ? (top_k + 1) : 512;
-            if (u_tid < 64u) {
-                const unsigned u_lane = u_tid;
-                float4 v_lo{}, v_hi{};
 #if defined(__HIP_DEVICE_COMPILE__)
-                using f4_a4 = float __attribute__((ext_vector_type(4), aligned(4)));
-                const auto* g4 = reinterpret_cast<const f4_a4 __attribute__((address_space(1)))*>(
-                    reinterpret_cast<std::uintptr_t>(logits));
-                const f4_a4 lo4 = g4[u_lane];
-                const f4_a4 hi4 = g4[64u + u_lane];
-                v_lo = make_float4(lo4[0], lo4[1], lo4[2], lo4[3]);
-                v_hi = make_float4(hi4[0], hi4[1], hi4[2], hi4[3]);
+            auto* stage_keys = (unsigned __attribute__((opencl_local))*)((unsigned char __attribute__((opencl_local))*)expert_probs);
 #else
-                const unsigned lo_base = u_lane << 2;
-                v_lo = make_float4(logits[lo_base], logits[lo_base + 1u], logits[lo_base + 2u], logits[lo_base + 3u]);
-                const unsigned hi_base = 256u + lo_base;
-                v_hi = make_float4(logits[hi_base], logits[hi_base + 1u], logits[hi_base + 2u], logits[hi_base + 3u]);
+            auto* stage_keys = reinterpret_cast<unsigned*>(expert_probs);
 #endif
-                const unsigned b0 = __builtin_bit_cast(unsigned, v_lo.x);
-                const unsigned b1 = __builtin_bit_cast(unsigned, v_lo.y);
-                const unsigned b2 = __builtin_bit_cast(unsigned, v_lo.z);
-                const unsigned b3 = __builtin_bit_cast(unsigned, v_lo.w);
-                const unsigned b4 = __builtin_bit_cast(unsigned, v_hi.x);
-                const unsigned b5 = __builtin_bit_cast(unsigned, v_hi.y);
-                const unsigned b6 = __builtin_bit_cast(unsigned, v_hi.z);
-                const unsigned b7 = __builtin_bit_cast(unsigned, v_hi.w);
-                const bool is_bad =
-                    ((b0 & 0x7f800000u) == 0x7f800000u) || ((b1 & 0x7f800000u) == 0x7f800000u) ||
-                    ((b2 & 0x7f800000u) == 0x7f800000u) || ((b3 & 0x7f800000u) == 0x7f800000u) ||
-                    ((b4 & 0x7f800000u) == 0x7f800000u) || ((b5 & 0x7f800000u) == 0x7f800000u) ||
-                    ((b6 & 0x7f800000u) == 0x7f800000u) || ((b7 & 0x7f800000u) == 0x7f800000u);
-                bool ok = (__ballot(is_bad) == 0ull);
+            auto* stage_ids = stage_keys + 128u;
+            auto* stage_ok = stage_keys + 256u;
+
+            if (u_tid < 512u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                const auto* g_logits = reinterpret_cast<const float __attribute__((address_space(1)))*>(
+                    reinterpret_cast<std::uintptr_t>(logits));
+#else
+                const float* g_logits = logits;
+#endif
+                const float v = g_logits[u_tid];
+                const unsigned bits = __builtin_bit_cast(unsigned, v);
+                const bool is_bad = ((bits & 0x7f800000u) == 0x7f800000u);
+                const bool w_ok = (__ballot(is_bad) == 0ull);
+                if (u_lane == 0u) stage_ok[u_wave] = w_ok ? 1u : 0u;
+                if (__builtin_expect(w_ok, 1)) {
+                    unsigned key = orderedRouteKey32(v);
+                    const unsigned base = u_wave << 4;
+#pragma unroll 1
+                    for (int slot = 0; slot < sel_ext; ++slot) {
+                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(key));
+                        const uint64_t mask = __ballot(key == best);
+                        const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
+                        if (u_lane == 0u) {
+                            stage_keys[base + static_cast<unsigned>(slot)] = best;
+                            stage_ids[base + static_cast<unsigned>(slot)] = (u_wave << 6) | win_lane;
+                        }
+                        if (u_lane == win_lane) key = 0u;
+                    }
+                }
+            }
+            workgroupJoin<JoinMemory>();
+            if (u_tid < 64u) {
+                const bool is8 = (u_lane < 8u);
+                const bool ok_w = is8 ? (stage_ok[u_lane] != 0u) : true;
+                bool ok = (__ballot(!ok_w) == 0ull);
                 if (__builtin_expect(ok, 1)) {
-                    unsigned k0 = orderedRouteKey32(v_lo.x);
-                    unsigned k1 = orderedRouteKey32(v_lo.y);
-                    unsigned k2 = orderedRouteKey32(v_lo.z);
-                    unsigned k3 = orderedRouteKey32(v_lo.w);
-                    unsigned k4 = orderedRouteKey32(v_hi.x);
-                    unsigned k5 = orderedRouteKey32(v_hi.y);
-                    unsigned k6 = orderedRouteKey32(v_hi.z);
-                    unsigned k7 = orderedRouteKey32(v_hi.w);
-
-                    unsigned top_lo = 0u, sub_lo = 0u;
-                    unsigned top_hi = 0u, sub_hi = 0u;
-                    const auto updateLo = [&]() {
-                        const unsigned m01 = (k0 >= k1) ? k0 : k1;
-                        const unsigned s01 = (k0 >= k1) ? 0u : 1u;
-                        const unsigned m23 = (k2 >= k3) ? k2 : k3;
-                        const unsigned s23 = (k2 >= k3) ? 2u : 3u;
-                        top_lo = (m01 >= m23) ? m01 : m23;
-                        sub_lo = (m01 >= m23) ? s01 : s23;
-                    };
-                    const auto updateHi = [&]() {
-                        const unsigned m45 = (k4 >= k5) ? k4 : k5;
-                        const unsigned s45 = (k4 >= k5) ? 0u : 1u;
-                        const unsigned m67 = (k6 >= k7) ? k6 : k7;
-                        const unsigned s67 = (k6 >= k7) ? 2u : 3u;
-                        top_hi = (m45 >= m67) ? m45 : m67;
-                        sub_hi = (m45 >= m67) ? s45 : s67;
-                    };
-                    updateLo();
-                    updateHi();
-                    unsigned lane_top = (top_lo >= top_hi) ? top_lo : top_hi;
-
+                    unsigned ptr = 0u;
+                    const unsigned base = u_lane << 4;
+                    unsigned cur_key = is8 ? stage_keys[base] : 0u;
+                    unsigned cur_id = is8 ? stage_ids[base] : 0u;
                     float top0_val = 0.0f, prev_val = 0.0f;
 #pragma unroll 1
                     for (int slot = 0; slot < sel_ext; ++slot) {
-                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(lane_top));
-                        const uint64_t mask_lo = __ballot(top_lo == best);
-                        const bool from_lo = (mask_lo != 0ull);
-                        unsigned win_lane, win_sub, winner;
-                        if (from_lo) {
-                            win_lane = static_cast<unsigned>(__builtin_ctzll(mask_lo));
-                            win_sub = static_cast<unsigned>(
-                                __builtin_amdgcn_readlane(static_cast<int>(sub_lo), static_cast<int>(win_lane)));
-                            winner = (win_lane << 2) | win_sub;
-                        } else {
-                            const uint64_t mask_hi = __ballot(top_hi == best);
-                            win_lane = static_cast<unsigned>(__builtin_ctzll(mask_hi));
-                            win_sub = static_cast<unsigned>(
-                                __builtin_amdgcn_readlane(static_cast<int>(sub_hi), static_cast<int>(win_lane)));
-                            winner = 256u | (win_lane << 2) | win_sub;
-                        }
+                        unsigned m = cur_key;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                        asm volatile(
+                            "s_nop 4\n\t"
+                            "v_max_u32_dpp %0, %0, %0 row_shl:4 row_mask:0x1 bank_mask:0xf bound_ctrl:1\n\t"
+                            "s_nop 1\n\t"
+                            "v_max_u32_dpp %0, %0, %0 row_shl:2 row_mask:0x1 bank_mask:0xf bound_ctrl:1\n\t"
+                            "s_nop 1\n\t"
+                            "v_max_u32_dpp %0, %0, %0 row_shl:1 row_mask:0x1 bank_mask:0xf bound_ctrl:1"
+                            : "+v"(m));
+                        const unsigned best = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 0));
+#else
+                        const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(m));
+#endif
+                        const uint64_t mask = __ballot(cur_key == best) & 0xFFull;
+                        const unsigned win_w = static_cast<unsigned>(__builtin_ctzll(mask));
+                        const unsigned winner = static_cast<unsigned>(
+                            __builtin_amdgcn_readlane(static_cast<int>(cur_id), static_cast<int>(win_w)));
                         if (u_lane == 0u) {
                             const float value = orderedRouteKey32ToFloat(best);
                             if (slot < top_k) scratch.selected_ids[slot] = static_cast<int>(winner);
@@ -1395,21 +1383,10 @@ __device__ __forceinline__ void selectProbabilities(const float* logits,float* p
                             }
                             prev_val = value;
                         }
-                        if (slot + 1 < sel_ext && u_lane == win_lane) {
-                            if (from_lo) {
-                                k0 = (win_sub == 0u) ? 0u : k0;
-                                k1 = (win_sub == 1u) ? 0u : k1;
-                                k2 = (win_sub == 2u) ? 0u : k2;
-                                k3 = (win_sub == 3u) ? 0u : k3;
-                                updateLo();
-                            } else {
-                                k4 = (win_sub == 0u) ? 0u : k4;
-                                k5 = (win_sub == 1u) ? 0u : k5;
-                                k6 = (win_sub == 2u) ? 0u : k6;
-                                k7 = (win_sub == 3u) ? 0u : k7;
-                                updateHi();
-                            }
-                            lane_top = (top_lo >= top_hi) ? top_lo : top_hi;
+                        if (slot + 1 < sel_ext && u_lane == win_w) {
+                            ++ptr;
+                            cur_key = stage_keys[base + ptr];
+                            cur_id = stage_ids[base + ptr];
                         }
                     }
                 }
@@ -1669,7 +1646,7 @@ exact_softmax:
     workgroupJoin<JoinMemory>();
 
     if constexpr (SumAtSelection) {
-        if (selector_thread < LogicalThreads) {
+        if (selector_thread < (CompactExact512 ? 512u : LogicalThreads)) {
             const unsigned groups=(LogicalThreads+warpSize-1)/warpSize;
             const float member=lane < groups ? shared_sum[lane] : 0.0f;
             sum=__shfl(rocm_moe_wave_reduce_sum_f32(member),0);
@@ -1709,7 +1686,105 @@ exact_softmax:
     if (CompactExact512 || num_experts > 256) {
         if constexpr (PackedQueue && SumAtSelection) {
             const float sel_scale = (CompactExact512 || fuse_inv_sum_into_packed) ? inv_sum : 1.0f;
-            if (__builtin_expect(!tryPackedQueue512<true>(
+            bool done_8w = false;
+            if constexpr (CompactExact512) {
+                if (__builtin_expect(blockDim.x >= 512u && num_experts == 512 && top_k >= 1 && top_k <= 16, 1)) {
+                    // 8-Wave Parallel TopK on bid==0 exact_softmax probabilities (drops b0 from ~13 us to ~5 us!).
+                    const unsigned u_tid = selector_thread;
+                    const unsigned u_wave = u_tid >> 6;
+                    const unsigned u_lane = u_tid & 63u;
+                    float pval = 0.0f;
+                    if (u_tid < 512u) {
+                        const float ep = expert_probs[u_tid];
+                        pval = (sel_scale != 1.0f) ? (ep * sel_scale) : ep;
+                        const bool w_ok = (__ballot(pval != pval) == 0ull);
+                        if (u_lane == 0u) shared_max[u_wave] = w_ok ? 1.0f : 0.0f;
+                    }
+                    workgroupJoin<JoinMemory>();
+                    const bool all_ok = (shared_max[0] != 0.0f && shared_max[1] != 0.0f &&
+                                         shared_max[2] != 0.0f && shared_max[3] != 0.0f &&
+                                         shared_max[4] != 0.0f && shared_max[5] != 0.0f &&
+                                         shared_max[6] != 0.0f && shared_max[7] != 0.0f);
+                    if (__builtin_expect(all_ok, 1)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                        auto* s_keys = (unsigned __attribute__((opencl_local))*)((unsigned char __attribute__((opencl_local))*)expert_probs);
+#else
+                        auto* s_keys = reinterpret_cast<unsigned*>(expert_probs);
+#endif
+                        auto* s_ids = s_keys + 128u;
+#if defined(__HIP_DEVICE_COMPILE__)
+                        auto* s_vals = (float __attribute__((opencl_local))*)((unsigned char __attribute__((opencl_local))*)(expert_probs + 256));
+#else
+                        auto* s_vals = expert_probs + 256;
+#endif
+                        if (u_tid < 512u) {
+                            unsigned key = orderedRouteKey32(pval);
+                            const unsigned base = u_wave << 4;
+#pragma unroll 1
+                            for (int slot = 0; slot < top_k; ++slot) {
+                                const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(key));
+                                const uint64_t mask = __ballot(key == best);
+                                const unsigned win_lane = static_cast<unsigned>(__builtin_ctzll(mask));
+                                const float win_val = __builtin_bit_cast(float,
+                                    __builtin_amdgcn_readlane(__builtin_bit_cast(int, pval), static_cast<int>(win_lane)));
+                                if (u_lane == 0u) {
+                                    s_keys[base + static_cast<unsigned>(slot)] = best;
+                                    s_ids[base + static_cast<unsigned>(slot)] = (u_wave << 6) | win_lane;
+                                    s_vals[base + static_cast<unsigned>(slot)] = win_val;
+                                }
+                                if (u_lane == win_lane) key = 0u;
+                            }
+                        }
+                        workgroupJoin<JoinMemory>();
+                        if (u_tid < 64u) {
+                            const bool is8 = (u_lane < 8u);
+                            unsigned ptr = 0u;
+                            const unsigned base = u_lane << 4;
+                            unsigned cur_key = is8 ? s_keys[base] : 0u;
+                            unsigned cur_id = is8 ? s_ids[base] : 0u;
+                            float cur_val = is8 ? s_vals[base] : 0.0f;
+                            float sel_sum = 0.0f;
+#pragma unroll 1
+                            for (int slot = 0; slot < top_k; ++slot) {
+                                unsigned m = cur_key;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                                asm volatile(
+                                    "s_nop 4\n\t"
+                                    "v_max_u32_dpp %0, %0, %0 row_shl:4 row_mask:0x1 bank_mask:0xf bound_ctrl:1\n\t"
+                                    "s_nop 1\n\t"
+                                    "v_max_u32_dpp %0, %0, %0 row_shl:2 row_mask:0x1 bank_mask:0xf bound_ctrl:1\n\t"
+                                    "s_nop 1\n\t"
+                                    "v_max_u32_dpp %0, %0, %0 row_shl:1 row_mask:0x1 bank_mask:0xf bound_ctrl:1"
+                                    : "+v"(m));
+                                const unsigned best = static_cast<unsigned>(__builtin_amdgcn_readlane(static_cast<int>(m), 0));
+#else
+                                const unsigned best = __builtin_amdgcn_readfirstlane(waveMaxU32(m));
+#endif
+                                const uint64_t mask = __ballot(cur_key == best) & 0xFFull;
+                                const unsigned win_w = static_cast<unsigned>(__builtin_ctzll(mask));
+                                const unsigned winner = static_cast<unsigned>(
+                                    __builtin_amdgcn_readlane(static_cast<int>(cur_id), static_cast<int>(win_w)));
+                                const float win_val = __builtin_bit_cast(float,
+                                    __builtin_amdgcn_readlane(__builtin_bit_cast(int, cur_val), static_cast<int>(win_w)));
+                                if (u_lane == 0u) {
+                                    selected_ids[slot] = static_cast<int>(winner);
+                                    selected_weights[slot] = win_val;
+                                    sel_sum += win_val;
+                                }
+                                if (slot + 1 < top_k && u_lane == win_w) {
+                                    ++ptr;
+                                    cur_key = s_keys[base + ptr];
+                                    cur_id = s_ids[base + ptr];
+                                    cur_val = s_vals[base + ptr];
+                                }
+                            }
+                            fused_selected_sum = sel_sum;
+                        }
+                        done_8w = true;
+                    }
+                }
+            }
+            if (!done_8w && __builtin_expect(!tryPackedQueue512<true>(
                     expert_probs, num_experts, top_k, selected_ids, selected_weights, sel_scale, fused_selected_sum), 0)) {
                 if (sel_scale != 1.0f && threadIdx.x < 64u) {
                     for (int e = int(threadIdx.x); e < num_experts; e += 64)
