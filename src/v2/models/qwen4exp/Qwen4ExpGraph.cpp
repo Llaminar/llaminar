@@ -104,7 +104,9 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         return;
     }
     if(input.execution_phase!=ForwardExecutionPhase::Decode ||
-       input.execution_role!=ForwardExecutionRole::MainInference || input.seq_len!=1 || input.batch_size!=1)return;
+       (input.execution_role!=ForwardExecutionRole::MainInference &&
+        input.execution_role!=ForwardExecutionRole::MTPCondition) ||
+       input.seq_len!=1 || input.batch_size!=1)return;
     const bool qualified_mi50_gdn = config_.moe.routed_expert_plan &&
         config_.moe.routed_expert_plan->usesGFX906MI50Kernels();
     const bool qualified_mi50 = qualified_mi50_gdn &&

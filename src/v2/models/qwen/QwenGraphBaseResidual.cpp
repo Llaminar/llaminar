@@ -252,7 +252,8 @@ Qwen4ExpHyperconnectionBuilder::BlockRead QwenGraphBase::addBranchBlockRead(
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -380,7 +381,8 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -441,7 +443,8 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
     }
     if(device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -469,7 +472,8 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
            forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)) ||
          (device.is_rocm() && rows == 1 &&
           forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
-          forward_input_construction_->execution_role == ForwardExecutionRole::MainInference));
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)));
     if (lower_tail_write_norm)
     {
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);
