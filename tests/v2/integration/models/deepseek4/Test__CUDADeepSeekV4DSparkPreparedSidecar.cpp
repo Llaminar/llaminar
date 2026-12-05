@@ -2,23 +2,29 @@
  * @file Test__CUDADeepSeekV4DSparkPreparedSidecar.cpp
  * @brief Prepare original CUDA target and draft weights through one admitted native source.
  *
- * The target uses the ordinary runner factory. This fixture intentionally stops
- * before graph execution: it proves serial load retirement, exact source-native
- * draft storage, no borrowed vocabulary allocation and physical teardown.
+ * The original runner supplies prepared target weights, arena and chunk owner.
+ * Check serial load retirement and source-native draft storage separately from
+ * the cold paired target graph's same-store HC tape publication contract.
  */
 #include "backends/BackendManager.h"
 #include "backends/HardwareInventory.h"
+#include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
 #include "execution/factory/InferenceRunnerFactory.h"
+#include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
+#include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
+#include "models/deepseek4/DeepSeekV4Graph.h"
 #include "loaders/gpu_pipeline/LoadOrchestrator.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
 #include "tensors/TensorKernels.h"
+#include "transfer/TransferEngine.h"
 #include "utils/DebugEnv.h"
 #include "utils/MPIContext.h"
 #include "utils/Sha256.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <exception>
@@ -44,9 +50,92 @@ struct OriginalSourceRetirement
         catch (...) { std::terminate(); }
     }
 };
-} // namespace
+/** @brief Borrow the original arena machine and compare cold peer graph definitions with/without an HC tape. */
+void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena &arena,
+    const std::shared_ptr<ModelContext> &model, const std::shared_ptr<IMPIContext> &mpi,
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar, int bucket, void *stream)
+{
+    const auto device = sidecar->device();
+    using B = BufferId;
+    auto *cache = original.inferenceState().kv_cache.get();
+    ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr() && stream);
+    auto *const graph = dynamic_cast<DeepSeekV4Graph *>(original.graphBuilder());
+    ASSERT_TRUE(graph && graph->arena() && original.frozenWeightSet() && original.preparedWeightStore());
+    for (auto role : {B::REQUEST_TOKEN_IDS, B::REQUEST_POSITION_IDS, B::REQUEST_BATCH_GEOMETRY,
+            B::PREFILL_CHUNK_TOKEN_IDS, B::PREFILL_CHUNK_POSITION_IDS, B::PREFILL_CHUNK_GEOMETRY})
+    {
+        ASSERT_TRUE(arena.isRegistered(role)) << bufferIdName(role);
+        ASSERT_TRUE(arena.allocateDeviceStorage(role, device)) << bufferIdName(role);
+    }
+    auto *const tokenIDs = static_cast<std::int32_t *>(arena.getDevicePtr(B::PREFILL_CHUNK_TOKEN_IDS, device));
+    auto *const positions = static_cast<std::int32_t *>(arena.getDevicePtr(B::PREFILL_CHUNK_POSITION_IDS, device));
+    auto *const count = static_cast<std::int32_t *>(arena.getDevicePtr(B::PREFILL_CHUNK_GEOMETRY, device));
+    ASSERT_TRUE(tokenIDs && positions && count);
+    const auto request = DeviceRequestQueryBinding::fromArena(arena, device);
+    ForwardInput input;
+    input.device = device;
+    input.batch_size = 1;
+    input.seq_len = bucket;
+    input.execution_phase = ForwardExecutionPhase::Prefill;
+    input.execution_role = ForwardExecutionRole::MainInference;
+    input.position_policy = ForwardPositionPolicy::ExplicitRows;
+    input.kv_cache = cache;
+    input.device_state_publication_stream = stream;
+    input.token_ids_device = tokenIDs;
+    input.position_ids_device = positions;
+    input.sequence_lengths_device = count;
+    input.device_prefill_chunk = DevicePrefillChunkGraphBinding{
+        .backend = getBackendFor(device), .request_token_ids_device = request.tokens(),
+        .request_position_ids_device = request.positions(), .request_total_rows_device = request.lengths(),
+        .cached_tokens_device = cache->deviceSequenceCachedTokenCountPtr(), .chunk_token_ids_device = tokenIDs,
+        .chunk_position_ids_device = positions, .chunk_real_rows_device = count, .chunk_row_stride_device = count + 1,
+        .request_row_capacity = request.rowCapacity(), .bucket_seq_len = bucket,
+        .capture_identity = (request.captureIdentity() ^ static_cast<std::uint64_t>(bucket)) | 1u};
+    ASSERT_TRUE(devicePrefillChunkOwnsInput(input));
+    DeepSeekV4Graph ordinary(graph->config(), mpi), paired(graph->config(), mpi);
+    for (auto *definition : {&ordinary, &paired})
+    {
+        definition->setModelContext(model);
+        definition->setWeightBindings(makeModelWeightBindings(*original.frozenWeightSet(), device));
+        definition->setPreparedWeightStore(original.preparedWeightStore());
+        definition->setArena(&arena);
+        auto bindings = definition->buffers();
+        arena.forEachRegistered([&](B id) {
+            if (auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id))) bindings.layer_buffers.extensions.try_emplace(id, root);
+        });
+        definition->setBuffers(bindings);
+    }
+    ASSERT_NO_THROW(paired.sealCUDAPrefillHCTape(sidecar));
+    EXPECT_THROW(paired.sealCUDAPrefillHCTape(sidecar), std::invalid_argument);
+    EXPECT_THROW(paired.setArena(graph->arena()), std::invalid_argument);
+    auto foreign = input;
+    foreign.sequence_lengths_device = count + 1;
+    foreign.device_prefill_chunk->chunk_real_rows_device = count + 1;
+    ForwardOutput unused;
+    EXPECT_THROW((void)paired.buildForwardGraph(foreign, unused), std::invalid_argument);
+    auto control = ordinary.buildForwardGraph(input, unused);
+    auto observed = paired.buildForwardGraph(input, unused);
+    ASSERT_EQ(control.getExecutionOrder(), observed.getExecutionOrder());
+    ASSERT_EQ(control.terminalNode(), observed.terminalNode());
+    std::size_t tapes = 0;
+    for (const auto &name : observed.getExecutionOrder())
+    {
+        const auto *node = observed.getNode(name), *originalNode = control.getNode(name);
+        ASSERT_TRUE(node && originalNode && node->stage && originalNode->stage);
+        EXPECT_EQ(node->dependencies, originalNode->dependencies);
+        const auto contract = node->stage->bufferContract();
+        if (std::ranges::any_of(contract.outputs, [](const auto &out) { return out.id == B::DSPARK_CONTEXT_CAPTURE; }))
+        {
+            ++tapes;
+            EXPECT_EQ(node->stage->name(), "deepseek4_resident_post_attention");
+            EXPECT_NE(node->stage->graphCaptureVariantSignature(), originalNode->stage->graphCaptureVariantSignature());
+        }
+    }
+    EXPECT_EQ(tapes, sidecar->manifest().targetLayers().size());
+}
 
-TEST(CUDADeepSeekV4DSparkPreparedSidecarLifecycle, OriginalPairClaimsRetiresExactNativeWeights)
+/** @brief Prepare actual original weights once and exercise the selected independent owner contract. */
+void verifyOriginalCUDAOwners(bool tape)
 {
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
@@ -113,8 +202,10 @@ TEST(CUDADeepSeekV4DSparkPreparedSidecarLifecycle, OriginalPairClaimsRetiresExac
     const auto ordinaryPlan = MemoryPlanner::plan(meta.memoryProfile(), {input});
     ASSERT_TRUE(ordinaryPlan.fits());
     const PhysicalMemoryAllocatorIdentity deviceOwner{0, device}, hostOwner{0, DeviceId::cpu()};
-    const auto paired = quote.extendColdPlan(ordinaryPlan.physicalPlan(), deviceOwner, hostOwner).build();
-    source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(paired));
+    auto plan = quote.extendColdPlan(ordinaryPlan.physicalPlan(), deviceOwner, hostOwner);
+    const auto tapeStorage = DeepSeekV4Graph::declareCUDAPrefillHCTape(quote.manifest(), device);
+    if (tape) plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, tapeStorage.descriptor.sizeBytes());
+    source->admitFinal(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()));
     retirement.admitted = true;
     model->concreteWeightManager()->installPhysicalMemoryAuthority(memory);
     constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
@@ -142,9 +233,51 @@ TEST(CUDADeepSeekV4DSparkPreparedSidecarLifecycle, OriginalPairClaimsRetiresExac
         EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
         EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
+        if (tape)
+        {
+            auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
+            auto *targetGraph = runner ? dynamic_cast<DeepSeekV4Graph *>(runner->graphBuilder()) : nullptr;
+            ASSERT_TRUE(targetGraph && targetGraph->arena());
+            ASSERT_TRUE(runner->getWorkerGPUContext(device));
+            auto retainedDraft = std::make_shared<const DeepSeekV4DSparkPreparedSidecar>(std::move(sidecar));
+            BufferArena view({.factory = runner->tensorFactory(), .physical_memory_authority = memory});
+            targetGraph->arena()->forEachRegistered([&](BufferId id) {
+                auto *root = dynamic_cast<TensorBase *>(targetGraph->arena()->getTensor(id));
+                if (root && !root->is_view() && root->transferStorageOwner() == root)
+                    EXPECT_TRUE(view.registerExternalBuffer(id, root->shared_from_this())) << bufferIdName(id);
+            });
+            const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
+            const auto before = memory->claimedBytes(device, arenaOwner, fresh);
+            const auto &native = worker.worker();
+            void *const stream = native->defaultStream();
+            std::shared_ptr<TensorBase> root;
+            native->submitAndWait([&] {
+                root = TransferEngine::instance().admitGPUActivationRoot(tapeStorage.descriptor.shape,
+                    TensorType::FP32, worker, stream);
+                ASSERT_TRUE(root);
+                ASSERT_TRUE(view.registerExternalBuffer(tapeStorage.id, root));
+                ASSERT_TRUE(view.allocate());
+                EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, tapeStorage.descriptor.sizeBytes());
+                ASSERT_NO_FATAL_FAILURE(verifyCUDAPrefillHCTapeOwner(*runner, view, model, mpi, retainedDraft,
+                    activations, stream));
+            });
+        }
     }
     EXPECT_EQ(memory->claimedBytes(device, owner, fresh), 0u);
     original.reset();
     model.reset();
+}
+} // namespace
+
+/** @test The original source closes serial load staging and draft weight lifetimes. */
+TEST(CUDADeepSeekV4DSparkPreparedSidecarLifecycle, OriginalPairClaimsRetiresExactNativeWeights)
+{
+    verifyOriginalCUDAOwners(false);
+}
+
+/** @test Only manifested native FFN terminals publish the PMA-backed tape, with original graph topology. */
+TEST(CUDADeepSeekV4DSparkPrefillHCTapeContract, OriginalTicketAndArenaOwnSelectedPackedWrites)
+{
+    verifyOriginalCUDAOwners(true);
 }
 } // namespace llaminar2::test

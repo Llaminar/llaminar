@@ -30,6 +30,7 @@
 #include "transfer/TransferEngine.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace llaminar2::deepseek4
@@ -430,7 +431,7 @@ namespace
     public:
         /** @brief Seal the original cut and preserve its external arena and prepared-weight contracts. */
         RetainedPackedPost(DeviceId device, AttentionIngressRows rows, const ComputeGraph &graph,
-            const OriginalPostAttentionCut &cut)
+            const OriginalPostAttentionCut &cut, std::optional<DSparkPrefillHCTapeBinding> tape)
             : IComputeStage(device), rows_(std::move(rows)),
               localAttention_(cut.sum ? std::nullopt : std::optional{LocalAttentionProjection{
                   std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
@@ -444,9 +445,10 @@ namespace
               decodeRoutedFormat_(prefill() ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
               hosted_(cut.service ? std::optional{OriginalHostedPublication{cut.fold->params(), cut.dispatch->params(), cut.acquire->params()}}
-                                  : std::nullopt)
+                                  : std::nullopt), tape_(std::move(tape))
         {
             const auto e = extent();
+            verifyTapeDeclaration(cut, e);
             requirePost(!read_.head && read_.post && read_.comb && read_.gain && e.rows > 0 && read_.hidden > 0 &&
                 read_.hc > 0 && read_.hc <= 4 && read_.hidden % 32 == 0 &&
                 attention_.hidden == read_.hidden && terminal_.hidden == read_.hidden &&
@@ -573,6 +575,7 @@ namespace
                 signatures_.push_back(stage.graphCaptureVariantSignature());
                 flops_ += stage.estimatedFlops();
             }
+            if (tape_) contract_.addPreallocatedOutput(tape_->root.buffer, "FP32");
             // Needed by the original dense and grouped operators. Construct
             // no extra descriptor arrays, named scratch or private memory pool.
             if (shard_)
@@ -710,6 +713,14 @@ namespace
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             if (const auto *p = prefill(); p && p->denseGrid)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
+            if (tape_)
+            {
+                const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+                mix(static_cast<std::uint64_t>(tape_->root.buffer));
+                mix(reinterpret_cast<std::uintptr_t>(tape_->root.tensor));
+                mix(reinterpret_cast<std::uintptr_t>(tape_->root.tensor->gpu_data_ptr()));
+                mix(tape_->window); mix(tape_->layers); mix(tape_->ordinal);
+            }
             return (h ^ static_cast<std::uint64_t>(localDemand())) * 1099511628211ull;
         }
         /** @brief Retire every borrowed original physical range only after native execution retirement. */
@@ -753,6 +764,38 @@ namespace
         {
             const auto *const p = prefill();
             return p ? RowExtent{p->rows.physicalRows(), p->rows.captureIdentity().count} : RowExtent{1, nullptr};
+        }
+
+        /** @brief Authenticate local edge, lineage and root before replacing any original graph stage. */
+        void verifyTapeDeclaration(const OriginalPostAttentionCut &cut, RowExtent e) const
+        {
+            if (!tape_) return;
+            const auto &tape = *tape_;
+            const auto &root = tape.root;
+            requirePost(prefill() && !prefill()->denseGrid && e.liveRows && e.rows > 0 && !cut.sum && !cut.shard && !cut.service &&
+                tape.rows == prefill()->rows.captureIdentity() && tape.window > 0 && tape.ordinal >= 0 && tape.ordinal < tape.layers &&
+                root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && root.tensor && root.byteOffset == 0 &&
+                root.tensor->home_device() == device() && root.tensor->native_type() == TensorType::FP32 &&
+                root.tensor->transferStorageOwner() == root.tensor && read_.hidden > 0 &&
+                static_cast<std::size_t>(tape.layers) <= std::numeric_limits<std::size_t>::max() / read_.hidden / tape.window / sizeof(float),
+                "DeepSeek-V4 native post tape requires the original local prefill count and dedicated arena root");
+            const auto width = static_cast<std::size_t>(tape.layers) * read_.hidden;
+            const auto sameHC = [](const auto &a, const auto &b) {
+                return a.tensor == b.tensor && a.buffer == b.buffer && a.byteOffset == b.byteOffset;
+            };
+            requirePost(root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(tape.window), width} &&
+                root.tensor->size_bytes() == static_cast<std::size_t>(tape.window) * width * sizeof(float) &&
+                sameHC(terminal_.trunk, terminal_.output) && root.tensor != terminal_.trunk.tensor,
+                "DeepSeek-V4 native post tape must observe the original in-place HC write with exact retained stride");
+        }
+
+        /** @brief Bind only the physical prefix of the preallocated tape touched by this site's admitted geometry. */
+        std::optional<backend::DSparkHCTape> bindTape()
+        {
+            if (!tape_) return std::nullopt;
+            const int retained = std::min(extent().rows, tape_->window);
+            const auto cells = static_cast<std::size_t>(retained) * tape_->layers * read_.hidden;
+            return backend::DSparkHCTape{{f32(tape_->root, cells, true), cells}, retained, tape_->layers, tape_->ordinal};
         }
 
         /** @brief Retain original tensor storage once. No H2D, D2H or allocation is permitted here. */
@@ -829,6 +872,7 @@ namespace
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
         const std::optional<SharedExpertFFNStage::Params> shared_;
         const std::optional<OriginalHostedPublication> hosted_;
+        const std::optional<DSparkPrefillHCTapeBinding> tape_; ///< Same retained arena/window across every replay.
         std::array<PreparedPostProjection, 3> sharedProjections_{};
         WorkspaceRequirements requirements_;
         StageBufferContract contract_;
@@ -979,7 +1023,8 @@ namespace
                     .projection = projection, .canonical = canonical, .routed = routed,
                     .demand = localDemand() ? MoEGroupedPlanDemand::OrdinaryPrefill : MoEGroupedPlanDemand::None},
                 .shared = shared,
-                .combined = combined, .terminal = finalHC, .boundary = endpoints}, generation_, sealCoResidentProcessors());
+                .combined = combined, .terminal = finalHC, .boundary = endpoints,
+                .dsparkTape = bindTape()}, generation_, sealCoResidentProcessors());
             if (p->denseGrid) p->denseGrid->bind(std::get<backend::PackedPrefillPostAttentionProgram>(*program_), stream, generation_);
         }
         else
@@ -1069,7 +1114,7 @@ void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows r
 }
 
 void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, const PostAttentionFrontier &frontiers,
-    PostAttentionBoundary boundary)
+    PostAttentionBoundary boundary, std::optional<DSparkPrefillHCTapeBinding> tape)
 {
     const auto device = std::visit([](const auto &row) {
         if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ExactDecodeRow>) return row.device();
@@ -1093,7 +1138,7 @@ void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, co
     default: throw std::invalid_argument("DeepSeek-V4 post has an unknown original execution boundary");
     }
     auto partial = cut.sum && !cut.shard ? std::make_unique<RetainedOutputPartial>(device, rows, cut) : nullptr;
-    auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut);
+    auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut, std::move(tape));
     if (partial)
         (void)lowerLocalMegakernelRegion(graph, {.members = {frontiers.grouped, frontiers.projection},
             .terminal = frontiers.projection, .replacement = std::move(partial)});

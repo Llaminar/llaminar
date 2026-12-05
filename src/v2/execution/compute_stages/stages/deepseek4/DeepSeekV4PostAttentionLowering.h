@@ -20,6 +20,14 @@ namespace llaminar2::deepseek4
         GraphNodeRef ffnSum; ///< Present only for the distributed local-F cut, where HC write consumes this sum.
     };
 
+    /** @brief One manifested layer's observation in the original PMA-backed target arena. */
+    struct DSparkPrefillHCTapeBinding
+    {
+        Qwen4ExpFloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
+        int window, layers, ordinal;
+        DeviceRowRange::CaptureIdentity rows; ///< Same prefill materializer and stride as the original FFN.
+    };
+
     /** @brief The dense projection chain in front of existing graph-owned HC and ExpertOverlay FFN. */
     struct AttentionProjectionFrontier
     {
@@ -45,8 +53,10 @@ namespace llaminar2::deepseek4
      * @param rows The exact ordinary decode or counted prefill owner, not a bucket-size test.
      * @param frontiers Original output projection chain and final paired HC write.
      * @param boundary Exact physical service policy; a missing CPU ticket cannot become a singleton.
+     * @param tape The optional manifested local HC observation; invalid for nonlocal cuts or exact decode.
      * @throws std::invalid_argument If the graph lacks the complete original operands or ticket witness.
      */
     void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows,
-        const PostAttentionFrontier &frontiers, PostAttentionBoundary boundary);
+        const PostAttentionFrontier &frontiers, PostAttentionBoundary boundary,
+        std::optional<DSparkPrefillHCTapeBinding> tape = std::nullopt);
 }

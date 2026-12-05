@@ -31,6 +31,7 @@
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "loaders/ModelContext.h"
+#include "execution/local_execution/graph/DeviceRequestQueryBinding.h"
 #include "DeepSeekV4VerifierAttentionGraph.h"
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
@@ -57,6 +58,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace llaminar2
@@ -120,9 +122,9 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
 
 void DeepSeekV4Graph::setArena(BufferArena *arena)
 {
-    if ((std::holds_alternative<CaptureManifest>(cpu_capture_) ||
+    if ((std::holds_alternative<CaptureManifest>(cpu_capture_) || cuda_prefill_tape_ ||
          std::holds_alternative<CPUPairedDefinitionRetired>(cpu_capture_)) && arena != arena_)
-        throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot rebind the admitted arena");
+        throw std::invalid_argument("DeepSeek-V4 paired HC tape cannot rebind the admitted arena");
     Qwen35MoEGraph::setArena(arena);
     for (const auto &entry : deepSeekV4BufferDeclarations())
     {
@@ -168,11 +170,80 @@ void DeepSeekV4Graph::sealCPUPairedPrefill(std::shared_ptr<const deepseek4::Deep
     cpu_prefill_sidecar_ = std::move(sidecar);
 }
 
+GraphArenaStorageEntry DeepSeekV4Graph::declareCUDAPrefillHCTape(
+    const deepseek4::DeepSeekV4DSparkManifest &manifest, DeviceId device)
+{
+    const auto window = static_cast<std::size_t>(manifest.window());
+    const auto width = static_cast<std::size_t>(manifest.captureWidth());
+    if (!device.is_valid() || !device.is_cuda() || !width || !window ||
+        window > std::numeric_limits<std::size_t>::max() / sizeof(float) / width)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original CUDA window and feature width");
+    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
+    return {role, {.name = bufferIdName(role), .role = BufferRole::INOUT, .shape = {window, width},
+        .tensor_type = BufferTensorType::FP32, .device = device}};
+}
+
+void DeepSeekV4Graph::sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar)
+{
+#ifdef HAVE_CUDA
+    if (!sidecar || cuda_prefill_tape_ || !std::holds_alternative<std::monostate>(cpu_capture_) || !arena_ || !arena_->isAllocated() ||
+        !config_.deepseek_v4 || !config_.default_device.is_cuda() || sidecar->device() != config_.default_device || config_.tp_ctx ||
+        config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() || config_.moe.routed_expert_plan ||
+        config_.moe.owner_participant_count > 1 || config_.n_layers != config_.deepseek_v4->layers() || !model_ctx_ ||
+        model_ctx_->concreteLoader().dsparkManifest() != &sidecar->manifest() ||
+        model_ctx_->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
+        sidecar->manifest().hidden() != config_.deepseek_v4->hidden() ||
+        config_.max_seq_len > sidecar->manifest().contextLimit() ||
+        sidecar->manifest().targetLayers().back() >= config_.n_layers)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original admitted singleton pair before forward construction");
+    const auto preparation = model_ctx_->nativeContextPreparation();
+    const auto decl = declareCUDAPrefillHCTape(sidecar->manifest(), sidecar->device());
+    const auto *root = dynamic_cast<const TensorBase *>(arena_->getTensor(decl.id));
+    if (!preparation || !arena_->usesPhysicalMemoryAuthority(*preparation->memory()) || !root || root->is_view() ||
+        root->transferStorageOwner() != root || root->home_device() != sidecar->device() ||
+        root->native_type() != TensorType::FP32 || root->shape() != decl.descriptor.shape ||
+        root->size_bytes() != decl.descriptor.sizeBytes())
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape lacks its original PMA-backed physical arena root");
+    TransferEngine::instance().requireGPUActivationRoot(*root, *preparation->memory(), sidecar->device());
+    cuda_prefill_tape_ = std::move(sidecar);
+#else
+    (void)sidecar;
+    throw std::invalid_argument("DeepSeek-V4 native prefill HC tape requires the CUDA backend");
+#endif
+}
+
 void DeepSeekV4Graph::retireCPUPairedPrefill() noexcept
 {
     if (!cpu_prefill_sidecar_) return;
     cpu_prefill_sidecar_.reset();
     cpu_capture_.emplace<CPUPairedDefinitionRetired>();
+}
+
+void DeepSeekV4Graph::requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const
+{
+    if (input.execution_role != ForwardExecutionRole::MainInference || input.device != config_.default_device ||
+        !input.device_state_publication_stream || !input.kv_cache || !devicePrefillChunkOwnsInput(input))
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape requires its original counted CUDA ticket");
+    const auto request = DeviceRequestQueryBinding::fromArena(*arena_, input.device);
+    const auto &chunk = *input.device_prefill_chunk;
+    using B = BufferId;
+    const auto ingress = [&](B role, int words) {
+        const auto tensor = arena_->getSharedTensor(role);
+        if (!tensor || tensor->is_view() || tensor->transferStorageOwner() != tensor.get() ||
+            tensor->native_type() != TensorType::INT32 || tensor->current_device() != input.device ||
+            tensor->size_bytes() / sizeof(std::int32_t) < static_cast<std::size_t>(words) || !tensor->gpu_data_ptr())
+            throw std::invalid_argument("DeepSeek-V4 native prefill HC tape lacks the original chunk arena storage");
+        return static_cast<const std::int32_t *>(tensor->gpu_data_ptr());
+    };
+    const auto *const geometry = ingress(B::PREFILL_CHUNK_GEOMETRY, 2);
+    if (chunk.backend != getBackendFor(input.device) || chunk.request_token_ids_device != request.tokens() ||
+        chunk.request_position_ids_device != request.positions() || chunk.request_total_rows_device != request.lengths() ||
+        chunk.request_row_capacity != request.rowCapacity() ||
+        chunk.cached_tokens_device != input.kv_cache->deviceSequenceCachedTokenCountPtr() ||
+        chunk.chunk_token_ids_device != ingress(B::PREFILL_CHUNK_TOKEN_IDS, chunk.bucket_seq_len) ||
+        chunk.chunk_position_ids_device != ingress(B::PREFILL_CHUNK_POSITION_IDS, chunk.bucket_seq_len) ||
+        chunk.chunk_real_rows_device != geometry || chunk.chunk_row_stride_device != geometry + 1)
+        throw std::invalid_argument("DeepSeek-V4 native prefill HC tape rejects a substituted request, count or cache frontier");
 }
 
 ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
@@ -193,6 +264,9 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
          !input.token_ids || !input.position_ids || input.device_state_publication_stream ||
          !input.kv_cache || input.rehydrate_prefix_runtime_on_device))
         throw std::invalid_argument("DeepSeek-V4 CPU verifier forward needs exact explicit rows and its original committed cache");
+    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        requireOriginalCUDAPrefillTapeInput(input);
     const bool pairedPrefill = cpu_prefill_sidecar_ && input.execution_phase == ForwardExecutionPhase::Prefill;
     if (pairedPrefill &&
         (input.execution_role != ForwardExecutionRole::MainInference || input.batch_size != 1 ||
@@ -731,23 +805,45 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         return;
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();
-    if (!hosted && !declaresResidentLocalWholeExperts(layer.device)) return;
+    const bool resident = declaresResidentLocalWholeExperts(layer.device);
+    if (!hosted && !resident && !cuda_prefill_tape_) return;
+    const auto &input = modelForwardInput();
+    std::span<const int> tapeLayers;
+    if (cuda_prefill_tape_ && input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.graph_submission_intent != ForwardGraphSubmissionIntent::WorkspaceDeclaration)
+        tapeLayers = cuda_prefill_tape_->manifest().targetLayers();
+    const auto tapeLayer = std::ranges::lower_bound(tapeLayers, layer.layer);
+    const bool hasTape = tapeLayer != tapeLayers.end() && *tapeLayer == layer.layer;
+    if (!hosted && !resident)
+    {
+        if (hasTape) throw std::invalid_argument("DeepSeek-V4 native prefill tape requires the original resident local FFN");
+        return;
+    }
     if (hosted && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
         throw std::logic_error("DeepSeek-V4 admitted hosted layer has no original captured ticket boundary");
-    const auto &input = modelForwardInput();
     const auto stageRows = modelExtensionRows(input.seq_len, layer.device);
     const auto *const positions = static_cast<const std::int32_t *>(input.position_ids_device);
     const auto decode = deepseek4::ExactDecodeRow::from(&input, layer.device, stageRows, positions);
     const auto prefill = deepseek4::ExactPrefillIngressRows::from(&input, layer.device, stageRows, positions);
     if (!decode && !prefill)
         throw std::invalid_argument("DeepSeek-V4 hosted post requires the original ordinary decode or counted prefill row owner");
+    std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
+    if (hasTape)
+    {
+        constexpr auto root = BufferId::DSPARK_CONTEXT_CAPTURE;
+        auto *const tensor = dynamic_cast<TensorBase *>(arena_->getTensor(root));
+        if (hosted || !prefill || decode || !tensor)
+            throw std::invalid_argument("DeepSeek-V4 native prefill tape lost the original counted local publication edge");
+        tape.emplace(deepseek4::DSparkPrefillHCTapeBinding{{*tensor, root}, cuda_prefill_tape_->manifest().window(),
+            static_cast<int>(tapeLayers.size()), static_cast<int>(tapeLayer - tapeLayers.begin()), prefill->rows.captureIdentity()});
+    }
     const auto prefix = "layer" + std::to_string(layer.layer) + "_";
     const GraphComposer composer(graph);
     deepseek4::lowerPackedPostAttention(graph, decode ? deepseek4::AttentionIngressRows{*decode}
                                                       : deepseek4::AttentionIngressRows{*prefill},
         {composer.ref(prefix + "wo_a"), composer.ref(prefix + "wo_b"),
             composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal), {}},
-        hosted ? deepseek4::PostAttentionBoundary::ColocatedCPU : deepseek4::PostAttentionBoundary::DeviceOnly);
+        hosted ? deepseek4::PostAttentionBoundary::ColocatedCPU : deepseek4::PostAttentionBoundary::DeviceOnly, std::move(tape));
 #else
     (void)graph;
     (void)layer;

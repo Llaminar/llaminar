@@ -22,6 +22,7 @@
 #include "DeepSeekV4BufferLayout.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "memory/GraphArenaStorageLayout.h"
 
 #include <optional>
 #include <variant>
@@ -57,6 +58,20 @@ public:
      * prefill geometry, and frontier publication. It cannot be applied to a tentative verifier builder.
      */
     void sealCPUPairedPrefill(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
+    /**
+     * @brief Quote and register the same dedicated CUDA target HC root.
+     * @param manifest Original checkpoint capture width and committed window.
+     * @param device Exact CUDA participant owning this graph.
+     * @return Physical arena declaration for the caller's cold plan.
+     */
+    [[nodiscard]] static GraphArenaStorageEntry declareCUDAPrefillHCTape(
+        const deepseek4::DeepSeekV4DSparkManifest &manifest, DeviceId device);
+    /**
+     * @brief Attach the original prepared pair and admitted HC root to counted CUDA prefill only.
+     * @param sidecar Source-authenticated native owner on the original target participant.
+     * @details Must precede forward construction. No allocation, draft KV, or generation authority is installed here.
+     */
+    void sealCUDAPrefillHCTape(std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> sidecar);
     /**
      * @brief Build the requested forward only after validating the exact verifier leaf contract.
      * @param input Original forward scope, including the borrowed committed cache for verification.
@@ -124,6 +139,8 @@ private:
     std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
     friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
     friend class DeviceGraphOrchestrator; ///< Retires all program and workspace borrowers before the arena.
+    /** @brief Authenticate original request, chunk, and cache pointer lineage without reading device counts. */
+    void requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const;
     /** @brief Withdraw the paired definition after all its executable borrowers retire. */
     void retireCPUPairedPrefill() noexcept;
     struct UnpairedDefinitionStarted {}; ///< Cold binding is closed after the original unpaired forward starts.
@@ -131,5 +148,6 @@ private:
     using CaptureManifest = std::shared_ptr<const deepseek4::DeepSeekV4DSparkManifest>;
     std::variant<std::monostate, UnpairedDefinitionStarted, CaptureManifest, CPUPairedDefinitionRetired> cpu_capture_;
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cpu_prefill_sidecar_; ///< Only an admitted ordinary target binds the joined prefill.
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cuda_prefill_tape_; ///< Immutable original pair owns the tape geometry.
 };
 } // namespace llaminar2
