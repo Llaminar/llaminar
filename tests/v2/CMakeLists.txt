@@ -10404,6 +10404,38 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkBlockAttentionReplay)
+
+    set(DSV4_SPEC_BANK_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek4/fixtures/deepseek_v4_speculative_bank_publication.json")
+    set(DSV4_SPEC_BANK_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4SpeculativeBankPublicationReplay.generated.h")
+    add_custom_command(OUTPUT "${DSV4_SPEC_BANK_HEADER}"
+        COMMAND ${CMAKE_COMMAND}
+            -DJINJA_INPUT=${DSV4_SPEC_BANK_TRACE}
+            -DHEADER_OUTPUT=${DSV4_SPEC_BANK_HEADER}
+            -DNAMESPACE=llaminar2::test::dsv4
+            -DSYMBOL=kSpeculativeBankPublicationReplay
+            -DSOURCE_URL=scripts/deepseek4/record_dspark_target_banks.py
+            -DLICENSE=AGPL-3.0
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+        DEPENDS "${DSV4_SPEC_BANK_TRACE}" ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+        VERBATIM)
+    add_executable(v2_test_cuda_deepseek4_verifier_bank_publication
+        integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierBankPublicationReplay.cpp
+        "${DSV4_DSPARK_ATTN_HEADER}" "${DSV4_SPEC_BANK_HEADER}")
+    target_include_directories(v2_test_cuda_deepseek4_verifier_bank_publication PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures" ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+    target_link_libraries(v2_test_cuda_deepseek4_verifier_bank_publication PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4VerifierPackRawReplay
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_verifier_bank_publication>
+            --gtest_filter=CUDADeepSeekV4VerifierPackRawReplay.LiveRowsAndWrappedSerialBytes
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;ByteExact;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4SpeculativeBankPublicationReplay
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_verifier_bank_publication>
+            --gtest_filter=CUDADeepSeekV4SpeculativeBankPublicationReplay.NativeLiveGridAndLiteralAcceptedBytes
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;ByteExact;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierPackRawReplay
+        V2_Integration_CUDA_DeepSeekV4SpeculativeBankPublicationReplay)
 endif()
 
 add_executable(v2_test_deepseek4_dspark_manifest_contract

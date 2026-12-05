@@ -478,6 +478,7 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
         kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
         kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels

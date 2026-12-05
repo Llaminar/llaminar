@@ -55,6 +55,27 @@ struct DeepSeekV4CPUVerifierSparseAttention
 void runCPUDeepSeekV4VerifierPackRaw(DeepSeekV4VerifierFrame frame, PackedKVEntryFormat format,
     std::span<const float> currentKeys, std::span<std::uint8_t> pendingRaw);
 
+#ifdef HAVE_CUDA
+/** @brief Exact tentative CUDA raw storage; no ring or frontier pointer is writable here. */
+struct DeepSeekV4CUDAVerifierPackRaw
+{
+    int rows;                     ///< Exact live target rows of this retained leaf.
+    PackedKVEntryFormat format;    ///< Original target FP8/rotary layout, including metadata bytes.
+    const float *currentKeys;      ///< [rows, headDim] untouched QAT projection results.
+    std::uint8_t *pendingRaw;      ///< [rows, entryBytes] contiguous in verifier-input order.
+};
+
+/**
+ * @brief Pack exact grouped QAT values into disjoint CUDA pending records.
+ * @param args Sealed format, addresses and exact live rows of this retained child.
+ * @param exactStream Owning CUDA stream; no default stream or synchronization.
+ * @details Unlike an ordinary raw ring write, no position-based overwrite or
+ * suffix selection is legal. Even a row outside the final window can be the
+ * earlier state of a later same-transaction query or an accepted short prefix.
+ */
+void runCUDADeepSeekV4VerifierPackRaw(const DeepSeekV4CUDAVerifierPackRaw &args, void *exactStream);
+#endif
+
 /**
  * @brief Compute all live verifier row/head tasks with the ordinary CPU serial arithmetic.
  * @param args Exact native operand views from one target layer's original owners.
