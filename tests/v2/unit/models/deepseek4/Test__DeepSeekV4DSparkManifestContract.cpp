@@ -6,7 +6,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
-#include "models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.h"
 #include "tensors/BlockStructures.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "kernels/deepseek4/DeepSeekV4Math.h"
@@ -129,7 +129,7 @@ public:
             auto main = deepSeekV4MetadataFixture();
             auto draft = draftDirectory(main);
             if (foreign) draft.metadata.at("tokenizer.ggml.tokens").string_array_value[0] = "foreign";
-            write(target(), main, Content::Sparse);
+            write(target(), main, content == Content::DraftBlock ? content : Content::Sparse);
             write(sidecar(), draft, content);
         }
         catch (...) { retire(); throw; }
@@ -206,19 +206,38 @@ private:
                 const bool gain = t.name == "enc.output_norm.weight" || t.name == "blk.0.attn_kv_a_norm.weight" ||
                     (draft && (t.name == "blk.0.attn_norm.weight" || t.name == "blk.0.attn_q_a_norm.weight" ||
                                t.name == "blk.0.hc_attn_scale.weight" || t.name == "blk.0.hc_ffn_scale.weight" ||
-                               t.name == "blk.0.ffn_norm.weight"));
+                               t.name == "blk.0.ffn_norm.weight" || t.name == "output_norm.weight" ||
+                               t.name == "output_hc_scale.weight" || t.name == "token_embd.weight"));
                 const bool projection = t.name == "fc.weight" || t.name == "blk.0.attn_kv.weight" ||
                     (draft && (t.name == "blk.0.hc_attn_fn.weight" || t.name == "blk.0.attn_q_a.weight" ||
                                t.name == "blk.0.attn_q_b.weight" || t.name == "blk.0.attn_output_a.weight" ||
                                t.name == "blk.0.attn_output_b.weight" || t.name == "blk.0.hc_ffn_fn.weight" ||
-                               t.name == "blk.0.ffn_gate_inp.weight" || t.name.ends_with("_shexp.weight")));
+                               t.name == "blk.0.ffn_gate_inp.weight" || t.name.ends_with("_shexp.weight") ||
+                               t.name == "output_hc_fn.weight"));
                 if (draft && t.name == "blk.0.exp_probs_b.bias")
                 {
                     out.seekp(start + relative);
                     for (std::size_t expert = 0; expert < t.dimensions[0]; ++expert)
                         scalar(out, 16.f * static_cast<float>(expert));
                 }
-                else if (draft && t.type == GGUFTensorType::MXFP4)
+                else if (draft && (t.name == "output.weight" || t.name == "markov_w1.weight" ||
+                                   t.name == "markov_w2.weight" || t.name == "conf_proj.weight"))
+                {
+                    out.seekp(start + relative);
+                    const auto rows = t.dimensions[0], cols = t.dimensions[1];
+                    for (std::size_t row = 0; row < rows; ++row)
+                        for (std::size_t col = 0; col < cols; ++col)
+                        {
+                            float value = 0.f;
+                            if (t.name == "output.weight") value = col == 0 ? 0.125f : 0.f;
+                            else if (t.name == "markov_w1.weight") value = col == row % cols ? 1.f : 0.f;
+                            else if (t.name == "markov_w2.weight")
+                                value = row == (col + 1) % cols ? 1.25f : row == (col + 2) % cols ? 1.f : 0.f;
+                            else value = col >= 64 ? 1.f : 0.f;
+                            scalar(out, value);
+                        }
+                }
+                else if (draft && model.architecture == "dflash" && t.type == GGUFTensorType::MXFP4)
                 {
                     // Each expert owns a distinct native microscale code; do not
                     // silently turn the routed test into a zero-weight branch.
@@ -585,35 +604,7 @@ TEST(DeepSeekV4DSparkWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrite
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
 }
 
-namespace
-{
-/** @brief External test ingress already published the exact original block roots. */
-class DraftAttentionIngress final : public IComputeStage
-{
-public:
-    /** @param device Local CPU participant that owns the uploaded operands. */
-    explicit DraftAttentionIngress(DeviceId device) : IComputeStage(device) {}
-    /** @brief Join the fixture's input publication without copying or mutating it. */
-    bool execute(IDeviceContext *ctx) override { return ensureContext(ctx, "draft attention fixture ingress"); }
-    /** @return External block ingress category. */
-    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
-    /** @return Stable fixture graph name. */
-    std::string name() const override { return "draft_attention_fixture_ingress"; }
-    /** @return Original externally published operand dependencies. */
-    StageBufferContract bufferContract() const override
-    {
-        return StageBufferContract::build().addInput(BufferId::DSPARK_TRUNK, "FP32")
-            .addInput(BufferId::DSPARK_POSITIONS, "INT32");
-    }
-    /** @return Only the controlled CPU participant executes this fixture. */
-    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::CPU; }
-protected:
-    /** @return No runtime observations. */
-    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
-};
-}
-
-TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts)
+TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealizedMarkovPredecessor)
 {
     using namespace deepseek4;
     using B = BufferId;
@@ -630,8 +621,11 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
     const auto layout = m.contextLayout();
     const auto attention = makeDSparkCPUDraftAttentionWorkspace(m, device);
     const auto ffn = makeDSparkCPUDraftFFNWorkspace(m, device);
+    const DSparkDraftHeadPolicy sampling{2, 1.f, 1.f};
+    const auto head = makeDSparkCPUProposalWorkspace(m, device, sampling);
     auto inventory = std::vector<GraphArenaStorageEntry>(attention.begin(), attention.end());
     inventory.insert(inventory.end(), ffn.begin(), ffn.end());
+    inventory.insert(inventory.end(), head.begin(), head.end());
     const GraphArenaStorageEntry ringRoot{B::DSPARK_RING,
         {.name = bufferIdName(B::DSPARK_RING), .role = BufferRole::INOUT,
          .shape = {1, layout.ringBytes() / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}};
@@ -641,7 +635,7 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
     constexpr auto primary = PhysicalMemoryOwner::PrimaryModelWeights;
     constexpr auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
     PhysicalMemoryPlanBuilder plan;
-    plan.add(resource, primary, 4096).add(resource, PhysicalMemoryOwner::WeightLoadStaging, 4096)
+    plan.add(resource, primary, 64u << 10).add(resource, PhysicalMemoryOwner::WeightLoadStaging, 64u << 10)
         .add(resource, PhysicalMemoryOwner::ExecutionWorkspace, 8u << 20);
     for (const auto &entry : inventory)
         plan.add(resource, arenaOwner, CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, arenaOwner).physicalBytes());
@@ -654,9 +648,16 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
     ordinary->installPhysicalMemoryAuthority(memory);
     const ModelContextId targetId{356};
     WeightPlan target({.mode = WeightInferenceMode::SingleDevice, .model_id = targetId, .devices = {device}}, primary);
-    target.add(WeightRequirement{.canonical_name = "output_norm.weight", .source_name = "output_norm.weight",
-        .role = WeightRole::DeepSeekV4Operator, .target_device = device, .lookup_device = device,
-        .host_policy = WeightHostPolicy::RequiredForCPUExecution, .expected_prepared_kind = PreparedWeightKind::CPUResidentTensor});
+    using G = DSparkGlobalWeight;
+    for (const auto role : {G::TargetEmbedding, G::TargetOutput})
+    {
+        const auto &name = m.global(role).tensor.name;
+        const bool lookup = role == G::TargetEmbedding;
+        target.add(WeightRequirement{.canonical_name = name, .source_name = name,
+            .role = lookup ? WeightRole::Embedding : WeightRole::LMHead, .target_device = device, .lookup_device = device,
+            .bypass_tensor_parallel = true, .host_policy = WeightHostPolicy::RequiredForCPUExecution,
+            .expected_prepared_kind = lookup ? PreparedWeightKind::CPUResidentTensor : PreparedWeightKind::CpuPackedGemm});
+    }
     ordinary->setPreparedWeightStore(std::make_shared<PreparedWeightStore>(targetId));
     const auto targetWeights = ordinary->materialize(target);
     ASSERT_TRUE(ordinary->prepareWeightsForDevice(targetWeights, device, false));
@@ -677,12 +678,12 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
         arena.markWritten(id, device, nullptr);
     };
     WorkspaceAllocator workspace(memory);
-    ComputeGraph graph;
-    graph.addNode("input", std::make_unique<DraftAttentionIngress>(device), device);
-    EXPECT_THROW((void)DSparkCPUDraftAttentionGraph::append(graph, "input", "draft", sidecar, m.stages(), arena),
+    std::int32_t frontier = 0, anchor = 0;
+    const std::uint64_t seed = 42;
+    EXPECT_THROW((void)DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, nullptr}, sampling, arena),
         std::invalid_argument);
-    graph.setTerminalNode(DSparkCPUDraftFFNGraph::appendBlocks(graph, "input", sidecar, arena));
-    EXPECT_EQ(graph.terminalNode(), "dspark.draft.0.ffn_hc_write");
+    auto graph = DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, &seed}, sampling, arena);
+    EXPECT_EQ(graph.terminalNode(), "dspark.head.row" + std::to_string(m.blockSize() - 1) + ".publish");
     const std::weak_ptr lifetime(sidecar);
     sidecar.reset();
     ASSERT_FALSE(lifetime.expired());
@@ -708,15 +709,21 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
     const std::vector<float> key(format.headDim, 0.125f);
     std::vector<float> decoded(static_cast<std::size_t>(m.window()) * format.headDim);
     std::vector<std::uint8_t> ring(layout.ringBytes());
-    for (const int frontier : {7, 1, 0, 7})
+    // Independent SplitMix64 tape: seed 42, Markov domain, purpose 0;
+    // values are unsigned 24-bit thresholds before scaling to [0,1).
+    constexpr std::array draw7{725457, 12530713, 15967169, 16202737, 12317104};
+    constexpr std::array draw1{4452206, 1883831, 12635645, 2842424, 16490194};
+    ASSERT_EQ(rows, static_cast<int>(draw7.size()));
+    bool sawSecond = false;
+    for (const auto &[position, first] : std::array<std::pair<int, int>, 3>{{{7, 3}, {1, 11}, {7, 3}}})
     {
+        frontier = position;
+        anchor = first;
         SCOPED_TRACE(frontier);
         std::iota(positions.begin(), positions.end(), frontier);
         std::ranges::fill(ring, 0xff);
         for (int slot = 0; slot < std::min(frontier, m.window()); ++slot)
             qat::packKVEntry(format, key.data(), ring.data() + slot * layout.entryBytes());
-        upload(B::DSPARK_TRUNK, std::as_bytes(std::span(trunk)));
-        upload(B::DSPARK_POSITIONS, std::as_bytes(std::span(positions)));
         upload(B::DSPARK_RING, std::as_bytes(std::span(ring)));
         ASSERT_TRUE(executor.execute(graph, context.get()));
         EXPECT_EQ(std::memcmp(tensor(B::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
@@ -742,6 +749,27 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUDraftBlockUsesOriginalRingAndExperts
         EXPECT_GT(routed[0], 0.f);
         EXPECT_GT(shared[0], 0.f);
         for (int i = 0; i < rows * m.hidden(); ++i) EXPECT_EQ(merged[i], routed[i] + shared[i]);
+        const auto readI = [&](B id) { return static_cast<const std::int32_t *>(tensor(id).raw_data()); };
+        const auto *input = readI(B::DSPARK_BLOCK_IDS), *support = readI(B::DSPARK_SUPPORT), *proposal = readI(B::DSPARK_PROPOSALS);
+        const auto *probabilities = readF(B::DSPARK_PROBABILITY), *confidence = readF(B::DSPARK_CONFIDENCE);
+        const double firstMass = 1.0 / (1.0 + std::exp(-0.25));
+        int previous = first;
+        for (int row = 0; row < rows; ++row)
+        {
+            EXPECT_EQ(input[row], row == 0 ? first : m.noiseToken());
+            EXPECT_EQ(readI(B::DSPARK_POSITIONS)[row], positions[row]);
+            const int a = (previous + 1) % m.markovRank(), b = (previous + 2) % m.markovRank();
+            EXPECT_EQ(support[2 * row], a);
+            EXPECT_EQ(support[2 * row + 1], b);
+            EXPECT_NEAR(probabilities[2 * row], firstMass, 2.e-6);
+            EXPECT_NEAR(probabilities[2 * row + 1], 1.0 - firstMass, 2.e-6);
+            EXPECT_EQ(confidence[row], 1.f);
+            const auto draw = (position == 7 ? draw7[row] : draw1[row]) / 16777216.0;
+            previous = draw < firstMass ? a : b;
+            sawSecond |= previous == b;
+            EXPECT_EQ(proposal[row], previous);
+        }
     }
+    EXPECT_TRUE(sawSecond);
 }
 }

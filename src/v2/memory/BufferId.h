@@ -298,6 +298,19 @@ namespace llaminar2
         DSPARK_COMBINED, ///< Sum of both draft FFN producers.
         DSPARK_SHARED_GATE, ///< Draft shared expert gate scratch.
         DSPARK_SHARED_UP, ///< Draft shared expert up scratch.
+        DSPARK_BLOCK_IDS, ///< Original anchor/noise embedding rows.
+        DSPARK_EMBEDDING, ///< Draft block embeddings from the target table.
+        DSPARK_HEAD_RAW, ///< Pre-norm draft head rows consumed by confidence.
+        DSPARK_LOGITS, ///< Target LM and Markov draft logits.
+        DSPARK_MARKOV_W1, ///< Original one-row Markov predecessor lookup.
+        DSPARK_MARKOV_BIAS, ///< One prepared W2 bias row before publication.
+        DSPARK_CONF_INPUT, ///< One ordered native confidence operand.
+        DSPARK_TOPK_VALS, ///< CPU draft partial/support scratch values.
+        DSPARK_TOPK_IDS, ///< CPU draft partial support ordinals.
+        DSPARK_CONFIDENCE, ///< Native raw confidence for the proposed rows.
+        DSPARK_SUPPORT, ///< Exact proposed distribution token support.
+        DSPARK_PROPOSALS, ///< Realized draft tokens in Markov order.
+        DSPARK_PROBABILITY, ///< Actual compact q consumed by the verifier.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -691,6 +704,19 @@ namespace llaminar2
         case BufferId::DSPARK_COMBINED: return "DSPARK_COMBINED";
         case BufferId::DSPARK_SHARED_GATE: return "DSPARK_SHARED_GATE";
         case BufferId::DSPARK_SHARED_UP: return "DSPARK_SHARED_UP";
+        case BufferId::DSPARK_BLOCK_IDS: return "DSPARK_BLOCK_IDS";
+        case BufferId::DSPARK_EMBEDDING: return "DSPARK_EMBEDDING";
+        case BufferId::DSPARK_HEAD_RAW: return "DSPARK_HEAD_RAW";
+        case BufferId::DSPARK_LOGITS: return "DSPARK_LOGITS";
+        case BufferId::DSPARK_MARKOV_W1: return "DSPARK_MARKOV_W1";
+        case BufferId::DSPARK_MARKOV_BIAS: return "DSPARK_MARKOV_BIAS";
+        case BufferId::DSPARK_CONF_INPUT: return "DSPARK_CONF_INPUT";
+        case BufferId::DSPARK_TOPK_VALS: return "DSPARK_TOPK_VALS";
+        case BufferId::DSPARK_TOPK_IDS: return "DSPARK_TOPK_IDS";
+        case BufferId::DSPARK_CONFIDENCE: return "DSPARK_CONFIDENCE";
+        case BufferId::DSPARK_SUPPORT: return "DSPARK_SUPPORT";
+        case BufferId::DSPARK_PROPOSALS: return "DSPARK_PROPOSALS";
+        case BufferId::DSPARK_PROBABILITY: return "DSPARK_PROBABILITY";
         case BufferId::_COUNT:
             return "_COUNT";
         }

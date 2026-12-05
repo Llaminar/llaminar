@@ -51,6 +51,9 @@ public:
         if (!ordinary || ordinary->physicalMemoryAuthority() != memory ||
             !ordinary->lifecycleGates().device_preparation_complete)
             throw std::logic_error("DeepSeek-V4 DSpark setup must follow ordinary weight preparation on the same PMA");
+        auto targetStore = ordinary->preparedWeightStore();
+        if (!targetStore)
+            throw std::logic_error("DeepSeek-V4 DSpark setup requires the original prepared target store");
         auto draft = std::make_unique<WeightManager>(quote.draftLoader());
         draft->setWeightShardingConfig(WeightShardingConfig{});
         draft->installPhysicalMemoryAuthority(memory);
@@ -58,7 +61,8 @@ public:
         auto frozen = draft->materialize(quote.weightPlan());
         if (!draft->prepareWeightsForDevice(frozen, device, /*include_expert_jobs=*/true))
             throw std::runtime_error("DeepSeek-V4 DSpark native paired weight preparation failed");
-        return DeepSeekV4DSparkPreparedSidecar(std::move(target), std::move(draft), std::move(frozen), device);
+        return DeepSeekV4DSparkPreparedSidecar(
+            std::move(target), std::move(targetStore), std::move(draft), std::move(frozen), device);
     }
 
     /**
@@ -107,6 +111,7 @@ private:
     friend class DSparkCPUCommittedContextGraph;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
+    friend class DSparkCPUProposalGraph;
     /** @brief Resolve only this owner's declared source and exact execution device. */
     const WeightBinding &resolve(const DSparkWeightSource &source, int layer) const
     {
@@ -128,11 +133,13 @@ private:
     }
 
     /** @brief Declare lifetime ordering: frozen leases, manager, then original loader retire. */
-    DeepSeekV4DSparkPreparedSidecar(std::shared_ptr<ModelContext> target, std::unique_ptr<WeightManager> manager,
-        FrozenModelWeightSet frozen, DeviceId device)
-        : target_(std::move(target)), manager_(std::move(manager)), frozen_(std::move(frozen)), device_(device) {}
+    DeepSeekV4DSparkPreparedSidecar(std::shared_ptr<ModelContext> target, std::shared_ptr<PreparedWeightStore> targetStore,
+        std::unique_ptr<WeightManager> manager, FrozenModelWeightSet frozen, DeviceId device)
+        : target_(std::move(target)), target_store_(std::move(targetStore)), manager_(std::move(manager)),
+          frozen_(std::move(frozen)), device_(device) {}
 
     std::shared_ptr<const ModelContext> target_;
+    std::shared_ptr<PreparedWeightStore> target_store_; ///< Exact original vocabulary projection store.
     std::unique_ptr<WeightManager> manager_;
     FrozenModelWeightSet frozen_;
     DeviceId device_;
