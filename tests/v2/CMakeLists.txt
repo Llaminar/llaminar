@@ -10334,6 +10334,15 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkSamplerReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkSamplerReplay)
 
+add_executable(v2_test_deepseek4_dspark_manifest_contract
+    unit/models/deepseek4/Test__DeepSeekV4DSparkManifestContract.cpp)
+target_link_libraries(v2_test_deepseek4_dspark_manifest_contract PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4DSparkManifestContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_dspark_manifest_contract>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkManifestContract)
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
