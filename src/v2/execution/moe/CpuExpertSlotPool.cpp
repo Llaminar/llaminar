@@ -8,6 +8,7 @@
 #include "ExpertPreparedMemoryGeometry.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
+#include "memory/CPUStorageRoot.h"
 #include "memory/NUMAAllocator.h"
 #include "tensors/TensorClasses.h"
 #include "utils/PerfStatsCollector.h"
@@ -121,11 +122,28 @@ namespace llaminar2
             return source;
         }
 
+        /**
+         * @brief Materialize one final projection inside the pool's aggregate PMA claim.
+         *
+         * Bound projections must use the shared exact-root fault policy and
+         * certify locality before exporting any pointer to the transfer path.
+         * Unbound projections retain the existing page-aligned heap geometry.
+         */
+        template <typename T>
+        AlignedVector<T> allocateProjectionStorage(
+            std::size_t elements, CpuExpertSlotPool::MemoryPlacement placement)
+        {
+            if (placement.requiresNodeBinding())
+                return CPUStoragePlacement::onNode(placement.node()).allocateUnadmitted<T>(elements);
+            AlignedVector<T> storage;
+            storage.resize_uninitialized_aligned(elements, NUMAAllocator::externalRangeAlignment());
+            return storage;
+        }
+
         /** @brief Canonicalize and allocate one projection's final metadata. */
         CpuPacked makePackedMetadata(
             const CpuExpertSlotPool::ProjectionSpec &spec,
-            std::size_t allocation_alignment,
-            bool requires_dedicated_mapping)
+            CpuExpertSlotPool::MemoryPlacement placement)
         {
             const NativeQuantisedFormatInfo *source =
                 validateProjectionSpec(spec);
@@ -173,35 +191,9 @@ namespace llaminar2
             const auto chunks = static_cast<std::size_t>(packed.N_padded / 64);
             if (row_bytes == 0 || chunks > std::numeric_limits<std::size_t>::max() / row_bytes)
                 throw std::invalid_argument("CPU expert slot projection byte capacity overflows size_t");
-            const auto destination_bytes = packed.preparedBytes();
-            if (requires_dedicated_mapping)
-            {
-                packed.native_interleaved.replace(
-                    AlignedVector<std::uint8_t>::pageMappedUninitialized(
-                        destination_bytes));
-            }
-            else
-            {
-                packed.native_interleaved.resize_uninitialized_aligned(
-                    destination_bytes, allocation_alignment);
-            }
+            packed.native_interleaved.replace(allocateProjectionStorage<std::uint8_t>(
+                packed.preparedBytes(), placement));
             return packed;
-        }
-
-        /** @brief Convert a projection role to a compact diagnostic label. */
-        const char *projectionName(
-            ExpertTierWeightProjection projection) noexcept
-        {
-            switch (projection)
-            {
-            case ExpertTierWeightProjection::Gate:
-                return "gate";
-            case ExpertTierWeightProjection::Up:
-                return "up";
-            case ExpertTierWeightProjection::Down:
-                return "down";
-            }
-            return "unknown";
         }
 
         /** @brief Require exactly one gate, up, and down projection. */
@@ -236,7 +228,7 @@ namespace llaminar2
         /** @brief Allocate one final row-major floating tensor for a slot. */
         FloatingTensorAllocation makeFloatingTensor(
             const CpuExpertSlotPool::ProjectionSpec &spec,
-            bool requires_dedicated_mapping)
+            CpuExpertSlotPool::MemoryPlacement placement)
         {
             const std::vector<std::size_t> shape{
                 static_cast<std::size_t>(spec.N),
@@ -249,23 +241,11 @@ namespace llaminar2
             if (!type)
                 throw std::invalid_argument(
                     "CPU floating expert slot lacks a floating tensor type");
-            const std::size_t allocation_alignment =
-                NUMAAllocator::externalRangeAlignment();
             switch (*type)
             {
             case TensorType::FP16:
             {
-                AlignedVector<std::uint16_t> storage;
-                if (requires_dedicated_mapping)
-                {
-                    storage = AlignedVector<std::uint16_t>::
-                        pageMappedUninitialized(elements);
-                }
-                else
-                {
-                    storage.resize_uninitialized_aligned(
-                        elements, allocation_alignment);
-                }
+                auto storage = allocateProjectionStorage<std::uint16_t>(elements, placement);
                 const std::size_t bytes = storage.allocationBytes();
                 return {
                     .tensor = std::make_shared<FP16Tensor>(
@@ -275,17 +255,7 @@ namespace llaminar2
             }
             case TensorType::BF16:
             {
-                AlignedVector<std::uint16_t> storage;
-                if (requires_dedicated_mapping)
-                {
-                    storage = AlignedVector<std::uint16_t>::
-                        pageMappedUninitialized(elements);
-                }
-                else
-                {
-                    storage.resize_uninitialized_aligned(
-                        elements, allocation_alignment);
-                }
+                auto storage = allocateProjectionStorage<std::uint16_t>(elements, placement);
                 const std::size_t bytes = storage.allocationBytes();
                 return {
                     .tensor = std::make_shared<BF16Tensor>(
@@ -295,17 +265,7 @@ namespace llaminar2
             }
             case TensorType::FP32:
             {
-                AlignedVector<float> storage;
-                if (requires_dedicated_mapping)
-                {
-                    storage = AlignedVector<float>::pageMappedUninitialized(
-                        elements);
-                }
-                else
-                {
-                    storage.resize_uninitialized_aligned(
-                        elements, allocation_alignment);
-                }
+                auto storage = allocateProjectionStorage<float>(elements, placement);
                 const std::size_t bytes = storage.allocationBytes();
                 return {
                     .tensor = std::make_shared<FP32Tensor>(
@@ -407,14 +367,9 @@ namespace llaminar2
             slot.projections.reserve(config.projections.size());
             for (const ProjectionSpec &spec : config.projections)
             {
-                const bool requires_dedicated_mapping =
-                    config.memory_placement.requiresNodeBinding();
-                const std::size_t allocation_alignment =
-                    NUMAAllocator::externalRangeAlignment();
                 if (spec.format.isFloating())
                 {
-                    auto allocation = makeFloatingTensor(
-                        spec, requires_dedicated_mapping);
+                    auto allocation = makeFloatingTensor(spec, config.memory_placement);
                     auto *destination = static_cast<std::uint8_t *>(
                         allocation.tensor->raw_mutable_data());
                     const std::size_t destination_bytes =
@@ -423,20 +378,6 @@ namespace llaminar2
                     {
                         throw std::runtime_error(
                             "CPU floating expert slot did not allocate final row-major storage");
-                    }
-                    if (config.memory_placement.requiresNodeBinding() &&
-                        !NUMAAllocator::instance()
-                             .prepareExternalReceiveRangeOnNode(
-                                 destination,
-                                 destination_bytes,
-                                 config.memory_placement.node()))
-                    {
-                        throw std::runtime_error(
-                            "CPU floating expert slot could not bind " +
-                            std::string(projectionName(spec.projection)) +
-                            " bytes to NUMA node " +
-                            std::to_string(
-                                config.memory_placement.node()));
                     }
                     auto engine = std::make_shared<
                         gemm::FloatingPointGemmKernel>(
@@ -466,26 +407,11 @@ namespace llaminar2
                         "CPU floating expert pool");
                     continue;
                 }
-                CpuPacked packed = makePackedMetadata(
-                    spec,
-                    allocation_alignment,
-                    requires_dedicated_mapping);
+                CpuPacked packed = makePackedMetadata(spec, config.memory_placement);
                 /* Slot bytes are never sealed here: each acquisition opens a
                  * new generation and arrival admits it before publication. */
                 const std::span<std::uint8_t> slot_bytes =
                     packed.native_interleaved.beginRewrite();
-                if (config.memory_placement.requiresNodeBinding() &&
-                    !NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(
-                        slot_bytes.data(),
-                        slot_bytes.size(),
-                        config.memory_placement.node()))
-                {
-                    throw std::runtime_error(
-                        "CPU expert slot pool could not bind " +
-                        std::string(projectionName(spec.projection)) +
-                        " final bytes to NUMA node " +
-                        std::to_string(config.memory_placement.node()));
-                }
 
                 /* Moving the vector into the kernel preserves its stable address. */
                 std::uint8_t *destination = slot_bytes.data();

@@ -34845,6 +34845,14 @@ add_v2_test(V2_Integration_CPUCodedQ5KIQ3STierAdmission
     TIMEOUT 60 NO_MODELS MPI_PROCS 1)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUCodedQ5KIQ3STierAdmission)
 
+# Owning a bound slot requires exact locality before any transfer publication.
+add_v2_test(V2_Integration_CPUExpertBoundProjectionPlacement
+    COMMAND $<TARGET_FILE:v2_test_expert_tier_weight_stream>
+        --gtest_filter=CpuExpertSlotPool.BoundProjectionPlacementReplay
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;NUMA;MoE;Replay;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 60)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUExpertBoundProjectionPlacement)
+
 # Native Q5 CPU-only slots must seal the exact rectangle-installed payload.
 add_v2_test(V2_Unit_CPUExpertNativeQ5SlotPublication
     COMMAND $<TARGET_FILE:v2_test_expert_tier_weight_stream>

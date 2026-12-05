@@ -28,11 +28,13 @@
 #pragma once
 
 #include "planning/PhysicalMemoryAuthority.h"
+#include <cerrno>
 #include <cstdlib> // aligned_alloc, free
 #include <cstdint> // uintptr_t
 #include <cstring> // memcpy
 #include <exception> // terminate; do not rely on a caller's transitive headers
 #include <stdexcept>
+#include <system_error>
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
@@ -88,6 +90,7 @@ namespace llaminar2
         {
             Heap,
             AnonymousPageMapping,
+            ExactNodePageMapping, ///< Guarded anonymous root, with THP disabled before first touch.
         };
 
         // ========== Constructors ==========
@@ -359,15 +362,7 @@ namespace llaminar2
         [[nodiscard]] static AlignedVector pageMappedUninitialized(
             size_t element_count)
         {
-            AlignedVector result;
-            result.storage_kind_ = StorageKind::AnonymousPageMapping;
-            if (element_count != 0)
-            {
-                result.reserve_aligned(
-                    element_count, runtimePageSize());
-                result.size_ = element_count;
-            }
-            return result;
+            return mappedUninitialized(element_count, StorageKind::AnonymousPageMapping);
         }
 
         /// Resize vector (may allocate/deallocate)
@@ -589,6 +584,19 @@ namespace llaminar2
 
     private:
         friend class CPUStoragePlacement;
+
+        /** @brief Reserve a guarded payload with its final mapping policy before any producer writes. */
+        [[nodiscard]] static AlignedVector mappedUninitialized(size_t element_count, StorageKind mapping)
+        {
+            AlignedVector result;
+            result.storage_kind_ = mapping;
+            if (element_count != 0)
+            {
+                result.reserve_aligned(element_count, runtimePageSize());
+                result.size_ = element_count;
+            }
+            return result;
+        }
         /**
          * @brief Bind admission lifetime to this exact immutable allocation.
          * @param lifetime RAII physical-memory claim issued before allocation.
@@ -749,7 +757,7 @@ namespace llaminar2
                 allocation_alignment = std::max(
                     allocation_alignment, page_size);
             }
-            if (storage_kind == StorageKind::AnonymousPageMapping)
+            if (storage_kind != StorageKind::Heap)
             {
                 if (allocation_alignment > page_size)
                 {
@@ -760,7 +768,7 @@ namespace llaminar2
             }
 #else
             (void)logical_bytes; // Non-Linux heap alignment has no NUMA page policy.
-            if (storage_kind == StorageKind::AnonymousPageMapping)
+            if (storage_kind != StorageKind::Heap)
             {
                 throw std::runtime_error(
                     "AlignedVector anonymous page mappings require Linux");
@@ -834,6 +842,19 @@ namespace llaminar2
                     ::munmap(reservation, reserved_bytes);
                     throw std::bad_alloc();
                 }
+                // MPOL_BIND alone does not ensure local THP placement on all
+                // supported kernels under high-order fragmentation. Establish
+                // base pages for this exact-node root before first touch, not
+                // as a retry after any remotely placed bytes. Keep the existing
+                // fault policy and certify every page before publication.
+                if (storage_kind == StorageKind::ExactNodePageMapping &&
+                    ::madvise(ptr, aligned_bytes, MADV_NOHUGEPAGE) != 0)
+                {
+                    const int error = errno;
+                    if (::munmap(reservation, reserved_bytes) != 0)
+                        std::terminate();
+                    throw std::system_error(error, std::generic_category(), "Exact CPU root base-page policy");
+                }
                 // Keep exactly one inaccessible page on either side. Their
                 // extent is derived on release, so moves need no extra owner.
                 const size_t leading = payload - page - base;
@@ -851,9 +872,8 @@ namespace llaminar2
             allocation_bytes = aligned_bytes;
 
 #ifdef __linux__
-            // Request transparent huge pages for large allocations (>2MB).
-            // Reduces TLB pressure for multi-GB weight buffers.
-            if (aligned_bytes >= 2 * 1024 * 1024)
+            // Preserve the TLB benefit for large roots without an exact-node contract.
+            if (storage_kind != StorageKind::ExactNodePageMapping && aligned_bytes >= 2 * 1024 * 1024)
             {
                 madvise(ptr, aligned_bytes, MADV_HUGEPAGE);
             }
