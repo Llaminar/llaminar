@@ -208,7 +208,7 @@ namespace llaminar2
         bool stop_generation = false;
         while (generated_tokens < max_tokens && !stop_generation)
         {
-            runner->setDecodeStepTokenBudget(max_tokens - generated_tokens);
+            runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(max_tokens - generated_tokens));
             GenerationResult result = runner->decodeStep();
             runner->setDecodeStepTokenBudget(0);
 

@@ -53,6 +53,8 @@ namespace llaminar2
         bool supportsDecodeStepBatchForBenchmark(int request_batch) const override;
         void setDecodeSamplingParams(const SamplingParams &params) override;
         void setDecodeStepTokenBudget(int max_tokens) override;
+        /** @brief Carry the benchmark's typed output boundary into the orchestration runner. */
+        void setDecodeStepBudget(DecodeStepBudget budget) override;
         DecodeStepOutput decodeStepForBenchmark() override;
         DecodeBatchStepOutput decodeBatchStepForBenchmark(int request_batch) override;
         bool maybeApplyDecodeBoundaryMaintenance(

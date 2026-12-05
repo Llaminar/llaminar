@@ -4,6 +4,8 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
 namespace llaminar2
 {
@@ -2587,6 +2589,58 @@ namespace llaminar2
                 "use decodeStepBatch()";
             return result;
         }
+        if (const auto &block = plan_.dspark_block)
+        {
+            auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
+            if (!native || !native->hasAdmittedDSparkCPURequest() ||
+                (decode_step_token_budget_ > 0 && !decode_step_boundary_))
+            {
+                result.error = "DeepSeek-V4 DSpark decode requires its original admitted request and an explicit publication boundary";
+                return result;
+            }
+            if (native->get_position() == block->contextLimit())
+            {
+                prefill_logits_ready_ = false;
+                result.is_complete = true;
+                return result;
+            }
+            if (!prefill_logits_ready_)
+            {
+                result.error = "DeepSeek-V4 DSpark cannot resume a terminal request";
+                return result;
+            }
+            try
+            {
+                // No authored cap requests an ordinary intermediate publication.
+                // A positive legacy cap is rejected above rather than guessing
+                // which lifecycle boundary its caller intended.
+                const auto budget = !decode_step_boundary_ ? DecodeStepBudget::window(block->comparisons() + 1)
+                    : (*decode_step_boundary_ == DecodeStepBudgetBoundary::RequestHardLimit
+                        ? DecodeStepBudget::hardLimit(decode_step_token_budget_) : DecodeStepBudget::window(decode_step_token_budget_));
+                const auto window = native->decodeDSparkCPUWindow(budget);
+                result.tokens.assign(window.tokens.begin(), window.tokens.end());
+                // A context boundary must not hide a real last token: public
+                // clients interpret a non-empty completed step as a stop ID.
+                result.is_complete = window.stopped || (window.contextExhausted && window.tokens.empty());
+                prefill_logits_ready_ = window.paused;
+                if (!result.tokens.empty()) last_token_ = result.tokens.back();
+                mtp_stats_.verifier_runs += window.transactions;
+                mtp_stats_.draft_steps += window.attempted;
+                mtp_stats_.accepted_tokens += window.accepted;
+                mtp_stats_.rejected_tokens += window.rejectedTransactions;
+                mtp_stats_.verifier_token_count += window.verifierRows;
+                mtp_stats_.transaction_commits += window.transactions;
+                mtp_stats_.last_transaction_draft_depth = window.lastDepth;
+                mtp_stats_.last_transaction_emitted_token_count = window.lastEmitted;
+                mtp_stats_.current_depth = window.lastDepth;
+            }
+            catch (const std::exception &error)
+            {
+                prefill_logits_ready_ = false;
+                last_error_ = result.error = error.what();
+            }
+            return result;
+        }
         const bool mpi_coordinated_world =
             mpi_coordinated_mode_ && mpi_ctx_ && mpi_ctx_->world_size() > 1;
         const bool mpi_root_command =
@@ -3398,6 +3452,36 @@ namespace llaminar2
                 "forceDecodeToken() cannot consume request-batched prefill state";
             return result;
         }
+        if (plan_.dspark_block)
+        {
+            auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
+            if (!native || !prefill_logits_ready_ || !native->hasAdmittedDSparkCPURequest())
+            {
+                result.error = "DeepSeek-V4 DSpark forced token requires an active prefill or resumable window";
+                return result;
+            }
+            try
+            {
+                const auto publication = native->forceDSparkCPUWindowToken(token);
+                if (publication == deepseek4::DSparkCPUForcedOutput::Rejected)
+                {
+                    result.error = "DeepSeek-V4 DSpark rejected the authored token before advancing the request";
+                    return result;
+                }
+                result.tokens.push_back(token);
+                result.is_complete = publication == deepseek4::DSparkCPUForcedOutput::Stopped;
+                result.returned_token_commit = result.is_complete ? ReturnedTokenCommitState::NoModelRow
+                    : ReturnedTokenCommitState::Pending;
+                prefill_logits_ready_ = !result.is_complete;
+                last_token_ = token;
+            }
+            catch (const std::exception &error)
+            {
+                prefill_logits_ready_ = false;
+                last_error_ = result.error = error.what();
+            }
+            return result;
+        }
         const int rank = mpi_ctx_ ? mpi_ctx_->rank() : 0;
         const bool coordinated_force_command =
             mpi_coordinated_mode_ && mpi_ctx_ && mpi_ctx_->world_size() > 1;
@@ -4112,7 +4196,14 @@ namespace llaminar2
 
     void OrchestrationRunner::setDecodeStepTokenBudget(int max_tokens)
     {
+        decode_step_boundary_.reset();
         decode_step_token_budget_ = std::max(0, max_tokens);
+    }
+
+    void OrchestrationRunner::setDecodeStepBudget(DecodeStepBudget budget)
+    {
+        decode_step_token_budget_ = budget.tokens();
+        decode_step_boundary_ = budget.boundary();
     }
 
     GenerationResult OrchestrationRunner::generate(
@@ -4133,8 +4224,16 @@ namespace llaminar2
          * so GPU request-input or prefix-restore publication can initialize the
          * graph-stable penalty policy on its exact reset-ordered stream.
          */
-        active_sampling_params_ = sampling;
-        sampler_ = Sampler(sampling.seed);
+        if (plan_.dspark_block)
+        {
+            try { setSamplingParams(sampling); }
+            catch (const std::exception &error) { result.error = error.what(); return result; }
+        }
+        else
+        {
+            active_sampling_params_ = sampling;
+            sampler_ = Sampler(sampling.seed);
+        }
 
         // Prefill
         // After prefill, the first decodeStep() samples from the prefill logits
@@ -4163,9 +4262,9 @@ namespace llaminar2
         while (static_cast<int>(result.tokens.size()) < max_new_tokens)
         {
             // Use decodeStep() which uses last_token_ internally
-            decode_step_token_budget_ = max_new_tokens - static_cast<int>(result.tokens.size());
+            setDecodeStepBudget(DecodeStepBudget::hardLimit(max_new_tokens - static_cast<int>(result.tokens.size())));
             GenerationResult step = decodeStep();
-            decode_step_token_budget_ = 0;
+            setDecodeStepTokenBudget(0);
 
             if (!step.error.empty())
             {

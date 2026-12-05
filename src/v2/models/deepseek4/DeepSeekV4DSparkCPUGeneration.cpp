@@ -169,8 +169,12 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
     auto *c = view_.response.control;
     const int initialFrontier = frontier, first = c[kDeviceGenerationControlResponseTokenCount];
     require(initialFrontier > 0 && initialFrontier < contextLimit_ && first >= 0 &&
-        first <= view_.response.responseCapacity && budget.tokens() <= view_.response.responseCapacity - first,
-        "step exceeds original prefill frontier or response capacity");
+        first < view_.response.responseCapacity, "step exceeds original prefill frontier or response capacity");
+    // A public caller may request more output than can fit in the admitted
+    // response root. Its end is terminal even for a publication window. The
+    // verifier separately limits live work by the original context frontier.
+    const int responseRoom = view_.response.responseCapacity - first;
+    if (budget.tokens() >= responseRoom) budget = DecodeStepBudget::hardLimit(responseRoom);
     const auto &request = *active_;
     if (fresh())
     {
@@ -183,7 +187,8 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
     else require(resumeDSparkPublicationWindow(view_.response, budget.tokens(), origin), "step cannot follow a terminal or unretired publication");
     const auto snapshot = [&] {
         return std::array{c[kDeviceGenerationControlTransactionCount], c[kDeviceGenerationControlAttemptedDraftTokenCount],
-            c[kDeviceGenerationControlAcceptedSpeculativeTokenCount], c[kDeviceGenerationControlVerifierTokenCount]};
+            c[kDeviceGenerationControlAcceptedSpeculativeTokenCount], c[kDeviceGenerationControlRejectedTransactionCount],
+            c[kDeviceGenerationControlVerifierTokenCount]};
     };
     const auto originalWork = snapshot();
     while (c[kDeviceGenerationControlOk] == 1 && c[kDeviceGenerationControlRequestComplete] == 0)
@@ -222,7 +227,8 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         throw std::runtime_error("DeepSeek-V4 DSpark CPU did not retire an authenticated window");
     const auto work = snapshot();
     return {{view_.response.response + first, static_cast<std::size_t>(last - first)}, frontier - initialFrontier,
-        work[0] - originalWork[0], work[1] - originalWork[1], work[2] - originalWork[2], work[3] - originalWork[3],
+        work[0] - originalWork[0], work[1] - originalWork[1], work[2] - originalWork[2],
+        work[3] - originalWork[3], work[4] - originalWork[4],
         c[kDeviceGenerationControlLastTransactionDraftDepth], c[kDeviceGenerationControlLastTransactionEmittedTokenCount],
         dsparkPublicationWindowCanContinue(view_.response, origin), c[kDeviceGenerationControlModelStopped] != 0, frontier == contextLimit_};
 }

@@ -138,7 +138,7 @@ namespace llaminar2
                               json::error_handler_t::replace);
         }
 
-        GenerationResult decodeStepWithBudget(IOrchestrationRunner &runner, int max_tokens)
+        GenerationResult decodeStepWithBudget(IOrchestrationRunner &runner, DecodeStepBudget budget)
         {
             struct BudgetGuard
             {
@@ -146,7 +146,7 @@ namespace llaminar2
                 ~BudgetGuard() { runner.setDecodeStepTokenBudget(0); }
             };
 
-            runner.setDecodeStepTokenBudget(max_tokens);
+            runner.setDecodeStepBudget(budget);
             BudgetGuard guard{runner};
             return runner.decodeStep();
         }
@@ -1670,7 +1670,7 @@ namespace llaminar2
                 const int remaining = effective_max_tokens - completion_tokens;
                 const int step_budget = thinking_budget_active ? 1 : remaining;
                 const auto decode_start = SteadyClock::now();
-                GenerationResult result = decodeStepWithBudget(runner_, step_budget);
+                GenerationResult result = decodeStepWithBudget(runner_, DecodeStepBudget::capped(remaining, step_budget));
                 if (traceGeneratedTokensEnabled())
                 {
                     LOG_INFO("[ChatCompletion/trace] decodeStep budget="
@@ -2176,7 +2176,7 @@ namespace llaminar2
                           ChatCompletionHandler::
                               kStreamingPublicationWindowTokens);
                 const auto decode_start = SteadyClock::now();
-                GenerationResult result = decodeStepWithBudget(runner_, step_budget);
+                GenerationResult result = decodeStepWithBudget(runner_, DecodeStepBudget::capped(remaining, step_budget));
                 if (traceGeneratedTokensEnabled())
                 {
                     LOG_INFO("[ChatCompletion/trace] stream decodeStep budget="

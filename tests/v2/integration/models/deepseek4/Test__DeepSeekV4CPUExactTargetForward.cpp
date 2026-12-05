@@ -637,6 +637,111 @@ void checkPairedFactory(const std::filesystem::path &path)
     EXPECT_EQ(pma->claimedBytes(device, draftOwner, fresh), 0u);
     EXPECT_EQ(pma->claimedBytes(device, workspaceOwner, fresh), 0u);
 }
+/** @brief Drive the actual public fixed CPU pair through request boundaries on recorded original weights. */
+void checkPublicCPUGeneration(const std::filesystem::path &path)
+{
+    ASSERT_NO_FATAL_FAILURE(authenticateFixture(path));
+    initCPUBackend(-1);
+    std::ifstream file(path / "context.json");
+    const auto prompt = nlohmann::json::parse(file).at("prompt").get<std::vector<std::int32_t>>();
+    const auto request = [&](bool active) {
+        std::vector<std::string> arguments{"dspark-cpu-public", "-m", (path / "target.gguf").string(),
+            "--mtp-model", (path / "draft.gguf").string(), "--mpi-procs", "1", "--context-length", "256",
+            "--device", "cpu:0", "--no-prefix-cache", "--moe-residency-maintenance", "off", "--top-k", "4",
+            active ? "--mtp" : "--no-mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"};
+        std::vector<char *> argv;
+        for (auto &arg : arguments) argv.push_back(arg.data());
+        auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        publishOrchestrationStartupPolicy(config);
+        return config;
+    };
+    constexpr int outputs = 6;
+    const SamplingParams greedy{.temperature = 0.f, .seed = 42};
+    std::vector<std::int32_t> expected;
+    {
+        OrchestrationRunner ordinary(request(false), createExecutionPlanBuilder());
+        ASSERT_TRUE(ordinary.initialize()) << ordinary.lastError();
+        ordinary.setStopTokens({});
+        const auto result = ordinary.generate(prompt, outputs, greedy);
+        ASSERT_TRUE(result.success()) << result.error;
+        ASSERT_EQ(result.tokens.size(), outputs);
+        expected = result.tokens;
+        ordinary.shutdown();
+    }
+
+    OrchestrationRunner paired(request(true), createExecutionPlanBuilder());
+    ASSERT_TRUE(paired.initialize()) << paired.lastError();
+    const auto pma = paired.physicalMemoryAuthority();
+    ASSERT_TRUE(pma && pma->admission());
+    constexpr auto fresh = PhysicalMemoryMaterializationKind::NewAllocation;
+    const auto device = paired.primaryDeviceId();
+    const auto draftBytes = pma->claimedBytes(device, PhysicalMemoryOwner::AdditionalModelWeights, fresh);
+    const auto workspaceBytes = pma->claimedBytes(device, PhysicalMemoryOwner::ExecutionWorkspace, fresh);
+    ASSERT_GT(draftBytes, 0u);
+    ASSERT_GT(workspaceBytes, 0u);
+    paired.setStopTokens({});
+    const auto hard = paired.generate(prompt, outputs, greedy);
+    ASSERT_TRUE(hard.success()) << hard.error;
+    EXPECT_EQ(hard.tokens, expected);
+    const auto hardStats = paired.requestRuntimeSummary().mtp_request;
+    EXPECT_TRUE(hardStats.enabled);
+    EXPECT_GT(hardStats.draft_steps, 0);
+    EXPECT_GT(paired.prefixStateProbe().mtp_transaction_commits, 0);
+    EXPECT_FALSE(paired.decodeStep().success()) << "A terminal cap must not be resumed";
+    paired.clearCache();
+    EXPECT_EQ(paired.currentPosition(), 0);
+    paired.setSamplingParams(greedy);
+    ASSERT_TRUE(paired.prefill(prompt)) << paired.lastError();
+    EXPECT_FALSE(paired.prefill(prompt)) << "A new prefill must not overwrite live paired state";
+    EXPECT_THROW(paired.setStopTokens({expected.front()}), std::invalid_argument);
+    EXPECT_THROW(paired.setSamplingParams(greedy), std::invalid_argument);
+    paired.setDecodeStepBudget(DecodeStepBudget::window(1));
+    const auto first = paired.decodeStep();
+    ASSERT_TRUE(first.success()) << first.error;
+    ASSERT_EQ(first.tokens, (std::vector<std::int32_t>{expected.front()}));
+    EXPECT_FALSE(first.is_complete);
+    paired.setDecodeStepBudget(DecodeStepBudget::hardLimit(outputs - 1));
+    const auto rest = paired.decodeStep();
+    ASSERT_TRUE(rest.success()) << rest.error;
+    EXPECT_TRUE(std::ranges::equal(rest.tokens, std::span(expected).subspan(1)));
+
+    const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
+    std::vector<std::int32_t> compactTokens;
+    for (int pass : {0, 1})
+    {
+        paired.clearCache();
+        paired.setStopTokens({});
+        const auto result = paired.generate(prompt, outputs, compact);
+        ASSERT_TRUE(result.success()) << result.error;
+        EXPECT_EQ(result.tokens.size(), outputs);
+        EXPECT_TRUE(paired.requestRuntimeSummary().mtp_request.stochastic_verify);
+        if (pass == 0) compactTokens = result.tokens;
+        else EXPECT_EQ(result.tokens, compactTokens);
+    }
+    paired.clearCache();
+    const auto eos = (expected.front() + 1) % paired.vocabSize();
+    paired.setStopTokens({eos});
+    paired.setSamplingParams(greedy);
+    ASSERT_TRUE(paired.prefill(prompt)) << paired.lastError();
+    const auto initial = paired.currentPosition();
+    const auto forced = paired.forceDecodeToken(expected.front());
+    ASSERT_TRUE(forced.success()) << forced.error;
+    EXPECT_FALSE(forced.is_complete);
+    EXPECT_EQ(forced.returned_token_commit, ReturnedTokenCommitState::Pending);
+    EXPECT_EQ(paired.currentPosition(), initial);
+    const auto stop = paired.forceDecodeToken(eos);
+    ASSERT_TRUE(stop.success()) << stop.error;
+    EXPECT_TRUE(stop.is_complete);
+    EXPECT_EQ(stop.returned_token_commit, ReturnedTokenCommitState::NoModelRow);
+    EXPECT_EQ(stop.tokens, (std::vector<std::int32_t>{eos}));
+    EXPECT_EQ(paired.currentPosition(), initial + 1);
+    EXPECT_EQ(paired.requestRuntimeSummary().mtp_request.draft_steps, 0);
+    EXPECT_EQ(pma->claimedBytes(device, PhysicalMemoryOwner::AdditionalModelWeights, fresh), draftBytes);
+    EXPECT_EQ(pma->claimedBytes(device, PhysicalMemoryOwner::ExecutionWorkspace, fresh), workspaceBytes);
+    paired.shutdown();
+    EXPECT_EQ(pma->claimedBytes(device, PhysicalMemoryOwner::AdditionalModelWeights, fresh), 0u);
+}
+
 /** @brief Exercise public apply parsing, distributed metadata, and the original rank admission before graph allocation. */
 void checkPublicColdAdmission(const std::filesystem::path &path)
 {
@@ -691,6 +796,13 @@ TEST(DeepSeekV4CPUPairedRankAdmission, PublicApplySealsOriginalPairOnlyWhenActiv
     const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(path && *path) << "This paired rank admission requires its authenticated fixture directory";
     checkPublicColdAdmission(path);
+}
+
+TEST(DeepSeekV4CPUPublicGeneration, OriginalPairPublishesAndRetiresPublicRequests)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
+    ASSERT_TRUE(path && *path) << "Public paired generation requires its authenticated fixture directory";
+    checkPublicCPUGeneration(path);
 }
 
 TEST(DeepSeekV4CPUPairedFactoryLifecycle, OriginalRunnerSealsAndRetiresPairedProgram)

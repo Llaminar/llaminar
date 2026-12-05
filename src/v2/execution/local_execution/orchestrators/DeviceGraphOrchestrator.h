@@ -109,7 +109,14 @@
 
 namespace llaminar2
 {
-    namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DSparkCPUGeneration; }
+    class DecodeStepBudget;
+    namespace deepseek4 {
+        class DSparkCPUColdExecutionRequirements;
+        class DSparkCPUGeneration;
+        struct DSparkCPUGenerationRequest;
+        struct DSparkCPUWindowResult;
+        enum class DSparkCPUForcedOutput;
+    }
     class PipelineForwardGraphEdges;
     class PipelineMaintenanceAdmission;
     struct PipelinePublicationTransport;
@@ -1348,6 +1355,14 @@ namespace llaminar2
         void prepareDSparkCPUProgram();
         /** @return Whether the entire paired program and its original shared workspace are ready. */
         [[nodiscard]] bool hasPreparedDSparkCPUProgram() const noexcept;
+        /** @return Whether the program borrows the current request's immutable stop and sample policy. */
+        [[nodiscard]] bool hasAdmittedDSparkCPURequest() const noexcept;
+        /** @brief Bind the current request after its original prefill has retired. */
+        void admitDSparkCPURequest(deepseek4::DSparkCPUGenerationRequest request);
+        /** @brief Retire a bounded window on the original CPU executor and canonical host frontier. */
+        [[nodiscard]] deepseek4::DSparkCPUWindowResult decodeDSparkCPUWindow(DecodeStepBudget budget);
+        /** @brief Publish an authored token through the paired CPU program, not the ordinary sampler. */
+        [[nodiscard]] deepseek4::DSparkCPUForcedOutput forceDSparkCPUWindowToken(int token);
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -9649,6 +9664,8 @@ namespace llaminar2
         void resetDSparkCPURequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
         void retireDSparkCPUProgram() noexcept;
+        /** @return The sealed continuation with one live CPU request position and stable workspace. */
+        deepseek4::DSparkCPUGeneration &requireDSparkCPUContinuation() const;
 
         /**
          * @brief Typed boundary between production admission and unit fixtures.

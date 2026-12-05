@@ -1679,7 +1679,7 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             {
                 const auto step_start = std::chrono::high_resolution_clock::now();
                 const int remaining = n_tokens - tokens_generated;
-                runner_->setDecodeStepTokenBudget(remaining);
+                runner_->setDecodeStepBudget(DecodeStepBudget::hardLimit(remaining));
                 const auto decode_step_start =
                     profile_sampler ? std::chrono::high_resolution_clock::now()
                                     : std::chrono::high_resolution_clock::time_point{};

@@ -329,6 +329,8 @@ namespace llaminar2
             int max_new_tokens,
             const SamplingParams &sampling) override;
         void setDecodeStepTokenBudget(int max_tokens) override;
+        /** @brief Bind an explicit intermediate-vs-terminal public output window. */
+        void setDecodeStepBudget(DecodeStepBudget budget) override;
         bool maybeApplyMoERebalance(uint64_t committed_tokens) override;
         uint64_t moeRuntimeMovementEpoch() const override;
 
@@ -2277,7 +2279,12 @@ namespace llaminar2
         };
         std::vector<BatchedDecodeRequestState> batched_request_states_;
         bool batched_decode_active_{false};
-        int decode_step_token_budget_{0};                               // Optional per-step cap used by generate(); 0 means unlimited
+        int decode_step_token_budget_{0};                               // Optional per-step cap; 0 means no authored count.
+        std::optional<DecodeStepBudgetBoundary> decode_step_boundary_; ///< Required by the paired block controller.
+        /** @brief Check the compact target policy before any paired request state is mutated. */
+        void requireDSparkRequestSampling(const SamplingParams &sampling) const;
+        /** @return Whether the admitted paired program still borrows this request's policy. */
+        bool hasAdmittedDSparkCPURequest() const noexcept;
         bool mpi_coordinated_mode_{false};
         /**
          * @brief Sole authority for the coordinated command protocol.

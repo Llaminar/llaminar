@@ -3745,8 +3745,8 @@ namespace llaminar2
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
-        if (plan_.dspark_block)
-            return setError("DeepSeek-V4 DSpark CPU cold admission is complete; public request dispatch is not installed");
+        if (plan_.dspark_block && !dspark_cpu_requirements_)
+            return setError("DeepSeek-V4 DSpark CPU requires its original admitted cold pair");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();
         std::string device_source = "default (CPU)";
@@ -3804,6 +3804,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
+        runner_config.dspark_cpu = dspark_cpu_requirements_;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

@@ -180,7 +180,8 @@ namespace llaminar2
 
             const int remaining_budget =
                 (max_tokens == INT_MAX) ? 0 : (max_tokens - generated_tokens);
-            runner->setDecodeStepTokenBudget(remaining_budget);
+            if (remaining_budget > 0) runner->setDecodeStepBudget(DecodeStepBudget::hardLimit(remaining_budget));
+            else runner->setDecodeStepTokenBudget(0);
             GenerationResult result = runner->decodeStep();
             runner->setDecodeStepTokenBudget(0);
 

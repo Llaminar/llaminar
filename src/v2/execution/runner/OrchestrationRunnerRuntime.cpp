@@ -4,6 +4,8 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 
 namespace llaminar2
 {
@@ -314,6 +316,7 @@ namespace llaminar2
         retireMTPRequestContinuationState();
         device_generation_admission_.reset();
         generation_request_seeds_.reset();
+        setDecodeStepTokenBudget(0);
         device_generation_terminal_ledger_authoritative_ = false;
         device_generation_embedded_moe_maintenance_pending_ack_ = false;
         hosted_device_generation_decode_progress_retired_.store(
@@ -400,6 +403,17 @@ namespace llaminar2
             mtp.depth_policy.mode != MTPDepthPolicyMode::Fixed;
         summary.mtp_request.depth_policy_mode =
             mtpDepthPolicyModeToString(mtp.depth_policy.mode);
+        if (const auto &block = plan_.dspark_block)
+        {
+            summary.mtp_request.enabled = true;
+            summary.mtp_request.min_depth = summary.mtp_request.max_depth = block->comparisons();
+            summary.mtp_request.current_depth = mtp_stats_.current_depth;
+            summary.mtp_request.stochastic_verify = !active_sampling_params_.is_greedy();
+            summary.mtp_request.verify_mode = mtpVerifyModeToString(summary.mtp_request.stochastic_verify
+                ? MTPVerifyMode::SpeculativeSampling : MTPVerifyMode::Greedy);
+            summary.mtp_request.adaptive_depth_enabled = false;
+            summary.mtp_request.depth_policy_mode = mtpDepthPolicyModeToString(MTPDepthPolicyMode::Fixed);
+        }
         summary.mtp_request.depth_policy_updates = mtp_stats_.depth_policy_updates;
         if (device_generation_terminal_ledger_authoritative_)
         {
@@ -483,7 +497,7 @@ namespace llaminar2
          * host state over the device owner.
          */
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();
-        snapshot.mtp_config_enabled = mtp.enabled;
+        snapshot.mtp_config_enabled = mtp.enabled || static_cast<bool>(plan_.dspark_block);
         snapshot.mtp_bypassed = mtp_bypassed_;
         snapshot.mtp_bypass_reason = mtp_bypass_reason_;
         snapshot.mtp_draft_steps = mtp_stats_.draft_steps;
@@ -575,6 +589,12 @@ namespace llaminar2
 
     void OrchestrationRunner::setStopTokens(const std::vector<int32_t> &stop_tokens)
     {
+        if (hasAdmittedDSparkCPURequest())
+        {
+            if (stop_tokens != stop_tokens_)
+                throw std::invalid_argument("DeepSeek-V4 DSpark cannot change the active request's admitted stop policy");
+            return;
+        }
         if (stop_tokens.size() >
             static_cast<size_t>(std::numeric_limits<int32_t>::max()))
         {
@@ -1501,8 +1521,32 @@ namespace llaminar2
         MoEExpertOverlayProfiler::flush();
     }
 
+    bool OrchestrationRunner::hasAdmittedDSparkCPURequest() const noexcept
+    {
+        if (!plan_.dspark_block) return false;
+        const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
+        return native && native->hasAdmittedDSparkCPURequest();
+    }
+
+    void OrchestrationRunner::requireDSparkRequestSampling(const SamplingParams &sampling) const
+    {
+        if (!plan_.dspark_block || !dspark_cpu_requirements_)
+            throw std::logic_error("DeepSeek-V4 DSpark sampling requires the original admitted pair");
+        if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f ||
+            !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.has_penalties() || sampling.top_k < 0 ||
+            (!sampling.is_greedy() && (plan_.dspark_block->verification() != MTPVerifyMode::SpeculativeSampling ||
+                sampling.top_k == 0 || sampling.top_k > dspark_cpu_requirements_->arena().targetSupport())))
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires greedy or admitted compact top-k/top-p sampling without penalties");
+    }
+
     void OrchestrationRunner::setSamplingParams(const SamplingParams &params)
     {
+        if (plan_.dspark_block)
+        {
+            if (hasAdmittedDSparkCPURequest())
+                throw std::invalid_argument("DeepSeek-V4 DSpark sampling policy can change only after request retirement");
+            requireDSparkRequestSampling(params);
+        }
         if (!std::isfinite(params.repetition_penalty) || params.repetition_penalty <= 0.0f)
             throw std::invalid_argument("repetition_penalty must be positive and finite");
         // Reject unsupported laws before an MPI command or any retained request

@@ -12,6 +12,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "utils/PerfStatsCollector.h"
 
 namespace llaminar2
 {
@@ -50,6 +51,52 @@ void DeviceGraphOrchestrator::prepareDSparkCPUProgram()
 bool DeviceGraphOrchestrator::hasPreparedDSparkCPUProgram() const noexcept
 {
     return dspark_cpu_program_ && forward_workspace_family_materialized_;
+}
+
+bool DeviceGraphOrchestrator::hasAdmittedDSparkCPURequest() const noexcept
+{
+    return dspark_cpu_program_ && dspark_cpu_program_->hasAdmittedRequest();
+}
+
+deepseek4::DSparkCPUGeneration &DeviceGraphOrchestrator::requireDSparkCPUContinuation() const
+{
+    if (!hasPreparedDSparkCPUProgram() || !workspace_allocator_ || state_.positions.size() != 1 ||
+        state_.sequence_lengths.size() != 1 || state_.positions.front() <= 0)
+        throw std::logic_error("DeepSeek-V4 DSpark CPU requires its original completed prefill and sealed workspace");
+    return *dspark_cpu_program_;
+}
+
+void DeviceGraphOrchestrator::admitDSparkCPURequest(deepseek4::DSparkCPUGenerationRequest request)
+{
+    requireDSparkCPUContinuation().admit(std::move(request));
+}
+
+deepseek4::DSparkCPUWindowResult DeviceGraphOrchestrator::decodeDSparkCPUWindow(DecodeStepBudget budget)
+{
+    auto &program = requireDSparkCPUContinuation();
+    auto *context = getDeviceContext(state_.device_id);
+    if (!context) throw std::logic_error("DeepSeek-V4 DSpark CPU decode lost the original execution context");
+    const auto result = program.decode(executor_, *context, state_.positions.front(), budget);
+    state_.sequence_lengths.front() = state_.positions.front();
+    PerfStatsCollector::addCounter("dspark", "native_cpu_publication_windows", 1.0, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_published_state_rows", result.committed, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_response_tokens", static_cast<double>(result.tokens.size()), "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_transactions", result.transactions, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_draft_attempts", result.attempted, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_accepted_proposals", result.accepted, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_rejected_transactions", result.rejectedTransactions, "decode");
+    PerfStatsCollector::addCounter("dspark", "native_cpu_verifier_rows", result.verifierRows, "decode");
+    return result;
+}
+
+deepseek4::DSparkCPUForcedOutput DeviceGraphOrchestrator::forceDSparkCPUWindowToken(int token)
+{
+    auto &program = requireDSparkCPUContinuation();
+    auto *context = getDeviceContext(state_.device_id);
+    if (!context) throw std::logic_error("DeepSeek-V4 DSpark CPU force lost the original execution context");
+    const auto result = program.force(executor_, *context, state_.positions.front(), token);
+    state_.sequence_lengths.front() = state_.positions.front();
+    return result;
 }
 
 void DeviceGraphOrchestrator::resetDSparkCPURequest() noexcept

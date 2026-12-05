@@ -4,6 +4,8 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 
 namespace llaminar2
 {
@@ -447,6 +449,17 @@ namespace llaminar2
             setError("Empty prompt tokens");
             return false;
         }
+        if (plan_.dspark_block)
+        {
+            const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
+            if (!native || !native->hasPreparedDSparkCPUProgram() || native->hasAdmittedDSparkCPURequest())
+                return setError("DeepSeek-V4 DSpark prefill requires a fresh original paired request");
+            try { requireDSparkRequestSampling(active_sampling_params_); }
+            catch (const std::exception &error) { return setError(error.what()); }
+            const int vocab = vocabSize();
+            if (std::ranges::any_of(stop_tokens_, [vocab](int token) { return token < 0 || token >= vocab; }))
+                return setError("DeepSeek-V4 DSpark request stop is outside its original shared vocabulary");
+        }
 
         if (debugEnv().runtime_debug.mtp_depth_transaction_trace &&
             (!validMTPDepthTransactionTracePolicy(activeMTPRequestConfig()) ||
@@ -650,6 +663,26 @@ namespace llaminar2
 
         const auto complete_distributed_prefill = [&]() -> bool
         {
+            if (const auto &block = plan_.dspark_block)
+            {
+                try
+                {
+                    auto &native = dynamic_cast<DeviceGraphOrchestrator &>(*runner_);
+                    const auto &sampling = active_sampling_params_;
+                    deepseek4::DSparkCPUGenerationRequest request{.sampling = deepseek4::DSparkCPUGreedyRequest{},
+                        .comparisons = block->comparisons(),
+                        .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
+                        .stops = stop_tokens_};
+                    if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCPUCompactRequest{
+                        sampling.top_k, sampling.top_p, sampling.temperature};
+                    native.admitDSparkCPURequest(request);
+                }
+                catch (const std::exception &error)
+                {
+                    prefill_logits_ready_ = false;
+                    return setError(error.what());
+                }
+            }
             if (active_sampling_params_.repetition_penalty != 1.0f &&
                 !moe_overlay_inference_transaction_follower_)
             {
@@ -1366,7 +1399,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::supportsPrefillBatch(int request_batch) const
     {
-        if (!initialization_lifecycle_.readyForInference() || !runner_ || request_batch <= 1)
+        if (!initialization_lifecycle_.readyForInference() || !runner_ || request_batch <= 1 || plan_.dspark_block)
             return false;
 
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();

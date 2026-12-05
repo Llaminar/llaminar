@@ -35,7 +35,7 @@ struct DSparkCPUWindowResult
 {
     std::span<const std::int32_t> tokens; ///< New response bytes only; valid until the next publication/reset.
     int committed; ///< Newly visible target and draft input rows, which need not equal outputs.
-    int transactions, attempted, accepted, verifierRows;
+    int transactions, attempted, accepted, rejectedTransactions, verifierRows;
     int lastDepth, lastEmitted;
     bool paused, stopped, contextExhausted;
 };
@@ -67,6 +67,8 @@ public:
     void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
     /** @brief Admit one explicit native request law after retirement and before starting its output. */
     void admit(DSparkCPUGenerationRequest request);
+    /** @return Whether this program still owns the admitted request law and stop view. */
+    [[nodiscard]] bool hasAdmittedRequest() const noexcept { return active_.has_value(); }
     /** @brief Retire only the controller data; every admitted graph and physical root remains stable. */
     void reset() noexcept;
 

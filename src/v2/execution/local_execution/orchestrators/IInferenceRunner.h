@@ -28,6 +28,7 @@
 #include "../../../backends/DeviceId.h"
 #include "../../../snapshots/SnapshotPublication.h"
 #include "../../../snapshots/SnapshotRowPartition.h"
+#include "../../config/DecodeStepBudget.h"
 #include "../../InferenceReadiness.h"
 #include "../../mtp/DeviceGenerationContract.h"
 #include "../../mtp/DeviceGenerationExecutionPolicy.h"
@@ -3532,6 +3533,8 @@ namespace llaminar2
          * @brief Limit how many tokens the next decode step may accept.
          */
         virtual void setDecodeStepTokenBudget(int /*max_tokens*/) {}
+        /** @brief Bind a typed single-request benchmark response boundary. */
+        virtual void setDecodeStepBudget(DecodeStepBudget budget) { setDecodeStepTokenBudget(budget.tokens()); }
 
         /**
          * @brief Execute one high-level decode step.

@@ -26,6 +26,7 @@
 #include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "../../backends/DeviceId.h"
 #include "../../config/OrchestrationConfig.h"
+#include "../config/DecodeStepBudget.h"
 #include "../prefix_cache/PrefixCacheStateProbe.h"
 #include "../InferenceReadiness.h"
 #include "../moe/MoEOptimizationStatus.h"
@@ -682,6 +683,9 @@ namespace llaminar2
          * remaining token budget.
          */
         virtual void setDecodeStepTokenBudget(int max_tokens) { (void)max_tokens; }
+
+        /** @brief Set a public step's positive bound and explicit request-continuation policy. */
+        virtual void setDecodeStepBudget(DecodeStepBudget budget) { setDecodeStepTokenBudget(budget.tokens()); }
 
         /**
          * @brief Retire a completed decode transaction into maintenance policy.
