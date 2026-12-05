@@ -46,9 +46,11 @@ namespace llaminar2
         namespace detail
         {
             /**
-             * @brief Lane-only body of resetResidentOwnerCounts; may return a diverged warp.
+             * @brief Lane-strided body of resetResidentOwnerCounts.
              * @param a Original runtime and grouping planes.
              * @param rows Exact active prefix.
+             * @invariant Loop trip counts are identical for every lane of a warp, so no
+             * lane returns while a warp peer is still inside the loop.
              * @warning Only the force-inlined parent wrapper may call this relocatable ABI.
              */
             __device__ void resetResidentOwnerCountsLanes(const ResidentOwnerGrouping &a, unsigned rows);
@@ -73,9 +75,13 @@ namespace llaminar2
         namespace detail
         {
             /**
-             * @brief Lane-only body of countResidentOwnerRoutes; may return a diverged warp.
+             * @brief Lane-strided body of countResidentOwnerRoutes.
              * @param a Original runtime and grouping planes.
              * @param rows Exact active prefix.
+             * @invariant Loop trip counts are identical for every lane of a warp, so no
+             * lane returns while a warp peer is still inside the atomic-bearing loop.
+             * The parent's join alone is not sufficient: SM90 folds it into the
+             * divergence test taken before the call.
              * @warning Only the force-inlined parent wrapper may call this relocatable ABI.
              */
             __device__ void countResidentOwnerRoutesLanes(const ResidentOwnerGrouping &a, unsigned rows);

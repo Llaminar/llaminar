@@ -3122,9 +3122,14 @@ __device__ void detail::resetResidentOwnerCountsLanes(const ResidentOwnerGroupin
         runtime->grouped_token_ids != a.slots || runtime->grouped_route_weights != a.groupedWeights)
         __trap();
     const auto stride = gridDim.x * blockDim.x;
-    const auto first = blockIdx.x * blockDim.x + threadIdx.x;
-    for (auto e = first; e < static_cast<unsigned>(a.experts); e += stride)
-        runtime->expert_counts[e] = 0;
+    const auto lane = threadIdx.x & 31u;
+    const auto warpFirst = blockIdx.x * blockDim.x + threadIdx.x - lane;
+    // Same warp-uniform trip rule as countResidentOwnerRoutesLanes.
+    for (auto base = warpFirst; base < static_cast<unsigned>(a.experts); base += stride)
+    {
+        const auto e = base + lane;
+        if (e < static_cast<unsigned>(a.experts)) runtime->expert_counts[e] = 0;
+    }
 }
 
 /** @copydoc llaminar2::cuda::moe::detail::countResidentOwnerRoutesLanes */
@@ -3137,7 +3142,8 @@ __device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGroupin
     const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
     const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
     const auto stride = gridDim.x * blockDim.x;
-    const auto first = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto lane = threadIdx.x & 31u;
+    const auto warpFirst = blockIdx.x * blockDim.x + threadIdx.x - lane;
     const auto live = rows * static_cast<unsigned>(a.topK);
     const int participant = static_cast<int>(runtime->participant_id);
     // Use the writer bank of the original request, including its quarantine
@@ -3147,37 +3153,48 @@ __device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGroupin
     auto *const selected = recordDemand ? runtime_selected_histogram(*runtime, 1u) : nullptr;
     auto *const executed = recordDemand ? runtime_local_histogram(*runtime, 1u) : nullptr;
     if (recordDemand && (!selected || !executed)) __trap();
-    for (auto slot = first; slot < live; slot += stride)
+    // Every lane of a warp takes the same number of trips: the bound is tested
+    // on the warp's first slot, and each lane's own slot is a predicate inside.
+    // With a per-lane bound, lanes without a slot left this loop while their
+    // peers were still counting. The loop holds atomics, so the compiler
+    // yields in it, and on SM90 the relocatable return then handed a split
+    // warp to the caller's aligned barrier (divergent-warp barrier error and
+    // CUDA 719 in the scatter validation). Each thread visits the same slots.
+    for (auto base = warpFirst; base < live; base += stride)
     {
-        const int e = static_cast<int>(a.ids[slot]);
-        if (e < 0 || e >= a.experts || static_cast<float>(e) != a.ids[slot]) __trap();
-        int owner;
-        if (sharded)
+        const auto slot = base + lane;
+        if (slot < live)
         {
-            const auto original = runtime_intermediate_shard_row(runtime, bank, e);
-            if (original.disposition == MoEIntermediateShardRowDisposition::Invalid) __trap();
-            owner = original.participant;
-        }
-        else
-            owner = a.ownership == ResidentWholeExpertOwnership::FullyReplicated ? participant : runtime_expert_owner(bank, e);
-        // A CPU expert's original descriptor has no owner in the homogeneous
-        // CUDA domain. Its complete cross-domain owner is the epoch-bound
-        // outbound ticket, not an invented GPU participant.
-        if (owner < -1 || (owner == -1 && a.ownership != ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers) ||
-            (owner >= 0 && static_cast<unsigned>(owner) >= runtime->participant_count)) __trap();
-        const bool local = owner == participant;
-        if (local && !prefill_static_local_runtime_ready(runtime, e, a.experts, projections)) __trap();
-        runtime->route_expert_ids[slot] = e;
-        runtime->route_weights[slot] = local ? a.weights[slot] : 0.0f;
-        runtime->route_participant_ids[slot] = owner;
-        a.originalToGrouped[slot] = -1;
-        // Integer counts commute; the next phase still scatters each expert's
-        // routes in their original ascending slot order, independent of CTA arrival.
-        if (local) atomicAdd(runtime->expert_counts + e, 1);
-        if (recordDemand)
-        {
-            atomicAdd(reinterpret_cast<unsigned long long *>(selected + e), 1ull);
-            if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + e), 1ull);
+            const int e = static_cast<int>(a.ids[slot]);
+            if (e < 0 || e >= a.experts || static_cast<float>(e) != a.ids[slot]) __trap();
+            int owner;
+            if (sharded)
+            {
+                const auto original = runtime_intermediate_shard_row(runtime, bank, e);
+                if (original.disposition == MoEIntermediateShardRowDisposition::Invalid) __trap();
+                owner = original.participant;
+            }
+            else
+                owner = a.ownership == ResidentWholeExpertOwnership::FullyReplicated ? participant : runtime_expert_owner(bank, e);
+            // A CPU expert's original descriptor has no owner in the homogeneous
+            // CUDA domain. Its complete cross-domain owner is the epoch-bound
+            // outbound ticket, not an invented GPU participant.
+            if (owner < -1 || (owner == -1 && a.ownership != ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers) ||
+                (owner >= 0 && static_cast<unsigned>(owner) >= runtime->participant_count)) __trap();
+            const bool local = owner == participant;
+            if (local && !prefill_static_local_runtime_ready(runtime, e, a.experts, projections)) __trap();
+            runtime->route_expert_ids[slot] = e;
+            runtime->route_weights[slot] = local ? a.weights[slot] : 0.0f;
+            runtime->route_participant_ids[slot] = owner;
+            a.originalToGrouped[slot] = -1;
+            // Integer counts commute; the next phase still scatters each expert's
+            // routes in their original ascending slot order, independent of CTA arrival.
+            if (local) atomicAdd(runtime->expert_counts + e, 1);
+            if (recordDemand)
+            {
+                atomicAdd(reinterpret_cast<unsigned long long *>(selected + e), 1ull);
+                if (local) atomicAdd(reinterpret_cast<unsigned long long *>(executed + e), 1ull);
+            }
         }
     }
 }
