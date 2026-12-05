@@ -28,6 +28,7 @@ namespace llaminar2
 {
 class MoEExpertProjectionOwnership;
 class PlanningTensorIndex;
+namespace deepseek4 { class DSparkCPUWorkspacePlan; }
 /** @brief Every environment-selected arithmetic/attention input consumed by canonical workspace quoting. */
 struct WorkspacePlanningPolicy {
     GDNProjectionArithmetic gdn_projection_arithmetic;
@@ -156,6 +157,8 @@ struct WorkspaceMemoryGeometry
      * Standalone callers retain the historical complete-model scope explicitly. */
     WeightComponentScope weight_components = WeightComponentScope::EmbeddingAndTerminal;
 
+    /** Original paired CPU declaration; absent for every ordinary or independently sharded family. */
+    std::shared_ptr<const deepseek4::DSparkCPUWorkspacePlan> dspark_cpu_workspace;
     WorkspacePlanningPolicy planning_policy = WorkspacePlanningPolicy::current();
     bool operator==(const WorkspaceMemoryGeometry &) const = default;
 };

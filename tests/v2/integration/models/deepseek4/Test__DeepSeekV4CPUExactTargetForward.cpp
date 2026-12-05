@@ -3,7 +3,8 @@
  * @brief Replay original native target weights and tokens through the CPU verifier and singleton control.
  *
  * No different target graph, test weights or reference precision is substituted.
- * Serial execution is solely the test oracle. No response policy is enabled.
+ * Serial execution is solely the test oracle. The prepared controller shares
+ * one cold-quoted workspace for draft, grouped verifier and state publication.
  */
 #include "backends/BackendManager.h"
 #include "config/OrchestrationConfigParser.h"
@@ -22,6 +23,9 @@
 #include "models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUExactTarget.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
+#include "planning/MemoryPlanner.h"
+#include "planning/PlanningModelMetadata.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
 #include "utils/MPISessionOwner.h"
@@ -73,6 +77,9 @@ void compareOriginalForward(const std::filesystem::path &path)
     constexpr int width = 3, contextLimit = 256;
     ASSERT_GT(prompt.size(), static_cast<std::size_t>(width));
     const int frontier = static_cast<int>(prompt.size()) - width;
+    constexpr int suffixRows = 2;
+    const int prefillRows = static_cast<int>(prompt.size());
+    const int prefixRows = prefillRows - suffixRows;
     const auto device = DeviceId::cpu();
     initCPUBackend(-1);
     std::vector<std::string> arguments{"dspark-cpu-exact-target", "-m", (path / "target.gguf").string(),
@@ -113,17 +120,45 @@ void compareOriginalForward(const std::filesystem::path &path)
     auto bom = draftPlan.extendColdPlan(base->plan(), placement, placement);
     constexpr auto storage = PhysicalMemoryOwner::ActivationArena;
     bom.add(resource->resource(), storage, canonical.activationBytes());
-    // The test's serial oracle and exact leaves bind a separate serial-family
-    // workspace while the original runner retains its own ordinary capacity.
-    const auto originalWorkspaceBytes = resource->bytes(PhysicalMemoryOwner::ExecutionWorkspace);
-    ASSERT_GT(originalWorkspaceBytes, 0u);
-    bom.add(resource->resource(), PhysicalMemoryOwner::ExecutionWorkspace, originalWorkspaceBytes);
+    // The detached replay is a distinct workspace actor from the ordinary
+    // runner. Admit its exact serial family via the production planner, not a
+    // duplicate of the target-only estimate or an oversized budget.
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(model->model()), target.layers());
+    const auto serialPlan = DSparkCPUWorkspacePlan::declare(model->concreteLoader(), metadata.tensorIndex(), width, device, contextLimit);
+    EXPECT_THROW((void)DSparkCPUWorkspacePlan::declare(model->concreteLoader(), metadata.tensorIndex(), 0, device, contextLimit),
+        std::invalid_argument);
+    auto foreign = ModelMemoryProfile::fromGGUF(model->model());
+    foreign.tensors.front().K += 1;
+    const auto foreignIndex = std::make_shared<const PlanningTensorIndex>(std::move(foreign));
+    EXPECT_THROW((void)DSparkCPUWorkspacePlan::declare(model->concreteLoader(), foreignIndex, width, device, contextLimit),
+        std::invalid_argument);
+    DevicePlanConfig input;
+    input.source_tensor_index = metadata.tensorIndex();
+    input.dspark_cpu_workspace = serialPlan;
+    input.world_rank = rank;
+    input.device = device;
+    input.device_total_bytes = resource->resource().total_bytes;
+    input.device_free_bytes = resource->resource().admission_available_bytes;
+    input.device_compute_units = 1;
+    input.cpu_execution = CPUExecutionGeometry::local();
+    input.max_seq_len = contextLimit;
+    input.activation_seq_len = prefixRows;
+    const auto serialBOM = MemoryPlanner::plan(metadata.memoryProfile(), {input});
+    ASSERT_EQ(serialBOM.devices.size(), 1u);
+    const auto serialWorkspaceBytes = serialBOM.devices.front().workspace_bytes();
+    ASSERT_GT(serialWorkspaceBytes, 0u);
+    ++input.max_seq_len;
+    EXPECT_THROW((void)MemoryPlanner::plan(metadata.memoryProfile(), {input}), std::invalid_argument);
+    bom.add(resource->resource(), PhysicalMemoryOwner::ExecutionWorkspace, serialWorkspaceBytes);
     auto pma = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(bom.build()), rank);
     auto manager = model->concreteWeightManager();
     ASSERT_TRUE(manager);
     manager->installPhysicalMemoryAuthority(pma);
     InferenceRunnerConfig ordinaryConfig;
     ordinaryConfig.max_seq_len = contextLimit;
+    // The diagnostic imports the original activation roots. Its cold quote
+    // must use that arena's admitted row envelope, not merely the live prompt.
+    ordinaryConfig.activation_seq_len = input.activation_seq_len;
     ordinaryConfig.prefix_cache.enabled = false;
     ordinaryConfig.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
     auto runner = createInferenceRunner(model, mpi, device, ordinaryConfig);
@@ -208,9 +243,6 @@ void compareOriginalForward(const std::filesystem::path &path)
     generation.appendWorkspaceParticipants(graphs);
     for (int rows = 1; rows < width; ++rows) graphs.push_back({.graph = &family.leaf(rows), .role = W::GroupedVerifier});
     WorkspaceAllocator allocator(pma);
-    constexpr int suffixRows = 2;
-    const int prefillRows = static_cast<int>(prompt.size());
-    const int prefixRows = prefillRows - suffixRows;
     ASSERT_GT(prefixRows, manifest->window());
     std::vector<std::int32_t> prefillPositions(prefillRows);
     std::iota(prefillPositions.begin(), prefillPositions.end(), 0);
@@ -236,10 +268,18 @@ void compareOriginalForward(const std::filesystem::path &path)
     EXPECT_TRUE(smallPrefill.terminalNode().starts_with("dspark.prefill_context"));
     graphs.push_back({.graph = &largePrefill, .role = W::Prefill});
     graphs.push_back({.graph = &smallPrefill, .role = W::Prefill});
+    const auto workspaceClaim = [&] { return pma->claimedBytes(device, PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation); };
+    const auto originalClaim = workspaceClaim();
     ASSERT_TRUE(allocator.allocateForGraphFamily(family.leaf(width), W::GroupedVerifier, graphs,
         {.max_seq_len = prefixRows, .serial_family_max_rows = prefixRows, .serial_family_max_compact_rows = width,
          .n_heads = target.heads(), .head_dim = target.headDim(), .d_model = target.hidden(), .vocab_size = target.vocab(),
          .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
+    const auto pairedClaim = workspaceClaim() - originalClaim;
+    EXPECT_GT(pairedClaim, 0u);
+    EXPECT_EQ(pairedClaim, serialWorkspaceBytes);
+    ::testing::Test::RecordProperty("paired_workspace_bytes", std::to_string(serialWorkspaceBytes));
+    ::testing::Test::RecordProperty("paired_materialized_workspace_bytes", std::to_string(pairedClaim));
     auto context = IDeviceContext::create(device, 1);
     ASSERT_TRUE(context);
     DeviceGraphExecutor executor;

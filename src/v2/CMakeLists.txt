@@ -2135,6 +2135,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.cpp
     models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
     models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
     models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
     models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp

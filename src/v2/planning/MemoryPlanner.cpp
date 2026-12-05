@@ -1369,6 +1369,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (cfg.concurrent_workspace_owners == 0u)
             throw std::invalid_argument(
                 "Memory planning requires a positive workspace-owner count");
+        if (cfg.dspark_cpu_workspace && (!cfg.device.is_cpu() || cfg.mtp_enabled ||
+            cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph ||
+            cfg.routed_expert_compact_buffer_lifetime != RoutedExpertCompactBufferLifetime::PerLayerGraphOwned ||
+            cfg.cpu_serial_expert_storage || cfg.concurrent_workspace_owners != 1u))
+            throw std::invalid_argument("DeepSeek-V4 DSpark CPU workspace cannot price a foreign graph owner or native predictor family");
         // CPU source windows have only host backing and were authenticated
         // above against the original common source declaration. GPU upload rings
         // retain their paired device/pinned-host contract.
@@ -2492,6 +2497,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .qfn_fa_output_activation = cfg.qfn_fa_output_activation,
                     .qfn_gdn_qkv_activation = cfg.qfn_gdn_qkv_activation,
                     .weight_components = weight_components,
+                    .dspark_cpu_workspace = cfg.dspark_cpu_workspace,
                 });
         }
         else
@@ -2557,7 +2563,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 : WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile,invocation_geometry);
         }
 
-        bool ordinary_cpu_grouped_roots_charged = false;
+        // A paired serial plan already coalesces these typed roots with the
+        // draft. Ordinary continuations and routed endpoints still price theirs here.
+        bool ordinary_cpu_grouped_roots_charged = static_cast<bool>(cfg.dspark_cpu_workspace);
         if(cfg.device.is_cpu() && cfg.cpu_serial_expert_storage)
         {
             const auto &declaration=*cfg.cpu_serial_expert_storage;
@@ -2598,7 +2606,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
         }
 
-        else if (cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
+        else if (!ordinary_cpu_grouped_roots_charged && cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
                      RoutedExpertCompactBufferLifetime::PerLayerGraphOwned)
         {
             // Serial overlay topology is wholly authored by its endpoint
