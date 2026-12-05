@@ -27,6 +27,7 @@ namespace llaminar2::cuda::moe
         UnweightedShared,
         PreweightedRoute,
         PreweightedTile, ///< CTA-local 32 columns for direct ordered folding; never materialize a route bank.
+        PreweightedOrderedGroupedRoute, ///< Preserve ordered split-K even when the ordinary singleton uses a single K32 chain.
     };
 
     /** @brief CTA-owned operands and one ascending window of the existing ordered K partitions. */

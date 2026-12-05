@@ -10,11 +10,14 @@
 #pragma once
 
 #include "DeepSeekV4DSparkWeightPlan.h"
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "loaders/ModelContext.h"
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/WeightManager.h"
 
+#include <array>
 #include <string_view>
+#include <vector>
 
 namespace llaminar2 { class PreparedGPUContextUsePermit; }
 
@@ -104,6 +107,15 @@ public:
         return *kernel;
     }
 
+    /**
+     * @brief Inspect one cold original CUDA expert directory, in Gate/Up/Down order.
+     * @param layer Exact manifested draft stage ordinal.
+     * @return Immutable descriptor image borrowing weights retained by this sidecar.
+     * @throws std::invalid_argument If the original complete native MXFP4 triplets are unavailable.
+     */
+    [[nodiscard]] std::array<std::vector<DeviceNativeQuantisedMatrixDesc>, 3>
+    inspectCUDAExpertDirectory(std::size_t layer) const;
+
     /** @return The original authenticated sidecar geometry borrowed by its local graph. */
     const DeepSeekV4DSparkManifest &manifest() const noexcept { return *target_->concreteLoader().dsparkManifest(); }
     /** @return Exact admitted participant; never supplied a second time by a graph caller. */
@@ -121,6 +133,7 @@ private:
     friend class DSparkCUDADraftIngress;
     friend class DSparkCUDABlockAttention;
     friend class DSparkCUDAQKVWave;
+    friend class DSparkCUDADraftPost;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;

@@ -181,4 +181,56 @@ namespace llaminar2::deepseek4::cuda
         explicit PackedPrefillPostAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;
     };
+    /** @brief Router arithmetic of the original static local draft declaration. */
+    struct DraftScoredRouterBinding
+    {
+        std::variant<std::span<const std::uint16_t>, std::span<const float>> gate;
+        int experts, topK;
+        const float *selectionBias;
+        float routeScale;
+        std::span<float> logits, ids, weights;
+    };
+
+    /** @brief Static preparation and current compact routes; no runtime owner or demand publisher. */
+    struct DraftStaticRoutedBinding
+    {
+        std::span<int> expertCounts, expertOffsets, groupedRoutes, originalToGrouped;
+        std::span<float> groupedWeights;
+        std::span<const DeviceNativeQuantisedMatrixDesc> gate, up, down;
+        PackedExpertPrefillBinding projection;
+        std::span<float> routed;
+    };
+
+    /** @brief Complete exact-width draft output/FFN publication from the original layer cut. */
+    struct PackedDraftPostAttentionBinding
+    {
+        int rows;
+        DecodeOutputBinding attention;
+        GroupedProjectionArgs ffnMix; ///< Original raw HC mixer arithmetic, not a dense GEMM substitute.
+        HCReadArgs ffnRead;
+        DraftScoredRouterBinding router;
+        DraftStaticRoutedBinding routed;
+        DenseSharedPrefillBinding shared;
+        std::span<std::int8_t> expertHiddenCodes;
+        std::span<float> expertHiddenScales;
+        std::span<float> combined;
+        HCWriteArgs terminal;
+    };
+
+    /** @brief Sealed native whole-draft post phase, never sharing mutable runtime expert authority. */
+    class PackedDraftPostAttentionProgram final
+    {
+    public:
+        /** @brief Validate original static sources and bind one exact loaded native grid. */
+        [[nodiscard]] static PackedDraftPostAttentionProgram prepare(DeviceId device,
+            const PackedDraftPostAttentionBinding &binding, std::uint64_t workspaceGeneration);
+        /** @brief Record one cooperative compute node on its original exact stream. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+        /** @return The sealed native function and physical launch geometry. */
+        [[nodiscard]] std::uint64_t captureIdentity() const noexcept;
+    private:
+        struct Impl;
+        explicit PackedDraftPostAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
 } // namespace llaminar2::deepseek4::cuda

@@ -61,7 +61,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto capacity = rows.physicalRows();
         const auto owner = rows.captureIdentity();
         const auto &a = binding.lowRank;
-        if (!device.is_cuda() || capacity <= 0 || !owner.count || owner.first_physical_row != 0 ||
+        if (!device.is_cuda() || capacity <= 0 || owner.first_physical_row != 0 ||
             owner.repeats_per_row != 1 || owner.count_capacity != capacity || a.extent.rows != capacity ||
             a.extent.liveRows != owner.count || a.groups <= 0 || a.rank <= 0 || a.groupWidth <= 0 ||
             a.rank > std::numeric_limits<int>::max() / a.groups || !a.input || !a.output || !a.weight ||
@@ -70,7 +70,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             binding.partial.size() != static_cast<std::uint64_t>(capacity) * binding.columns ||
             (a.format != WeightFormat::Q8_0 && a.format != WeightFormat::FP32 && a.format != WeightFormat::BF16) ||
             (a.format == WeightFormat::Q8_0 && a.groupWidth % 32))
-            throw std::invalid_argument("DeepSeek-V4 prefill output requires original count and exact FP32 projection operands");
+            throw std::invalid_argument("DeepSeek-V4 prefill output requires original row extent and exact FP32 projection operands");
         if (static_cast<std::uint64_t>(capacity) * a.rank * a.groups > std::numeric_limits<int>::max() ||
             binding.partial.size() > std::numeric_limits<int>::max())
             throw std::overflow_error("DeepSeek-V4 prefill output flattened work exceeds its native work ABI");

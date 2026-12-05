@@ -7,7 +7,7 @@
 void replayCUDADraftQKVWave(BufferArena &arena,
     const std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> &draft,
     const PreparedGPUContextUsePermit &permit, const std::shared_ptr<PhysicalMemoryAuthority> &memory,
-    const SerialWorkspaceFamilyPlan &plan)
+    const SerialWorkspaceFamilyPlan &plan, bool includePost = false)
 {
     using namespace deepseek4;
     using B = BufferId;
@@ -72,6 +72,40 @@ void replayCUDADraftQKVWave(BufferArena &arena,
         native.push_back(std::move(capture));
     }
 
+    std::vector<ComputeGraph> postFragments;
+    std::vector<std::unique_ptr<IGPUGraphCapture>> post;
+    if (includePost)
+        for (std::size_t l = 0; l < m.stages(); ++l)
+        {
+            auto stage = DSparkCUDADraftPost::makeStage(draft, arena, l);
+            dynamic_cast<IWorkspaceConsumer &>(*stage).bindWorkspace(&workspace);
+            EXPECT_THROW(stage->prepareGraphLaunch(context.get(), nullptr), std::invalid_argument);
+            const auto name = stage->name();
+            auto &graph = postFragments.emplace_back();
+            graph.addNode(name, std::move(stage), device);
+            graph.setTerminalNode(name);
+            auto capture = worker->createGraphCapture(stream);
+            ASSERT_TRUE(capture && executor.captureRetainedGraphFragment(graph, context.get(), capture.get(), "original draft post"));
+            ASSERT_TRUE(capture->instantiate());
+            EXPECT_EQ(capture->nodeCount(), 1u);
+            const auto *cudaCapture = dynamic_cast<const CUDAGraphCapture *>(capture.get());
+            ASSERT_TRUE(cudaCapture && cudaCapture->graph());
+            cudaGraphNode_t node{};
+            std::size_t count = 1u;
+            ASSERT_EQ(cudaGraphGetNodes(cudaCapture->graph(), &node, &count), cudaSuccess);
+            ASSERT_EQ(count, 1u);
+            cudaKernelNodeParams params{};
+            ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+            EXPECT_EQ(params.blockDim.x, 256u);
+            EXPECT_GT(params.gridDim.x, 0u);
+            post.push_back(std::move(capture));
+        }
+    constexpr std::array postObservations{
+        std::pair{B::DSPARK_OUT_RANK, "_attn_low_rank"}, std::pair{B::DSPARK_OUT, "_attn_out"},
+        std::pair{B::DSPARK_NORMALIZED, "_ffn_norm"}, std::pair{B::DSPARK_ROUTE_IDS, "_router_ids"},
+        std::pair{B::DSPARK_ROUTE_WEIGHTS, "_router_weights"}, std::pair{B::DSPARK_ROUTED, "_moe_routed"},
+        std::pair{B::DSPARK_SHARED, "_moe_shared"}, std::pair{B::DSPARK_TRUNK, "_layer_out"}};
+    std::vector<std::array<std::vector<float>, postObservations.size()>> firstPost(m.stages());
     const std::array<std::pair<B, const char *>, 3> observations{{
         {B::DSPARK_NORMALIZED, "_attn_norm"}, {B::DSPARK_QUERY, "_query"}, {B::DSPARK_KV, "_block_kv"}}};
     std::vector<std::array<std::vector<float>, 3>> first(m.stages());
@@ -120,6 +154,30 @@ void replayCUDADraftQKVWave(BufferArena &arena,
                     auto &previous = first[l][n];
                     if (previous.empty()) previous = output;
                     else EXPECT_EQ(std::memcmp(previous.data(), output.data(), output.size() * sizeof(float)), 0) << suffix;
+                }
+            }
+            if (!includePost) continue;
+            const auto key = "draft" + std::to_string(l);
+            const auto attended = o.at(key + "_attn_core").at("values").get<std::vector<float>>();
+            ASSERT_EQ(arena.getTensor(B::DSPARK_ATTN)->size_bytes(), attended.size() * sizeof(float));
+            ASSERT_TRUE(upload(B::DSPARK_ATTN, attended));
+            ASSERT_TRUE(post[l]->launch());
+            for (std::size_t n = 0; n < postObservations.size(); ++n)
+            {
+                const auto &[id, suffix] = postObservations[n];
+                const auto expected = o.at(key + suffix).at("values").get<std::vector<float>>();
+                ASSERT_EQ(arena.getTensor(id)->size_bytes(), expected.size() * sizeof(float));
+                std::vector<float> output(expected.size());
+                ASSERT_TRUE(backend->deviceToHostOnStream(output.data(), gpu(id), output.size()*sizeof(float), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                for (std::size_t i = 0; i < output.size(); ++i)
+                    EXPECT_LE(std::abs(output[i] - expected[i]), 3e-4f + 8e-4f*std::abs(expected[i])) << suffix << '[' << i << ']';
+                if (id == B::DSPARK_ROUTE_IDS) EXPECT_EQ(output, expected);
+                if (scenario == 1)
+                {
+                    auto &previous = firstPost[l][n];
+                    if (previous.empty()) previous = output;
+                    else EXPECT_EQ(std::memcmp(previous.data(), output.data(), output.size()*sizeof(float)), 0) << suffix;
                 }
             }
         }

@@ -281,6 +281,44 @@ namespace llaminar2::deepseek4::cuda
                     hidden, b.intermediate, b.downParts},
             };
         }
+        /**
+         * @brief Authenticate the original shared FFN's native descriptors and serial K32 bank.
+         * @param device Participant owning the projections and bound workspace.
+         * @param s Original Gate/Up/Down sources, clamp and output banks.
+         * @param rows,width Exact admitted row and model width geometry.
+         * @param input Original normalized hidden bank.
+         * @param combined,routed Separate result banks that must not alias shared Down.
+         * @return Immutable shared projection operands for either local graph owner.
+         */
+        post::NativeDenseSharedPrefill bindDenseSharedPrefill(DeviceId device, const DenseSharedPrefillBinding &s,
+            int rows, int width, const float *input, const float *combined, const float *routed)
+        {
+            post::NativeDenseSharedPrefill shared{};
+            if (s.gate.columns <= 0 || s.gate.columns != s.up.columns || s.down.columns != width ||
+                s.gate.output == s.up.output || s.down.output == s.gate.output || s.down.output == s.up.output ||
+                s.down.output == combined || s.down.output == routed)
+                throw std::invalid_argument("DeepSeek-V4 prefill lost its distinct original dense shared operands");
+            shared.gateUp.input = input;
+            shared.gateUp.reduction = static_cast<unsigned>(width);
+            post::wave::bindResidentProjection(shared.gateUp, device, s.gate.weights, s.gate.output, s.gate.columns, rows);
+            post::wave::bindResidentProjection(shared.gateUp, device, s.up.weights, s.up.output, s.up.columns, rows);
+            shared.down.input = s.gate.output; // The Down leaf consumes both clamped operands via its own expression.
+            shared.down.reduction = static_cast<unsigned>(s.gate.columns);
+            post::wave::bindResidentProjection(shared.down, device, s.down.weights, s.down.output, width, rows);
+            shared.operandLimit = s.activation.operandLimit();
+            if (shared.gateUp.packs || shared.down.packs)
+            {
+                const auto stride = std::max(shared.gateUp.packs ? width : 0, shared.down.packs ? s.gate.columns : 0);
+                if (stride % 32 || reinterpret_cast<std::uintptr_t>(s.codes.data()) % 16u)
+                    throw std::invalid_argument("DeepSeek-V4 dense shared prefill requires aligned original K32 scratch");
+                const auto elements = static_cast<std::size_t>(rows) * stride;
+                requirePostSpan(s.codes, elements, "dense shared K32 codes");
+                requirePostSpan(s.scales, elements / 32u, "dense shared K32 scales");
+                shared.bank = {s.codes.data(), s.scales.data()};
+            }
+            return shared;
+        }
+
     }
 
     /** @brief The counted projection's immutable argument image, smaller than the complete FFN image. */
@@ -296,6 +334,8 @@ namespace llaminar2::deepseek4::cuda
         const AttentionOutputPartialBinding &binding, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
     {
 #if CUDART_VERSION >= 13000
+        if (!rows.countOwner())
+            throw std::invalid_argument("DeepSeek-V4 counted partial projection requires its original device count");
         const auto projection = post::preparePrefillProjectionTiles(device, rows, binding);
         const auto &raw = binding.raw;
         if (raw && (raw->extent.rows != rows.physicalRows() || raw->extent.liveRows != rows.countOwner() ||
@@ -435,31 +475,8 @@ namespace llaminar2::deepseek4::cuda
 
         post::NativeDenseSharedPrefill shared{};
         if (b.shared)
-        {
-            const auto &s = *b.shared;
-            if (s.gate.columns <= 0 || s.gate.columns != s.up.columns || s.down.columns != width ||
-                s.gate.output == s.up.output || s.down.output == s.gate.output || s.down.output == s.up.output ||
-                s.down.output == b.combined.data() || s.down.output == b.routed.routed.data())
-                throw std::invalid_argument("DeepSeek-V4 prefill lost its distinct original dense shared operands");
-            shared.gateUp.input = b.ffnRead.output;
-            shared.gateUp.reduction = static_cast<unsigned>(width);
-            post::wave::bindResidentProjection(shared.gateUp, device, s.gate.weights, s.gate.output, s.gate.columns, rows);
-            post::wave::bindResidentProjection(shared.gateUp, device, s.up.weights, s.up.output, s.up.columns, rows);
-            shared.down.input = s.gate.output; // The Down leaf consumes both clamped operands via its own expression.
-            shared.down.reduction = static_cast<unsigned>(s.gate.columns);
-            post::wave::bindResidentProjection(shared.down, device, s.down.weights, s.down.output, width, rows);
-            shared.operandLimit = s.activation.operandLimit();
-            if (shared.gateUp.packs || shared.down.packs)
-            {
-                const auto stride = std::max(shared.gateUp.packs ? width : 0, shared.down.packs ? s.gate.columns : 0);
-                if (stride % 32 || reinterpret_cast<std::uintptr_t>(s.codes.data()) % 16u)
-                    throw std::invalid_argument("DeepSeek-V4 dense shared prefill requires aligned original K32 scratch");
-                const auto elements = static_cast<std::size_t>(rows) * stride;
-                requirePostSpan(s.codes, elements, "dense shared K32 codes");
-                requirePostSpan(s.scales, elements / 32u, "dense shared K32 scales");
-                shared.bank = {s.codes.data(), s.scales.data()};
-            }
-        }
+            shared = bindDenseSharedPrefill(device, *b.shared, rows, width, b.ffnRead.output,
+                b.combined.data(), b.routed.routed.data());
         post::HostedTicketEndpoints ticket{};
         auto role = post::NativePrefillPostRole::DeviceOnly;
         moe::ResidentWholeExpertOwnership ownership;

@@ -10,11 +10,43 @@
 #include "backends/ExplicitGPUStream.h"
 #include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
+#include "loaders/ExpertGemmRegistry.h"
 #include "loaders/gpu_pipeline/ReleasedWeightLoadStaging.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "transfer/TransferEngine.h"
 
 namespace llaminar2::deepseek4
 {
+std::array<std::vector<DeviceNativeQuantisedMatrixDesc>, 3>
+DeepSeekV4DSparkPreparedSidecar::inspectCUDAExpertDirectory(std::size_t layer) const
+{
+    if (!device_.is_cuda() || layer >= manifest().stages())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA expert directory requires an original prepared draft layer");
+    const auto &registry = manager_->expertGemmRegistry();
+    const auto &g = manifest().block();
+    using Role = ExpertGemmRegistry::WeightRole;
+    constexpr std::array roles{Role::GATE, Role::UP, Role::DOWN};
+    std::array<std::vector<DeviceNativeQuantisedMatrixDesc>, 3> result;
+    for (std::size_t role = 0; role < roles.size(); ++role)
+    {
+        const auto n = role == 2 ? manifest().hidden() : g.expertWidth;
+        const auto k = role == 2 ? g.expertWidth : manifest().hidden();
+        auto &table = result[role];
+        table.reserve(g.experts);
+        for (int e = 0; e < g.experts; ++e)
+        {
+            DeviceNativeQuantisedMatrixDesc desc{};
+            auto *engine = registry.getEngine(device_, static_cast<int>(layer), e, roles[role]);
+            if (!engine || !engine->inspectPreparedNativeQuantisedMatrixDesc(desc) ||
+                !desc.valid() || desc.n != n || desc.k != k ||
+                desc.arithmeticPolicyCodebookId() != kNativeQuantisedMXFP4Codebook)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA expert directory lost original MXFP4 geometry");
+            table.push_back(desc);
+        }
+    }
+    return result;
+}
+
 DeepSeekV4DSparkPreparedSidecar DeepSeekV4DSparkPreparedSidecar::materializeCPU(std::shared_ptr<ModelContext> target,
     const DSparkPairedWeightRequirements &quote, DeviceId device, std::shared_ptr<PhysicalMemoryAuthority> memory)
 {

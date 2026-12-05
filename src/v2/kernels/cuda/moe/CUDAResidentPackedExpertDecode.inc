@@ -107,6 +107,7 @@ __device__ void executeResidentExpertDecodeDownTile(
     const auto [output, publication] = scratch.output;
     requireResidentExpertDecodeTile(down, inputCodes, inputScales, firstColumn);
     if (!output || (publication != ResidentExpertDecodeDownPublication::PreweightedRoute &&
+                    publication != ResidentExpertDecodeDownPublication::PreweightedOrderedGroupedRoute &&
                     publication != ResidentExpertDecodeDownPublication::UnweightedShared &&
                     publication != ResidentExpertDecodeDownPublication::PreweightedTile))
         __trap();
@@ -119,7 +120,7 @@ __device__ void executeResidentExpertDecodeDownTile(
     // In the narrow preweighted case the existing serial entry publishes
     // one ordered K32 sum. The broader and unweighted cases preserve every
     // split-K partial and its original final fold.
-    if (preweighted && down.k / 32 <= parts)
+    if (preweighted && publication != ResidentExpertDecodeDownPublication::PreweightedOrderedGroupedRoute && down.k / 32 <= parts)
     {
         if (!warp)
             value = native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::DecodeK32>(

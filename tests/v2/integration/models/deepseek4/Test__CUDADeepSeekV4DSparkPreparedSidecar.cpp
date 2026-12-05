@@ -14,6 +14,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftPost.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
@@ -510,13 +511,14 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
 #include "DeepSeekV4DSparkCUDAQKVReplay.inc"
 
 /** @brief Each fixture lane tests one independently publishable owner contract. */
-enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV };
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
     const bool joined = proof == Proof::CommittedContext, tape = proof == Proof::Tape || joined;
     const bool ingress = proof == Proof::DraftIngress, attention = proof == Proof::DraftAttention,
-        qkv = proof == Proof::DraftQKV;
+        qkv = proof == Proof::DraftQKV || proof == Proof::DraftPost;
+    const bool post = proof == Proof::DraftPost;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -614,7 +616,7 @@ void verifyOriginalCUDAOwners(Proof proof)
     {
         const auto roots = DSparkCUDABlockAttention::declareActivations(quote.manifest(), device);
         const auto inputs = DSparkCUDADraftIngress::declareOutputs(quote.manifest(), device);
-        attentionRoots.assign(roots.begin(), qkv ? roots.end() - 1 : roots.end());
+        attentionRoots.assign(roots.begin(), qkv && !post ? roots.end() - 1 : roots.end());
         attentionRoots.push_back(inputs.front());
         if (attention) attentionRoots.push_back(ringStorage);
         else
@@ -622,9 +624,17 @@ void verifyOriginalCUDAOwners(Proof proof)
             attentionRoots.push_back(inputs.back());
             const auto temp = DSparkCUDAQKVWave::declareActivations(quote.manifest(), device);
             attentionRoots.insert(attentionRoots.end(), temp.begin(), temp.end());
+            if (post)
+            {
+                const auto outputs = DSparkCUDADraftPost::declareActivations(quote.manifest(), device);
+                attentionRoots.insert(attentionRoots.end(), outputs.begin(), outputs.end());
+            }
             std::vector<WorkspaceRequirements> participants;
             for (std::size_t l = 0; l < quote.manifest().stages(); ++l)
+            {
                 participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(quote.manifest(), l));
+                if (post) participants.push_back(DSparkCUDADraftPost::quoteWorkspace(quote.manifest(), l));
+            }
             qkvWorkspace = DeviceWorkspaceManager::planSerialFamily(participants);
             ASSERT_TRUE(qkvWorkspace.valid());
             plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, qkvWorkspace.totalPhysicalBytes());
@@ -680,7 +690,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(arena.allocate());
                 EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, attentionBytes);
                 if (attention) ASSERT_NO_FATAL_FAILURE(replayCUDADraftBlockAttention(arena, draftOwner, worker));
-                else ASSERT_NO_FATAL_FAILURE(replayCUDADraftQKVWave(arena, draftOwner, worker, memory, qkvWorkspace));
+                else ASSERT_NO_FATAL_FAILURE(replayCUDADraftQKVWave(arena, draftOwner, worker, memory, qkvWorkspace, post));
             });
             EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh), before);
         }
@@ -787,5 +797,11 @@ TEST(CUDADeepSeekV4DSparkDraftBlockAttentionReplay, OriginalLayerOwnsPackedWindo
 TEST(CUDADeepSeekV4DSparkDraftQKVReplay, OriginalPreparedFixedWave)
 {
     verifyOriginalCUDAOwners(Proof::DraftQKV);
+}
+
+/** @test Replay original attention/HC inputs through one retained scored local FFN node per draft layer. */
+TEST(CUDADeepSeekV4DSparkDraftPostReplay, OriginalStaticExpertDirectoryAndOrderedHC)
+{
+    verifyOriginalCUDAOwners(Proof::DraftPost);
 }
 } // namespace llaminar2::test
