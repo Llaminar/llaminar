@@ -291,6 +291,13 @@ namespace llaminar2
         DSPARK_OUT_RANK, ///< Grouped draft output projection ranks.
         DSPARK_OUT, ///< Draft output projection before HC publication.
         DSPARK_CPU_DECODED_CONTEXT, ///< CPU live packed-ring decode scratch.
+        DSPARK_ROUTE_IDS, ///< Native CPU draft routing expert ordinals.
+        DSPARK_ROUTE_WEIGHTS, ///< Draft top-k route weights.
+        DSPARK_ROUTED, ///< Completed draft routed expert sum.
+        DSPARK_SHARED, ///< Completed draft shared expert output.
+        DSPARK_COMBINED, ///< Sum of both draft FFN producers.
+        DSPARK_SHARED_GATE, ///< Draft shared expert gate scratch.
+        DSPARK_SHARED_UP, ///< Draft shared expert up scratch.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -677,6 +684,13 @@ namespace llaminar2
         case BufferId::DSPARK_OUT_RANK: return "DSPARK_OUT_RANK";
         case BufferId::DSPARK_OUT: return "DSPARK_OUT";
         case BufferId::DSPARK_CPU_DECODED_CONTEXT: return "DSPARK_CPU_DECODED_CONTEXT";
+        case BufferId::DSPARK_ROUTE_IDS: return "DSPARK_ROUTE_IDS";
+        case BufferId::DSPARK_ROUTE_WEIGHTS: return "DSPARK_ROUTE_WEIGHTS";
+        case BufferId::DSPARK_ROUTED: return "DSPARK_ROUTED";
+        case BufferId::DSPARK_SHARED: return "DSPARK_SHARED";
+        case BufferId::DSPARK_COMBINED: return "DSPARK_COMBINED";
+        case BufferId::DSPARK_SHARED_GATE: return "DSPARK_SHARED_GATE";
+        case BufferId::DSPARK_SHARED_UP: return "DSPARK_SHARED_UP";
         case BufferId::_COUNT:
             return "_COUNT";
         }

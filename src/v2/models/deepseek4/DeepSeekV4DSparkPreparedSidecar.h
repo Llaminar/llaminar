@@ -106,6 +106,7 @@ public:
 private:
     friend class DSparkCPUCommittedContextGraph;
     friend class DSparkCPUDraftAttentionGraph;
+    friend class DSparkCPUDraftFFNGraph;
     /** @brief Resolve only this owner's declared source and exact execution device. */
     const WeightBinding &resolve(const DSparkWeightSource &source, int layer) const
     {
