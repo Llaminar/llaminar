@@ -1363,7 +1363,7 @@ namespace llaminar2
             };
         }
 
-        /** @brief Create/map and validate the exact POSIX shared-channel ABI. */
+        /** @brief Create/map and validate the exact sealed shared-channel ABI. */
         void mapOrCreate(const MoEOverlayRankBatchTransportConfig &config)
         {
             const bool creator=config.mpi_ctx->rank()==config.source_world_rank;
@@ -1372,7 +1372,7 @@ namespace llaminar2
             const std::array<int,2> participants{std::min(config.source_world_rank,config.target_world_rank),
                 std::max(config.source_world_rank,config.target_world_rank)};
             file_=establishMoEOverlaySharedBacking(*config.mpi_ctx,{
-                .kind=MoEOverlaySharedBackingKind::ActivationRows,
+                .kind=MoEOverlaySharedBackingKind::SealedActivationRows,
                 .node_namespace=config.mpi_ctx->topology()->node_shared_memory_namespace(),
                 .generation=config.transaction_topology.workspace_generation,
                 .fingerprint_low=config.transaction_topology.topology_fingerprint_low,

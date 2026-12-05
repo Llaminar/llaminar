@@ -18,6 +18,7 @@
 #include "interfaces/IMPITopology.h"
 #include <nlohmann/json.hpp>
 #include <mpi.h>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -76,6 +78,12 @@ public:
                 if(mode_=="malformed") {actual.version=99;std::memcpy(copy->data(),&actual,sizeof(actual));}
                 else live-=sizeof(std::uint64_t);
             }
+            injected_=true;
+        } else if(rank()!=0 && !injected_ && mode_=="sealed_wrong_peer" && count==sizeof(std::uint64_t)) {
+            // Corrupt the expected process identity, not its eventual MPI ACK.
+            // The real socket still connects and must be rejected before SCM_RIGHTS.
+            const auto wrong=static_cast<std::uint64_t>(::getpid())+1u;
+            copy=std::make_shared<std::vector<std::byte>>(count);std::memcpy(copy->data(),&wrong,count);
             injected_=true;
         } else if(rank()!=0 && !injected_ && mode_=="late_ack" && count==sizeof(Reply)) {
             copy=std::make_shared<std::vector<std::byte>>(count);Reply actual;std::memcpy(&actual,data,sizeof(actual));
@@ -144,7 +152,8 @@ int main(int argc,char **argv)
 
     if(argc!=3)return 125;const std::string mode=argv[1];const std::filesystem::path reports=argv[2];
     if(mode!="success" && mode!="subset" && mode!="creator_failure" && mode!="wrong_size" && mode!="wrong_inode" &&
-       mode!="late_ack" && mode!="malformed" && mode!="partial" && mode!="peer_exit")return 125;
+       mode!="late_ack" && mode!="malformed" && mode!="partial" && mode!="peer_exit" &&
+       mode!="sealed_large" && mode!="sealed_wrong_peer")return 125;
     int provided=0;if(MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&provided)!=MPI_SUCCESS || provided<MPI_THREAD_MULTIPLE)return 126;
     int rank=0,size=0;MPI_Comm_rank(MPI_COMM_WORLD,&rank);MPI_Comm_size(MPI_COMM_WORLD,&size);
     const std::string basename="moe-startup-probe";
@@ -155,18 +164,40 @@ int main(int argc,char **argv)
         std::vector<int> participants;
         if(mode=="subset")participants={0,2};else for(int r=0;r<size;++r)participants.push_back(r);
         const bool active=std::binary_search(participants.begin(),participants.end(),rank);
-        bool returned=false,mapped=false,failed=false;std::string error;MPISessionOwner::SharedFile file;
+        const bool sealed=mode=="sealed_large" || mode=="sealed_wrong_peer";
+        // Both actual ranks populate half of a mapping larger than a default
+        // 64 MiB container tmpfs. Pages are not touched by the descriptor broker.
+        const std::size_t extent=mode=="sealed_large" ? 80u*1024u*1024u : 4096u;
+        bool returned=false,mapped=false,failed=false,shared_pages=false;
+        std::string error;MPISessionOwner::SharedFile file;
         if(active)try {
-            file=establishMoEOverlaySharedBacking(context,{MoEOverlaySharedBackingKind::ActivationRows,
-                topology->node_shared_memory_namespace(),37,41,43},0,participants,basename,4096);
-            returned=true;void *mapping=::mmap(nullptr,4096,PROT_READ|PROT_WRITE,MAP_SHARED,file.descriptor(),0);
-            if(mapping==MAP_FAILED)throw std::runtime_error("Cannot mmap committed original file");mapped=true;::munmap(mapping,4096);
+            file=establishMoEOverlaySharedBacking(context,{sealed?MoEOverlaySharedBackingKind::SealedActivationRows:
+                MoEOverlaySharedBackingKind::PipelineActivation,topology->node_shared_memory_namespace(),37,41,43},
+                0,participants,basename,extent);
+            returned=true;void *mapping=::mmap(nullptr,extent,PROT_READ|PROT_WRITE,MAP_SHARED,file.descriptor(),0);
+            if(mapping==MAP_FAILED)throw std::runtime_error("Cannot mmap committed original file");
+            mapped=true;
+            if(mode=="sealed_large") {
+                auto *base=static_cast<unsigned char *>(mapping);
+                const auto local=extent/2;
+                std::memset(base+rank*local,rank==0?0x4c:0x93,local);
+                MPI_Barrier(MPI_COMM_WORLD);
+                const int seals=::fcntl(file.descriptor(),F_GET_SEALS);
+                struct stat physical{};
+                shared_pages=std::all_of(base,base+local,[](auto x){return x==0x4c;}) &&
+                    std::all_of(base+local,base+extent,[](auto x){return x==0x93;}) &&
+                    seals>=0 && (seals&(F_SEAL_SHRINK|F_SEAL_GROW))==(F_SEAL_SHRINK|F_SEAL_GROW) &&
+                    ::fstat(file.descriptor(),&physical)==0 && physical.st_nlink==0;
+                if(!shared_pages)result=1;
+            }
+            ::munmap(mapping,extent);
         } catch(const std::exception &failure) {failed=true;error=failure.what();}
-        const bool expect_failure=mode=="creator_failure" || mode=="wrong_size" || mode=="wrong_inode";
+        const bool expect_failure=mode=="creator_failure" || mode=="wrong_size" || mode=="wrong_inode" || mode=="sealed_wrong_peer";
         if(active && ((expect_failure && (returned || mapped || !failed)) || (!expect_failure && (!returned || !mapped || failed))))result=1;
         if(!active && (context.sentBytes() || context.receivedBytes()))result=1;
         publish(reports/("rank-"+std::to_string(rank)+".json"),{{"pid",::getpid()},{"rank",rank},{"returned",returned},{"mapped",mapped},
-            {"failed",failed},{"error",error},{"sent_bytes",context.sentBytes()},{"received_bytes",context.receivedBytes()}});
+            {"failed",failed},{"error",error},{"shared_pages",shared_pages},{"extent",extent},
+            {"sent_bytes",context.sentBytes()},{"received_bytes",context.receivedBytes()}});
         MPI_Barrier(MPI_COMM_WORLD);context.finish();
         int global=0;MPI_Allreduce(&result,&global,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);result=global;
     } catch(const std::exception &error) {std::fprintf(stderr,"Native startup probe failed: %s\n",error.what());MPI_Abort(MPI_COMM_WORLD,126);return 126;}

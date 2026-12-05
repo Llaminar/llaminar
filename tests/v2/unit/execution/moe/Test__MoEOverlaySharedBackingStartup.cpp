@@ -31,7 +31,7 @@ struct Pair final {
     const std::array<int,2> participants{0,1};
     std::string basename;
     MoEOverlaySharedBackingEpoch epoch;
-    Pair():epoch{MoEOverlaySharedBackingKind::ActivationRows,0,17,23,29}
+    Pair():epoch{MoEOverlaySharedBackingKind::PipelineActivation,0,17,23,29}
     {
         static std::atomic<unsigned> sequence{0};
         basename="startup-replay-"+std::to_string(::getpid())+"-"+std::to_string(++sequence);

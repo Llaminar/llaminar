@@ -1214,29 +1214,53 @@ namespace
         file->original={actual.st_dev,actual.st_ino,actual.st_uid};
         return SharedFile(std::move(file));
     }
-    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::createRankLocalMemory(
+    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::createAnonymousMemory(
         const std::string &label, std::uint64_t bytes) const
     {
-        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate rank-local backing");
+        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate anonymous backing");
         state_->requireName(label);
         if(!bytes || bytes>static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
-            throw std::invalid_argument("Rank-local shared memory extent exceeds native off_t");
+            throw std::invalid_argument("Anonymous shared memory extent exceeds native off_t");
         auto file=std::make_unique<SharedFile::State>();
         file->directory=state_;
         file->path="memfd:"+label;
-        // Unlike named tmpfs, this inode is never opened by another MPI rank.
-        // Do not fault pages here: the mapping's original PMA/NUMA owner will
-        // place each range before a driver pins it.
+        // The inode is never looked up by name. Do not fault pages here: the
+        // mapping's original PMA/NUMA owner places each range before pinning.
         file->unlinked=true;
         file->descriptor=::memfd_create(label.c_str(),MFD_CLOEXEC|MFD_ALLOW_SEALING);
-        if(file->descriptor<0)throw std::system_error(errno,std::generic_category(),"cannot create exact rank-local shared backing");
+        if(file->descriptor<0)throw std::system_error(errno,std::generic_category(),"cannot create exact anonymous shared backing");
         if(::ftruncate(file->descriptor,static_cast<off_t>(bytes))!=0 ||
            ::fcntl(file->descriptor,F_ADD_SEALS,F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)!=0)
-            throw std::system_error(errno,std::generic_category(),"cannot size/seal exact rank-local shared backing");
+            throw std::system_error(errno,std::generic_category(),"cannot size/seal exact anonymous shared backing");
         struct stat actual{};
         if(::fstat(file->descriptor,&actual)!=0 || !S_ISREG(actual.st_mode) || actual.st_uid!=::geteuid() || actual.st_nlink!=0)
-            throw std::runtime_error("Rank-local shared backing did not retain an anonymous regular inode");
+            throw std::runtime_error("Shared backing did not retain an anonymous regular inode");
         file->original={actual.st_dev,actual.st_ino,actual.st_uid};
+        SharedFile result(std::move(file));
+        result.requireExtent(bytes);
+        return result;
+    }
+    MPISessionOwner::SharedFile MPISessionOwner::SharedDirectory::adoptAnonymousMemory(
+        int descriptor, const std::string &label, SharedIdentity creator, std::uint64_t bytes) const
+    {
+        std::unique_ptr<SharedFile::State> file;
+        try { file=std::make_unique<SharedFile::State>(); }
+        catch (...) { if(descriptor>=0)::close(descriptor); throw; }
+        file->descriptor=descriptor;
+        if(!state_)throw std::logic_error("Moved owned shared directory cannot authenticate received backing");
+        state_->requireName(label);
+        file->directory=state_;file->path="memfd:"+label;file->unlinked=true;
+        const int seals=::fcntl(descriptor,F_GET_SEALS);
+        const int flags=::fcntl(descriptor,F_GETFD);
+        const int access=::fcntl(descriptor,F_GETFL);
+        constexpr int required=F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+        struct stat actual{};
+        if(seals<0 || (seals&required)!=required || (seals&F_SEAL_WRITE) || flags<0 || !(flags&FD_CLOEXEC) ||
+           access<0 || (access&O_ACCMODE)!=O_RDWR || ::fstat(descriptor,&actual)!=0 || !S_ISREG(actual.st_mode) ||
+           actual.st_uid!=::geteuid() || actual.st_nlink!=0 ||
+           SharedIdentity{actual.st_dev,actual.st_ino,actual.st_uid}!=creator)
+            throw std::runtime_error("Received anonymous backing has foreign inode, access or seals");
+        file->original=creator;
         SharedFile result(std::move(file));
         result.requireExtent(bytes);
         return result;

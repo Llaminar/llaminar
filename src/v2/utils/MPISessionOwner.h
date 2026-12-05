@@ -53,13 +53,20 @@ namespace llaminar2
              */
             [[nodiscard]] SharedFile createUnique(const std::string &prefix) const;
             /**
-             * @brief Create sealed, unnamed memory backing for one process only.
-             * @details The original session is authenticated, but no name or
-             * mount quota is needed when all consumers share a rank address space.
-             * The caller's admitted NUMA first-touch policy still owns the pages.
+             * @brief Create sealed, unnamed memory backing under the original session.
+             * @details No filesystem mount quota is involved. The caller's
+             * admitted NUMA first-touch policy still owns all physical pages.
              */
-            [[nodiscard]] SharedFile createRankLocalMemory(const std::string &label,
-                                                            std::uint64_t bytes) const;
+            [[nodiscard]] SharedFile createAnonymousMemory(const std::string &label, std::uint64_t bytes) const;
+            /**
+             * @brief Adopt an authenticated received descriptor to one original anonymous object.
+             * @param descriptor Owned SCM_RIGHTS descriptor; consumed on all paths.
+             * @param label Single-component diagnostic label.
+             * @param creator Exact physical identity from the original MPI publisher.
+             * @param bytes Exact live extent authenticated by both participants.
+             */
+            [[nodiscard]] SharedFile adoptAnonymousMemory(int descriptor, const std::string &label,
+                                                          SharedIdentity creator, std::uint64_t bytes) const;
             /** @brief Open an existing exact basename without following a symlink. */
             [[nodiscard]] SharedFile openExisting(const std::string &basename, SharedIdentity creator,
                                                   std::uint64_t expected_bytes) const;
