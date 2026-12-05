@@ -569,6 +569,180 @@ __device__ __forceinline__ int prefixPairSumXor1(int x) {
  return x + __shfl_xor(x, 1, 64);
 #endif
 }
+/** @brief Bit-exact 32-lane absolute-value max using 1 shfl_xor(16) + 1-cycle GFX906 DPP (0 extra bpermutes). */
+__device__ __forceinline__ float prefixMax32Dpp(float value) {
+ const float a = fabsf(value);
+ float m = fmaxf(a, __shfl_xor(a, 16, 32));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+ float r;
+ asm volatile(
+  "s_nop 4\n\t"
+  "v_max_f32_dpp %0, %1, %1 row_ror:8 row_mask:0xf bank_mask:0xf\n\t"
+  "s_nop 1\n\t"
+  "v_max_f32_dpp %1, %0, %0 row_shl:4 row_mask:0xf bank_mask:0x5\n\t"
+  "v_max_f32_dpp %1, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xa\n\t"
+  "s_nop 1\n\t"
+  "v_max_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+  "s_nop 1\n\t"
+  "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+  : "=&v"(r), "+v"(m));
+ return r;
+#else
+#pragma unroll
+ for (int distance = 8; distance > 0; distance >>= 1)
+  m = fmaxf(m, __shfl_xor(m, distance, 32));
+ return m;
+#endif
+}
+/** @brief CompactFastPath /4-SiLU + paired-Q8 publication into LDS (no dead activated write, DPP max). */
+__device__ __forceinline__ void prefixCompactHCDownPublish(
+ float raw, FullNativeHCFFNPrefixScratch& local, unsigned offset) {
+ const float scaled = raw * 0.25f;
+ const float value = scaled * (1.0f / (1.0f + expf(-scaled)));
+ if (__builtin_expect(!isfinite(value), 0)) __builtin_trap();
+ const float maximum = prefixMax32Dpp(value);
+ const float stored = device_q8_activation_contract::publishPositiveFiniteHalfScale(
+  device_q8_activation_contract::boundedScale(maximum));
+ const int primary = decode_equivalent::quantizeQ8(value, 1.0f / stored);
+ local.primary[offset] = static_cast<signed char>(primary);
+ const float residual = device_fp32_contract::add(
+  value, -device_fp32_contract::multiply(stored, static_cast<float>(primary)));
+ if (__builtin_expect(!isfinite(residual), 0)) __builtin_trap();
+ const float residual_max = prefixMax32Dpp(residual);
+ const float residual_scale = device_q8_activation_contract::publishPositiveFiniteHalfScale(
+  device_q8_activation_contract::boundedScale(residual_max));
+ local.residual[offset] = static_cast<signed char>(
+  decode_equivalent::quantizeQ8(residual, 1.0f / residual_scale));
+ if ((offset & 31u) == 0u) {
+  local.primary_scales[offset >> 5] = stored;
+  local.residual_scales[offset >> 5] = residual_scale;
+ }
+}
+/** @brief Bit-exact 256-lane FP32 injection with 4-pair A/B ping-pong (16 in-flight loads, 0 vmcnt(0) loop drains) and 1-barrier DPP reduction. */
+__device__ __forceinline__ void prefixCompactInjection256(const PersistentHCReadArgs& a, float* scratch) {
+ const unsigned tid = threadIdx.x;
+ const unsigned bid = blockIdx.x;
+ const unsigned gdim = gridDim.x;
+ const unsigned k_u = prefixWaveUniform(unsigned(a.down_weights.k));
+ const unsigned k_chunks = k_u >> 10;
+ const float* in_base = prefixWaveUniform(a.norm.output);
+ const float* w_base = prefixWaveUniform(a.injection.weights);
+ auto scratch_lds = prefixAsLds<float>(scratch);
+#pragma unroll 1
+ for (unsigned output = bid; output < 4u; output += gdim) {
+  float sum = 0.0f;
+  if (tid < 256u) {
+   const float* w_row = w_base + std::size_t(output) * k_u;
+   if (__builtin_expect(k_chunks >= 2u, 1)) {
+    const float* in_p = in_base + tid;
+    const float* w_p = w_row + tid;
+    float aw0 = ntWeightRead<float>(w_p + 0u);
+    float aw1 = ntWeightRead<float>(w_p + 256u);
+    float aw2 = ntWeightRead<float>(w_p + 512u);
+    float aw3 = ntWeightRead<float>(w_p + 768u);
+    float ai0 = weightRead<float>(in_p + 0u);
+    float ai1 = weightRead<float>(in_p + 256u);
+    float ai2 = weightRead<float>(in_p + 512u);
+    float ai3 = weightRead<float>(in_p + 768u);
+    w_p += 1024u;
+    in_p += 1024u;
+    unsigned ch = 1u;
+#pragma unroll 1
+    for (; ch + 1u < k_chunks; ch += 2u) {
+     float bw0 = ntWeightRead<float>(w_p + 0u);
+     float bw1 = ntWeightRead<float>(w_p + 256u);
+     float bw2 = ntWeightRead<float>(w_p + 512u);
+     float bw3 = ntWeightRead<float>(w_p + 768u);
+     float bi0 = weightRead<float>(in_p + 0u);
+     float bi1 = weightRead<float>(in_p + 256u);
+     float bi2 = weightRead<float>(in_p + 512u);
+     float bi3 = weightRead<float>(in_p + 768u);
+     w_p += 1024u;
+     in_p += 1024u;
+     sum += ai0 * aw0;
+     sum += ai1 * aw1;
+     sum += ai2 * aw2;
+     sum += ai3 * aw3;
+     aw0 = ntWeightRead<float>(w_p + 0u);
+     aw1 = ntWeightRead<float>(w_p + 256u);
+     aw2 = ntWeightRead<float>(w_p + 512u);
+     aw3 = ntWeightRead<float>(w_p + 768u);
+     ai0 = weightRead<float>(in_p + 0u);
+     ai1 = weightRead<float>(in_p + 256u);
+     ai2 = weightRead<float>(in_p + 512u);
+     ai3 = weightRead<float>(in_p + 768u);
+     w_p += 1024u;
+     in_p += 1024u;
+     sum += bi0 * bw0;
+     sum += bi1 * bw1;
+     sum += bi2 * bw2;
+     sum += bi3 * bw3;
+    }
+    if (ch < k_chunks) {
+     float bw0 = ntWeightRead<float>(w_p + 0u);
+     float bw1 = ntWeightRead<float>(w_p + 256u);
+     float bw2 = ntWeightRead<float>(w_p + 512u);
+     float bw3 = ntWeightRead<float>(w_p + 768u);
+     float bi0 = weightRead<float>(in_p + 0u);
+     float bi1 = weightRead<float>(in_p + 256u);
+     float bi2 = weightRead<float>(in_p + 512u);
+     float bi3 = weightRead<float>(in_p + 768u);
+     sum += ai0 * aw0;
+     sum += ai1 * aw1;
+     sum += ai2 * aw2;
+     sum += ai3 * aw3;
+     sum += bi0 * bw0;
+     sum += bi1 * bw1;
+     sum += bi2 * bw2;
+     sum += bi3 * bw3;
+    } else {
+     sum += ai0 * aw0;
+     sum += ai1 * aw1;
+     sum += ai2 * aw2;
+     sum += ai3 * aw3;
+    }
+    if (__builtin_expect((k_u & 1023u) != 0u, 0)) {
+#pragma unroll 1
+     for (unsigned idx = (k_chunks << 10) + tid; idx < k_u; idx += 256u)
+      sum += weightRead<float>(in_base + idx) * ntWeightRead<float>(w_row + idx);
+    }
+   } else {
+#pragma unroll 1
+    for (unsigned idx = tid; idx < k_u; idx += 256u)
+     sum += weightRead<float>(in_base + idx) * ntWeightRead<float>(w_row + idx);
+   }
+   scratch_lds[tid] = sum;
+  }
+  workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+  if (tid < 64u) {
+   const float left = __fadd_rn(scratch_lds[tid], scratch_lds[tid + 128u]);
+   const float right = __fadd_rn(scratch_lds[tid + 64u], scratch_lds[tid + 192u]);
+   float acc = __fadd_rn(left, right);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+   const float p32 = __shfl_down(acc, 32, 64);
+   if (tid < 32u) acc = __fadd_rn(acc, p32);
+   const float p16 = __shfl_down(acc, 16, 64);
+   if (tid < 16u) acc = __fadd_rn(acc, p16);
+   const float p8 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x108, 0xf, 0xf, true));
+   if (tid < 8u) acc = __fadd_rn(acc, p8);
+   const float p4 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x104, 0xf, 0xf, true));
+   if (tid < 4u) acc = __fadd_rn(acc, p4);
+   const float p2 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0xee, 0xf, 0xf, true));
+   if (tid < 2u) acc = __fadd_rn(acc, p2);
+   const float p1 = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x55, 0xf, 0xf, true));
+   if (tid == 0u) prefixAsGlobal(a.injection.output)[output] = __fadd_rn(acc, p1);
+#else
+#pragma unroll
+   for (unsigned stride = 32u; stride > 0u; stride >>= 1) {
+    const float partner = __shfl_down(acc, stride, 64);
+    if (tid < stride) acc = __fadd_rn(acc, partner);
+   }
+   if (tid == 0u) prefixAsGlobal(a.injection.output)[output] = acc;
+#endif
+  }
+  if (output + gdim < 4u) workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+ }
+}
 /** @brief Exact quad-lane broadcast for br==0 mixing using 1-cycle GFX906 DPP (0 LDS/bpermute). */
 template<int TargetLane>
 __device__ __forceinline__ float prefixQuadLane(float x) {
@@ -1158,7 +1332,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
    const unsigned down_per=down_blocks>>4;
    if(bid<4u) {
     if(__builtin_expect(compact_active_row,1)&&a.injection.weights&&a.injection.rows.activeRows()!=0)
-     injection<true>(a,arena);
+     prefixCompactInjection256(a,arena);
     selective_b1=true;
    } else if(__builtin_expect(compact_active_row,1)&&d_cols_all>0u) {
     const unsigned pc_begin=d_c_begin;
@@ -1509,11 +1683,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
 
    if(is_pub) {
     if(bid==0u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
-    auto output=a.publication;
-    output.activated=local.activated;output.primary=local.primary;output.residual=local.residual;
-    output.primaryScales=local.primary_scales;output.residualScales=local.residual_scales;
-    hc_down_publication::publish(raw_val,output,pub_tid,
-     hc_down_publication::NativePositiveHalfScalePublication{});
+    prefixCompactHCDownPublish(raw_val,local,pub_tid);
    }
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
    if(__builtin_expect(bid==0u,0)) {
