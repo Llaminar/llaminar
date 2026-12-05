@@ -330,6 +330,10 @@ namespace
             }
             else
             {
+                if (decl_.compressor && decl_.compressor->state)
+                    inv.compressor->state = compactBinding(*decl_.compressor->state);
+                if (decl_.indexer && decl_.indexer->compressor.state)
+                    inv.indexer->compressor.state = compactBinding(*decl_.indexer->compressor.state);
                 if (const auto &h = decl_.priorFFN)
                     inv.priorFFN = HCWriteArgs{row, h->hc, h->hidden, ptr(h->block), ptr(h->post),
                         ptr(h->comb), ptr(h->trunk), ptr(h->output)};
@@ -473,10 +477,10 @@ namespace
         {
             const auto &g = p.geometry;
             const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&p.positions.value);
-            require(prefill() && pos && pos->owner == device() && pos->data == positions() &&
+            require(pos && pos->owner == device() && pos->data == positions() &&
                 pos->capacity == static_cast<std::size_t>(extent().rows) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
                 (g.ratio == 4 || g.ratio == 128) && g.poolRows > 0 && g.entryBytes() > 0 && g.entryBytes() % 4 == 0,
-                "DeepSeek-V4 ingress cannot bind a foreign compact prefill publisher");
+                "DeepSeek-V4 ingress cannot bind a foreign compact publisher");
             const auto carry = static_cast<std::size_t>(g.stateRows()) * g.projectionWidth();
             addExtent(p.stateKV, carry, kvRole, true, true);
             addExtent(p.stateScore, carry, scoreRole, true, true);
@@ -493,7 +497,7 @@ namespace
             addWeight(p.ape); addWeight(p.gain);
         }
         /** @return Native state arguments with exactly the original prepared FP32 and packed physical views. */
-        cuda::PrefillCompactStateBinding compactBinding(const Primitive::CompressorPool &p) const
+        cuda::IngressCompactStateBinding compactBinding(const Primitive::CompressorPool &p) const
         {
             auto *const kv = ptr(p.stateKV);
             auto *const score = ptr(p.stateScore);
@@ -656,11 +660,20 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
         if (!refs.publication) return out;
         const auto &roles = *refs.publication;
         const auto *const pool = std::get_if<Primitive::CompressorPool>(&primitive(roles.pool));
+        require(pool && graph.hasDependency(roles.pool.name(), refs.kv.name()) && graph.hasDependency(roles.pool.name(), refs.score.name()) &&
+            pool->kv.tensor == out.kv.C && pool->score.tensor == out.score.C && !pool->kv.byteOffset && !pool->score.byteOffset,
+            "DeepSeek-V4 ingress compact state needs its two original projection roots");
+        if (!p)
+        {
+            require(roles.carry.name() == roles.pool.name() && pool->carry == Primitive::CompressorCarry::CommitOriginalDecodeRow,
+                "DeepSeek-V4 ingress decode needs its original one-row pool-and-carry publisher");
+            out.state = *pool;
+            return out;
+        }
         const auto *const carry = std::get_if<Primitive::CompressorStore>(&primitive(roles.carry));
-        require(p && pool && carry && pool->carry == Primitive::CompressorCarry::SeparatePublication &&
-            graph.hasDependency(roles.pool.name(), refs.kv.name()) && graph.hasDependency(roles.pool.name(), refs.score.name()) &&
+        require(carry && pool->carry == Primitive::CompressorCarry::SeparatePublication &&
             graph.hasDependency(roles.carry.name(), roles.pool.name()),
-            "DeepSeek-V4 ingress compact state needs its two original projections and a pool-before-carry edge");
+            "DeepSeek-V4 ingress prefill requires its original pool-before-carry edge");
         const auto sameView = [](Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y) {
             return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset;
         };
@@ -669,7 +682,6 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
         require(a.ratio == b.ratio && a.headDim == b.headDim && a.stream == b.stream && a.ropeDim == b.ropeDim &&
             a.poolRows == b.poolRows && pos && pos->owner == device && pos->data == p->positions &&
             pos->capacity == static_cast<std::size_t>(capacity) && pool->ape.tensor == carry->ape.tensor &&
-            pool->kv.tensor == out.kv.C && pool->score.tensor == out.score.C && !pool->kv.byteOffset && !pool->score.byteOffset &&
             sameView(pool->kv, carry->kv) && sameView(pool->score, carry->score) &&
             sameView(pool->stateKV, carry->stateKV) && sameView(pool->stateScore, carry->stateScore),
             "DeepSeek-V4 ingress compact state has incompatible original pool/carry views");

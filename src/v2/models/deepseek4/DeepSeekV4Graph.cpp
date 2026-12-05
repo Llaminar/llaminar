@@ -499,8 +499,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             gain(w.compressor.norm, "attn_compressor_norm"), eps, policy.rope,
             i32at(BufferId::DSV4_COMP_POOL, pool_offset)});
 #ifdef HAVE_CUDA
-        if (prefill_rows && ingress)
-            ingress->compressor->publication = deepseek4::PrefillCompactStateRegion{
+        if (ingress)
+            ingress->compressor->publication = deepseek4::CompactStateRegion{
                 composer.ref(compressed.pool), composer.ref(compressed.carry)};
 #endif
         attention_dependencies.push_back(compressed.pool);
@@ -531,8 +531,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 gain(w.indexer_compressor.norm, "indexer_compressor_norm"), eps, policy.rope,
                 i32at(BufferId::DSV4_IDX_POOL, ipool)});
 #ifdef HAVE_CUDA
-            if (prefill_rows && ingress)
-                ingress->indexer->compressor.publication = deepseek4::PrefillCompactStateRegion{
+            if (ingress)
+                ingress->indexer->compressor.publication = deepseek4::CompactStateRegion{
                     composer.ref(indexer.pool), composer.ref(indexer.carry)};
 #endif
             if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);

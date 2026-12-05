@@ -158,7 +158,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
         const auto bindArchive = [&](CompactArchive &a, const backend::DecodeCompressorInputs &projection) {
             upload(a.ape, randomVector(a.ape.count, 1106, 0.03f));
             auto *const kv = a.kv.data + 1, *const score = a.score.data + 1;
-            return backend::PrefillCompactStateBinding{{row, a.geometry, positions.data, projection.kv.output,
+            return backend::IngressCompactStateBinding{{row, a.geometry, positions.data, projection.kv.output,
                 projection.score.output, a.ape.data, kv, score, rawGain.data, 1.e-6f,
                 positiveRope, a.pooled.data + 16}, kv, score};
         };

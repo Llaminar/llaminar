@@ -47,6 +47,7 @@ namespace
         std::int8_t *codes = nullptr;
         float *scales = nullptr;
         HCWriteArgs priorFFN;
+        IngressCompactStateBinding compressedAttention, compressedIndexer;
     };
 
     /** @brief Same CTA tile region re-used only across exact completion edges. */
@@ -55,6 +56,7 @@ namespace
         ingress_projection::DecodeProjectionScratch projection;
         cuda_detail::HCReadScratch hc;
         cuda_detail::HeadNormRopeTileScratch head;
+        cuda_detail::CompressorIntervalScratch compressor;
     };
 
     /**
@@ -124,11 +126,20 @@ namespace
         grid.sync();
         runIngressProjectionWave<GeneralNative>(args.normalized, args, scratch.projection, grid);
 
-        // The narrow query normalization and raw KV head transform are independent.
-        for (auto task = blockIdx.x; task < 2u; task += gridDim.x)
+        // Each compact bank owns one CTA reading the joined projection and its
+        // own old carry. The head transforms use disjoint operands in the same
+        // wave, so attention observes both commitments at the original exit.
+        const unsigned jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
+            unsigned(args.compressedIndexer.pool.pool != nullptr);
+        for (auto task = blockIdx.x; task < jobs; task += gridDim.x)
         {
-            cuda_detail::executeHeadNormRopeTile(task == 0u ? args.queryBottleneck : args.rawFinish,
-                0, scratch.head);
+            if (task < 2u)
+                cuda_detail::executeHeadNormRopeTile(task == 0u ? args.queryBottleneck : args.rawFinish, 0, scratch.head);
+            else
+            {
+                const auto &state = task == 2u ? args.compressedAttention : args.compressedIndexer;
+                cuda_detail::commitCompressorSingleRow(state.pool, state.stateKV, state.stateScore, scratch.compressor);
+            }
             __syncthreads();
         }
         grid.sync();
@@ -217,10 +228,27 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
     addIngressProjection(args.normalized, device, inv.queryA, h.hidden, general);
     addIngressProjection(args.normalized, device, inv.rawKV, h.hidden, general);
     addIngressProjection(args.bottleneck, device, inv.queryB, inv.queryA.columns, general);
+    const auto compact = [&](const DecodeCompressorInputs &input, CompressedStream kind) {
+        if (!input.state) return IngressCompactStateBinding{};
+        const auto &s = *input.state;
+        const auto &a = s.pool;
+        const auto &g = a.geometry;
+        if (!fixedIngress(a.extent) || !a.positions || a.positions != inv.queryFinish.positions ||
+            a.kv != input.kv.output || a.score != input.score.output || !a.ape || !a.gain || !a.pool ||
+            !s.stateKV || !s.stateScore || s.stateKV == s.stateScore || s.stateKV != a.stateKV || s.stateScore != a.stateScore ||
+            g.stream != kind || (g.ratio != 4 && g.ratio != 128) || g.poolRows <= 0 ||
+            g.headDim <= 0 || g.headDim > kMaxHeadDim || input.kv.columns != g.projectionWidth() ||
+            input.score.columns != input.kv.columns ||
+            (kind == CompressedStream::Indexer ? g.ratio != 4 || !PackedIndexerKeyFormat{g.headDim}.valid()
+             : !PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() || g.ropeDim != a.rope.ropeDim))
+            throw std::invalid_argument("DeepSeek-V4 decode ingress requires original compact commit geometry and carry aliases");
+        return s;
+    };
     if (inv.compressor)
     {
         addIngressProjection(args.normalized, device, inv.compressor->kv, h.hidden, general);
         addIngressProjection(args.normalized, device, inv.compressor->score, h.hidden, general);
+        args.compressedAttention = compact(*inv.compressor, CompressedStream::Attention);
     }
     if (inv.indexer)
     {
@@ -230,6 +258,10 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
         addIngressProjection(args.normalized, device, i.compressor.kv, h.hidden, general);
         addIngressProjection(args.normalized, device, i.compressor.score, h.hidden, general);
         addIngressProjection(args.bottleneck, device, i.query, inv.queryA.columns, general);
+        args.compressedIndexer = compact(i.compressor, CompressedStream::Indexer);
+        if (args.compressedIndexer.pool.pool && (!args.compressedAttention.pool.pool ||
+            args.compressedAttention.pool.geometry.ratio != 4))
+            throw std::invalid_argument("DeepSeek-V4 decode ingress shortlist carry requires its original CSA attention pair");
     }
     const auto packed = std::max({args.mix.packedBlocks, args.normalized.packedBlocks, args.bottleneck.packedBlocks});
     if (inv.codes.size() != static_cast<std::size_t>(packed) * 32u || inv.scales.size() != packed ||
@@ -242,8 +274,10 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
     const auto native = IngressBoundary::prepare(device, fn, cuda_detail::kThreads, 0u, workspaceGeneration,
         NativeResidentLaunchPolicy::Cooperative, reserve);
     constexpr unsigned warps = cuda_detail::kThreads / 32u;
+    const auto jobs = 2u + unsigned(args.compressedAttention.pool.pool != nullptr) +
+        unsigned(args.compressedIndexer.pool.pool != nullptr);
     const auto work = std::max({args.mix.tiles, args.normalized.tiles, args.bottleneck.tiles,
-        (packed + warps - 1u) / warps, 2u, static_cast<unsigned>(args.queryFinish.heads) + args.indexFinish.heads});
+        (packed + warps - 1u) / warps, jobs, static_cast<unsigned>(args.queryFinish.heads) + args.indexFinish.heads});
     return DecodeIngressProgram(std::make_shared<const Impl>(Impl{args, native, std::min(work, native.maximumGrid())}));
 }
 

@@ -36,7 +36,7 @@ namespace
         wave::ResidentProjectionWave<2> query;
         HeadNormRopeArgs queryFinish, indexFinish;
         wave::ResidentDenseK32Bank bank;
-        PrefillCompactStateBinding compressedAttention, compressedIndexer;
+        IngressCompactStateBinding compressedAttention, compressedIndexer;
         HCWriteArgs priorFFN;
     };
 
@@ -62,7 +62,7 @@ namespace
     }
 
     /** @brief Publish completed intervals from old carry before any CTA overwrites a surviving slot. */
-    __device__ __forceinline__ void commitPrefillCompactState(const PrefillCompactStateBinding &state,
+    __device__ __forceinline__ void commitPrefillCompactState(const IngressCompactStateBinding &state,
         unsigned rows, cooperative_groups::grid_group grid)
     {
         const auto &a = state.pool;
@@ -216,10 +216,10 @@ PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const Pref
         bind(a.query, b.indexer->query);
         a.indexFinish = b.indexer->queryFinish;
     }
-    const auto bindState = [&](const std::optional<PrefillCompactStateBinding> &state,
+    const auto bindState = [&](const std::optional<IngressCompactStateBinding> &state,
         const DecodeCompressorInputs *original, CompressedStream kind)
     {
-        if (!state) return PrefillCompactStateBinding{};
+        if (!state) return IngressCompactStateBinding{};
         const auto &p = state->pool;
         const auto &g = p.geometry;
         const bool format = kind == CompressedStream::Indexer

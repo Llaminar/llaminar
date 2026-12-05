@@ -32,8 +32,8 @@ namespace llaminar2::deepseek4
     /** @brief Distinct live authorities for one common set of original graph roles. */
     using AttentionIngressRows = std::variant<ExactDecodeRow, ExactPrefillIngressRows>;
 
-    /** @brief Original prefill publications, linked pool-read completion before carry reuse. */
-    struct PrefillCompactStateRegion
+    /** @brief Original compact bank publishers; decode has one pool-and-carry stage. */
+    struct CompactStateRegion
     {
         GraphNodeRef pool;
         GraphNodeRef carry;
@@ -44,7 +44,7 @@ namespace llaminar2::deepseek4
     {
         GraphNodeRef kv;
         GraphNodeRef score;
-        std::optional<PrefillCompactStateRegion> publication;
+        std::optional<CompactStateRegion> publication;
     };
 
     /** @brief Original CSA-only pre-attention producers and their indexer compressor. */

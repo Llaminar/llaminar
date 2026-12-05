@@ -16,21 +16,13 @@
 
 namespace llaminar2::deepseek4::cuda
 {
-    /** @brief Original compact-state pair: old carry and its authorized exact writable aliases. */
-    struct PrefillCompactStateBinding
-    {
-        CompressorPoolArgs pool;
-        float *stateKV;
-        float *stateScore;
-    };
-
     /** @brief The original prefix authority and position storage are borrowed for the whole capture. */
     struct PrefillIngressBinding
     {
         DeviceRowRange rows;
         DecodeIngressBinding operators; ///< Same physical roles; extent is the original prefill prefix, not M1.
-        std::optional<PrefillCompactStateBinding> compressedAttention;
-        std::optional<PrefillCompactStateBinding> compressedIndexer;
+        std::optional<IngressCompactStateBinding> compressedAttention;
+        std::optional<IngressCompactStateBinding> compressedIndexer;
         std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
     };
 

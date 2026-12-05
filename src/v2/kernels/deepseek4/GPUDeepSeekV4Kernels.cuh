@@ -461,19 +461,29 @@ __global__ __launch_bounds__(kThreads) void compressorStoreKernel(CompressorStor
     a.stateScore[slot] = a.score[index] + a.ape[static_cast<std::size_t>(pos % a.geometry.ratio) * width + c];
 }
 
+/** @brief One CTA's compressor scratch; resident ingress overlays it with projection and head work. */
+struct CompressorIntervalScratch
+{
+    float reduction[kThreads];
+    float vec[kMaxHeadDim];
+    int exponents[kMaxHeadDim / kFP4BlockSize];
+};
+
 /**
  * @brief Publish the original ordered pool value using one CTA's immutable old carry view.
  * @param a Original projections, banks and numerical policy.
  * @param start First absolute position owned by this invocation's fresh projections.
  * @param block Absolute interval known to have completed.
+ * @param bank Exclusive CTA storage, already joined after its preceding use.
  */
-__device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block)
+__device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block,
+    CompressorIntervalScratch &bank)
 {
     const auto &g = a.geometry;
     if (block >= g.poolRows) invalidDeviceState();
-    __shared__ float scratch[kThreads];
-    __shared__ float vec[kMaxHeadDim];
-    __shared__ int exponents[kMaxHeadDim / kFP4BlockSize];
+    auto &scratch = bank.reduction;
+    auto &vec = bank.vec;
+    auto &exponents = bank.exponents;
     const int width = g.projectionWidth();
     const int states = g.stateRows();
     const int d = g.headDim;
@@ -539,6 +549,13 @@ __device__ __forceinline__ void publishCompletedCompressorInterval(const Compres
     }
 }
 
+/** @brief Fixed prefill writers still use one CTA's exclusive compact-pool scratch. */
+__device__ __forceinline__ void publishCompletedCompressorInterval(const CompressorPoolArgs &a, int start, int block)
+{
+    __shared__ CompressorIntervalScratch bank;
+    publishCompletedCompressorInterval(a, start, block, bank);
+}
+
 /** @brief Preserve the original separate prefill pooling and carry lifetimes. */
 __global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolArgs a)
 {
@@ -560,15 +577,15 @@ __global__ __launch_bounds__(kThreads) void compressorPoolKernel(CompressorPoolA
  * barrier must precede every store, even though only one slot is overwritten.
  * Prefill continues to join separate pool CTAs before replacing carried rows.
  */
-__global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(CompressorPoolArgs a,
-    float *stateKV, float *stateScore)
+__device__ __forceinline__ void commitCompressorSingleRow(const CompressorPoolArgs &a,
+    float *stateKV, float *stateScore, CompressorIntervalScratch &scratch)
 {
     const auto &g = a.geometry;
     const int pos = contiguousStart(a.positions, 0);
     if (pos < 0 || pos / g.ratio >= g.poolRows) invalidDeviceState();
     if (pos % g.ratio == g.ratio - 1)
     {
-        publishCompletedCompressorInterval(a, pos, pos / g.ratio);
+        publishCompletedCompressorInterval(a, pos, pos / g.ratio, scratch);
         __syncthreads();
     }
     const int width = g.projectionWidth();
@@ -579,6 +596,14 @@ __global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(Comp
         stateKV[slot + c] = a.kv[c];
         stateScore[slot + c] = a.score[c] + a.ape[bias + c];
     }
+}
+
+/** @brief Original standalone arithmetic oracle for the same fixed-row commit. */
+__global__ __launch_bounds__(kThreads) void compressorCommitSingleRowKernel(CompressorPoolArgs a,
+    float *stateKV, float *stateScore)
+{
+    __shared__ CompressorIntervalScratch scratch;
+    commitCompressorSingleRow(a, stateKV, stateScore, scratch);
 }
 #endif
 

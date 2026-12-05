@@ -3,8 +3,8 @@
  * @brief Captured original-vs-resident CUDA ingress replay across all three layer shapes.
  *
  * Uses the same seed/address inputs and the original standalone projection,
- * HC, norm, RoPE and QAT implementations as an exact oracle. Compact state and
- * attention are not invoked: this fixture qualifies the ingress arithmetic cut.
+ * HC, norm, RoPE, QAT and compact-state commit as exact byte oracles. Includes
+ * completed/incomplete intervals and reset without an attention consumer.
  */
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DecodeIngress.h"
 
@@ -127,6 +127,33 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
                 {projected(IndexKV, hidden), projected(IndexScore, hidden)}, projected(IndexWeights, hidden),
                 projected(IndexQuery, rank), {row, idxHeads, idxDim, false, 1e-6f, nullptr, positiveRope, false,
                     ActivationQuant::HadamardFP4, positions.data, ptr(IndexQuery)}};
+        struct CarryFixture
+        {
+            DeviceBuffer<float> kv, score, bias;
+            DeviceBuffer<std::uint8_t> pool;
+            backend::IngressCompactStateBinding binding;
+            CarryFixture(CompressorGeometry g, RowExtent extent, const std::int32_t *position,
+                const backend::DecodeCompressorInputs &input, const float *gain, RopePolicy rope)
+                : kv(g.stateRows() * g.projectionWidth() + 2), score(kv.count),
+                  bias(g.ratio * g.projectionWidth()), pool(g.poolRows * g.entryBytes() + 32),
+                  binding{{extent, g, position, input.kv.output, input.score.output, bias.data,
+                      kv.data + 1, score.data + 1, gain, 1e-6f, rope, pool.data + 16}, kv.data + 1, score.data + 1} {}
+        };
+        std::optional<CarryFixture> attentionCarry, indexerCarry;
+        if (inv.compressor)
+        {
+            attentionCarry.emplace(CompressorGeometry{ratio, dim, 550, CompressedStream::Attention, 64}, row,
+                positions.data, *inv.compressor, rawGain.data, positiveRope);
+            inv.compressor->state = attentionCarry->binding;
+        }
+        if (inv.indexer)
+        {
+            indexerCarry.emplace(CompressorGeometry{4, idxDim, 550, CompressedStream::Indexer, 0}, row,
+                positions.data, inv.indexer->compressor, rawGain.data, positiveRope);
+            inv.indexer->compressor.state = indexerCarry->binding;
+        }
+        const std::array carries{attentionCarry ? &*attentionCarry : nullptr, indexerCarry ? &*indexerCarry : nullptr};
+        for (auto *carry : carries) if (carry) upload(carry->bias, randomVector(carry->bias.count, 1115, 0.125f));
         DeviceBuffer<float> reducedFFN(hidden);
         if (ratio == 4)
         {
@@ -159,6 +186,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
             ASSERT_NO_FATAL_FAILURE(project(i->query, ptr(QueryA), rank));
             gpu_->headNormRope(i->queryFinish, stream_);
         }
+        for (const auto *carry : carries)
+            if (carry) gpu_->compressorCommitSingleRow(carry->binding.pool, carry->binding.stateKV, carry->binding.stateScore, stream_);
         ASSERT_TRUE(control.endCapture());
         ASSERT_TRUE(candidate.beginCapture());
         candidateProgram.record(stream_, 9u);
@@ -177,7 +206,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
         EXPECT_NE(cooperative.cooperative, 0);
         ASSERT_TRUE(control.instantiate() && candidate.instantiate());
 
-        for (const auto [seed, pos] : {std::pair{349, 3}, {351, 2052}, {349, 3}})
+        for (const auto [seed, pos] : {std::pair{349, 3}, {351, 2052}, {348, 127}, {349, 3}})
         {
             SCOPED_TRACE(pos);
             const auto record = randomVector(trunk.count, seed, 0.23f);
@@ -193,12 +222,37 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeIngressProjectionAndQATReplay)
                         std::fill(data.begin() + 1, data.end() - 1, 0.25f);
                         upload(*banks[region], data);
                     }
+                for (auto *carry : carries) if (carry)
+                {
+                    upload(carry->kv, randomVector(carry->kv.count, 1116, 0.125f));
+                    upload(carry->score, randomVector(carry->score.count, 1117, 0.125f));
+                    upload(carry->pool, std::vector<std::uint8_t>(carry->pool.count, 0xD5));
+                }
                 EXPECT_TRUE(graph.launch());
-                std::array<std::vector<float>, RegionCount> out;
-                for (unsigned i = 0u; i < RegionCount; ++i) out[i] = download(*banks[i]);
+                struct Observation
+                {
+                    std::array<std::vector<float>, RegionCount> output;
+                    std::array<std::vector<float>, 2> kv, score;
+                    std::array<std::vector<std::uint8_t>, 2> pool;
+                };
+                Observation out;
+                for (unsigned i = 0u; i < RegionCount; ++i) out.output[i] = download(*banks[i]);
+                for (unsigned i = 0u; i < carries.size(); ++i) if (const auto *carry = carries[i])
+                {
+                    out.kv[i] = download(carry->kv);
+                    out.score[i] = download(carry->score);
+                    out.pool[i] = download(carry->pool);
+                }
                 return out;
             };
-            const auto original = play(control), actual = play(candidate);
+            const auto old = play(control), now = play(candidate);
+            const auto &original = old.output, &actual = now.output;
+            for (unsigned i = 0; i < carries.size(); ++i) if (carries[i])
+            {
+                EXPECT_EQ(std::memcmp(old.kv[i].data(), now.kv[i].data(), now.kv[i].size() * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(old.score[i].data(), now.score[i].data(), now.score[i].size() * sizeof(float)), 0);
+                EXPECT_EQ(old.pool[i], now.pool[i]);
+            }
             for (unsigned i = 0u; i < RegionCount; ++i)
             {
                 EXPECT_EQ(std::memcmp(original[i].data(), actual[i].data(), actual[i].size() * sizeof(float)), 0) << i;

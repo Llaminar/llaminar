@@ -27,14 +27,23 @@ namespace llaminar2::deepseek4::cuda
         int columns;
     };
 
-    /** @brief Original dense projections for one explicit compressor state writer. */
+    /** @brief Original compact-state pair: old carry and its authorized exact writable aliases. */
+    struct IngressCompactStateBinding
+    {
+        CompressorPoolArgs pool;
+        float *stateKV;
+        float *stateScore;
+    };
+
+    /** @brief Original dense projections and, for retained decode, their compact-bank publication. */
     struct DecodeCompressorInputs
     {
         DecodeProjectionOutput kv;
         DecodeProjectionOutput score;
+        std::optional<IngressCompactStateBinding> state;
     };
 
-    /** @brief Original CSA-only producers; no attention score or indexer pool update is performed here. */
+    /** @brief Original CSA-only producers; no attention scores or shortlist are computed in ingress. */
     struct DecodeIndexerInputs
     {
         DecodeCompressorInputs compressor;
@@ -43,7 +52,7 @@ namespace llaminar2::deepseek4::cuda
         HeadNormRopeArgs queryFinish;
     };
 
-    /** @brief Complete fixed decode compute bindings, excluding attention and bank mutations. */
+    /** @brief Complete fixed decode ingress bindings, including original compact-bank producers. */
     struct DecodeIngressBinding
     {
         DecodeProjectionOutput mixes;
