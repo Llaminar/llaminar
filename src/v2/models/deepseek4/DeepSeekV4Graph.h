@@ -39,6 +39,13 @@ public:
     GraphResolverConfig getResolverConfig(int seq_len) const override;
     void setArena(BufferArena *arena) override;
     /**
+     * @brief Build the requested forward only after validating the exact verifier leaf contract.
+     * @param input Original forward scope, including the borrowed committed cache for verification.
+     * @param output Existing forward publication destination.
+     * @return Participant-local ordinary or explicitly requested tentative graph.
+     */
+    ComputeGraph buildForwardGraph(const ForwardInput &input, ForwardOutput &output) override;
+    /**
      * @brief Validate the frontier-only cache and publish the carried state banks.
      * @details The raw window ring and FP32 compressor state are read by a
      * graph before it overwrites them (they carry the previous chunk's rows),

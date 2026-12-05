@@ -18,6 +18,11 @@
 #include "tensors/TensorFactory.h"
 #include "tensors/Tensors.h"
 #include "utils/MPIContext.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4VerifierBankGraph.h"
+#include "../../../unit/models/deepseek4/DeepSeekV4MetadataFixture.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
 
@@ -25,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -314,20 +320,52 @@ TEST(DeepSeekV4CPUVerifierIndexer, StableVisibleTopKMatchesSerial)
     checkIndexer(245, 9, 7);
 }
 
+namespace
+{
+/** @brief The fixture already published query and key rows; this node names their producer. */
+class ExternalVerifierInputs final : public IComputeStage
+{
+public:
+    /** @param device Original CPU participant owning both test inputs. */
+    explicit ExternalVerifierInputs(DeviceId device) : IComputeStage(device) {}
+    /** @brief Join the fixture's publication without copying or mutating state. */
+    bool execute(IDeviceContext *ctx) override { return ensureContext(ctx, "verifier fixture inputs"); }
+    /** @return External fixture input category. */
+    ComputeStageType type() const override { return ComputeStageType::MTP_VERIFIER_PREPARATION; }
+    /** @return Named original predecessor in the CPU verifier graph. */
+    std::string name() const override { return "verifier_fixture_inputs"; }
+    /** @return Only the controlled native CPU participant. */
+    bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::CPU; }
+    /** @return Original externally published rows. */
+    StageBufferContract bufferContract() const override
+    { return StageBufferContract::build().addInput(BufferId::DSV4_Q, "FP32").addInput(BufferId::K_PROJ, "FP32"); }
+protected:
+    /** @return No runtime observations. */
+    StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+};
+} // namespace
+
 TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAndReusesOriginalFrontier)
 {
     using B = BufferId;
     using Stage = DeepSeekV4CPUVerifierBankStage;
     constexpr int maxRows = 4;
     const auto device = DeviceId::cpu();
-    const auto entry = static_cast<std::size_t>(kFormat.entryBytes());
+    const DeepSeekV4Config model(deepSeekV4MetadataFixture());
+    const int dim = model.headDim(), heads = model.heads(), window = model.window();
+    const PackedKVEntryFormat format{dim, model.ropeDim()};
+    const auto entry = static_cast<std::size_t>(format.entryBytes());
+    const auto indexEntry = static_cast<std::size_t>(PackedIndexerKeyFormat{model.indexerHeadDim()}.entryBytes());
+    const auto layout = DeepSeekV4VerifierWorkspace(
+        {window, kContext, entry, indexEntry, {{0, 0, 0}}}, {device, maxRows, heads, dim, 0});
+    const std::vector<float> sinks(kSinks.begin(), kSinks.begin() + heads);
     const auto spec = [&](B id, std::size_t rows, std::size_t width, BufferTensorType type) -> GraphArenaStorageEntry {
         return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT, .shape = {rows, width}, .tensor_type = type, .device = device}};
     };
     using T = BufferTensorType;
-    const std::array entries{spec(B::DSV4_Q, maxRows, kHeads * kDim, T::FP32), spec(B::K_PROJ, maxRows, kDim, T::FP32),
-        spec(B::LOGITS, 1, kHeads, T::FP32), spec(B::DSV4_ATTN, maxRows, kHeads * kDim, T::FP32),
-        spec(B::DSV4_RAW_RING, kWindow, entry / sizeof(std::int32_t), T::INT32),
+    const std::array entries{spec(B::DSV4_Q, maxRows, heads * dim, T::FP32), spec(B::K_PROJ, maxRows, dim, T::FP32),
+        spec(B::LOGITS, 1, heads, T::FP32), spec(B::DSV4_ATTN, maxRows, heads * dim, T::FP32),
+        spec(B::DSV4_RAW_RING, window, entry / sizeof(std::int32_t), T::INT32),
         spec(B::DSPARK_VERIFY_PENDING_RAW, maxRows, entry / sizeof(std::int32_t), T::INT32)};
     const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
         .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
@@ -348,13 +386,27 @@ TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAn
         std::memcpy(tensor(id).raw_mutable_data(), bytes.data(), bytes.size());
         arena.markWritten(id, device, nullptr);
     };
-    upload(B::LOGITS, std::as_bytes(std::span(kSinks)));
+    upload(B::LOGITS, std::as_bytes(std::span(sinks)));
+    const ModelContextId targetId{920};
+    const WeightBinding sinkWeight{.identity = {.model_id = targetId, .canonical_name = "blk.0.attn_sinks.weight",
+        .layer = 0}, .tensor = &tensor(B::LOGITS), .immutable = true};
+    DeepSeekV4LayerWeights<const WeightBinding *> weights{};
+    weights.sinks = &sinkWeight;
+    PreparedWeightStore storeOwner(targetId);
+    const DeepSeekV4AuxiliaryState::ReadLayer original{.layer = 0, .ring = {&tensor(B::DSV4_RAW_RING), B::DSV4_RAW_RING, 0},
+        .participantLayer = 0};
     const auto f = [&](B id) { return Qwen4ExpFloatBinding(tensor(id), id); };
     const auto i = [&](B id) { return Qwen4ExpIntBinding(tensor(id), id); };
     const auto q = f(B::DSV4_Q), kv = f(B::K_PROJ), out = f(B::DSV4_ATTN);
-    const auto raw = i(B::DSV4_RAW_RING), pending = i(B::DSPARK_VERIFY_PENDING_RAW);
-    const auto rope = RopePolicy::make(kFormat.ropeDim, 10000.f, 0, 1.f, 32.f, 1.f);
+    const auto raw = i(B::DSV4_RAW_RING);
+    const auto rope = model.layer(0).rope;
     const auto kernels = createCPUDeepSeekV4Kernels();
+    const auto scale = 1.f / std::sqrt(static_cast<float>(dim));
+    const auto pack = [&](int pos, int capacity, const float *key, std::uint8_t *ring) {
+        const std::int32_t absolute = pos;
+        kernels->rawStore({.extent = {.rows = 1}, .format = format, .window = capacity,
+            .positions = &absolute, .kv = key, .ring = ring}, nullptr);
+    };
     DeviceGraphExecutor executor;
     executor.setArena(&arena);
     const auto context = IDeviceContext::create(device, 1);
@@ -362,25 +414,24 @@ TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAn
     std::int32_t frontier = 0;
     for (const int rows : {maxRows, 1})
     {
-        const Stage::Frame frame{rows, kContext, kWindow, {device, &frontier, 1}};
+        const Stage::Frame frame{rows, kContext, window, {device, &frontier, 1}};
         ComputeGraph graph;
-        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{kFormat, kv, {tensor(B::DSV4_RAW_RING), B::DSPARK_VERIFY_PENDING_RAW}}),
+        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{format, kv, {tensor(B::DSV4_RAW_RING), B::DSPARK_VERIFY_PENDING_RAW}}),
             std::invalid_argument);
-        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{kFormat, kv, raw}), std::invalid_argument);
-        graph.addNode("pack", std::make_unique<Stage>(device, arena, frame, Stage::PackRaw{kFormat, kv, pending}), device);
-        auto attend = std::make_unique<Stage>(device, arena, frame, Stage::Attend{kHeads, 0, 0, kFormat, kScale, rope,
-            q, kv, Qwen4ExpImmutableWeightBinding(tensor(B::LOGITS)), raw, rows > 1 ? std::optional(pending) : std::nullopt,
-            std::nullopt, std::nullopt, out});
-        EXPECT_EQ(std::ranges::any_of(attend->bufferContract().inputs, [](const auto &input) { return input.id == B::DSPARK_VERIFY_PENDING_RAW; }),
+        EXPECT_THROW((void)Stage(device, arena, frame, Stage::PackRaw{format, kv, raw}), std::invalid_argument);
+        graph.addNode("inputs", std::make_unique<ExternalVerifierInputs>(device), device);
+        const auto edges = appendDeepSeekV4CPUVerifierBankAttention(graph, arena, layout, model, 0, 0, original,
+            weights, storeOwner, rows, {device, &frontier, 1}, {B::NORMALIZED, "inputs", kv, "inputs"},
+            {q, out, "inputs", std::nullopt});
+        graph.setTerminalNode(edges.attention);
+        const auto *observed = dynamic_cast<const Stage *>(graph.getNode(edges.attention)->stage.get());
+        ASSERT_NE(observed, nullptr);
+        EXPECT_EQ(std::ranges::any_of(observed->bufferContract().inputs, [](const auto &input) { return input.id == B::DSPARK_VERIFY_PENDING_RAW; }),
             rows > 1);
-        const auto key = attend->graphCaptureVariantSignature();
-        auto *observed = attend.get();
-        graph.addNode("attention", std::move(attend), device);
-        graph.addDependency("attention", "pack");
-        graph.setTerminalNode("attention");
-        std::vector<std::uint8_t> ring(kWindow * entry), packed(maxRows * entry, 0xa5);
-        std::vector<float> qValues(maxRows * kHeads * kDim), kValues(maxRows * kDim), expected(qValues.size(), 197.f);
-        std::array<float, kDim> scratch{};
+        const auto key = observed->graphCaptureVariantSignature();
+        std::vector<std::uint8_t> ring(window * entry), packed(maxRows * entry, 0xa5);
+        std::vector<float> qValues(maxRows * heads * dim), kValues(maxRows * dim), expected(qValues.size(), 197.f);
+        std::vector<float> scratch(dim);
         for (const int start : {13, 0, 13})
         {
             SCOPED_TRACE(start);
@@ -393,7 +444,7 @@ TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAn
             for (int p = 0; p < start; ++p)
             {
                 fill(scratch, 1031u + p);
-                store(*kernels, p, kWindow, scratch.data(), ring.data());
+                pack(p, window, scratch.data(), ring.data());
             }
             upload(B::DSV4_Q, std::as_bytes(std::span(qValues)));
             upload(B::K_PROJ, std::as_bytes(std::span(kValues)));
@@ -407,17 +458,49 @@ TEST(DeepSeekV4CPUVerifierBankStageContract, ExactChildWritesOnlyTentativeRowsAn
             for (int r = 0; r < rows; ++r)
             {
                 const std::int32_t position = start + r;
-                const auto *kvRow = kValues.data() + r * kDim;
-                kernels->sparseAttention({.extent = {.rows = 1}, .heads = kHeads, .format = kFormat, .window = kWindow,
-                    .ratio = 0, .topK = 0, .access = CompressedAccess::None, .scale = kScale, .rope = rope, .positions = &position,
-                    .query = qValues.data() + r * kHeads * kDim, .chunkKV = kvRow, .rawRing = ring.data(), .pool = nullptr,
-                    .selected = nullptr, .sinks = kSinks.data(), .output = expected.data() + r * kHeads * kDim}, nullptr);
-                store(*kernels, position, kWindow, kvRow, ring.data());
-                store(*kernels, 0, 1, kvRow, packed.data() + r * entry);
+                const auto *kvRow = kValues.data() + r * dim;
+                kernels->sparseAttention({.extent = {.rows = 1}, .heads = heads, .format = format, .window = window,
+                    .ratio = 0, .topK = 0, .access = CompressedAccess::None, .scale = scale, .rope = rope, .positions = &position,
+                    .query = qValues.data() + r * heads * dim, .chunkKV = kvRow, .rawRing = ring.data(), .pool = nullptr,
+                    .selected = nullptr, .sinks = sinks.data(), .output = expected.data() + r * heads * dim}, nullptr);
+                pack(position, window, kvRow, ring.data());
+                pack(0, 1, kvRow, packed.data() + r * entry);
             }
             EXPECT_EQ(std::memcmp(tensor(B::DSPARK_VERIFY_PENDING_RAW).raw_data(), packed.data(), packed.size()), 0);
             EXPECT_EQ(std::memcmp(tensor(B::DSV4_ATTN).raw_data(), expected.data(), expected.size() * sizeof(float)), 0);
         }
     }
+}
+TEST(DeepSeekV4CPUVerifierTargetGraphContract, RefusesAnOrdinaryOrUnboundTargetForward)
+{
+    GraphConfig config;
+    config.default_device = DeviceId::cpu();
+    config.max_seq_len = 256;
+    DeepSeekV4GraphConfigBuilder::populateFromDirectory(deepSeekV4MetadataFixture(), config);
+    DeepSeekV4Graph ordinary(config);
+    ForwardInput input;
+    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    ForwardOutput output;
+    EXPECT_THROW((void)ordinary.buildForwardGraph(input, output), std::invalid_argument);
+
+    const auto &m = *config.deepseek_v4;
+    config.deepseek_v4_cpu_verifier = std::make_shared<const DeepSeekV4VerifierWorkspace>(
+        deepSeekV4ArchiveGeometry(m, config.max_seq_len),
+        DeepSeekV4VerifierWorkspaceGeometry{config.default_device, 4, m.heads(), m.headDim(), m.indexerTopK()});
+    EXPECT_THROW((void)DeepSeekV4Graph(config), std::invalid_argument);
+    config.grouped_mtp_verifier = true;
+    config.compute_all_position_logits = true;
+    DeepSeekV4Graph verifier(config);
+    input.execution_role = ForwardExecutionRole::MainInference;
+    EXPECT_THROW((void)verifier.buildForwardGraph(input, output), std::invalid_argument);
+    input.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    input.execution_phase = ForwardExecutionPhase::Decode;
+    input.device = config.default_device;
+    input.batch_size = 1;
+    input.seq_len = 2;
+    const std::array<std::int32_t, 2> tokens{1, 2}, positions{13, 14};
+    input.token_ids = tokens.data();
+    input.position_ids = positions.data();
+    EXPECT_THROW((void)verifier.buildForwardGraph(input, output), std::invalid_argument); // No original committed cache.
 }
 } // namespace llaminar2::test

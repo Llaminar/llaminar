@@ -22,9 +22,12 @@
  * Ordering: every consumer depends on its producers' node names. Persistent
  * window/state banks are read before they are overwritten (raw_store after
  * attention, comp_store after comp_pool), and wo_b waits for every bank writer
- * so the next layer cannot reuse the chunk scratch they read.
+ * so the next layer cannot reuse the chunk scratch they read. A separately
+ * admitted CPU verifier instead borrows those committed banks for reading and
+ * orders disjoint tentative producers before it returns.
  */
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4VerifierAttentionGraph.h"
 #include "DeepSeekV4AuxiliaryState.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4ImagePreprocess.h"
@@ -56,6 +59,17 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
         throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
     if (config_.default_device.is_rocm())
         throw std::invalid_argument(deepseek4::kROCmUnimplemented);
+    if (const auto &verifier = config_.deepseek_v4_cpu_verifier)
+    {
+        if (!config_.default_device.is_cpu() || verifier->geometry().device != config_.default_device ||
+            !config_.grouped_mtp_verifier || !config_.compute_all_position_logits ||
+            config_.attention_state_owner != AttentionStateOwner::ModelBanks || config_.live_mtp_request_batch_condition ||
+            config_.tp_ctx || config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() ||
+            config_.n_layers != config_.deepseek_v4->layers() ||
+            verifier->bankLayout().contextLimit() != config_.max_seq_len ||
+            verifier->bankLayout().rawWindow() != config_.deepseek_v4->window())
+            throw std::invalid_argument("DeepSeek-V4 CPU verifier requires one original target and exact grouped logits admission");
+    }
 }
 
 GraphSchema DeepSeekV4Graph::getSchema() const
@@ -86,8 +100,29 @@ void DeepSeekV4Graph::setArena(BufferArena *arena)
     }
 }
 
+ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
+{
+    const bool grouped = input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+    const auto &verifier = config_.deepseek_v4_cpu_verifier;
+    if (grouped != static_cast<bool>(verifier))
+        throw std::invalid_argument("DeepSeek-V4 grouped verifier requires its explicit exact target builder");
+    if (verifier &&
+        (input.execution_phase != ForwardExecutionPhase::Decode || input.batch_size != 1 ||
+         input.seq_len <= 0 || input.seq_len > verifier->geometry().maxRows ||
+         (input.bucket_seq_len > 0 && input.bucket_seq_len != input.seq_len) ||
+         (input.real_seq_len > 0 && input.real_seq_len != input.seq_len) ||
+         input.position_policy != ForwardPositionPolicy::ExplicitRows ||
+         input.sequence_lengths || input.sequence_lengths_device || input.device != verifier->geometry().device ||
+         !input.token_ids || !input.position_ids || input.device_state_publication_stream ||
+         !input.kv_cache || input.rehydrate_prefix_runtime_on_device))
+        throw std::invalid_argument("DeepSeek-V4 CPU verifier forward needs exact explicit rows and its original committed cache");
+    return Qwen35MoEGraph::buildForwardGraph(input, output);
+}
+
 void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
 {
+    if (config_.deepseek_v4_cpu_verifier)
+        throw std::logic_error("DeepSeek-V4 CPU verifier borrows the ordinary cache; it cannot attach another state owner");
     const auto *hybrid = dynamic_cast<const IHybridKVCache *>(&cache);
     if (config_.attention_state_owner != AttentionStateOwner::ModelBanks || !hybrid ||
         hybrid->kvLayerCount() != 0 || hybrid->gdnLayerCount() != 0 || cache.n_layers() != config_.n_layers ||
@@ -235,7 +270,6 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const std::string prefix = "layer" + std::to_string(layer_idx) + "_";
     const auto bindings = layerWeightBindingsForGraph(layer_idx);
     const auto &w = bindings.deepseek_v4;
-    const auto layout = stateLayout();
     ComputeGraph graph;
 
     auto read = addPreAttentionNorm(graph, prefix, buffers, layer.attn_norm, rows, layer_idx, device);
@@ -266,6 +300,30 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         return Qwen4ExpFloatBinding{tensor(role), buffers.idFor(role), element_offset * sizeof(float)};
     };
     const auto i32 = [&](BufferId role) { return Qwen4ExpIntBinding{tensor(role), buffers.idFor(role)}; };
+    if (const auto &verifier = config_.deepseek_v4_cpu_verifier)
+    {
+        const auto *owned = kv_cache ? dynamic_cast<const DeepSeekV4AuxiliaryState *>(kv_cache->auxiliaryState()) : nullptr;
+        if (stage_rows.liveRows || !arena_ || !prepared_weight_store_ || !owned || owned->device() != device ||
+            verifier->geometry().device != device || owned->archiveGeometry().contextTokens != verifier->bankLayout().contextLimit() ||
+            owned->archiveGeometry().layers.size() != verifier->bankLayout().layers())
+            throw std::invalid_argument("DeepSeek-V4 CPU verifier lost the original cache, arena or exact-row owner");
+        const auto original = owned->readLayer(layer_idx);
+        if (!original)
+            throw std::invalid_argument("DeepSeek-V4 CPU verifier has no original committed layer region");
+        const auto id = [&](BufferId role) { return buffers.idFor(role); };
+        // The parent publishes these same explicit positions from the
+        // pre-transaction frontier before entering any layer.
+        const auto projected = deepseek4::appendDeepSeekV4CPUVerifierAttentionLayer(graph, *arena_, *verifier, m, layer_idx,
+            original->participantLayer, *original, w, *prepared_weight_store_, rows, {device, positions_data, 1},
+            {device, positions_data, static_cast<std::size_t>(rows)},
+            {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
+             id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
+             id(BufferId::ATTN_PROJ)}, normalized);
+        const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, projected.output);
+        graph.setTerminalNode(terminal);
+        return graph;
+    }
+    const auto layout = stateLayout();
     const auto gain = [&](const WeightBinding *binding, const char *name) {
         if (!binding || !binding->tensor)
             throw std::invalid_argument(std::string("DeepSeek-V4 layer is missing ") + name);

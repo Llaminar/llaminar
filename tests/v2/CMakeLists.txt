@@ -10441,7 +10441,13 @@ add_v2_test(V2_Integration_DeepSeekV4CPUVerifierBankStageContract
         --gtest_filter=DeepSeekV4CPUVerifierBankStageContract.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
+add_v2_test(V2_Integration_DeepSeekV4CPUVerifierTargetGraphContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
+        --gtest_filter=DeepSeekV4CPUVerifierTargetGraphContract.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerifierTargetGraphContract
+    V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
     V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
     V2_Integration_DeepSeekV4CPUVerifierBankStageContract)
 
