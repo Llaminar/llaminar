@@ -10430,6 +10430,20 @@ add_v2_test(V2_Integration_DeepSeekV4DSparkCPUTargetSamplerReplay
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4DSparkVerificationReplay
     V2_Integration_DeepSeekV4DSparkCPUTargetSamplerReplay)
+if(HAVE_CUDA)
+    add_executable(v2_test_cuda_deepseek4_dspark_compact_verifier
+        integration/kernels/deepseek4/Test__CUDADeepSeekV4DSparkCompactVerifier.cpp "${DSV4_DSPARK_VERIFY_HEADER}")
+    target_include_directories(v2_test_cuda_deepseek4_dspark_compact_verifier PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures" ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+    target_link_libraries(v2_test_cuda_deepseek4_dspark_compact_verifier PRIVATE llaminar2_core CUDA::cudart GTest::gtest_main)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkCompactVerifierReplay
+        COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_compact_verifier>
+            --gtest_filter=CUDADeepSeekV4DSparkCompactVerifierReplay.OriginalPairLawsAndRetainedLiveGrid
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;Replay;ByteExact;Regression"
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkCompactVerifierReplay)
+endif()
 
 add_executable(v2_test_deepseek4_speculative_bank_publication
     unit/models/deepseek4/Test__DeepSeekV4SpeculativeBankPublication.cpp)
