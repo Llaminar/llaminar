@@ -1,6 +1,6 @@
 /**
  * @file FP32ArenaReshape.h
- * @brief Sealed, full-storage FP32 shape handles retaining one admitted arena owner.
+ * @brief Sealed FP32 matrix views retaining one admitted arena owner.
  *
  * Admission does not prepare GPU storage. The ordinary stage preparation hook
  * seals the root address and runtime generation before capture. There is no
@@ -28,8 +28,9 @@ public:
         const TensorBase *root; ///< Retained arena allocation authority, never an external pointer.
         BufferId buffer; ///< Original physical arena slot.
         DeviceId device; ///< Exact participant.
-        size_t bytes; ///< Complete root storage extent.
+        size_t bytes; ///< Matrix span, not the physical root capacity.
         std::array<size_t, 2> shape; ///< Immutable logical matrix geometry.
+        size_t byte_offset = 0; ///< Offset into the retained original root.
         bool operator==(const DeclarationIdentity &) const = default;
     };
     /** @brief Complete storage/shape identity for one prepared captured operand. */
@@ -63,12 +64,26 @@ public:
      */
     static FP32ArenaReshape fromArena(BufferArena &arena, BufferId root,
         const std::vector<size_t> &shape, DeviceId participant);
+    /**
+     * @brief Admit one contiguous matrix interval inside the original arena root.
+     * @param arena Existing canonical allocation and coherence owner.
+     * @param root Physical BufferId retained in stage read/write contracts.
+     * @param shape Positive matrix dimensions; their product is the exact view extent.
+     * @param byteOffset Aligned byte offset into the root, never an address.
+     * @param participant Exact CPU/CUDA/ROCm participant of the root.
+     * @return Cold metadata; its caller must seal prepared storage before capture.
+     * @details A submatrix is for prepared kernels. Whole-root transfers take
+     * the original BufferId; callers must not use a matrix interval as an
+     * independent transfer payload or publish unproduced rows as live.
+     */
+    static FP32ArenaReshape fromArenaRange(BufferArena &arena, BufferId root,
+        const std::vector<size_t> &shape, size_t byteOffset, DeviceId participant);
     /** @return Concrete FP32 operand preserving native kernel dynamic casts. */
     FP32Tensor &tensor() const;
     /** @return Canonical physical arena identity, never another allocated BufferId. */
     BufferId rootBuffer() const noexcept { return buffer_; }
-    /** @return Immutable whole-storage offset; this contract cannot express subranges. */
-    size_t byteOffset() const noexcept { return 0; }
+    /** @return Immutable byte offset of this logical matrix in its original root. */
+    size_t byteOffset() const;
     /** @brief Seal already-prepared addresses after ordinary arena preparation, outside capture. */
     void sealStorage() const;
     /** @brief Reject changed root/device/address/capacity/runtime generation after preparation. */

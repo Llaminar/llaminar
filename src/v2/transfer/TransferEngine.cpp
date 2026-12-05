@@ -4655,6 +4655,7 @@ namespace llaminar2
     {
         if (!src || !dst)
             return TransferResult::fail(TransferMethod::NOOP, "null tensor in copyActivation");
+        const auto srcBytes = src->size_bytes(), dstBytes = dst->size_bytes();
         src = src->transferStorageOwner();
         dst = dst->transferStorageOwner();
         if (!src || !dst ||
@@ -4667,7 +4668,11 @@ namespace llaminar2
         }
         if (bytes == 0)
             return TransferResult::ok(TransferMethod::NOOP);
-        if (bytes > src->size_bytes() || bytes > dst->size_bytes())
+        // This API copies an original root prefix. Resolving a matrix view
+        // for coherence must not silently erase the view's copy offset.
+        if (src->size_bytes() != srcBytes || dst->size_bytes() != dstBytes)
+            return TransferResult::fail(TransferMethod::NOOP, "activation copy requires original whole-root operands");
+        if (bytes > srcBytes || bytes > dstBytes)
             return TransferResult::fail(TransferMethod::NOOP,
                                         "activation copy exceeds tensor storage");
 

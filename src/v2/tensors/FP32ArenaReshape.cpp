@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 namespace llaminar2
 {
 namespace
@@ -44,10 +45,12 @@ size_t checkedBytes(const std::vector<size_t> &shape)
 class FP32StorageReshape final : public FP32Tensor
 {
 public:
-    /** @brief Construct metadata only after the factory authenticates root and complete extent. */
-    FP32StorageReshape(std::shared_ptr<FP32Tensor> root, const std::vector<size_t> &shape, BufferId buffer)
+    /** @brief Construct metadata only after the factory authenticates root and exact written interval. */
+    FP32StorageReshape(std::shared_ptr<FP32Tensor> root, const std::vector<size_t> &shape,
+                       BufferId buffer, size_t bytes, size_t offset)
         : FP32Tensor(shape, root->home_device(), MappedStorageConstructionTag{}),
-          root_(std::move(root)), root_shape_(root_->shape()), bytes_(root_->size_bytes()), buffer_(buffer) {}
+          root_(std::move(root)), root_shape_(root_->shape()), root_bytes_(root_->size_bytes()),
+          bytes_(bytes), offset_(offset), buffer_(buffer) {}
     /** @return The sole allocation/event/coherence owner; a stale sealed binding fails closed. */
     TensorBase *transferStorageOwner() override { validateIfSealed(); return root_.get(); }
     /** @return The same canonical root from const consumers. */
@@ -68,14 +71,18 @@ public:
     bool is_on_device(DeviceId device) const override { return root_->is_on_device(device); }
     /** @return Root host validity rather than dormant inherited fields. */
     bool isHostValid() const override { return root_->isHostValid(); }
-    /** @return Root address after sealed identity validation, without preparing or copying. */
-    void *gpu_data_ptr() override { validateIfSealed(); return root_->gpu_data_ptr(); }
-    /** @return Root address for native read-only consumers. */
-    const void *gpu_data_ptr() const override { validateIfSealed(); return root_->gpu_data_ptr(); }
-    /** @return Root terminal host observation, using its exact producer event. */
-    const float *data() const override { validateIfSealed(); return root_->data(); }
-    /** @return Root mutable host storage after existing event/coherence acquisition. */
-    float *mutable_data() override { validateIfSealed(); return root_->mutable_data(); }
+    /** @return View start after sealed identity validation, without preparing or copying. */
+    void *gpu_data_ptr() override
+    { validateIfSealed(); return atOffset(static_cast<std::byte *>(root_->gpu_data_ptr()), offset_); }
+    /** @return View start for native read-only consumers. */
+    const void *gpu_data_ptr() const override
+    { validateIfSealed(); return atOffset(static_cast<const std::byte *>(std::as_const(*root_).gpu_data_ptr()), offset_); }
+    /** @return The selected matrix after the root's terminal host observation. */
+    const float *data() const override
+    { validateIfSealed(); return atOffset(root_->data(), offset_ / sizeof(float)); }
+    /** @return The selected matrix after acquiring the original mutable host storage. */
+    float *mutable_data() override
+    { validateIfSealed(); return atOffset(root_->mutable_data(), offset_ / sizeof(float)); }
     /**
      * @brief Prepare the retained root through the public transfer authority.
      * @param target Exact participant admitted for this immutable reshape.
@@ -164,28 +171,33 @@ public:
     {
         validateRoot();
         validateIfSealed();
-        return {root_.get(), buffer_, home_device(), bytes_, {shape()[0], shape()[1]}};
+        return {root_.get(), buffer_, home_device(), bytes_, {shape()[0], shape()[1]}, offset_};
     }
     /** @return Immutable complete capture key borrowed from the retained view. */
     FP32ArenaReshape::CaptureIdentity identity() const
     {
         validate();
-        return {root_.get(), buffer_, home_device(), seal_->address, bytes_, 0, {shape()[0], shape()[1]}, seal_->generation};
+        return {root_.get(), buffer_, home_device(), atOffset(static_cast<const std::byte *>(seal_->address), offset_),
+                bytes_, offset_, {shape()[0], shape()[1]}, seal_->generation};
     }
 protected:
     /** @return Already-owned host bytes, without observing or repairing live device data. */
-    void *raw_host_data_ptr() override { validateIfSealed(); return const_cast<void *>(root_->raw_data()); }
-    /** @return Root host backing used by the canonical transfer authority. */
-    const void *raw_host_data_ptr() const override { validateIfSealed(); return root_->raw_data(); }
+    void *raw_host_data_ptr() override
+    { validateIfSealed(); return atOffset(static_cast<std::byte *>(root_->raw_host_data_ptr()), offset_); }
+    /** @return Already-owned host matrix bytes, not a transfer operation. */
+    const void *raw_host_data_ptr() const override
+    { validateIfSealed(); return atOffset(static_cast<const std::byte *>(root_->raw_data()), offset_); }
 private:
     struct Seal { const void *address; std::uint64_t generation; };
+    /** @return Subview address, or null until its original storage is materialized. */
+    template <class T> static T *atOffset(T *base, size_t offset) { return base ? base + offset : nullptr; }
     /** @brief Reject stale state only after the normal preparation seal exists. */
     void validateIfSealed() const { if (seal_) validate(); }
     /** @brief Validate root lifetime, complete shape and storage policy without requiring a GPU pointer. */
     void validateRoot() const
     {
         if (!root_ || root_->transferStorageOwner() != root_.get() || root_->is_view() ||
-            root_->shape() != root_shape_ || root_->size_bytes() != bytes_ || root_->is_raw_data_released() ||
+            root_->shape() != root_shape_ || root_->size_bytes() != root_bytes_ || root_->is_raw_data_released() ||
             root_->isMapped() || root_->memoryResidency() != MemoryResidency::STANDARD)
             throw std::logic_error("Arena reshape lost its immutable ordinary FP32 root");
     }
@@ -196,20 +208,36 @@ private:
     }
     std::shared_ptr<FP32Tensor> root_;
     const std::vector<size_t> root_shape_;
-    const size_t bytes_;
+    const size_t root_bytes_, bytes_, offset_;
     const BufferId buffer_;
     std::optional<Seal> seal_;
 };
 FP32ArenaReshape FP32ArenaReshape::fromArena(BufferArena &arena, BufferId id,
     const std::vector<size_t> &shape, DeviceId participant)
 {
+    auto result = fromArenaRange(arena, id, shape, 0, participant);
+    if (result.tensor().size_bytes() != result.tensor().transferStorageOwner()->size_bytes())
+        throw std::invalid_argument("Arena reshape requires the whole root extent");
+    return result;
+}
+
+FP32ArenaReshape FP32ArenaReshape::fromArenaRange(BufferArena &arena, BufferId id,
+    const std::vector<size_t> &shape, size_t offset, DeviceId participant)
+{
     const size_t bytes = checkedBytes(shape);
     auto root = std::dynamic_pointer_cast<FP32Tensor>(arena.getSharedTensor(id));
     if (!root || arena.getTensor(id) != root.get() || root->transferStorageOwner() != root.get() ||
-        root->is_view() || root->is_raw_data_released() || root->isMapped() || root->memoryResidency() != MemoryResidency::STANDARD ||
-        root->home_device() != participant || root->size_bytes() != bytes)
-        throw std::invalid_argument("Arena reshape requires one owned ordinary FP32 root, exact device and whole extent");
-    return FP32ArenaReshape(std::make_shared<FP32StorageReshape>(std::move(root), shape, id), id);
+        root->is_view() || root->is_raw_data_released() || root->isMapped() ||
+        root->memoryResidency() != MemoryResidency::STANDARD ||
+        !participant.is_valid() || root->home_device() != participant || offset % sizeof(float) ||
+        offset > root->size_bytes() || bytes > root->size_bytes() - offset)
+        throw std::invalid_argument("Arena matrix interval requires one ordinary FP32 root, exact device and aligned extent");
+    return FP32ArenaReshape(std::make_shared<FP32StorageReshape>(std::move(root), shape, id, bytes, offset), id);
+}
+
+size_t FP32ArenaReshape::byteOffset() const
+{
+    return declarationIdentity().byte_offset;
 }
 FP32Tensor &FP32ArenaReshape::tensor() const
 {
