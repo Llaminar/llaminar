@@ -14,6 +14,9 @@
 #include "../../deepseek4/DeepSeekV4Kernels.h"
 #include "../../deepseek4/DeepSeekV4DSparkKernels.h"
 #include "../../deepseek4/DeepSeekV4Math.h"
+#include "../../deepseek4/DeepSeekV4VerifierCompressor.h"
+#include "../../deepseek4/DeepSeekV4VerifierIndexer.h"
+#include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include "../../../utils/OpenMPUtils.h"
 
 #include <algorithm>
@@ -21,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -145,6 +149,159 @@ private:
     int dim_;
     float scale_, maximum_;
     float denominator_ = 1.0f;
+};
+
+/** @brief Check typed source/output spans as complete half-open byte ranges before a workshare. */
+bool overlaps(std::span<const std::byte> x, std::span<const std::byte> y)
+{
+    const std::less<const void *> before;
+    return !x.empty() && !y.empty() && before(x.data(), y.data() + y.size()) && before(y.data(), x.data() + x.size());
+}
+
+/**
+ * @brief Pool one original compressed block, keeping the arithmetic independent of its storage owner.
+ * @details A regular decode reader and the speculative bank reader differ only
+ * in address translation. Preserve the literal serial channel loop, skip the
+ * nonexistent left block of the first CSA record, and use one QAT/pack.
+ */
+template <class KV, class Score>
+void writeCompressedRecord(const CompressorGeometry &g, int block, RopePolicy rope, float eps,
+                            const float *gain, KV kvAt, Score scoreAt, std::uint8_t *entry)
+{
+    float out[kMaxHeadDim];
+    const int d = g.headDim, first = block * g.ratio, entries = g.overlap() ? 2 * g.ratio : g.ratio;
+    for (int c = 0; c < d; ++c)
+    {
+        // Entries: [previous block, first half] (overlap) then [this block, own half].
+        float m = -std::numeric_limits<float>::infinity();
+        for (int e = 0; e < entries; ++e)
+        {
+            const bool prev = g.overlap() && e < g.ratio;
+            const int p = prev ? first - g.ratio + e : first + (g.overlap() ? e - g.ratio : e);
+            if (p < 0) continue;
+            m = std::max(m, scoreAt(p, prev ? c : (g.overlap() ? d + c : c)));
+        }
+        float sum = 0.0f, acc = 0.0f;
+        for (int e = 0; e < entries; ++e)
+        {
+            const bool prev = g.overlap() && e < g.ratio;
+            const int p = prev ? first - g.ratio + e : first + (g.overlap() ? e - g.ratio : e);
+            if (p < 0) continue;
+            const int channel = prev ? c : (g.overlap() ? d + c : c);
+            const float w = expf(scoreAt(p, channel) - m);
+            sum += w;
+            acc += w * kvAt(p, channel);
+        }
+        out[c] = acc / sum;
+    }
+    double ss = 0.0;
+    for (int c = 0; c < d; ++c) ss += static_cast<double>(out[c]) * out[c];
+    const float inv = 1.0f / sqrtf(static_cast<float>(ss / d) + eps);
+    for (int c = 0; c < d; ++c) out[c] = out[c] * inv * gain[c];
+    rotateTail(out, d, rope, first, false);
+    if (g.stream == CompressedStream::Attention)
+        qat::packKVEntry({d, g.ropeDim}, out, entry);
+    else
+    {
+        qat::hadamard(out, d);
+        qat::packIndexerKey({d}, out, entry);
+    }
+}
+
+/** @return Original indexer score: one E2M1 decode, independent exact per-head dot and ordered FMA fold. */
+float scorePackedIndexerKey(PackedIndexerKeyFormat format, const std::uint8_t *entry, const float *query,
+                           const float *weights, int heads, float weightScale)
+{
+    const int dim = format.headDim, blocks = format.scaleCount();
+    float key[kMaxHeadDim], scale[kMaxHeadDim / kFP4BlockSize];
+    for (int c = 0; c < dim; c += 2)
+    {
+        key[c] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] & 0xFu));
+        key[c + 1] = qat::decodeE2M1(static_cast<std::uint8_t>(entry[c / 2] >> 4));
+    }
+    for (int j = 0; j < blocks; ++j)
+        scale[j] = qat::exp2i(static_cast<int>(entry[format.scaleOffset() + j]) - 127);
+    float score = 0.0f;
+    for (int h = 0; h < heads; ++h)
+    {
+        const float *qh = query + static_cast<std::size_t>(h) * dim;
+        float dot = 0.0f;
+        for (int j = 0; j < blocks; ++j)
+        {
+            float partial = 0.0f;
+            for (int i = j * kFP4BlockSize; i < (j + 1) * kFP4BlockSize; ++i)
+                partial = qat::fmaRn(qh[i], key[i], partial);
+            dot = qat::fmaRn(partial, scale[j], dot);
+        }
+        score = qat::indexerAccumulate(score, dot, weights[h], weightScale);
+    }
+    return score;
+}
+
+/** @return True when a key sorts before the other in the ordinary CPU indexer. */
+bool betterIndexerKey(float left, int leftId, float right, int rightId) noexcept
+{
+    return left > right || (left == right && leftId < rightId);
+}
+
+/** @brief Keep the worst of a row's selected set at the root of a borrowed, bounded heap. */
+class VerifierIndexerHeap
+{
+public:
+    /** @brief The caller binds two exclusive equally sized arrays, already admitted for this row. */
+    VerifierIndexerHeap(float *scores, std::int32_t *ids, int capacity)
+        : scores_(scores), ids_(ids), capacity_(static_cast<std::size_t>(capacity)) {}
+
+    /** @brief Insert one scored original block or replace the worst selected block, without allocation. */
+    void consider(float score, int id)
+    {
+        if (count_ < capacity_)
+        {
+            auto at = count_++;
+            scores_[at] = score; ids_[at] = id;
+            while (at > 0)
+            {
+                const auto parent = (at - 1) / 2;
+                if (!better(parent, at)) break;
+                swap(parent, at);
+                at = parent;
+            }
+            return;
+        }
+        if (!betterIndexerKey(score, id, scores_[0], ids_[0])) return;
+        scores_[0] = score; ids_[0] = id;
+        std::size_t at = 0;
+        while (at < count_ / 2)
+        {
+            auto child = 2 * at + 1;
+            if (child + 1 < count_ && better(child, child + 1)) ++child;
+            if (!better(at, child)) break;
+            swap(at, child);
+            at = child;
+        }
+    }
+
+    /** @brief Retire heap ordering and publish ascending original block IDs and required sentinel slots. */
+    void publish()
+    {
+        std::sort(ids_, ids_ + count_);
+        std::fill(ids_ + count_, ids_ + capacity_, -1);
+    }
+
+private:
+    /** @return Score/ID ordering of two entries already in the heap. */
+    bool better(std::size_t a, std::size_t b) const noexcept
+    { return betterIndexerKey(scores_[a], ids_[a], scores_[b], ids_[b]); }
+
+    /** @brief Move the score and original identity together. */
+    void swap(std::size_t a, std::size_t b) noexcept
+    {
+        std::swap(scores_[a], scores_[b]); std::swap(ids_[a], ids_[b]);
+    }
+
+    float *scores_;
+    std::int32_t *ids_;
+    std::size_t capacity_, count_ = 0;
 };
 
 class CPUDeepSeekV4Kernels final : public IDeepSeekV4Kernels
@@ -609,6 +766,183 @@ public:
     }
 };
 } // namespace
+
+void runCPUDeepSeekV4VerifierCompressor(const DeepSeekV4CPUVerifierCompressor &a)
+{
+    const auto in = a.frame.inputs();
+    const auto &g = a.geometry;
+    require(a.frame.valid() && (g.ratio == 4 || g.ratio == 128) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
+            (g.stream == CompressedStream::Attention ? PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim
+                : g.stream == CompressedStream::Indexer && g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()),
+            "verifier compressor has foreign stream, input extent or packed geometry");
+    const auto completed = a.frame.pendingPoolRows(g.ratio, in.size());
+    const int width = g.projectionWidth();
+    const auto bytes = static_cast<std::size_t>(g.entryBytes());
+    const auto projected = static_cast<std::size_t>(in.size()) * width;
+    const auto carry = static_cast<std::size_t>(g.stateRows()) * width;
+    require(completed.end <= g.poolRows && a.pendingPool.size() == static_cast<std::size_t>(completed.size()) * bytes &&
+            a.gain.size() == static_cast<std::size_t>(g.headDim) && a.ape.size() == static_cast<std::size_t>(g.ratio) * width &&
+            a.pendingKV.size() == projected && a.pendingScore.size() == projected &&
+            a.committedKV.size() == carry && a.committedScore.size() == carry,
+            "verifier compressor needs exact disjoint carry, projection and completed-pool views");
+    const auto scores = std::as_bytes(a.pendingScore), records = std::as_bytes(a.pendingPool);
+    require(!overlaps(scores, records), "verifier compressor score and pool outputs alias");
+    for (const auto source : {std::as_bytes(a.pendingKV), std::as_bytes(a.ape), std::as_bytes(a.gain),
+            std::as_bytes(a.committedKV), std::as_bytes(a.committedScore)})
+        require(!overlaps(source, scores) && !overlaps(source, records), "verifier compressor output aliases a read owner");
+    // The projected KV already lives in pending backing. Materialize score +
+    // APE exactly once, in the slot that the accepted-prefix copier will read.
+    forTasks(in.size(), [&](int row) {
+        float *score = a.pendingScore.data() + static_cast<std::size_t>(row) * width;
+        const float *ape = a.ape.data() + static_cast<std::size_t>((in.begin + row) % g.ratio) * width;
+        for (int c = 0; c < width; ++c) score[c] = score[c] + ape[c];
+    });
+    // Unlike ordinary chunk pooling, no tasks run for incomplete blocks. A
+    // block can read past any number of previous tentative input rows without
+    // the original ring having advanced or been shadow-copied.
+    if (completed.size() == 0) return;
+    forTasks(completed.size(), [&](int i) {
+        const int block = completed.begin + i;
+        const auto read = [&](std::span<const float> committed, std::span<const float> pending, int p, int c) {
+            const auto address = a.frame.compressorInput(g.ratio, block, p);
+            const auto owner = address.bank == DeepSeekV4VerifierBank::Committed ? committed : pending;
+            return owner[static_cast<std::size_t>(address.row) * width + c];
+        };
+        const auto kvAt = [&](int p, int c) { return read(a.committedKV, a.pendingKV, p, c); };
+        const auto scoreAt = [&](int p, int c) { return read(a.committedScore, a.pendingScore, p, c); };
+        writeCompressedRecord(g, block, a.rope, a.eps, a.gain.data(), kvAt, scoreAt,
+                              a.pendingPool.data() + static_cast<std::size_t>(i) * bytes);
+    });
+}
+
+void runCPUDeepSeekV4VerifierIndexer(const DeepSeekV4CPUVerifierIndexer &a)
+{
+    constexpr int ratio = 4;
+    const auto in = a.frame.inputs();
+    require(a.frame.valid() && a.heads > 0 && a.topK > 0 && in.size() <= std::numeric_limits<int>::max() / a.heads &&
+            a.format.valid() && a.format.headDim <= kMaxHeadDim, "verifier indexer requires exact rows, heads and key format");
+    const auto completed = a.frame.pendingPoolRows(ratio, in.size());
+    const auto entry = static_cast<std::size_t>(a.format.entryBytes());
+    const auto queryHeads = static_cast<std::size_t>(in.size()) * a.heads;
+    const auto candidates = static_cast<std::size_t>(in.size()) * a.topK;
+    require(a.weights.size() == queryHeads && a.queries.size() == queryHeads * a.format.headDim &&
+            a.topScores.size() == candidates && a.selected.size() == candidates &&
+            a.pool.committed.size() == static_cast<std::size_t>(completed.begin) * entry &&
+            a.pool.pending.size() == static_cast<std::size_t>(completed.size()) * entry,
+            "verifier indexer needs exact live sources and bounded per-row selection storage");
+    const auto ids = std::as_bytes(a.selected), heap = std::as_bytes(a.topScores);
+    require(!overlaps(ids, heap) && !overlaps(std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)),
+            "verifier indexer has aliased physical owners");
+    for (const auto source : {std::as_bytes(a.weights), std::as_bytes(a.queries),
+            std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)})
+        require(!overlaps(ids, source) && !overlaps(heap, source), "verifier indexer selection aliases a read owner");
+    forTasks(in.size(), [&](int r) {
+        const int position = in.begin + r;
+        const auto firstHead = static_cast<std::size_t>(r) * a.heads;
+        const auto offset = static_cast<std::size_t>(r) * a.topK;
+        const auto *q = a.queries.data() + firstHead * a.format.headDim;
+        const auto *w = a.weights.data() + firstHead;
+        VerifierIndexerHeap selected(a.topScores.data() + offset, a.selected.data() + offset, a.topK);
+        for (int block = 0; block < (position + 1) / ratio; ++block)
+        {
+            const auto address = a.frame.pool(ratio, position, block);
+            const auto owner = address.bank == DeepSeekV4VerifierBank::Committed ? a.pool.committed : a.pool.pending;
+            const auto *key = owner.data() + static_cast<std::size_t>(address.row) * entry;
+            selected.consider(scorePackedIndexerKey(a.format, key, q, w, a.heads, a.weightScale), block);
+        }
+        selected.publish();
+    });
+}
+
+void runCPUDeepSeekV4VerifierPackRaw(DeepSeekV4VerifierFrame frame, PackedKVEntryFormat format,
+    std::span<const float> currentKeys, std::span<std::uint8_t> pendingRaw)
+{
+    const int rows = frame.inputs().size();
+    require(frame.valid() && format.valid() && format.headDim <= kMaxHeadDim,
+            "verifier raw packing requires exact live rows and original packed format");
+    const auto stride = static_cast<std::size_t>(format.entryBytes());
+    require(currentKeys.size() == static_cast<std::size_t>(rows) * format.headDim &&
+            pendingRaw.size() == static_cast<std::size_t>(rows) * stride &&
+            !overlaps(std::as_bytes(currentKeys), std::as_bytes(pendingRaw)),
+            "verifier raw packing needs distinct rows, never a committed-ring view");
+    forTasks(rows, [&](int row) {
+        qat::packKVEntry(format, currentKeys.data() + static_cast<std::size_t>(row) * format.headDim,
+                        pendingRaw.data() + static_cast<std::size_t>(row) * stride);
+    });
+}
+
+void runCPUDeepSeekV4VerifierSparseAttention(const DeepSeekV4CPUVerifierSparseAttention &a)
+{
+    const auto in = a.frame.inputs();
+    require(a.frame.valid() && a.heads > 0 && in.size() <= std::numeric_limits<int>::max() / a.heads &&
+            a.format.valid() && a.format.headDim <= kMaxHeadDim && a.format.ropeDim == a.rope.ropeDim,
+            "verifier sparse attention requires exact rows, heads and native key geometry");
+    require((a.ratio == 0 || a.ratio == 4 || a.ratio == 128) &&
+            (a.ratio == 4 ? a.topK > 0 : a.topK == 0), "verifier sparse attention has a foreign mask policy");
+    const auto product = [](std::size_t x, std::size_t y) {
+        require(y == 0 || x <= std::numeric_limits<std::size_t>::max() / y,
+                "verifier sparse attention operand extent overflow");
+        return x * y;
+    };
+    const int dim = a.format.headDim, tasks = in.size() * a.heads;
+    const auto values = product(tasks, dim), entry = static_cast<std::size_t>(a.format.entryBytes());
+    const auto completed = a.frame.pendingPoolRows(a.ratio, in.size());
+    require(a.queries.size() == values && a.output.size() == values &&
+            a.currentKeys.size() == product(in.size(), dim) && a.sinks.size() == static_cast<std::size_t>(a.heads) &&
+            a.selected.size() == product(in.size(), a.topK) && a.raw.committed.size() == product(a.frame.rawWindow(), entry) &&
+            a.raw.pending.size() == product(in.size() - 1, entry) &&
+            a.pool.committed.size() == product(completed.begin, entry) && a.pool.pending.size() == product(completed.size(), entry),
+            "verifier sparse attention must bind both original and exact pending key views");
+    const auto target = std::as_bytes(a.output);
+    for (const auto source : {std::as_bytes(a.queries), std::as_bytes(a.currentKeys), std::as_bytes(a.sinks),
+            std::as_bytes(a.raw.committed), std::as_bytes(a.raw.pending), std::as_bytes(a.pool.committed),
+            std::as_bytes(a.pool.pending), std::as_bytes(a.selected)})
+        require(!overlaps(source, target), "verifier sparse attention output aliases a read owner");
+    require(!overlaps(std::as_bytes(a.raw.committed), std::as_bytes(a.raw.pending)) &&
+            !overlaps(std::as_bytes(a.pool.committed), std::as_bytes(a.pool.pending)),
+            "verifier sparse attention pending keys may not borrow committed storage");
+    // Validate CSA selection once per slot, not once per head; no worker may
+    // throw from inside the OpenMP team or address an uncompleted pool row.
+    if (a.ratio == 4)
+        for (int r = 0; r < in.size(); ++r)
+        {
+            int previous = -1;
+            bool padding = false;
+            for (const int block : a.selected.subspan(static_cast<std::size_t>(r) * a.topK, a.topK))
+            {
+                if (block == -1) { padding = true; continue; }
+                require(!padding && block > previous && block < (in.begin + r + 1) / a.ratio,
+                        "verifier sparse attention selection is not the original sorted visible set");
+                previous = block;
+            }
+        }
+    forTasks(tasks, [&](int task) {
+        const int row = task / a.heads, head = task % a.heads, position = in.begin + row;
+        const auto offset = static_cast<std::size_t>(task) * dim;
+        float decoded[kMaxHeadDim];
+        SinkAttentionFold fold(a.queries.data() + offset, a.output.data() + offset, dim, a.scale, a.sinks[head]);
+        const auto attend = [&](DeepSeekV4VerifierRowAddress address, DeepSeekV4VerifierPackedKeys banks) {
+            const auto bank = address.bank == DeepSeekV4VerifierBank::Committed ? banks.committed : banks.pending;
+            decodeKVEntry(a.format, bank.data() + static_cast<std::size_t>(address.row) * entry, decoded);
+            fold.add(decoded);
+        };
+        // Exact ordinary M=1 order: chronological packed history, own
+        // current unmaterialized key, then original compressed pool order.
+        const auto past = a.frame.rawPositions(position);
+        for (int p = past.begin; p < position; ++p) attend(a.frame.raw(position, p), a.raw);
+        fold.add(a.currentKeys.data() + static_cast<std::size_t>(row) * dim);
+        if (a.ratio == 128)
+            for (int block = 0; block < (position + 1) / a.ratio; ++block)
+                attend(a.frame.pool(a.ratio, position, block), a.pool);
+        else if (a.ratio == 4)
+            for (const int block : a.selected.subspan(static_cast<std::size_t>(row) * a.topK, a.topK))
+            {
+                if (block < 0) break;
+                attend(a.frame.pool(a.ratio, position, block), a.pool);
+            }
+        fold.finish(a.rope, position);
+    });
+}
 
 void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std::span<float> decodedContext)
 {

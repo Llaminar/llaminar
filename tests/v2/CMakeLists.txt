@@ -10418,6 +10418,27 @@ add_v2_test(V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4VerifierBankPublicationCPUContract)
 
+add_executable(v2_test_deepseek4_cpu_verifier_target_arithmetic
+    integration/kernels/deepseek4/Test__DeepSeekV4CPUVerifierTargetArithmetic.cpp)
+target_link_libraries(v2_test_deepseek4_cpu_verifier_target_arithmetic PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
+        --gtest_filter=DeepSeekV4CPUVerifierSparseAttention.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
+        --gtest_filter=DeepSeekV4CPUVerifierCompressor.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_verifier_target_arithmetic>
+        --gtest_filter=DeepSeekV4CPUVerifierIndexer.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUVerifierSparseAttentionSerialByteContract
+    V2_Integration_DeepSeekV4CPUVerifierCompressorSerialByteContract V2_Integration_DeepSeekV4CPUVerifierIndexerSerialByteContract)
+
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"
     COMMAND ${CMAKE_COMMAND}
