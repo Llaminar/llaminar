@@ -10374,9 +10374,16 @@ target_include_directories(v2_test_deepseek4_speculative_bank_publication PRIVAT
 target_link_libraries(v2_test_deepseek4_speculative_bank_publication PRIVATE GTest::gtest_main)
 add_v2_test(V2_Integration_DeepSeekV4SpeculativeBankPublicationContract
     COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_bank_publication>
+        --gtest_filter=DeepSeekV4SpeculativeBank*.*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Contract"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4SpeculativeBankPublicationContract)
+add_v2_test(V2_Integration_DeepSeekV4VerifierWorkspaceContract
+    COMMAND $<TARGET_FILE:v2_test_deepseek4_speculative_bank_publication>
+        --gtest_filter=DeepSeekV4VerifierWorkspaceContract.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;MTP;Contract"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_DeepSeekV4SpeculativeBankPublicationContract V2_Integration_DeepSeekV4VerifierWorkspaceContract)
 
 set(DSV4_VISION_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV4VisionEncoderGolden.generated.h")
 add_custom_command(OUTPUT "${DSV4_VISION_GOLDEN_HEADER}"

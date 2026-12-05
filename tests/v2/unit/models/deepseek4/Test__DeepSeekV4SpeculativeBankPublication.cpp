@@ -7,6 +7,7 @@
  * expected final backing for every prefix, including invisible/rejected rows.
  */
 #include "models/deepseek4/DeepSeekV4SpeculativeBankPublicationCPU.h"
+#include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -263,5 +264,86 @@ TEST(DeepSeekV4SpeculativeBankPublicationContract, RejectsInvalidGeometry)
     EXPECT_EQ(shortContext.committedRows(2, Bank::AttentionPool), 0);
     model.kvEntryBytes = std::numeric_limits<std::size_t>::max() & ~std::size_t{3};
     EXPECT_THROW((DeepSeekV4SpeculativeBankLayout(model, 2)), std::overflow_error);
+}
+/** @test Verifier state survives across layers; exact scratch roots are shared only inside one participant. */
+TEST(DeepSeekV4VerifierWorkspaceContract, QuotesDistinctPendingRootsAndOneSerialScratchSet)
+{
+    using namespace deepseek4;
+    constexpr int rows = 13, heads = 17, depth = 128, topK = 7;
+    const auto target = fixtureGeometry();
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(5)})
+    {
+        const DeepSeekV4VerifierWorkspace workspace(target, {device, rows, heads, depth, topK});
+        ASSERT_EQ(workspace.entries().size(), device.is_cpu() ? 9u : 11u);
+        std::set<BufferId> registered;
+        const auto find = [&](BufferId id) -> const GraphArenaStorageEntry & {
+            const auto entries = workspace.entries();
+            const auto it = std::ranges::find(entries, id, &GraphArenaStorageEntry::id);
+            if (it == entries.end()) throw std::invalid_argument("missing expected verifier root");
+            return *it;
+        };
+        for (const auto &entry : workspace.entries())
+        {
+            EXPECT_TRUE(registered.insert(entry.id).second);
+            EXPECT_EQ(entry.descriptor.device, device);
+            EXPECT_EQ(entry.descriptor.name, bufferIdName(entry.id));
+        }
+        for (std::size_t k = 0; k < count; ++k)
+        {
+            const auto bank = static_cast<DeepSeekV4PendingBank>(k);
+            const auto root = workspace.pending(0, bank).root;
+            std::size_t previousEnd = 0;
+            for (std::size_t layer = 0; layer < target.layers.size(); ++layer)
+            {
+                const auto next = workspace.pending(layer, bank);
+                EXPECT_EQ(next.root, root);
+                if (next.view.capacityRows)
+                {
+                    EXPECT_EQ(next.view.offsetBytes, previousEnd);
+                    EXPECT_EQ(next.view.rowBytes, rowBytes(target, target.layers[layer], bank));
+                    previousEnd += next.view.allocationBytes();
+                }
+            }
+            const auto &description = find(root).descriptor;
+            EXPECT_EQ(description.role, BufferRole::INOUT);
+            EXPECT_EQ(description.sizeBytes(), previousEnd);
+        }
+        EXPECT_EQ(find(BufferId::DSPARK_VERIFY_IDX_SELECTED).descriptor.sizeBytes(), rows * topK * sizeof(std::int32_t));
+        EXPECT_EQ(find(BufferId::DSPARK_VERIFY_IDX_SCORES).descriptor.sizeBytes(),
+            rows * (device.is_cpu() ? topK : target.contextTokens / 4) * sizeof(float));
+        if (device.is_cuda())
+        {
+            EXPECT_EQ(find(BufferId::DSPARK_VERIFY_WORK_OFFSETS).descriptor.sizeBytes(), (rows + 1) * sizeof(std::int32_t));
+            EXPECT_EQ(find(BufferId::DSPARK_VERIFY_ATTN_PARTIALS).descriptor.sizeBytes(),
+                rows * 2 * 4 * 16 * (depth + 2) * sizeof(float));
+        }
+        else
+        {
+            EXPECT_FALSE(registered.contains(BufferId::DSPARK_VERIFY_WORK_OFFSETS));
+            EXPECT_FALSE(registered.contains(BufferId::DSPARK_VERIFY_ATTN_PARTIALS));
+        }
+    }
+}
+
+/** @test No registerable pool/score or indexer scratch is invented for absent layer streams. */
+TEST(DeepSeekV4VerifierWorkspaceContract, EmptyPhysicalBanksAreNotRegistered)
+{
+    using namespace deepseek4;
+    auto none = fixtureGeometry(1);
+    none.layers = {{0, 0, 0}};
+    const DeepSeekV4VerifierWorkspace rawOnly(none, {DeviceId::cpu(), 1, 257, 128, 0});
+    ASSERT_EQ(rawOnly.entries().size(), 1u);
+    EXPECT_EQ(rawOnly.entries().front().id, BufferId::DSPARK_VERIFY_PENDING_RAW);
+
+    auto incomplete = fixtureGeometry(3);
+    const DeepSeekV4VerifierWorkspace noPool(incomplete, {DeviceId::cuda(0), 3, 5, 128, 11});
+    EXPECT_EQ(noPool.pending(1, DeepSeekV4PendingBank::AttentionPool).view.capacityRows, 0);
+    EXPECT_FALSE(std::ranges::any_of(noPool.entries(), [](const auto &e) {
+        return e.id == BufferId::DSPARK_VERIFY_PENDING_ATTN_POOL || e.id == BufferId::DSPARK_VERIFY_PENDING_IDX_POOL ||
+               e.id == BufferId::DSPARK_VERIFY_IDX_SCORES;
+    }));
+    EXPECT_FALSE(noPool.bankLayout().frame(2, 2).valid());
+    EXPECT_THROW((DeepSeekV4VerifierWorkspace(incomplete, {DeviceId::cpu(), 1, 2, 128, 0})), std::invalid_argument);
+    EXPECT_THROW((DeepSeekV4VerifierWorkspace(incomplete, {DeviceId::rocm(0), 1, 2, 128, 11})), std::invalid_argument);
 }
 } // namespace llaminar2::test

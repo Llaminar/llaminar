@@ -263,6 +263,17 @@ namespace llaminar2
         DSV4_ROUTE_IDS, ///< Routed expert ids [rows, top_k] (INT32).
         DSV4_ROUTE_WEIGHTS, ///< Routing weights [rows, top_k].
         DSV4_ROUTER_LOGITS, ///< Router GEMM output [rows, experts].
+        DSPARK_VERIFY_PENDING_RAW, ///< Exact tentative rows in the original raw record format.
+        DSPARK_VERIFY_PENDING_ATTN_POOL, ///< Newly completed main pool records in original layer order.
+        DSPARK_VERIFY_PENDING_IDX_POOL, ///< Newly completed Lightning Indexer key records.
+        DSPARK_VERIFY_PENDING_ATTN_KV, ///< Original tentative compressor KV projection rows.
+        DSPARK_VERIFY_PENDING_ATTN_SCORE, ///< Original tentative compressor score rows, with APE after publication.
+        DSPARK_VERIFY_PENDING_IDX_KV, ///< Original tentative indexer compressor KV projection rows.
+        DSPARK_VERIFY_PENDING_IDX_SCORE, ///< Original tentative indexer compressor score rows, with APE after publication.
+        DSPARK_VERIFY_WORK_OFFSETS, ///< One CUDA row-prefix schedule, reused across ordered indexer/attention phases.
+        DSPARK_VERIFY_ATTN_PARTIALS, ///< CUDA serial-order split summaries, reused across layers.
+        DSPARK_VERIFY_IDX_SCORES, ///< Indexer selection workspace, bounded to the selection heap on CPU.
+        DSPARK_VERIFY_IDX_SELECTED, ///< Original block IDs in exact row order; no durable cache writes.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -621,6 +632,17 @@ namespace llaminar2
         case BufferId::DSV4_ROUTE_IDS: return "DSV4_ROUTE_IDS";
         case BufferId::DSV4_ROUTE_WEIGHTS: return "DSV4_ROUTE_WEIGHTS";
         case BufferId::DSV4_ROUTER_LOGITS: return "DSV4_ROUTER_LOGITS";
+        case BufferId::DSPARK_VERIFY_PENDING_RAW: return "DSPARK_VERIFY_PENDING_RAW";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_POOL: return "DSPARK_VERIFY_PENDING_ATTN_POOL";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_POOL: return "DSPARK_VERIFY_PENDING_IDX_POOL";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_KV: return "DSPARK_VERIFY_PENDING_ATTN_KV";
+        case BufferId::DSPARK_VERIFY_PENDING_ATTN_SCORE: return "DSPARK_VERIFY_PENDING_ATTN_SCORE";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_KV: return "DSPARK_VERIFY_PENDING_IDX_KV";
+        case BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE: return "DSPARK_VERIFY_PENDING_IDX_SCORE";
+        case BufferId::DSPARK_VERIFY_WORK_OFFSETS: return "DSPARK_VERIFY_WORK_OFFSETS";
+        case BufferId::DSPARK_VERIFY_ATTN_PARTIALS: return "DSPARK_VERIFY_ATTN_PARTIALS";
+        case BufferId::DSPARK_VERIFY_IDX_SCORES: return "DSPARK_VERIFY_IDX_SCORES";
+        case BufferId::DSPARK_VERIFY_IDX_SELECTED: return "DSPARK_VERIFY_IDX_SELECTED";
         case BufferId::_COUNT:
             return "_COUNT";
         }
