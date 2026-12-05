@@ -625,7 +625,7 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     const auto attention = makeDSparkCPUDraftAttentionWorkspace(m, device);
     const auto ffn = makeDSparkCPUDraftFFNWorkspace(m, device);
     const DSparkDraftHeadPolicy sampling{2, 1.f, 1.f};
-    const auto head = makeDSparkCPUProposalWorkspace(m, device, sampling);
+    const auto head = makeDSparkCPUProposalWorkspace(m, device, sampling.topK);
     auto inventory = std::vector<GraphArenaStorageEntry>(attention.begin(), attention.end());
     inventory.insert(inventory.end(), ffn.begin(), ffn.end());
     inventory.insert(inventory.end(), head.begin(), head.end());
@@ -686,6 +686,10 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     EXPECT_THROW((void)DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, nullptr}, sampling, arena),
         std::invalid_argument);
     auto graph = DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, &seed}, sampling, arena);
+    auto greedy = DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, nullptr},
+        DSparkDraftHeadPolicy::greedy(), arena);
+    EXPECT_THROW((void)DSparkCPUProposalGraph::build(sidecar, targetWeights, {&frontier, &anchor, &seed},
+        {1, 1.f, 1.f, DSparkDraftSelection::Stochastic}, arena), std::invalid_argument);
     EXPECT_EQ(graph.terminalNode(), "dspark.head.row" + std::to_string(m.blockSize() - 1) + ".publish");
     const std::weak_ptr lifetime(sidecar);
     sidecar.reset();
@@ -693,7 +697,8 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
     const auto &g = m.block();
     const auto format = m.kvFormat();
     const int envelope = std::max(m.blockSize(), m.window());
-    ASSERT_TRUE(workspace.allocateForGraphFamily(graph, WorkspaceGraphParticipantRole::Prefill, {},
+    ASSERT_TRUE(workspace.allocateForGraphFamily(graph, WorkspaceGraphParticipantRole::Prefill,
+        {{.graph = &greedy, .role = WorkspaceGraphParticipantRole::Prefill}},
         {.max_seq_len = envelope, .serial_family_max_rows = envelope,
          .serial_family_max_compact_rows = envelope, .n_heads = g.heads, .head_dim = format.headDim,
          .d_model = m.hidden(), .vocab_size = g.vocab,
@@ -771,6 +776,24 @@ TEST(DeepSeekV4DSparkWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealize
             previous = draw < firstMass ? a : b;
             sawSecond |= previous == b;
             EXPECT_EQ(proposal[row], previous);
+        }
+        // Both admitted modes reuse the same physical K=2 backing. Greedy
+        // must not write the inactive second slot or read a stochastic seed.
+        const std::vector<std::int32_t> guardIds(2 * rows, -431);
+        const std::vector<float> guardMass(2 * rows, -431.f);
+        upload(B::DSPARK_SUPPORT, std::as_bytes(std::span(guardIds)));
+        upload(B::DSPARK_PROBABILITY, std::as_bytes(std::span(guardMass)));
+        ASSERT_TRUE(executor.execute(greedy, context.get()));
+        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
+        previous = first;
+        for (int row = 0; row < rows; ++row)
+        {
+            previous = (previous + 1) % m.markovRank();
+            EXPECT_EQ(proposal[row], previous);
+            EXPECT_EQ(support[2 * row], previous);
+            EXPECT_EQ(probabilities[2 * row], 1.f);
+            EXPECT_EQ(support[2 * row + 1], guardIds[2 * row + 1]);
+            EXPECT_EQ(probabilities[2 * row + 1], guardMass[2 * row + 1]);
         }
     }
     EXPECT_TRUE(sawSecond);

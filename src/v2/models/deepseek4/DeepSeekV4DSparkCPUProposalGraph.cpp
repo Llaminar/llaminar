@@ -136,8 +136,9 @@ class DraftPublication final : public IComputeStage
 public:
     /** @brief Bind one immutable row and its preallocated proposal/compact scratch. */
     DraftPublication(std::shared_ptr<const Sidecar> owner, const BufferArena &arena, DSparkCPUProposalControl control,
-        DSparkDraftHeadPolicy policy, int row)
+        DSparkDraftHeadPolicy policy, int row, int supportStride)
         : IComputeStage(owner->device()), owner_(std::move(owner)), control_(control), policy_(policy), row_(row),
+          supportStride_(supportStride),
           preNorm_(f(arena, B::DSPARK_HEAD_RAW)), logits_(f(arena, B::DSPARK_LOGITS)), embedding_(f(arena, B::DSPARK_MARKOV_W1)),
           bias_(f(arena, B::DSPARK_MARKOV_BIAS)), confidenceInput_(f(arena, B::DSPARK_CONF_INPUT)),
           confidence_(f(arena, B::DSPARK_CONFIDENCE)), values_(f(arena, B::DSPARK_TOPK_VALS)), probs_(f(arena, B::DSPARK_PROBABILITY)),
@@ -158,8 +159,10 @@ public:
         std::copy_n(embedding_, rank, confidenceInput_ + hidden);
         projection_->groupedProjection({.extent = {.rows = 1}, .groups = 1, .rank = 1, .groupWidth = hidden + rank,
             .format = type_, .weight = confidenceWeight_.raw_data(), .input = confidenceInput_, .output = confidence_ + row_}, nullptr);
-        auto *ids = support_ + static_cast<std::size_t>(row_) * k;
-        auto *probs = probs_ + static_cast<std::size_t>(row_) * k;
+        // The two cold laws share backing but not their live support.
+        // Greedy publishes just slot zero at the same physical row pitch.
+        auto *ids = support_ + static_cast<std::size_t>(row_) * supportStride_;
+        auto *probs = probs_ + static_cast<std::size_t>(row_) * supportStride_;
         const int count = cpu_sampling::select_topk(logits, vocab, k, values_, topIds_);
         require(count > 0 && std::isfinite(values_[0]), "proposal produced no finite support");
         if (policy_.selection == DSparkDraftSelection::Greedy)
@@ -213,7 +216,7 @@ private:
     std::shared_ptr<const Sidecar> owner_;
     DSparkCPUProposalControl control_;
     DSparkDraftHeadPolicy policy_;
-    int row_;
+    int row_, supportStride_;
     float *preNorm_, *logits_, *embedding_, *bias_, *confidenceInput_, *confidence_, *values_, *probs_;
     std::int32_t *topIds_, *support_, *proposals_;
     TensorBase &confidenceWeight_;
@@ -223,15 +226,16 @@ private:
 } // namespace
 
 std::array<GraphArenaStorageEntry, 13> makeDSparkCPUProposalWorkspace(
-    const DeepSeekV4DSparkManifest &m, DeviceId device, DSparkDraftHeadPolicy policy)
+    const DeepSeekV4DSparkManifest &m, DeviceId device, int supportCapacity)
 {
     require(device.is_cpu() && device.is_valid(), "workspace requires its original CPU participant");
-    checkPolicy(m, policy);
+    require(supportCapacity > 0 && supportCapacity <= m.block().vocab && supportCapacity <= sampling_math::kMaxTopK,
+        "workspace compact support is outside its admitted vocabulary");
     const auto make = [&](B id, int rows, int width, BufferTensorType type, BufferRole role) -> GraphArenaStorageEntry {
         return {id, {.name = bufferIdName(id), .role = role, .shape = {static_cast<std::size_t>(rows), static_cast<std::size_t>(width)},
             .tensor_type = type, .device = device}};
     };
-    const int rows = m.blockSize(), hidden = m.hidden(), vocab = m.block().vocab, rank = m.markovRank(), k = policy.topK;
+    const int rows = m.blockSize(), hidden = m.hidden(), vocab = m.block().vocab, rank = m.markovRank(), k = supportCapacity;
     using T = BufferTensorType;
     using R = BufferRole;
     return {make(B::DSPARK_BLOCK_IDS, rows, 1, T::INT32, R::SCRATCH), make(B::DSPARK_EMBEDDING, rows, hidden, T::FP32, R::SCRATCH),
@@ -271,7 +275,11 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
     const auto &head = original(G::TargetOutput, WeightRole::LMHead);
     const auto &w1 = owner->global(G::MarkovInput), &w2 = owner->global(G::MarkovOutput);
     require(embedding.tensor->raw_data() && w1.tensor->raw_data(), "native CPU lookup roots must be resident");
-    for (const auto &[id, spec] : makeDSparkCPUProposalWorkspace(m, device, policy))
+    const auto supportStride = arena.getCols(B::DSPARK_SUPPORT);
+    require(supportStride > 0 && supportStride <= static_cast<std::size_t>(sampling_math::kMaxTopK) &&
+        (policy.selection == DSparkDraftSelection::Greedy || supportStride == static_cast<std::size_t>(policy.topK)),
+        "authored stochastic q must own the complete admitted compact row stride");
+    for (const auto &[id, spec] : makeDSparkCPUProposalWorkspace(m, device, static_cast<int>(supportStride)))
     {
         const auto &t = root(arena, id, device);
         const auto type = spec.tensor_type == BufferTensorType::FP32 ? TensorType::FP32 : TensorType::INT32;
@@ -327,7 +335,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
         const auto w1Ready = lookup(label + ".markov_lookup", w1, row ? proposals + row - 1 : control.anchor, 1, rank,
             w1row, row ? std::optional(B::DSPARK_PROPOSALS) : std::nullopt, edge);
         const auto w2Ready = projection(label + ".markov_bias", w2, draftStore, 1, rank, w1row, bias, w1Ready);
-        edge = add(label + ".publish", std::make_unique<DraftPublication>(owner, arena, control, policy, row), w2Ready);
+        edge = add(label + ".publish", std::make_unique<DraftPublication>(owner, arena, control, policy, row, static_cast<int>(supportStride)), w2Ready);
     }
     graph.setTerminalNode(edge);
     return graph;

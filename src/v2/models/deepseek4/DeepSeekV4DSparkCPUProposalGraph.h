@@ -39,11 +39,11 @@ struct DSparkCPUProposalControl
  * @brief Declare additional bootstrap and head roots for the CPU proposal graph.
  * @param manifest Validated draft geometry and original target vocabulary.
  * @param device Exact CPU participant.
- * @param policy Admitted proposal law and support width.
- * @return Additional arena declarations; block, attention and FFN roots are reused.
+ * @param supportCapacity Physical compact support width; greedy uses just the first slot of each row.
+ * @return Additional arena declarations shared by the explicit positive support law and greedy singleton.
  */
 std::array<GraphArenaStorageEntry, 13> makeDSparkCPUProposalWorkspace(
-    const DeepSeekV4DSparkManifest &manifest, DeviceId device, DSparkDraftHeadPolicy policy);
+    const DeepSeekV4DSparkManifest &manifest, DeviceId device, int supportCapacity);
 
 /** @brief Compose CPU proposal inference without another weight or memory owner. */
 class DSparkCPUProposalGraph final
