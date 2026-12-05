@@ -388,61 +388,70 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             return;
         }
 
-        // Exact M1 FP32 / BF16 / odd-K FP16 router projection
+        // Exact M1 128-lane-team FP32 / BF16 / odd-K FP16 router projection (2 teams per 256-thread CTA)
         const int total_tasks = live * E;
-        const int lane = tid % warpSize;
-        const int warp_id = tid / warpSize;
-        const int nw = (kThreads + warpSize - 1) / warpSize;
-        for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(grid_size))
+        const int team = tid >> 7;        // 0 or 1
+        const int tid128 = tid & 127;     // 0..127
+        const int lane = tid128 % warpSize;
+        const int warp_in_team = tid128 / warpSize;
+        const int waves_per_team = 128 / warpSize;
+        for (int task_base = static_cast<int>(blockIdx.x) * 2;
+             task_base < total_tasks;
+             task_base += static_cast<int>(grid_size) * 2)
         {
-            const int row = task / E;
-            const int e = task - row * E;
-            const float *hx = mixed_out + static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+            const int task = task_base + team;
+            const bool active = (task < total_tasks);
+            const int row = active ? (task / E) : 0;
+            const int e = active ? (task - row * E) : 0;
             float sum = 0.0f;
-            if (router_w.encoding == WeightEncoding::FP32)
+            if (active)
             {
-                const float *w = static_cast<const float *>(router_w.floating_weights) +
-                                 static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
-                if ((H & 3) == 0)
+                const float *hx = mixed_out + static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+                if (router_w.encoding == WeightEncoding::FP32)
                 {
-                    const int d4 = H >> 2;
-                    const auto *x4 = reinterpret_cast<const float4 *>(hx);
-                    const auto *w4 = reinterpret_cast<const float4 *>(w);
-                    for (int i = tid; i < d4; i += kThreads)
+                    const float *w = static_cast<const float *>(router_w.floating_weights) +
+                                     static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
+                    if ((H & 3) == 0)
                     {
-                        const float4 xv = x4[i];
-                        const float4 wv = w4[i];
-                        sum += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+                        const int d4 = H >> 2;
+                        const auto *x4 = reinterpret_cast<const float4 *>(hx);
+                        const auto *w4 = reinterpret_cast<const float4 *>(w);
+                        for (int i = tid128; i < d4; i += 128)
+                        {
+                            const float4 xv = x4[i];
+                            const float4 wv = w4[i];
+                            sum += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+                        }
+                    }
+                    else
+                    {
+                        for (int i = tid128; i < H; i += 128)
+                            sum += hx[i] * w[i];
                     }
                 }
-                else
+                else if (router_w.encoding == WeightEncoding::BF16)
                 {
-                    for (int i = tid; i < H; i += kThreads)
-                        sum += hx[i] * w[i];
+                    const auto *w = static_cast<const std::uint16_t *>(router_w.floating_weights) +
+                                    static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
+                    for (int i = tid128; i < H; i += 128)
+                        sum += hx[i] * __uint_as_float(static_cast<std::uint32_t>(w[i]) << 16u);
+                }
+                else if (router_w.encoding == WeightEncoding::FP16)
+                {
+                    const auto *w = static_cast<const __half *>(router_w.floating_weights) +
+                                    static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
+                    for (int i = tid128; i < H; i += 128)
+                        sum += router_native::router_fp16_operand(hx[i]) * __half2float(w[i]);
                 }
             }
-            else if (router_w.encoding == WeightEncoding::BF16)
-            {
-                const auto *w = static_cast<const std::uint16_t *>(router_w.floating_weights) +
-                                static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
-                for (int i = tid; i < H; i += kThreads)
-                    sum += hx[i] * __uint_as_float(static_cast<std::uint32_t>(w[i]) << 16u);
-            }
-            else if (router_w.encoding == WeightEncoding::FP16)
-            {
-                const auto *w = static_cast<const __half *>(router_w.floating_weights) +
-                                static_cast<std::size_t>(e) * static_cast<std::size_t>(H);
-                for (int i = tid; i < H; i += kThreads)
-                    sum += router_native::router_fp16_operand(hx[i]) * __half2float(w[i]);
-            }
             sum = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(sum);
-            if (lane == 0) lds_red[warp_id] = sum;
+            if (lane == 0) lds_red[team * 8 + warp_in_team] = sum;
             __syncthreads();
-            if (warp_id == 0)
+            if (warp_in_team == 0)
             {
-                float bsum = (lane < nw) ? lds_red[lane] : 0.0f;
+                float bsum = (lane < waves_per_team) ? lds_red[team * 8 + lane] : 0.0f;
                 bsum = moe_wave_contract::rocm_moe_wave_reduce_sum_f32(bsum);
-                if (lane == 0)
+                if (lane == 0 && active)
                     logits_out[static_cast<std::size_t>(row) * static_cast<std::size_t>(E) + static_cast<std::size_t>(e)] = bsum;
             }
             __syncthreads();
@@ -504,8 +513,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 
         // =====================================================================
         // Phases 1-3: Exact 0-ULP HC Prefix -> mixed_out + mixed_q8 + mixed_meta
+        //             (MoE mixed_q8 uses exact deterministic five-Newton reciprocal)
         // =====================================================================
-        executeVerifierHCPrefix<HcCB, HcCB>(
+        executeVerifierHCPrefix<HcCB, HcCB, true>(
             inv.hc, sc.hc, live, decoder, shared.proj.fold, barrier_phase);
 
         // =====================================================================

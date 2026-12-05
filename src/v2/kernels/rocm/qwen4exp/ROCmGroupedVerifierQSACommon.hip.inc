@@ -88,25 +88,38 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
     {
         const int tid = static_cast<int>(threadIdx.x);
         float4 v{};
+        float sq = 0.0f;
         if (tid < 64)
         {
             v = *reinterpret_cast<const float4 *>(head_ptr + tid * 4);
             if (gamma)
             {
-                float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#if defined(__GFX9__)
+#pragma unroll
+                for (int off = 32; off > 0; off >>= 1)
+                    sq += __shfl_xor(sq, off);
+#else
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1)
                     sq += __shfl_xor(sq, off, 32);
                 if ((tid & 31) == 0)
                     lds_sq[tid >> 5] = sq;
+#endif
             }
         }
+#if !defined(__GFX9__)
         __syncthreads();
+#endif
         if (tid < 64)
         {
             if (gamma)
             {
+#if defined(__GFX9__)
+                const float total_sq = sq;
+#else
                 const float total_sq = lds_sq[0] + lds_sq[1];
+#endif
                 const float inv_rms = rsqrtf(total_sq * (1.0f / 256.0f) + eps);
                 const float4 g = *reinterpret_cast<const float4 *>(gamma + tid * 4);
                 v.x = v.x * inv_rms * g.x;
@@ -177,63 +190,70 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
         // =====================================================================
         // Step 0: Exact prepareReplay + snapshotPrior on CTA 0 (runs even for live == 0!)
+        //         Skipped for Dense FA (MTP predictor) when has_qsa_indexer == false.
         // =====================================================================
-        const int prefix = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
-        const int ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
-        const int cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
-        if (blockIdx.x == 0u)
+        int prefix = 0;
+        int ring_head = 0;
+        int cap = 1;
+        if (inv.has_qsa_indexer)
         {
-            const int first_pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
-            if (ring_head < 0 || ring_head >= cap || prefix < 0 || prefix > cap ||
-                live < 0 || live > inv.row_capacity ||
-                static_cast<long long>(prefix) + live > cap ||
-                first_pos < prefix ||
-                static_cast<long long>(first_pos) + live > 0x7fffffffLL)
+            prefix = __builtin_amdgcn_readfirstlane(*inv.d_cached_tokens);
+            ring_head = __builtin_amdgcn_readfirstlane(*inv.d_ring_head);
+            cap = __builtin_amdgcn_readfirstlane(inv.kv_token_capacity);
+            if (blockIdx.x == 0u)
             {
-                __builtin_trap();
-            }
-            const int origin = (ring_head >= prefix) ? (ring_head - prefix) : (ring_head - prefix + cap);
-            if (tid == 0)
-                *inv.replay_out = {prefix, live, first_pos - prefix};
-            if (tid < inv.row_capacity)
-            {
-                if (tid >= live)
+                const int first_pos = inv.position_ids_device ? inv.position_ids_device[0] : inv.first_position;
+                if (ring_head < 0 || ring_head >= cap || prefix < 0 || prefix > cap ||
+                    live < 0 || live > inv.row_capacity ||
+                    static_cast<long long>(prefix) + live > cap ||
+                    first_pos < prefix ||
+                    static_cast<long long>(first_pos) + live > 0x7fffffffLL)
                 {
-                    inv.row_params_out[tid] = {};
+                    __builtin_trap();
                 }
-                else
-                {
-                    if (inv.position_ids_device && inv.position_ids_device[tid] != first_pos + tid)
-                        __builtin_trap();
-                    inv.row_params_out[tid] = {prefix + tid + 1, cap, first_pos + tid, 0, origin, cap};
-                }
-            }
-            if (inv.has_snapshot_prior)
-            {
-                const int prior_rows = live ? (prefix % 4) : 0;
-                if (tid < 128)
-                {
-                    for (int r = 0; r < prior_rows; ++r)
-                        inv.transaction_prior->partial[r * 128 + tid] = inv.accepted_partial[r * 128 + tid];
-                }
+                const int origin = (ring_head >= prefix) ? (ring_head - prefix) : (ring_head - prefix + cap);
                 if (tid == 0)
+                    *inv.replay_out = {prefix, live, first_pos - prefix};
+                if (tid < inv.row_capacity)
                 {
-                    inv.transaction_prior->replay = {prefix, live, first_pos - prefix};
-                    inv.transaction_prior->row_capacity = inv.row_capacity;
-                    *inv.prior_traffic = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
-                    addWorkCounterChecked(
-                        inv.prior_work_counters.control, inv.prior_work_counters.words,
-                        qwen4exp::QwenSparseWorkCounter::PriorHeader, 16u);
-                    addWorkCounterChecked(
-                        inv.prior_work_counters.control, inv.prior_work_counters.words,
-                        qwen4exp::QwenSparseWorkCounter::PriorPayload,
-                        static_cast<std::uint64_t>(prior_rows) * 128u * sizeof(float));
+                    if (tid >= live)
+                    {
+                        inv.row_params_out[tid] = {};
+                    }
+                    else
+                    {
+                        if (inv.position_ids_device && inv.position_ids_device[tid] != first_pos + tid)
+                            __builtin_trap();
+                        inv.row_params_out[tid] = {prefix + tid + 1, cap, first_pos + tid, 0, origin, cap};
+                    }
                 }
-            }
-            if (live == 0 && inv.has_retain_candidates && tid == 0)
-            {
-                if (inv.retained_copied_bytes)
-                    *inv.retained_copied_bytes = 0u;
+                if (inv.has_snapshot_prior)
+                {
+                    const int prior_rows = live ? (prefix % 4) : 0;
+                    if (tid < 128)
+                    {
+                        for (int r = 0; r < prior_rows; ++r)
+                            inv.transaction_prior->partial[r * 128 + tid] = inv.accepted_partial[r * 128 + tid];
+                    }
+                    if (tid == 0)
+                    {
+                        inv.transaction_prior->replay = {prefix, live, first_pos - prefix};
+                        inv.transaction_prior->row_capacity = inv.row_capacity;
+                        *inv.prior_traffic = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
+                        addWorkCounterChecked(
+                            inv.prior_work_counters.control, inv.prior_work_counters.words,
+                            qwen4exp::QwenSparseWorkCounter::PriorHeader, 16u);
+                        addWorkCounterChecked(
+                            inv.prior_work_counters.control, inv.prior_work_counters.words,
+                            qwen4exp::QwenSparseWorkCounter::PriorPayload,
+                            static_cast<std::uint64_t>(prior_rows) * 128u * sizeof(float));
+                    }
+                }
+                if (live == 0 && inv.has_retain_candidates && tid == 0)
+                {
+                    if (inv.retained_copied_bytes)
+                        *inv.retained_copied_bytes = 0u;
+                }
             }
         }
         if (live == 0)
@@ -271,33 +291,36 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
             DirectRowMajorStore{inv.V_out, kv_stride});
 
-        if (inv.qsa_key.encoding == WeightEncoding::NativeQuantised)
+        if (inv.has_qsa_indexer)
         {
-            orderedQuantisedProjMultiRow<HcCB, false>(
-                inv.qsa_key.quantised, inv.qsa_key.k_partitions, live, 128, H,
-                hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-                DirectRowMajorStore{inv.raw_key_out, 128});
-        }
-        else
-        {
-            floatingProjMultiRow(inv.qsa_key, live, inv.hc.mixed_out, inv.raw_key_out, shared.fold);
-        }
-
-        const bool run_query = inv.has_query_proj &&
-                               (!inv.query_ranking_only_guard ||
-                                (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
-        if (run_query)
-        {
-            if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+            if (inv.qsa_key.encoding == WeightEncoding::NativeQuantised)
             {
                 orderedQuantisedProjMultiRow<HcCB, false>(
-                    inv.qsa_query.quantised, inv.qsa_query.k_partitions, live, 512, H,
+                    inv.qsa_key.quantised, inv.qsa_key.k_partitions, live, 128, H,
                     hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
-                    DirectRowMajorStore{inv.query_out, 512});
+                    DirectRowMajorStore{inv.raw_key_out, 128});
             }
             else
             {
-                floatingProjMultiRow(inv.qsa_query, live, inv.hc.mixed_out, inv.query_out, shared.fold);
+                floatingProjMultiRow(inv.qsa_key, live, inv.hc.mixed_out, inv.raw_key_out, shared.fold);
+            }
+
+            const bool run_query = inv.has_query_proj &&
+                                   (!inv.query_ranking_only_guard ||
+                                    (prefix + live > qwen4exp::QwenSparseFirstRankingLogicalRow));
+            if (run_query)
+            {
+                if (inv.qsa_query.encoding == WeightEncoding::NativeQuantised)
+                {
+                    orderedQuantisedProjMultiRow<HcCB, false>(
+                        inv.qsa_query.quantised, inv.qsa_query.k_partitions, live, 512, H,
+                        hc_sc.mixed_q8, hc_sc.mixed_meta, decoder, shared.fold,
+                        DirectRowMajorStore{inv.query_out, 512});
+                }
+                else
+                {
+                    floatingProjMultiRow(inv.qsa_query, live, inv.hc.mixed_out, inv.query_out, shared.fold);
+                }
             }
         }
         gridBarrier(hc_sc.bar, grid_size, barrier_phase);
@@ -331,10 +354,15 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     const int row = kv_task / inv.local_kv_heads;
                     const int kh = kv_task - row * inv.local_kv_heads;
                     const int pos = inv.position_ids_device ? inv.position_ids_device[row] : (inv.first_position + row);
-                    const int slot = (ring_head + row) % cap;
-                    const std::size_t kv_off =
-                        static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
-                        static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
+                    const bool write_kv = inv.has_qsa_indexer;
+                    std::size_t kv_off = 0u;
+                    if (write_kv)
+                    {
+                        const int slot = (ring_head + row) % cap;
+                        kv_off =
+                            static_cast<std::size_t>(slot) * inv.kv_token_stride_bytes +
+                            static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
+                    }
                     float *k_head = inv.K_out +
                                     static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
                                     static_cast<std::size_t>(kh) * 256u;
@@ -342,9 +370,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         k_head, inv.k_norm_gamma, inv.qk_norm_eps,
                         !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
                         shared.norm.head_buf, shared.norm.sg_sq,
-                        true, static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off);
+                        write_kv, write_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr);
 
-                    if (tid < 64)
+                    if (write_kv && tid < 64)
                     {
                         const float *v_head = inv.V_out +
                                               static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +

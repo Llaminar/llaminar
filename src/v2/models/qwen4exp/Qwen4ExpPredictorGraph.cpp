@@ -9,7 +9,10 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
+#include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../memory/BufferArena.h"
@@ -117,6 +120,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         throw std::logic_error("QFN predictor native dense attention fragment is incomplete");
     const auto attention_ready = attention.terminalNode();
     graph.merge(std::move(attention), mixed);
+#ifdef HAVE_ROCM
+    if (device.is_rocm())
+        (void)lowerRetainedROCmGroupedVerifierDenseFA(graph, source.prefix(), mixed);
+#endif
     auto ffn = buildFFNGraphForLayer(layer, buffers, source, input.seq_len, 1, device,
         input.device_state_publication_stream, input.sequence_lengths_device,
         static_cast<const int32_t *>(input.position_ids_device), &residual);
@@ -124,8 +131,16 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         throw std::logic_error("QFN predictor native routed FFN fragment is incomplete");
     const auto ffn_ready = ffn.terminalNode();
     graph.merge(std::move(ffn), attention_ready);
+#ifdef HAVE_ROCM
+    if (device.is_rocm())
+        (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
+#endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
+#ifdef HAVE_ROCM
+    if (device.is_rocm())
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, ffn_ready);
+#endif
     const auto logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(graph, *arena_, context,
         globals, *prepared_weight_store_, serialEquivalentLMHeadPartitionWidth(
             globals.selection().terminal_layout == MTPTerminalLogitsLayout::VocabularyShardPerParticipant,

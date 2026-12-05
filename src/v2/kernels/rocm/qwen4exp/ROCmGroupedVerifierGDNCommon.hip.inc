@@ -351,6 +351,19 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 #pragma clang fp contract(off)
                             float q_sq = qv * qv;
                             float k_sq = kv * kv;
+#if defined(__GFX9__)
+#pragma unroll
+                            for (int off = 32; off > 0; off >>= 1)
+                            {
+                                q_sq += __shfl_xor(q_sq, off);
+                                k_sq += __shfl_xor(k_sq, off);
+                            }
+                            if ((tid & 63) == 0)
+                            {
+                                shared.rec.sg_q[tid >> 6] = q_sq;
+                                shared.rec.sg_k[tid >> 6] = k_sq;
+                            }
+#else
 #pragma unroll
                             for (int off = 16; off > 0; off >>= 1)
                             {
@@ -362,6 +375,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                 shared.rec.sg_q[tid >> 5] = q_sq;
                                 shared.rec.sg_k[tid >> 5] = k_sq;
                             }
+#endif
                         }
                     }
                     if (tid == 128)
@@ -387,12 +401,17 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         if (inv.use_qk_l2norm)
                         {
 #pragma clang fp contract(off)
+#if defined(__GFX9__)
+                            const float q_total = shared.rec.sg_q[0] + shared.rec.sg_q[1];
+                            const float k_total = shared.rec.sg_k[0] + shared.rec.sg_k[1];
+#else
                             const float q_w0 = shared.rec.sg_q[0] + shared.rec.sg_q[1];
                             const float q_w1 = shared.rec.sg_q[2] + shared.rec.sg_q[3];
                             const float q_total = q_w0 + q_w1;
                             const float k_w0 = shared.rec.sg_k[0] + shared.rec.sg_k[1];
                             const float k_w1 = shared.rec.sg_k[2] + shared.rec.sg_k[3];
                             const float k_total = k_w0 + k_w1;
+#endif
                             q_inv = rsqrtf(128.0f) / sqrtf(q_total + 1e-6f);
                             k_inv = 1.0f / sqrtf(k_total + 1e-6f);
                         }
@@ -500,18 +519,30 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                 {
                     val = inv.attn_output[head_off + static_cast<std::size_t>(tid)];
                     float sq = device_fp32_contract::multiply(val, val);
+#if defined(__GFX9__)
+#pragma unroll
+                    for (int off = 32; off > 0; off >>= 1)
+                        sq = device_fp32_contract::add(sq, __shfl_xor(sq, off));
+                    if ((tid & 63) == 0)
+                        shared.norm.sg_sq[tid >> 6] = sq;
+#else
 #pragma unroll
                     for (int off = 16; off > 0; off >>= 1)
                         sq = device_fp32_contract::add(sq, __shfl_xor(sq, off, 32));
                     if ((tid & 31) == 0)
                         shared.norm.sg_sq[tid >> 5] = sq;
+#endif
                 }
                 __syncthreads();
                 if (tid < 128)
                 {
+#if defined(__GFX9__)
+                    const float total = shared.norm.sg_sq[0] + shared.norm.sg_sq[1];
+#else
                     const float w0 = device_fp32_contract::add(shared.norm.sg_sq[0], shared.norm.sg_sq[1]);
                     const float w1 = device_fp32_contract::add(shared.norm.sg_sq[2], shared.norm.sg_sq[3]);
                     const float total = device_fp32_contract::add(w0, w1);
+#endif
                     const float inv_rms = rsqrtf(
                         device_fp32_contract::add(total * (1.0f / 128.0f), inv.ssm_norm_eps));
                     const float gamma_raw = inv.ssm_norm_gamma[tid];

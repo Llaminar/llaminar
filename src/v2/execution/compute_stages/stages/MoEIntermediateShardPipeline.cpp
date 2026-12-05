@@ -1901,7 +1901,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
                     s->binding()->route_authority == RouteAuthority::OriginalRouter &&
                     s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
                     s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
-                    s->binding()->params.rows >= 2 &&
+                    s->binding()->params.rows >= 1 &&
                     s->binding()->params.rows <= rocm::grouped_verifier::kMaxRows &&
                     s->binding()->format == DeviceMoEWeightFormat::NativeQuantised &&
                     s->binding()->params.router_node == router_name &&
@@ -1948,7 +1948,7 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
     const auto &r = router_stage->declaration();
     const int H = static_cast<int>(binding->original.modelColumns());
     const int Fr = static_cast<int>(binding->original.localIntermediateColumns());
-    if (p.rows < 2 || p.rows > rocm::grouped_verifier::kMaxRows ||
+    if (p.rows < 1 || p.rows > rocm::grouped_verifier::kMaxRows ||
         p.phase != MoEOverlayServicePhaseHint::GroupedVerifier ||
         p.row_mode != MoEIntermediateShardRowMode::Grouped ||
         binding->format != DeviceMoEWeightFormat::NativeQuantised ||
@@ -2012,16 +2012,18 @@ bool lowerROCmGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previ
         return false;
 
     auto checkEngine = [&](PreparedWeightStore *store, const std::optional<PreparedWeightRef> &ref,
-                           int n, int k, bool allow_floating, bool two_term_kb1) -> bool {
+                           int n, int k, bool allow_floating, bool two_term_kb1,
+                           bool moe_ordered_partitions = false) -> bool {
         if (!store || !ref) return false;
         verifier_hc_ffn::VerifierMatrixOperand tmp{};
-        return exportVerifierHCFFNMatrixOperand(store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp);
+        return exportVerifierHCFFNMatrixOperand(
+            store->gemmKernel(*ref), n, k, allow_floating, two_term_kb1, tmp, moe_ordered_partitions);
     };
     if (!checkEngine(dp.prepared_store, dp.prepared_ref, dp.n, 4 * H, false, false) ||
         !checkEngine(up.prepared_store, up.prepared_ref, 4 * H, dp.n, false, true) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, false, false) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, false, false) ||
-        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, false, false))
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_gate, shared_params.intermediate, H, false, false, true) ||
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_up, shared_params.intermediate, H, false, false, true) ||
+        !checkEngine(shared_params.prepared_store, shared_params.prepared_ref_down, H, shared_params.intermediate, false, false, true))
         return false;
 
     std::optional<GEMMStage::Params> inj_params;

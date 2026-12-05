@@ -41,7 +41,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         // Phases 1-3: HC Prefix
         VerifierHCPrefixArgs hc{};
 
-        // QSA Replay & SnapshotPrior (executed before KV append / indexer)
+        // QSA Replay & SnapshotPrior (executed before KV append / indexer when has_qsa_indexer is true)
+        bool has_qsa_indexer = true;
         const std::int32_t *d_cached_tokens = nullptr;
         const std::int32_t *d_ring_head = nullptr;
         const std::int32_t *position_ids_device = nullptr;

@@ -37,7 +37,7 @@ namespace llaminar2::rocm::grouped_verifier
     inline constexpr int kThreads = 256;
     inline constexpr int kMaxRows = 16;
     inline constexpr int kTileRows = 8;
-    inline constexpr unsigned kMaxBarrierPhases = 24u;
+    inline constexpr unsigned kMaxBarrierPhases = 16u;
     inline constexpr std::size_t kBarrierWordsPerPhase = 4u;
     inline constexpr std::size_t kBarrierBytes = 512u;
 
@@ -167,41 +167,78 @@ namespace llaminar2::rocm::grouped_verifier
         return s;
     }
 
-    /** @brief Persistent cooperative grid barrier (release/acquire, self-resetting phase). */
+    /**
+     * @brief Persistent cooperative generation-counter grid barrier.
+     *
+     * Uses the exact kStride=65536 low-16-bit self-zeroing protocol shared with
+     * ROCmRetainedPrefillHCFFN: CTA 0 adds (65536 - grid_size + 1) and all other
+     * CTAs add 1, so the final arriver rolls the low 16 bits cleanly back to 0
+     * while advancing the upper-16-bit generation epoch. This guarantees:
+     *   - zero host/memset resets across infinite captured graph replays,
+     *   - full compatibility across consecutive launches with different grid sizes,
+     *   - safe coexistence on overlaid SerialGraphFamily scratch banks with
+     *     ROCmRetainedPrefillHCFFN, and
+     *   - scalar L2-coherent atomics + L1 volatile invalidation on gfx906.
+     */
     __device__ __forceinline__ void gridBarrier(
         std::uint32_t *bar, unsigned grid_size, unsigned &phase) noexcept
     {
-        __syncthreads();
-        if (grid_size <= 1u)
+#if defined(__HIP_DEVICE_COMPILE__)
+        static constexpr unsigned kStride = 65536u;
+        static constexpr unsigned kMask = kStride - 1u;
+        const unsigned members = __builtin_amdgcn_readfirstlane(grid_size);
+        if (members <= 1u)
         {
+            __syncthreads();
             ++phase;
             return;
         }
+        const unsigned slot = __builtin_amdgcn_readfirstlane(phase & (kMaxBarrierPhases - 1u));
+        const unsigned bid0 = __builtin_amdgcn_readfirstlane(blockIdx.x);
+        auto *counter = bar + slot * kBarrierWordsPerPhase;
+#if defined(__GFX9__)
+        __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        __asm__ volatile("s_barrier" ::: "memory");
+        if (threadIdx.x < 64u)
+        {
+            unsigned old = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                             : "+s"(old) : "s"(counter) : "memory");
+            const unsigned before = old & ~kMask;
+            while (true)
+            {
+                unsigned cur = 0u;
+                __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)"
+                                 : "=s"(cur) : "s"(counter) : "memory");
+                if ((cur & ~kMask) != before)
+                    break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            __asm__ volatile("buffer_wbinvl1_vol" ::: "memory");
+        }
+        __asm__ volatile("s_barrier" ::: "memory");
+#else
+        __threadfence();
+        __syncthreads();
         if (threadIdx.x == 0u)
         {
-            const unsigned slot = phase & (kMaxBarrierPhases - 1u);
-            std::uint32_t *flag = bar + slot * kBarrierWordsPerPhase;
-            std::uint32_t *next_flag = bar + ((slot + 1u) & (kMaxBarrierPhases - 1u)) * kBarrierWordsPerPhase;
-            __threadfence();
-            const std::uint32_t arrived =
-                __hip_atomic_fetch_add(flag, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
-            if (arrived == grid_size)
+            const unsigned inc = (bid0 == 0u) ? (kStride - members + 1u) : 1u;
+            const unsigned old = atomicAdd(counter, inc);
+            const unsigned before = old & ~kMask;
+            while ((__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) & ~kMask) == before)
             {
-                __hip_atomic_store(next_flag, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                __hip_atomic_store(flag, grid_size + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            }
-            else
-            {
-                while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <= grid_size)
-                {
-#if defined(__HIP_DEVICE_COMPILE__)
-                    __builtin_amdgcn_s_sleep(1);
-#endif
-                }
+                __builtin_amdgcn_s_sleep(1);
             }
         }
         __syncthreads();
+        __threadfence();
+#endif
         ++phase;
+#else
+        (void)bar;
+        (void)grid_size;
+        ++phase;
+#endif
     }
 
     /** @brief Read clamped live verifier row count uniformly into an SGPR. */
@@ -216,6 +253,7 @@ namespace llaminar2::rocm::grouped_verifier
     }
 
     /** @brief Exact 0-ULP width-32 SingleQ8 block quantizer producing codes, scale, and exact int32 sum32. */
+    template <bool DeterministicMoEReciprocal = false>
     __device__ __forceinline__ void quantizeBlock32Exact(
         float val,
         std::int8_t *dst_q8,
@@ -228,8 +266,16 @@ namespace llaminar2::rocm::grouped_verifier
         for (int mask = 16; mask > 0; mask >>= 1)
             maximum = fmaxf(maximum, __shfl_xor(maximum, mask, 32));
         const float scale = rocm::decode_equivalent::q8Scale(maximum);
-        const float inv = 1.0f / scale;
-        const int q = rocm::decode_equivalent::quantizeQ8(val, inv);
+        int q;
+        if constexpr (DeterministicMoEReciprocal)
+        {
+            q = rocm::decode_equivalent::quantizeQ8FromScale(val, scale);
+        }
+        else
+        {
+            const float inv = 1.0f / scale;
+            q = rocm::decode_equivalent::quantizeQ8(val, inv);
+        }
         dst_q8[elem_off] = static_cast<std::int8_t>(q);
         int sum = q;
 #pragma unroll
@@ -710,7 +756,7 @@ namespace llaminar2::rocm::grouped_verifier
      *
      * @param lds_buf Shared scratch of at least 2048 floats (8 KB).
      */
-    template <int DownCB = -1, int UpCB = -1>
+    template <int DownCB = -1, int UpCB = -1, bool MoEMixedReciprocal = false>
     __device__ __forceinline__ void executeVerifierHCPrefix(
         const VerifierHCPrefixArgs &hc,
         const VerifierHCScratch &sc,
@@ -894,7 +940,8 @@ namespace llaminar2::rocm::grouped_verifier
                     const std::size_t out_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(H) +
                                                 static_cast<std::size_t>(ch);
                     hc.mixed_out[out_off] = mixed;
-                    quantizeBlock32Exact(mixed, sc.mixed_q8, sc.mixed_meta, out_off, static_cast<std::size_t>(blk));
+                    quantizeBlock32Exact<MoEMixedReciprocal>(
+                        mixed, sc.mixed_q8, sc.mixed_meta, out_off, static_cast<std::size_t>(blk));
                 }
             }
         }

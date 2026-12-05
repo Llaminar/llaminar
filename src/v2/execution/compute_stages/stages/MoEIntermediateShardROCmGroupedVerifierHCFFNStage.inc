@@ -26,7 +26,8 @@ namespace
         int k,
         bool allow_floating,
         bool two_term_kb1,
-        verifier_hc_ffn::VerifierMatrixOperand &out)
+        verifier_hc_ffn::VerifierMatrixOperand &out,
+        bool moe_ordered_partitions = false)
     {
         out = {};
         if (!engine) return false;
@@ -37,7 +38,16 @@ namespace
             rocm::grouped_verifier::isSupportedNativeCodebook(qdesc.codebook_id))
         {
             int kb = 1;
-            if (!two_term_kb1)
+            if (moe_ordered_partitions)
+            {
+                const std::uint8_t policy_cb = canonicalDeviceVnniCodebookId(qdesc.source_codebook_id);
+                if (!MoEProjectionNumericalContract::ownsOrderedKPartitionTree(policy_cb))
+                    return false;
+                kb = MoEProjectionNumericalContract::orderedKPartitionsForWidth(k);
+                if (kb <= 0 || kb > k / 32)
+                    return false;
+            }
+            else if (!two_term_kb1)
             {
                 const std::uint8_t policy_cb = canonicalDeviceVnniCodebookId(qdesc.source_codebook_id);
                 if (!rocmGemv_native_quantised_query_serial_m1_config(policy_cb, n, k, &kb, nullptr) ||
@@ -77,15 +87,14 @@ namespace
         return false;
     }
 
-    int resolveRoutedSerialM1Partitions(std::uint32_t source_codebook_id, int n, int k) noexcept
+    int resolveRoutedSerialM1Partitions(std::uint32_t source_codebook_id, int /*n*/, int k) noexcept
     {
-        int kb = 0;
         const std::uint8_t policy_cb = canonicalDeviceVnniCodebookId(static_cast<std::uint8_t>(source_codebook_id));
-        if (!rocmGemv_native_quantised_query_serial_m1_config(policy_cb, n, k, &kb, nullptr) ||
-            kb < 1 || kb > k / 32 || kb > NativeQuantisedGroupedDecodePolicy::maximum_k_partitions)
-        {
+        if (!MoEProjectionNumericalContract::ownsOrderedKPartitionTree(policy_cb))
             return 0;
-        }
+        const int kb = MoEProjectionNumericalContract::orderedKPartitionsForWidth(k);
+        if (kb < 1 || kb > k / 32 || kb > NativeQuantisedGroupedDecodePolicy::maximum_k_partitions)
+            return 0;
         return kb;
     }
 
@@ -434,13 +443,13 @@ public:
 
         if (!exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_gate),
-                decl_.shared.intermediate, H, false, false, inv.shared_gate) ||
+                decl_.shared.intermediate, H, false, false, inv.shared_gate, true) ||
             !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_up),
-                decl_.shared.intermediate, H, false, false, inv.shared_up) ||
+                decl_.shared.intermediate, H, false, false, inv.shared_up, true) ||
             !exportVerifierHCFFNMatrixOperand(
                 decl_.shared.prepared_store->gemmKernel(*decl_.shared.prepared_ref_down),
-                H, decl_.shared.intermediate, false, false, inv.shared_down))
+                H, decl_.shared.intermediate, false, false, inv.shared_down, true))
             throw std::runtime_error("ROCmRetainedGroupedVerifierHCFFN failed to export shared expert operands");
         inv.shared_gate_inp = static_cast<const float *>(requireWeightPtr(decl_.shared_gate_inp));
         inv.shared_gate_scratch = decl_.shared.gate_scratch

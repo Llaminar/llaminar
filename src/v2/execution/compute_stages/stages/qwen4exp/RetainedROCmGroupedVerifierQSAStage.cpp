@@ -300,11 +300,13 @@ namespace
         std::optional<QKNormStage::Params> q_norm;
         std::optional<QKNormStage::Params> k_norm;
         RoPEStage::Params rope;
-        QwenSparseAttentionStage::Params replay_stage;
+        bool has_qsa_indexer = true;
+        const std::int32_t *live_rows_fallback = nullptr;
+        std::optional<QwenSparseAttentionStage::Params> replay_stage;
         std::optional<QwenSparseAttentionStage::Params> snapshot_prior_stage;
         std::optional<QwenSparseAttentionStage::Params> retain_candidates_stage;
-        KVCacheAppendStage::Params kv_append;
-        GEMMStage::Params key_proj;
+        std::optional<KVCacheAppendStage::Params> kv_append;
+        std::optional<GEMMStage::Params> key_proj;
         std::optional<GEMMStage::Params> query_proj;
     };
 
@@ -363,40 +365,45 @@ namespace
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_gate), *decl_.split.output_gate_buffer_id, 0, q_bytes);
             addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, kv_bytes);
             addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, kv_bytes);
-            addOut(dynamic_cast<TensorBase *>(decl_.key_proj.C), *decl_.key_proj.c_buffer_id, 0, m * 128u * sizeof(float));
-            if (decl_.query_proj)
+            if (decl_.has_qsa_indexer)
             {
-                addOut(dynamic_cast<TensorBase *>(decl_.query_proj->C), *decl_.query_proj->c_buffer_id, 0,
-                    m * 512u * sizeof(float));
-            }
+                require(decl_.key_proj.has_value() && decl_.replay_stage.has_value() && decl_.kv_append.has_value(),
+                    "RetainedROCmGroupedVerifierQSAPre QSA mode requires key_proj, replay_stage, and kv_append");
+                addOut(dynamic_cast<TensorBase *>(decl_.key_proj->C), *decl_.key_proj->c_buffer_id, 0, m * 128u * sizeof(float));
+                if (decl_.query_proj)
+                {
+                    addOut(dynamic_cast<TensorBase *>(decl_.query_proj->C), *decl_.query_proj->c_buffer_id, 0,
+                        m * 512u * sizeof(float));
+                }
 
-            const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage.operation);
-            addOut(decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
-                decl_.replay_stage.replay.byteOffset, sizeof(qwen4exp::QwenSparseReplay));
-            addOut(prep.rowParameters->tensor, prep.rowParameters->buffer,
-                prep.rowParameters->byteOffset, m * sizeof(attention::AttentionDeviceParams));
+                const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
+                addOut(decl_.replay_stage->replay.tensor, decl_.replay_stage->replay.buffer,
+                    decl_.replay_stage->replay.byteOffset, sizeof(qwen4exp::QwenSparseReplay));
+                addOut(prep.rowParameters->tensor, prep.rowParameters->buffer,
+                    prep.rowParameters->byteOffset, m * sizeof(attention::AttentionDeviceParams));
 
-            if (decl_.snapshot_prior_stage)
-            {
-                const auto &snap = std::get<QwenSparseAttentionStage::SnapshotPrior>(decl_.snapshot_prior_stage->operation);
-                addIn(snap.acceptedPartial.tensor, snap.acceptedPartial.buffer,
-                    snap.acceptedPartial.byteOffset, 4u * 128u * sizeof(float));
-                addOut(snap.output.storage.tensor, snap.output.storage.buffer,
-                    snap.output.storage.byteOffset, sizeof(qwen4exp::QwenSparseTransactionPrior));
-                addOut(snap.traffic.tensor, snap.traffic.buffer,
-                    snap.traffic.byteOffset, sizeof(qwen4exp::QwenSparsePriorTraffic));
-            }
-            if (decl_.retain_candidates_stage)
-            {
-                const auto &ret = std::get<QwenSparseAttentionStage::RetainCandidates>(decl_.retain_candidates_stage->operation);
-                addOut(ret.retainedRawKey.tensor, ret.retainedRawKey.buffer,
-                    ret.retainedRawKey.byteOffset, m * 128u * sizeof(float));
-                addOut(ret.copiedBytes.tensor, ret.copiedBytes.buffer,
-                    ret.copiedBytes.byteOffset, sizeof(std::uint64_t));
-                pub_inputs_ = {{
-                    {decl_.replay_stage.replay.buffer, BufferAccess::READ, "INT32", false},
-                    {ret.retainedRawKey.buffer, BufferAccess::READ, "FP32", false}}};
-                pub_outputs_[0] = {ret.priorPartial.buffer, BufferAccess::WRITE, "FP32", false};
+                if (decl_.snapshot_prior_stage)
+                {
+                    const auto &snap = std::get<QwenSparseAttentionStage::SnapshotPrior>(decl_.snapshot_prior_stage->operation);
+                    addIn(snap.acceptedPartial.tensor, snap.acceptedPartial.buffer,
+                        snap.acceptedPartial.byteOffset, 4u * 128u * sizeof(float));
+                    addOut(snap.output.storage.tensor, snap.output.storage.buffer,
+                        snap.output.storage.byteOffset, sizeof(qwen4exp::QwenSparseTransactionPrior));
+                    addOut(snap.traffic.tensor, snap.traffic.buffer,
+                        snap.traffic.byteOffset, sizeof(qwen4exp::QwenSparsePriorTraffic));
+                }
+                if (decl_.retain_candidates_stage)
+                {
+                    const auto &ret = std::get<QwenSparseAttentionStage::RetainCandidates>(decl_.retain_candidates_stage->operation);
+                    addOut(ret.retainedRawKey.tensor, ret.retainedRawKey.buffer,
+                        ret.retainedRawKey.byteOffset, m * 128u * sizeof(float));
+                    addOut(ret.copiedBytes.tensor, ret.copiedBytes.buffer,
+                        ret.copiedBytes.byteOffset, sizeof(std::uint64_t));
+                    pub_inputs_ = {{
+                        {decl_.replay_stage->replay.buffer, BufferAccess::READ, "INT32", false},
+                        {ret.retainedRawKey.buffer, BufferAccess::READ, "FP32", false}}};
+                    pub_outputs_[0] = {ret.priorPartial.buffer, BufferAccess::WRITE, "FP32", false};
+                }
             }
 
             weights_.push_back(const_cast<TensorBase *>(decl_.branch_norm.gain.tensor));
@@ -416,7 +423,7 @@ namespace
         CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
         bool hasVerifierStateCapture() const override { return decl_.retain_candidates_stage.has_value(); }
-        bool requiresVerifierStateCaptureForPublication() const override { return false; }
+        bool requiresVerifierStateCaptureForPublication() const override { return hasVerifierStateCapture(); }
         void clearVerifierStateCaptureBindingAfterPublication() override {}
 
         std::span<const BufferBinding> verifierStatePublicationInputs() const noexcept override
@@ -512,9 +519,9 @@ namespace
                 if (decl_.qkv.prepared_ref_v)
                     c.addPreparedWeight(const_cast<ITensor *>(decl_.qkv.wv), decl_.qkv.prepared_store, *decl_.qkv.prepared_ref_v);
             }
-            if (decl_.key_proj.prepared_store && decl_.key_proj.prepared_ref)
-                c.addPreparedWeight(const_cast<ITensor *>(decl_.key_proj.B),
-                    decl_.key_proj.prepared_store, *decl_.key_proj.prepared_ref);
+            if (decl_.key_proj && decl_.key_proj->prepared_store && decl_.key_proj->prepared_ref)
+                c.addPreparedWeight(const_cast<ITensor *>(decl_.key_proj->B),
+                    decl_.key_proj->prepared_store, *decl_.key_proj->prepared_ref);
             if (decl_.query_proj && decl_.query_proj->prepared_store && decl_.query_proj->prepared_ref)
                 c.addPreparedWeight(const_cast<ITensor *>(decl_.query_proj->B),
                     decl_.query_proj->prepared_store, *decl_.query_proj->prepared_ref);
@@ -590,21 +597,13 @@ namespace
                 return tb ? static_cast<const float *>(tb->gpu_data_ptr()) : nullptr;
             };
 
-            const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage.operation);
-            const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(ptrAt(*prep.rowParameters));
-            const auto &kva = decl_.kv_append;
-            const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-            require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
-                    kv_view.keys.data && kv_view.values.data,
-                "RetainedROCmGroupedVerifierQSAPre requires native FP16 KV cache banks");
-            const auto *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
-            const auto *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
-            require(ring_head && cached_tokens, "RetainedROCmGroupedVerifierQSAPre missing KV ring cursors");
-
             native::GroupedVerifierQSAPreInvocation inv{};
             inv.row_capacity = decl_.row_capacity;
-            inv.live_rows = resolveLiveRowsPtr(decl_.hc_rows.liveRows, kva.request_sequence_lengths_device, device());
+            inv.has_qsa_indexer = decl_.has_qsa_indexer;
+            inv.live_rows = resolveLiveRowsPtr(
+                decl_.hc_rows.liveRows,
+                decl_.kv_append ? decl_.kv_append->request_sequence_lengths_device : decl_.live_rows_fallback,
+                device());
             inv.hc.hidden = decl_.hidden;
             inv.hc.low_rank = decl_.low_rank;
             inv.hc.hc_eps = decl_.hc_eps;
@@ -648,34 +647,6 @@ namespace
             inv.hc.read_logits_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.hc_up.C)->gpu_data_ptr());
             inv.hc.mixed_out = static_cast<float *>(decl_.read.output.tensor->gpu_data_ptr());
 
-            inv.d_cached_tokens = cached_tokens;
-            inv.d_ring_head = ring_head;
-            if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
-            {
-                inv.position_ids_device = resolveLiveRowsPtr(*pos_in, static_cast<const std::int32_t *>(decl_.rope.position_ids_device), device());
-                inv.first_position = 0;
-            }
-            else if (const auto *contig = std::get_if<QwenSparseAttentionStage::PrepareReplay::ContiguousPositions>(&prep.positionIds))
-            {
-                inv.position_ids_device = static_cast<const std::int32_t *>(decl_.rope.position_ids_device);
-                inv.first_position = contig->first;
-            }
-            inv.kv_token_capacity = kva.kv_cache->max_seq_len();
-            inv.replay_out = static_cast<qwen4exp::QwenSparseReplay *>(ptrAt(decl_.replay_stage.replay));
-            inv.row_params_out = static_cast<attention::AttentionDeviceParams *>(ptrAt(*prep.rowParameters));
-
-            if (decl_.snapshot_prior_stage)
-            {
-                const auto &snap = std::get<QwenSparseAttentionStage::SnapshotPrior>(decl_.snapshot_prior_stage->operation);
-                if (snap.terminalCounters)
-                    snap.terminalCounters->requireFor(device());
-                inv.has_snapshot_prior = true;
-                inv.accepted_partial = static_cast<const float *>(ptrAt(snap.acceptedPartial));
-                inv.transaction_prior = static_cast<qwen4exp::QwenSparseTransactionPrior *>(ptrAt(snap.output.storage));
-                inv.prior_traffic = static_cast<qwen4exp::QwenSparsePriorTraffic *>(ptrAt(snap.traffic));
-                inv.prior_work_counters = snap.terminalCounters ? snap.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
-            }
-
             {
                 const auto &qkv = decl_.qkv;
                 auto *eq = resolveEngineFromParams(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, device());
@@ -689,50 +660,97 @@ namespace
                             decl_.hidden, false, qkv.original_output_slice_v, inv.wv),
                     "RetainedROCmGroupedVerifierQSAPre unsupported QKV operands");
             }
-            {
-                auto *ekey = resolveEngineFromParams(decl_.key_proj.prepared_store, decl_.key_proj.prepared_ref, std::nullopt, decl_.key_proj.B, device());
-                require(exportVerifierOperand(ekey, 128, 128, decl_.hidden, true, std::nullopt, inv.qsa_key),
-                    "RetainedROCmGroupedVerifierQSAPre unsupported qsa_key operand");
-            }
-            if (decl_.query_proj)
-            {
-                auto *equery = resolveEngineFromParams(decl_.query_proj->prepared_store, decl_.query_proj->prepared_ref, std::nullopt, decl_.query_proj->B, device());
-                require(exportVerifierOperand(equery, 512, 512, decl_.hidden, true, std::nullopt, inv.qsa_query),
-                    "RetainedROCmGroupedVerifierQSAPre unsupported qsa_query operand");
-                inv.has_query_proj = true;
-                inv.query_ranking_only_guard = decl_.query_proj->projection_row_work.has_value();
-                inv.query_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.query_proj->C)->gpu_data_ptr());
-            }
 
             inv.Q_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.split.output_q)->gpu_data_ptr());
             inv.fa_gate_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.split.output_gate)->gpu_data_ptr());
             inv.K_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.qkv.output_k)->gpu_data_ptr());
             inv.V_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.qkv.output_v)->gpu_data_ptr());
-            inv.raw_key_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.key_proj.C)->gpu_data_ptr());
 
             inv.q_norm_gamma = decl_.q_norm ? weightPtr(decl_.q_norm->gamma) : nullptr;
             inv.k_norm_gamma = decl_.k_norm ? weightPtr(decl_.k_norm->gamma) : nullptr;
             inv.qk_norm_eps = decl_.q_norm ? decl_.q_norm->eps : (decl_.k_norm ? decl_.k_norm->eps : 1e-6f);
             inv.local_q_heads = decl_.split.n_heads;
-            inv.local_kv_heads = kva.kv_cache->local_n_kv_heads();
+            inv.local_kv_heads = decl_.qkv.n_k / kHeadDim;
             inv.rotary_dim = std::max(8, static_cast<int>(std::lround(
                 static_cast<double>(kHeadDim) * static_cast<double>(decl_.rope.partial_rotary_factor))));
             inv.rope_neg_log_theta = -std::log(decl_.rope.theta_base);
             inv.skip_k_rope = decl_.rope.skip_k;
-            inv.kv_keys_data = const_cast<void *>(kv_view.keys.data);
-            inv.kv_values_data = const_cast<void *>(kv_view.values.data);
-            inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
-            inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+            inv.position_ids_device = static_cast<const std::int32_t *>(decl_.rope.position_ids_device);
+            inv.first_position = 0;
 
-            if (decl_.retain_candidates_stage)
+            if (decl_.has_qsa_indexer)
             {
-                const auto &ret = std::get<QwenSparseAttentionStage::RetainCandidates>(decl_.retain_candidates_stage->operation);
-                if (ret.terminalCounters)
-                    ret.terminalCounters->requireRequest(device(), ret.requestIndex);
-                inv.has_retain_candidates = true;
-                inv.retained_raw_key_out = static_cast<float *>(ptrAt(ret.retainedRawKey));
-                inv.retained_copied_bytes = static_cast<std::uint64_t *>(ptrAt(ret.copiedBytes));
-                inv.retain_work_counters = ret.terminalCounters ? ret.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
+                const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
+                const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(ptrAt(*prep.rowParameters));
+                const auto &kva = *decl_.kv_append;
+                const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
+                    kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
+                require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
+                        kv_view.keys.data && kv_view.values.data,
+                    "RetainedROCmGroupedVerifierQSAPre requires native FP16 KV cache banks");
+                const auto *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
+                const auto *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
+                require(ring_head && cached_tokens, "RetainedROCmGroupedVerifierQSAPre missing KV ring cursors");
+
+                inv.d_cached_tokens = cached_tokens;
+                inv.d_ring_head = ring_head;
+                if (const auto *pos_in = std::get_if<Qwen4ExpIntInput>(&prep.positionIds))
+                {
+                    inv.position_ids_device = resolveLiveRowsPtr(*pos_in, static_cast<const std::int32_t *>(decl_.rope.position_ids_device), device());
+                    inv.first_position = 0;
+                }
+                else if (const auto *contig = std::get_if<QwenSparseAttentionStage::PrepareReplay::ContiguousPositions>(&prep.positionIds))
+                {
+                    inv.position_ids_device = static_cast<const std::int32_t *>(decl_.rope.position_ids_device);
+                    inv.first_position = contig->first;
+                }
+                inv.kv_token_capacity = kva.kv_cache->max_seq_len();
+                inv.replay_out = static_cast<qwen4exp::QwenSparseReplay *>(ptrAt(decl_.replay_stage->replay));
+                inv.row_params_out = static_cast<attention::AttentionDeviceParams *>(ptrAt(*prep.rowParameters));
+
+                if (decl_.snapshot_prior_stage)
+                {
+                    const auto &snap = std::get<QwenSparseAttentionStage::SnapshotPrior>(decl_.snapshot_prior_stage->operation);
+                    if (snap.terminalCounters)
+                        snap.terminalCounters->requireFor(device());
+                    inv.has_snapshot_prior = true;
+                    inv.accepted_partial = static_cast<const float *>(ptrAt(snap.acceptedPartial));
+                    inv.transaction_prior = static_cast<qwen4exp::QwenSparseTransactionPrior *>(ptrAt(snap.output.storage));
+                    inv.prior_traffic = static_cast<qwen4exp::QwenSparsePriorTraffic *>(ptrAt(snap.traffic));
+                    inv.prior_work_counters = snap.terminalCounters ? snap.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
+                }
+
+                {
+                    auto *ekey = resolveEngineFromParams(decl_.key_proj->prepared_store, decl_.key_proj->prepared_ref, std::nullopt, decl_.key_proj->B, device());
+                    require(exportVerifierOperand(ekey, 128, 128, decl_.hidden, true, std::nullopt, inv.qsa_key),
+                        "RetainedROCmGroupedVerifierQSAPre unsupported qsa_key operand");
+                }
+                if (decl_.query_proj)
+                {
+                    auto *equery = resolveEngineFromParams(decl_.query_proj->prepared_store, decl_.query_proj->prepared_ref, std::nullopt, decl_.query_proj->B, device());
+                    require(exportVerifierOperand(equery, 512, 512, decl_.hidden, true, std::nullopt, inv.qsa_query),
+                        "RetainedROCmGroupedVerifierQSAPre unsupported qsa_query operand");
+                    inv.has_query_proj = true;
+                    inv.query_ranking_only_guard = decl_.query_proj->projection_row_work.has_value();
+                    inv.query_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.query_proj->C)->gpu_data_ptr());
+                }
+                inv.raw_key_out = static_cast<float *>(dynamic_cast<TensorBase *>(decl_.key_proj->C)->gpu_data_ptr());
+                inv.local_kv_heads = kva.kv_cache->local_n_kv_heads();
+                inv.kv_keys_data = const_cast<void *>(kv_view.keys.data);
+                inv.kv_values_data = const_cast<void *>(kv_view.values.data);
+                inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
+                inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+
+                if (decl_.retain_candidates_stage)
+                {
+                    const auto &ret = std::get<QwenSparseAttentionStage::RetainCandidates>(decl_.retain_candidates_stage->operation);
+                    if (ret.terminalCounters)
+                        ret.terminalCounters->requireRequest(device(), ret.requestIndex);
+                    inv.has_retain_candidates = true;
+                    inv.retained_raw_key_out = static_cast<float *>(ptrAt(ret.retainedRawKey));
+                    inv.retained_copied_bytes = static_cast<std::uint64_t *>(ptrAt(ret.copiedBytes));
+                    inv.retain_work_counters = ret.terminalCounters ? ret.terminalCounters->native() : qwen4exp::QwenSparseWorkCounterRow{};
+                }
             }
 
             inv.scratch = scratch_->data();
@@ -782,6 +800,7 @@ namespace
             mix(static_cast<uint64_t>(decl_.row_capacity));
             mix(static_cast<uint64_t>(decl_.hidden));
             mix(static_cast<uint64_t>(decl_.split.n_heads));
+            mix(static_cast<uint64_t>(decl_.has_qsa_indexer));
             mix(static_cast<uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<uint64_t>(decl_.query_proj.has_value()));
             mix(static_cast<uint64_t>(decl_.snapshot_prior_stage.has_value()));
@@ -1394,11 +1413,273 @@ bool lowerRetainedROCmGroupedVerifierQSA(
     return pre_lowered;
 }
 
+bool lowerRetainedROCmGroupedVerifierDenseFA(
+    ComputeGraph &graph,
+    const std::string &layerPrefix,
+    const std::string &previousInputBoundary)
+{
+    using Primitive = Qwen4ExpPrimitiveStage;
+    const std::string qkv_name = layerPrefix + "qkv_proj";
+    const std::string split_name = layerPrefix + "q_gate_split";
+    const std::string q_norm_name = layerPrefix + "q_norm";
+    const std::string k_norm_name = layerPrefix + "k_norm";
+    const std::string rope_name = layerPrefix + "rope";
+    const std::string gate_name = layerPrefix + "attn_output_gate";
+    const std::string wo_name = layerPrefix + "wo_proj";
+
+    const auto *qkv_node = graph.getNode(qkv_name);
+    const auto *split_node = graph.getNode(split_name);
+    const auto *rope_node = graph.getNode(rope_name);
+    const auto *q_norm_node = graph.getNode(q_norm_name);
+    const auto *k_norm_node = graph.getNode(k_norm_name);
+
+    const auto *qkv_stage = qkv_node ? dynamic_cast<const FusedQKVGEMMStage *>(qkv_node->stage.get()) : nullptr;
+    const auto *split_stage = split_node ? dynamic_cast<const QGateSplitStage *>(split_node->stage.get()) : nullptr;
+    const auto *rope_stage = rope_node ? dynamic_cast<const RoPEStage *>(rope_node->stage.get()) : nullptr;
+    const auto *q_norm_stage = q_norm_node ? dynamic_cast<const QKNormStage *>(q_norm_node->stage.get()) : nullptr;
+    const auto *k_norm_stage = k_norm_node ? dynamic_cast<const QKNormStage *>(k_norm_node->stage.get()) : nullptr;
+    if (!qkv_stage || !split_stage || !rope_stage)
+        return false;
+
+    const auto &qkv = qkv_stage->getParams();
+    const auto &sp = split_stage->getParams();
+    const auto &rp = rope_stage->getParams();
+    const int M = qkv.m;
+    const int H = qkv.k;
+    if (!qkv.device_id.is_rocm() || M < 1 || M > common::kMaxRows || H <= 0 || (H % 64) != 0 ||
+        qkv.projection_set != AttentionProjectionSet::QueryKeyValue ||
+        qkv.bias_q || qkv.bias_k || qkv.bias_v ||
+        !qkv.prepared_store || !qkv.prepared_ref_q || !qkv.prepared_ref_k || !qkv.prepared_ref_v ||
+        !qkv.input || !qkv.input_buffer_id || !qkv.output_k || !qkv.output_k_buffer_id ||
+        !qkv.output_v || !qkv.output_v_buffer_id ||
+        (qkv.n_k % kHeadDim) != 0 || qkv.n_v != qkv.n_k ||
+        sp.seq_len != M || sp.head_dim != kHeadDim || sp.n_heads <= 0 ||
+        qkv.n_q != sp.n_heads * 2 * kHeadDim ||
+        !sp.output_q || !sp.output_q_buffer_id || !sp.output_gate || !sp.output_gate_buffer_id ||
+        rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
+        !rp.position_ids_device)
+    {
+        return false;
+    }
+
+    std::string read_name;
+    for (const auto &dep : qkv_node->dependencies)
+    {
+        const auto *node = graph.getNode(dep);
+        const auto *prim = node ? dynamic_cast<const Primitive *>(node->stage.get()) : nullptr;
+        const auto *read = prim ? std::get_if<Primitive::ResidualRead>(&prim->getParams().operation) : nullptr;
+        if (read && read->output.tensor == qkv.input && read->output.buffer == *qkv.input_buffer_id &&
+            read->output.byteOffset == 0)
+        {
+            if (!read_name.empty()) return false;
+            read_name = dep;
+        }
+    }
+    if (read_name.empty()) return false;
+
+    VerifierHCReadRegion region;
+    if (!discoverVerifierHCReadRegion(graph, previousInputBoundary, read_name, region))
+        return false;
+
+    const auto *norm_node = graph.getNode(region.branch_norm);
+    const auto *down_node = graph.getNode(region.down);
+    const auto *up_node = graph.getNode(region.up);
+    const auto *read_node = graph.getNode(region.read);
+    if (!norm_node || !down_node || !up_node || !read_node) return false;
+
+    const auto *norm_stage = dynamic_cast<const Primitive *>(norm_node->stage.get());
+    const auto *down_stage = dynamic_cast<const GEMMStage *>(down_node->stage.get());
+    const auto *up_stage = dynamic_cast<const GEMMStage *>(up_node->stage.get());
+    const auto *read_stage = dynamic_cast<const Primitive *>(read_node->stage.get());
+    if (!norm_stage || !down_stage || !up_stage || !read_stage) return false;
+
+    const auto *norm_op = std::get_if<Primitive::BranchRMSNorm>(&norm_stage->getParams().operation);
+    const auto *read_op = std::get_if<Primitive::ResidualRead>(&read_stage->getParams().operation);
+    if (!norm_op || !read_op) return false;
+    const auto &dp = down_stage->getParams();
+    const auto &up = up_stage->getParams();
+
+    if (norm_stage->getParams().rows.capacity != M ||
+        up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
+        !up.hc_residual_down.has_value() ||
+        dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
+        dp.k != 4 * H || up.n != 4 * H || up.k != dp.n ||
+        !dp.C || !dp.c_buffer_id || !up.C || !up.c_buffer_id)
+    {
+        return false;
+    }
+
+    const DeviceId dev = qkv.device_id;
+    if (!isSupportedEngine(dp.prepared_store, dp.prepared_ref, std::nullopt, dp.B, dev, dp.n, 4 * H, false) ||
+        !isSupportedEngine(up.prepared_store, up.prepared_ref, std::nullopt, up.B, dev, 4 * H, dp.n, false, true) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_q, qkv.original_output_slice_q, qkv.wq, dev, qkv.n_q, H, false) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_k, qkv.original_output_slice_k, qkv.wk, dev, qkv.n_k, H, false) ||
+        !isSupportedEngine(qkv.prepared_store, qkv.prepared_ref_v, qkv.original_output_slice_v, qkv.wv, dev, qkv.n_v, H, false))
+    {
+        return false;
+    }
+
+    std::optional<Primitive::ResidualWrite> prev_write_opt;
+    if (!region.previous_write.empty())
+    {
+        const auto *pw_node = graph.getNode(region.previous_write);
+        const auto *pw_prim = pw_node ? dynamic_cast<const Primitive *>(pw_node->stage.get()) : nullptr;
+        const auto *pw_op = pw_prim ? std::get_if<Primitive::ResidualWrite>(&pw_prim->getParams().operation) : nullptr;
+        if (pw_op && pw_op->output.tensor == norm_op->input.tensor &&
+            pw_op->output.buffer == norm_op->input.buffer &&
+            pw_op->output.byteOffset == 0 && pw_op->residual.byteOffset == 0 &&
+            pw_op->block.byteOffset == 0 && pw_op->gateLogits.byteOffset == 0)
+        {
+            prev_write_opt = *pw_op;
+        }
+        else
+        {
+            region.previous_write.clear();
+        }
+    }
+    if (region.injection == graph.terminalNode())
+        region.injection.clear();
+
+    std::optional<GEMMStage::Params> inj_opt;
+    if (!region.injection.empty())
+    {
+        const auto *inj_node = graph.getNode(region.injection);
+        const auto *inj_stage = inj_node ? dynamic_cast<const GEMMStage *>(inj_node->stage.get()) : nullptr;
+        if (inj_stage && inj_stage->getParams().m == M && inj_stage->getParams().n == 4 &&
+            inj_stage->getParams().k == 4 * H && inj_stage->getParams().C && inj_stage->getParams().c_buffer_id &&
+            isSupportedEngine(inj_stage->getParams().prepared_store, inj_stage->getParams().prepared_ref,
+                std::nullopt, inj_stage->getParams().B, dev, 4, 4 * H, true))
+        {
+            inj_opt = inj_stage->getParams();
+        }
+        else
+        {
+            region.injection.clear();
+        }
+    }
+
+    const auto post_live_rows_input = norm_stage->getParams().rows.liveRows;
+    const std::int32_t *live_rows_fallback =
+        qkv.verifier_row_range ? qkv.verifier_row_range->countOwner() : nullptr;
+
+    GroupedVerifierQSAPreDecl pre_decl{
+        .device = dev,
+        .terminal_name = rope_name,
+        .row_capacity = M,
+        .hidden = H,
+        .low_rank = dp.n,
+        .hc_eps = norm_op->epsilon,
+        .hc_rows = norm_stage->getParams().rows,
+        .prev_write = std::move(prev_write_opt),
+        .branch_norm = *norm_op,
+        .injection = std::move(inj_opt),
+        .hc_down = dp,
+        .hc_up = up,
+        .read = *read_op,
+        .qkv = qkv,
+        .split = sp,
+        .q_norm = q_norm_stage ? std::optional{q_norm_stage->getParams()} : std::nullopt,
+        .k_norm = k_norm_stage ? std::optional{k_norm_stage->getParams()} : std::nullopt,
+        .rope = rp,
+        .has_qsa_indexer = false,
+        .live_rows_fallback = live_rows_fallback,
+        .replay_stage = std::nullopt,
+        .snapshot_prior_stage = std::nullopt,
+        .retain_candidates_stage = std::nullopt,
+        .kv_append = std::nullopt,
+        .key_proj = std::nullopt,
+        .query_proj = std::nullopt,
+    };
+
+    bool pre_lowered = false;
+    {
+        GraphComposer composer(graph);
+        std::vector<GraphNodeRef> members;
+        if (!region.previous_write.empty()) members.push_back(composer.ref(region.previous_write));
+        members.push_back(composer.ref(region.branch_norm));
+        members.push_back(composer.ref(region.down));
+        members.push_back(composer.ref(region.up));
+        members.push_back(composer.ref(region.read));
+        if (!region.injection.empty()) members.push_back(composer.ref(region.injection));
+        members.push_back(composer.ref(qkv_name));
+        members.push_back(composer.ref(split_name));
+        if (q_norm_stage) members.push_back(composer.ref(q_norm_name));
+        if (k_norm_stage) members.push_back(composer.ref(k_norm_name));
+        GraphNodeRef pre_terminal = composer.ref(rope_name);
+        members.push_back(pre_terminal);
+        try
+        {
+            (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                .members = std::move(members),
+                .terminal = pre_terminal,
+                .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPreStage>(std::move(pre_decl)),
+            });
+            pre_lowered = true;
+        }
+        catch (const std::exception &e)
+        {
+            LOG_WARN("[RetainedROCmGroupedVerifierDenseFA] " << layerPrefix << " pre lowering skipped: " << e.what());
+        }
+    }
+
+    const auto *gate_node = graph.getNode(gate_name);
+    const auto *wo_node = graph.getNode(wo_name);
+    const auto *gate_stage = gate_node ? dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get()) : nullptr;
+    const auto *wo_stage = wo_node ? dynamic_cast<const GEMMStage *>(wo_node->stage.get()) : nullptr;
+    bool post_lowered = false;
+    if (gate_stage && wo_stage)
+    {
+        const auto &gp = gate_stage->getParams();
+        const auto &wp = wo_stage->getParams();
+        if (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % 32) == 0 &&
+            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
+            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
+            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
+            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
+            isSupportedEngine(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+        {
+            GroupedVerifierQSAPostDecl post_decl{
+                .device = dev,
+                .terminal_name = wo_name,
+                .row_capacity = M,
+                .hidden = H,
+                .feature_dim = gp.feature_dim,
+                .live_rows_input = post_live_rows_input,
+                .live_rows_fallback = live_rows_fallback,
+                .gate = gp,
+                .wo = wp,
+            };
+            try
+            {
+                GraphComposer composer(graph);
+                GraphNodeRef post_terminal = composer.ref(wo_name);
+                (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                    .members = {composer.ref(gate_name), post_terminal},
+                    .terminal = post_terminal,
+                    .replacement = std::make_unique<RetainedROCmGroupedVerifierQSAPostStage>(std::move(post_decl)),
+                });
+                post_lowered = true;
+            }
+            catch (const std::exception &e)
+            {
+                LOG_WARN("[RetainedROCmGroupedVerifierDenseFA] " << layerPrefix << " post lowering skipped: " << e.what());
+            }
+        }
+    }
+
+    return pre_lowered || post_lowered;
+}
+
 } // namespace llaminar2
 #else
 namespace llaminar2
 {
 bool lowerRetainedROCmGroupedVerifierQSA(ComputeGraph &, const std::string &, const std::string &)
+{
+    return false;
+}
+bool lowerRetainedROCmGroupedVerifierDenseFA(ComputeGraph &, const std::string &, const std::string &)
 {
     return false;
 }
