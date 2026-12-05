@@ -1166,6 +1166,18 @@ These creators reject an unowned external MPI launch; use the wrapper above.
 Native communication-library file lifetimes remain part of their separately
 qualified SDK closure.
 
+The default exact process identity policy is `pidfd`. On Linux systems with
+proc task-directory descriptor signalling but without `pidfd_open`, explicitly
+set `LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory` on the owned launcher or
+frontend. This policy requires procfs for the current PID namespace and a
+kernel that accepts **readable task-directory descriptors** in `pidfd_send_signal`.
+The original proxy and guardian are observed through retained task descriptors,
+including zombie detection independent of inherited control sockets. Only a
+child authenticated by the sole, wait-owning subreaper can acquire a signalling
+descriptor; signals never use bare PIDs. Both policies use the same native MPI
+root publication and `waitpid` retirement proof. The explicit policy does not
+admit a bare external MPI launch or switch policies on a failed check.
+
 The guardian also handles abrupt application or launcher exits. If the guardian
 itself is killed, it cannot certify retirement, so its original private roots
 remain for explicit recovery. New runs use different roots; no startup scans or

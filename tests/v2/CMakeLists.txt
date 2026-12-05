@@ -5811,6 +5811,43 @@ foreach(V2_MPI_REPLAY_CASE IN ITEMS launcher mpi native_options stubborn ctest_t
         V2_Integration_MPISessionRetirement_${V2_MPI_REPLAY_CASE})
 endforeach()
 
+# Explicit proc-directory admission runs the same native owner and retirement
+# cases on kernels with exact proc-descriptor signalling but no pidfd_open.
+foreach(V2_MPI_PROC_CASE IN ITEMS launcher mpi stubborn ctest_timeout singleton identity)
+    set(V2_MPI_PROC_TEST V2_Integration_MPISessionProcDirectory_${V2_MPI_PROC_CASE})
+    set(V2_MPI_PROC_SINGLETON_ARG)
+    if(V2_MPI_PROC_CASE STREQUAL "singleton" OR V2_MPI_PROC_CASE STREQUAL "identity")
+        set(V2_MPI_PROC_SINGLETON_ARG --singleton $<TARGET_FILE:v2_mpi_singleton_session_probe>)
+    endif()
+    add_v2_test(${V2_MPI_PROC_TEST}
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/integration/scripts/test_mpi_session_lifecycle.py
+            --helper $<TARGET_FILE:llaminar_mpi_session>
+            --probe $<TARGET_FILE:v2_mpi_session_probe>
+            ${V2_MPI_PROC_SINGLETON_ARG}
+            --mpirun ${MPIEXEC_EXECUTABLE}
+            --case ${V2_MPI_PROC_CASE}
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MPI;Lifecycle;Regression"
+        ENVIRONMENT "LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${V2_MPI_PROC_TEST})
+endforeach()
+
+add_library(v2_mpi_retain_proxy_socket MODULE fixtures/mpi_entry/RetainProxySocket.c)
+target_link_libraries(v2_mpi_retain_proxy_socket PRIVATE ${CMAKE_DL_LIBS})
+add_v2_test(V2_Integration_MPISessionProcDirectory_InheritedControl
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/integration/scripts/test_mpi_session_lifecycle.py
+        --helper $<TARGET_FILE:llaminar_mpi_session>
+        --probe $<TARGET_FILE:v2_mpi_session_probe>
+        --mpirun ${MPIEXEC_EXECUTABLE}
+        --retain-proxy-socket $<TARGET_FILE:v2_mpi_retain_proxy_socket>
+        --case inherited_control
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MPI;Lifecycle;Regression"
+    ENVIRONMENT "LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPISessionProcDirectory_InheritedControl)
+
 # The independent native owner reads live setup state through one closed-key
 # bridge. Its declaration/replay needs no engine, MPI, SDK or device runtime.
 add_executable(v2_test_mpi_session_environment unit/utils/Test__MPISessionEnvironment.cpp)
@@ -33812,9 +33849,10 @@ add_v2_test(V2_Integration_CUDA_GDNTensorCaptureOwnership REQUIRES_BACKEND CUDA
         --gtest_brief=1
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;GEMM;GDN;GraphCapture;TransferEngine;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_CUDA_GDNTensorCaptureOwnership
-    V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_GDNTensorCaptureOwnership)
+if(HAVE_CUDA)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
+endif()
 if(TEST V2_Integration_ROCmNativeQuantisedTrainerOpenMPRuntimeBinding)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCmNativeQuantisedTrainerOpenMPRuntimeBinding)
