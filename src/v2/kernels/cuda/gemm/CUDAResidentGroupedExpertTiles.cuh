@@ -76,6 +76,8 @@ namespace llaminar2::cuda::moe
         // codebook live registers out of the resident caller's call frame.
         std::uint32_t storage[2u * kGroupedImmaTileRows * kResidentGroupedGateUpColumns];
         int originalRows[kGroupedImmaTileRows];
+        /// Two column groups x four warp partials of 16x32 FP32 (partition-parallel direct tiles).
+        float partitionStage[2 * 4 * kGroupedImmaTileRows * 32];
         ResidentExpertGateUpEpilogue gateUp;
         float unusedStreamedSum;
         std::int32_t unusedStreamedDot;

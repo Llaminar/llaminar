@@ -314,69 +314,150 @@ namespace
      *         representation branch; a NativeQuantisedMetadataReadFormTag reads
      *         it with that compile-time form (see loadBlockMetadataAs()).
      */
-    /**
-     * @brief One K partition of a direct-fragment (Q8/MXFP4) grouped IMMA tile, software pipelined.
-     *
-     * Exactly the arithmetic of the per-block loop: for each live output
-     * element, partial = fadd_rn(partial, singleScaleBlock(dot, weightScale,
-     * activationScale)) over ascending K32 blocks, one exact s8 m16n8k32 MMA
-     * per block. Only the schedule differs: fragments, activation scales and
-     * weight scales of kDirectPipelineBlocks consecutive blocks are loaded
-     * before their MMAs, so global latency overlaps instead of serializing.
-     * @param rows Source rows (activation and scale row) of local rows lane/4 and lane/4+8; -1 when inactive.
-     */
-    inline constexpr int kDirectPipelineBlocks = 4;
+
+    /// Warps sharing one 32-column group of a direct partition-parallel tile.
+    inline constexpr int kDirectGroupWarps = 4;
+    /// Shared FP32 stage of one column group: kDirectGroupWarps partials of a 16x32 cell block.
+    inline constexpr int kDirectStageFloats = kDirectGroupWarps * kGroupedImmaTileRows * 32;
+
+    /** @brief One lane's operands of one K32 block for four n8 column groups. */
     template<uint8_t CodebookId>
-    __device__ __forceinline__ void directGroupedPartition(float (&partial)[4],
-        const int8_t *input, const float *scales, int k, int blocksPerRow, int blockBegin, int blockEnd,
-        const int (&rows)[2], const uint8_t *payload,
-        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta, int n, int columnBase, int lane)
+    struct DirectBlockOperands
     {
-        const int r = lane / 4;
-        const int c0 = columnBase + (lane & 3) * 2;
-        for (int first = blockBegin; first < blockEnd; first += kDirectPipelineBlocks)
+        uint32_t a[4];
+        uint32_t b[4][2];
+        float activationScale[2];
+        float weightScale[4][2];
+    };
+
+    template<uint8_t CodebookId>
+    __device__ __forceinline__ void loadDirectBlockOperands(DirectBlockOperands<CodebookId> &o,
+        const int8_t *input, const float *scales, int k, int blocksPerRow, int block, const int (&rows)[2],
+        const uint8_t *payload, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        int n, int colBase, int lane)
+    {
+        using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
+        const int sub = lane & 3, r = lane >> 2;
+        const auto x = [&](int row, int half) -> uint32_t {
+            if (row < 0) return 0;
+            return *reinterpret_cast<const uint32_t *>(
+                input + static_cast<size_t>(row) * k + block * kQuantBlock + sub * 4 + half * 16);
+        };
+        o.a[0] = x(rows[0], 0); o.a[1] = x(rows[1], 0); o.a[2] = x(rows[0], 1); o.a[3] = x(rows[1], 1);
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            o.activationScale[h] = rows[h] >= 0 ? scales[static_cast<size_t>(rows[h]) * blocksPerRow + block] : 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
         {
-            uint32_t a[kDirectPipelineBlocks][4], b[kDirectPipelineBlocks][2];
-            float activationScale[kDirectPipelineBlocks][2], weightScale[kDirectPipelineBlocks][2];
-#pragma unroll
-            for (int u = 0; u < kDirectPipelineBlocks; ++u)
+            o.b[g][0] = o.b[g][1] = 0u;
+            const int column = colBase + g * 8 + r;
+            if (column < n)
             {
-                const int block = first + u;
-                if (block >= blockEnd) break;
-                loadDirectGroupedFragments<CodebookId>(a[u], b[u], input, k, block, rows[0], rows[1],
-                    payload, n, columnBase + r, lane);
-#pragma unroll
-                for (int h = 0; h < 2; ++h)
+                const auto *words = reinterpret_cast<const uint32_t *>(
+                    payload + (static_cast<size_t>(block) * n + column) * Traits::payload_bytes);
+                if constexpr (Traits::is_nibble_lut)
+                    llaminar2::cuda_native_quantised::nibble_lut_decode_word<CodebookId>(words[sub], o.b[g][0], o.b[g][1]);
+                else
                 {
-                    activationScale[u][h] = rows[h] >= 0
-                        ? scales[static_cast<size_t>(rows[h]) * blocksPerRow + block] : 0.0f;
-                    const int column = c0 + h;
-                    weightScale[u][h] = 0.0f;
-                    if (column < n)
+                    o.b[g][0] = words[sub];
+                    o.b[g][1] = words[sub + 4];
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+            {
+                const int c = colBase + g * 8 + sub * 2 + h;
+                o.weightScale[g][h] = 0.0f;
+                if (c < n)
+                {
+                    const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
+                        meta, ::llaminar2::native_quantised_scale::blockMajorAddress(meta, block, c, n));
+                    o.weightScale[g][h] = llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<CodebookId>(
+                        words.primary, words.secondary);
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Partition-parallel schedule of one 16x32 direct-fragment (Q8/MXFP4) grouped IMMA column group.
+     *
+     * Same arithmetic as the original per-warp loop for every output cell:
+     * each ordered K partition p accumulates partial_p = fadd_rn chain of
+     * singleScaleBlock(dot, weightScale, activationScale) over its blocks in
+     * ascending order from +0; the cell total folds partial_0..partial_{P-1}
+     * in order from +0. Only the owner changes: four warps of one column
+     * group compute four consecutive partitions concurrently (each lane
+     * carrying four n8 column groups, so every A fragment feeds four exact
+     * IMMAs), then 128 fold threads add the staged partials in partition
+     * order. CTA-uniform round count; every thread of the CTA must call it.
+     * @param rows Source activation rows of local rows lane/4 and lane/4+8 (-1 when inactive).
+     * @param total Out: running fold of this thread's four cells (groupThread*4 + i of the 16x32 block).
+     */
+    template<uint8_t CodebookId>
+    __device__ __forceinline__ void directPartitionParallelGroup(float (&total)[4], float *stage,
+        const int8_t *input, const float *scales, int k, int kPartitions, const int (&rows)[2],
+        const uint8_t *payload, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        int n, int colBase, int lane, int sub)
+    {
+        const int blocksPerRow = k / kQuantBlock;
+        const int blocksPerPartition = (blocksPerRow + kPartitions - 1) / kPartitions;
+        const int groupThread = sub * 32 + lane;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) total[i] = 0.0f;
+        const int rounds = (kPartitions + kDirectGroupWarps - 1) / kDirectGroupWarps;
+        for (int round = 0; round < rounds; ++round)
+        {
+            const int partition = round * kDirectGroupWarps + sub;
+            if (partition < kPartitions)
+            {
+                float partial[4][4] = {};
+                const int begin = partition * blocksPerPartition;
+                const int end = min(blocksPerRow, begin + blocksPerPartition);
+                DirectBlockOperands<CodebookId> current, next;
+                if (begin < end)
+                    loadDirectBlockOperands<CodebookId>(current, input, scales, k, blocksPerRow, begin, rows,
+                        payload, meta, n, colBase, lane);
+                for (int block = begin; block < end; ++block)
+                {
+                    if (block + 1 < end)
+                        loadDirectBlockOperands<CodebookId>(next, input, scales, k, blocksPerRow, block + 1, rows,
+                            payload, meta, n, colBase, lane);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g)
                     {
-                        const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
-                            meta, ::llaminar2::native_quantised_scale::blockMajorAddress(meta, block, column, n));
-                        weightScale[u][h] = llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<CodebookId>(
-                            words.primary, words.secondary);
+                        int32_t dot[4] = {0, 0, 0, 0};
+                        mmaM16N8K32(dot, current.a, current.b[g]);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                        {
+                            const int h = e >> 1, column = colBase + g * 8 + (lane & 3) * 2 + (e & 1);
+                            if (rows[h] < 0 || column >= n) continue;
+                            partial[g][e] = __fadd_rn(partial[g][e],
+                                llaminar2::device_native_quantised_contract::singleScaleBlock(
+                                    dot[e], current.weightScale[g][e & 1], current.activationScale[h]));
+                        }
                     }
+                    if (block + 1 < end) current = next;
                 }
-            }
+                float *slab = stage + sub * kGroupedImmaTileRows * 32;
 #pragma unroll
-            for (int u = 0; u < kDirectPipelineBlocks; ++u)
+                for (int g = 0; g < 4; ++g)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        slab[mmaFragmentRow(lane, e) * 32 + g * 8 + mmaFragmentColumn(lane, e)] = partial[g][e];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int q = 0; q < kDirectGroupWarps; ++q)
             {
-                if (first + u >= blockEnd) break;
-                int32_t dot[4] = {0, 0, 0, 0};
-                mmaM16N8K32(dot, a[u], b[u]);
+                if (round * kDirectGroupWarps + q >= kPartitions) break;
+                const float *slab = stage + q * kGroupedImmaTileRows * 32;
 #pragma unroll
-                for (int element = 0; element < 4; ++element)
-                {
-                    const int h = element >> 1, column = c0 + (element & 1);
-                    if (rows[h] < 0 || column >= n) continue;
-                    partial[element] = __fadd_rn(partial[element],
-                        llaminar2::device_native_quantised_contract::singleScaleBlock(
-                            dot[element], weightScale[u][element & 1], activationScale[u][h]));
-                }
+                for (int i = 0; i < 4; ++i) total[i] = __fadd_rn(total[i], slab[groupThread * 4 + i]);
             }
+            __syncthreads(); // every fold read retires before the next round's slab writes
         }
     }
 

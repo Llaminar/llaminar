@@ -78,7 +78,28 @@
 #else
         constexpr bool directFragments = false;
 #endif
-        for (int partition = 0; partition < k_partitions; ++partition)
+#ifdef LLAMINAR_IMMA_DEFER_PARALLEL_EPILOGUE
+        if constexpr (directFragments)
+        {
+            // Partition-parallel schedule; same per-cell arithmetic (see helper).
+            const int r = lane / 4;
+            const int rows[2] = {r < active_rows ? original_rows[r] : -1,
+                                 r + 8 < active_rows ? original_rows[r + 8] : -1};
+            const int group = is_up_projection ? 1 : 0;
+            float cells[4];
+            directPartitionParallelGroup<CodebookId>(cells, LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats,
+                A_int8, scales_A, K, k_partitions, rows, descriptor.payload, weight_meta, N,
+                LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock, lane, projection_warp);
+            // The helper's final join retired every operand read; publish the
+            // complete 16x32 FP32 block in the original epilogue layout.
+            float *projections = reinterpret_cast<float *>(shared_storage);
+            const int groupThread = projection_warp * 32 + lane;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                projections[group * kRows * ColumnsPerBlock + groupThread * 4 + i] = cells[i];
+        }
+#endif
+        for (int partition = 0; partition < (directFragments ? 0 : k_partitions); ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int block_begin = partition * blocks_per_partition;
@@ -86,16 +107,7 @@
                 blocks_per_row,
                 block_begin + blocks_per_partition);
 
-            if constexpr (directFragments)
-            {
-                const int r = lane / 4;
-                const int rows[2] = {r < active_rows ? original_rows[r] : -1,
-                                     r + 8 < active_rows ? original_rows[r + 8] : -1};
-                directGroupedPartition<CodebookId>(partial, A_int8, scales_A, K, blocks_per_row,
-                    block_begin, block_end, rows, descriptor.payload, weight_meta, N, column_base, lane);
-            }
-            // The pipelined partition above consumed every block of a direct tile.
-            for (int block = (directFragments) ? block_end : block_begin; block < block_end; ++block)
+            for (int block = block_begin; block < block_end; ++block)
             {
                 uint32_t a_fragment[4], b_fragment[2];
                 if constexpr (directFragments)
@@ -217,7 +229,7 @@
                 mmaFragmentColumn(lane, element);
             const int column =
                 LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock + local_column;
-            if (local_row < active_rows && column < N)
+            if (!directFragments && local_row < active_rows && column < N)
             {
                 shared_projections[
                     (projection * kRows + local_row) * ColumnsPerBlock +
