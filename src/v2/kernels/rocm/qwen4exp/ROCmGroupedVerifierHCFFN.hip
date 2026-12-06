@@ -54,7 +54,15 @@ namespace
         const int r_gu = singleCodebookFromMask(inv.routed_gate_up_codebook_mask);
         const int r_dn = singleCodebookFromMask(inv.routed_down_codebook_mask);
 
-        if (inj_ok && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
+        const std::size_t iq_bytes = (r_gu == 12) ? (256u * sizeof(std::uint32_t))
+                                   : (r_gu == 13) ? (1024u * sizeof(std::uint64_t)) : 0u;
+        const std::size_t lds_mixed_bytes =
+            align64(static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.hc.hidden)) +
+            align64(static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.hc.hidden >> 5) * sizeof(float2)) +
+            align64(iq_bytes);
+        const bool lds_fits = (lds_mixed_bytes + 4096u <= 64000u);
+
+        if (inj_ok && lds_fits && hcd == 19 && hcu == 19 && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
             if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn))
                 return fn;
@@ -153,11 +161,12 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     if (st != hipSuccess)
         return st;
 
+    const int launch_threads = uses_compat ? kThreads : 1024;
     int cu_count = 0;
     st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
     int max_blocks_per_cu = 0;
     if (st == hipSuccess && cu_count > 0)
-        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, kThreads, 0);
+        st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, fn, launch_threads, 0);
     if (prev_device >= 0 && prev_device != device_ordinal)
         (void)hipSetDevice(prev_device);
     if (st != hipSuccess || cu_count <= 0 || max_blocks_per_cu <= 0)
@@ -175,12 +184,13 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
             return hipErrorInvalidValue;
     }
 
+    const unsigned cap_per_cu = uses_compat ? 4u : 1u;
     const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(max_blocks_per_cu, 4));
+                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu));
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);
-    admission.block_threads = static_cast<unsigned>(kThreads);
+    admission.block_threads = static_cast<unsigned>(launch_threads);
     admission.device_ordinal = device_ordinal;
     admission.uses_general_compat_shard = uses_compat;
     return hipSuccess;

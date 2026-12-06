@@ -318,6 +318,35 @@ namespace llaminar2::rocm::grouped_verifier
 #endif
     }
 
+    /** @brief Canonical 2-insn hardware half Q8 scale (0-ULP bit-identical to q8Scale on GFX9/11!). */
+    __device__ __forceinline__ float fastCanonicalQ8Scale(float maximum) noexcept
+    {
+        return device_q8_activation_contract::publishPositiveFiniteHalfScale(
+            device_q8_activation_contract::boundedScale(maximum));
+    }
+
+    /** @brief Exhaustively 0-ULP HC read branch update skipping v_div_scale on the hot path. */
+    __device__ __forceinline__ float appendReadBranch0ULP(float sum, float logit, float normalized) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        const float d = 1.0f + expf(-logit);
+        float gate;
+        if (__builtin_expect(d < 4.2535295865117308e37f, 1))
+        {
+            float r = __builtin_amdgcn_rcpf(d);
+            r = fmaf(fmaf(-d, r, 1.0f), r, r);
+            gate = fmaf(fmaf(-d, r, 1.0f), r, r);
+        }
+        else
+        {
+            gate = 1.0f / d;
+        }
+        return fmaf(gate, normalized, sum);
+#else
+        return qwen4exp::branch_norm_native::appendReadBranch(sum, logit, normalized);
+#endif
+    }
+
     /** @brief Exact 0-ULP width-8 x 4-element (=32) SingleQ8 block quantizer with direct 4B store. */
     __device__ __forceinline__ void quantizeQuad8LaneExact(
         float4 v,
@@ -344,7 +373,7 @@ namespace llaminar2::rocm::grouped_verifier
         m = fmaxf(m, __shfl_xor(m, 2, 8));
         m = fmaxf(m, __shfl_xor(m, 1, 8));
 #endif
-        const float scale = rocm::decode_equivalent::q8Scale(m);
+        const float scale = fastCanonicalQ8Scale(m);
         const float inv = 1.0f / scale;
         const int q0 = rocm::decode_equivalent::quantizeQ8(v.x, inv);
         const int q1 = rocm::decode_equivalent::quantizeQ8(v.y, inv);
@@ -388,7 +417,7 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1)
             maximum = fmaxf(maximum, __shfl_xor(maximum, mask, 32));
-        const float scale = rocm::decode_equivalent::q8Scale(maximum);
+        const float scale = fastCanonicalQ8Scale(maximum);
         int q;
         if constexpr (DeterministicMoEReciprocal)
         {
@@ -3259,7 +3288,7 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll
                     for (int mask = 16; mask > 0; mask >>= 1)
                         maximum = fmaxf(maximum, __shfl_xor(maximum, mask, 32));
-                    const float p_scale = rocm::decode_equivalent::q8Scale(maximum);
+                    const float p_scale = fastCanonicalQ8Scale(maximum);
                     const int p_q = rocm::decode_equivalent::quantizeQ8(value, 1.0f / p_scale);
                     {
                         const unsigned b0 = static_cast<unsigned>(p_q) & 0xFFu;
@@ -3284,7 +3313,7 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll
                     for (int mask = 16; mask > 0; mask >>= 1)
                         r_max = fmaxf(r_max, __shfl_xor(r_max, mask, 32));
-                    const float r_scale = rocm::decode_equivalent::q8Scale(r_max);
+                    const float r_scale = fastCanonicalQ8Scale(r_max);
                     const int r_q = rocm::decode_equivalent::quantizeQ8(residual, 1.0f / r_scale);
                     {
                         const unsigned b0 = static_cast<unsigned>(r_q) & 0xFFu;

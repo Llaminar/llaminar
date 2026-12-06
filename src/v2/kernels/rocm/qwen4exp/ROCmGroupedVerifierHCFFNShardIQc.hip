@@ -1,5 +1,5 @@
 /** @file ROCmGroupedVerifierHCFFNShardIQc.hip — IQ2_S routed gate/up + Q2_0/IQ4_NL/Q5_0 down fast shard. */
-#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNCommon.hip.inc"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN1024Common.hip.inc"
 
 namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 {
