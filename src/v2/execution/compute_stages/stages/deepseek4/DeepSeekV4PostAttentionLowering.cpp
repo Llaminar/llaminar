@@ -161,20 +161,22 @@ namespace
         std::shared_ptr<const WorkspaceBufferLease> lease;
     };
 
-    /** @brief Quiet capture of the participant's projection; the collective remains a separate graph node. */
-    class RetainedOutputPartial final : public IComputeStage, public IWorkspaceConsumer,
+    /** @brief Capture local output arithmetic before the original FP32 sum or HC consumer. */
+    class RetainedOutputProjection final : public IComputeStage, public IWorkspaceConsumer,
         public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
+        enum class Scope { PartialBeforeSum, CountedWhole, VerifierWhole };
     public:
         /** @brief Adapt only ordinary decode and prefill row authorities. */
-        RetainedOutputPartial(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut)
-            : RetainedOutputPartial(device, std::visit([](const auto &row) -> std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> {
+        RetainedOutputProjection(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut)
+            : RetainedOutputProjection(device, std::visit([](const auto &row) -> std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> {
                   return row;
               }, rows), cut) {}
         /** @brief Authenticate the original stripe, prepared wo_b bank and adjacent native sum before contraction. */
-        RetainedOutputPartial(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows, const OriginalAttentionProjectionCut &cut)
+        RetainedOutputProjection(DeviceId device, std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows, const OriginalAttentionProjectionCut &cut)
             : IComputeStage(device), rows_(std::move(rows)),
+              scope_(cut.sum ? Scope::PartialBeforeSum : std::holds_alternative<int>(rows_) ? Scope::VerifierWhole : Scope::CountedWhole),
               grouped_(std::get<Primitive::GroupedProjection>(cut.grouped->getParams().operation)),
               raw_(cut.raw ? std::optional{std::get<Primitive::RawStore>(cut.raw->getParams().operation)} : std::nullopt),
               output_(cut.sum ? cut.sum->params().tensor : dynamic_cast<TensorBase *>(cut.output->getParams().C)), prepared_(originalPlainPostProjection(cut.output->getParams(), extent()))
@@ -187,7 +189,9 @@ namespace
                 static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && output_ && (!sum || !sum->request_rows) &&
                 grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
                 "DeepSeek-V4 output partial must retain the exact disjoint local operands and FP32 sum");
-            if (const auto *p = prefill())
+            if (prefill() && scope_ == Scope::CountedWhole)
+                requirePost(!prefill()->denseGrid && raw_, "DeepSeek-V4 whole output requires locally counted raw publication");
+            else if (const auto *p = prefill())
                 requirePost(sum && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
                     sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n),
                     "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
@@ -206,11 +210,14 @@ namespace
             }
         }
 
-        /** @return Actual role recorded before the external FP32 collective. */
+        /** @return Actual local projection role recorded before the original consumer. */
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
-        /** @return Distinct attribution for a projection-only resident entry. */
-        std::string name() const override { return "deepseek4_resident_output_partial"; }
-        /** @return Diagnostic exports distinguish local wo_b from the later reduced operand. */
+        /** @return Distinct attribution for whole output and a collective partial. */
+        std::string name() const override
+        {
+            return scope_ == Scope::CountedWhole ? "deepseek4_resident_output_whole" : "deepseek4_resident_output_partial";
+        }
+        /** @return Diagnostic exports distinguish whole wo_b from a rank-local partial. */
         StageDumpInfo buildDumpInfoImpl() const override
         {
             StageDumpInfo out;
@@ -218,7 +225,7 @@ namespace
             out.outputs.push_back({.name = "wo_a", .data = grouped_.output.tensor->raw_data(),
                 .rows = m, .cols = static_cast<std::size_t>(prepared_.k), .dtype = "FP32",
                 .element_size = sizeof(float), .tensor = grouped_.output.tensor});
-            out.outputs.push_back({.name = "wo_b_partial", .data = output_->raw_data(),
+            out.outputs.push_back({.name = scope_ == Scope::CountedWhole ? "wo_b" : "wo_b_partial", .data = output_->raw_data(),
                 .rows = m, .cols = static_cast<std::size_t>(prepared_.n), .dtype = "FP32",
                 .element_size = sizeof(float), .tensor = output_});
             return out;
@@ -407,6 +414,7 @@ namespace
                 requirePost(l.lease->data() == workspace_->getBuffer(l.name), "DeepSeek-V4 partial workspace root changed");
         }
         const std::variant<ExactDecodeRow, ExactPrefillIngressRows, int> rows_;
+        const Scope scope_;
         const Primitive::GroupedProjection grouped_;
         const std::optional<Primitive::RawStore> raw_;
         TensorBase *const output_;
@@ -1120,7 +1128,7 @@ void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, G
         std::holds_alternative<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
         "DeepSeek-V4 verifier output requires the original fixed-width Wo region");
     (void)lowerLocalMegakernelRegion(graph, {.members = {grouped, projection}, .terminal = projection,
-        .replacement = std::make_unique<RetainedOutputPartial>(device,
+        .replacement = std::make_unique<RetainedOutputProjection>(device,
             std::variant<ExactDecodeRow, ExactPrefillIngressRows, int>{width}, cut)});
 }
 
@@ -1133,11 +1141,22 @@ void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows r
     }, rows);
     const auto cut = originalAttentionProjectionCut(graph, device, frontier);
     requirePost(cut.sum, "DeepSeek-V4 distributed projection lowering requires its explicit sum");
-    auto partial = std::make_unique<RetainedOutputPartial>(device, std::move(rows), cut);
+    auto partial = std::make_unique<RetainedOutputProjection>(device, std::move(rows), cut);
     std::vector members{frontier.grouped, frontier.projection};
     if (frontier.raw) members.push_back(frontier.raw);
     (void)lowerLocalMegakernelRegion(graph, {.members = std::move(members),
         .terminal = frontier.projection, .replacement = std::move(partial)});
+}
+
+void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
+    const AttentionProjectionFrontier &frontier)
+{
+    const auto device = rows.device;
+    const auto cut = originalAttentionProjectionCut(graph, device, frontier);
+    requirePost(!cut.sum && cut.raw, "DeepSeek-V4 whole local output cannot consume a collective or lose raw publication");
+    auto projection = std::make_unique<RetainedOutputProjection>(device, AttentionIngressRows{std::move(rows)}, cut);
+    (void)lowerLocalMegakernelRegion(graph, {.members = {frontier.raw, frontier.grouped, frontier.projection},
+        .terminal = frontier.projection, .replacement = std::move(projection)});
 }
 
 void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, const PostAttentionFrontier &frontiers,
@@ -1164,7 +1183,7 @@ void lowerPackedPostAttention(ComputeGraph &graph, AttentionIngressRows rows, co
         break;
     default: throw std::invalid_argument("DeepSeek-V4 post has an unknown original execution boundary");
     }
-    auto partial = cut.sum && !cut.shard ? std::make_unique<RetainedOutputPartial>(device, rows, cut) : nullptr;
+    auto partial = cut.sum && !cut.shard ? std::make_unique<RetainedOutputProjection>(device, rows, cut) : nullptr;
     auto replacement = std::make_unique<RetainedPackedPost>(device, std::move(rows), graph, cut, std::move(tape));
     if (partial)
         (void)lowerLocalMegakernelRegion(graph, {.members = {frontiers.grouped, frontiers.projection},

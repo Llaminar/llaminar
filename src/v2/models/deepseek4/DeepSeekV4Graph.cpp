@@ -791,18 +791,26 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const bool resident_layer = tp || hostedDispatchTopologyForForward(device).has_value() || declaresResidentLocalWholeExperts(device);
     if (tp && !workspace_declaration && !decode_row && !prefill_rows)
         throw std::invalid_argument("DeepSeek-V4 dense TP capture requires the original decode or counted prefill owner");
-    if ((prefill_rows || decode_row) && resident_layer)
+    // A counted local attention region has the original row authority even
+    // when the later expert service is a separate MPI ticket. If no resident
+    // post owns this complete projection, contract wo_a/wo_b and the raw
+    // publication together before the original HC consumer.
+    const bool standalone_counted_output = prefill_rows && !resident_layer;
+    if (prefill_rows || (decode_row && resident_layer))
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
-             tp ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
-                : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
+             (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
+                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention});
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
     if (tp && !workspace_declaration)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                                      : deepseek4::AttentionIngressRows{*prefill_rows},
             {composer.ref(wo_a), composer.ref(wo_b), composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
+    else if (standalone_counted_output)
+        deepseek4::lowerCountedLocalAttentionOutput(graph, *prefill_rows,
+            {composer.ref(wo_a), composer.ref(wo_b), {}, composer.ref(terminal), composer.ref(raw_store)});
     else if (decode_row && !resident_layer)
         deepseek4::lowerDecodeOutput(graph, *decode_row, composer.ref(wo_a), composer.ref(wo_b), composer.ref(terminal));
 #endif

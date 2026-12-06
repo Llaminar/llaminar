@@ -47,6 +47,16 @@ namespace llaminar2::deepseek4
     void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,
         const AttentionProjectionFrontier &frontier);
 
+    /**
+     * @brief Fuse a counted whole output projection and raw publication before external FFN service.
+     *
+     * The original HC consumer and the later routed ticket are left in the
+     * graph. No collective, CPU participant, or CPU transport is absorbed by
+     * this local contraction.
+     */
+    void lowerCountedLocalAttentionOutput(ComputeGraph &graph, ExactPrefillIngressRows rows,
+        const AttentionProjectionFrontier &frontier);
+
     /** @brief The original layer owns either all experts locally or a real colocated CPU ticket. */
     enum class PostAttentionBoundary { DeviceOnly, ColocatedCPU, LocalIntermediateShard };
 

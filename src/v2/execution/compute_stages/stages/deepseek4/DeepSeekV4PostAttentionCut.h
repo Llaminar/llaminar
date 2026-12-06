@@ -101,14 +101,16 @@ namespace llaminar2::deepseek4
         {
             composer.requireMember(frontiers.raw, "DeepSeek-V4 counted raw store");
             out.raw = expected.template operator()<Prim>(frontiers.raw);
-            if (!out.sum || !std::holds_alternative<Prim::RawStore>(out.raw->getParams().operation) ||
+            if (!std::holds_alternative<Prim::RawStore>(out.raw->getParams().operation) ||
                 !graph.hasDependency(frontiers.projection.name(), frontiers.raw.name()))
-                throw std::invalid_argument("DeepSeek-V4 raw ring publication must precede its original local output sum");
+                throw std::invalid_argument("DeepSeek-V4 raw ring publication must precede its original local output projection");
         }
         const auto &h = std::get<Prim::HCWrite>(out.attentionWrite->getParams().operation);
         const auto &b = out.output->getParams();
-        if (out.sum && (h.block.tensor != b.C || h.block.byteOffset || h.hidden != b.n || h.block.buffer != b.c_buffer_id))
-            throw std::invalid_argument("DeepSeek-V4 HC must consume the exact FP32 in-place sum");
+        if ((out.sum || out.raw) &&
+            (h.block.tensor != b.C || !b.C || b.C->native_type() != TensorType::FP32 ||
+             h.block.byteOffset || h.hidden != b.n || h.block.buffer != b.c_buffer_id))
+            throw std::invalid_argument("DeepSeek-V4 HC must consume the original FP32 output bank");
         return out;
     }
 

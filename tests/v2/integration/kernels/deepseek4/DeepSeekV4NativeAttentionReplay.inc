@@ -65,7 +65,6 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
     for (const int ratio : {0, 128, 4})
     for (const bool projectionOwnsRaw : {false, true})
     {
-        if (!decode && projectionOwnsRaw) continue;
         SCOPED_TRACE(decode);
         SCOPED_TRACE(ratio);
         SCOPED_TRACE(projectionOwnsRaw);
@@ -91,6 +90,13 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             upload(dTokens, tokens);
             if (projectionOwnsRaw) binding.phase = backend::NativeAttentionPhase::FixedDecodeProjectionOwnsRaw;
         }
+        else if (projectionOwnsRaw)
+        {
+            // A standalone counted projection can own raw publication without
+            // a TP grid owner. This attention program must leave the ring alone
+            // and record precisely the live attention/shortlist chain.
+            binding.phase = backend::NativeAttentionPhase::CountedPrefillProjectionOwnsRaw;
+        }
         if (ratio == 4)
             binding.indexer = IndexerTopKArgs{e, idxHeads, idxFormat, ratio, topK, poolRows, scoreRows,
                 dPositions.data, dIdxQ.data, dWeights.data, 1.f / 64.f, dIdx.data, dScores.data + 1, dSelected.data + 1};
@@ -109,8 +115,9 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         program.record(stream_, 7u);
         ASSERT_TRUE(graph.endCapture());
         ASSERT_TRUE(graph.instantiate());
-        EXPECT_EQ(graph.computeNodeCount(), decode ? 2u : 3u + (ratio == 4 ? 1u : 0u));
-        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), decode ? 1u : 2u + (ratio == 4 ? 1u : 0u));
+        const auto countedSites = 1u + (ratio == 4 ? 1u : 0u) + (projectionOwnsRaw ? 0u : 1u);
+        EXPECT_EQ(graph.computeNodeCount(), decode ? 2u : 1u + countedSites);
+        EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), decode ? 1u : countedSites);
         for (const auto [recordedRows, start] : {std::pair{19, 0}, {7, 2037}, {0, 8}, {1, 23}, {19, 4087},
                                                 {3, 125}, {0, 0}, {19, 0}})
         {
@@ -157,6 +164,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
             }
             EXPECT_EQ(std::memcmp(out.data(), actual.data(), out.size() * sizeof(float)), 0);
             EXPECT_EQ(download(dRaw), raw);
+            if (projectionOwnsRaw) EXPECT_EQ(raw, ringSeed);
             EXPECT_EQ(download(dSelected), selected);
             EXPECT_EQ(download(dPositions), pos);
             EXPECT_EQ(download(dLive), (std::vector<std::int32_t>{guard, rows, guard}));
