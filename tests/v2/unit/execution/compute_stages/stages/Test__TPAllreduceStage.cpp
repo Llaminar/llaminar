@@ -930,6 +930,102 @@ TEST_F(Test__TPAllreduceStage,
 }
 
 /**
+ * @test Explicit BF16 transport request on an FP32 tensor must price as submitted FP32.
+ *
+ * LocalTPContext converts FP32 sums only when FP16 transport is selected; an explicit
+ * `"bf16"` override forwards FP32 to the collective backend (10,240 B for H = 2560,
+ * not 5,120 B). Native BF16 tensors continue to price at 2 B/element, and GPU FP16
+ * transport on FP32 tensors continues to price at 2 B/element.
+ */
+TEST_F(Test__TPAllreduceStage,
+       BillOfMaterialsPricesExplicitBF16RequestOnFP32TensorAsSubmittedFP32)
+{
+    ScopedEnv enable_perf_stats("LLAMINAR_PERF_STATS_JSON", "1");
+    ScopedEnv fp16_min("LLAMINAR_ALLREDUCE_FP16_MIN_ELEMENTS", "0");
+    auto tp_ctx = createLocalTPContext({cuda0_}, {}, CollectiveBackendType::AUTO);
+
+    auto findBytes = []() -> const PerfStatRecord *
+    {
+        static std::vector<PerfStatRecord> snap;
+        snap = PerfStatsCollector::snapshot({"tp_allreduce_bom"});
+        for (const auto &record : snap)
+        {
+            if (record.name == "bytes")
+                return &record;
+        }
+        return nullptr;
+    };
+
+    // 1. FP32 tensor (H = 2560) with explicit "bf16" request -> submitted as FP32 (10,240 B)
+    {
+        PerfStatsCollector::reset();
+        auto fp32_hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = fp32_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "bf16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "fp32");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(float)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(float));
+    }
+
+    // 2. Same FP32 tensor with explicit "fp16" request -> narrowed to FP16 (5,120 B)
+    {
+        PerfStatsCollector::reset();
+        auto fp32_hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = fp32_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "fp16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "fp16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "fp16");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(uint16_t)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(uint16_t));
+    }
+
+    // 3. Native BF16 tensor (H = 2560) -> submitted as BF16 (5,120 B)
+    {
+        PerfStatsCollector::reset();
+        auto bf16_hidden = std::make_unique<BF16Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = bf16_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "bf16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(uint16_t)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(uint16_t));
+    }
+
+    PerfStatsCollector::reset();
+}
+
+/**
  * @test Graph construction records a static allreduce BOM descriptor
  */
 TEST_F(Test__TPAllreduceStage, GraphConstructionRecordsBillOfMaterials)

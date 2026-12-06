@@ -75,4 +75,26 @@ namespace llaminar2
         return precision == "fp16" &&
             batchInvariantAllreduceDecisionElements(effective_count, logical_row_elements) >= minimum_elements;
     }
+
+    /**
+     * @brief Resolve the actual collective wire transport precision for an FP32 sum.
+     *
+     * LocalTPContext narrows FP32 tensors only when `fp32SumUsesFP16Transport(...)`
+     * holds on a GPU device. Any other request on an FP32 tensor (including an
+     * explicit `"bf16"` override or a host-CPU sum) forwards FP32 to the collective
+     * backend and must be priced and tagged as `"fp32"` to match submitted wire bytes.
+     */
+    [[nodiscard]] constexpr std::string_view resolvedFP32SumTransportPrecision(
+        bool is_gpu, std::string_view requested_precision,
+        std::size_t effective_count, std::size_t logical_row_elements,
+        std::size_t minimum_elements) noexcept
+    {
+        if (is_gpu &&
+            fp32SumUsesFP16Transport(
+                requested_precision, effective_count, logical_row_elements, minimum_elements))
+        {
+            return "fp16";
+        }
+        return "fp32";
+    }
 } // namespace llaminar2

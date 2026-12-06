@@ -178,12 +178,31 @@ namespace llaminar2
                 return "fp32";
             const size_t logical_row_elements =
                 params.tensor ? params.tensor->cols() : 0;
+            if (params.tensor)
+            {
+                switch (params.tensor->native_type())
+                {
+                case TensorType::FP32:
+                    // Mirror LocalTPContext's exact conversion gate: only FP16
+                    // narrows an FP32 sum on GPU; explicit "bf16" submits FP32.
+                    return std::string(resolvedFP32SumTransportPrecision(
+                        true,
+                        requested_precision,
+                        effective_count,
+                        logical_row_elements,
+                        debugEnv().allreduce_fp16_min_elements));
+                case TensorType::FP16:
+                    return "fp16";
+                case TensorType::BF16:
+                    return "bf16";
+                default:
+                    break;
+                }
+            }
             const size_t decision_elements =
                 batchInvariantAllreduceDecisionElements(
                     effective_count, logical_row_elements);
             if (requested_precision == "fp16" &&
-                params.tensor &&
-                params.tensor->native_type() == TensorType::FP32 &&
                 decision_elements < debugEnv().allreduce_fp16_min_elements)
             {
                 return "fp32";
@@ -199,11 +218,6 @@ namespace llaminar2
             const std::string transport_precision =
                 effectiveTransportPrecision(params, effective_count);
             if (transport_precision == "fp16" && params.tensor &&
-                params.tensor->native_type() == TensorType::FP32)
-            {
-                return sizeof(uint16_t);
-            }
-            if (transport_precision == "bf16" && params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
                 return sizeof(uint16_t);
