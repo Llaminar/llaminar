@@ -103,6 +103,41 @@ files into the key of every release reference pack. So:
 
 Nothing in the hashed set was changed for this record. The decision to publish the collector is open.
 
+**Reference-pack exposure, checked 2026-12-06.** The implementation part of the key is the map of hashed files
+to SHA-256. Computed with the branch's own `reference_implementation` on four source trees:
+
+| Source | Files | SHA-256 of the map | Differs from the previous row in |
+|---|---:|---|---|
+| `develop` `cb36cc149` | 170 | `40d9957e…63cf8cf` | — |
+| base `qfn-megakernels` `31779e0c0` | 170 | `40d9957e…63cf8cf` | nothing |
+| this branch `fbce6d83f` | 173 | `07963ba2…e56805e` | the five files listed above (3 added, 2 changed) |
+| this branch plus the collector | 173 | `555e72da…2d5406a` | `python/reference/deepseek4.py` only |
+
+What follows:
+- Packs built from `develop` or the base stay valid between those two. This pull request invalidates them when
+  it merges, with or without the collector.
+- Adding the collector additionally invalidates only packs that were built from this branch's current map
+  (`07963ba2…`).
+
+Verified:
+- No release reference key has ever been published. The panel script entered `develop` on 2026-11-13. The latest
+  release (`2026-09-27.1`) predates it and has no accuracy assets. `master` does not contain the script.
+- No certification or release workflow has run past source admission since 2026-09-27. On this branch only
+  pull-request workflows ran, and they were skipped.
+- The PCAI host holds no release reference pack.
+
+Unknown:
+- The persistent cache of the certification runner (`release-accuracy-references` beside its staged models).
+- Packs from local panel runs on other hosts.
+- A pack receipt stores only its key, not the file map. Exposure on a host can therefore only be checked there:
+  compute `reference_key` for each planned row at a given checkout and test whether that directory exists.
+
+Regeneration estimate (derived, not measured): one pack per model holds 22 histories, about 2,140 prompt tokens
+and 132 cached decode steps. For the dense 27B model that is about 120 TFLOP of FP32 work plus one weight
+dequantization and the full-stage snapshot writes. Upper bound: 1 hour per model on a host with 32 physical
+cores, so 2 hours wall (64 core-hours) for both models; both ISAs share the packs. The first cold run on the
+certification runner should replace this figure.
+
 ## 6. Provenance correction to the reference receipt
 
 The reference receipt (`reference.json`, SHA-256 `10329460…3be311`) is immutable and is not edited. A correction
@@ -118,6 +153,12 @@ file stands beside it on the host (`reference.provenance-correction.json`):
 - Equivalence of layer-major and `incremental_cached` on the real model is **not proven**. Before the bank is
   called equivalent or used as a canonical reference, both paths must be compared on the real checkpoint over the
   complete vocabulary, for prefill and decode rows, with identical settings. That run is not approved yet.
+- Proposed check, CPU only: run the committed incremental collector of `5a32fa262` unchanged on the same
+  descriptor with 4 threads and compare each finished bank bit for bit with the existing one. The incremental
+  path re-reads the weights on every forward call: 10 passes for the three histories against one layer-major
+  pass. The one measured layer-major pass took at most 52 minutes including two pauses. Estimate for the first
+  history alone (15-token prefill and 2 decode rows): about 0.5 hour, bound 2.6 hours. All three histories:
+  about 2.5 hours, bound 8.7 hours.
 - The nine verdicts keep their recorded gate semantics, including the top-5 boundary cases in section 7. Nothing
   is reclassified in retrospect.
 
