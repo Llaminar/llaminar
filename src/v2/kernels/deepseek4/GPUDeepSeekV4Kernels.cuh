@@ -730,8 +730,10 @@ struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotS
  * 16 heads into its score in ascending head order (qat::indexerAccumulate),
  * so the score keeps the CPU's operation sequence exactly.
  */
-__device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank)
+template <class IndexerArgs>
+__device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, int r, int passRow,
+    int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank,
+    int poolStride = 0, int pendingBase = 0)
 {
     const int dim = a.format.headDim;
     const int blocks = a.format.scaleCount();
@@ -761,9 +763,17 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
     __syncthreads();
 
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
-    float *rowScores = a.scores + static_cast<std::size_t>(passRow) * a.poolRows;
+    if constexpr (std::is_same_v<IndexerArgs, IndexerTopKArgs>) poolStride = a.poolRows;
+    float *rowScores = a.scores + static_cast<std::size_t>(passRow) * poolStride;
     const std::size_t entryBytes = static_cast<std::size_t>(a.format.entryBytes());
     const int scaleOffset = a.format.scaleOffset();
+    // The ordinary specialization resolves to a single direct bank. The
+    // tentative view substitutes only keys at or above the committed cursor.
+    const auto keyAt = [&](int id) {
+        if constexpr (!std::is_same_v<IndexerArgs, IndexerTopKArgs>)
+            if (id >= pendingBase) return a.pendingPool + static_cast<std::size_t>(id - pendingBase) * entryBytes;
+        return a.pool + static_cast<std::size_t>(id) * entryBytes;
+    };
     for (int tile = first; tile < visible; tile += stride) // CTA-uniform
     {
         float score = 0.0f;
@@ -793,8 +803,7 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
                     if (col0 + g < visible)
                     {
                         // Elements 4t..4t + 3 (+ 16) of the block: bytes 2t, 2t + 1 (+ 8).
-                        const std::uint8_t *nib = a.pool + static_cast<std::size_t>(col0 + g) * entryBytes +
-                                                  blk * (kFP4BlockSize / 2) + 2 * t;
+                        const std::uint8_t *nib = keyAt(col0 + g) + blk * (kFP4BlockSize / 2) + 2 * t;
                         b0 = e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(nib));
                         b1 = e2m1TwiceX4(*reinterpret_cast<const std::uint16_t *>(nib + 8));
                     }
@@ -806,7 +815,7 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerTopKArgs &a
                         const int b = col0 + 2 * t + j;
                         const float keyScale =
                             b < visible ? qat::exp2i(static_cast<int>(
-                                              a.pool[static_cast<std::size_t>(b) * entryBytes + scaleOffset + blk]) - 127)
+                                              keyAt(b)[scaleOffset + blk]) - 127)
                                         : 0.0f;
                         dot[n][j] = qat::fmaRn(qat::indexerBlockValue(c[j], basisLo), keyScale, dot[n][j]);
                         dot[n][2 + j] = qat::fmaRn(qat::indexerBlockValue(c[2 + j], basisHi), keyScale, dot[n][2 + j]);
@@ -869,8 +878,9 @@ struct IndexerShortlistScratch
 };
 
 /** @brief Publish the original ascending shortlist for one row, with no score reads when all keys fit. */
-__device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs &a, int r, int passRow,
-    int visible, bool skipAllFitScores, IndexerShortlistScratch &bank)
+template <class IndexerArgs>
+__device__ __forceinline__ void publishIndexerShortlistRow(const IndexerArgs &a, int r, int passRow,
+    int visible, bool skipAllFitScores, IndexerShortlistScratch &bank, int poolStride = 0)
 {
     const int keep = min(a.topK, visible);
     std::int32_t *out = a.selected + static_cast<std::size_t>(r) * a.topK;
@@ -879,7 +889,8 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs
         for (auto k = static_cast<int>(threadIdx.x); k < a.topK; k += kThreads) out[k] = k < keep ? k : -1;
         return;
     }
-    const float *scores = a.scores + static_cast<std::size_t>(passRow) * a.poolRows;
+    if constexpr (std::is_same_v<IndexerArgs, IndexerTopKArgs>) poolStride = a.poolRows;
+    const float *scores = a.scores + static_cast<std::size_t>(passRow) * poolStride;
     auto &histogram = bank.histogram;
     auto &prefix = bank.prefix;
     auto &prefixMask = bank.prefixMask;
@@ -958,9 +969,12 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerTopKArgs
                 out[at++] = b;
         }
     }
-    __syncthreads();
-    for (int i = threadIdx.x; i < a.topK; i += kThreads)
-        if (i >= keep) out[i] = -1;
+    if constexpr (std::is_same_v<IndexerArgs, IndexerTopKArgs>)
+    {
+        __syncthreads();
+        for (int i = threadIdx.x; i < a.topK; i += kThreads)
+            if (i >= keep) out[i] = -1;
+    }
 }
 
 /** @brief Fixed-launch shortlist entry uses the same radix bank. */
