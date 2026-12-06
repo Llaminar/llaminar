@@ -62,7 +62,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         wave::ResidentProjectionScratch projection;
         fixed_double::Scratch doubleMatrix;
     };
-    static_assert(sizeof(PrefillOutputScratch) == sizeof(PrefillGroupedOutputScratch));
+    // The FP64 cp.async ring (fixed_double::wide::Scratch) is the largest member on counted Hopper prefill.
+    static_assert(sizeof(PrefillOutputScratch) >= sizeof(PrefillGroupedOutputScratch));
 
     /** @brief Authenticate the local stripe, exact FP32 row bank and admitted K32 scratch. */
     inline PrefillProjectionTiles preparePrefillProjectionTiles(DeviceId device, DeviceRowRange rows,

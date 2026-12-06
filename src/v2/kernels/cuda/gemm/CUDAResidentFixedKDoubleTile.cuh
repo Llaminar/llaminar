@@ -123,13 +123,15 @@ namespace llaminar2::cuda::resident_fixed_k_double::wide
  */
 constexpr unsigned rows = 32, columns = 64, kStage = 32;
 
-/** @brief CTA-exclusive staged K32 operands; same footprint as Scratch. */
+/// cp.async pipeline depth of the aligned (vector) path.
+constexpr unsigned kAsyncStages = 3;
+/** @brief CTA-exclusive staged K32 operands: kAsyncStages ring slots; the scalar path uses slot 0. */
 struct alignas(16) Scratch
 {
-    float a[rows][kStage];
-    std::uint16_t b[columns][kStage];
+    float a[kAsyncStages][rows][kStage];
+    std::uint16_t b[kAsyncStages][columns][kStage];
 };
-static_assert(sizeof(Scratch) == 8192);
+static_assert(sizeof(Scratch) == kAsyncStages * 8192);
 
 /** @brief One thread's share of one staged K32 slice: 4 activations and 8 weights. */
 struct Stage
@@ -177,19 +179,20 @@ __device__ __forceinline__ void store(const Stage &st, Scratch &bank)
     const unsigned tid = threadIdx.x;
     const unsigned r = tid / 8u, x4 = tid % 8u * 4u, c = tid / 4u, x8 = tid % 4u * 8u;
     // XOR with a multiple of four keeps each aligned group of four contiguous.
-    *reinterpret_cast<float4 *>(&bank.a[r][x4 ^ ((r & 7u) * 4u)]) = make_float4(st.a[0], st.a[1], st.a[2], st.a[3]);
+    *reinterpret_cast<float4 *>(&bank.a[0][r][x4 ^ ((r & 7u) * 4u)]) = make_float4(st.a[0], st.a[1], st.a[2], st.a[3]);
 #pragma unroll
     for (unsigned h = 0; h < 2u; ++h)
     {
         const unsigned x = (x8 + 4u * h) ^ ((c & 7u) * 4u);
-        *reinterpret_cast<uint2 *>(&bank.b[c][x]) = make_uint2(
+        *reinterpret_cast<uint2 *>(&bank.b[0][c][x]) = make_uint2(
             static_cast<std::uint32_t>(st.b[4 * h]) | (static_cast<std::uint32_t>(st.b[4 * h + 1]) << 16),
             static_cast<std::uint32_t>(st.b[4 * h + 2]) | (static_cast<std::uint32_t>(st.b[4 * h + 3]) << 16));
     }
 }
 
-__device__ __forceinline__ void bf16Tile(const Projection &p,
-    unsigned firstRow, unsigned liveRows, unsigned firstColumn, Scratch &bank)
+/** @brief Register-prefetched single-slot schedule (any K, any alignment). */
+__device__ __forceinline__ void registerTile(const Projection &p,
+    unsigned firstRow, unsigned liveRows, unsigned firstColumn, Scratch &bank, bool vector)
 {
     const auto *weights = static_cast<const std::uint16_t *>(p.weight);
     const unsigned k = p.reduction;
@@ -197,8 +200,6 @@ __device__ __forceinline__ void bf16Tile(const Projection &p,
     const unsigned rowBase = warp / 4u * 16u, colBase = warp % 4u * 16u;
     const unsigned kLane = lane % 4u, quad = lane / 4u;
     const auto blocks = contract::halfMMABlocks(static_cast<int>(k));
-    const bool vector = k % 8u == 0u && p.activation_stride % 4u == 0u &&
-        reinterpret_cast<std::uintptr_t>(p.activation) % 16u == 0u && reinterpret_cast<std::uintptr_t>(weights) % 16u == 0u;
     const unsigned stages = static_cast<unsigned>(blocks) * (kBlock / kStage);
     Stage next;
     if (stages) fetch(next, p, weights, 0u, firstRow, liveRows, firstColumn, vector);
@@ -223,8 +224,8 @@ __device__ __forceinline__ void bf16Tile(const Projection &p,
                 for (unsigned i = 0; i < 2u; ++i)
                 {
                     const unsigned r = rowBase + i * 8u + quad, c = colBase + i * 8u + quad;
-                    const float fA = bank.a[r][x ^ ((r & 7u) * 4u)];
-                    const float fB = __uint_as_float(static_cast<std::uint32_t>(bank.b[c][x ^ ((c & 7u) * 4u)]) << 16);
+                    const float fA = bank.a[0][r][x ^ ((r & 7u) * 4u)];
+                    const float fB = __uint_as_float(static_cast<std::uint32_t>(bank.b[0][c][x ^ ((c & 7u) * 4u)]) << 16);
                     asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(fA));
                     asm("cvt.f64.f32 %0, %1;" : "=d"(b[i]) : "f"(fB));
                 }
@@ -263,5 +264,137 @@ __device__ __forceinline__ void bf16Tile(const Projection &p,
             if (col + 1u < n) p.output[out + col + 1u] = f[i][j][1];
         }
     }
+}
+
+/** @brief 16-byte cp.async with zero fill when @p valid is false (the source is then never read). */
+__device__ __forceinline__ void copyAsync16(void *smem, const void *gmem, bool valid)
+{
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(address), "l"(gmem), "r"(valid ? 16 : 0));
+}
+
+/** @brief Swizzled 16-byte chunk of an A row (8 chunks) or a B row (4 chunks). */
+__device__ __forceinline__ unsigned aChunk(unsigned r, unsigned chunk) { return chunk ^ (r & 7u); }
+__device__ __forceinline__ unsigned bChunk(unsigned c, unsigned chunk) { return chunk ^ ((c >> 1) & 3u); }
+
+/** @brief Issue the K32 stage @p stage into ring slot @p slot; one A and one B chunk per thread. */
+__device__ __forceinline__ void issueStage(Scratch &bank, unsigned slot, const Projection &p, const std::uint16_t *w,
+    unsigned stage, unsigned firstRow, unsigned liveRows, unsigned firstColumn)
+{
+    const unsigned tid = threadIdx.x, k = p.reduction, n = p.columns, base = stage * kStage;
+    {
+        const unsigned r = tid / 8u, chunk = tid % 8u;
+        const bool valid = r < liveRows && base + chunk * 4u < k;
+        const float *src = valid ? p.activation + static_cast<std::size_t>(firstRow + r) * p.activation_stride + base + chunk * 4u
+                                 : p.activation;
+        copyAsync16(&bank.a[slot][r][aChunk(r, chunk) * 4u], src, valid);
+    }
+    {
+        const unsigned c = tid / 4u, chunk = tid % 4u;
+        const bool valid = firstColumn + c < n && base + chunk * 8u < k;
+        const auto *src = valid ? w + static_cast<std::size_t>(firstColumn + c) * k + base + chunk * 8u : w;
+        copyAsync16(&bank.b[slot][c][bChunk(c, chunk) * 8u], src, valid);
+    }
+}
+
+/**
+ * @brief kAsyncStages-deep cp.async schedule of the same per-output arithmetic (aligned operands, K % 8 == 0).
+ * @details Identical operand values, k4 MMA order, partition rounding and fold as registerTile; only the
+ * staging transport and ring depth differ. Every thread commits one group per stage (empty groups keep the
+ * count uniform); a stage is consumed after wait_group(kAsyncStages - 2) and a CTA join, which also retires
+ * every reader of the slot the next issue overwrites.
+ */
+__device__ __forceinline__ void asyncTile(const Projection &p,
+    unsigned firstRow, unsigned liveRows, unsigned firstColumn, Scratch &bank)
+{
+    const auto *weights = static_cast<const std::uint16_t *>(p.weight);
+    const unsigned k = p.reduction, n = p.columns;
+    const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
+    const unsigned rowBase = warp / 4u * 16u, colBase = warp % 4u * 16u;
+    const unsigned kLane = lane % 4u, quad = lane / 4u;
+    const auto blocks = contract::halfMMABlocks(static_cast<int>(k));
+    const unsigned stages = static_cast<unsigned>(blocks) * (kBlock / kStage);
+    // The previous task's final readers retire before this task's first issue.
+    __syncthreads();
+#pragma unroll
+    for (unsigned i = 0; i + 1u < kAsyncStages; ++i)
+    {
+        if (i < stages) issueStage(bank, i, p, weights, i, firstRow, liveRows, firstColumn);
+        asm volatile("cp.async.commit_group;");
+    }
+    float f[2][2][2] = {};
+    unsigned s = 0;
+    for (int partition = 0; partition < contract::kPartitions; ++partition)
+    {
+        double d[2][2][2] = {};
+        const unsigned end = static_cast<unsigned>(contract::partitionBegin(partition + 1, blocks)) * (kBlock / kStage);
+        for (; s < end; ++s)
+        {
+            asm volatile("cp.async.wait_group %0;" :: "n"(kAsyncStages - 2u));
+            __syncthreads();
+            const unsigned next = s + kAsyncStages - 1u;
+            if (next < stages) issueStage(bank, next % kAsyncStages, p, weights, next, firstRow, liveRows, firstColumn);
+            asm volatile("cp.async.commit_group;");
+            const unsigned slot = s % kAsyncStages;
+#pragma unroll
+            for (unsigned unit = 0; unit < kStage / 4u; ++unit)
+            {
+                const unsigned x = unit * 4u + kLane;
+                double a[2], b[2];
+#pragma unroll
+                for (unsigned i = 0; i < 2u; ++i)
+                {
+                    const unsigned r = rowBase + i * 8u + quad, c = colBase + i * 8u + quad;
+                    const float fA = bank.a[slot][r][aChunk(r, x / 4u) * 4u + x % 4u];
+                    const float fB = __uint_as_float(
+                        static_cast<std::uint32_t>(bank.b[slot][c][bChunk(c, x / 8u) * 8u + x % 8u]) << 16);
+                    asm("cvt.f64.f32 %0, %1;" : "=d"(a[i]) : "f"(fA));
+                    asm("cvt.f64.f32 %0, %1;" : "=d"(b[i]) : "f"(fB));
+                }
+#pragma unroll
+                for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+                    for (unsigned j = 0; j < 2u; ++j)
+                        mma(d[i][j][0], d[i][j][1], a[i], b[j]);
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+            for (unsigned j = 0; j < 2u; ++j)
+#pragma unroll
+                for (unsigned e = 0; e < 2u; ++e)
+                {
+                    const float u = __double2float_rn(d[i][j][e]);
+                    f[i][j][e] = partition == 0 ? u : __fadd_rn(f[i][j][e], u);
+                }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads(); // the caller may reuse the ring for its next task
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i)
+    {
+        const unsigned row = rowBase + i * 8u + quad;
+        if (row >= liveRows) continue;
+        const auto out = static_cast<std::size_t>(firstRow + row) * p.output_stride;
+#pragma unroll
+        for (unsigned j = 0; j < 2u; ++j)
+        {
+            const unsigned col = firstColumn + colBase + j * 8u + kLane * 2u;
+            if (col < n) p.output[out + col] = f[i][j][0];
+            if (col + 1u < n) p.output[out + col + 1u] = f[i][j][1];
+        }
+    }
+}
+
+/** @brief Wide FP64 fixed-K tile: cp.async ring when operands are 16-byte aligned, else register staging. */
+__device__ __forceinline__ void bf16Tile(const Projection &p,
+    unsigned firstRow, unsigned liveRows, unsigned firstColumn, Scratch &bank)
+{
+    const auto *weights = static_cast<const std::uint16_t *>(p.weight);
+    const bool vector = p.reduction % 8u == 0u && p.activation_stride % 4u == 0u &&
+        reinterpret_cast<std::uintptr_t>(p.activation) % 16u == 0u && reinterpret_cast<std::uintptr_t>(weights) % 16u == 0u;
+    if (vector) asyncTile(p, firstRow, liveRows, firstColumn, bank);
+    else registerTile(p, firstRow, liveRows, firstColumn, bank, false);
 }
 }

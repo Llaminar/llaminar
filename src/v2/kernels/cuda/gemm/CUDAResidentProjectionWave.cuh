@@ -46,8 +46,8 @@ namespace llaminar2::cuda::resident_projection
         float floating[kResidentFloatingRows][kResidentProjectionThreads];
         fixed_double::wide::Scratch doubleWide;
     };
-    // The floating and wide FP64 tiles borrow the packed tile's bytes; no resident program grows its CTA scratch.
-    static_assert(sizeof(ResidentProjectionScratch) == sizeof(bk::ResidentBK64Scratch));
+    // The FP64 cp.async ring is the largest member; the packed and floating tiles reuse its prefix.
+    static_assert(sizeof(ResidentProjectionScratch) == sizeof(fixed_double::wide::Scratch));
 
     /** @brief Four legal representations of an original prepared output. */
     enum class ResidentProjectionEncoding : std::uint8_t { Packed, F32, F16, BF16 };
