@@ -27,6 +27,7 @@
 #include "kernels/common/EmbeddingWorkspaceContract.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/LMHeadStage.h"
+#include "models/deepseek4/DeepSeekV4VerifierBankPublicationStage.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "kernels/KernelFactory.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
@@ -935,9 +936,18 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 const auto &geometry = *grouped.deepseek_v4;
                 using Role = WorkspaceGraphParticipantRole;
+                auto *cache = runner->inferenceState().kv_cache.get();
+                ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());
+                auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
+                auto publish = DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(arena, *verifierLayout, *cache,
+                    {device, cache->deviceSequenceCachedTokenCountPtr(), receiptRows + 1, receiptRows + 2});
+                ComputeGraph publisher;
+                const auto publishName = publish->name();
+                publisher.addNode(publishName, std::move(publish), device);
+                publisher.setTerminalNode(publishName);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
-                    {{.graph = &graphs.front(), .role = Role::GroupedVerifier}},
+                    {{.graph = &graphs.front(), .role = Role::GroupedVerifier}, {.graph = &publisher, .role = Role::GroupedVerifier}},
                     {.max_seq_len = 3, .serial_family_max_rows = 3, .serial_family_max_compact_rows = 3,
                      .n_heads = geometry.heads(), .head_dim = geometry.headDim(), .d_model = geometry.hidden(),
                      .vocab_size = geometry.vocab(), .graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant}));
@@ -955,6 +965,9 @@ void verifyOriginalCUDAOwners(Proof proof)
                     EXPECT_LE(native->nodeCount(), static_cast<std::size_t>(std::min(1024, 32 + 8 * grouped.n_layers)));
                     children.push_back(std::move(native));
                 }
+                auto publication = worker.worker()->createGraphCapture(stream);
+                ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
+                ASSERT_TRUE(publication->instantiate());
                 const auto tracePath = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY")) / "context.json";
                 ASSERT_EQ(sha256FileHex(tracePath), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
                 const auto tokens = nlohmann::json::parse(std::ifstream(tracePath)).at("prompt").get<std::vector<std::int32_t>>();
@@ -1032,6 +1045,27 @@ void verifyOriginalCUDAOwners(Proof proof)
                 if (mismatch.first != anchor.end())
                     ADD_FAILURE() << "First divergent vocabulary column " << (mismatch.first - anchor.begin())
                                   << ": singleton " << std::hexfloat << *mismatch.first << ", grouped " << *mismatch.second;
+
+                // The preceding width-three launch left all its rows pending.
+                // Accept only the first row; the publisher must not advance the frontier.
+                const std::int32_t receipt[]{0, 3, 1};
+                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, receipt));
+                ASSERT_TRUE(publication->launch());
+                std::int32_t frontier = -1;
+                ASSERT_TRUE(backend->deviceToHostOnStream(&frontier, cache->deviceSequenceCachedTokenCountPtr(),
+                    sizeof(frontier), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                ASSERT_EQ(frontier, 0);
+                const std::vector<std::int32_t> nextTokens{tokens[1], tokens[2], tokens[2]};
+                const std::int32_t nextPositions[]{1, 2, 3};
+                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_INPUT_TOKENS, nextTokens.data()));
+                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, nextPositions));
+                ASSERT_TRUE(children[0]->launch());
+                ASSERT_TRUE(backend->deviceToHostOnStream(anchor.data(), arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device),
+                    anchor.size() * sizeof(float), device.ordinal, stream));
+                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                EXPECT_EQ(std::memcmp(anchor.data(), wide.data() + anchor.size(), anchor.size() * sizeof(float)), 0)
+                    << "Row one must match after moving its preceding input from pending to committed storage";
             });
         }
         if (tape)
