@@ -77,8 +77,35 @@
         constexpr bool directFragments = false;
 #endif
 #ifdef LLAMINAR_IMMA_DIRECT_STAGE
-        if constexpr (directFragments && !kStreamContributions)
+        if constexpr (directFragments && !kStreamContributions && ColumnsPerBlock == 64)
         {
+          if (directStreamable<CodebookId>(descriptor, A_int8, N, K))
+          {
+            // Streamed schedule; same per-cell arithmetic (see helper).
+            const uint8_t *const payloads[1] = {descriptor.payload};
+            const uint8_t *const planes[1] = {
+                reinterpret_cast<const uint8_t *>(::llaminar2::native_quantised_scale::metadataPlanes(descriptor).primary)};
+            float cells[4];
+            int group = 0, local = 0;
+            const int tileBase = LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock;
+            streamDirectTile<CodebookId, 1>(cells, group, local,
+                reinterpret_cast<unsigned char *>(LLAMINAR_IMMA_DIRECT_STAGE), A_int8, scales_A, K, k_partitions,
+                [&](int row) { return row < active_rows ? grouped_row_base + row : -1; }, payloads, planes, N, tileBase);
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+            {
+                const int local_row = mmaFragmentRow(lane, e), column = tileBase + local + mmaFragmentColumn(lane, e);
+                if (local_row < active_rows && column < N)
+                {
+                    float value = cells[e];
+                    if (route_weights)
+                        value = __fmul_rn(route_weights[grouped_row_base + local_row], value);
+                    output[static_cast<size_t>(grouped_row_base + local_row) * N + column] = value;
+                }
+            }
+          }
+          else
+          {
             // Partition-parallel schedule over four 16-column groups (two
             // warps each); same per-cell arithmetic (see helper).
             constexpr int NG = 2, C = NG * 8;
@@ -104,6 +131,7 @@
                     output[static_cast<size_t>(grouped_row_base + local_row) * N + column] = value;
                 }
             }
+          }
         }
 #endif
         for (int partition = 0; partition < ((directFragments && !kStreamContributions) ? 0 : k_partitions); ++partition)

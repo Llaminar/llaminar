@@ -464,6 +464,175 @@ namespace
         }
     }
 
+
+    /// Bytes of the CTA ring a streamed direct tile may use (the partition-parallel stage it replaces).
+    inline constexpr int kStreamRingBytes = 2 * kDirectStageFloats<4> * static_cast<int>(sizeof(float));
+
+    /** @brief 16- or 4-byte cp.async with zero fill when @p valid is false (the source is then never read). */
+    template<int Bytes>
+    __device__ __forceinline__ void streamCopy(void *smem, const void *gmem, bool valid)
+    {
+        const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+        if constexpr (Bytes == 16)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(address), "l"(gmem), "r"(valid ? 16 : 0));
+        else
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(address), "l"(gmem), "r"(valid ? 4 : 0));
+    }
+
+    /**
+     * @return Whether a direct tile's operands admit the 16-byte cp.async stream.
+     * CTA-uniform (descriptor and pointer properties only): per-block planes
+     * without a secondary plane, 16-byte aligned bases and 16-column multiples.
+     */
+    template<uint8_t CodebookId>
+    __device__ __forceinline__ bool directStreamable(const ::llaminar2::DeviceNativeQuantisedMatrixDesc &d,
+        const int8_t *input, int n, int k)
+    {
+        const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(d);
+        return !meta.coded() && !meta.secondary && meta.primary &&
+            reinterpret_cast<std::uintptr_t>(meta.primary) % 16u == 0u &&
+            reinterpret_cast<std::uintptr_t>(d.payload) % 16u == 0u &&
+            reinterpret_cast<std::uintptr_t>(input) % 16u == 0u && n % 16 == 0 && k % kQuantBlock == 0;
+    }
+
+    /**
+     * @brief Streamed schedule of a 16-row direct-fragment (Q8/MXFP4) grouped IMMA tile.
+     *
+     * Same per-cell arithmetic as the original per-warp loop and the
+     * partition-parallel schedule: for each ordered K partition p, partial_p
+     * is the ascending-block fadd_rn chain from +0 of singleScaleBlock(dot,
+     * weightScale, activationScale) over live cells, and the cell total folds
+     * partial_0..partial_{P-1} in order from +0. Warp w owns n8 columns
+     * (w % (8/NP)) * 8 of projection w / (8/NP) across all partitions.
+     * Only the transport changes: the CTA streams each K32 block's activation
+     * rows, weight payloads, weight scale words and activation scales through a
+     * cp.async ring (zero fill for absent rows/columns), so the global latency
+     * the register path exposed once per block overlaps Stages-1 blocks ahead.
+     * Every thread of the CTA must call it; it ends with a CTA join after which
+     * the ring may be reused.
+     * @tparam NP Projections sharing the tile (2 Gate/Up, 1 Down); COLS columns each.
+     * @param rowOf Local row -> global activation row, or -1 when the row is not live.
+     * @param total Out: this lane's four m16n8 fragment cells.
+     * @param pr Out: projection owned by this warp. @param local Out: first local column of its n8 group.
+     */
+    template<uint8_t CodebookId, int NP, class RowOf>
+    __device__ __forceinline__ void streamDirectTile(float (&total)[4], int &pr, int &local, unsigned char *ring,
+        const int8_t *input, const float *scales, int k, int kPartitions, RowOf rowOf,
+        const uint8_t *const (&payload)[NP], const uint8_t *const (&scalePlane)[NP], int n, int colBase)
+    {
+        using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
+        constexpr int COLS = 64 / NP;
+        constexpr int PB = Traits::payload_bytes, EB = ::llaminar2::nativeQuantisedScalePlaneBytes(CodebookId);
+        static_assert(PB % 16 == 0 && (NP == 1 || NP == 2) && (EB == 1 || EB == 2));
+        constexpr int A_BYTES = 16 * kQuantBlock, B_BYTES = COLS * PB, S_BYTES = COLS * EB;
+        constexpr int OFF_B = A_BYTES, OFF_S = OFF_B + NP * B_BYTES, OFF_AS = OFF_S + NP * S_BYTES;
+        constexpr int STAGE = (OFF_AS + 16 * 4 + 15) / 16 * 16;
+        constexpr int STAGES = kStreamRingBytes / STAGE < 8 ? kStreamRingBytes / STAGE : 8;
+        static_assert(STAGES >= 3 && S_BYTES % 16 == 0);
+        constexpr int A_TASKS = 32, B_TASKS = NP * B_BYTES / 16, S_TASKS = NP * S_BYTES / 16, AS_TASKS = 16;
+        constexpr int TASKS = A_TASKS + B_TASKS + S_TASKS + AS_TASKS;
+        static_assert(TASKS <= 256); // resident grouped IMMA CTAs are 256 threads
+        const int blocksPerRow = k / kQuantBlock;
+        const int blocksPerPartition = (blocksPerRow + kPartitions - 1) / kPartitions;
+        const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+        // Each copying thread owns one fixed task for the whole tile.
+        int taskRow = -1;
+        if (tid < A_TASKS) taskRow = rowOf(tid >> 1);
+        else if (tid >= A_TASKS + B_TASKS + S_TASKS && tid < TASKS) taskRow = rowOf(tid - A_TASKS - B_TASKS - S_TASKS);
+        const auto issue = [&](int block) {
+            unsigned char *stage = ring + (block % STAGES) * STAGE;
+            if (tid < A_TASKS)
+            {
+                const int half = tid & 1;
+                streamCopy<16>(stage + (tid >> 1) * kQuantBlock + half * 16,
+                    taskRow >= 0 ? input + static_cast<size_t>(taskRow) * k + block * kQuantBlock + half * 16 : input,
+                    taskRow >= 0);
+            }
+            else if (tid < A_TASKS + B_TASKS)
+            {
+                const int u = tid - A_TASKS, q = u / (B_BYTES / 16), v = u % (B_BYTES / 16);
+                const int column = v / (PB / 16), chunk = v % (PB / 16), c = colBase + column;
+                streamCopy<16>(stage + OFF_B + q * B_BYTES + column * PB + chunk * 16,
+                    c < n ? payload[q] + (static_cast<size_t>(block) * n + c) * PB + chunk * 16 : payload[q], c < n);
+            }
+            else if (tid < A_TASKS + B_TASKS + S_TASKS)
+            {
+                const int u = tid - A_TASKS - B_TASKS, q = u / (S_BYTES / 16), chunk = u % (S_BYTES / 16);
+                const int c = colBase + chunk * (16 / EB);
+                streamCopy<16>(stage + OFF_S + q * S_BYTES + chunk * 16,
+                    c < n ? scalePlane[q] + (static_cast<size_t>(block) * n + c) * EB : scalePlane[q], c < n);
+            }
+            else if (tid < TASKS)
+            {
+                streamCopy<4>(stage + OFF_AS + (tid - A_TASKS - B_TASKS - S_TASKS) * 4,
+                    taskRow >= 0 ? scales + static_cast<size_t>(taskRow) * blocksPerRow + block : scales, taskRow >= 0);
+            }
+        };
+        constexpr int WARPS_PER_PROJ = 8 / NP;
+        pr = warp / WARPS_PER_PROJ;
+        local = (warp % WARPS_PER_PROJ) * 8;
+        const int r = lane >> 2, sub = lane & 3;
+        const bool live[2] = {rowOf(r) >= 0, rowOf(r + 8) >= 0};
+        __syncthreads(); // the previous owner's readers of the ring retire before the first issue
+#pragma unroll
+        for (int i = 0; i + 1 < STAGES; ++i)
+        {
+            if (i < blocksPerRow) issue(i);
+            asm volatile("cp.async.commit_group;");
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) total[e] = 0.0f;
+        int block = 0;
+        for (int partition = 0; partition < kPartitions; ++partition)
+        {
+            float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const int end = min(blocksPerRow, (partition + 1) * blocksPerPartition);
+            for (; block < end; ++block)
+            {
+                asm volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2));
+                __syncthreads(); // stage `block` landed for every thread; slot (block-1)%STAGES readers retired
+                if (block + STAGES - 1 < blocksPerRow) issue(block + STAGES - 1);
+                asm volatile("cp.async.commit_group;");
+                const unsigned char *stage = ring + (block % STAGES) * STAGE;
+                const auto word = [&](int row, int half) {
+                    return *reinterpret_cast<const uint32_t *>(stage + row * kQuantBlock + sub * 4 + half * 16);
+                };
+                const uint32_t a[4] = {word(r, 0), word(r + 8, 0), word(r, 1), word(r + 8, 1)};
+                uint32_t b[2];
+                const auto *words = reinterpret_cast<const uint32_t *>(stage + OFF_B + pr * B_BYTES + (local + r) * PB);
+                if constexpr (Traits::is_nibble_lut)
+                    llaminar2::cuda_native_quantised::nibble_lut_decode_word<CodebookId>(words[sub], b[0], b[1]);
+                else
+                {
+                    b[0] = words[sub];
+                    b[1] = words[sub + 4];
+                }
+                int32_t dot[4] = {0, 0, 0, 0};
+                mmaM16N8K32(dot, a, b);
+                const auto *rowScales = reinterpret_cast<const float *>(stage + OFF_AS);
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                {
+                    const int h = e >> 1, cl = local + sub * 2 + (e & 1);
+                    if (!live[h] || colBase + cl >= n) continue;
+                    std::uint16_t staged;
+                    if constexpr (EB == 1)
+                        staged = ::llaminar2::mxfp4::powerOfTwoBF16Word(stage[OFF_S + pr * S_BYTES + cl]);
+                    else
+                        staged = reinterpret_cast<const std::uint16_t *>(stage + OFF_S + pr * S_BYTES)[cl];
+                    const float weightScale =
+                        llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<CodebookId>(staged, std::uint16_t{0});
+                    partial[e] = __fadd_rn(partial[e], llaminar2::device_native_quantised_contract::singleScaleBlock(
+                        dot[e], weightScale, rowScales[h * 8 + r]));
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) total[e] = __fadd_rn(total[e], partial[e]);
+        }
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads(); // every ring read and copy retired; the caller may reuse the ring
+    }
+
     template <uint8_t CodebookId, class MetadataForm = void>
     __device__ __forceinline__ float contributionFromMma(
         const int8_t *activation_values,
