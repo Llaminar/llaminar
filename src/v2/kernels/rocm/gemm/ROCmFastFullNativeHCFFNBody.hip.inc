@@ -3063,15 +3063,17 @@ __device__ __forceinline__ void fastRoutedGateUpPhase(
             const std::size_t e0 = std::size_t(b0) * F + col;
             if (__builtin_expect(coded, 1)) {
                 // Zero-clamp slc-only (L1-cached, L2-bypass) 2-in-flight Q4_K pipeline (16 VMEM/SIMD exact cap).
-                // Unconditional L1-cached mn_view loads eliminate the lane-divergent (sb_idx4 != sb_idx0) branch
-                // and its pre-w0/c0 s_waitcnt vmcnt(0) stall!
+                // Keep coalesced 4B superblock mins non-temporal (glc+slc) so L1 stays strictly dedicated to
+                // straddling 12-bit scales/payloads and skip duplicate sb_w1 loads when sb_idx4 == sb_idx0.
                 const auto pay_view = full_hc_native::makeSlcBufferView(pay);
                 const auto sc_view = full_hc_native::makeSlcBufferView(sc);
-                const auto mn_view = full_hc_native::makeSlcBufferView(mn);
                 const unsigned sb_idx0 = (b0 + sb_phase) >> 3;
                 const unsigned sb_idx4 = (b0 + 4u + sb_phase) >> 3;
-                const std::uint32_t sb_w0 = full_hc_native::slcBufLoadU32(mn_view, (sb_idx0 * F + col) * 4u);
-                const std::uint32_t sb_w1 = full_hc_native::slcBufLoadU32(mn_view, (sb_idx4 * F + col) * 4u);
+                const auto* mn32 = reinterpret_cast<const std::uint32_t*>(mn);
+                const std::uint32_t sb_w0 = full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx0) * F + col);
+                const std::uint32_t sb_w1 = (sb_idx4 != sb_idx0)
+                    ? full_hc_native::ntWeightRead<std::uint32_t>(mn32 + std::size_t(sb_idx4) * F + col)
+                    : sb_w0;
                 const auto load_q4_code = [&](unsigned k) -> std::uint32_t {
                     const std::uint32_t bit = bit_shift + (static_cast<std::uint32_t>(e0) + k * F) * 12u;
                     return full_hc_native::slcBufLoadU32(sc_view, bit >> 3);

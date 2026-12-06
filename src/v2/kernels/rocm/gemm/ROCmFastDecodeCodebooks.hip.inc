@@ -725,14 +725,15 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                 if (__builtin_expect(is_coded && f_blocks <= 8u, 1)) {
                     const auto pay_view = full_hc_native::makeSlcBufferView(pay);
                     const auto sc_view = full_hc_native::makeSlcBufferView(sc);
-                    const auto mn_view = full_hc_native::makeSlcBufferView(mn);
                     const unsigned phase = waveUniform(nativeQuantisedLayoutPhase(mlay));
                     const unsigned cbs = waveUniform(nativeQuantisedLayoutCodeBitShift(mlay));
                     const unsigned sb0 = phase >> 3;
                     const unsigned sb1 = (f_blocks - 1u + phase) >> 3;
-                    const std::uint32_t mn0 = full_hc_native::slcBufLoadU32(mn_view, (sb0 * H + safe_col) * 4u);
+                    const std::uint32_t mn0 = full_hc_native::ntWeightRead<std::uint32_t>(
+                        reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb0) * H + safe_col);
                     const std::uint32_t mn1 = waveUniform(sb1 != sb0)
-                        ? full_hc_native::slcBufLoadU32(mn_view, (sb1 * H + safe_col) * 4u)
+                        ? full_hc_native::ntWeightRead<std::uint32_t>(
+                              reinterpret_cast<const std::uint32_t*>(mn) + std::size_t(sb1) * H + safe_col)
                         : mn0;
 
                     const auto load_coded_b = [&](unsigned b, int4& wv, std::uint32_t& qhv,

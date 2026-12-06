@@ -239,7 +239,7 @@ struct DeferredGDNStateFlush
     bool active = false;
 };
 
-/** @brief Flush deferred recurrence_state entries [idx = start; idx < chunk_threads; idx += stride] via NT stores. */
+/** @brief Flush deferred recurrence_state entries [f4_idx = start; f4_idx < 2*chunk_threads; f4_idx += stride] via 100%-coalesced 64B NT stores. */
 __device__ __forceinline__ void flushDeferredGDNStateRange(
     const DeferredGDNStateFlush& st,
     const unsigned char* dynamic_storage,
@@ -248,19 +248,14 @@ __device__ __forceinline__ void flushDeferredGDNStateRange(
     unsigned stride)
 {
     using RawLdsFloat4 = float __attribute__((ext_vector_type(4)));
-    const auto* lds_s0 = (const RawLdsFloat4 __attribute__((opencl_local))*)(
+    const auto* lds_f4 = (const RawLdsFloat4 __attribute__((opencl_local))*)(
         (const unsigned char __attribute__((opencl_local))*)(dynamic_storage + st.lds_offset_bytes));
-    const auto* lds_s1 = lds_s0 + st.chunk_threads;
+    const unsigned total_f4 = st.chunk_threads * 2u;
+    float* const base_out = recurrence_state + (st.h * 128u + st.vi_begin) * 128u;
 #pragma unroll 1
-    for (unsigned idx = start_idx; idx < st.chunk_threads; idx += stride) {
-        const unsigned local_vi = idx >> 4;
-        const unsigned key_begin = (idx & 15u) * 8u;
-        const RawLdsFloat4 s0 = lds_s0[idx];
-        const RawLdsFloat4 s1 = lds_s1[idx];
-        float* col_out =
-            recurrence_state + ((st.h * 128u + st.vi_begin + local_vi) * 128u + key_begin);
-        native_nt_store_float4(col_out, s0[0], s0[1], s0[2], s0[3]);
-        native_nt_store_float4(col_out + 4u, s1[0], s1[1], s1[2], s1[3]);
+    for (unsigned f4_idx = start_idx; f4_idx < total_f4; f4_idx += stride) {
+        const RawLdsFloat4 v = lds_f4[f4_idx];
+        native_nt_store_float4(base_out + f4_idx * 4u, v[0], v[1], v[2], v[3]);
     }
 }
 
@@ -1142,11 +1137,15 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
     const unsigned key_span = __builtin_amdgcn_readfirstlane(n_k * 128u);
     const float* raw = full.gdn_recurrence_in;
 
+    const auto cph_div = llaminar2::rocm::full_hc_native::PrefixFastDiv32::make(chunks_per_head);
     const auto run_chunk = [&](unsigned chunk_id) {
-        const unsigned h = __builtin_amdgcn_readfirstlane(chunk_id / chunks_per_head);
-        const unsigned c = __builtin_amdgcn_readfirstlane(chunk_id % chunks_per_head);
-        const unsigned vi_begin = __builtin_amdgcn_readfirstlane((c * 128u) / chunks_per_head);
-        const unsigned vi_end = __builtin_amdgcn_readfirstlane(((c + 1u) * 128u) / chunks_per_head);
+        unsigned h_raw = 0u, c_raw = 0u, vi_begin_raw = 0u, vi_end_raw = 0u, rem = 0u;
+        cph_div.divmod(chunk_id, h_raw, c_raw);
+        cph_div.divmod(c_raw * 128u, vi_begin_raw, rem);
+        cph_div.divmod((c_raw + 1u) * 128u, vi_end_raw, rem);
+        const unsigned h = __builtin_amdgcn_readfirstlane(h_raw);
+        const unsigned vi_begin = __builtin_amdgcn_readfirstlane(vi_begin_raw);
+        const unsigned vi_end = __builtin_amdgcn_readfirstlane(vi_end_raw);
         const unsigned cols_per_chunk = __builtin_amdgcn_readfirstlane(vi_end - vi_begin);
         int source_head = static_cast<int>(h) + full.global_v_offset;
         source_head %= static_cast<int>(n_k);
@@ -1154,19 +1153,24 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
         source_head = __builtin_amdgcn_readfirstlane(source_head);
 
         // Prefetch the chunk's recurrence_state float4s AT THE TOP of the loop BEFORE Q/K L2-norm
-        // + softplus/expf so 768 KB of cold HBM2 state reads overlap completely with scalar norm math!
+        // + softplus/expf via GFX9 slc-only (aux=2, L1-cached L2-bypass) buffer loads so adjacent
+        // +0B/+16B float4s share one 64B HBM2 fetch in L1 while keeping 27.6 MB/tok out of L2!
         const bool single_pass = CompactPath ? true : __builtin_amdgcn_readfirstlane(cols_per_chunk <= (NT >> 4));
         if constexpr (CompactPath) {
             if (__builtin_expect(cols_per_chunk > (NT >> 4), 0)) __builtin_trap();
         }
         const unsigned pre_local_vi = tid >> 4;
         const unsigned pre_key_begin = (tid & 15u) * 8u;
+        const auto rec_view = llaminar2::rocm::full_hc_native::makeSlcBufferView(
+            full.recurrence_state + (h * 128u + vi_begin) * 128u);
         float4 pre_s0{}, pre_s1{};
         float pre_val = 0.0f;
         if (single_pass && pre_local_vi < cols_per_chunk) {
-            const float* col_in = full.recurrence_state + ((h * 128u + vi_begin + pre_local_vi) * 128u + pre_key_begin);
-            pre_s0 = native_nt_load_float4(col_in);
-            pre_s1 = native_nt_load_float4(col_in + 4u);
+            const std::uint32_t byte_off = tid << 5; // (pre_local_vi * 128u + pre_key_begin) * 4u
+            const int4 r0 = llaminar2::rocm::full_hc_native::slcBufLoadInt4(rec_view, byte_off);
+            const int4 r1 = llaminar2::rocm::full_hc_native::slcBufLoadInt4(rec_view, byte_off + 16u);
+            pre_s0 = make_float4(__int_as_float(r0.x), __int_as_float(r0.y), __int_as_float(r0.z), __int_as_float(r0.w));
+            pre_s1 = make_float4(__int_as_float(r1.x), __int_as_float(r1.y), __int_as_float(r1.z), __int_as_float(r1.w));
             if ((tid & 15u) == 0u)
                 pre_val = native_global_weight_read<float>(raw + 2u * key_span + h * 128u + vi_begin + pre_local_vi);
         }
@@ -1280,9 +1284,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
         const unsigned state_lds_off = __builtin_amdgcn_readfirstlane(
             defer_past_ssm ? (dynamic_bytes - state_bytes) : 0u);
         const unsigned chunk_threads = __builtin_amdgcn_readfirstlane(cols_per_chunk * 16u);
-        auto* lds_s0 = (RawLdsFloat4 __attribute__((opencl_local))*)(
+        auto* lds_f4 = (RawLdsFloat4 __attribute__((opencl_local))*)(
             (unsigned char __attribute__((opencl_local))*)(dynamic_storage + state_lds_off));
-        auto* lds_s1 = lds_s0 + chunk_threads;
         if (single_pass) {
             if (pre_local_vi < cols_per_chunk) {
                 const unsigned group_lane = tid & 15u;
@@ -1320,8 +1323,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 if (group_lane == 0u)
                     full.attn_output[h * 128u + vi] = out;
                 if (defer_state_lds) {
-                    lds_s0[tid] = RawLdsFloat4{state[0], state[1], state[2], state[3]};
-                    lds_s1[tid] = RawLdsFloat4{state[4], state[5], state[6], state[7]};
+                    lds_f4[2u * tid + 0u] = RawLdsFloat4{state[0], state[1], state[2], state[3]};
+                    lds_f4[2u * tid + 1u] = RawLdsFloat4{state[4], state[5], state[6], state[7]};
                 } else {
                     float* col_out = full.recurrence_state + ((h * 128u + vi) * 128u + key_begin);
                     native_nt_store_float4(col_out, state[0], state[1], state[2], state[3]);
@@ -1498,13 +1501,9 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
         // eliminating HBM2 write-port contention during Barrier B and ssm_out!
         if (defer_past_ssm) {
             deferred_out = {h, vi_begin, chunk_threads, state_lds_off, true};
-        } else if (defer_state_lds && tid < chunk_threads) {
-            const RawLdsFloat4 s0 = lds_s0[tid];
-            const RawLdsFloat4 s1 = lds_s1[tid];
-            auto* col_out = reinterpret_cast<RawGlobalFloat4 __attribute__((address_space(1)))*>(
-                reinterpret_cast<std::uintptr_t>(full.recurrence_state + ((h * 128u + vi_begin + pre_local_vi) * 128u + pre_key_begin)));
-            col_out[0] = RawGlobalFloat4{s0[0], s0[1], s0[2], s0[3]};
-            col_out[1] = RawGlobalFloat4{s1[0], s1[1], s1[2], s1[3]};
+        } else if (defer_state_lds) {
+            const DeferredGDNStateFlush immediate_st{h, vi_begin, chunk_threads, state_lds_off, true};
+            flushDeferredGDNStateRange(immediate_st, dynamic_storage, full.recurrence_state, tid, NT);
         }
     };
 
@@ -2227,7 +2226,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         }
         // Fallback flush for non-CompactPath or Q5K/general ssm_out (CompactPath Q8/Q6K always flushes inline above!).
         if constexpr (!(CompactPath && (kOutIsQ8 || kOutIsQ6K))) {
-            if (deferred_state.active && threadIdx.x < deferred_state.chunk_threads) {
+            if (deferred_state.active) {
                 flushDeferredGDNStateRange(
                     deferred_state, dynamic_storage, full.recurrence_state, threadIdx.x, NT);
             }
