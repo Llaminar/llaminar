@@ -120,13 +120,17 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     const auto model = DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4);
     const int rows = std::max(resolver.seq_len, config_.max_activation_rows);
     applyDeepSeekV4BufferGeometry(resolver, model, rows, config_.max_seq_len, attentionShard(config_.default_device));
-    // These banks and attention scratch roots are written by participant-local
-    // device stages. The CPU graph still owns ordinary host storage for them.
+    // The persistent attention banks are written by participant-local device
+    // stages. CPU participants still own ordinary host storage for them.
     for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
                           BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
-                          BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE,
-                          BufferId::DSV4_Q, BufferId::DSV4_ATTN, BufferId::DSV4_IDX_SCORES})
+                          BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
         resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
+    // All model-declared scratch is produced by the graph, including embedding
+    // output rows (the separate image bank and map have request producers).
+    for (const auto &entry : deepSeekV4BufferDeclarations())
+        if (entry.spec.semantic == BufferSemantic::Scratch)
+            resolver.gpu_root_storage.emplace(entry.id, BufferDescriptor::StoragePolicy::DeviceOnly);
     return resolver;
 }
 

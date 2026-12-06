@@ -302,12 +302,17 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             EXPECT_EQ(got.size(), want.size());
             using Policy = BufferDescriptor::StoragePolicy;
             const auto expected = device.is_gpu() ? Policy::DeviceOnly : Policy::Standard;
-            for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-                                  BufferId::DSV4_Q, BufferId::DSV4_ATTN, BufferId::DSV4_IDX_SCORES})
+            for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
             {
                 ASSERT_TRUE(want.contains(id));
                 EXPECT_EQ(want.at(id)->storage, expected) << bufferIdName(id);
             }
+            for (const auto &entry : deepSeekV4BufferDeclarations())
+                if (entry.spec.semantic == BufferSemantic::Scratch)
+                {
+                    ASSERT_TRUE(want.contains(entry.id));
+                    EXPECT_EQ(want.at(entry.id)->storage, expected) << bufferIdName(entry.id);
+                }
             for (const auto &[id, descriptor] : want)
             {
                 SCOPED_TRACE(std::string(bufferIdName(id)) + " root " + descriptor->name);
