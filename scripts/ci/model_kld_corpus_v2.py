@@ -12,7 +12,7 @@ from pathlib import Path
 import math
 
 from model_kld_corpus import identity, metadata_digest, relative_file, require, unchanged
-from full_vocabulary_metrics import full_vocabulary_metrics
+from full_vocabulary_metrics import full_vocabulary_metrics, prompt_balanced_interval
 
 SCHEMA = 'llaminar.model-kld-corpus.v2'
 METRIC = 'full_vocabulary_fp32_kl_reference_candidate_temperature1_v1'
@@ -244,6 +244,28 @@ def _prompt_mean(rows, value):
     return _mean([_mean(values) for values in histories.values()])
 
 
+def _uncertainty(rows, paired_available):
+    """Report prompt-level sampling uncertainty beside each prompt-balanced mean.
+
+    Reporting only: no limit reads these fields and no verdict depends on them.
+    Each entry repeats the mean published under the same summary name, with the
+    prompt and row counts that determine it and its Student-t interval. One
+    prompt yields ``insufficient_data`` rather than an interval.
+    """
+    def interval(value, minimum=None, maximum=None):
+        histories = defaultdict(list)
+        for row in rows: histories[row['history_id']].append(value(row))
+        return prompt_balanced_interval(dict(histories), minimum=minimum, maximum=maximum)
+    result = dict(
+        mean_kl_nats=interval(lambda r: float(r['metrics']['kl_nats']), 0.),
+        mean_total_variation=interval(lambda r: float(r['metrics']['total_variation']), 0., 1.),
+        top1_agreement=interval(lambda r: float(r['metrics']['top1_same']), 0., 1.),
+        mean_top5_overlap=interval(lambda r: float(r['metrics']['top5_overlap']), 0., 1.))
+    if paired_available:
+        result['paired_mean_kl_delta_nats'] = interval(lambda r: r['paired_kl_delta_nats'])
+    return result
+
+
 def _quantile(values, fraction):
     """Diagnostic linear-interpolated quantile over retained raw rows, never a gate default."""
     values = sorted(values); location = (len(values)-1)*fraction
@@ -356,6 +378,8 @@ def summarize(manifest, candidate, baseline=None, baseline_approval=None, *, cal
     a baseline, paired deltas or calibration. Diagnostic groups stay unavailable.
     Collection without either policy is unavailable for numerical acceptance;
     a tail count needs an explicit threshold, so stays unavailable.
+    Every group also carries ``uncertainty``: prompt counts and Student-t
+    intervals for its absolute and paired means. That block is reporting only.
     """
     validate_observation(manifest, candidate)
     require(absolute_pilot is None or (baseline is None and baseline_approval is None and calibration is None),
@@ -406,6 +430,8 @@ def summarize(manifest, candidate, baseline=None, baseline_approval=None, *, cal
             per_step=step_means, calibrated=bool(limits) and absolute_pilot is None, tail_count=None, tail_fraction=None,
             mean_tail_excess_kl_nats=None, passed=None)
         summary['step_mean_kl_nats'] = max(s['mean_kl_nats'] for s in step_means)
+        # Added after every verdict input above; nothing below reads it.
+        summary['uncertainty'] = _uncertainty(rows, paired_available)
         if key in limits:
             policy = limits[key]; threshold = policy['tail_threshold_kl_nats']
             summary['tail_count'] = sum(v > threshold for v in values)

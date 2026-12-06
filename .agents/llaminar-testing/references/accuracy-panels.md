@@ -112,7 +112,14 @@ Separate QFN pilot/calibration and failure-replay tools remain available:
 - `python/reference/qwen4exp_accuracy_panel.py` collects original-reference
   final-logit histories through the canonical reference forward path.
 - `scripts/ci/model_kld_corpus_v2.py` owns row coordinates, prompt-balanced
-  aggregation, paired comparisons and pilot/calibration policies.
+  aggregation, paired comparisons and pilot/calibration policies. Each group
+  summary also carries an `uncertainty` block from
+  `full_vocabulary_metrics.prompt_balanced_interval`: prompt and row counts
+  and a 95% Student-t interval over prompt means for the absolute KL, total
+  variation, top-1 and top-5 means and for the paired KL delta. One prompt
+  reports `insufficient_data`; prompts that all agree report
+  `no_observed_spread`. The block is reporting only: no limit reads it and
+  no verdict depends on it.
 - `scripts/ci/run_model_kld_canaries.py` and
   `scripts/ci/model_kld_corpus_execution.py` own native panel execution.
 - `tests/v2/integration/parity/README.md`, **Frozen QFN histories and full-stage

@@ -321,6 +321,81 @@ class QFNBoundedRowOutlierTest(unittest.TestCase):
         with self.assertRaises(ValueError):corpus.summarize(m,c,absolute_pilot=p)
 
 
+class QFNUncertaintyReportTest(unittest.TestCase):
+    """Prompt-level uncertainty is published beside each verdict and never read by one."""
+
+    NAMES = ('mean_kl_nats', 'mean_total_variation', 'top1_agreement', 'mean_top5_overlap')
+
+    @staticmethod
+    def scenarios():
+        """Paired GREEN, paired RED, absolute pilot and uncalibrated collection."""
+        m = manifest(); base = observation(m); approved = approval(m, base)
+        shifted = observation(m, replacements={r['row_id']: [1.,6.,5.,4.,3.,2.] if r['history_id'] == 'a'
+                                               else [5.,6.,4.,3.,2.,1.] for r in base['rows']})
+        broken = observation(m, replacements={'b:decode:3': [-100.,0.,0.,0.,0.,0.]})
+        return m, dict(
+            green=lambda: corpus.summarize(m, shifted, base, approved, calibration=calibration(m, base, approved)),
+            red=lambda: corpus.summarize(m, broken, base, approved, calibration=calibration(m, base, approved)),
+            pilot=lambda: corpus.summarize(m, shifted, absolute_pilot=absolute_pilot(m)),
+            uncalibrated=lambda: corpus.summarize(m, shifted))
+
+    def test_intervals_repeat_the_published_means_with_explicit_counts(self):
+        m, scenarios = self.scenarios()
+        for label, run in scenarios.items():
+            result = run()
+            for group in result['groups']:
+                report = group['uncertainty']
+                names = self.NAMES + (('paired_mean_kl_delta_nats',) if result['paired_baseline_available'] else ())
+                self.assertEqual(tuple(report), names, label)
+                for name in names:
+                    with self.subTest(scenario=label, phase=group['phase'], name=name):
+                        self.assertEqual(report[name]['mean'], group[name])
+                        self.assertEqual(report[name]['prompt_count'], group['prompt_count'])
+                        self.assertEqual(report[name]['row_count'], group['row_count'])
+                        self.assertEqual(report[name]['confidence'], .95)
+                        self.assertIn(report[name]['status'], ('estimated', 'no_observed_spread'))
+        decode = next(g for g in scenarios['green']()['groups'] if g['phase'] == 'decode')
+        delta = decode['uncertainty']['paired_mean_kl_delta_nats']
+        self.assertEqual(delta['status'], 'estimated')
+        # Two prompts cannot place the paired mean on either side of zero.
+        self.assertLess(delta['interval_low'], 0.); self.assertGreater(delta['interval_high'], delta['mean'])
+        self.assertGreaterEqual(decode['uncertainty']['mean_kl_nats']['interval_low'], 0.)
+        self.assertLessEqual(decode['uncertainty']['top1_agreement']['interval_high'], 1.)
+
+    def test_one_prompt_group_reports_insufficient_data(self):
+        m = manifest(); m['histories'][1]['context_group'] = 'long'
+        result = corpus.summarize(m, observation(m))
+        self.assertEqual({g['context_group'] for g in result['groups']}, {'short', 'long'})
+        for group in result['groups']:
+            self.assertEqual(group['prompt_count'], 1)
+            for name in self.NAMES:
+                report = group['uncertainty'][name]
+                self.assertEqual((report['status'], report['prompt_count']), ('insufficient_data', 1))
+                self.assertIsNone(report['interval_low']); self.assertIsNone(report['interval_high'])
+                self.assertEqual(report['mean'], group[name])
+
+    def test_verdicts_failures_and_every_other_field_ignore_the_report(self):
+        """Replace the report by a sentinel: nothing outside it may move."""
+        m, scenarios = self.scenarios()
+        expected = dict(green=('GREEN', True, []), pilot=('GREEN', True, []), uncalibrated=('UNCALIBRATED', None, []),
+                        red=('RED', False, [dict(backend='cpu', topology_id='fixture-cpu', context_group='short',
+                                                phase='decode', criterion='row_kl_nats')]))
+        original = corpus.prompt_balanced_interval
+        for label, run in scenarios.items():
+            actual = run()
+            self.assertEqual((actual['verdict'], actual['passed'], actual['failures']), expected[label], label)
+            corpus.prompt_balanced_interval = lambda *args, **kwargs: 'sentinel'
+            try:
+                replaced = run()
+            finally:
+                corpus.prompt_balanced_interval = original
+            for group in replaced['groups']:
+                self.assertEqual(set(group.pop('uncertainty').values()), {'sentinel'})
+            for group in actual['groups']:
+                group.pop('uncertainty')
+            self.assertEqual(replaced, actual, label)
+
+
 class QFNCorpusV2Test(unittest.TestCase):
     """Actual pure source/schema/aggregation and payload-consumer regressions."""
 

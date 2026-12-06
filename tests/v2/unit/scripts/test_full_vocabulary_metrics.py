@@ -12,7 +12,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'scripts/ci'))
 import numpy as np
-from full_vocabulary_metrics import full_vocabulary_metrics
+import full_vocabulary_metrics as shared
+from full_vocabulary_metrics import full_vocabulary_metrics, prompt_balanced_interval
 
 
 class FullVocabularyMetricsTests(unittest.TestCase):
@@ -143,6 +144,76 @@ class FullVocabularyMetricsTests(unittest.TestCase):
         large = float(np.finfo(np.float64).max)
         with self.assertRaisesRegex(ValueError, 'FP64'):
             self.metrics([large, -large, 0., 1., 2., 3.], np.zeros(6))
+
+
+class PromptBalancedIntervalTests(unittest.TestCase):
+    """The interval reports sampling uncertainty only; it holds no limit or verdict."""
+
+    @staticmethod
+    def student_cdf(value, degrees, steps=40000):
+        """Integrate the Student-t density by Simpson's rule, independent of the module."""
+        scale = math.exp(math.lgamma((degrees + 1) / 2) - math.lgamma(degrees / 2)) / math.sqrt(degrees * math.pi)
+        density = lambda t: scale * (1 + t * t / degrees) ** (-(degrees + 1) / 2)
+        width = value / steps
+        inner = math.fsum((4 if i % 2 else 2) * density(i * width) for i in range(1, steps))
+        return .5 + width / 3 * (density(0.) + inner + density(value))
+
+    def test_tabulated_and_series_quantiles_match_the_integrated_density(self):
+        """Every table entry and the large-sample series are 0.975 quantiles."""
+        for degrees in range(1, 31):
+            self.assertAlmostEqual(self.student_cdf(shared._t_quantile(degrees), degrees), .975, places=10, msg=degrees)
+        for degrees in (31, 60, 1000):
+            self.assertAlmostEqual(self.student_cdf(shared._t_quantile(degrees), degrees), .975, places=8, msg=degrees)
+        self.assertGreater(shared._t_quantile(30), shared._t_quantile(31))
+        self.assertAlmostEqual(shared._t_quantile(10**9), 1.959963984540054, places=8)
+
+    def test_prompt_is_the_unit_and_mean_uses_summary_arithmetic(self):
+        """Rows of one prompt are averaged first; counts and spread are explicit."""
+        result = prompt_balanced_interval({'a': [.1, .3], 'b': [.6]}, minimum=0.)
+        first = math.fsum([.1, .3]) / 2
+        self.assertEqual(result['mean'], math.fsum([first, .6]) / 2)
+        self.assertEqual((result['prompt_count'], result['row_count']), (2, 3))
+        self.assertEqual((result['status'], result['confidence']), ('estimated', .95))
+        self.assertAlmostEqual(result['prompt_standard_deviation'], abs(first - .6) / math.sqrt(2))
+        self.assertAlmostEqual(result['standard_error'], abs(first - .6) / 2)
+        # Two prompts: the 12.7 quantile makes the interval wider than the mean.
+        self.assertEqual(result['interval_low'], 0.)
+        self.assertAlmostEqual(result['interval_high'], result['mean'] + 12.706204736174705 * result['standard_error'])
+        unbounded = prompt_balanced_interval({'a': [.1, .3], 'b': [.6]})
+        self.assertAlmostEqual(unbounded['interval_low'], result['mean'] - 12.706204736174705 * result['standard_error'])
+        self.assertEqual(unbounded['mean'], result['mean'])
+
+    def test_more_rows_of_the_same_prompts_do_not_narrow_the_interval(self):
+        """A long continuation is one vote, so repeated rows add no certainty."""
+        short = prompt_balanced_interval({'a': [.25], 'b': [.5], 'c': [1.]})
+        long = prompt_balanced_interval({'a': [.25] * 64, 'b': [.5] * 64, 'c': [1.] * 64})
+        self.assertEqual(long['row_count'], 192)
+        for key in ('mean', 'prompt_standard_deviation', 'standard_error', 'interval_low', 'interval_high'):
+            self.assertEqual(short[key], long[key], key)
+        many = prompt_balanced_interval({str(i): [.25, .5, 1.][i % 3:i % 3 + 1] for i in range(48)})
+        self.assertLess(many['interval_high'] - many['interval_low'], (short['interval_high'] - short['interval_low']) / 8)
+
+    def test_one_prompt_is_insufficient_and_equal_prompts_bound_nothing(self):
+        """Missing spread is reported as such, never as a zero-width certainty."""
+        single = prompt_balanced_interval({'only': [True, False, True]}, minimum=0., maximum=1.)
+        self.assertEqual((single['status'], single['prompt_count'], single['row_count']), ('insufficient_data', 1, 3))
+        self.assertAlmostEqual(single['mean'], 2 / 3)
+        for key in ('prompt_standard_deviation', 'standard_error', 'interval_low', 'interval_high'):
+            self.assertIsNone(single[key], key)
+        equal = prompt_balanced_interval({'a': [1, 1], 'b': [True]}, minimum=0., maximum=1.)
+        self.assertEqual(equal['status'], 'no_observed_spread')
+        self.assertEqual((equal['mean'], equal['interval_low'], equal['interval_high']), (1., 1., 1.))
+        clipped = prompt_balanced_interval({'a': [1.], 'b': [.5]}, minimum=0., maximum=1.)
+        self.assertEqual((clipped['mean'], clipped['interval_low'], clipped['interval_high']), (.75, 0., 1.))
+
+    def test_empty_nonfinite_and_non_numeric_observations_fail(self):
+        """Incomplete evidence cannot become an interval."""
+        for bad in ({}, [], None, {'a': []}, {'a': [1.], 'b': ()}, {'a': [float('nan')]}, {'a': [float('inf')]},
+                    {'a': ['1']}, {'a': [None]}, {'a': 1.}, {'a': [1 + 0j]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                prompt_balanced_interval(bad)
+        with self.assertRaisesRegex(ValueError, 'FP64'):
+            prompt_balanced_interval({'a': [1e308], 'b': [-1e308]})
 
 
 if __name__ == '__main__':
