@@ -965,9 +965,20 @@ void verifyOriginalCUDAOwners(Proof proof)
                     EXPECT_LE(native->nodeCount(), static_cast<std::size_t>(std::min(1024, 32 + 8 * grouped.n_layers)));
                     children.push_back(std::move(native));
                 }
-                auto publication = worker.worker()->createGraphCapture(stream);
+                auto acceptedParent = worker.worker()->createGraphCapture(stream);
+                ASSERT_TRUE(acceptedParent);
+                auto publication = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
-                ASSERT_TRUE(publication->instantiate());
+                auto advance = acceptedParent->createOrderedTimelineFragment();
+                ASSERT_TRUE(advance && advance->beginCapture());
+                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 2, 3, stream);
+                const bool closed = advance->endCapture();
+                ASSERT_TRUE(recorded && closed);
+                const std::array steps{
+                    GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
+                    GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()}};
+                ASSERT_TRUE(acceptedParent->buildOrderedTimelineTransaction(steps));
+                ASSERT_TRUE(acceptedParent->instantiate());
                 const auto tracePath = std::filesystem::path(std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY")) / "context.json";
                 ASSERT_EQ(sha256FileHex(tracePath), "39002dc4a011d855655af2efaaf5ae18516acda4ba85a2a7ffae75fb5aa973c2");
                 const auto tokens = nlohmann::json::parse(std::ifstream(tracePath)).at("prompt").get<std::vector<std::int32_t>>();
@@ -1047,7 +1058,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                                   << ": singleton " << std::hexfloat << *mismatch.first << ", grouped " << *mismatch.second;
 
                 // The preceding width-three launch left all its rows pending.
-                // Accept only the first row; the publisher must not advance the frontier.
+                // Accept only the first row; submit one ordered native transaction.
                 const std::int32_t receipt[]{0, 3, 1};
                 const auto ringId = BufferId::DSV4_RAW_RING;
                 const auto ringBytes = arena.getTensor(ringId)->size_bytes();
@@ -1059,7 +1070,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 };
                 ASSERT_NO_FATAL_FAILURE(readRing(before));
                 ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, receipt));
-                ASSERT_TRUE(publication->launch());
+                ASSERT_TRUE(acceptedParent->launch());
                 ASSERT_NO_FATAL_FAILURE(readRing(after));
                 const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache->auxiliaryState());
                 ASSERT_TRUE(state);
@@ -1075,18 +1086,6 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 EXPECT_EQ(before, after) << "Publication must copy only the accepted raw rows, retaining every rejected byte";
                 std::int32_t frontier = -1;
-                ASSERT_TRUE(backend->deviceToHostOnStream(&frontier, cache->deviceSequenceCachedTokenCountPtr(),
-                    sizeof(frontier), device.ordinal, stream));
-                ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
-                ASSERT_EQ(frontier, 0);
-                // The cache advances only after the accepted-bank writer. Record
-                // against the same resident accepted-count word, not a host count.
-                auto advance = worker.worker()->createGraphCapture(stream);
-                ASSERT_TRUE(advance && advance->beginCapture());
-                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 2, 3, stream);
-                const bool closed = advance->endCapture();
-                ASSERT_TRUE(recorded && closed && advance->instantiate());
-                ASSERT_TRUE(advance->launch());
                 ASSERT_TRUE(backend->deviceToHostOnStream(&frontier, cache->deviceSequenceCachedTokenCountPtr(),
                     sizeof(frontier), device.ordinal, stream));
                 ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
