@@ -515,17 +515,25 @@ private:
             publication.primaryScales && publication.residualScales &&
             publication.rows.countOwner() == norm.extent.liveRows,
             "CUDA retained HC requires matching row authority and original activation banks");
-        const float* injection_weights = nullptr;
+        const void* injection_weights = nullptr;
         float* injection_output = nullptr;
+        cuda::moe::RetainedHCInjectionType injection_type = cuda::moe::RetainedHCInjectionType::FP32;
         if (inject_)
         {
             ContiguousFloatingPointWeightDescriptor injection{};
             check(engine(*inject_).exportContiguousFloatingPointWeights(injection) &&
-                  injection.valid() && injection.type == TensorType::FP32 &&
+                  injection.valid() &&
+                  (injection.type == TensorType::FP32 || injection.type == TensorType::FP16 ||
+                   injection.type == TensorType::BF16) &&
                   injection.n == 4 && injection.k == 4 * context_.hidden,
-                "CUDA retained HC injection requires original contiguous FP32 [4, 4H] weights");
-            injection_weights = static_cast<const float*>(injection.data);
+                "CUDA retained HC injection requires original contiguous FP32/FP16/BF16 [4, 4H] weights");
+            injection_weights = injection.data;
             injection_output = static_cast<float*>(injection_->tensor->gpu_data_ptr());
+            injection_type = (injection.type == TensorType::BF16)
+                ? cuda::moe::RetainedHCInjectionType::BF16
+                : (injection.type == TensorType::FP16)
+                    ? cuda::moe::RetainedHCInjectionType::FP16
+                    : cuda::moe::RetainedHCInjectionType::FP32;
         }
         qwen4exp::ResidualWriteArgs write_args{.extent=norm.extent,.hidden=norm.hidden};
         if (previous_write_)
@@ -548,6 +556,7 @@ private:
             .mixed=mixed,
             .injection_weights=injection_weights,
             .injection_output=injection_output,
+            .injection_type=injection_type,
             .has_previous_write=previous_write_.has_value()};
     }
 #endif
@@ -694,7 +703,9 @@ private:
             if (inject_) {
                 ContiguousFloatingPointWeightDescriptor injection{};
                 if (!engine(*inject_).exportContiguousFloatingPointWeights(injection) || !injection.valid() ||
-                    injection.type != TensorType::FP32 || injection.n != 4 || injection.k != 4 * context_.hidden ||
+                    (injection.type != TensorType::FP32 && injection.type != TensorType::FP16 &&
+                     injection.type != TensorType::BF16) ||
+                    injection.n != 4 || injection.k != 4 * context_.hidden ||
                     injection.data != cuda_args_->injection_weights)
                     throw std::logic_error("Persistent CUDA HC original injection source changed");
             }

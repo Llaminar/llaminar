@@ -42,14 +42,25 @@ namespace llaminar2::cuda::qwen4exp
         bool ordered_kpar = false;               ///< True when canonical M1 uses ordered KPAR fold.
     };
 
-    /** @brief Prepared contiguous FP16 alpha/beta control weights and FP32 outputs. */
+    /** @brief Weight encoding for GDN alpha/beta control projections. */
+    enum class CUDARetainedGDNControlType : std::uint8_t
+    {
+        FP16RNE = 0, ///< Contiguous FP16 weights dot FP16RNE-rounded activations.
+        BF16 = 1,    ///< Contiguous BF16 weights dot FP32 activations.
+        FP16 = 2,    ///< Contiguous FP16 weights dot FP32 activations.
+        FP32 = 3,    ///< Contiguous FP32 weights dot FP32 activations.
+    };
+
+    /** @brief Prepared contiguous floating alpha/beta control weights and FP32 outputs. */
     struct CUDARetainedGDNHalfControls
     {
-        const std::uint16_t *alpha_weights = nullptr; ///< Contiguous FP16 [heads, 2560].
-        const std::uint16_t *beta_weights = nullptr;  ///< Contiguous FP16 [heads, 2560].
+        const void *alpha_weights = nullptr;          ///< Contiguous FP16/BF16/FP32 [heads, 2560].
+        const void *beta_weights = nullptr;           ///< Contiguous FP16/BF16/FP32 [heads, 2560].
         float *alpha_output = nullptr;                ///< Original FP32 [1, heads].
         float *beta_output = nullptr;                 ///< Original FP32 [1, heads].
         int heads = 0;                                ///< Participant-local value head count.
+        CUDARetainedGDNControlType alpha_type = CUDARetainedGDNControlType::FP16RNE;
+        CUDARetainedGDNControlType beta_type = CUDARetainedGDNControlType::FP16RNE;
     };
 
     /** @brief Complete by-value invocation sealed before CUDA graph capture. */

@@ -363,6 +363,10 @@ namespace llaminar2
             WorkspaceRequirements getWorkspaceRequirements(
                 int m, int n = 0, int k = 0) const override;
 
+            /** @brief Single-projection workspace requirements without multi-stream fused prefill slots. */
+            WorkspaceRequirements getSingleProjectionWorkspaceRequirements(
+                int m, int n = 0, int k = 0) const;
+
             /**
              * @brief Add compact-decode scratch for concurrent grouped projections.
              *

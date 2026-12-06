@@ -1172,17 +1172,17 @@ namespace llaminar2
 
         if (use_fp16_allreduce)
         {
-            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
-            const std::size_t fused_max_elements =
-                (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
             const bool count_in_range =
                 effective_count > 0 &&
-                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+                (is_streaming_capable || effective_count <= fused_max_elements);
             const bool rows_in_range =
                 !live_rows ||
                 (live_rows->rows().capacity() > 0 &&
                  live_rows->elementsPerRow() > 0 &&
-                 (is_rocm_streaming_capable ||
+                 (is_streaming_capable ||
                   live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
             const bool can_fused_peer_push =
                 grouped_explicit_streams &&
@@ -2669,17 +2669,17 @@ namespace llaminar2
 
         if (use_fp16_allreduce && sidebands.empty())
         {
-            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
-            const std::size_t fused_max_elements =
-                (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
             const bool count_in_range =
                 effective_count > 0 &&
-                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+                (is_streaming_capable || effective_count <= fused_max_elements);
             const bool rows_in_range =
                 !live_rows ||
                 (live_rows->rows().capacity() > 0 &&
                  live_rows->elementsPerRow() > 0 &&
-                 (is_rocm_streaming_capable ||
+                 (is_streaming_capable ||
                   live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
             const bool can_fused_peer_push =
                 (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&

@@ -562,6 +562,7 @@ namespace llaminar2
                       << bom.bytes(PhysicalMemoryOwner::ExpertShadowSlots)
                       << " live_expert_bytes="
                       << bom.bytes(PhysicalMemoryOwner::RoutedExpertWeights);
+                LOG_DEBUG("[MoEOverlayCapacity] exhausted BOM " << bom.summary());
             }
             throw MoEOverlayCapacityExhausted(error.str());
         }

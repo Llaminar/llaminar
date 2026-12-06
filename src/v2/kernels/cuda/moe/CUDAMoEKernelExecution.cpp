@@ -59,7 +59,7 @@ namespace llaminar2
             }
             if (table.original_family.valid() && !table.original_family.matchesNativeGateUp(gate_desc,up_desc)) return false;
             if (!gate_desc.valid() || !up_desc.valid() ||
-                !areNativeQuantisedGateUpCodebooksCompatible(gate_desc.codebook_id, up_desc.codebook_id) ||
+                !areNativeQuantisedIndependentGateUpCodebooksCompatible(gate_desc.codebook_id, up_desc.codebook_id) ||
                 !validateCudaGroupedDescShape(gate_desc, intermediate, d_model) ||
                 !validateCudaGroupedDescShape(up_desc, intermediate, d_model))
             {

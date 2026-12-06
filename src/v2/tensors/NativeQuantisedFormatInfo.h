@@ -67,6 +67,18 @@ namespace llaminar2
         return codebook == 4 || codebook == kNativeQuantisedIQ4XSSourceScaleCodebook;
     }
 
+    /** @brief Test the IQ2 family (IQ2_S=13, IQ2_XS=14, IQ2_XXS=15) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 13 || codebook == 14 || codebook == 15;
+    }
+
+    /** @brief Test the IQ1 family (IQ1_S=16, IQ1_M=17) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ1FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 16 || codebook == 17;
+    }
+
     /** @brief Validate paired gate/up payload compatibility without conflating scales.
      * @param gate Physical gate codebook.
      * @param up Physical up codebook.
@@ -76,6 +88,15 @@ namespace llaminar2
         uint8_t gate, uint8_t up) noexcept
     {
         return gate == up || (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up));
+    }
+
+    /** @brief Validate independent gate/up compatibility for backends that decode gate and up per-matrix (e.g. CUDA). */
+    [[nodiscard]] inline constexpr bool areNativeQuantisedIndependentGateUpCodebooksCompatible(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return areNativeQuantisedGateUpCodebooksCompatible(gate, up) ||
+               (isNativeQuantisedIQ2FamilyCodebook(gate) && isNativeQuantisedIQ2FamilyCodebook(up)) ||
+               (isNativeQuantisedIQ1FamilyCodebook(gate) && isNativeQuantisedIQ1FamilyCodebook(up));
     }
 
 

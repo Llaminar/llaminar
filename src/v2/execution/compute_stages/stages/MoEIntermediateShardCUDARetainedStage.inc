@@ -529,9 +529,9 @@ private:
                 d_sb = desc.down.source_is_superblock;
                 found = true;
             }
-            else if (!areNativeQuantisedGateUpCodebooksCompatible(desc.gate.codebook_id, g_cb) ||
-                     !areNativeQuantisedGateUpCodebooksCompatible(desc.up.codebook_id, g_cb) ||
-                     !areNativeQuantisedGateUpCodebooksCompatible(desc.down.codebook_id, d_cb))
+            else if (!areNativeQuantisedIndependentGateUpCodebooksCompatible(desc.gate.codebook_id, g_cb) ||
+                     !areNativeQuantisedIndependentGateUpCodebooksCompatible(desc.up.codebook_id, g_cb) ||
+                     !areNativeQuantisedIndependentGateUpCodebooksCompatible(desc.down.codebook_id, d_cb))
             {
                 throw std::invalid_argument("CUDA retained QFN Apportioned layer mixes incompatible routed codebooks");
             }

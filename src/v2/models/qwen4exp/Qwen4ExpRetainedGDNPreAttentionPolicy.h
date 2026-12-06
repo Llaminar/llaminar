@@ -60,8 +60,10 @@ inline bool qfnRetainedGDNPreAttentionEnabled(bool qualified)
 inline bool usesRetainedCUDAGDN(bool selected, DeviceId device,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_cuda() &&
-        useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
+    return selected && device.is_cuda() &&
+        phase == ForwardExecutionPhase::Decode &&
+        (role == ForwardExecutionRole::MainInference || role == ForwardExecutionRole::MTPCondition) &&
+        rows == 1 && requests == 1;
 }
 
 /**
@@ -85,8 +87,10 @@ inline bool qfnRetainedCUDAGDNEnabled(bool qualified)
 inline bool usesRetainedCUDAQSAAttention(bool selected, DeviceId device,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_cuda() &&
-        useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
+    return selected && device.is_cuda() &&
+        phase == ForwardExecutionPhase::Decode &&
+        (role == ForwardExecutionRole::MainInference || role == ForwardExecutionRole::MTPCondition) &&
+        rows == 1 && requests == 1;
 }
 
 /** @brief Resolve retained CUDA QSA megakernel selection at the graph and PMA boundaries. */

@@ -622,6 +622,8 @@ struct DevicePlanConfig
 
     /** Exact model-weight authority installed on this device. */
     DeviceWeightResidency weight_residency;
+    /// Stationary TensorSharded CUDA QFN lowers all routed/GDN/QSA stages into persistent megakernels.
+    bool cuda_qfn_persistent_megakernels = false;
 
     /** Alternate physical weight views retained concurrently with the primary set. */
     std::vector<AdditionalPersistentWeightSet> additional_weight_sets;

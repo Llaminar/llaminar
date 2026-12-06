@@ -303,4 +303,17 @@ namespace llaminar2
      * @return True when the closed grouped verifier region was lowered; false when it does not match.
      */
     bool lowerROCmGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local CUDA prefill post-attention HC+Router+Shared+Routed MoE FFN
+     *        region into ONE persistent cooperative Tensor-Core megakernel launch.
+     */
+    bool lowerCUDARetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local CUDA M = 1..16 (M1 Decode, MTPCondition, GroupedMTPVerifier,
+     *        or 1L MTP predictor) post-attention HC+Router+Shared+Routed MoE FFN region into ONE
+     *        persistent cooperative megakernel launch with 0-ULP serial-M1 bit-equivalence.
+     */
+    bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
 }

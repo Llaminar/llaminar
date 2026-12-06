@@ -767,7 +767,7 @@ namespace llaminar2
             }
         }
 
-        /** @brief Fused FP32->FP16->rank-ordered-sum->FP32 allreduce via overlapped LL64 (small) or Bulk128+flag (large). */
+        /** @brief Fused FP32->FP16->rank-ordered-sum->FP32 allreduce via overlapped LL64 (small) or streaming Bulk128+flag (large). */
         __global__ __launch_bounds__(PeerPushLayout::threads, 5)
         void cudaPeerPushFP32ViaFP16Kernel(PeerPushBinding binding, const float *input, float *output,
             const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
@@ -780,149 +780,156 @@ namespace llaminar2
 
             const std::size_t live_elements = std::size_t(live) * columns;
             const std::size_t live_pairs = (live_elements + 1u) / 2u;
-            const std::size_t block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
-            if (block_base >= live_pairs)
+            const std::size_t total_chunks = (live_pairs + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock;
+            if (std::size_t(blockIdx.x) >= total_chunks)
                 return;
 
             const auto own = binding.endpoints[binding.rank];
             const auto flag_index = (std::size_t(binding.rank) * layout.blocks + blockIdx.x) * layout.flag_stride;
-            const std::uint64_t epoch = nextEpoch(__ldcv(own.flags + flag_index));
-            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
+            std::uint64_t epoch = __ldcv(own.flags + flag_index);
             const std::size_t ll_stride = layout.bank_elements / 2u;
-            const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+            const std::size_t inbox_block_base = std::size_t(blockIdx.x) * kLLPacketsPerBlock;
 
             bool aborted = false;
             if (live_elements >= kBulk128MinFP16Elements)
             {
-                const std::size_t pair_base = block_base + std::size_t(threadIdx.x) * 4u;
-                const std::size_t elem_base = pair_base * 2u;
-                const bool active = (threadIdx.x < 128u) && (pair_base < live_pairs);
-                const bool full8 = active && (elem_base + 8u <= live_elements);
-                uint4 own_u4 = make_uint4(0u, 0u, 0u, 0u);
-                if (active)
+                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                for (std::size_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x)
                 {
-                    if (full8 && ((reinterpret_cast<std::uintptr_t>(input + elem_base) & 15u) == 0u))
+                    epoch = nextEpoch(epoch);
+                    const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+                    const std::size_t pair_base = chunk * kLLPacketsPerBlock + std::size_t(threadIdx.x) * 4u;
+                    const std::size_t elem_base = pair_base * 2u;
+                    const bool active = (threadIdx.x < 128u) && (pair_base < live_pairs);
+                    const bool full8 = active && (elem_base + 8u <= live_elements);
+                    uint4 own_u4 = make_uint4(0u, 0u, 0u, 0u);
+                    if (active)
                     {
-                        const float4 a = *reinterpret_cast<const float4 *>(input + elem_base);
-                        const float4 b = *reinterpret_cast<const float4 *>(input + elem_base + 4u);
-                        const __half2 h0 = __floats2half2_rn(a.x, a.y);
-                        const __half2 h1 = __floats2half2_rn(a.z, a.w);
-                        const __half2 h2 = __floats2half2_rn(b.x, b.y);
-                        const __half2 h3 = __floats2half2_rn(b.z, b.w);
-                        own_u4 = make_uint4(
-                            *reinterpret_cast<const std::uint32_t *>(&h0),
-                            *reinterpret_cast<const std::uint32_t *>(&h1),
-                            *reinterpret_cast<const std::uint32_t *>(&h2),
-                            *reinterpret_cast<const std::uint32_t *>(&h3));
+                        if (full8 && ((reinterpret_cast<std::uintptr_t>(input + elem_base) & 15u) == 0u))
+                        {
+                            const float4 a = *reinterpret_cast<const float4 *>(input + elem_base);
+                            const float4 b = *reinterpret_cast<const float4 *>(input + elem_base + 4u);
+                            const __half2 h0 = __floats2half2_rn(a.x, a.y);
+                            const __half2 h1 = __floats2half2_rn(a.z, a.w);
+                            const __half2 h2 = __floats2half2_rn(b.x, b.y);
+                            const __half2 h3 = __floats2half2_rn(b.z, b.w);
+                            own_u4 = make_uint4(
+                                *reinterpret_cast<const std::uint32_t *>(&h0),
+                                *reinterpret_cast<const std::uint32_t *>(&h1),
+                                *reinterpret_cast<const std::uint32_t *>(&h2),
+                                *reinterpret_cast<const std::uint32_t *>(&h3));
+                        }
+                        else
+                        {
+                            auto pack_pair = [&](std::size_t e) -> std::uint32_t {
+                                const float f0 = (e < live_elements) ? input[e] : 0.0f;
+                                const float f1 = (e + 1u < live_elements) ? input[e + 1u] : 0.0f;
+                                const __half2 h2 = __floats2half2_rn(f0, f1);
+                                return *reinterpret_cast<const std::uint32_t *>(&h2);
+                            };
+                            own_u4.x = pack_pair(elem_base + 0u);
+                            own_u4.y = pack_pair(elem_base + 2u);
+                            own_u4.z = pack_pair(elem_base + 4u);
+                            own_u4.w = pack_pair(elem_base + 6u);
+                        }
+                        const std::size_t send_off = slot_base + std::size_t(binding.rank) * ll_stride + inbox_block_base;
+                        for (int peer = 0; peer < layout.participants; ++peer)
+                        {
+                            if (peer != binding.rank)
+                            {
+                                auto *dst = reinterpret_cast<uint4 *>(
+                                    reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + send_off);
+                                storeRelaxedSysU128(dst + threadIdx.x, own_u4);
+                            }
+                        }
                     }
-                    else
+                    __syncthreads();
+                    for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
                     {
-                        auto pack_pair = [&](std::size_t e) -> std::uint32_t {
-                            const float f0 = (e < live_elements) ? input[e] : 0.0f;
-                            const float f1 = (e + 1u < live_elements) ? input[e + 1u] : 0.0f;
-                            const __half2 h2 = __floats2half2_rn(f0, f1);
-                            return *reinterpret_cast<const std::uint32_t *>(&h2);
-                        };
-                        own_u4.x = pack_pair(elem_base + 0u);
-                        own_u4.y = pack_pair(elem_base + 2u);
-                        own_u4.z = pack_pair(elem_base + 4u);
-                        own_u4.w = pack_pair(elem_base + 6u);
+                        if (peer != binding.rank)
+                            storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
                     }
-                    const std::size_t send_off = slot_base + std::size_t(binding.rank) * ll_stride + block_base;
-                    for (int peer = 0; peer < layout.participants; ++peer)
+                    for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
                     {
                         if (peer != binding.rank)
                         {
-                            auto *dst = reinterpret_cast<uint4 *>(
-                                reinterpret_cast<std::uint64_t *>(binding.endpoints[peer].inbox) + send_off);
-                            storeRelaxedSysU128(dst + threadIdx.x, own_u4);
+                            const auto peer_flag_idx = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
+                            if (pollAcquireFlagEpoch(own.flags + peer_flag_idx, epoch, binding.abort))
+                            {
+                                aborted = true;
+                                break;
+                            }
                         }
                     }
-                }
-                __syncthreads();
-                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
-                {
-                    if (peer != binding.rank)
-                        storeReleaseSysU64(binding.endpoints[peer].flags + flag_index, epoch);
-                }
-                for (int peer = threadIdx.x; peer < layout.participants; peer += blockDim.x)
-                {
-                    if (peer != binding.rank)
-                    {
-                        const auto peer_flag_idx = (std::size_t(peer) * layout.blocks + blockIdx.x) * layout.flag_stride;
-                        if (pollAcquireFlagEpoch(own.flags + peer_flag_idx, epoch, binding.abort))
-                        {
-                            aborted = true;
-                            break;
-                        }
-                    }
-                }
-                if (__syncthreads_or(aborted))
-                    return;
+                    if (__syncthreads_or(aborted))
+                        return;
 
-                if (active)
-                {
-                    __half2 s0 = *reinterpret_cast<const __half2 *>(&own_u4.x);
-                    __half2 s1 = *reinterpret_cast<const __half2 *>(&own_u4.y);
-                    __half2 s2 = *reinterpret_cast<const __half2 *>(&own_u4.z);
-                    __half2 s3 = *reinterpret_cast<const __half2 *>(&own_u4.w);
-                    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-                    for (int peer = 0; peer < layout.participants; ++peer)
+                    if (active)
                     {
-                        uint4 rv = own_u4;
-                        if (peer != binding.rank)
+                        __half2 s0 = *reinterpret_cast<const __half2 *>(&own_u4.x);
+                        __half2 s1 = *reinterpret_cast<const __half2 *>(&own_u4.y);
+                        __half2 s2 = *reinterpret_cast<const __half2 *>(&own_u4.z);
+                        __half2 s3 = *reinterpret_cast<const __half2 *>(&own_u4.w);
+                        for (int peer = 0; peer < layout.participants; ++peer)
                         {
-                            auto *src = reinterpret_cast<uint4 *>(
-                                reinterpret_cast<std::uint64_t *>(own.inbox) +
-                                slot_base + std::size_t(peer) * ll_stride + block_base);
-                            rv = loadRelaxedSysU128(src + threadIdx.x);
-                            storeRelaxedSysU128(src + threadIdx.x, zero4);
+                            uint4 rv = own_u4;
+                            if (peer != binding.rank)
+                            {
+                                auto *src = reinterpret_cast<uint4 *>(
+                                    reinterpret_cast<std::uint64_t *>(own.inbox) +
+                                    slot_base + std::size_t(peer) * ll_stride + inbox_block_base);
+                                rv = loadRelaxedSysU128(src + threadIdx.x);
+                                storeRelaxedSysU128(src + threadIdx.x, zero4);
+                            }
+                            const __half2 v0 = *reinterpret_cast<const __half2 *>(&rv.x);
+                            const __half2 v1 = *reinterpret_cast<const __half2 *>(&rv.y);
+                            const __half2 v2 = *reinterpret_cast<const __half2 *>(&rv.z);
+                            const __half2 v3 = *reinterpret_cast<const __half2 *>(&rv.w);
+                            s0 = (peer == 0) ? v0 : __hadd2(s0, v0);
+                            s1 = (peer == 0) ? v1 : __hadd2(s1, v1);
+                            s2 = (peer == 0) ? v2 : __hadd2(s2, v2);
+                            s3 = (peer == 0) ? v3 : __hadd2(s3, v3);
                         }
-                        const __half2 v0 = *reinterpret_cast<const __half2 *>(&rv.x);
-                        const __half2 v1 = *reinterpret_cast<const __half2 *>(&rv.y);
-                        const __half2 v2 = *reinterpret_cast<const __half2 *>(&rv.z);
-                        const __half2 v3 = *reinterpret_cast<const __half2 *>(&rv.w);
-                        s0 = (peer == 0) ? v0 : __hadd2(s0, v0);
-                        s1 = (peer == 0) ? v1 : __hadd2(s1, v1);
-                        s2 = (peer == 0) ? v2 : __hadd2(s2, v2);
-                        s3 = (peer == 0) ? v3 : __hadd2(s3, v3);
+                        const float2 f0 = __half22float2(s0);
+                        const float2 f1 = __half22float2(s1);
+                        const float2 f2 = __half22float2(s2);
+                        const float2 f3 = __half22float2(s3);
+                        if (full8 && ((reinterpret_cast<std::uintptr_t>(output + elem_base) & 15u) == 0u))
+                        {
+                            *reinterpret_cast<float4 *>(output + elem_base) = make_float4(f0.x, f0.y, f1.x, f1.y);
+                            *reinterpret_cast<float4 *>(output + elem_base + 4u) = make_float4(f2.x, f2.y, f3.x, f3.y);
+                        }
+                        else
+                        {
+                            auto store_pair = [&](std::size_t e, float2 v) {
+                                if (e < live_elements) output[e] = v.x;
+                                if (e + 1u < live_elements) output[e + 1u] = v.y;
+                            };
+                            store_pair(elem_base + 0u, f0);
+                            store_pair(elem_base + 2u, f1);
+                            store_pair(elem_base + 4u, f2);
+                            store_pair(elem_base + 6u, f3);
+                        }
                     }
-                    const float2 f0 = __half22float2(s0);
-                    const float2 f1 = __half22float2(s1);
-                    const float2 f2 = __half22float2(s2);
-                    const float2 f3 = __half22float2(s3);
-                    if (full8 && ((reinterpret_cast<std::uintptr_t>(output + elem_base) & 15u) == 0u))
-                    {
-                        *reinterpret_cast<float4 *>(output + elem_base) = make_float4(f0.x, f0.y, f1.x, f1.y);
-                        *reinterpret_cast<float4 *>(output + elem_base + 4u) = make_float4(f2.x, f2.y, f3.x, f3.y);
-                    }
-                    else
-                    {
-                        auto store_pair = [&](std::size_t e, float2 v) {
-                            if (e < live_elements) output[e] = v.x;
-                            if (e + 1u < live_elements) output[e + 1u] = v.y;
-                        };
-                        store_pair(elem_base + 0u, f0);
-                        store_pair(elem_base + 2u, f1);
-                        store_pair(elem_base + 4u, f2);
-                        store_pair(elem_base + 6u, f3);
-                    }
+                    __syncthreads();
                 }
-                __syncthreads();
                 if (threadIdx.x == 0u)
                     __stwt(own.flags + flag_index, epoch);
                 if (blockIdx.x == 0u && threadIdx.x == 0u)
                 {
-                    const std::size_t live_blocks = (live_pairs + kLLPacketsPerBlock - 1u) / kLLPacketsPerBlock;
                     if (payload_bytes)
                         atomicAdd(payload_bytes, static_cast<unsigned long long>(live_elements * sizeof(__half) * (layout.participants - 1)));
                     if (metadata_bytes)
-                        atomicAdd(metadata_bytes, static_cast<unsigned long long>(live_blocks * sizeof(std::uint64_t) * (layout.participants - 1)));
+                        atomicAdd(metadata_bytes, static_cast<unsigned long long>(total_chunks * sizeof(std::uint64_t) * (layout.participants - 1)));
                 }
                 return;
             }
 
-            // Overlapped LL64 path: emit BOTH passes before polling.
+            // Overlapped LL64 path (< 16K elements -> guaranteed single wave): emit BOTH passes before polling.
+            epoch = nextEpoch(epoch);
+            const std::uint32_t epoch32 = static_cast<std::uint32_t>(epoch);
+            const std::size_t slot_base = (epoch & 1u) * std::size_t(layout.participants) * ll_stride;
+            const std::size_t block_base = inbox_block_base;
             const auto *own_inbox = reinterpret_cast<const std::uint64_t *>(own.inbox) + slot_base;
             const std::size_t idx0 = block_base + threadIdx.x;
             const std::size_t idx1 = idx0 + PeerPushLayout::threads;
@@ -1143,7 +1150,8 @@ namespace llaminar2
             binding.rank >= binding.layout.participants || binding.layout.participants < 2 ||
             !input || !output || reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
             !rows || rows > std::size_t(INT32_MAX) || !columns ||
-            columns > binding.layout.bank_elements / rows ||
+            columns > (SIZE_MAX / sizeof(float)) / rows ||
+            binding.layout.blocks == 0u ||
             binding.layout.bank_elements / PeerPushLayout::elements_per_block != binding.layout.blocks ||
             reinterpret_cast<std::uintptr_t>(input) % alignof(float) != 0u ||
             reinterpret_cast<std::uintptr_t>(output) % alignof(float) != 0u ||
@@ -1154,7 +1162,9 @@ namespace llaminar2
         if (a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float)))
             return false;
-        cudaPeerPushFP32ViaFP16Kernel<<<dim3(PeerPushLayout::blocksFor(elements)),
+        const std::size_t needed_blocks = PeerPushLayout::blocksFor(elements);
+        const std::size_t grid = (needed_blocks < binding.layout.blocks) ? needed_blocks : binding.layout.blocks;
+        cudaPeerPushFP32ViaFP16Kernel<<<dim3(grid),
             dim3(PeerPushLayout::threads), 0, static_cast<cudaStream_t>(stream)>>>(
             binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
         return cudaGetLastError() == cudaSuccess;

@@ -2430,6 +2430,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .gdn_live_state_handoff = gdn_handoff,
                     .apportioned_routed_experts =
                         cfg.weight_residency.selectsRoutedExperts(),
+                    .cuda_qfn_persistent_megakernels =
+                        cfg.cuda_qfn_persistent_megakernels,
                     .runtime_device_policy_available =
                         cfg.runtime_device_policy_available,
                     .mtp_target_query_rows =

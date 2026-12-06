@@ -14,7 +14,7 @@
  */
 #pragma once
 
-#include "kernels/common/GatedNormActivation.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 
 #include <cooperative_groups.h>
@@ -27,183 +27,7 @@
 namespace llaminar2::cuda::retained_prefill_gdn
 {
     using retained_prefill::PrefillImmaShared;
-    using retained_prefill::PrefillMatrixOperand;
     using retained_prefill::PrefillTwoTermImmaShared;
-    using retained_prefill::WeightEncoding;
-
-    /** @brief Compile-time codebook specialization for CUDA persistent prefill GDN megakernels. */
-    enum class PrefillGDNCodebookMode : std::uint8_t
-    {
-        Q8Only = 0,
-        Q6_Q8,
-        Q6_Q6,
-        Q8_Q6,
-        Q5_Q8,
-        Q5_Q5,
-        Q6_Q5,
-        Q4_Q8,
-        Q4_Q4,
-        GeneralCompat,
-    };
-
-    /** @brief Classify (hc_down, hc_up, w_qkv, w_z, ssm_out) codebooks into a specialized or compat mode. */
-    [[nodiscard]] constexpr PrefillGDNCodebookMode selectPrefillGDNCodebookMode(
-        std::uint8_t hc_down_cb,
-        std::uint8_t hc_up_cb,
-        std::uint8_t qkv_cb,
-        std::uint8_t z_cb,
-        std::uint8_t ssm_out_cb,
-        bool common_fast_ok = true) noexcept
-    {
-        if (!common_fast_ok || hc_down_cb != 19u || hc_up_cb != 19u || qkv_cb != z_cb)
-            return PrefillGDNCodebookMode::GeneralCompat;
-        if (qkv_cb == 19u && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q8Only;
-        if (qkv_cb == 8u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q6_Q8;
-        if (qkv_cb == 8u  && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q6_Q6;
-        if (qkv_cb == 19u && ssm_out_cb == 8u)  return PrefillGDNCodebookMode::Q8_Q6;
-        if (qkv_cb == 7u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q5_Q8;
-        if (qkv_cb == 7u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q5_Q5;
-        if (qkv_cb == 8u  && ssm_out_cb == 7u)  return PrefillGDNCodebookMode::Q6_Q5;
-        if (qkv_cb == 5u  && ssm_out_cb == 19u) return PrefillGDNCodebookMode::Q4_Q8;
-        if (qkv_cb == 5u  && ssm_out_cb == 5u)  return PrefillGDNCodebookMode::Q4_Q4;
-        return PrefillGDNCodebookMode::GeneralCompat;
-    }
-
-    /** @brief Return whether @p mode uses the explicit guarded all-19 compatibility layer. */
-    [[nodiscard]] constexpr bool isPrefillGDNCompatCodebookMode(PrefillGDNCodebookMode mode) noexcept
-    {
-        return mode == PrefillGDNCodebookMode::GeneralCompat;
-    }
-
-    /** @brief Complete immutable participant-local CUDA prefill GDN invocation sealed before capture. */
-    struct PrefillGDNInvocation
-    {
-        int row_capacity = 0;
-        const std::int32_t *live_rows = nullptr; ///< Device-owned live token count; null => row_capacity.
-        int hidden = 2560;
-        int low_rank = 320;
-        float hc_eps = 1e-6f;
-
-        // Phase 1: Optional previous HC write + BranchRMSNorm + Injection
-        bool has_previous_write = false;
-        const float *prev_write_residual = nullptr;
-        const float *prev_write_block = nullptr;
-        const float *prev_write_gates = nullptr;
-        float *trunk_out = nullptr;
-        const float *norm_gain = nullptr;
-        float *normalized_out = nullptr;
-        PrefillMatrixOperand injection{};
-        float *injection_out = nullptr;
-
-        // Phase 2-3: HC Down (/4-SiLU + 2-term Q8) + HC Up + ResidualRead
-        PrefillMatrixOperand hc_down{};
-        float *raw_down_out = nullptr;
-        float *activated_down_out = nullptr;
-        PrefillMatrixOperand hc_up{};
-        float *read_logits_out = nullptr;
-        float *mixed_out = nullptr;
-
-        // Phase 4: GDN Projections (QKV + Z + alpha + beta)
-        PrefillMatrixOperand w_qkv{};
-        PrefillMatrixOperand w_z{};
-        PrefillMatrixOperand w_a{};
-        PrefillMatrixOperand w_b{};
-        float *qkv_out = nullptr;
-        float *z_out = nullptr;
-        float *a_out = nullptr;
-        float *b_out = nullptr;
-
-        // Phase 5-6: ShortConv1d (k=4) + SiLU + Q/K L2Norm + GDN Recurrence + GatedRMSNorm
-        const float *conv_weight = nullptr;
-        const float *conv_bias = nullptr;
-        float *conv_state = nullptr;            ///< [N_qkv, 3] FP32 updated in-place.
-        float *gdn_recurrence_in = nullptr;     ///< [M, N_qkv] FP32 post-conv SiLU output.
-        const float *A_log = nullptr;           ///< [n_v_heads] FP32.
-        const float *dt_bias = nullptr;         ///< [n_v_heads] FP32.
-        float *recurrence_state = nullptr;      ///< [n_v_heads, 128, 128] ValueMajorKeyContiguous.
-        float *attn_output = nullptr;           ///< [M, n_v_heads * 128] FP32.
-        const float *ssm_norm_gamma = nullptr;  ///< [128] FP32.
-        float ssm_norm_eps = 1e-6f;
-        bool ssm_norm_subtract_one = false;
-        GatedNormActivation ssm_norm_activation = GatedNormActivation::SiLU;
-        int n_k_heads = 0;
-        int n_v_heads = 0;
-        int global_v_offset = 0;
-        bool use_qk_l2norm = true;
-
-        // Phase 7: ssm_out projection
-        PrefillMatrixOperand ssm_out{};
-        float *attn_proj_out = nullptr;
-
-        // Overlaid scratch bank (offsets populated by populateCUDAPrefillGDNScratchOffsets)
-        void *scratch = nullptr;
-        std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[16] = {};
-        NativeEmbeddingIQTables iq_tables{};
-    };
-
-    /**
-     * @brief Compute exact overlaid scratch offsets and total byte size for CUDA Prefill GDN.
-     *
-     * Offsets:
-     *   [0] norm_q8_codes   [M, 4H] int8
-     *   [1] norm_q8_scales  [M, 4H/32] float
-     *   [2] norm_q8_sums    [M, 4H/32, 4] int16
-     *   [3] down_prim_codes [M, R] int8
-     *   [4] down_prim_sc    [M, R/32] float
-     *   [5] down_res_codes  [M, R] int8
-     *   [6] down_res_sc     [M, R/32] float
-     *   [7] mixed_q8_codes  [M, H] int8  (reused for gdn_out_q8_codes [M, n_v*128])
-     *   [8] mixed_q8_scales [M, max(H, n_v*128)/32] float
-     *   [9] mixed_q8_sums   [M, max(H, n_v*128)/32, 4] int16
-     *  [10] q_norm          [M, n_k, 128] float
-     *  [11] k_norm          [M, n_k, 128] float
-     *  [12] wy_g_cum        [n_v, nchunks, 64] float
-     *  [13] wy_w            [n_v, M, 128] float
-     *  [14] wy_u0           [n_v, M, 128] float
-     *  [15] wy_a_intra      [n_v, nchunks, 64, 64] float
-     */
-    [[nodiscard]] inline std::size_t populateCUDAPrefillGDNScratchOffsets(
-        int row_capacity,
-        int hidden,
-        int low_rank,
-        int n_k_heads,
-        int n_v_heads,
-        std::size_t (&off)[16]) noexcept
-    {
-        using retained_prefill::alignUp64;
-        const std::size_t M = static_cast<std::size_t>(row_capacity);
-        const std::size_t H = static_cast<std::size_t>(hidden);
-        const std::size_t R = static_cast<std::size_t>(low_rank);
-        const std::size_t nk = static_cast<std::size_t>(n_k_heads);
-        const std::size_t nv = static_cast<std::size_t>(n_v_heads);
-        const std::size_t nz = nv * 128u;
-        const std::size_t max_q8_dim = (H > nz) ? H : nz;
-        const std::size_t nchunks = (M + 63u) / 64u;
-
-        std::size_t cur = 0u;
-        auto alloc = [&](int idx, std::size_t bytes) {
-            off[idx] = cur;
-            cur = alignUp64(cur + bytes);
-        };
-        alloc(0, M * (4u * H) * sizeof(int8_t));
-        alloc(1, M * (4u * H / 32u) * sizeof(float));
-        alloc(2, M * (4u * H / 32u) * 4u * sizeof(int16_t));
-        alloc(3, M * R * sizeof(int8_t));
-        alloc(4, M * (R / 32u) * sizeof(float));
-        alloc(5, M * R * sizeof(int8_t));
-        alloc(6, M * (R / 32u) * sizeof(float));
-        alloc(7, M * max_q8_dim * sizeof(int8_t));
-        alloc(8, M * (max_q8_dim / 32u) * sizeof(float));
-        alloc(9, M * (max_q8_dim / 32u) * 4u * sizeof(int16_t));
-        alloc(10, M * nk * 128u * sizeof(float));
-        alloc(11, M * nk * 128u * sizeof(float));
-        alloc(12, nv * nchunks * 64u * sizeof(float));
-        alloc(13, nv * M * 128u * sizeof(float));
-        alloc(14, nv * M * 128u * sizeof(float));
-        alloc(15, nv * nchunks * 64u * 64u * sizeof(float));
-        return cur;
-    }
 
     namespace detail
     {
@@ -229,9 +53,92 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 alignas(16) float g_cum[64];       //   256 B
                 alignas(16) float warp_sums[8];
             } rec;
+            alignas(16) float s_stage[128][17];    // 8,704 B (coalesced KeyMajor <-> register transpose)
         };
         static_assert(sizeof(PrefillGDNShared) <= 25600u,
             "PrefillGDNShared must fit 3+ CTAs/SM on sm_86");
+
+        __device__ __forceinline__ void loadGDNStateSlice(
+            const float *__restrict__ S_head,
+            GDNRecurrenceStateLayout layout,
+            int sl,
+            int tid,
+            int warp,
+            int lane,
+            float (&s_stage)[128][17],
+            float4 &sv0,
+            float4 &sv1)
+        {
+            const int vi0 = sl * 16 + warp * 2;
+            const int vi1 = vi0 + 1;
+            if (layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+            {
+                __syncthreads();
+                for (int idx = tid; idx < 128 * 16; idx += 256)
+                {
+                    const int k_idx = idx >> 4;
+                    const int v_sub = idx & 15;
+                    s_stage[k_idx][v_sub] = S_head[static_cast<std::size_t>(k_idx) * 128u + sl * 16 + v_sub];
+                }
+                __syncthreads();
+                const int v0 = warp * 2;
+                const int v1 = v0 + 1;
+                const int k0 = lane * 4;
+                sv0 = make_float4(s_stage[k0 + 0][v0], s_stage[k0 + 1][v0],
+                                  s_stage[k0 + 2][v0], s_stage[k0 + 3][v0]);
+                sv1 = make_float4(s_stage[k0 + 0][v1], s_stage[k0 + 1][v1],
+                                  s_stage[k0 + 2][v1], s_stage[k0 + 3][v1]);
+                __syncthreads();
+            }
+            else
+            {
+                sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4);
+                sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4);
+            }
+        }
+
+        __device__ __forceinline__ void storeGDNStateSlice(
+            float *__restrict__ S_head,
+            GDNRecurrenceStateLayout layout,
+            int sl,
+            int tid,
+            int warp,
+            int lane,
+            float (&s_stage)[128][17],
+            float4 sv0,
+            float4 sv1)
+        {
+            const int vi0 = sl * 16 + warp * 2;
+            const int vi1 = vi0 + 1;
+            if (layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+            {
+                __syncthreads();
+                const int v0 = warp * 2;
+                const int v1 = v0 + 1;
+                const int k0 = lane * 4;
+                s_stage[k0 + 0][v0] = sv0.x;
+                s_stage[k0 + 1][v0] = sv0.y;
+                s_stage[k0 + 2][v0] = sv0.z;
+                s_stage[k0 + 3][v0] = sv0.w;
+                s_stage[k0 + 0][v1] = sv1.x;
+                s_stage[k0 + 1][v1] = sv1.y;
+                s_stage[k0 + 2][v1] = sv1.z;
+                s_stage[k0 + 3][v1] = sv1.w;
+                __syncthreads();
+                for (int idx = tid; idx < 128 * 16; idx += 256)
+                {
+                    const int k_idx = idx >> 4;
+                    const int v_sub = idx & 15;
+                    S_head[static_cast<std::size_t>(k_idx) * 128u + sl * 16 + v_sub] = s_stage[k_idx][v_sub];
+                }
+                __syncthreads();
+            }
+            else
+            {
+                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4) = sv0;
+                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4) = sv1;
+            }
+        }
 
         /** @brief Phase 5a: Causal ShortConv1d (k=4) + SiLU + conv_state tail update. */
         __device__ __forceinline__ void phase5ShortConvAndNorm(
@@ -374,8 +281,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 const int vi0 = sl * 16 + warp * 2;
                 const int vi1 = vi0 + 1;
                 float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
-                float4 sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4);
-                float4 sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4);
+                float4 sv0, sv1;
+                loadGDNStateSlice(S_head, inv.state_layout, sl, tid, warp, lane, sh.s_stage, sv0, sv1);
 
                 const float a_log_h = inv.A_log[h];
                 const float dt_b_h = inv.dt_bias[h];
@@ -437,8 +344,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     __syncthreads();
                 }
 
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4) = sv0;
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4) = sv1;
+                storeGDNStateSlice(S_head, inv.state_layout, sl, tid, warp, lane, sh.s_stage, sv0, sv1);
             }
         }
 
@@ -615,8 +521,8 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 const int vi0 = sl * 16 + warp * 2;
                 const int vi1 = vi0 + 1;
                 float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
-                float4 sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4);
-                float4 sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4);
+                float4 sv0, sv1;
+                loadGDNStateSlice(S_head, inv.state_layout, sl, tid, warp, lane, sh.s_stage, sv0, sv1);
 
                 for (int cid = 0; cid < nchunks; ++cid)
                 {
@@ -702,8 +608,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     __syncthreads();
                 }
 
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4) = sv0;
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4) = sv1;
+                storeGDNStateSlice(S_head, inv.state_layout, sl, tid, warp, lane, sh.s_stage, sv0, sv1);
             }
         }
 
@@ -785,10 +690,17 @@ namespace llaminar2::cuda::retained_prefill_gdn
         constexpr uint8_t kQkvCb =
             (Mode == PrefillGDNCodebookMode::Q8Only || Mode == PrefillGDNCodebookMode::Q8_Q6) ? 19u :
             (Mode == PrefillGDNCodebookMode::Q6_Q8 || Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q6_Q5) ? 8u :
-            (Mode == PrefillGDNCodebookMode::Q5_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q5) ? 7u : 5u;
+            (Mode == PrefillGDNCodebookMode::Q5_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q5 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q6_Q5 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 7u : 5u;
+        constexpr uint8_t kZCb =
+            (Mode == PrefillGDNCodebookMode::Q5_Q6_Q8 || Mode == PrefillGDNCodebookMode::Q5_Q6_Q5 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
-            (Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q8_Q6) ? 8u :
-            (Mode == PrefillGDNCodebookMode::Q5_Q5 || Mode == PrefillGDNCodebookMode::Q6_Q5) ? 7u :
+            (Mode == PrefillGDNCodebookMode::Q6_Q6 || Mode == PrefillGDNCodebookMode::Q8_Q6 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q6) ? 8u :
+            (Mode == PrefillGDNCodebookMode::Q5_Q5 || Mode == PrefillGDNCodebookMode::Q6_Q5 ||
+             Mode == PrefillGDNCodebookMode::Q5_Q6_Q5) ? 7u :
             (Mode == PrefillGDNCodebookMode::Q4_Q4) ? 5u : 19u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
@@ -816,14 +728,24 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 norm_codes, norm_scales, norm_sums, inv.injection, inv.injection_out, cta_id, num_ctas);
             grid.sync();
 
-            // Optional quantised HC injection (compat path)
-            if constexpr (kCompat)
+            // Optional quantised HC injection (Q8_0 fast or compat path)
+            if (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection_out != nullptr)
             {
-                if (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection_out != nullptr)
+                if constexpr (kCompat)
                 {
                     retained_prefill::dispatchImmaGemmAll19(
                         sh.imma, norm_codes, norm_scales, norm_sums, inv.injection.quantised, live_rows,
                         cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.injection_out, 4});
+                }
+                else if (inv.injection.quantised.codebook_id == 19u)
+                {
+                    retained_prefill::persistentImmaGemmTileLoop<19>(
+                        sh.imma, norm_codes, norm_scales, nullptr, inv.injection.quantised, live_rows,
+                        cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.injection_out, 4});
+                }
+                else
+                {
+                    __trap();
                 }
             }
 
@@ -894,7 +816,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                 retained_prefill::persistentImmaGemmTileLoop<kQkvCb>(
                     sh.imma, q8_codes, q8_scales, q8_sums, inv.w_qkv.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.qkv_out, inv.w_qkv.n});
-                retained_prefill::persistentImmaGemmTileLoop<kQkvCb>(
+                retained_prefill::persistentImmaGemmTileLoop<kZCb>(
                     sh.imma, q8_codes, q8_scales, q8_sums, inv.w_z.quantised, live_rows,
                     cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.z_out, inv.w_z.n});
             }

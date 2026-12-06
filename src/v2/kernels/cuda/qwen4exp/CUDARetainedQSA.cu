@@ -460,17 +460,10 @@ namespace
         if (lane_id == 0u)
             warp_sums[warp_id] = sum_sq;
         __syncthreads();
-        if (tid < 32u)
-        {
-            float v = (tid < 8u) ? warp_sums[tid] : 0.0f;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1)
-                v += __shfl_xor_sync(0xffffffffu, v, offset);
-            if (tid == 0u)
-                warp_sums[0] = v;
-        }
-        __syncthreads();
-        const float inv_rms = rsqrtf(warp_sums[0] / 256.0f + eps);
+        const float total =
+            ((warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3])) +
+            ((warp_sums[4] + warp_sums[5]) + (warp_sums[6] + warp_sums[7]));
+        const float inv_rms = rsqrtf(total / 256.0f + eps);
         return val * inv_rms * gamma[tid];
     }
 

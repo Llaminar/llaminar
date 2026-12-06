@@ -490,7 +490,8 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
 
 Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
     ComputeGraph& graph,const std::string& previous_write,const std::string& read_name,
-    Qwen4ExpHCInjectionOwnership injection_ownership)
+    Qwen4ExpHCInjectionOwnership injection_ownership,
+    Qwen4ExpProjectionArithmetic arithmetic)
 {
     const auto* read_node=graph.getNode(read_name);
     const auto* read=read_node?dynamic_cast<const Qwen4ExpPrimitiveStage*>(read_node->stage.get()):nullptr;
@@ -534,12 +535,17 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
         }
     }
     const auto& dp=down->getParams();const auto& up_params=up->getParams();
-    require(!dp.force_decode_equivalent_verifier_prefill&&!up_params.force_decode_equivalent_verifier_prefill&&
-        !dp.request_rows&&!up_params.request_rows&&!dp.hc_short_k_read&&!up_params.hc_short_k_read&&
+    const bool allow_verifier = (arithmetic == Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
+    require((allow_verifier || (!dp.force_decode_equivalent_verifier_prefill&&!up_params.force_decode_equivalent_verifier_prefill&&
+        !dp.request_rows&&!up_params.request_rows))&&!dp.hc_short_k_read&&!up_params.hc_short_k_read&&
         !dp.gated_norm&&!up_params.gated_norm,"Full HC initial implementation requires original ordinary HC projection declarations");
+    const Qwen4ExpProjectionArithmetic resolved_arithmetic =
+        (dp.force_decode_equivalent_verifier_prefill || up_params.force_decode_equivalent_verifier_prefill)
+            ? Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier
+            : Qwen4ExpProjectionArithmetic::Ordinary;
     Qwen4ExpHyperconnectionContext c{.device=read->device(),.mpi=up_params.mpi_ctx,.prefix=read_name+"_full_",
         .rows=read->getParams().rows,.hidden=n.hidden,.lowRank=dp.n,.epsilon=n.epsilon,
-        .arithmetic=Qwen4ExpProjectionArithmetic::Ordinary,.projectionRows=dp.verifier_row_range,
+        .arithmetic=resolved_arithmetic,.projectionRows=dp.verifier_row_range,
         .readNodeName=read_name,.upOperandPrecision=up_params.quantized_operand_precision,
         .upProjectionRows=up_params.verifier_row_range};
     return {std::move(c),previous_write,norm_name,down_name,up_name,read_name,injection_name};

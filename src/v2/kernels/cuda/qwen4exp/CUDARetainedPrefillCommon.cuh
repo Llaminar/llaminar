@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
@@ -35,26 +36,6 @@
 
 namespace llaminar2::cuda::retained_prefill
 {
-    /** @brief Weight encoding accepted by persistent CUDA prefill megakernels. */
-    enum class WeightEncoding : std::uint8_t
-    {
-        Absent = 0,
-        NativeQuantised = 1,
-        FP16 = 2,
-        BF16 = 3,
-        FP32 = 4,
-    };
-
-    /** @brief Immutable prepared weight matrix operand borrowed for one prefill phase. */
-    struct PrefillMatrixOperand
-    {
-        WeightEncoding encoding = WeightEncoding::Absent;
-        DeviceNativeQuantisedMatrixDesc quantised{};
-        const void *floating_weights = nullptr;
-        int n = 0;
-        int k = 0;
-    };
-
     /** @brief Compile-time epilogue selector for single-argument IMMA body dispatch. */
     enum class PrefillEpilogueKind : std::uint8_t
     {
@@ -150,11 +131,7 @@ namespace llaminar2::cuda::retained_prefill
     };
     static_assert(sizeof(PrefillTwoTermImmaShared) <= 23552u);
 
-    /** @brief Helper to align byte offsets up to a 64-byte boundary. */
-    [[nodiscard]] constexpr std::size_t alignUp64(std::size_t v) noexcept
-    {
-        return (v + 63u) & ~std::size_t(63u);
-    }
+    // alignUp64 is defined in CUDARetainedPrefillCommon.h
 
     /** @brief Load an FP16/BF16/FP32 scalar element as FP32. */
     __device__ __forceinline__ float loadFloatingWeightElem(
@@ -555,7 +532,9 @@ namespace llaminar2::cuda::retained_prefill
                 const int half = tid & 1;
                 const int g_row = row_base + r;
                 const bool valid_r = g_row < M;
-                const int8_t *src_a = A_codes + static_cast<std::size_t>(g_row) * K + blk * 32 + half * 16;
+                const int8_t *src_a = valid_r
+                    ? (A_codes + static_cast<std::size_t>(g_row) * K + blk * 32 + half * 16)
+                    : A_codes;
                 if constexpr (kNeedsSums)
                 {
                     if (A_sub_sums != nullptr)
@@ -600,7 +579,7 @@ namespace llaminar2::cuda::retained_prefill
                     const std::size_t elem = static_cast<std::size_t>(blk) * N + g_col;
                     cp_async_cg_16_zfill_128(
                         &sh.smem_b[stage][c][half * 4],
-                        w.payload + elem * 32u + half * 16u,
+                        valid_c ? (w.payload + elem * 32u + half * 16u) : w.payload,
                         valid_c ? 16 : 0);
                     if (half == 0)
                         sh.smem_scale_b[stage][c] = valid_c ? static_cast<const uint16_t *>(w.scales)[elem] : 0u;
@@ -879,7 +858,9 @@ namespace llaminar2::cuda::retained_prefill
                 const int half = tid & 1;
                 const int g_row = row_base + r;
                 const bool valid_r = g_row < M;
-                const int8_t *src_a = sh.args.A_codes + static_cast<std::size_t>(g_row) * K + blk * 32 + half * 16;
+                const int8_t *src_a = valid_r
+                    ? (sh.args.A_codes + static_cast<std::size_t>(g_row) * K + blk * 32 + half * 16)
+                    : sh.args.A_codes;
                 if (sh.args.A_sub_sums != nullptr)
                 {
                     cp_async_cg_16_zfill_128(&sh.smem_a[stage][r][half * 4], src_a, valid_r ? 16 : 0);
@@ -1032,8 +1013,8 @@ namespace llaminar2::cuda::retained_prefill
                 const int g_row = row_base + r;
                 const bool valid_r = g_row < M;
                 const std::size_t off = static_cast<std::size_t>(g_row) * K + blk * 32 + half * 16;
-                cp_async_cg_16_zfill_128(&sh.base.smem_a[stage][r][half * 4], prim_codes + off, valid_r ? 16 : 0);
-                cp_async_cg_16_zfill_128(&sh.smem_a_res[stage][r][half * 4], res_codes + off, valid_r ? 16 : 0);
+                cp_async_cg_16_zfill_128(&sh.base.smem_a[stage][r][half * 4], valid_r ? (prim_codes + off) : prim_codes, valid_r ? 16 : 0);
+                cp_async_cg_16_zfill_128(&sh.smem_a_res[stage][r][half * 4], valid_r ? (res_codes + off) : res_codes, valid_r ? 16 : 0);
                 if (half == 0)
                 {
                     const std::size_t soff = static_cast<std::size_t>(g_row) * blocks + blk;
@@ -1052,7 +1033,7 @@ namespace llaminar2::cuda::retained_prefill
                     const std::size_t elem = static_cast<std::size_t>(blk) * N + g_col;
                     cp_async_cg_16_zfill_128(
                         &sh.base.smem_b[stage][c][half * 4],
-                        w.payload + elem * 32u + half * 16u,
+                        valid_c ? (w.payload + elem * 32u + half * 16u) : w.payload,
                         valid_c ? 16 : 0);
                     if (half == 0)
                         sh.base.smem_scale_b[stage][c] = valid_c ? static_cast<const uint16_t *>(w.scales)[elem] : 0u;
@@ -1338,7 +1319,7 @@ namespace llaminar2::cuda::retained_prefill
      * `branch_norm_native::squareSum` for canonical bit-accurate RMSNorm.
      */
     __device__ __forceinline__ void phasePrefillHCWriteNormQ8(
-        float *__restrict__ norm_smem_256,
+        float *norm_smem_256,
         int live_rows,
         int hidden,
         float hc_eps,
@@ -1425,6 +1406,7 @@ namespace llaminar2::cuda::retained_prefill
                         ia3 = fmaf(nval, loadFloatingWeightElem(injection.encoding, injection.floating_weights, static_cast<std::size_t>(3) * width + c), ia3);
                     }
                 }
+                __syncthreads();
             }
             if (do_float_inj)
             {
@@ -1502,7 +1484,7 @@ namespace llaminar2::cuda::retained_prefill
      * @brief Phase 3b: Fused HC ResidualRead + optional FFN RMSNorm + SingleQ8(mixed) + optional SharedGateDot.
      */
     __device__ __forceinline__ void phasePrefillHCReadNormQ8(
-        float *__restrict__ norm_smem_256,
+        float *norm_smem_256,
         int live_rows,
         int hidden,
         const float *__restrict__ normalized_branches,
@@ -1519,7 +1501,8 @@ namespace llaminar2::cuda::retained_prefill
         const float *__restrict__ shared_gate_vec,
         float *__restrict__ shared_gate_out,
         int cta_id,
-        int num_ctas)
+        int num_ctas,
+        __half *__restrict__ fp16_out = nullptr)
     {
         const unsigned tid = threadIdx.x;
         const unsigned lane = tid & 31u;
@@ -1546,8 +1529,12 @@ namespace llaminar2::cuda::retained_prefill
                         sum = qwen4exp::branch_norm_native::appendReadBranch(
                             sum, read_logits[idx], normalized_branches[idx]);
                     }
+                    // Canonical 4-branch HC average (matches GPUQwen4ExpKernels.cuh and CUDARetainedHCPrefix.cuh).
+                    sum = __fmul_rn(sum, 0.25f);
                     if (mixed_out != nullptr)
                         mixed_out[r1 + ch] = sum;
+                    if (fp16_out != nullptr)
+                        fp16_out[r1 + ch] = __float2half_rn(sum);
                     const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
                     quantizeWarp32BlockQ8(
                         sum,
@@ -1555,6 +1542,26 @@ namespace llaminar2::cuda::retained_prefill
                         q8_scales_out + q_blk,
                         q8_sums_out ? (q8_sums_out + q_blk * 4u) : nullptr,
                         lane);
+                    if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
+                        sh_gate_acc = fmaf(sum, shared_gate_vec[ch], sh_gate_acc);
+                }
+                if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
+                {
+#pragma unroll
+                    for (int mask = 16; mask > 0; mask >>= 1)
+                        sh_gate_acc = __fadd_rn(sh_gate_acc, __shfl_xor_sync(0xffffffffu, sh_gate_acc, mask));
+                    if (lane == 0u)
+                        norm_smem_256[tid >> 5] = sh_gate_acc;
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w)
+                            s = __fadd_rn(s, norm_smem_256[w]);
+                        shared_gate_out[row] = 1.0f / (1.0f + expf(-s));
+                    }
+                    __syncthreads();
                 }
             }
             else
@@ -1569,6 +1576,8 @@ namespace llaminar2::cuda::retained_prefill
                         sum = qwen4exp::branch_norm_native::appendReadBranch(
                             sum, read_logits[idx], normalized_branches[idx]);
                     }
+                    // Canonical 4-branch HC average (matches GPUQwen4ExpKernels.cuh and CUDARetainedHCPrefix.cuh).
+                    sum = __fmul_rn(sum, 0.25f);
                     mixed_out[r1 + ch] = sum;
                     sq_sum = fmaf(sum, sum, sq_sum);
                 }
@@ -1582,6 +1591,8 @@ namespace llaminar2::cuda::retained_prefill
                     const float nval = qwen4exp::branch_norm_native::normalizedElement(mixed_out[r1 + ch], inv_rms, g);
                     if (ffn_normalized_out != nullptr)
                         ffn_normalized_out[r1 + ch] = nval;
+                    if (fp16_out != nullptr)
+                        fp16_out[r1 + ch] = __float2half_rn(nval);
                     const std::size_t q_blk = static_cast<std::size_t>(row) * blocks + blk;
                     quantizeWarp32BlockQ8(
                         nval,
@@ -1592,6 +1603,7 @@ namespace llaminar2::cuda::retained_prefill
                     if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
                         sh_gate_acc = fmaf(nval, shared_gate_vec[ch], sh_gate_acc);
                 }
+                __syncthreads();
                 if (shared_gate_vec != nullptr && shared_gate_out != nullptr)
                 {
 #pragma unroll

@@ -1,0 +1,285 @@
+/**
+ * @file CUDAGroupedVerifierGDN.cu
+ * @brief Cooperative admission, compat-guard instrumentation, and launcher for M = 1..16 CUDA Grouped Verifier GDN.
+ */
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.h"
+
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/common/NativeCooperativeKernel.cuh"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace llaminar2::cudamoe_detail
+{
+    bool ensureCudaMoEIQGridTablesInitialized(int device_ordinal);
+}
+
+namespace llaminar2::cuda::grouped_verifier_gdn
+{
+namespace detail
+{
+    const void *lookupVerifierGDNShard1Entry(VerifierGDNCodebookMode mode) noexcept;
+    const void *lookupVerifierGDNShardCompatEntry() noexcept;
+} // namespace detail
+
+namespace
+{
+    constexpr unsigned kThreads = 256u;
+
+    bool validProj(const VerifierProjection &p, int n, int k) noexcept
+    {
+        return p.weights.valid() && p.weights.n == n && p.weights.k == k &&
+               p.output != nullptr && p.k_partitions > 0 && p.blocks_per_partition > 0;
+    }
+} // namespace
+
+GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
+    DeviceId device,
+    GroupedVerifierGDNInvocation inv,
+    std::uint64_t workspace_generation)
+{
+    if (!device.is_cuda() || device.ordinal < 0 || workspace_generation == 0u)
+        throw std::invalid_argument("CUDAGroupedVerifierGDN requires a valid CUDA device and workspace generation");
+
+    const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    const int n_qkv = 2 * inv.n_k_heads * 128 + inv.n_v_heads * 128;
+    const int n_z = inv.n_v_heads * 128;
+    const std::size_t req_scratch = populateCUDAGroupedVerifierGDNScratchOffsets(
+        inv.row_capacity, inv.hidden, inv.low_rank, inv.n_v_heads, inv.scratch_off);
+
+    if (inv.row_capacity <= 0 || inv.row_capacity > kMaxVerifierRows ||
+        inv.hidden <= 0 || (inv.hidden % 64) != 0 ||
+        inv.low_rank <= 0 || (inv.low_rank % 32) != 0 ||
+        inv.n_k_heads <= 0 || inv.n_v_heads <= 0 ||
+        !inv.trunk_out || !inv.norm_gain || !inv.normalized_out ||
+        !inv.read_logits_out || !inv.mixed_out ||
+        !validProj(inv.hc_down, inv.low_rank, 4 * inv.hidden) ||
+        !inv.hc_up_weights.valid() || inv.hc_up_weights.n != 4 * inv.hidden || inv.hc_up_weights.k != inv.low_rank ||
+        !validProj(inv.qkv, n_qkv, inv.hidden) ||
+        !validProj(inv.z, n_z, inv.hidden) ||
+        !validProj(inv.ssm_out, inv.hidden, n_z) ||
+        !inv.alpha_output || !inv.beta_output ||
+        (!inv.alpha_weights && inv.alpha_alt.encoding == WeightEncoding::Absent) ||
+        (!inv.beta_weights && inv.beta_alt.encoding == WeightEncoding::Absent) ||
+        !inv.conv_weight || !inv.conv_state || !inv.gdn_recurrence_in ||
+        !inv.A_log || !inv.dt_bias || !inv.recurrence_state || !inv.attn_output ||
+        !inv.ssm_norm_gamma ||
+        !std::isfinite(inv.hc_eps) || inv.hc_eps <= 0.0f ||
+        !std::isfinite(inv.ssm_norm_eps) || inv.ssm_norm_eps <= 0.0f ||
+        !inv.scratch || inv.scratch_bytes < req_scratch)
+    {
+        throw std::invalid_argument("CUDAGroupedVerifierGDN received invalid operands or scratch");
+    }
+
+    if (!llaminar2::cudamoe_detail::ensureCudaMoEIQGridTablesInitialized(device.ordinal))
+        throw std::runtime_error("CUDAGroupedVerifierGDN failed to initialize device IQ lookup tables");
+
+    const bool inj_fast = (inv.hc_injection.encoding != WeightEncoding::NativeQuantised) ||
+        (inv.hc_injection_quant.weights.valid() && inv.hc_injection_quant.weights.codebook_id == 19u);
+    const std::uint8_t qkv_cb = inv.qkv.weights.codebook_id;
+    const std::uint8_t z_cb = inv.z.weights.codebook_id;
+    const std::uint8_t out_cb = inv.ssm_out.weights.codebook_id;
+
+    const VerifierGDNCodebookMode mode = selectVerifierGDNCodebookMode(
+        inv.hc_down.weights.codebook_id, inv.hc_up_weights.codebook_id,
+        qkv_cb, z_cb, out_cb, inj_fast);
+
+    const void *entry = detail::lookupVerifierGDNShard1Entry(mode);
+    if (!entry) entry = detail::lookupVerifierGDNShardCompatEntry();
+
+    if (isVerifierGDNCompatCodebookMode(mode))
+    {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[CUDAGroupedVerifierGDN] Dispatching guarded GeneralCompat shard for codebooks "
+                     << "qkv=" << int(qkv_cb) << " z=" << int(z_cb) << " ssm_out=" << int(out_cb));
+        }
+        PerfStatsCollector::addCounter("qfn_cuda_megakernel",
+            "cuda_verifier_gdn_compat_codebook_dispatches", 1.0,
+            "setup", device.toString(),
+            {{"qkv_cb", std::to_string(qkv_cb)}, {"z_cb", std::to_string(z_cb)},
+             {"out_cb", std::to_string(out_cb)}});
+    }
+
+    const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
+        hardware.sm_count > 16 ? 8u : (hardware.sm_count > 4 ? 4u : (hardware.sm_count > 2 ? 2u : 0u)));
+    const auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+        device, entry, kThreads, 0u, workspace_generation,
+        NativeResidentLaunchPolicy::Cooperative, co_residency);
+    if (admitted.resources().private_bytes != 0u)
+        throw std::invalid_argument("CUDAGroupedVerifierGDN requires zero register spills");
+    const unsigned grid = admitted.maximumGrid();
+    if (grid < 4u)
+        throw std::invalid_argument("CUDAGroupedVerifierGDN requires at least 4 resident CTAs");
+
+    return {inv, admitted, grid, mode};
+}
+
+void launchCUDAGroupedVerifierGDN(
+    const GroupedVerifierGDNAdmission &admission, void *stream, std::uint64_t workspace_generation)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+        workspace_generation != admission.native.generation() || admission.grid < 4u)
+        throw std::invalid_argument("CUDAGroupedVerifierGDN received invalid stream, grid, or workspace generation");
+    auto args = admission.invocation;
+    void *params[]{&args};
+    NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(
+        admission.native, params, admission.grid, native, workspace_generation);
+}
+
+namespace
+{
+    __global__ __launch_bounds__(256, 4)
+    void cudaGroupedVerifierGDNRestoreRecurrenceCompactKernel(
+        float *__restrict__ recurrence_state,
+        const float *__restrict__ compact_deltas,
+        const int *__restrict__ device_row_index,
+        int host_row_index,
+        int row_capacity,
+        int n_v_heads,
+        GDNRecurrenceStateLayout state_layout)
+    {
+        const int target_row = device_row_index ? *device_row_index : host_row_index;
+        if (target_row < 0) return;
+        const int end_row = (target_row < row_capacity) ? target_row : (row_capacity - 1);
+
+        const int chunk = static_cast<int>(blockIdx.x);
+        const int h = chunk >> 3;
+        const int c = chunk & 7;
+        if (h >= n_v_heads) return;
+
+        __shared__ float s_stage[128][17];
+        const unsigned tid = threadIdx.x;
+        const unsigned warp = tid >> 5;
+        const unsigned lane = tid & 31u;
+        const int vi0 = c * 16 + static_cast<int>(warp) * 2;
+        const int vi1 = vi0 + 1;
+
+        float *S_head = recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
+        float4 sv0, sv1;
+        if (state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        {
+            for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+            {
+                const unsigned k_idx = idx >> 4;
+                const unsigned v_sub = idx & 15u;
+                s_stage[k_idx][v_sub] = S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub];
+            }
+            __syncthreads();
+            const unsigned v0 = warp * 2u;
+            const unsigned v1 = v0 + 1u;
+            const unsigned k0 = lane * 4u;
+            sv0 = make_float4(s_stage[k0 + 0u][v0], s_stage[k0 + 1u][v0],
+                              s_stage[k0 + 2u][v0], s_stage[k0 + 3u][v0]);
+            sv1 = make_float4(s_stage[k0 + 0u][v1], s_stage[k0 + 1u][v1],
+                              s_stage[k0 + 2u][v1], s_stage[k0 + 3u][v1]);
+        }
+        else
+        {
+            sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u);
+            sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u);
+        }
+
+        for (int r = 0; r <= end_row; ++r)
+        {
+            const float *d_row = compact_deltas +
+                (static_cast<std::size_t>(r) * n_v_heads + h) * kCompactRecurrenceDeltaFloatsPerHead;
+            const float decay = d_row[256];
+            const float4 kv4 = *reinterpret_cast<const float4 *>(d_row + lane * 4u);
+            const float delta0 = d_row[128 + vi0];
+            const float delta1 = d_row[128 + vi1];
+            // Strict 0-ULP contract matching CUDARetainedGDN / CUDAGroupedVerifierGDN:
+            // decay multiply MUST round before the rank-1 FMA (`fmaf(k, delta, sv * decay)`),
+            // never allowing nvcc to swap the contraction to `fmaf(sv, decay, k * delta)`!
+            sv0.x = fmaf(kv4.x, delta0, __fmul_rn(sv0.x, decay));
+            sv0.y = fmaf(kv4.y, delta0, __fmul_rn(sv0.y, decay));
+            sv0.z = fmaf(kv4.z, delta0, __fmul_rn(sv0.z, decay));
+            sv0.w = fmaf(kv4.w, delta0, __fmul_rn(sv0.w, decay));
+            sv1.x = fmaf(kv4.x, delta1, __fmul_rn(sv1.x, decay));
+            sv1.y = fmaf(kv4.y, delta1, __fmul_rn(sv1.y, decay));
+            sv1.z = fmaf(kv4.z, delta1, __fmul_rn(sv1.z, decay));
+            sv1.w = fmaf(kv4.w, delta1, __fmul_rn(sv1.w, decay));
+        }
+
+        if (state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+        {
+            __syncthreads();
+            const unsigned v0 = warp * 2u;
+            const unsigned v1 = v0 + 1u;
+            const unsigned k0 = lane * 4u;
+            s_stage[k0 + 0u][v0] = sv0.x;
+            s_stage[k0 + 1u][v0] = sv0.y;
+            s_stage[k0 + 2u][v0] = sv0.z;
+            s_stage[k0 + 3u][v0] = sv0.w;
+            s_stage[k0 + 0u][v1] = sv1.x;
+            s_stage[k0 + 1u][v1] = sv1.y;
+            s_stage[k0 + 2u][v1] = sv1.z;
+            s_stage[k0 + 3u][v1] = sv1.w;
+            __syncthreads();
+            for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+            {
+                const unsigned k_idx = idx >> 4;
+                const unsigned v_sub = idx & 15u;
+                S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub] = s_stage[k_idx][v_sub];
+            }
+        }
+        else
+        {
+            *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u) = sv0;
+            *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
+        }
+    }
+} // namespace
+
+bool launchCUDAGroupedVerifierGDNRestoreRecurrenceCompact(
+    float *recurrence_state,
+    const float *compact_deltas,
+    const int *device_row_index,
+    int row_capacity,
+    int n_v_heads,
+    int device_ordinal,
+    void *stream,
+    GDNRecurrenceStateLayout state_layout)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    if (!recurrence_state || !compact_deltas || !device_row_index ||
+        row_capacity <= 0 || n_v_heads <= 0 || device_ordinal < 0 ||
+        !native || native == cudaStreamLegacy || native == cudaStreamPerThread)
+        return false;
+    if (cudaSetDevice(device_ordinal) != cudaSuccess) return false;
+    cudaGroupedVerifierGDNRestoreRecurrenceCompactKernel<<<static_cast<unsigned>(n_v_heads) * 8u, 256u, 0, native>>>(
+        recurrence_state, compact_deltas, device_row_index, -1, row_capacity, n_v_heads, state_layout);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launchCUDAGroupedVerifierGDNRestoreRecurrenceCompactHostRow(
+    float *recurrence_state,
+    const float *compact_deltas,
+    int host_row_index,
+    int row_capacity,
+    int n_v_heads,
+    int device_ordinal,
+    void *stream,
+    GDNRecurrenceStateLayout state_layout)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    if (!recurrence_state || !compact_deltas ||
+        row_capacity <= 0 || n_v_heads <= 0 || device_ordinal < 0 ||
+        !native || native == cudaStreamLegacy || native == cudaStreamPerThread)
+        return false;
+    if (host_row_index < 0) return true;
+    if (cudaSetDevice(device_ordinal) != cudaSuccess) return false;
+    cudaGroupedVerifierGDNRestoreRecurrenceCompactKernel<<<static_cast<unsigned>(n_v_heads) * 8u, 256u, 0, native>>>(
+        recurrence_state, compact_deltas, nullptr, host_row_index, row_capacity, n_v_heads, state_layout);
+    return cudaGetLastError() == cudaSuccess;
+}
+} // namespace llaminar2::cuda::grouped_verifier_gdn

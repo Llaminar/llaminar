@@ -22,6 +22,9 @@
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
 #endif
+#ifdef HAVE_CUDA
+#include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
+#endif
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/HCBranchNormSingleQ8Publication.h"
 #include "kernels/common/HCDownProjectionInput.h"
@@ -47,6 +50,30 @@
 
 namespace llaminar2
 {
+    namespace
+    {
+        // Standalone GEMMStage executes a single matrix projection and never
+        // invokes multi-stream executeFused(), so extra concurrent prefill
+        // accumulator/kpart slots reserved for fused bundles are unused here.
+        void trimUnusedConcurrentPrefillSlots(WorkspaceRequirements &requirements, int rows)
+        {
+            std::erase_if(requirements.buffers, [](const WorkspaceDescriptor &desc) {
+                return desc.name == GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32;
+            });
+            if (rows > 16 && debugEnv().gemm.cuda_concurrent_prefill)
+            {
+                for (auto &desc : requirements.buffers)
+                {
+                    if (desc.name == GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS &&
+                        desc.size_bytes >= 4u && (desc.size_bytes % 4u) == 0u)
+                    {
+                        desc.size_bytes /= 4u;
+                    }
+                }
+            }
+        }
+    } // namespace
+
     WorkspaceRequirements GEMMStage::getWorkspaceRequirements(int m, int n, int k) const
     {
         const int rows = std::max({1, m, params_.m});
@@ -55,9 +82,33 @@ namespace llaminar2
             auto *gemm=dynamic_cast<ITensorGemm*>(kernel);
             if(!gemm)throw std::logic_error("Two-term Q8 requires an actual prepared tensor GEMM");
             const int columns=params_.output_range.empty()?params_.n:static_cast<int>(params_.output_range.size());
-            return gemm->q8ResidualCorrectionWorkspaceRequirements(rows,columns,params_.k);
+            auto requirements = gemm->q8ResidualCorrectionWorkspaceRequirements(rows,columns,params_.k);
+            trimUnusedConcurrentPrefillSlots(requirements, rows);
+            return requirements;
         }
-        auto requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+        WorkspaceRequirements requirements;
+#ifdef HAVE_CUDA
+        if (auto *consumer = const_cast<GEMMStage *>(this)->getKernelAsWorkspaceConsumer())
+        {
+            if (const auto *cuda_gemm = dynamic_cast<const cuda::CUDAQuantisedGemmKernel *>(consumer))
+            {
+                requirements = cuda_gemm->getSingleProjectionWorkspaceRequirements(rows, n, k);
+            }
+            else
+            {
+                requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+                trimUnusedConcurrentPrefillSlots(requirements, rows);
+            }
+        }
+        else
+        {
+            requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+            trimUnusedConcurrentPrefillSlots(requirements, rows);
+        }
+#else
+        requirements = IWorkspaceConsumerStage::getWorkspaceRequirements(rows, n, k);
+        trimUnusedConcurrentPrefillSlots(requirements, rows);
+#endif
         // Execution selects the transform from the gate operand. The legacy
         // diagnostic flag is not an independent source of operation intent.
         if (params_.gate_input)

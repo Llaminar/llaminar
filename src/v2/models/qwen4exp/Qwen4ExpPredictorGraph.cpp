@@ -13,6 +13,9 @@
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
+#ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
+#endif
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.h"
@@ -118,6 +121,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         graph.merge(std::move(append), mixed);
         sealInferenceTransactionGraph(graph, terminal);
         Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
+#ifdef HAVE_CUDA
+        if (device.is_cuda() && config_.moe.routed_expert_plan &&
+            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
+#endif
         return graph;
     }
 
@@ -131,6 +139,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 #ifdef HAVE_ROCM
     if (device.is_rocm())
         (void)lowerRetainedROCmGroupedVerifierDenseFA(graph, source.prefix(), mixed);
+#endif
+#ifdef HAVE_CUDA
+    if (device.is_cuda() && input.seq_len >= 1 && input.seq_len <= 16)
+        (void)lowerRetainedCUDAGroupedVerifierQSA(graph, source.prefix(), "");
 #endif
     auto ffn = buildFFNGraphForLayer(layer, buffers, source, input.seq_len, 1, device,
         input.device_state_publication_stream, input.sequence_lengths_device,
@@ -152,6 +164,10 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         else
             (void)lowerROCmGroupedVerifierHCFFN(graph, attention_ready);
     }
+#endif
+#ifdef HAVE_CUDA
+    if (device.is_cuda() && input.seq_len >= 1 && input.seq_len <= 16)
+        (void)lowerCUDARetainedGroupedVerifierHCFFN(graph, attention_ready);
 #endif
     const auto head_ready = Qwen4ExpPredictorBuilder::appendHeadRead(graph, *arena_, context,
         frozen, *prepared_weight_store_, ffn_ready);
@@ -214,6 +230,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
         .compact_shard_argmax = use_compact_shard_argmax});
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
+#ifdef HAVE_CUDA
+    if (device.is_cuda() && config_.moe.routed_expert_plan &&
+        hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan))
+        graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedFlatHelper);
+#endif
     return graph;
 }
 } // namespace llaminar2

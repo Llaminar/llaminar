@@ -2200,8 +2200,29 @@ namespace llaminar2
 
             const int rows = std::max(1, std::min(m, 4));
             const int k_groups = (k + 31) / 32;
+            int required_partitions = k_groups;
+            if (impl_ && (k % 32) == 0 && cuda_device_id_ >= 0)
+            {
+                const auto &inventory = cudaHardwareMetadata();
+                if (static_cast<size_t>(cuda_device_id_) < inventory.size())
+                {
+                    const uint8_t policy_codebook = impl_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                        : impl_->native_codebook_id;
+                    int uses_ordered_reducer = 1;
+                    int planned_k_partitions = k_groups;
+                    if (cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                            policy_codebook, n, k, inventory.at(cuda_device_id_).sm_count,
+                            &uses_ordered_reducer, &planned_k_partitions))
+                    {
+                        required_partitions = uses_ordered_reducer == 0
+                            ? 0
+                            : std::max(1, std::min(k_groups, planned_k_partitions));
+                    }
+                }
+            }
             const size_t required_bytes =
-                static_cast<size_t>(k_groups) * static_cast<size_t>(rows) *
+                static_cast<size_t>(required_partitions) * static_cast<size_t>(rows) *
                 static_cast<size_t>(n) * sizeof(float);
             if (required_bytes == 0)
                 return;
@@ -4841,7 +4862,71 @@ namespace llaminar2
             std::optional<quantized_gemm_workspace::NativeCodebooks> native;
             if (has_native_codebook)
                 native = {native_codebook_id, native_arithmetic_policy_codebook_id};
+            if ((packed_ || (weights_converted_ && impl_ && impl_->d_weights_native_quantised)) &&
+                cuda_device_id_ >= 0)
+            {
+                const auto hardware = NativeQuantisedWorkspaceHardware::checked(
+                    cuda_device_id_, cudaHardwareMetadata().at(cuda_device_id_).sm_count);
+                return quantized_gemm_workspace::projectionRequirements(m, n, k, hardware, native);
+            }
             return quantized_gemm_workspace::projectionRequirements(m, n, k, cuda_device_id_, native);
+        }
+
+        WorkspaceRequirements CUDAQuantisedGemmKernel::getSingleProjectionWorkspaceRequirements(
+            int m, int n, int k) const
+        {
+            if (n == 0) n = static_cast<int>(N_);
+            if (k == 0) k = static_cast<int>(K_);
+            bool has_native_codebook = false;
+            uint8_t native_codebook_id = 0;
+            uint8_t native_arithmetic_policy_codebook_id = 0;
+            if (packed_)
+            {
+                native_codebook_id = packed_->native_codebook_id;
+                native_arithmetic_policy_codebook_id =
+                    packed_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(
+                              packed_->native_source_identity.codebook_id)
+                        : native_codebook_id;
+                has_native_codebook = true;
+            }
+            else if (weights_converted_ && impl_ && impl_->d_weights_native_quantised)
+            {
+                native_codebook_id = impl_->native_codebook_id;
+                native_arithmetic_policy_codebook_id =
+                    impl_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(
+                              impl_->native_source_identity.codebook_id)
+                        : native_codebook_id;
+                has_native_codebook = true;
+            }
+            else if (weights_)
+            {
+                if (const auto *unpackable = dynamic_cast<const IINT8Unpackable *>(weights_))
+                {
+                    if (const auto *info = unpackable->vnniFormatInfo())
+                    {
+                        native_codebook_id = canonicalDeviceVnniCodebookId(*info);
+                        native_arithmetic_policy_codebook_id =
+                            canonicalDeviceVnniCodebookId(info->codebook_id);
+                        has_native_codebook = true;
+                    }
+                }
+            }
+
+            std::optional<quantized_gemm_workspace::NativeCodebooks> native;
+            if (has_native_codebook)
+                native = {native_codebook_id, native_arithmetic_policy_codebook_id};
+            if ((packed_ || (weights_converted_ && impl_ && impl_->d_weights_native_quantised)) &&
+                cuda_device_id_ >= 0)
+            {
+                const auto hardware = NativeQuantisedWorkspaceHardware::checked(
+                    cuda_device_id_, cudaHardwareMetadata().at(cuda_device_id_).sm_count);
+                return quantized_gemm_workspace::projectionRequirements(
+                    m, n, k, hardware, native, /*allow_concurrent_prefill=*/false);
+            }
+            return quantized_gemm_workspace::projectionRequirements(
+                m, n, k, cuda_device_id_, native, /*allow_concurrent_prefill=*/false);
         }
 
         void CUDAQuantisedGemmKernel::appendFusedProjectionWorkspaceRequirements(
@@ -4854,7 +4939,8 @@ namespace llaminar2
         static WorkspaceRequirements projectionRequirementsForHardwareBinding(
             int m, int n, int k, int device_ordinal,
             std::optional<quantized_gemm_workspace::NativeCodebooks> native,
-            std::optional<NativeQuantisedWorkspaceHardware> hardware)
+            std::optional<NativeQuantisedWorkspaceHardware> hardware,
+            bool allow_concurrent_prefill = true)
         {
             if (m <= 0 || n <= 0 || k <= 0 || device_ordinal < 0 ||
                 m > std::numeric_limits<int>::max() - 127 || k > std::numeric_limits<int>::max() - 31)
@@ -4875,8 +4961,9 @@ namespace llaminar2
             // NativeQuantised owns its ordered FP32 reduction and needs one INT32 chunk.
             constexpr size_t partial_chunk_blocks = 1;
             size_t acc_int32_bytes = static_cast<size_t>(workspace_m) * n * partial_chunk_blocks * sizeof(int32_t);
-            size_t concurrent_prefill_acc_bytes =
-                static_cast<size_t>(kCudaConcurrentPrefillExtraAccumulatorSlots) * acc_int32_bytes;
+            size_t concurrent_prefill_acc_bytes = allow_concurrent_prefill
+                ? static_cast<size_t>(kCudaConcurrentPrefillExtraAccumulatorSlots) * acc_int32_bytes
+                : 0u;
 
             reqs.buffers.push_back({GemmWorkspaceBuffers::QUANT_A, quant_a_bytes, 256, true});
             reqs.buffers.push_back({GemmWorkspaceBuffers::SCALES_A, scales_a_bytes, 256, true});
@@ -4886,11 +4973,14 @@ namespace llaminar2
                 256,
                 true,
                 WorkspaceExecutionRegime::PrefillOnly});
-            reqs.buffers.push_back({GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32,
-                                    concurrent_prefill_acc_bytes,
-                                    256,
-                                    true,
-                                    WorkspaceExecutionRegime::PrefillOnly});
+            if (allow_concurrent_prefill)
+            {
+                reqs.buffers.push_back({GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32,
+                                        concurrent_prefill_acc_bytes,
+                                        256,
+                                        true,
+                                        WorkspaceExecutionRegime::PrefillOnly});
+            }
 
             // Blockwise activation quantization scales: one float per 32-element block
             size_t num_blocks_per_row = static_cast<size_t>((k + 31) / 32);
@@ -4907,7 +4997,10 @@ namespace llaminar2
             // FP32 output workspace for mapped memory redirect
             // When output is host-mapped (e.g., logits), scattered GPU writes go over PCIe.
             // This buffer provides an HBM target; we bulk-DMA to mapped memory after.
-            size_t temp_c_fp32_bytes = static_cast<size_t>(workspace_m) * n * sizeof(float);
+            // Standalone projections (!allow_concurrent_prefill) and wide vocabulary heads
+            // guard edge tiles to m*n elements, avoiding 128-row padding blowup.
+            size_t temp_c_fp32_bytes =
+                static_cast<size_t>((!allow_concurrent_prefill || n >= 65536) ? m : workspace_m) * n * sizeof(float);
             reqs.buffers.push_back({GemmWorkspaceBuffers::TEMP_C_FP32, temp_c_fp32_bytes, 256, true});
 
             const bool has_native_codebook = native.has_value();
@@ -4924,8 +5017,9 @@ namespace llaminar2
                         n,
                         k,
                         device_ordinal, hardware);
-                const size_t prefill_scratch_slots =
-                    concurrentPrefillScratchSlotsForM(m);
+                const size_t prefill_scratch_slots = allow_concurrent_prefill
+                    ? concurrentPrefillScratchSlotsForM(m)
+                    : 1ULL;
 
                 if (prefill_bounds.canonical_kpart_partials_bytes > 0)
                 {
@@ -4970,8 +5064,45 @@ namespace llaminar2
             if (gemv_workspace_m > 0)
             {
                 const int k_groups = (k + 31) / 32;
-                const size_t kpar_bytes =
+                size_t kpar_bytes =
                     static_cast<size_t>(k_groups) * static_cast<size_t>(gemv_workspace_m) * n * sizeof(float);
+                if (hardware.has_value() && native.has_value() && (k % 32) == 0 &&
+                    (!allow_concurrent_prefill || n >= 65536))
+                {
+                    if (const auto observed = hardware->observedSMCount(); observed && *observed > 0)
+                    {
+                        int uses_ordered_reducer = 1;
+                        int planned_k_partitions = k_groups;
+                        if (cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                                native->arithmetic,
+                                n,
+                                k,
+                                *observed,
+                                &uses_ordered_reducer,
+                                &planned_k_partitions))
+                        {
+                            if (uses_ordered_reducer == 0)
+                            {
+                                // Direct/wide canonical M=1 policies reduce K in registers without
+                                // touching K-partition partials. Retain a single output row so
+                                // non-null workspace bindings stay valid without reserving unused KPAR scratch.
+                                kpar_bytes = static_cast<size_t>(n) * sizeof(float);
+                            }
+                            else if (planned_k_partitions > 0 && planned_k_partitions < k_groups)
+                            {
+                                // Canonical KPAR schedules use exact planned_k_partitions (e.g.
+                                // P=2 for TP-sharded LM head N=124160, not k_groups=80). Size to
+                                // the exact runtime partition count across verifier rows.
+                                const int planned_rows = std::min(m, kDefaultNativeQuantisedVerifierRowCapacity);
+                                const size_t planned_bytes =
+                                    static_cast<size_t>(planned_k_partitions) *
+                                    static_cast<size_t>(planned_rows) *
+                                    static_cast<size_t>(n) * sizeof(float);
+                                kpar_bytes = std::min(kpar_bytes, planned_bytes);
+                            }
+                        }
+                    }
+                }
                 reqs.buffers.push_back({
                     GemmWorkspaceBuffers::GEMV_KPAR_PARTIALS,
                     kpar_bytes,
@@ -4993,16 +5124,19 @@ namespace llaminar2
         }
 
         WorkspaceRequirements quantized_gemm_workspace::projectionRequirements(
-            int m, int n, int k, int device_ordinal, std::optional<NativeCodebooks> native)
+            int m, int n, int k, int device_ordinal, std::optional<NativeCodebooks> native,
+            bool allow_concurrent_prefill)
         {
-            return projectionRequirementsForHardwareBinding(m, n, k, device_ordinal, native, std::nullopt);
+            return projectionRequirementsForHardwareBinding(
+                m, n, k, device_ordinal, native, std::nullopt, allow_concurrent_prefill);
         }
 
         WorkspaceRequirements quantized_gemm_workspace::projectionRequirements(
             int m, int n, int k, const NativeQuantisedWorkspaceHardware &hardware,
-            std::optional<NativeCodebooks> native)
+            std::optional<NativeCodebooks> native, bool allow_concurrent_prefill)
         {
-            return projectionRequirementsForHardwareBinding(m, n, k, hardware.deviceOrdinal(), native, hardware);
+            return projectionRequirementsForHardwareBinding(
+                m, n, k, hardware.deviceOrdinal(), native, hardware, allow_concurrent_prefill);
         }
 
         void quantized_gemm_workspace::appendFusedProjectionRequirements(

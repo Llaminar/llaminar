@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
@@ -32,19 +33,6 @@
 
 namespace llaminar2::cuda::grouped_verifier
 {
-    /** @brief Maximum speculative grouped verifier rows (`max_depth = 15` -> `M <= 16`). */
-    inline constexpr int kMaxVerifierRows = 16;
-
-    /** @brief Canonical K-partition schedule inherited from serial M=1 decode. */
-    struct VerifierProjection
-    {
-        DeviceNativeQuantisedMatrixDesc weights{};
-        float *output = nullptr;      ///< [row_capacity, N] FP32 output.
-        int k_partitions = 1;         ///< Exact serial M=1 K-partition count.
-        int blocks_per_partition = 1; ///< ceil(blocks_per_row / k_partitions).
-        bool ordered_kpar = false;    ///< True when canonical M=1 uses ascending KPAR fold.
-    };
-
     /** @brief Exact CUDA warp32 blockwise Q8 quantization matching CUDARetainedGDN/QSA. */
     __device__ __forceinline__ void verifierQuantizeBlock32(
         float val, int8_t *__restrict__ dst_codes, float *__restrict__ dst_scale, unsigned lane)
@@ -450,9 +438,70 @@ namespace llaminar2::cuda::grouped_verifier
         }
     }
 
+    /** @brief Runtime all-19-codebook Two-Term Q8 HC Up tile (`[4H, R]`) for GeneralCompat. */
+    static __device__ __forceinline__ void verifierTwoTermUpTile256Dynamic(
+        DeviceNativeQuantisedMatrixDesc w,
+        unsigned col_base,
+        int live_rows,
+        const int8_t *__restrict__ prim_codes,
+        const float *__restrict__ prim_scales,
+        const int8_t *__restrict__ res_codes,
+        const float *__restrict__ res_scales,
+        float *__restrict__ out)
+    {
+        switch (w.codebook_id)
+        {
+        case 19: verifierTwoTermUpTile256<19>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 8:  verifierTwoTermUpTile256<8>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 7:  verifierTwoTermUpTile256<7>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 5:  verifierTwoTermUpTile256<5>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 6:  verifierTwoTermUpTile256<6>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 0:  verifierTwoTermUpTile256<0>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 4:  verifierTwoTermUpTile256<4>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 24: verifierTwoTermUpTile256<24>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 25: verifierTwoTermUpTile256<25>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 26: verifierTwoTermUpTile256<26>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 9:  verifierTwoTermUpTile256<9>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 10: verifierTwoTermUpTile256<10>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 11: verifierTwoTermUpTile256<11>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 12: verifierTwoTermUpTile256<12>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 13: verifierTwoTermUpTile256<13>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 14: verifierTwoTermUpTile256<14>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 15: verifierTwoTermUpTile256<15>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 16: verifierTwoTermUpTile256<16>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        case 17: verifierTwoTermUpTile256<17>(w, col_base, live_rows, prim_codes, prim_scales, res_codes, res_scales, out); return;
+        default: __trap();
+        }
+    }
+
+    /** @brief Exact 256-lane 128/64/32 reduction tree matching CUDARetained{GDN,QSA,HCPrefix} 0-ULP. */
+    __device__ __forceinline__ void verifierReduce256AndStore(
+        float acc,
+        float *__restrict__ partials_256,
+        float *__restrict__ dst)
+    {
+        const unsigned tid = threadIdx.x;
+        partials_256[tid] = acc;
+        __syncthreads();
+        if (tid < 32u)
+        {
+            const float low = (partials_256[tid] + partials_256[tid + 128u]) +
+                              (partials_256[tid + 64u] + partials_256[tid + 192u]);
+            const float high = (partials_256[tid + 32u] + partials_256[tid + 160u]) +
+                               (partials_256[tid + 96u] + partials_256[tid + 224u]);
+            float result = low + high;
+#pragma unroll
+            for (int stride = 16; stride > 0; stride >>= 1)
+                result += __shfl_down_sync(0xffffffffu, result, stride);
+            if (tid == 0u)
+                *dst = result;
+        }
+        __syncthreads();
+    }
+
     /**
      * @brief Weight-shared, strict 0-ULP FP16RNE row projection (alpha/beta/router) across `live_rows`.
-     * Uses 4 scalar accumulators (`a0..a3`) per micro-batch -> `STL+LDL = 0`, exact 256-lane order!
+     * Uses 4 scalar accumulators (`a0..a3`) per micro-batch -> `STL+LDL = 0`, exact 256-lane 128/64/32 tree!
      */
     __device__ __forceinline__ void verifierHalfRowProjection(
         const __half *__restrict__ x_fp16,
@@ -461,13 +510,11 @@ namespace llaminar2::cuda::grouped_verifier
         int live_rows,
         int N,
         int K,
-        float *__restrict__ smem_reduce, ///< [4 * 8] floats
+        float *__restrict__ partials_256, ///< [256] floats in SMEM
         int cta_id,
         int num_ctas)
     {
         const unsigned tid = threadIdx.x;
-        const unsigned warp = tid >> 5;
-        const unsigned lane = tid & 31u;
 
         for (int col = cta_id; col < N; col += num_ctas)
         {
@@ -479,36 +526,84 @@ namespace llaminar2::cuda::grouped_verifier
                 for (int k = static_cast<int>(tid); k < K; k += 256)
                 {
                     const float wv = __half2float(__ushort_as_half(w_row[k]));
-                    a0 = fmaf(__half2float(x_fp16[static_cast<std::size_t>(r0) * K + k]), wv, a0);
-                    if (r_cnt > 1) a1 = fmaf(__half2float(x_fp16[static_cast<std::size_t>(r0 + 1) * K + k]), wv, a1);
-                    if (r_cnt > 2) a2 = fmaf(__half2float(x_fp16[static_cast<std::size_t>(r0 + 2) * K + k]), wv, a2);
-                    if (r_cnt > 3) a3 = fmaf(__half2float(x_fp16[static_cast<std::size_t>(r0 + 3) * K + k]), wv, a3);
+                    a0 += __half2float(x_fp16[static_cast<std::size_t>(r0) * K + k]) * wv;
+                    if (r_cnt > 1) a1 += __half2float(x_fp16[static_cast<std::size_t>(r0 + 1) * K + k]) * wv;
+                    if (r_cnt > 2) a2 += __half2float(x_fp16[static_cast<std::size_t>(r0 + 2) * K + k]) * wv;
+                    if (r_cnt > 3) a3 += __half2float(x_fp16[static_cast<std::size_t>(r0 + 3) * K + k]) * wv;
                 }
-#pragma unroll
-                for (int m = 16; m > 0; m >>= 1)
+                verifierReduce256AndStore(a0, partials_256, out + static_cast<std::size_t>(r0) * N + col);
+                if (r_cnt > 1) verifierReduce256AndStore(a1, partials_256, out + static_cast<std::size_t>(r0 + 1) * N + col);
+                if (r_cnt > 2) verifierReduce256AndStore(a2, partials_256, out + static_cast<std::size_t>(r0 + 2) * N + col);
+                if (r_cnt > 3) verifierReduce256AndStore(a3, partials_256, out + static_cast<std::size_t>(r0 + 3) * N + col);
+            }
+        }
+    }
+
+    /**
+     * @brief Weight-shared, strict 0-ULP FP32/FP16/BF16 floating row projection (`hc_injection`, `qsa_key`,
+     *        `qsa_query`, FP32/BF16 router) using the exact stride-256 + 128/64/32 reduction tree.
+     * @param encoding_u8 Raw uint8 value matching `retained_prefill::WeightEncoding` (2=FP16, 3=BF16, 4=FP32).
+     */
+    __device__ __forceinline__ void verifierFloatingRowProjection(
+        const float *__restrict__ x_fp32,
+        const void *__restrict__ w_ptr,
+        std::uint8_t encoding_u8,
+        float *__restrict__ out,
+        int live_rows,
+        int N,
+        int K,
+        float *__restrict__ partials_256, ///< [256] floats in SMEM
+        int cta_id,
+        int num_ctas)
+    {
+        const unsigned tid = threadIdx.x;
+        for (int col = cta_id; col < N; col += num_ctas)
+        {
+            const std::size_t w_row_off = static_cast<std::size_t>(col) * K;
+            for (int r0 = 0; r0 < live_rows; r0 += 4)
+            {
+                const int r_cnt = min(4, live_rows - r0);
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                if (encoding_u8 == 3u) // BF16
                 {
-                    a0 = __fadd_rn(a0, __shfl_xor_sync(0xffffffffu, a0, m));
-                    if (r_cnt > 1) a1 = __fadd_rn(a1, __shfl_xor_sync(0xffffffffu, a1, m));
-                    if (r_cnt > 2) a2 = __fadd_rn(a2, __shfl_xor_sync(0xffffffffu, a2, m));
-                    if (r_cnt > 3) a3 = __fadd_rn(a3, __shfl_xor_sync(0xffffffffu, a3, m));
+                    const auto *wb = static_cast<const std::uint16_t *>(w_ptr) + w_row_off;
+                    for (int k = static_cast<int>(tid); k < K; k += 256)
+                    {
+                        const float wv = __uint_as_float(static_cast<std::uint32_t>(wb[k]) << 16);
+                        a0 += x_fp32[static_cast<std::size_t>(r0) * K + k] * wv;
+                        if (r_cnt > 1) a1 += x_fp32[static_cast<std::size_t>(r0 + 1) * K + k] * wv;
+                        if (r_cnt > 2) a2 += x_fp32[static_cast<std::size_t>(r0 + 2) * K + k] * wv;
+                        if (r_cnt > 3) a3 += x_fp32[static_cast<std::size_t>(r0 + 3) * K + k] * wv;
+                    }
                 }
-                if (lane == 0u)
+                else if (encoding_u8 == 2u) // FP16
                 {
-                    smem_reduce[0 * 8 + warp] = a0;
-                    if (r_cnt > 1) smem_reduce[1 * 8 + warp] = a1;
-                    if (r_cnt > 2) smem_reduce[2 * 8 + warp] = a2;
-                    if (r_cnt > 3) smem_reduce[3 * 8 + warp] = a3;
+                    const auto *wh = static_cast<const std::uint16_t *>(w_ptr) + w_row_off;
+                    for (int k = static_cast<int>(tid); k < K; k += 256)
+                    {
+                        const float wv = __half2float(__ushort_as_half(wh[k]));
+                        a0 += x_fp32[static_cast<std::size_t>(r0) * K + k] * wv;
+                        if (r_cnt > 1) a1 += x_fp32[static_cast<std::size_t>(r0 + 1) * K + k] * wv;
+                        if (r_cnt > 2) a2 += x_fp32[static_cast<std::size_t>(r0 + 2) * K + k] * wv;
+                        if (r_cnt > 3) a3 += x_fp32[static_cast<std::size_t>(r0 + 3) * K + k] * wv;
+                    }
                 }
-                __syncthreads();
-                if (tid < static_cast<unsigned>(r_cnt))
+                else // FP32
                 {
-                    float total = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < 8; ++w)
-                        total = __fadd_rn(total, smem_reduce[tid * 8 + w]);
-                    out[static_cast<std::size_t>(r0 + static_cast<int>(tid)) * N + col] = total;
+                    const auto *wf = static_cast<const float *>(w_ptr) + w_row_off;
+                    for (int k = static_cast<int>(tid); k < K; k += 256)
+                    {
+                        const float wv = wf[k];
+                        a0 += x_fp32[static_cast<std::size_t>(r0) * K + k] * wv;
+                        if (r_cnt > 1) a1 += x_fp32[static_cast<std::size_t>(r0 + 1) * K + k] * wv;
+                        if (r_cnt > 2) a2 += x_fp32[static_cast<std::size_t>(r0 + 2) * K + k] * wv;
+                        if (r_cnt > 3) a3 += x_fp32[static_cast<std::size_t>(r0 + 3) * K + k] * wv;
+                    }
                 }
-                __syncthreads();
+                verifierReduce256AndStore(a0, partials_256, out + static_cast<std::size_t>(r0) * N + col);
+                if (r_cnt > 1) verifierReduce256AndStore(a1, partials_256, out + static_cast<std::size_t>(r0 + 1) * N + col);
+                if (r_cnt > 2) verifierReduce256AndStore(a2, partials_256, out + static_cast<std::size_t>(r0 + 2) * N + col);
+                if (r_cnt > 3) verifierReduce256AndStore(a3, partials_256, out + static_cast<std::size_t>(r0 + 3) * N + col);
             }
         }
     }

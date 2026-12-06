@@ -10,7 +10,7 @@
  */
 #pragma once
 
-#include "kernels/common/GatedNormActivation.h"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 #include "tensors/TensorKernels.h"
@@ -25,115 +25,6 @@
 
 namespace llaminar2::cuda::grouped_verifier_gdn
 {
-    using grouped_verifier::kMaxVerifierRows;
-    using grouped_verifier::VerifierProjection;
-    using retained_prefill::alignUp64;
-    using retained_prefill::PrefillMatrixOperand;
-    using retained_prefill::WeightEncoding;
-
-    /** @brief Compile-time codebook specialization for M=1..16 Grouped Verifier GDN megakernels. */
-    enum class VerifierGDNCodebookMode : std::uint8_t
-    {
-        Q8Only = 0,
-        Q6_Q8,
-        Q5_Q8,
-        Q6_Q6,
-        Q5_Q5,
-        GeneralCompat,
-    };
-
-    /** @brief Complete immutable M = 1..16 GDN Grouped Verifier invocation sealed before graph capture. */
-    struct GroupedVerifierGDNInvocation
-    {
-        int row_capacity = 16;
-        const std::int32_t *live_rows = nullptr; ///< Device-owned live speculative row count in [1, 16].
-        int hidden = 2560;
-        int low_rank = 320;
-        float hc_eps = 1e-6f;
-
-        // Phase 1: Multi-row HC Prefix
-        bool has_previous_write = false;
-        const float *prev_write_residual = nullptr;
-        const float *prev_write_block = nullptr;
-        const float *prev_write_gates = nullptr;
-        float *trunk_out = nullptr;
-        const float *norm_gain = nullptr;
-        float *normalized_out = nullptr;
-        PrefillMatrixOperand hc_injection{};
-        float *injection_out = nullptr;
-        VerifierProjection hc_down{};
-        float *activated_down_out = nullptr;
-        DeviceNativeQuantisedMatrixDesc hc_up_weights{};
-        float *read_logits_out = nullptr;
-        float *mixed_out = nullptr;
-
-        // Phase 2: Weight-shared GDN projections (0-ULP serial-M1 K-partition schedules)
-        VerifierProjection qkv{};
-        VerifierProjection z{};
-        const uint16_t *alpha_weights = nullptr; ///< Contiguous FP16 [n_v_heads, H].
-        const uint16_t *beta_weights = nullptr;  ///< Contiguous FP16 [n_v_heads, H].
-        float *alpha_output = nullptr;           ///< [M, n_v_heads] FP32.
-        float *beta_output = nullptr;            ///< [M, n_v_heads] FP32.
-
-        // Phase 3: Exact sequential ShortConv1d + GDN Recurrence + optional MTP snapshots + GatedRMSNorm
-        const float *conv_weight = nullptr;
-        const float *conv_bias = nullptr;
-        float *conv_state = nullptr;             ///< Persistent live conv state [n_qkv, 3].
-        float *conv_state_snapshots = nullptr;   ///< Optional [M, n_qkv, 3] per-row snapshots for MTP rollback.
-        float *gdn_recurrence_in = nullptr;      ///< [M, n_qkv] FP32 post-conv SiLU.
-        const float *A_log = nullptr;
-        const float *dt_bias = nullptr;
-        float *recurrence_state = nullptr;       ///< Persistent [n_v_heads, 128, 128] ValueMajorKeyContiguous.
-        float *recurrence_state_snapshots = nullptr; ///< Optional [M, n_v_heads, 128, 128] per-row snapshots.
-        float *attn_output = nullptr;            ///< [M, n_v_heads * 128] FP32.
-        const float *ssm_norm_gamma = nullptr;
-        float ssm_norm_eps = 1e-6f;
-        bool ssm_norm_subtract_one = false;
-        GatedNormActivation ssm_norm_activation = GatedNormActivation::SiLU;
-        int n_k_heads = 0;
-        int n_v_heads = 0;
-        int global_v_offset = 0;
-        bool use_qk_l2norm = true;
-
-        // Phase 4: Weight-shared ssm_out projection -> attn_proj_out
-        VerifierProjection ssm_out{};
-
-        void *scratch = nullptr;
-        std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[10] = {};
-    };
-
-    /** @brief Compute exact 64B-aligned overlaid scratch offsets for M=1..16 GDN Grouped Verifier. */
-    [[nodiscard]] inline std::size_t populateCUDAGroupedVerifierGDNScratchOffsets(
-        int row_capacity,
-        int hidden,
-        int low_rank,
-        int n_v_heads,
-        std::size_t (&off)[10]) noexcept
-    {
-        const std::size_t M = static_cast<std::size_t>(row_capacity);
-        const std::size_t H = static_cast<std::size_t>(hidden);
-        const std::size_t R = static_cast<std::size_t>(low_rank);
-        const std::size_t nz = static_cast<std::size_t>(n_v_heads) * 128u;
-        const std::size_t max_q8 = (H > nz) ? H : nz;
-        std::size_t cur = 0u;
-        auto alloc = [&](int idx, std::size_t bytes) {
-            off[idx] = cur;
-            cur = alignUp64(cur + bytes);
-        };
-        alloc(0, M * (4u * H) * sizeof(int8_t));         // norm_q8_codes
-        alloc(1, M * (4u * H / 32u) * sizeof(float));    // norm_q8_scales
-        alloc(2, M * R * sizeof(int8_t));                // down_prim_codes
-        alloc(3, M * (R / 32u) * sizeof(float));         // down_prim_scales
-        alloc(4, M * R * sizeof(int8_t));                // down_res_codes
-        alloc(5, M * (R / 32u) * sizeof(float));         // down_res_scales
-        alloc(6, M * max_q8 * sizeof(int8_t));           // mixed / gdn_out q8 codes
-        alloc(7, M * (max_q8 / 32u) * sizeof(float));    // mixed / gdn_out q8 scales
-        alloc(8, M * H * sizeof(__half));                // mixed_fp16 (for alpha/beta FP16RNE)
-        alloc(9, M * static_cast<std::size_t>(n_v_heads) * sizeof(std::uint32_t)); // unused / head_done
-        return cur;
-    }
-
     namespace detail
     {
         /** @brief Phase-overlaid shared memory (<= 11.5 KB -> 4 CTAs/SM = 328 CTAs on RTX 3090!). */
@@ -150,6 +41,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 float decay;
                 float beta_h;
             } rec;
+            alignas(16) float s_stage[128][17]; // 8,704 B (coalesced KeyMajor <-> register transpose)
         };
         static_assert(sizeof(VerifierGDNShared) <= 12288u,
             "VerifierGDNShared must fit 4 CTAs/SM in 48 KB SMEM on sm_86");
@@ -161,16 +53,19 @@ namespace llaminar2::cuda::grouped_verifier_gdn
      * Strictly 0-ULP bit-equivalent to serial M=1 `CUDARetainedGDN` across every row m in [0, live_rows).
      */
     template <VerifierGDNCodebookMode Mode>
-    __global__ __launch_bounds__(256, Mode == VerifierGDNCodebookMode::GeneralCompat ? 2 : 3)
+    __global__ __launch_bounds__(256, 2)
     void cudaGroupedVerifierGDNKernel(const __grid_constant__ GroupedVerifierGDNInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierGDNCodebookMode::GeneralCompat);
         constexpr uint8_t kQkvCb =
             (Mode == VerifierGDNCodebookMode::Q8Only) ? 19u :
             (Mode == VerifierGDNCodebookMode::Q6_Q8 || Mode == VerifierGDNCodebookMode::Q6_Q6) ? 8u : 7u;
+        constexpr uint8_t kZCb =
+            (Mode == VerifierGDNCodebookMode::Q5_Q6_Q8 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q5 ||
+             Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
-            (Mode == VerifierGDNCodebookMode::Q6_Q6) ? 8u :
-            (Mode == VerifierGDNCodebookMode::Q5_Q5) ? 7u : 19u;
+            (Mode == VerifierGDNCodebookMode::Q6_Q6 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q6) ? 8u :
+            (Mode == VerifierGDNCodebookMode::Q5_Q5 || Mode == VerifierGDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
         if (live_rows <= 0 || live_rows > kMaxVerifierRows)
@@ -198,12 +93,37 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         // ---------------------------------------------------------------------
         // Phase 1: Multi-row exact HC Prefix (Write + Norm + Inj + Down + Up + Read)
         // ---------------------------------------------------------------------
+        const PrefillMatrixOperand no_inj{};
         retained_prefill::phasePrefillHCWriteNormQ8(
             sh.norm_256, live_rows, inv.hidden, inv.hc_eps,
             inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
             inv.trunk_out, inv.norm_gain, inv.normalized_out,
-            norm_codes, norm_scales, nullptr, inv.hc_injection, inv.injection_out, cta_id, num_ctas);
+            norm_codes, norm_scales, nullptr, no_inj, nullptr, cta_id, num_ctas);
         grid.sync();
+
+        if (inv.injection_out != nullptr)
+        {
+            if (inv.hc_injection.encoding == WeightEncoding::FP32 ||
+                inv.hc_injection.encoding == WeightEncoding::FP16 ||
+                inv.hc_injection.encoding == WeightEncoding::BF16)
+            {
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.normalized_out, inv.hc_injection.floating_weights,
+                    static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                    inv.injection_out, live_rows, 4, inv.hidden * 4, sh.norm_256, cta_id, num_ctas);
+            }
+            else if (inv.hc_injection.encoding == WeightEncoding::NativeQuantised && cta_id == 0)
+            {
+                if constexpr (kCompat)
+                    grouped_verifier::verifierProjectTile32Dynamic(
+                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.partials);
+                else if (inv.hc_injection_quant.weights.codebook_id == 19u)
+                    grouped_verifier::verifierProjectTile32<19>(
+                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.partials);
+                else
+                    __trap();
+            }
+        }
 
         // Weight-shared HC Down [R, 4H] (exact serial-M1 K-partition fold)
         const unsigned down_tiles = (static_cast<unsigned>(inv.low_rank) + 31u) >> 5;
@@ -227,9 +147,14 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
         for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
         {
-            grouped_verifier::verifierTwoTermUpTile256<19>(
-                inv.hc_up_weights, tile << 8, live_rows,
-                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
+            if constexpr (kCompat)
+                grouped_verifier::verifierTwoTermUpTile256Dynamic(
+                    inv.hc_up_weights, tile << 8, live_rows,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
+            else
+                grouped_verifier::verifierTwoTermUpTile256<19>(
+                    inv.hc_up_weights, tile << 8, live_rows,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
         }
         grid.sync();
 
@@ -237,9 +162,8 @@ namespace llaminar2::cuda::grouped_verifier_gdn
         retained_prefill::phasePrefillHCReadNormQ8(
             sh.norm_256, live_rows, inv.hidden, inv.normalized_out, inv.read_logits_out, inv.mixed_out,
             false, nullptr, 0.0f, false, nullptr,
-            q8_codes, q8_scales, nullptr, nullptr, nullptr, cta_id, num_ctas);
-        for (int idx = cta_id * 256 + static_cast<int>(tid); idx < live_rows * inv.hidden; idx += num_ctas * 256)
-            mixed_fp16[idx] = __float2half_rn(inv.mixed_out[idx]);
+            q8_codes, q8_scales, nullptr, nullptr, nullptr, cta_id, num_ctas,
+            (inv.alpha_weights != nullptr || inv.beta_weights != nullptr) ? mixed_fp16 : nullptr);
         grid.sync();
 
         // ---------------------------------------------------------------------
@@ -255,32 +179,46 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             const unsigned col_base = (is_qkv ? tile : (tile - qkv_tiles)) << 5;
             if constexpr (kCompat)
                 grouped_verifier::verifierProjectTile32Dynamic(proj, col_base, live_rows, q8_codes, q8_scales, sh.partials);
-            else
+            else if (is_qkv)
                 grouped_verifier::verifierProjectTile32<kQkvCb>(proj, col_base, live_rows, q8_codes, q8_scales, sh.partials);
+            else
+                grouped_verifier::verifierProjectTile32<kZCb>(proj, col_base, live_rows, q8_codes, q8_scales, sh.partials);
         }
-        if (inv.alpha_weights != nullptr && inv.alpha_output != nullptr)
+        if (inv.alpha_output != nullptr)
         {
-            grouped_verifier::verifierHalfRowProjection(
-                mixed_fp16, inv.alpha_weights, inv.alpha_output, live_rows,
-                inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
+            if (inv.alpha_weights != nullptr)
+                grouped_verifier::verifierHalfRowProjection(
+                    mixed_fp16, inv.alpha_weights, inv.alpha_output, live_rows,
+                    inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
+            else if (inv.alpha_alt.encoding != WeightEncoding::Absent)
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.mixed_out, inv.alpha_alt.floating_weights, static_cast<std::uint8_t>(inv.alpha_alt.encoding),
+                    inv.alpha_output, live_rows, inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
         }
-        if (inv.beta_weights != nullptr && inv.beta_output != nullptr)
+        if (inv.beta_output != nullptr)
         {
-            grouped_verifier::verifierHalfRowProjection(
-                mixed_fp16, inv.beta_weights, inv.beta_output, live_rows,
-                inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
+            if (inv.beta_weights != nullptr)
+                grouped_verifier::verifierHalfRowProjection(
+                    mixed_fp16, inv.beta_weights, inv.beta_output, live_rows,
+                    inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
+            else if (inv.beta_alt.encoding != WeightEncoding::Absent)
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.mixed_out, inv.beta_alt.floating_weights, static_cast<std::uint8_t>(inv.beta_alt.encoding),
+                    inv.beta_output, live_rows, inv.n_v_heads, inv.hidden, sh.norm_256, cta_id, num_ctas);
         }
         grid.sync();
 
         // ---------------------------------------------------------------------
         // Phase 3a: Exact sequential ShortConv1d + SiLU (+ optional per-row snapshot)
+        //           Matches CUDARetainedGDN ascending accumulation order (0-ULP).
         // ---------------------------------------------------------------------
         const int n_qkv = inv.qkv.weights.n;
         for (int ch = cta_id * 256 + static_cast<int>(tid); ch < n_qkv; ch += num_ctas * 256)
         {
             const float *cw = inv.conv_weight + static_cast<std::size_t>(ch) * 4u;
             const float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
-            const float bias = inv.conv_bias ? inv.conv_bias[ch] : 0.0f;
+            const bool has_bias = (inv.conv_bias != nullptr);
+            const float bias = has_bias ? inv.conv_bias[ch] : 0.0f;
             float *cs = inv.conv_state + static_cast<std::size_t>(ch) * 3u;
             float s0 = cs[0], s1 = cs[1], s2 = cs[2];
 
@@ -288,7 +226,13 @@ namespace llaminar2::cuda::grouped_verifier_gdn
             {
                 const std::size_t idx = static_cast<std::size_t>(r) * n_qkv + ch;
                 const float x = inv.qkv.output[idx];
-                const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(x, w3, bias))));
+                float y = 0.0f;
+                y += s0 * w0;
+                y += s1 * w1;
+                y += s2 * w2;
+                y += x * w3;
+                if (has_bias)
+                    y += bias;
                 inv.gdn_recurrence_in[idx] = y / (1.0f + expf(-y));
                 s0 = s1; s1 = s2; s2 = x;
                 if (inv.conv_state_snapshots != nullptr)
@@ -297,7 +241,10 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     snap[0] = s0; snap[1] = s1; snap[2] = s2;
                 }
             }
-            cs[0] = s0; cs[1] = s1; cs[2] = s2;
+            if (inv.conv_state_snapshots == nullptr)
+            {
+                cs[0] = s0; cs[1] = s1; cs[2] = s2;
+            }
         }
         grid.sync();
 
@@ -332,8 +279,31 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                 float *wbuf = &sh.rec.state_lo[warp][0];
 
                 float *S_head = inv.recurrence_state + static_cast<std::size_t>(h) * 128u * 128u;
-                float4 sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u);
-                float4 sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u);
+                float4 sv0, sv1;
+                if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                {
+                    __syncthreads();
+                    for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+                    {
+                        const unsigned k_idx = idx >> 4;
+                        const unsigned v_sub = idx & 15u;
+                        sh.s_stage[k_idx][v_sub] = S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub];
+                    }
+                    __syncthreads();
+                    const unsigned v0 = warp * 2u;
+                    const unsigned v1 = v0 + 1u;
+                    const unsigned k0 = lane * 4u;
+                    sv0 = make_float4(sh.s_stage[k0 + 0u][v0], sh.s_stage[k0 + 1u][v0],
+                                      sh.s_stage[k0 + 2u][v0], sh.s_stage[k0 + 3u][v0]);
+                    sv1 = make_float4(sh.s_stage[k0 + 0u][v1], sh.s_stage[k0 + 1u][v1],
+                                      sh.s_stage[k0 + 2u][v1], sh.s_stage[k0 + 3u][v1]);
+                    __syncthreads();
+                }
+                else
+                {
+                    sv0 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u);
+                    sv1 = *reinterpret_cast<const float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u);
+                }
 
                 for (int r = 0; r < live_rows; ++r)
                 {
@@ -434,12 +404,38 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     sv1.x += kv4.x * delta1; sv1.y += kv4.y * delta1;
                     sv1.z += kv4.z * delta1; sv1.w += kv4.w * delta1;
 
-                    if (inv.recurrence_state_snapshots != nullptr)
+                    if (inv.recurrence_compact_deltas != nullptr)
+                    {
+                        float *d_row = inv.recurrence_compact_deltas +
+                            (static_cast<std::size_t>(r) * n_v + h) * kCompactRecurrenceDeltaFloatsPerHead;
+                        if (c == 0)
+                        {
+                            if (tid < 128u) d_row[tid] = sh.rec.k_local[tid];
+                            else if (tid == 128u) d_row[256] = decay;
+                        }
+                        if (lane == 0u) d_row[128 + vi0] = delta0;
+                        else if (lane == 8u) d_row[128 + vi1] = delta1;
+                    }
+                    else if (inv.recurrence_state_snapshots != nullptr)
                     {
                         float *S_snap = inv.recurrence_state_snapshots +
                             (static_cast<std::size_t>(r) * n_v + h) * 128u * 128u;
-                        *reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(vi0) * 128u + lane * 4u) = sv0;
-                        *reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
+                        if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                        {
+                            S_snap[static_cast<std::size_t>(lane * 4u + 0u) * 128u + vi0] = sv0.x;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 1u) * 128u + vi0] = sv0.y;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 2u) * 128u + vi0] = sv0.z;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 3u) * 128u + vi0] = sv0.w;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 0u) * 128u + vi1] = sv1.x;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 1u) * 128u + vi1] = sv1.y;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 2u) * 128u + vi1] = sv1.z;
+                            S_snap[static_cast<std::size_t>(lane * 4u + 3u) * 128u + vi1] = sv1.w;
+                        }
+                        else
+                        {
+                            *reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(vi0) * 128u + lane * 4u) = sv0;
+                            *reinterpret_cast<float4 *>(S_snap + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
+                        }
                     }
 
                     wbuf[(wr_base + 0u) * 16u + w_sp] = sv0.x;
@@ -474,8 +470,37 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     __syncthreads();
                 }
 
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u) = sv0;
-                *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
+                if (inv.recurrence_compact_deltas == nullptr)
+                {
+                    if (inv.state_layout == GDNRecurrenceStateLayout::KeyMajorValueContiguous)
+                    {
+                        __syncthreads();
+                        const unsigned v0 = warp * 2u;
+                        const unsigned v1 = v0 + 1u;
+                        const unsigned k0 = lane * 4u;
+                        sh.s_stage[k0 + 0u][v0] = sv0.x;
+                        sh.s_stage[k0 + 1u][v0] = sv0.y;
+                        sh.s_stage[k0 + 2u][v0] = sv0.z;
+                        sh.s_stage[k0 + 3u][v0] = sv0.w;
+                        sh.s_stage[k0 + 0u][v1] = sv1.x;
+                        sh.s_stage[k0 + 1u][v1] = sv1.y;
+                        sh.s_stage[k0 + 2u][v1] = sv1.z;
+                        sh.s_stage[k0 + 3u][v1] = sv1.w;
+                        __syncthreads();
+                        for (unsigned idx = tid; idx < 128u * 16u; idx += 256u)
+                        {
+                            const unsigned k_idx = idx >> 4;
+                            const unsigned v_sub = idx & 15u;
+                            S_head[static_cast<std::size_t>(k_idx) * 128u + c * 16 + v_sub] = sh.s_stage[k_idx][v_sub];
+                        }
+                        __syncthreads();
+                    }
+                    else
+                    {
+                        *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi0) * 128u + lane * 4u) = sv0;
+                        *reinterpret_cast<float4 *>(S_head + static_cast<std::size_t>(vi1) * 128u + lane * 4u) = sv1;
+                    }
+                }
             }
         }
         grid.sync();
@@ -502,15 +527,12 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                     if (lane == 0u) sh.rec.warp_sums[warp] = sum_sq;
                 }
                 __syncthreads();
-                if (tid == 0u)
-                {
-                    float tot = 0.0f;
-                    for (int w = 0; w < 4; ++w) tot += sh.rec.warp_sums[w];
-                    sh.rec.warp_sums[0] = rsqrtf(tot / 128.0f + inv.ssm_norm_eps);
-                }
-                __syncthreads();
                 if (tid < 128u)
                 {
+                    float tot = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) tot += sh.rec.warp_sums[w];
+                    const float inv_rms = rsqrtf(tot / 128.0f + inv.ssm_norm_eps);
                     const float g_eff = inv.ssm_norm_subtract_one
                         ? (1.0f + inv.ssm_norm_gamma[tid]) : inv.ssm_norm_gamma[tid];
                     const float z = inv.z.output[head_off + tid];
@@ -518,7 +540,7 @@ namespace llaminar2::cuda::grouped_verifier_gdn
                         ? (z / (1.0f + expf(-z)))
                         : (inv.ssm_norm_activation == GatedNormActivation::Sigmoid
                                ? (1.0f / (1.0f + expf(-z))) : z);
-                    const float out_val = (val * sh.rec.warp_sums[0]) * g_eff * gate;
+                    const float out_val = (val * inv_rms) * g_eff * gate;
                     inv.attn_output[head_off + tid] = out_val;
                     const std::size_t blk = static_cast<std::size_t>(r) * blocks_per_row + h * 4 + warp;
                     grouped_verifier::verifierQuantizeBlock32(

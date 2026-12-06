@@ -477,6 +477,31 @@ if(HAVE_CUDA)
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
         kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
@@ -1680,6 +1705,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp

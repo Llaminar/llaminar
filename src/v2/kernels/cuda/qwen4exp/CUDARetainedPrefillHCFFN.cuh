@@ -16,7 +16,7 @@
  */
 #pragma once
 
-#include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
 
 #include <cooperative_groups.h>
@@ -29,234 +29,7 @@
 namespace llaminar2::cuda::retained_prefill_hc_ffn
 {
     using retained_prefill::PrefillImmaShared;
-    using retained_prefill::PrefillMatrixOperand;
     using retained_prefill::PrefillTwoTermImmaShared;
-    using retained_prefill::WeightEncoding;
-
-    /** @brief Compiled kernel shard selected for one CUDA prefill HC+FFN layer. */
-    enum class PrefillHCFFNCodebookShard : std::uint8_t
-    {
-        ShardQ45a = 0,     ///< (Q4_K, Q5_K/Q8_0), hc=Q8_0, sh=Q8_0
-        ShardQ45b,         ///< (Q5_K, Q5_K/Q8_0) or (Q8_0, Q8_0), hc=Q8_0, sh=Q8_0
-        ShardIQa,          ///< (IQ3_XXS, Q5_0/IQ4_NL), hc=Q8_0, sh_gu in {Q8_0,Q6_K}, sh_dn=Q8_0
-        ShardIQb,          ///< (IQ4_XS, Q5_0/IQ4_NL), hc=Q8_0, sh_gu in {Q8_0,Q6_K}, sh_dn=Q8_0
-        ShardIQc,          ///< (IQ2_S, Q2_0/IQ4_NL), hc=Q8_0, sh_gu in {Q8_0,Q6_K}, sh_dn=Q8_0
-        ShardQ6,           ///< (Q6_K, Q8_0/Q6_K) or (Q4_K/Q5_K, Q6_K), hc=Q8_0, sh in {Q8_0,Q6_K}
-        ShardIQd,          ///< (IQ2_S, Q5_0), (IQ3_XXS, Q2_0), or (IQ4_NL, IQ4_NL) [hc in {Q8_0,IQ4_NL}], sh in {Q8_0,Q6_K,IQ4_NL}
-        ShardIQ2,          ///< (IQ2_XXS, Q2_0/IQ4_NL), (IQ2_XS, Q2_0), or mixed ({IQ2_S,IQ2_XXS}, Q2_0), hc=Q8_0, sh in {Q8_0,Q6_K}
-        ShardHomA1,        ///< Homogeneous (Q4_0, Q4_0), (Q4_K, Q4_K), (Q5_0, Q5_0), hc=Q8_0, sh in {Q8_0,Q6_K,Q5_K,Q4_K}
-        ShardHomA2,        ///< Homogeneous (IQ4_XS, IQ4_XS), (MXFP4, MXFP4), (Q2_0, Q2_0), hc=Q8_0, sh in {Q8_0,Q6_K}
-        ShardHomB1,        ///< Homogeneous (Q3_K, Q3_K), (IQ3_S, IQ3_S), (IQ3_XXS, IQ3_XXS), hc=Q8_0, sh in {Q8_0,Q6_K}
-        ShardHomB2,        ///< Homogeneous (IQ2_S, IQ2_S), (IQ2_XS, IQ2_XS), (IQ2_XXS, IQ2_XXS), hc=Q8_0, sh in {Q8_0,Q6_K}
-        ShardIQ1,          ///< Homogeneous (Q2_K, Q2_K), (IQ1_S, IQ1_S), (IQ1_M, IQ1_M), hc=Q8_0, sh in {Q8_0,Q6_K}
-        GeneralCompat,     ///< Guarded all-19-codebook compatibility shard
-    };
-
-    /** @brief Pure codebook-shard selector matching ROCmRetainedPrefillHCFFN.h across all 14 Unsloth mixes. */
-    [[nodiscard]] constexpr PrefillHCFFNCodebookShard selectPrefillHCFFNCodebookShard(
-        int hc_down_cb,
-        int hc_up_cb,
-        int shared_gate_cb,
-        int shared_up_cb,
-        int shared_down_cb,
-        std::uint64_t routed_gate_up_mask,
-        std::uint64_t routed_down_mask,
-        bool hc_injection_quantised = false,
-        bool router_quantised = false,
-        int router_cb = 19) noexcept
-    {
-        if (hc_injection_quantised || (router_quantised && router_cb != 19))
-            return PrefillHCFFNCodebookShard::GeneralCompat;
-
-        const bool hc_q8 = (hc_down_cb == 19 && hc_up_cb == 19);
-        const bool hc_iq4nl_ok = (hc_down_cb == 19 || hc_down_cb == 4) && (hc_up_cb == 19 || hc_up_cb == 4);
-        const bool sh_q8_only = (shared_gate_cb == 19 && shared_up_cb == 19 && shared_down_cb == 19);
-        const bool sh_gu_q86_dn_q8 =
-            (shared_gate_cb == 19 || shared_gate_cb == 8) &&
-            (shared_up_cb == 19 || shared_up_cb == 8) &&
-            shared_down_cb == 19;
-        const bool sh_q86 =
-            (shared_gate_cb == 19 || shared_gate_cb == 8) &&
-            (shared_up_cb == 19 || shared_up_cb == 8) &&
-            (shared_down_cb == 19 || shared_down_cb == 8);
-        const auto isQ8645 = [](int cb) noexcept { return cb == 19 || cb == 8 || cb == 7 || cb == 5; };
-        const bool sh_q8645 = isQ8645(shared_gate_cb) && isQ8645(shared_up_cb) && isQ8645(shared_down_cb);
-        const auto isQ864 = [](int cb) noexcept { return cb == 19 || cb == 8 || cb == 4; };
-        const bool sh_q864 = isQ864(shared_gate_cb) && isQ864(shared_up_cb) && isQ864(shared_down_cb);
-
-        constexpr auto bit = [](int cb) noexcept -> std::uint64_t { return std::uint64_t{1} << cb; };
-        const std::uint64_t gu = routed_gate_up_mask;
-        const std::uint64_t dn = routed_down_mask;
-
-        if (hc_q8 && sh_q8_only)
-        {
-            if (gu == bit(5) && (dn == bit(7) || dn == bit(19)))
-                return PrefillHCFFNCodebookShard::ShardQ45a;
-            if ((gu == bit(7) && (dn == bit(7) || dn == bit(19))) || (gu == bit(19) && dn == bit(19)))
-                return PrefillHCFFNCodebookShard::ShardQ45b;
-        }
-        if (hc_q8 && sh_gu_q86_dn_q8)
-        {
-            if (gu == bit(12) && (dn == bit(6) || dn == bit(4))) return PrefillHCFFNCodebookShard::ShardIQa;
-            if (gu == bit(24) && (dn == bit(6) || dn == bit(4))) return PrefillHCFFNCodebookShard::ShardIQb;
-            if (gu == bit(13) && (dn == bit(26) || dn == bit(4))) return PrefillHCFFNCodebookShard::ShardIQc;
-        }
-        if (hc_q8 && sh_q86)
-        {
-            if ((gu == bit(8) && (dn == bit(19) || dn == bit(8))) ||
-                ((gu == bit(5) || gu == bit(7)) && dn == bit(8)))
-                return PrefillHCFFNCodebookShard::ShardQ6;
-            if ((gu == bit(13) && dn == bit(6)) || (gu == bit(12) && dn == bit(26)))
-                return PrefillHCFFNCodebookShard::ShardIQd;
-            if ((gu == bit(15) && (dn == bit(26) || dn == bit(4))) ||
-                (gu == bit(14) && dn == bit(26)) ||
-                (gu == (bit(13) | bit(15)) && dn == bit(26)))
-                return PrefillHCFFNCodebookShard::ShardIQ2;
-        }
-        if (hc_iq4nl_ok && sh_q864 && gu == bit(4) && dn == bit(4))
-            return PrefillHCFFNCodebookShard::ShardIQd;
-        if (hc_q8 && sh_q8645 &&
-            ((gu == bit(0) && dn == bit(0)) || (gu == bit(5) && dn == bit(5)) || (gu == bit(6) && dn == bit(6))))
-            return PrefillHCFFNCodebookShard::ShardHomA1;
-        if (hc_q8 && sh_q86)
-        {
-            if ((gu == bit(24) && dn == bit(24)) || (gu == bit(25) && dn == bit(25)) || (gu == bit(26) && dn == bit(26)))
-                return PrefillHCFFNCodebookShard::ShardHomA2;
-            if ((gu == bit(9) && dn == bit(9)) || (gu == bit(11) && dn == bit(11)) || (gu == bit(12) && dn == bit(12)))
-                return PrefillHCFFNCodebookShard::ShardHomB1;
-            if ((gu == bit(13) && dn == bit(13)) || (gu == bit(14) && dn == bit(14)) || (gu == bit(15) && dn == bit(15)))
-                return PrefillHCFFNCodebookShard::ShardHomB2;
-            if ((gu == bit(10) && dn == bit(10)) || (gu == bit(16) && dn == bit(16)) || (gu == bit(17) && dn == bit(17)))
-                return PrefillHCFFNCodebookShard::ShardIQ1;
-        }
-        return PrefillHCFFNCodebookShard::GeneralCompat;
-    }
-
-    /** @brief Complete immutable participant-local CUDA prefill HC+FFN invocation sealed before capture. */
-    struct PrefillHCFFNInvocation
-    {
-        int row_capacity = 0;
-        const std::int32_t *live_rows = nullptr;
-        int hidden = 2560;
-        int low_rank = 320;
-        int num_experts = 512;
-        int top_k = 10;
-        int routed_intermediate = 160;
-        int shared_intermediate = 256;
-        float hc_eps = 1e-6f;
-        float ffn_eps = 1e-6f;
-        bool norm_topk_prob = true;
-        bool ffn_norm_subtract_one = false;
-
-        // Phase 1: Optional HC attention write + HC FFN BranchRMSNorm + Injection
-        bool has_previous_write = false;
-        const float *prev_write_residual = nullptr;
-        const float *prev_write_block = nullptr;
-        const float *prev_write_gates = nullptr;
-        float *trunk_out = nullptr;
-        const float *hc_norm_gain = nullptr;
-        float *hc_normalized_out = nullptr;
-        PrefillMatrixOperand hc_injection{};
-        float *hc_injection_out = nullptr;
-
-        // Phase 2-3: HC Down + HC Up + Fused ResidualRead + FFN RMSNorm + SingleQ8 + SharedGateDot
-        PrefillMatrixOperand hc_down{};
-        float *hc_raw_down_out = nullptr;
-        float *hc_activated_down_out = nullptr;
-        PrefillMatrixOperand hc_up{};
-        float *hc_read_logits_out = nullptr;
-        float *hc_mixed_out = nullptr;
-        const float *ffn_norm_gain = nullptr;
-        float *ffn_normalized_out = nullptr;
-
-        // Phase 4: Router [E, H] -> Top-K + Compact Active-Expert Directory
-        PrefillMatrixOperand router_weights{};
-        float *routing_indices_out = nullptr;
-        float *routing_weights_out = nullptr;
-
-        // Phase 5: Shared Expert FFN + Shared Gate
-        PrefillMatrixOperand shared_gate{};
-        PrefillMatrixOperand shared_up{};
-        PrefillMatrixOperand shared_down{};
-        const float *shared_gate_inp = nullptr;
-        float *shared_output = nullptr;
-
-        // Phase 6-8: Routed MoE Experts (DeviceMoELayerRuntime or direct descriptor tables)
-        DeviceMoELayerRuntime *runtime_layer = nullptr;
-        bool record_prefill_demand = false;
-        const DeviceNativeQuantisedMatrixDesc *direct_gate_descs = nullptr;
-        const DeviceNativeQuantisedMatrixDesc *direct_up_descs = nullptr;
-        const DeviceNativeQuantisedMatrixDesc *direct_down_descs = nullptr;
-        const std::uint8_t *direct_local_mask = nullptr; ///< Optional [E] mask; null => all local.
-        std::uint64_t routed_gate_up_codebook_mask = 0;
-        std::uint64_t routed_down_codebook_mask = 0;
-
-        // Outputs
-        float *route_partials = nullptr; ///< [M, top_k, H] FP32
-        float *routed_out = nullptr;     ///< [M, H] FP32 (optional)
-        float *combined_out = nullptr;   ///< [M, H] FP32
-
-        // Serial-graph-family overlaid scratch bank
-        void *scratch = nullptr;
-        std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[24] = {};
-        NativeEmbeddingIQTables iq_tables{};
-    };
-
-    /**
-     * @brief Compute exact 64B-aligned scratch offsets & total bytes for CUDA Prefill HC+FFN.
-     */
-    [[nodiscard]] inline std::size_t populateCUDAPrefillHCFFNScratchOffsets(
-        int row_capacity,
-        int hidden,
-        int low_rank,
-        int num_experts,
-        int top_k,
-        int routed_intermediate,
-        int shared_intermediate,
-        std::size_t (&off)[24]) noexcept
-    {
-        using retained_prefill::alignUp64;
-        const std::size_t M = static_cast<std::size_t>(row_capacity);
-        const std::size_t H = static_cast<std::size_t>(hidden);
-        const std::size_t R = static_cast<std::size_t>(low_rank);
-        const std::size_t E = static_cast<std::size_t>(num_experts);
-        const std::size_t K = static_cast<std::size_t>(top_k);
-        const std::size_t Fr = static_cast<std::size_t>(routed_intermediate);
-        const std::size_t Fs = static_cast<std::size_t>(shared_intermediate);
-        const std::size_t MK = M * K;
-
-        std::size_t cur = 0u;
-        auto alloc = [&](int idx, std::size_t bytes) {
-            off[idx] = cur;
-            cur = alignUp64(cur + bytes);
-        };
-        alloc(0,  M * (4u * H) * sizeof(int8_t));               // norm_q8_codes
-        alloc(1,  M * (4u * H / 32u) * sizeof(float));          // norm_q8_scales
-        alloc(2,  M * (4u * H / 32u) * 4u * sizeof(int16_t));   // norm_q8_sums
-        alloc(3,  M * R * sizeof(int8_t));                      // down_prim_codes
-        alloc(4,  M * (R / 32u) * sizeof(float));               // down_prim_scales
-        alloc(5,  M * R * sizeof(int8_t));                      // down_res_codes
-        alloc(6,  M * (R / 32u) * sizeof(float));               // down_res_scales
-        alloc(7,  M * H * sizeof(int8_t));                      // ffn_q8_codes
-        alloc(8,  M * (H / 32u) * sizeof(float));               // ffn_q8_scales
-        alloc(9,  M * (H / 32u) * 4u * sizeof(int16_t));        // ffn_q8_sums
-        alloc(10, M * sizeof(float));                           // shared_gate_factor
-        alloc(11, M * E * sizeof(float));                       // router_logits
-        alloc(12, E * sizeof(std::uint32_t));                   // expert_counts
-        alloc(13, (E + 1u) * sizeof(std::uint32_t));            // expert_offsets
-        alloc(14, E * sizeof(std::int32_t));                    // active_expert_ids
-        alloc(15, (2u * (E + 1u) + 8u) * sizeof(std::uint32_t));// [0..7]=counters, [8..]=gu_tile_off[E+1], dn_tile_off[E+1]
-        alloc(16, MK * sizeof(std::int32_t));                   // scattered_src_row (packed (row << 8) | slot)
-        alloc(17, MK * H * sizeof(int8_t));                     // scattered_q8_codes
-        alloc(18, MK * (H / 32u) * sizeof(float));              // scattered_q8_scales
-        alloc(19, MK * (H / 32u) * 4u * sizeof(int16_t));       // scattered_q8_sums
-        alloc(20, max(M * Fs, MK * Fr) * sizeof(float));        // gate_act_buf
-        alloc(21, max(M * Fs, MK * Fr) * sizeof(float));        // up_act_buf
-        alloc(22, max(M * Fs, MK * Fr) * sizeof(int8_t));       // swiglu_q8_codes
-        alloc(23, max(M * (Fs / 32u), MK * (Fr / 32u)) * (sizeof(float) + 4u * sizeof(int16_t))); // swiglu_q8_scales+sums
-        return cur;
-    }
 
     namespace detail
     {
@@ -520,6 +293,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             }
             else
             {
+                if (inv.hc_injection.encoding == WeightEncoding::NativeQuantised && inv.hc_injection_out != nullptr)
+                {
+                    if (inv.hc_injection.quantised.codebook_id == 19u)
+                        retained_prefill::persistentImmaGemmTileLoop<19>(
+                            sh.imma, norm_codes, norm_scales, nullptr, inv.hc_injection.quantised, live_rows,
+                            cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_injection_out, 4});
+                    else
+                        __trap();
+                }
                 if (inv.hc_down.quantised.codebook_id == 4u)
                     retained_prefill::persistentImmaGemmTileLoop<4>(
                         sh.imma, norm_codes, norm_scales, nullptr, inv.hc_down.quantised, live_rows,
@@ -571,9 +353,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             auto *sh_gate_fac   = reinterpret_cast<float *>(sptr(10));
             auto *router_logits = reinterpret_cast<float *>(sptr(11));
 
+            const bool apply_ffn_norm = (inv.ffn_norm_gain != nullptr);
+            const float *ffn_in = apply_ffn_norm ? inv.ffn_normalized_out : inv.hc_mixed_out;
+
             retained_prefill::phasePrefillHCReadNormQ8(
                 sh.norm_256, live_rows, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
-                true, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                apply_ffn_norm, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
                 ffn_codes, ffn_scales, ffn_sums, inv.shared_gate_inp, sh_gate_fac, cta_id, num_ctas);
             grid.sync();
 
@@ -593,7 +378,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             else
             {
                 retained_prefill::persistentFloatingProjection(
-                    inv.ffn_normalized_out, inv.router_weights, router_logits, live_rows, cta_id, num_ctas);
+                    ffn_in, inv.router_weights, router_logits, live_rows, cta_id, num_ctas);
             }
             grid.sync();
         }
@@ -633,14 +418,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
                 if (lane == 0u) sh.router.warp_max[warp] = rmax;
                 __syncthreads();
-                if (tid == 0)
-                {
-                    float gm = sh.router.warp_max[0];
-                    for (int w = 1; w < 8; ++w) gm = fmaxf(gm, sh.router.warp_max[w]);
-                    sh.router.warp_max[0] = gm;
-                }
+                float max_val = sh.router.warp_max[0];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
                 __syncthreads();
-                const float max_val = sh.router.warp_max[0];
 
                 float rsum = 0.0f;
                 for (int e = tid; e < inv.num_experts; e += 256)
@@ -654,14 +435,10 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
                 if (lane == 0u) sh.router.warp_max[warp] = rsum;
                 __syncthreads();
-                if (tid == 0)
-                {
-                    float gs = 0.0f;
-                    for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
-                    sh.router.warp_max[0] = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
-                }
-                __syncthreads();
-                const float inv_sum = sh.router.warp_max[0];
+                float gs = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
+                const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
                 for (int e = tid; e < inv.num_experts; e += 256)
                     logits[e] *= inv_sum;
                 __syncthreads();

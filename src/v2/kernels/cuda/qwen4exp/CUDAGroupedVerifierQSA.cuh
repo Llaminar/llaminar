@@ -15,10 +15,10 @@
  */
 #pragma once
 
-#include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/NativeCounter64.h"
+#include "kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.cuh"
-#include "kernels/qwen4exp/QwenSparseAttention.h"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -30,143 +30,6 @@
 
 namespace llaminar2::cuda::grouped_verifier_qsa
 {
-    using grouped_verifier::kMaxVerifierRows;
-    using grouped_verifier::VerifierProjection;
-    using retained_prefill::alignUp64;
-    using retained_prefill::PrefillMatrixOperand;
-    using retained_prefill::WeightEncoding;
-
-    /** @brief Compile-time codebook specialization for M=1..16 Grouped Verifier QSA megakernels. */
-    enum class VerifierQSACodebookMode : std::uint8_t
-    {
-        Q8Only = 0,
-        Q6Fast,
-        Q5Fast,
-        GeneralCompat,
-    };
-
-    /** @brief Complete immutable M = 1..16 QSA Pre-Attention Verifier invocation. */
-    struct GroupedVerifierQSAPreInvocation
-    {
-        int row_capacity = 16;
-        const std::int32_t *live_rows = nullptr;
-        int hidden = 2560;
-        int low_rank = 320;
-        float hc_eps = 1e-6f;
-
-        // Phase 1: Multi-row HC Prefix
-        bool has_previous_write = false;
-        const float *prev_write_residual = nullptr;
-        const float *prev_write_block = nullptr;
-        const float *prev_write_gates = nullptr;
-        float *trunk_out = nullptr;
-        const float *norm_gain = nullptr;
-        float *normalized_out = nullptr;
-        PrefillMatrixOperand hc_injection{};
-        float *injection_out = nullptr;
-        VerifierProjection hc_down{};
-        float *activated_down_out = nullptr;
-        DeviceNativeQuantisedMatrixDesc hc_up_weights{};
-        float *read_logits_out = nullptr;
-        float *mixed_out = nullptr;
-
-        // Phase 2: Weight-shared Wq(split) + Wk + Wv + qsa_key/query
-        VerifierProjection wq{};
-        VerifierProjection wk{};
-        VerifierProjection wv{};
-        PrefillMatrixOperand qsa_key_float{};
-        VerifierProjection qsa_key_quant{};
-        float *qsa_key_out = nullptr;
-        PrefillMatrixOperand qsa_query_float{};
-        VerifierProjection qsa_query_quant{};
-        float *qsa_query_out = nullptr;
-        bool qsa_query_ranking_only = false;
-
-        float *Q = nullptr;
-        float *fa_gate = nullptr;
-        const float *q_norm_gamma = nullptr;
-        const float *k_norm_gamma = nullptr;
-        float qk_norm_eps = 1e-6f;
-        int local_q_heads = 0;
-        int local_kv_heads = 0;
-        int rotary_dim = 64;
-        float rope_neg_log_theta = 0.0f;
-        bool skip_k_rope = false;
-
-        const std::int32_t *position_ids_device = nullptr;
-        int *d_ring_head = nullptr;
-        int *d_cached_tokens = nullptr;
-        int kv_token_capacity = 0;
-
-        void *kv_keys_data = nullptr;
-        void *kv_values_data = nullptr;
-        std::size_t kv_token_stride_bytes = 0;
-        std::size_t kv_head_stride_bytes = 0;
-
-        llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
-        llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
-
-        void *scratch = nullptr;
-        std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[8] = {};
-    };
-
-    /** @brief Complete immutable M = 1..16 QSA Post-Attention Verifier invocation. */
-    struct GroupedVerifierQSAPostInvocation
-    {
-        int row_capacity = 16;
-        const std::int32_t *live_rows = nullptr;
-        int local_q_heads = 0;
-        int hidden = 2560;
-        int attention_parts = 33; ///< 33 (single-pass FP16) or 8 (multi-tile).
-
-        const llaminar2::qwen4exp::QwenSparseAttentionPartial *gpu_partials = nullptr; ///< [M, QH, parts]
-        const float *fa_gate = nullptr;                                                ///< [M, QH * 256]
-        float *attn_output = nullptr;                                                  ///< [M, QH * 256]
-        VerifierProjection wo{};                                                       ///< [H, QH * 256]
-
-        void *scratch = nullptr;
-        std::size_t scratch_bytes = 0;
-        std::size_t scratch_off[2] = {};
-    };
-
-    /** @brief Compute 64B-aligned overlaid scratch offsets for M=1..16 QSA Pre Verifier. */
-    [[nodiscard]] inline std::size_t populateCUDAGroupedVerifierQSAPreScratchOffsets(
-        int row_capacity,
-        int hidden,
-        int low_rank,
-        std::size_t (&off)[8]) noexcept
-    {
-        const std::size_t M = static_cast<std::size_t>(row_capacity);
-        const std::size_t H = static_cast<std::size_t>(hidden);
-        const std::size_t R = static_cast<std::size_t>(low_rank);
-        std::size_t cur = 0u;
-        auto alloc = [&](int idx, std::size_t bytes) { off[idx] = cur; cur = alignUp64(cur + bytes); };
-        alloc(0, M * (4u * H) * sizeof(int8_t));
-        alloc(1, M * (4u * H / 32u) * sizeof(float));
-        alloc(2, M * R * sizeof(int8_t));
-        alloc(3, M * (R / 32u) * sizeof(float));
-        alloc(4, M * R * sizeof(int8_t));
-        alloc(5, M * (R / 32u) * sizeof(float));
-        alloc(6, M * H * sizeof(int8_t));
-        alloc(7, M * (H / 32u) * sizeof(float));
-        return cur;
-    }
-
-    /** @brief Compute 64B-aligned overlaid scratch offsets for M=1..16 QSA Post Verifier. */
-    [[nodiscard]] inline std::size_t populateCUDAGroupedVerifierQSAPostScratchOffsets(
-        int row_capacity,
-        int local_q_heads,
-        std::size_t (&off)[2]) noexcept
-    {
-        const std::size_t M = static_cast<std::size_t>(row_capacity);
-        const std::size_t F = static_cast<std::size_t>(local_q_heads) * 256u;
-        std::size_t cur = 0u;
-        off[0] = cur; cur = alignUp64(cur + M * F * sizeof(int8_t));
-        off[1] = cur; cur = alignUp64(cur + M * (F / 32u) * sizeof(float));
-        return cur;
-    }
-
     namespace detail
     {
         union VerifierQSAShared
@@ -184,7 +47,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         static_assert(sizeof(VerifierQSAShared) <= 12288u);
 
         __device__ __forceinline__ float verifierHeadRMSNorm256(
-            float val, const float *__restrict__ gamma, float eps, float *__restrict__ warp_sums)
+            float val, const float *__restrict__ gamma, float eps, float *warp_sums)
         {
             const unsigned tid = threadIdx.x;
             const unsigned warp = tid >> 5;
@@ -195,15 +58,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 sq += __shfl_xor_sync(0xffffffffu, sq, m);
             if (lane == 0u) warp_sums[warp] = sq;
             __syncthreads();
-            if (tid == 0u)
-            {
-                float total = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 8; ++w) total += warp_sums[w];
-                warp_sums[0] = rsqrtf(total / 256.0f + eps);
-            }
-            __syncthreads();
-            return val * warp_sums[0] * gamma[tid];
+            const float total =
+                ((warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3])) +
+                ((warp_sums[4] + warp_sums[5]) + (warp_sums[6] + warp_sums[7]));
+            const float inv_rms = rsqrtf(total / 256.0f + eps);
+            return val * inv_rms * gamma[tid];
         }
     } // namespace detail
 
@@ -215,7 +74,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         constexpr bool kCompat = (Mode == VerifierQSACodebookMode::GeneralCompat);
         constexpr uint8_t kProjCb =
             (Mode == VerifierQSACodebookMode::Q8Only) ? 19u :
-            (Mode == VerifierQSACodebookMode::Q6Fast) ? 8u : 7u;
+            (Mode == VerifierQSACodebookMode::Q6Fast) ? 8u :
+            (Mode == VerifierQSACodebookMode::Q5Fast) ? 7u : 5u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
         if (live_rows <= 0 || live_rows > kMaxVerifierRows)
@@ -227,7 +87,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         const int num_ctas = static_cast<int>(gridDim.x);
         const unsigned tid = threadIdx.x;
 
-        // Phase 0: Pre-append replay & row_params_out[0..live_rows-1]
+        // Phase 0: Pre-append replay, optional absorbed qsa_snapshot_prior, & row_params_out[0..live_rows-1]
         const int prefix = *inv.d_cached_tokens;
         const int cursor = *inv.d_ring_head;
         const int cap = inv.kv_token_capacity;
@@ -238,6 +98,30 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             if (cursor < 0 || cursor >= cap || prefix < 0 || prefix + live_rows > cap || pos0 < prefix)
                 __trap();
             *inv.replay_out = {prefix, live_rows, pos0 - prefix};
+        }
+        if (cta_id == 0 && inv.transaction_prior_out != nullptr)
+        {
+            const int prior_rows = (live_rows > 0) ? (prefix % 4) : 0;
+            if (tid < 128u && inv.accepted_partial_in != nullptr)
+            {
+                for (int r = 0; r < prior_rows; ++r)
+                    inv.transaction_prior_out->partial[r * 128 + tid] = inv.accepted_partial_in[r * 128 + tid];
+            }
+            if (tid == 0u)
+            {
+                inv.transaction_prior_out->replay = {prefix, live_rows, pos0 - prefix};
+                inv.transaction_prior_out->row_capacity = inv.row_capacity;
+                if (inv.prior_traffic_out != nullptr)
+                    *inv.prior_traffic_out = {16u, static_cast<std::uint32_t>(prior_rows * 128 * sizeof(float))};
+                if (inv.prior_work_counters.bound())
+                {
+                    (void)llaminar2::addNativeCounter64(
+                        inv.prior_work_counters.metric(llaminar2::qwen4exp::QwenSparseWorkCounter::PriorHeader), 16u);
+                    (void)llaminar2::addNativeCounter64(
+                        inv.prior_work_counters.metric(llaminar2::qwen4exp::QwenSparseWorkCounter::PriorPayload),
+                        static_cast<std::uint64_t>(prior_rows) * 128u * sizeof(float));
+                }
+            }
         }
         if (cta_id == 0 && static_cast<int>(tid) < live_rows && inv.row_params_out != nullptr)
         {
@@ -256,12 +140,37 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         auto *mix_scales   = reinterpret_cast<float *>(sb + inv.scratch_off[7]);
 
         // Phase 1: Weight-shared exact 0-ULP HC Prefix
+        const PrefillMatrixOperand no_inj{};
         retained_prefill::phasePrefillHCWriteNormQ8(
             sh.norm_256, live_rows, inv.hidden, inv.hc_eps,
             inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
             inv.trunk_out, inv.norm_gain, inv.normalized_out,
-            norm_codes, norm_scales, nullptr, inv.hc_injection, inv.injection_out, cta_id, num_ctas);
+            norm_codes, norm_scales, nullptr, no_inj, nullptr, cta_id, num_ctas);
         grid.sync();
+
+        if (inv.injection_out != nullptr)
+        {
+            if (inv.hc_injection.encoding == WeightEncoding::FP32 ||
+                inv.hc_injection.encoding == WeightEncoding::FP16 ||
+                inv.hc_injection.encoding == WeightEncoding::BF16)
+            {
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.normalized_out, inv.hc_injection.floating_weights,
+                    static_cast<std::uint8_t>(inv.hc_injection.encoding),
+                    inv.injection_out, live_rows, 4, inv.hidden * 4, sh.norm_256, cta_id, num_ctas);
+            }
+            else if (inv.hc_injection.encoding == WeightEncoding::NativeQuantised && cta_id == 0)
+            {
+                if constexpr (kCompat)
+                    grouped_verifier::verifierProjectTile32Dynamic(
+                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.partials);
+                else if (inv.hc_injection_quant.weights.codebook_id == 19u)
+                    grouped_verifier::verifierProjectTile32<19>(
+                        inv.hc_injection_quant, 0u, live_rows, norm_codes, norm_scales, sh.partials);
+                else
+                    __trap();
+            }
+        }
 
         const unsigned down_tiles = (static_cast<unsigned>(inv.low_rank) + 31u) >> 5;
         for (unsigned tile = static_cast<unsigned>(cta_id); tile < down_tiles; tile += static_cast<unsigned>(num_ctas))
@@ -281,9 +190,14 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
         for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
         {
-            grouped_verifier::verifierTwoTermUpTile256<19>(
-                inv.hc_up_weights, tile << 8, live_rows,
-                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
+            if constexpr (kCompat)
+                grouped_verifier::verifierTwoTermUpTile256Dynamic(
+                    inv.hc_up_weights, tile << 8, live_rows,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
+            else
+                grouped_verifier::verifierTwoTermUpTile256<19>(
+                    inv.hc_up_weights, tile << 8, live_rows,
+                    down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.read_logits_out);
         }
         grid.sync();
 
@@ -333,7 +247,10 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         if (inv.qsa_key_out != nullptr)
         {
             if (inv.qsa_key_float.encoding != WeightEncoding::Absent)
-                retained_prefill::persistentFloatingProjection(inv.mixed_out, inv.qsa_key_float, inv.qsa_key_out, live_rows, cta_id, num_ctas);
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.mixed_out, inv.qsa_key_float.floating_weights,
+                    static_cast<std::uint8_t>(inv.qsa_key_float.encoding),
+                    inv.qsa_key_out, live_rows, inv.qsa_key_float.n, inv.hidden, sh.norm_256, cta_id, num_ctas);
             else if (inv.qsa_key_quant.weights.n > 0)
             {
                 const unsigned kt = (static_cast<unsigned>(inv.qsa_key_quant.weights.n) + 31u) >> 5;
@@ -355,7 +272,10 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         if (run_query)
         {
             if (inv.qsa_query_float.encoding != WeightEncoding::Absent)
-                retained_prefill::persistentFloatingProjection(inv.mixed_out, inv.qsa_query_float, inv.qsa_query_out, live_rows, cta_id, num_ctas);
+                grouped_verifier::verifierFloatingRowProjection(
+                    inv.mixed_out, inv.qsa_query_float.floating_weights,
+                    static_cast<std::uint8_t>(inv.qsa_query_float.encoding),
+                    inv.qsa_query_out, live_rows, inv.qsa_query_float.n, inv.hidden, sh.norm_256, cta_id, num_ctas);
             else if (inv.qsa_query_quant.weights.n > 0)
             {
                 const unsigned qt = (static_cast<unsigned>(inv.qsa_query_quant.weights.n) + 31u) >> 5;
@@ -467,7 +387,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         constexpr bool kCompat = (Mode == VerifierQSACodebookMode::GeneralCompat);
         constexpr uint8_t kWoCb =
             (Mode == VerifierQSACodebookMode::Q8Only) ? 19u :
-            (Mode == VerifierQSACodebookMode::Q6Fast) ? 8u : 7u;
+            (Mode == VerifierQSACodebookMode::Q6Fast) ? 8u :
+            (Mode == VerifierQSACodebookMode::Q5Fast) ? 7u : 5u;
 
         const int live_rows = inv.live_rows ? *inv.live_rows : inv.row_capacity;
         if (live_rows <= 0 || live_rows > kMaxVerifierRows)
@@ -498,17 +419,37 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             const int h = task - r * n_q;
             const auto *pbase = inv.gpu_partials + (static_cast<std::size_t>(r) * n_q + h) * parts;
 
-            // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention:
+            // Exact live prefix partition count matching cudaQwenSparseFP16TilesOnly / CUDARetainedQSA.cu!
+            // Unwritten slots [fold_parts..parts-1] hold stale/uninitialized memory and MUST NOT be read.
+            int fold_parts = 8;
+            if (parts == 33)
+            {
+                const int selected = inv.selected_count ? inv.selected_count[r] : 0;
+                if (selected <= 8 * 64)
+                    fold_parts = 8;
+                else if (selected <= 12 * 64)
+                    fold_parts = 12;
+                else if (selected <= 16 * 64)
+                    fold_parts = 16;
+                else if (selected <= 32 * 64)
+                    fold_parts = 32;
+                else
+                    fold_parts = 33;
+            }
+
+            // Exact ascending online-max partial merge matching CUDARetainedQSAPostAttention (0-ULP!):
             // preserve zero-partition fmaf(0.0f, 0.0f, acc) so -0.0f canonicalizes identically
             // to +0.0f across trailing empty partitions, and fail closed on non-positive or
             // non-finite denominators just like qsaRequire(isfinite(sum) && sum > 0.0f).
             float max_val = -INFINITY;
-            for (int p = 0; p < parts; ++p)
+#pragma unroll 1
+            for (int p = 0; p < fold_parts; ++p)
                 max_val = fmaxf(max_val, pbase[p].maximum);
 
             float denom = 0.0f;
             float num = 0.0f;
-            for (int p = 0; p < parts; ++p)
+#pragma unroll 1
+            for (int p = 0; p < fold_parts; ++p)
             {
                 const float pm = pbase[p].maximum;
                 const float pd = pbase[p].denominator;
@@ -517,12 +458,28 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 denom = fmaf(pd, sc, denom);
                 num = fmaf(weighted, sc, num);
             }
+            if (fold_parts < parts)
+                num = fmaf(0.0f, 0.0f, num);
+            if (fold_parts + 1 < parts)
+                num = fmaf(0.0f, 0.0f, num);
+            if (tid == 0u && inv.observations != nullptr)
+            {
+                llaminar2::qwen4exp::QwenSparseAttentionObservation obs{};
+#pragma unroll 1
+                for (int p = 0; p < fold_parts; ++p)
+                {
+                    obs.key_elements += pbase[p].key_elements;
+                    obs.value_elements += pbase[p].value_elements;
+                }
+                obs.selected_tokens = inv.selected_count ? inv.selected_count[r] : 0;
+                inv.observations[static_cast<std::size_t>(r) * n_q + h] = obs;
+            }
             if (!(isfinite(denom) && denom > 0.0f))
                 __trap();
             const float attn_val = num / denom;
             const std::size_t off = static_cast<std::size_t>(r) * feature_dim + h * 256u + tid;
             const float gate = 1.0f / (1.0f + expf(-inv.fa_gate[off]));
-            const float gated = attn_val * gate;
+            const float gated = gate * attn_val;
             inv.attn_output[off] = gated;
 
             const std::size_t q_blk = static_cast<std::size_t>(r) * blocks_per_row + h * 8 + warp;

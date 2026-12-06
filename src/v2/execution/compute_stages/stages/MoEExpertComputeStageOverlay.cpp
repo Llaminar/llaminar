@@ -1011,7 +1011,16 @@ namespace llaminar2
         }
 
         if (!shouldUseGroupedDecodeRoute())
+        {
+            if (params_.device_id.is_gpu() &&
+                !cached_gate_gemm_->prepareFusedProjectionGraphCapture(2))
+            {
+                LOG_ERROR("[SharedExpertFFNStage] Failed to prepare fused projection "
+                          "resources before prefill graph capture");
+                return false;
+            }
             return true;
+        }
 
         if (!ensureSharedGroupedGateUpDescriptorTable(
                 kernel, params_.d_model, params_.intermediate) ||

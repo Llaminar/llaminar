@@ -929,6 +929,10 @@ namespace llaminar2
                         if (domain.name == overlay_plan.continuation_domain)
                         {
                             config.routed_compute_policy = domain.routed_compute_policy;
+                            config.cuda_qfn_persistent_megakernels =
+                                device.is_cuda() &&
+                                profile.flash_next.has_value() &&
+                                hasStationaryTensorShardTopology(overlay_plan);
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
@@ -1590,6 +1594,12 @@ namespace llaminar2
                     if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.auxiliary_executable_count)
                         throw std::overflow_error("ExpertOverlay ordinary native owner inventory overflows");
                     captured_inventory.auxiliary_executable_count += ordinary;
+                    if (captured_inventory.bounded_megakernel_executable_count > 0u)
+                    {
+                        if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.bounded_megakernel_executable_count)
+                            throw std::overflow_error("ExpertOverlay bounded megakernel ordinary owner inventory overflows");
+                        captured_inventory.bounded_megakernel_executable_count += ordinary;
+                    }
                     // The copy source is itself executable, and the standalone
                     // cadence imports it without retiring either owner. Native
                     // generation/follower parents already pay their base slots.

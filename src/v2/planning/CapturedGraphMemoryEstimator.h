@@ -42,6 +42,10 @@ namespace llaminar2
         std::size_t auxiliary_executable_count = 0u;
         /** Separately certified flat helpers; excluded from the general count. */
         std::size_t bounded_helper_executable_count = 0u;
+        /** Tiny 1-to-6-node flat helpers subset of bounded_helper_executable_count (shared 2 MiB CUDA slabs). */
+        std::size_t bounded_micro_helper_executable_count = 0u;
+        /** Capture-enforced <=448-node persistent megakernel subset of general slots. */
+        std::size_t bounded_megakernel_executable_count = 0u;
         /** Additional pool geometry, included only on a CUDA owner of this family. */
         CapturedCUDAArrivalOwnerInventory cuda_arrival_owners;
 
@@ -182,22 +186,53 @@ namespace llaminar2
                 "Captured graph executable inventory has mismatched graph identities and topology variants");
         }
         const auto total_count = inventory.residentExecutableCount();
-        const auto general_count = total_count - inventory.bounded_helper_executable_count;
-        if (device.is_cuda() && inventory.cuda_arrival_owners.ownerCount() > general_count)
+        const auto general_pool_count = total_count - inventory.bounded_helper_executable_count;
+        if (inventory.bounded_megakernel_executable_count > general_pool_count)
+            throw std::invalid_argument("Bounded megakernel executable census exceeds its general executable slots");
+        if (inventory.bounded_micro_helper_executable_count > inventory.bounded_helper_executable_count)
+            throw std::invalid_argument("Bounded micro-helper executable census exceeds its helper executable slots");
+        if (device.is_cuda() && inventory.cuda_arrival_owners.ownerCount() > general_pool_count)
             throw std::invalid_argument("CUDA arrival executable census exceeds its base executable slots");
+        const auto general_count = general_pool_count - inventory.bounded_megakernel_executable_count;
         const auto general_bytes = captured_graph_memory_detail::checkedMultiply(
             general_count,
             GPUGraphMemoryContract::reservationBytesPerExecutable(device),
             "Captured graph resident memory reservation overflows size_t");
-        const auto helper_bytes = captured_graph_memory_detail::checkedMultiply(
-            inventory.bounded_helper_executable_count,
+        const auto megakernel_bytes = captured_graph_memory_detail::checkedMultiply(
+            inventory.bounded_megakernel_executable_count,
+            GPUGraphMemoryContract::reservationBytesPerExecutable(
+                device, GPUGraphExecutableClass::BoundedMegakernel),
+            "Captured graph megakernel memory reservation overflows size_t");
+        const auto full_helper_count =
+            inventory.bounded_helper_executable_count - inventory.bounded_micro_helper_executable_count;
+        const auto full_helper_bytes = captured_graph_memory_detail::checkedMultiply(
+            full_helper_count,
             GPUGraphMemoryContract::reservationBytesPerExecutable(
                 device, GPUGraphExecutableClass::BoundedFlatHelper),
             "Captured graph helper memory reservation overflows size_t");
-        if (helper_bytes > std::numeric_limits<std::size_t>::max() - general_bytes)
+        // Tiny 1-to-6-node flat helpers share CUDA's 2 MiB flat-helper pool slabs
+        // (measured 1.0 MiB aggregate across all flat helpers on sm_86); 256 KiB/slot
+        // preserves >20x aggregate headroom over observed driver pool growth.
+        constexpr std::size_t kCUDABoundedMicroHelperReservationBytes = 256ULL * 1024ULL;
+        const auto micro_helper_bytes = captured_graph_memory_detail::checkedMultiply(
+            inventory.bounded_micro_helper_executable_count,
+            device.is_cuda()
+                ? kCUDABoundedMicroHelperReservationBytes
+                : GPUGraphMemoryContract::reservationBytesPerExecutable(
+                      device, GPUGraphExecutableClass::BoundedFlatHelper),
+            "Captured graph micro-helper memory reservation overflows size_t");
+        if (micro_helper_bytes > std::numeric_limits<std::size_t>::max() - full_helper_bytes)
+            throw std::overflow_error(
+                "Captured graph helper family memory reservation overflows size_t");
+        const auto helper_bytes = full_helper_bytes + micro_helper_bytes;
+        if (megakernel_bytes > std::numeric_limits<std::size_t>::max() - general_bytes)
             throw std::overflow_error(
                 "Captured graph family memory reservation overflows size_t");
-        const auto base_bytes = general_bytes + helper_bytes;
+        const auto general_and_mega_bytes = general_bytes + megakernel_bytes;
+        if (helper_bytes > std::numeric_limits<std::size_t>::max() - general_and_mega_bytes)
+            throw std::overflow_error(
+                "Captured graph family memory reservation overflows size_t");
+        const auto base_bytes = general_and_mega_bytes + helper_bytes;
         const auto arrival_bytes = device.is_cuda() ? inventory.cuda_arrival_owners.reservationBytes() : 0u;
         if (arrival_bytes > std::numeric_limits<std::size_t>::max() - base_bytes)
             throw std::overflow_error("Captured graph family with CUDA arrivals overflows size_t");

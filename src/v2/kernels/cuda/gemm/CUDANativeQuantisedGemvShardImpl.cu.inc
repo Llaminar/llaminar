@@ -2544,6 +2544,251 @@ namespace
 #endif
     }
 
+    /**
+     * @brief Single-launch direct-publish tensor-core verifier kernel for large M.
+     *
+     * When M is large enough (e.g., M=256..1024 shifted prefill) that the (N, M)
+     * tile grid alone saturates every SM with >= 4 waves, each warp executes all
+     * `kb` serial-M1 K-partitions in exact ascending order in registers and writes
+     * directly to `d_C`. This is bitwise identical (0-ULP) to splitting across
+     * `grid.z = kb` into `d_partials` + `nativeQuantisedGemv_reduce_small_m`, while
+     * eliminating partial-buffer HBM traffic, multi-tile row loops, and reducer launches.
+     */
+    template <uint8_t CB, class Rows = llaminar2::DeviceRowRange>
+    __global__ __launch_bounds__(128, 4) void nativeQuantisedGemvTensorCoreDirectPublish(
+        const int8_t *__restrict__ d_A_int8,
+        const uint8_t *__restrict__ d_payload,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+        float *__restrict__ d_C,
+        const float *__restrict__ d_scales_A,
+        const float *__restrict__ d_C_existing,
+        const float *__restrict__ d_bias,
+        int M,
+        int N,
+        int K,
+        int kb,
+        float alpha,
+        float beta,
+        Rows rows)
+    {
+#if __CUDA_ARCH__ >= 800
+        constexpr int kRows = 16;
+        constexpr int kColumns = 8;
+        constexpr int kWarpsPerBlock = 4;
+        const int warp = threadIdx.x / warpSize;
+        const int lane = threadIdx.x % warpSize;
+        const int column_base = (blockIdx.x * kWarpsPerBlock + warp) * kColumns;
+        llaminar2::ProjectionWorkCursor rowWork(rows, int(blockIdx.y), int(gridDim.y), kRows);
+        int row_base, active_m;
+        while (rowWork.next(row_base, active_m))
+        {
+            if (column_base >= N)
+                return;
+            const int blocks_per_row = K / BLOCK_K;
+            const int blocks_per_split = (blocks_per_row + kb - 1) / kb;
+
+            using Traits = llaminar2::cuda_native_quantised::CodebookTraits<CB>;
+            constexpr bool kStageMetadata = (CB != 19);
+            constexpr bool kNeedsSums =
+                Traits::is_asymmetric || Traits::is_dual_scale_asym || Traits::is_iq1_m;
+            __shared__ __align__(16) int8_t shared_a[kWarpsPerBlock][kRows * BLOCK_K];
+            __shared__ __align__(16) int8_t shared_b[kWarpsPerBlock][kColumns * BLOCK_K];
+            __shared__ float shared_scale_a[kWarpsPerBlock][kStageMetadata ? kRows : 1];
+            __shared__ uint16_t shared_primary[kWarpsPerBlock][kStageMetadata ? kColumns : 1];
+            __shared__ uint16_t shared_secondary[kWarpsPerBlock][(kStageMetadata && Traits::requires_secondary_metadata) ? kColumns : 1];
+            __shared__ uint32_t shared_emin[kWarpsPerBlock][Traits::is_dual_scale_asym ? kColumns : 1];
+            __shared__ uint16_t shared_iq1m_qh[kWarpsPerBlock][Traits::is_iq1_m ? kColumns : 1];
+            __shared__ int shared_sub_sums[kWarpsPerBlock][kNeedsSums ? (kRows * 4) : 1];
+            int8_t *warp_a = shared_a[warp];
+            int8_t *warp_b = shared_b[warp];
+
+            float total_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int split_index = 0; split_index < kb; ++split_index)
+            {
+                const int block_begin = split_index * blocks_per_split;
+                const int block_end = min(blocks_per_row, block_begin + blocks_per_split);
+                float accumulator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int block = block_begin; block < block_end; ++block)
+                {
+                    const int local_row = lane >> 1;
+                    const int half = lane & 1;
+                    const int global_row = row_base + local_row;
+                    int4 activation = make_int4(0, 0, 0, 0);
+                    if (global_row < active_m)
+                    {
+                        activation = *reinterpret_cast<const int4 *>(
+                            d_A_int8 + static_cast<size_t>(global_row) * K +
+                            block * BLOCK_K + half * sizeof(int4));
+                    }
+                    *reinterpret_cast<int4 *>(
+                        warp_a + local_row * BLOCK_K + half * sizeof(int4)) = activation;
+                    if constexpr (kNeedsSums)
+                    {
+                        const int s0 = __dp4a(activation.y, 0x01010101, __dp4a(activation.x, 0x01010101, 0));
+                        const int s1 = __dp4a(activation.w, 0x01010101, __dp4a(activation.z, 0x01010101, 0));
+                        shared_sub_sums[warp][local_row * 4 + half * 2] = s0;
+                        shared_sub_sums[warp][local_row * 4 + half * 2 + 1] = s1;
+                    }
+                    if constexpr (kStageMetadata)
+                    {
+                        if (half == 0)
+                        {
+                            shared_scale_a[warp][local_row] = (global_row < active_m)
+                                ? d_scales_A[static_cast<size_t>(global_row) * blocks_per_row + block]
+                                : 0.0f;
+                        }
+                    }
+
+                    llaminar2::cuda_native_quantised::decodeMmaBFragment32Lane<CB>(
+                        d_payload, warp_b, block, N, column_base, lane);
+
+                    if constexpr (kStageMetadata)
+                    {
+                        if (lane < kColumns)
+                        {
+                            const int col = column_base + lane;
+                            uint16_t prim = 0u, sec = 0u, qh = 0u;
+                            uint32_t emin = 0u;
+                            if (col < N)
+                            {
+                                const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CB>(
+                                    d_meta, ::llaminar2::native_quantised_scale::blockMajorAddress(d_meta, block, col, N));
+                                prim = words.primary;
+                                sec = words.secondary;
+                                emin = words.emin;
+                                if constexpr (Traits::is_iq1_m)
+                                {
+                                    const uint8_t *pay = d_payload +
+                                        (static_cast<size_t>(block) * N + col) * Traits::payload_bytes;
+                                    qh = static_cast<uint16_t>(pay[4]) | (static_cast<uint16_t>(pay[5]) << 8);
+                                }
+                            }
+                            shared_primary[warp][lane] = prim;
+                            if constexpr (Traits::requires_secondary_metadata)
+                                shared_secondary[warp][lane] = sec;
+                            if constexpr (Traits::is_dual_scale_asym)
+                                shared_emin[warp][lane] = emin;
+                            if constexpr (Traits::is_iq1_m)
+                                shared_iq1m_qh[warp][lane] = qh;
+                        }
+                    }
+                    __syncwarp();
+
+                    uint32_t a_fragment[4];
+                    uint32_t b_fragment[2];
+                    loadVerifierMmaA(
+                        a_fragment,
+                        reinterpret_cast<const int *>(warp_a),
+                        lane);
+                    loadVerifierMmaB(
+                        b_fragment,
+                        reinterpret_cast<const int *>(warp_b),
+                        lane);
+
+                    int dot_lo[4] = {0, 0, 0, 0};
+                    int dot_hi[4] = {0, 0, 0, 0};
+                    if constexpr (Traits::is_dual_scale)
+                    {
+                        const uint32_t b_lo[2] = {b_fragment[0], 0u};
+                        const uint32_t b_hi[2] = {0u, b_fragment[1]};
+                        verifierMmaM16N8K32(dot_lo, a_fragment, b_lo);
+                        verifierMmaM16N8K32(dot_hi, a_fragment, b_hi);
+                    }
+                    else
+                    {
+                        verifierMmaM16N8K32(dot_lo, a_fragment, b_fragment);
+                    }
+
+#pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                    {
+                        const int local_row_f = verifierMmaFragmentRow(lane, element);
+                        const int local_col_f = verifierMmaFragmentColumn(lane, element);
+                        const int row = row_base + local_row_f;
+                        const int column = column_base + local_col_f;
+                        if (row >= active_m || column >= N)
+                            continue;
+
+                        if constexpr (!kStageMetadata)
+                        {
+                            const float scale_a = d_scales_A[static_cast<size_t>(row) * blocks_per_row + block];
+                            const uint16_t prim = d_meta.primary[static_cast<size_t>(block) * N + column];
+                            const float ws = llaminar2::cuda_native_quantised::fp16_bits_to_float(prim);
+                            const float contribution =
+                                llaminar2::device_native_quantised_contract::singleScaleBlock(
+                                    dot_lo[element], ws, scale_a);
+                            accumulator[element] = __fadd_rn(accumulator[element], contribution);
+                        }
+                        else
+                        {
+                            int sg0 = 0, sg1 = 0, sg2 = 0, sg3 = 0, sum_lo = 0, sum_hi = 0, sum_a = 0;
+                            if constexpr (kNeedsSums)
+                            {
+                                sg0 = shared_sub_sums[warp][local_row_f * 4 + 0];
+                                sg1 = shared_sub_sums[warp][local_row_f * 4 + 1];
+                                sg2 = shared_sub_sums[warp][local_row_f * 4 + 2];
+                                sg3 = shared_sub_sums[warp][local_row_f * 4 + 3];
+                                sum_lo = sg0 + sg1;
+                                sum_hi = sg2 + sg3;
+                                sum_a = sum_lo + sum_hi;
+                            }
+                            const uint16_t sec_bits = Traits::requires_secondary_metadata ? shared_secondary[warp][local_col_f] : uint16_t{0};
+                            const uint32_t emin_bits = Traits::is_dual_scale_asym ? shared_emin[warp][local_col_f] : 0u;
+                            const uint16_t iq1m_qh = Traits::is_iq1_m ? shared_iq1m_qh[warp][local_col_f] : uint16_t{0};
+                            const float contribution =
+                                llaminar2::cuda_native_quantised::
+                                    native_quantised_block_contribution_from_reduced_terms_rn<CB>(
+                                        dot_lo[element],
+                                        dot_hi[element],
+                                        shared_scale_a[warp][local_row_f],
+                                        shared_primary[warp][local_col_f],
+                                        sec_bits,
+                                        emin_bits,
+                                        sum_a,
+                                        sum_lo,
+                                        sum_hi,
+                                        iq1m_qh,
+                                        sg0,
+                                        sg1,
+                                        sg2,
+                                        sg3);
+                            accumulator[element] = __fadd_rn(accumulator[element], contribution);
+                        }
+                    }
+                    __syncwarp();
+                }
+
+#pragma unroll
+                for (int element = 0; element < 4; ++element)
+                {
+                    total_acc[element] = __fadd_rn(total_acc[element], __fmul_rn(alpha, accumulator[element]));
+                }
+            }
+
+#pragma unroll
+            for (int element = 0; element < 4; ++element)
+            {
+                const int row = row_base + verifierMmaFragmentRow(lane, element);
+                const int column = column_base + verifierMmaFragmentColumn(lane, element);
+                if (row < active_m && column < N)
+                {
+                    float sum = total_acc[element];
+                    const size_t out_idx = static_cast<size_t>(row) * N + column;
+                    if (beta != 0.0f && d_C_existing)
+                        sum = __fadd_rn(sum, __fmul_rn(beta, d_C_existing[out_idx]));
+                    if (d_bias)
+                        sum = __fadd_rn(sum, d_bias[column]);
+                    d_C[out_idx] = sum;
+                }
+            }
+        }
+#else
+        (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C; (void)d_scales_A;
+        (void)d_C_existing; (void)d_bias; (void)M; (void)N; (void)K; (void)kb;
+        (void)alpha; (void)beta; (void)rows;
+#endif
+    }
+
     using llaminar2::cuda::GroupedDp4aLaunchGeometry;
 
     /**
@@ -2877,16 +3122,15 @@ namespace
          * make a four-row vocabulary head stream the complete weights twice.
          * Only true KPAR policies need the geometry-derived scratch bound.
          */
-        const int desired_tile_rows = MATCH_WIDE_SERIAL
-            ? llaminar2::nativeQuantisedScratchlessBatchInvariantTileRows(M)
-            : llaminar2::nativeQuantisedBatchInvariantTileRows(M, N, K);
         const int workspace_tile_rows = [&]
         {
             if constexpr (MATCH_WIDE_SERIAL)
-                return desired_tile_rows;
+                return llaminar2::nativeQuantisedScratchlessBatchInvariantTileRows(M);
+            // Bound the grouped row tile by the actual bound KPAR partials capacity
+            // for the exact active k-partition count (not the worst-case K/32 cap).
             return workspaceBoundedKparTileRows(
                 gemv_ctx,
-                desired_tile_rows,
+                M,
                 kb_capped,
                 N);
         }();
@@ -3058,11 +3302,45 @@ namespace
             }
         }
 
-        const int desired_tile_rows =
-            llaminar2::nativeQuantisedBatchInvariantTileRows(M, N, K);
+        // When M > 16 and the (N, M) tile grid already saturates the GPU with >= 4 waves,
+        // accumulate the exact ascending kb K-partitions in registers and publish directly
+        // to d_C in a single launch (0-ULP identical, zero KPAR partials, zero tile loop).
+        const int direct_grid_x = (N + 31) / 32;
+        const int direct_grid_y = (M + 15) / 16;
+        const int sm_count = querySmCount(gemv_ctx);
+        if (M > 16 && static_cast<size_t>(direct_grid_x) * static_cast<size_t>(direct_grid_y) >=
+                          static_cast<size_t>(std::max(1, sm_count)) * 4u)
+        {
+            nativeQuantisedGemvTensorCoreDirectPublish<CB><<<
+                dim3(direct_grid_x, direct_grid_y, 1),
+                128,
+                0,
+                stream>>>(
+                d_A_int8,
+                d_payload,
+                d_meta,
+                d_C,
+                d_scales_A,
+                d_C_existing,
+                d_bias,
+                M,
+                N,
+                K,
+                kb,
+                alpha,
+                beta,
+                rows);
+            if (cudaGetLastError() != cudaSuccess)
+                return std::nullopt;
+            return TensorCoreVerifierPublication::OrderedSinglePartition;
+        }
+
+        // Size the grouped row tile directly from the bound KPAR partials capacity
+        // for the exact active k-partition count (kb), avoiding unnecessary multi-tile
+        // launch fragmentation when M is large (e.g. M=256 shifted prefill) and kb is small.
         const int workspace_tile_rows = workspaceBoundedKparTileRows(
             gemv_ctx,
-            desired_tile_rows,
+            M,
             kb,
             N);
         if (workspace_tile_rows <= 0)

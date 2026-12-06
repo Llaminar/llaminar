@@ -105,7 +105,10 @@ namespace
         Q5_Q8 = 2,
         Q6_Q6 = 3,
         Q5_Q5 = 4,
-        General = 5
+        Q5_Q6_Q8 = 5,
+        Q5_Q6_Q5 = 6,
+        Q5_Q6_Q6 = 7,
+        General = 8
     };
 
     /**
@@ -289,19 +292,43 @@ namespace
     }
 
     /**
-     * @brief Exact FP16RNE alpha/beta dot product matching short_half_projection_group_kernel.
+     * @brief Exact floating alpha/beta dot product (FP16RNE, BF16, FP16, FP32) matching
+     *        short_half_projection_group_kernel and verifierFloatingRowProjection (0-ULP).
      */
     __device__ __forceinline__ void completeHalfControlRow(
+        const float *mixed_fp32,
         const __half *mixed_fp16,
-        const std::uint16_t *weight_row,
+        const void *weight_row,
+        CUDARetainedGDNControlType ctrl_type,
         float *output,
         float *partials_flat)
     {
         const unsigned tid = threadIdx.x;
-        const auto *b = reinterpret_cast<const __half *>(weight_row);
         float sum = 0.0f;
-        for (unsigned j = tid; j < kHidden; j += kThreads)
-            sum += __half2float(mixed_fp16[j]) * __half2float(b[j]);
+        if (ctrl_type == CUDARetainedGDNControlType::FP16RNE)
+        {
+            const auto *b = static_cast<const __half *>(weight_row);
+            for (unsigned j = tid; j < kHidden; j += kThreads)
+                sum += __half2float(mixed_fp16[j]) * __half2float(b[j]);
+        }
+        else if (ctrl_type == CUDARetainedGDNControlType::BF16)
+        {
+            const auto *b = static_cast<const std::uint16_t *>(weight_row);
+            for (unsigned j = tid; j < kHidden; j += kThreads)
+                sum += mixed_fp32[j] * __uint_as_float(static_cast<std::uint32_t>(b[j]) << 16);
+        }
+        else if (ctrl_type == CUDARetainedGDNControlType::FP16)
+        {
+            const auto *b = static_cast<const std::uint16_t *>(weight_row);
+            for (unsigned j = tid; j < kHidden; j += kThreads)
+                sum += mixed_fp32[j] * __half2float(__ushort_as_half(b[j]));
+        }
+        else
+        {
+            const auto *b = static_cast<const float *>(weight_row);
+            for (unsigned j = tid; j < kHidden; j += kThreads)
+                sum += mixed_fp32[j] * b[j];
+        }
         partials_flat[tid] = sum;
         __syncthreads();
         if (tid < 32u)
@@ -551,9 +578,12 @@ namespace
         constexpr uint8_t kQkvCb =
             (Mode == GDNCodebookMode::Q8Only) ? 19u :
             (Mode == GDNCodebookMode::Q6_Q8 || Mode == GDNCodebookMode::Q6_Q6) ? 8u : 7u;
+        constexpr uint8_t kZCb =
+            (Mode == GDNCodebookMode::Q5_Q6_Q8 || Mode == GDNCodebookMode::Q5_Q6_Q5 ||
+             Mode == GDNCodebookMode::Q5_Q6_Q6) ? 8u : kQkvCb;
         constexpr uint8_t kOutCb =
-            (Mode == GDNCodebookMode::Q6_Q6) ? 8u :
-            (Mode == GDNCodebookMode::Q5_Q5) ? 7u : 19u;
+            (Mode == GDNCodebookMode::Q6_Q6 || Mode == GDNCodebookMode::Q5_Q6_Q6) ? 8u :
+            (Mode == GDNCodebookMode::Q5_Q5 || Mode == GDNCodebookMode::Q5_Q6_Q5) ? 7u : 19u;
 
         __shared__ CUDARetainedGDNShared shared;
         auto grid = cooperative_groups::this_grid();
@@ -640,7 +670,7 @@ namespace
                         }
                         else
                         {
-                            completeFastTile32<kQkvCb, false>(
+                            completeFastTile32<kZCb, false>(
                                 args.z, (tile - qkv_tiles) << 5, shared.p2.act_codes, shared.p2.act_scales,
                                 shared.p2.partials);
                         }
@@ -648,21 +678,28 @@ namespace
                 }
             }
 
-            // Tail-shadow FP16RNE Alpha & Beta rows on CTAs with spare capacity (e.g. 40 CTAs on TP2).
+            // Tail-shadow FP16RNE/BF16/FP16/FP32 Alpha & Beta rows on CTAs with spare capacity.
             if (h_begin < h_end)
             {
-                for (unsigned idx = tid; idx < kHidden; idx += kThreads)
-                    shared.p2.mixed_fp16[idx] = __float2half_rn(mixed[idx]);
-                __syncthreads();
+                if (args.half.alpha_type == CUDARetainedGDNControlType::FP16RNE ||
+                    args.half.beta_type == CUDARetainedGDNControlType::FP16RNE)
+                {
+                    for (unsigned idx = tid; idx < kHidden; idx += kThreads)
+                        shared.p2.mixed_fp16[idx] = __float2half_rn(mixed[idx]);
+                    __syncthreads();
+                }
                 float *partials_flat = &shared.p2.partials[0][0];
                 for (unsigned h = h_begin; h < h_end; ++h)
                 {
                     const bool is_beta = h >= static_cast<unsigned>(args.half.heads);
                     const unsigned row = is_beta ? (h - static_cast<unsigned>(args.half.heads)) : h;
-                    const std::uint16_t *w_row = (is_beta ? args.half.beta_weights : args.half.alpha_weights) +
-                        static_cast<std::size_t>(row) * kHidden;
+                    const auto ctrl_type = is_beta ? args.half.beta_type : args.half.alpha_type;
+                    const std::size_t elem_bytes = (ctrl_type == CUDARetainedGDNControlType::FP32) ? 4u : 2u;
+                    const void *w_row = static_cast<const unsigned char *>(
+                        is_beta ? args.half.beta_weights : args.half.alpha_weights) +
+                        static_cast<std::size_t>(row) * kHidden * elem_bytes;
                     float *out_ptr = (is_beta ? args.half.beta_output : args.half.alpha_output) + row;
-                    completeHalfControlRow(shared.p2.mixed_fp16, w_row, out_ptr, partials_flat);
+                    completeHalfControlRow(mixed, shared.p2.mixed_fp16, w_row, ctrl_type, out_ptr, partials_flat);
                 }
             }
         }
@@ -1171,26 +1208,31 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
     }
 
     const bool hc_q8 = isCanonicalQ8Matrix(hc.down) && isCanonicalQ8Matrix(hc.up.weights);
+    const uint8_t qkv_cb = invocation.qkv.weights.codebook_id;
+    const uint8_t z_cb = invocation.z.weights.codebook_id;
+    const uint8_t out_cb = invocation.ssm_out.weights.codebook_id;
     const bool qkv_z_q8 = isCanonicalQ8Matrix(invocation.qkv.weights) && isCanonicalQ8Matrix(invocation.z.weights);
-    const bool qkv_z_q6 = invocation.qkv.weights.codebook_id == 8u && invocation.z.weights.codebook_id == 8u;
-    const bool qkv_z_q5 = invocation.qkv.weights.codebook_id == 7u && invocation.z.weights.codebook_id == 7u;
     const bool out_q8 = isCanonicalQ8Matrix(invocation.ssm_out.weights);
-    const bool out_q6 = invocation.ssm_out.weights.codebook_id == 8u;
-    const bool out_q5 = invocation.ssm_out.weights.codebook_id == 7u;
 
     GDNCodebookMode mode = GDNCodebookMode::General;
     if (hc_q8)
     {
         if (qkv_z_q8 && out_q8)
             mode = GDNCodebookMode::Q8Only;
-        else if (qkv_z_q6 && out_q8)
+        else if (qkv_cb == 8u && z_cb == 8u && out_q8)
             mode = GDNCodebookMode::Q6_Q8;
-        else if (qkv_z_q5 && out_q8)
+        else if (qkv_cb == 7u && z_cb == 7u && out_q8)
             mode = GDNCodebookMode::Q5_Q8;
-        else if (qkv_z_q6 && out_q6)
+        else if (qkv_cb == 8u && z_cb == 8u && out_cb == 8u)
             mode = GDNCodebookMode::Q6_Q6;
-        else if (qkv_z_q5 && out_q5)
+        else if (qkv_cb == 7u && z_cb == 7u && out_cb == 7u)
             mode = GDNCodebookMode::Q5_Q5;
+        else if (qkv_cb == 7u && z_cb == 8u && out_q8)
+            mode = GDNCodebookMode::Q5_Q6_Q8;
+        else if (qkv_cb == 7u && z_cb == 8u && out_cb == 7u)
+            mode = GDNCodebookMode::Q5_Q6_Q5;
+        else if (qkv_cb == 7u && z_cb == 8u && out_cb == 8u)
+            mode = GDNCodebookMode::Q5_Q6_Q6;
     }
 
     const bool value_major = (invocation.state_layout == GDNRecurrenceStateLayout::ValueMajorKeyContiguous);
@@ -1207,6 +1249,12 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q6_Q6>);
         case GDNCodebookMode::Q5_Q5:
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q5>);
+        case GDNCodebookMode::Q5_Q6_Q8:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q6_Q8>);
+        case GDNCodebookMode::Q5_Q6_Q5:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q6_Q5>);
+        case GDNCodebookMode::Q5_Q6_Q6:
+            return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::Q5_Q6_Q6>);
         default:
             return reinterpret_cast<const void *>(&cudaRetainedGDNKernel<Layout, GDNCodebookMode::General>);
         }

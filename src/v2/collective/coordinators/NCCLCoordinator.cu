@@ -2105,9 +2105,9 @@ namespace llaminar2
             last_error_ = "CUDA peer-push resources not ready for fused FP32-via-FP16 allreduce";
             return false;
         }
-        if (count == 0 || count > rankOrderedPushMaxElements)
+        if (count == 0)
         {
-            last_error_ = "CUDA fused FP32-via-FP16 peer-push count out of admitted range";
+            last_error_ = "CUDA fused FP32-via-FP16 peer-push count must be positive";
             return false;
         }
         const bool use_rows = !live_rows.empty();
@@ -2162,7 +2162,7 @@ namespace llaminar2
             !rank_ordered_attachment_ ||
             device_idx < 0 || device_idx >= num_devices_ ||
             !buffer || !stream ||
-            count == 0 || count > rankOrderedPushMaxElements)
+            count == 0)
         {
             last_error_ = "CUDA fused FP32-via-FP16 single-device peer-push invalid state or arguments";
             return false;

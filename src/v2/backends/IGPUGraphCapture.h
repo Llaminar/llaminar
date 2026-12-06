@@ -981,17 +981,22 @@ namespace llaminar2
         {
             if (error)
                 error->clear();
-            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+            const std::size_t max_nodes =
+                GPUGraphMemoryContract::maxNodeCountForClass(executable_class);
+            if (max_nodes == 0u)
                 return true;
-            if (nodeCount() == 0u ||
-                nodeCount() > GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes)
+            if (nodeCount() == 0u || nodeCount() > max_nodes)
             {
                 if (error)
-                    *error = "Bounded flat helper exceeds its native-node contract: nodes=" +
+                    *error = (GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class)
+                                  ? "Bounded flat helper exceeds its native-node contract: nodes="
+                                  : "Bounded megakernel exceeds its native-node contract: nodes=") +
                              std::to_string(nodeCount()) + " limit=" +
-                             std::to_string(GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes);
+                             std::to_string(max_nodes);
                 return false;
             }
+            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+                return true;
             return validateFlatHelperNodeKinds(error);
         }
 

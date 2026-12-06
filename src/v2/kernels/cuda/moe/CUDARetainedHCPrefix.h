@@ -23,6 +23,9 @@ namespace llaminar2::cuda::moe
     /** @brief Original public serial CUDA reduction mode for HC Down. */
     enum class HCDownFold : uint8_t { Direct, OrderedPartitions };
 
+    /** @brief Weight encoding for optional [4, 4H] HC injection weights. */
+    enum class RetainedHCInjectionType : uint8_t { FP32 = 0, FP16 = 1, BF16 = 2 };
+
     /** @brief Original post-attention HC operands sealed before recording the resident kernel. */
     struct RetainedHCPrefix
     {
@@ -38,8 +41,9 @@ namespace llaminar2::cuda::moe
         GPUHCDownOutputView down_publication; ///< Original activated values and paired Q8 Up input.
         GPUQ8ResidualCorrectionArgs up; ///< Original Up weights and independently rounded Q8 terms.
         float* mixed; ///< Original H-wide read for the local router and shared FFN.
-        const float* injection_weights = nullptr; ///< Optional original FP32 [4, 4H] injection weights.
+        const void* injection_weights = nullptr; ///< Optional original FP32/FP16/BF16 [4, 4H] injection weights.
         float* injection_output = nullptr; ///< Optional original FP32 [4] injection logits.
+        RetainedHCInjectionType injection_type = RetainedHCInjectionType::FP32;
         bool has_previous_write = true; ///< True when write publishes norm.input; false for PublishedTrunk.
     };
 

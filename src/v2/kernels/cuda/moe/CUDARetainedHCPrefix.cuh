@@ -347,10 +347,28 @@ namespace llaminar2::cuda::moe
     {
         const unsigned tid = threadIdx.x;
         constexpr unsigned k = 4u * Hidden;
-        const float* w_row = prefix.injection_weights + static_cast<std::size_t>(row) * k;
         float sum = 0.0f;
-        for (unsigned j = tid; j < k; j += 256u)
-            sum += prefix.norm.output[j] * w_row[j];
+        if (prefix.injection_type == RetainedHCInjectionType::BF16)
+        {
+            const auto* w_row = static_cast<const std::uint16_t*>(prefix.injection_weights) +
+                                static_cast<std::size_t>(row) * k;
+            for (unsigned j = tid; j < k; j += 256u)
+                sum += prefix.norm.output[j] * __uint_as_float(static_cast<std::uint32_t>(w_row[j]) << 16);
+        }
+        else if (prefix.injection_type == RetainedHCInjectionType::FP16)
+        {
+            const auto* w_row = static_cast<const std::uint16_t*>(prefix.injection_weights) +
+                                static_cast<std::size_t>(row) * k;
+            for (unsigned j = tid; j < k; j += 256u)
+                sum += prefix.norm.output[j] * __half2float(__ushort_as_half(w_row[j]));
+        }
+        else
+        {
+            const auto* w_row = static_cast<const float*>(prefix.injection_weights) +
+                                static_cast<std::size_t>(row) * k;
+            for (unsigned j = tid; j < k; j += 256u)
+                sum += prefix.norm.output[j] * w_row[j];
+        }
         partials[tid] = sum;
         __syncthreads();
         if (tid < 32u)
