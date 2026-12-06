@@ -9,6 +9,7 @@
  */
 #include "CUDADeepSeekV4PrefillPostAttentionProgram.cuh"
 #include "CUDADeepSeekV4PrefillPostAttention.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/moe/DeviceMoERuntimeABI.h"
 #include <cmath>
 #include <limits>
@@ -303,10 +304,13 @@ namespace llaminar2::deepseek4::cuda
          * @param rows,width Exact admitted row and model width geometry.
          * @param input Original normalized hidden bank.
          * @param combined,routed Separate result banks that must not alias shared Down.
+         * @param fixedKDouble Counted device-only prefill on sm_90 selects the certified FP64
+         *        fixed-K shared Gate/Up/Down policy; every other owner (colocated-CPU hosted
+         *        prefill, the fixed draft) keeps the original FP32 chain.
          * @return Immutable shared projection operands for either local graph owner.
          */
         post::NativeDenseSharedPrefill bindDenseSharedPrefill(DeviceId device, const DenseSharedPrefillBinding &s,
-            int rows, int width, const float *input, const float *combined, const float *routed)
+            int rows, int width, const float *input, const float *combined, const float *routed, bool fixedKDouble)
         {
             post::NativeDenseSharedPrefill shared{};
             if (s.gate.columns <= 0 || s.gate.columns != s.up.columns || s.down.columns != width ||
@@ -321,6 +325,17 @@ namespace llaminar2::deepseek4::cuda
             shared.down.reduction = static_cast<unsigned>(s.gate.columns);
             post::wave::bindResidentProjection(shared.down, device, s.down.weights, s.down.output, width, rows);
             shared.operandLimit = s.activation.operandLimit();
+            if (fixedKDouble)
+            {
+                // Dense shared exists only under the counted row authority
+                // (the exact verifier binds its native triplet instead).
+                // Certified by the real KLD panel on device-only topologies only:
+                // the colocated-CPU hosted lane failed the unchanged hosted gates.
+                const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+                const bool hopper = hardware.sm_major == 9 && hardware.sm_minor == 0;
+                shared.gateUp.fixedKDouble = hopper && !shared.gateUp.packs;
+                shared.down.fixedKDouble = hopper && !shared.down.packs;
+            }
             if (shared.gateUp.packs || shared.down.packs)
             {
                 const auto stride = std::max(shared.gateUp.packs ? width : 0, shared.down.packs ? s.gate.columns : 0);
@@ -539,7 +554,8 @@ namespace llaminar2::deepseek4::cuda
         post::NativeDenseSharedPrefill shared{};
         if (b.shared)
             shared = bindDenseSharedPrefill(device, *b.shared, rows, width, b.ffnRead.output,
-                b.combined.data(), b.routed.routed.data());
+                b.combined.data(), b.routed.routed.data(),
+                !std::holds_alternative<ColocatedCPUPostAttention>(b.boundary));
         post::NativeSharedVerifier verifierShared{};
         if (b.verifierShared)
         {

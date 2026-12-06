@@ -70,6 +70,13 @@ namespace llaminar2::cuda::resident_projection
         unsigned count = 0;
         unsigned reduction = 0;
         bool packs = false;
+        /**
+         * Counted Hopper prefill only: BF16 weights use the fixed-K64 FP64
+         * partition policy (CUDAResidentFixedKDoubleTile.cuh) instead of the
+         * original FP32 chain. Host preparation sets it; decode, draft and
+         * verifier waves never do. The prefix-cache identity names the policy.
+         */
+        bool fixedKDouble = false;
     };
 
     /** @return Whether every packed projection belongs to the exact Q8_0 dense tile domain. */
@@ -87,8 +94,12 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /** @return Positive live output tiles for the exact prepared representation. */
-    __device__ __host__ inline unsigned residentProjectionTiles(const ResidentProjection &p, unsigned rows)
+    __device__ __host__ inline unsigned residentProjectionTiles(const ResidentProjection &p, unsigned rows,
+        bool fixedKDouble = false)
     {
+        if (fixedKDouble && p.kind == ResidentProjectionEncoding::BF16)
+            return bk::residentBK64Tiles(rows, fixed_double::wide::rows) *
+                bk::residentBK64Tiles(p.columns, fixed_double::wide::columns);
         if (p.kind == ResidentProjectionEncoding::Packed)
             return bk::residentBK64Tiles(rows, bk::ResidentBK64Geometry::rows) *
                 bk::residentBK64Tiles(p.columns, bk::ResidentBK64Geometry::columns);
@@ -101,7 +112,7 @@ namespace llaminar2::cuda::resident_projection
     __device__ __host__ unsigned residentProjectionWavePeak(const ResidentProjectionWave<Slots> &wave, unsigned rows)
     {
         unsigned work = 0;
-        for (unsigned i = 0; i < wave.count; ++i) work += residentProjectionTiles(wave.projections[i], rows);
+        for (unsigned i = 0; i < wave.count; ++i) work += residentProjectionTiles(wave.projections[i], rows, wave.fixedKDouble);
         const auto packCTAs = wave.packs ? bk::residentBK64Tiles(rows * (wave.reduction / 32u), kResidentProjectionWarps) : 0u;
         return work > packCTAs ? work : packCTAs;
     }
@@ -202,18 +213,40 @@ namespace llaminar2::cuda::resident_projection
     template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, unsigned Slots, class Input>
     __device__ __forceinline__ void publishResidentProjectionWaveTiles(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
-        Input input)
+        Input input, const float *matrixInput = nullptr)
     {
         unsigned begin = 0;
         for (unsigned i = 0u; i < wave.count; ++i)
         {
             const auto &p = wave.projections[i];
-            const unsigned total = residentProjectionTiles(p, rows), end = begin + total;
+            const unsigned total = residentProjectionTiles(p, rows, wave.fixedKDouble), end = begin + total;
+            const bool fixed = wave.fixedKDouble && p.kind == ResidentProjectionEncoding::BF16;
+            // The FP64 leaf stages a row-major FP32 bank; an expression input
+            // must be materialized by the caller before this wave.
+            if (fixed && !matrixInput) __trap();
             const unsigned first = (blockIdx.x + gridDim.x - begin % gridDim.x) % gridDim.x;
             for (unsigned task = begin + first; task < end; task += gridDim.x)
             {
                 const unsigned tile = task - begin;
-                if (p.kind == ResidentProjectionEncoding::Packed)
+                if (fixed)
+                {
+                    const auto cols = bk::residentBK64Tiles(p.columns, fixed_double::wide::columns);
+                    const unsigned firstRow = tile / cols * fixed_double::wide::rows;
+                    const unsigned remaining = rows - firstRow;
+                    const fixed_double::Projection matrix{.activation = matrixInput, .weight = p.floating,
+                        .output = p.output, .columns = p.columns, .reduction = wave.reduction,
+                        .activation_stride = wave.reduction, .output_stride = p.columns};
+                    // Ends after its last K-block barrier: scratch is free for the next task.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+                    (void)matrix; (void)remaining;
+                    __trap(); // fixedKDouble is bound only on counted sm_90.
+#else
+                    fixed_double::wide::bf16Tile(matrix, firstRow,
+                        remaining < fixed_double::wide::rows ? remaining : fixed_double::wide::rows,
+                        tile % cols * fixed_double::wide::columns, scratch.doubleWide);
+#endif
+                }
+                else if (p.kind == ResidentProjectionEncoding::Packed)
                 {
                     const auto cols = bk::residentBK64Tiles(p.columns, bk::ResidentBK64Geometry::columns);
                     bk::publishResidentBK64Tile<Domain>(p.packed, bank.codes, bank.scales, static_cast<int>(rows), tile / cols,
@@ -258,7 +291,8 @@ namespace llaminar2::cuda::resident_projection
             grid.sync();
         }
         publishResidentProjectionWaveTiles<Domain>(wave, bank, rows, scratch, grid,
-            [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; });
+            [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
+            wave.input);
     }
 
     /** @brief Bind a prepared projection and reject inconsistent wave ownership and flattened extent. */

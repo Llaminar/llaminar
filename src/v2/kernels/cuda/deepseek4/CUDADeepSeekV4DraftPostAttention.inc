@@ -246,7 +246,7 @@ PackedDraftPostAttentionProgram PackedDraftPostAttentionProgram::prepare(DeviceI
         b.routed.down.data(), b.routed.groupedWeights.data(), b.expertHiddenCodes.data(), b.expertHiddenScales.data(),
         s, experts, width);
     const auto shared = bindDenseSharedPrefill(device, b.shared, rows, width, b.ffnRead.output,
-        b.combined.data(), b.routed.routed.data());
+        b.combined.data(), b.routed.routed.data(), false); // the fixed draft keeps the original FP32 chain
     const NativeDraftPost args{attention, b.ffnMix, b.ffnRead, routes, routerBf16, routerFp32,
         {b.router.ids.data(), b.router.weights.data(), b.routed.expertCounts.data(), b.routed.expertOffsets.data(),
             b.routed.originalToGrouped.data(), b.routed.groupedRoutes.data(), b.routed.groupedWeights.data(), experts, topK},

@@ -4465,7 +4465,11 @@ namespace llaminar2
         if (config.flash_next)
             appendQwen4ExpArithmeticFingerprintFields(material.runtime, config.qfn_hc_up_activation, config.qfn_gdn_output_activation, config.qfn_fa_output_activation, config.qfn_gdn_qkv_activation, config.attention_phase_schedule);
         if (graph_builder_->architectureName() == "deepseek4" && state_.device_id.is_cuda())
+        {
             material.runtime.push_back({"deepseek4_prefill_output_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-partitions-v1"});
+            // Device-only counted prefill runs the FP64 shared expert; hosted keeps FP32.
+            material.runtime.push_back({"deepseek4_prefill_shared_arithmetic", "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
+        }
         material.topology = {
             {"first_layer_index", std::to_string(prefix_layout_.first_layer_index)},
             {"total_layers", std::to_string(prefix_layout_.total_layers)},

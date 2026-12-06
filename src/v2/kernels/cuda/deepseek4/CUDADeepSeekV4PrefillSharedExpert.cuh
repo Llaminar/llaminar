@@ -113,6 +113,19 @@ namespace llaminar2::deepseek4::cuda::post_attention
             }
             grid.sync();
         }
+        else if (a.down.fixedKDouble)
+        {
+            // Same clamp and SwiGLU expression, evaluated once per (row, k)
+            // instead of once per output column. The FP64 Down leaf stages
+            // this FP32 bank; gate is consumed by no later reader.
+            for (auto i = first; i < cells; i += stride)
+            {
+                float g = gate[i], u = up[i];
+                if (a.operandLimit > 0.0f) device_swiglu_contract::clampOperands(g, u, a.operandLimit);
+                gate[i] = swiglu(g, u);
+            }
+            grid.sync();
+        }
         else if (a.operandLimit > 0.0f)
         {
             for (auto i = first; i < cells; i += stride)
@@ -127,6 +140,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         wave::publishResidentProjectionWaveTiles<Domain>(a.down, a.bank, rows, scratch, grid, [&](unsigned r, unsigned k) {
             const auto i = static_cast<std::size_t>(r) * a.down.reduction + k;
             return swiglu(gate[i], up[i]);
-        });
+        }, a.down.fixedKDouble ? gate : nullptr);
     }
 }
