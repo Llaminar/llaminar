@@ -80,6 +80,7 @@ namespace
         quantizeTwoActivationBlocks(values, dst[0], dst[1], down_policy);
     }
 
+    /** @brief Fold an ordered K partial; callers' float spans need only float alignment. */
     inline void addOrdered64Floats(float *dst, const float *src, ISALevel isa) noexcept
     {
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -92,10 +93,10 @@ namespace
 #if defined(__AVX512F__)
         if (isa >= ISALevel::AVX512)
         {
-            _mm512_storeu_ps(dst, addOrderedAVX512(_mm512_loadu_ps(dst), _mm512_load_ps(src)));
-            _mm512_storeu_ps(dst + 16, addOrderedAVX512(_mm512_loadu_ps(dst + 16), _mm512_load_ps(src + 16)));
-            _mm512_storeu_ps(dst + 32, addOrderedAVX512(_mm512_loadu_ps(dst + 32), _mm512_load_ps(src + 32)));
-            _mm512_storeu_ps(dst + 48, addOrderedAVX512(_mm512_loadu_ps(dst + 48), _mm512_load_ps(src + 48)));
+            _mm512_storeu_ps(dst, addOrderedAVX512(_mm512_loadu_ps(dst), _mm512_loadu_ps(src)));
+            _mm512_storeu_ps(dst + 16, addOrderedAVX512(_mm512_loadu_ps(dst + 16), _mm512_loadu_ps(src + 16)));
+            _mm512_storeu_ps(dst + 32, addOrderedAVX512(_mm512_loadu_ps(dst + 32), _mm512_loadu_ps(src + 32)));
+            _mm512_storeu_ps(dst + 48, addOrderedAVX512(_mm512_loadu_ps(dst + 48), _mm512_loadu_ps(src + 48)));
             return;
         }
 #endif
@@ -105,7 +106,7 @@ namespace
             for (int seg = 0; seg < 8; ++seg)
             {
                 const int off = seg * 8;
-                _mm256_storeu_ps(dst + off, addOrderedAVX2(_mm256_loadu_ps(dst + off), _mm256_load_ps(src + off)));
+                _mm256_storeu_ps(dst + off, addOrderedAVX2(_mm256_loadu_ps(dst + off), _mm256_loadu_ps(src + off)));
             }
             return;
         }

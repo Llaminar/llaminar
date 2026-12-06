@@ -677,7 +677,12 @@ TEST(RetainedCPUMegakernelReplay, StandaloneMoESplitKAllCodebooksReplay)
             ref_act.data(), ref_act_q8.data(), 1, intermediate, inter_blocks, policy);
         runGemvOracle(k_down.packedWeights(), ref_act_q8.data(), ref_down.data(), p_down.span(), 1);
 
-        std::vector<float> splitk_buf(Kernel::kStandaloneMoESplitKScratchFloats, 0.0f);
+        // This public entry borrows float storage, not a SIMD-aligned bank.
+        // Force a valid offset that used to fault in the AVX2/AVX-512 fold.
+        std::vector<float> splitk_storage(Kernel::kStandaloneMoESplitKScratchFloats + 1, 0.0f);
+        const auto offset = (reinterpret_cast<std::uintptr_t>(splitk_storage.data()) & 31u) == 0 ? 1u : 0u;
+        const auto splitk_buf = std::span(splitk_storage).subspan(offset, Kernel::kStandaloneMoESplitKScratchFloats);
+        ASSERT_NE(reinterpret_cast<std::uintptr_t>(splitk_buf.data()) & 31u, 0u);
         for (const auto [threads, expected_split] : {std::pair{16, 2}, std::pair{32, 4}})
         {
             SCOPED_TRACE(::testing::Message() << "threads=" << threads);
