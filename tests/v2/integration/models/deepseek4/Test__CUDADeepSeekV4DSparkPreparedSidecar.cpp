@@ -1086,17 +1086,16 @@ void verifyOriginalCUDAOwners(Proof proof)
                         snapshot.size(), device.ordinal, stream));
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 };
-                auto exact = worker.worker()->createGraphCapture(stream);
-                ASSERT_TRUE(exact);
+                const auto createOwner = [&] { return worker.worker()->createGraphCapture(stream); };
                 const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
                 ASSERT_TRUE(i);
-                recordDSparkCUDAGreedyTargetBody(*exact, *children[2], *backend, device, arena,
-                    {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 3, words, nullptr, joinedFrontier,
+                auto exact = recordDSparkCUDAGreedyTargetFamily(createOwner, children, *backend, device, arena,
+                    {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 0, words, nullptr, joinedFrontier,
                      c + kDeviceGenerationControlRemainingTokenCount, c + kDeviceGenerationControlNextLeadingCommittedOutputCount,
                      nullptr, 0, nullptr, nullptr, nullptr, nullptr}, ExplicitGPUStream(stream),
                     std::min(1024, 32 + 8 * grouped.n_layers));
                 const std::array steps{
-                    GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.get()},
+                    GPUOrderedTimelineStep{.name = "exact target and decision", .capture = exact.at(2).get()},
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
                     GPUOrderedTimelineStep{.name = "accepted draft context", .capture = draftPublication.get()},
                     GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()},
