@@ -1496,29 +1496,59 @@ namespace
         return r;
     }
 
-    /** @brief Exact ROCm foldAttentionPrefix executed inside a 1024-thread CTA (0 spills, #pragma unroll 1). */
+    /** @brief Exact ROCm foldAttentionPrefix executed inside a 1024-thread CTA (1-flight 16-wave LDS stage, 0 spills). */
     template <int StorageParts>
     __device__ __forceinline__ float2 qsaFoldAttentionPrefixIn1024(
         const llaminar2::qwen4exp::QwenSparseAttention &p,
         const llaminar2::qwen4exp::QwenSparseAttentionPartial *parts,
         int fold_parts,
         ROCmQSAPostShared &shared,
+        float *w_lds,
         int row,
         int head,
         unsigned tid)
     {
         constexpr bool PerOutputDenominator = (StorageParts == 33);
         const int fp = __builtin_amdgcn_readfirstlane(fold_parts);
+        using RawLdsFloat2 = float __attribute__((ext_vector_type(2)));
+        auto *w_lds2 = (RawLdsFloat2 __attribute__((opencl_local)) *)(
+            (unsigned char __attribute__((opencl_local)) *)w_lds);
+        const auto *w_lds_ro = (const float __attribute__((opencl_local)) *)(
+            (const unsigned char __attribute__((opencl_local)) *)w_lds);
+
+        // Stage ALL fp <= 33 weighted[256] vectors into dynamic LDS in ONE parallel 16-wave flight
+        // (8 groups of 128 threads x 8-byte aligned float2 = 512B/wave coalesced global_load_dwordx2),
+        // completely overlapped with Wave 0's maximum/denominator/expf computation before the single barrier!
+        const unsigned grp = tid >> 7;   // 0..7
+        const unsigned d2 = tid & 127u;  // 0..127 (each covers weighted[2*d2 .. 2*d2+1])
+        float2 w0{}, w1{}, w2{}, w3{}, w4{};
+        const bool has0 = (static_cast<int>(grp) < fp);
+        const bool has1 = (static_cast<int>(grp + 8u) < fp);
+        const bool has2 = (StorageParts > 16) && (static_cast<int>(grp + 16u) < fp);
+        const bool has3 = (StorageParts > 24) && (static_cast<int>(grp + 24u) < fp);
+        const bool has4 = (StorageParts > 32) && (grp == 0u) && (32 < fp);
+
+        float2 md0 = make_float2(-INFINITY, 0.0f);
+        const bool in_fp_w0 = (tid < static_cast<unsigned>(fp));
         if constexpr (StorageParts == 33)
         {
-            // Single-wave 1-barrier exact max + parallel expf across all fp <= 33 partitions (eliminates
-            // extra __syncthreads() + 33-iter serial fmaxf loop + 2nd serial expf).
+            if (tid < 64u && in_fp_w0)
+                md0 = qsaGlobalRead<float2>(&parts[tid].maximum);
+        }
+
+        if (has0) w0 = qsaGlobalRead<float2>(&parts[grp].weighted[d2 * 2u]);
+        if (has1) w1 = qsaGlobalRead<float2>(&parts[grp + 8u].weighted[d2 * 2u]);
+        if (has2) w2 = qsaGlobalRead<float2>(&parts[grp + 16u].weighted[d2 * 2u]);
+        if (has3) w3 = qsaGlobalRead<float2>(&parts[grp + 24u].weighted[d2 * 2u]);
+        if (has4) w4 = qsaGlobalRead<float2>(&parts[32].weighted[d2 * 2u]);
+
+        if constexpr (StorageParts == 33)
+        {
             if (tid < 64u)
             {
-                const bool in_fp = (tid < static_cast<unsigned>(fp));
-                const float my_max = in_fp ? qsaGlobalRead<float>(&parts[tid].maximum) : -INFINITY;
-                const float my_den = in_fp ? qsaGlobalRead<float>(&parts[tid].denominator) : 0.0f;
-                if (in_fp)
+                const float my_max = md0.x;
+                const float my_den = md0.y;
+                if (in_fp_w0)
                 {
                     shared.fold.cached_denominator[tid] = my_den;
                     if (p.observations)
@@ -1543,7 +1573,7 @@ namespace
                 for (int offset = 32; offset > 0; offset >>= 1)
                     maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
 #endif
-                if (in_fp)
+                if (in_fp_w0)
                     shared.fold.scales[tid] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
             }
         }
@@ -1581,65 +1611,59 @@ namespace
                 }
             }
         }
+        if (has0) w_lds2[grp * 128u + d2] = RawLdsFloat2{w0.x, w0.y};
+        if (has1) w_lds2[(grp + 8u) * 128u + d2] = RawLdsFloat2{w1.x, w1.y};
+        if (has2) w_lds2[(grp + 16u) * 128u + d2] = RawLdsFloat2{w2.x, w2.y};
+        if (has3) w_lds2[(grp + 24u) * 128u + d2] = RawLdsFloat2{w3.x, w3.y};
+        if (has4) w_lds2[32u * 128u + d2] = RawLdsFloat2{w4.x, w4.y};
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
 
         if (tid >= 256u)
             return make_float2(0.0f, 1.0f);
 
+        // Pure 1-cycle bank-conflict-free LDS ascending fold (0 global loads after barrier, 0-ULP exact!).
         float result = 0.0f;
         float localDenominator = 0.0f;
         int part = 0;
-        // Software-pipelined 4-way load-ahead of partial weighted values: overlaps next 4 global reads
-        // with current 4 ascending fmafs while preserving exact IEEE-754 zero semantics when pd == 0.0f.
-        if (fp >= 4)
-        {
-            float w0 = qsaGlobalRead<float>(&parts[0].weighted[tid]);
-            float w1 = qsaGlobalRead<float>(&parts[1].weighted[tid]);
-            float w2 = qsaGlobalRead<float>(&parts[2].weighted[tid]);
-            float w3 = qsaGlobalRead<float>(&parts[3].weighted[tid]);
 #pragma unroll 1
-            for (; part + 4 <= fp; part += 4)
+        for (; part + 4 <= fp; part += 4)
+        {
+            const float pd0 = shared.fold.cached_denominator[part + 0];
+            const float pd1 = shared.fold.cached_denominator[part + 1];
+            const float pd2 = shared.fold.cached_denominator[part + 2];
+            const float pd3 = shared.fold.cached_denominator[part + 3];
+            const float ps0 = shared.fold.scales[part + 0];
+            const float ps1 = shared.fold.scales[part + 1];
+            const float ps2 = shared.fold.scales[part + 2];
+            const float ps3 = shared.fold.scales[part + 3];
+            float v0 = w_lds_ro[static_cast<unsigned>(part + 0) * 256u + tid];
+            float v1 = w_lds_ro[static_cast<unsigned>(part + 1) * 256u + tid];
+            float v2 = w_lds_ro[static_cast<unsigned>(part + 2) * 256u + tid];
+            float v3 = w_lds_ro[static_cast<unsigned>(part + 3) * 256u + tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+#endif
+            v0 = (pd0 == 0.0f) ? 0.0f : v0;
+            v1 = (pd1 == 0.0f) ? 0.0f : v1;
+            v2 = (pd2 == 0.0f) ? 0.0f : v2;
+            v3 = (pd3 == 0.0f) ? 0.0f : v3;
+            result = fmaf(v0, ps0, result);
+            result = fmaf(v1, ps1, result);
+            result = fmaf(v2, ps2, result);
+            result = fmaf(v3, ps3, result);
+            if constexpr (PerOutputDenominator)
             {
-                const float pd0 = shared.fold.cached_denominator[part + 0];
-                const float pd1 = shared.fold.cached_denominator[part + 1];
-                const float pd2 = shared.fold.cached_denominator[part + 2];
-                const float pd3 = shared.fold.cached_denominator[part + 3];
-                const float ps0 = shared.fold.scales[part + 0];
-                const float ps1 = shared.fold.scales[part + 1];
-                const float ps2 = shared.fold.scales[part + 2];
-                const float ps3 = shared.fold.scales[part + 3];
-                float nw0 = 0.0f, nw1 = 0.0f, nw2 = 0.0f, nw3 = 0.0f;
-                const bool has_next = (part + 8 <= fp);
-                if (has_next)
-                {
-                    nw0 = qsaGlobalRead<float>(&parts[part + 4].weighted[tid]);
-                    nw1 = qsaGlobalRead<float>(&parts[part + 5].weighted[tid]);
-                    nw2 = qsaGlobalRead<float>(&parts[part + 6].weighted[tid]);
-                    nw3 = qsaGlobalRead<float>(&parts[part + 7].weighted[tid]);
-                }
-                w0 = (pd0 == 0.0f) ? 0.0f : w0;
-                w1 = (pd1 == 0.0f) ? 0.0f : w1;
-                w2 = (pd2 == 0.0f) ? 0.0f : w2;
-                w3 = (pd3 == 0.0f) ? 0.0f : w3;
-                result = fmaf(w0, ps0, result);
-                result = fmaf(w1, ps1, result);
-                result = fmaf(w2, ps2, result);
-                result = fmaf(w3, ps3, result);
-                if constexpr (PerOutputDenominator)
-                {
-                    localDenominator = fmaf(pd0, ps0, localDenominator);
-                    localDenominator = fmaf(pd1, ps1, localDenominator);
-                    localDenominator = fmaf(pd2, ps2, localDenominator);
-                    localDenominator = fmaf(pd3, ps3, localDenominator);
-                }
-                w0 = nw0; w1 = nw1; w2 = nw2; w3 = nw3;
+                localDenominator = fmaf(pd0, ps0, localDenominator);
+                localDenominator = fmaf(pd1, ps1, localDenominator);
+                localDenominator = fmaf(pd2, ps2, localDenominator);
+                localDenominator = fmaf(pd3, ps3, localDenominator);
             }
         }
 #pragma unroll 1
         for (; part < fp; ++part)
         {
             const float pd = shared.fold.cached_denominator[part];
-            const float raw_w = qsaGlobalRead<float>(&parts[part].weighted[tid]);
+            const float raw_w = w_lds_ro[static_cast<unsigned>(part) * 256u + tid];
             const float weighted = (pd == 0.0f) ? 0.0f : raw_w;
             const float ps = shared.fold.scales[part];
             result = fmaf(weighted, ps, result);
@@ -2128,7 +2152,7 @@ namespace
     }
 
     /** @brief Resident ROCm cooperative QSA Post-Attention megakernel (1024t / 16 waves/CU, 0B spills). */
-    constexpr std::size_t kPostDynamicBytes = 24576u; // 6144 floats for Wo terms_lds (2,352 tasks on TP4)
+    constexpr std::size_t kPostDynamicBytes = 34816u; // 8704 floats: 33*256 Phase-0 LDS stage + Wo terms_lds (44 KB total <= 64 KB)
     template <int Parts, QSAPostCodebookMode Mode>
     __global__ __launch_bounds__(kThreads, 1)
     void rocmRetainedQSAPostAttentionKernel(
@@ -2167,8 +2191,16 @@ namespace
         const unsigned wo_workers = dedicated_wo_ctas ? (num_ctas - phase0_ctas) : num_ctas;
         const unsigned wo_rank = dedicated_wo_ctas ? (did_phase0 ? 0u : (bid - phase0_ctas)) : bid;
         const bool run_wo = !dedicated_wo_ctas || !did_phase0;
-        const unsigned wo_c_begin = run_wo ? static_cast<unsigned>((std::uint64_t(wo_rank) * wo_n) / wo_workers) : 0u;
-        const unsigned wo_c_end = run_wo ? static_cast<unsigned>((std::uint64_t(wo_rank + 1u) * wo_n) / wo_workers) : 0u;
+        const unsigned wo_c_begin = run_wo
+            ? ((wo_n <= 65535u && wo_workers <= 65535u)
+                ? ((wo_rank * wo_n) / wo_workers)
+                : static_cast<unsigned>((std::uint64_t(wo_rank) * wo_n) / wo_workers))
+            : 0u;
+        const unsigned wo_c_end = run_wo
+            ? ((wo_n <= 65535u && wo_workers <= 65535u)
+                ? (((wo_rank + 1u) * wo_n) / wo_workers)
+                : static_cast<unsigned>((std::uint64_t(wo_rank + 1u) * wo_n) / wo_workers))
+            : 0u;
         const unsigned wo_cols = wo_c_end - wo_c_begin;
         const unsigned wo_tasks = wo_blocks * wo_cols;
         const bool prefetch_wo = kHasDedicatedPrefetch && dedicated_wo_ctas && run_wo && !did_phase0 && wo_cols > 0u &&
@@ -2336,7 +2368,8 @@ namespace
                         fold_parts = 33;
                 }
                 const float2 folded = qsaFoldAttentionPrefixIn1024<Parts>(
-                    inv.attention, parts, fold_parts, shared, 0, static_cast<int>(head), tid);
+                    inv.attention, parts, fold_parts, shared,
+                    reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), tid);
 
                 if (tid < 256u)
                 {
@@ -2545,7 +2578,7 @@ namespace
             }
             else
             {
-                qsaCompleteFlatQ8<kThreads, false, false>(
+                qsaCompleteFlatQ8<kThreads, false, true>(
                     inv.wo, wo_c_begin, wo_c_end, shared.wo_act, wo_k, wo_lds,
                     kPostLdsFloats, false, nullptr, nullptr);
             }
@@ -2697,7 +2730,7 @@ namespace
             }
             else
             {
-                qsaCompleteFlatQ5K<kThreads, false, false>(
+                qsaCompleteFlatQ5K<kThreads, false, true>(
                     inv.wo, wo_c_begin, wo_c_end, shared.wo_act, wo_k, wo_lds,
                     kPostLdsFloats, false, nullptr, nullptr);
             }

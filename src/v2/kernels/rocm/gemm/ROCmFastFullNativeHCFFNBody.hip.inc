@@ -474,6 +474,18 @@ struct FastValidatedRuntimeBank {
     int participant_id;
 };
 
+/** @brief 2-cycle GFX906 `v_mul_u32_u24` high-bit spread for Q5_K / Q5_0 (0-ULP bit-exact vs 4-cycle v_mul_lo_u32). */
+__device__ __forceinline__ std::uint32_t fastQ5HighBitsToPackedBytes(std::uint32_t nibble4) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    std::uint32_t spread;
+    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(spread) : "s"(0x00204081u), "v"(nibble4));
+    return (spread << 4) & 0x10101010u;
+#else
+    return native_quantised::q5HighBitsToPackedBytes(nibble4);
+#endif
+}
+
 /** @brief Publish a validated projection record via 1x s_load_dwordx8 + 2x s_load_dword on __GFX9__. */
 __device__ __forceinline__ FastPhaseProjection makeFastProjectionDesc(
     const DeviceNativeQuantisedMatrixDesc* desc,
@@ -1286,8 +1298,8 @@ __device__ __forceinline__ float fastBlockContribution(
 #pragma unroll
             for (unsigned g = 0u; g < 4u; ++g) {
                 const std::uint32_t raw = op.words[g];
-                const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
-                const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                const std::uint32_t hb_lo = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                const std::uint32_t hb_hi = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
                 std::uint32_t lo = (raw & 0x0F0F0F0Fu) | hb_lo;
                 std::uint32_t hi = ((raw >> 4) & 0x0F0F0F0Fu) | hb_hi;
                 if constexpr (CB == 6u) {
@@ -4112,8 +4124,8 @@ __device__ __forceinline__ void fastDownPhase(
                             const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
                             for (unsigned g = 0u; g < 4u; ++g) {
-                                const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
-                                const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                                const std::uint32_t hb_lo = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                                const std::uint32_t hb_hi = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
                                 d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>((rw[g] & 0x0F0F0F0Fu) | hb_lo), d);
                                 d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(((rw[g] >> 4) & 0x0F0F0F0Fu) | hb_hi), d);
                             }

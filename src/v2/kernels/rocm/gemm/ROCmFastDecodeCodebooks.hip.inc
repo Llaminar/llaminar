@@ -381,17 +381,16 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
         const auto pay_view = full_hc_native::makeSlcBufferView(payload);
         const unsigned p_shift = waveUniform(is_coded ? 3u : 0u);
         const unsigned p_phase = waveUniform(is_coded ? nativeQuantisedLayoutPhase(metadata_layout) : 0u);
-        const auto load_q6k = [&](unsigned bk, int4& ql, std::uint64_t& qh64, std::uint32_t& sp) {
+        const auto load_q6k = [&](unsigned bk, int4& ql, std::uint64_t& qh64, std::uint16_t& pr, std::uint16_t& sc) {
             const std::uint32_t lin = bk * N + col;
             const std::uint32_t off = lin * 24u;
             ql = full_hc_native::slcBufLoadInt4(pay_view, off);
             qh64 = full_hc_native::slcBufLoadU64(pay_view, off + 16u);
             const std::size_t p_idx = std::size_t((bk + p_phase) >> p_shift) * N + col;
-            const std::uint32_t pr = full_hc_native::ntWeightRead<std::uint16_t>(p_plane + p_idx);
-            const std::uint32_t sc = full_hc_native::ntWeightRead<std::uint16_t>(s_plane + lin);
-            sp = pr | (sc << 16);
+            pr = full_hc_native::ntWeightRead<std::uint16_t>(p_plane + p_idx);
+            sc = full_hc_native::ntWeightRead<std::uint16_t>(s_plane + lin);
         };
-        const auto consume_q6k = [&](unsigned bk, int4 ql, std::uint64_t qh64, std::uint32_t sp) -> float {
+        const auto consume_q6k = [&](unsigned bk, int4 ql, std::uint64_t qh64, std::uint16_t pr, std::uint16_t sc) -> float {
             FastBlockOperand<8u> op{};
             op.words[0] = static_cast<std::uint32_t>(ql.x);
             op.words[1] = static_cast<std::uint32_t>(ql.y);
@@ -399,25 +398,25 @@ __device__ __forceinline__ float fastCompactPartitionPipelined(
             op.words[3] = static_cast<std::uint32_t>(ql.w);
             op.words[4] = static_cast<std::uint32_t>(qh64);
             op.words[5] = static_cast<std::uint32_t>(qh64 >> 32);
-            op.scale_pair = sp;
+            op.scale_pair = std::uint32_t(pr) | (std::uint32_t(sc) << 16);
             return fastBlockContributionOptimized<8u, false>(decoder, op, q8_lds + bk, nullptr);
         };
         int4 ql0{}, ql1{};
         std::uint64_t qh0 = 0ull, qh1 = 0ull;
-        std::uint32_t sp0 = 0u, sp1 = 0u;
-        load_q6k(b_first, ql0, qh0, sp0);
+        std::uint16_t pr0 = 0u, sc0 = 0u, pr1 = 0u, sc1 = 0u;
+        load_q6k(b_first, ql0, qh0, pr0, sc0);
         unsigned b = b_first;
 #pragma unroll 1
         for (; b + 2u < b_last; b += 2u) {
-            load_q6k(b + 1u, ql1, qh1, sp1);
-            acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b, ql0, qh0, sp0));
-            load_q6k(b + 2u, ql0, qh0, sp0);
-            acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b + 1u, ql1, qh1, sp1));
+            load_q6k(b + 1u, ql1, qh1, pr1, sc1);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b, ql0, qh0, pr0, sc0));
+            load_q6k(b + 2u, ql0, qh0, pr0, sc0);
+            acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b + 1u, ql1, qh1, pr1, sc1));
         }
         const bool has1 = (b + 1u < b_last);
-        if (has1) load_q6k(b + 1u, ql1, qh1, sp1);
-        acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b, ql0, qh0, sp0));
-        if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b + 1u, ql1, qh1, sp1));
+        if (has1) load_q6k(b + 1u, ql1, qh1, pr1, sc1);
+        acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b, ql0, qh0, pr0, sc0));
+        if (has1) acc = rocm_native_quantised_accumulate_rn(acc, consume_q6k(b + 1u, ql1, qh1, pr1, sc1));
     } else if constexpr (CB == 12u) {
         // Hoisted superblock + zero-code-plane + branch-free 2-in-flight ping-pong for IQ3_XXS (vmcnt(2)).
         const bool coded = waveUniform(nativeQuantisedLayoutRepresentation(metadata_layout) ==
@@ -774,8 +773,8 @@ __device__ __forceinline__ void fastDownExpertPerWave(
                             const std::int32_t aa[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
                             for (unsigned g = 0u; g < 4u; ++g) {
-                                const std::uint32_t hb_lo = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
-                                const std::uint32_t hb_hi = native_quantised::q5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
+                                const std::uint32_t hb_lo = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u)) & 0xFu);
+                                const std::uint32_t hb_hi = fastQ5HighBitsToPackedBytes((qh_bits >> (g * 4u + 16u)) & 0xFu);
                                 d = rocm_integer_contract::signedDot4(aa[g], static_cast<std::int32_t>((rw4[g] & 0x0F0F0F0Fu) | hb_lo), d);
                                 d = rocm_integer_contract::signedDot4(aa[g + 4u], static_cast<std::int32_t>(((rw4[g] >> 4) & 0x0F0F0F0Fu) | hb_hi), d);
                             }
