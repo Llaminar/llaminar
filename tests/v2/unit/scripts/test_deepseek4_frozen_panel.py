@@ -10,6 +10,10 @@ Two kinds of evidence, neither of which loads a model or a device:
   for byte.
 * ``AuthoredPanelTests`` runs the scorer and gate end to end on tiny authored
   logits and proves that incomplete or changed evidence is rejected.
+* ``CollectorTests`` drives ``collect`` through both execution orders against
+  a stand-in reference model. It proves the receipt records the order that
+  actually ran and that bad rows cannot be published. It does not exercise the
+  PyTorch reference arithmetic; no GGUF or tensor library is loaded.
 """
 from pathlib import Path
 import contextlib
@@ -19,7 +23,9 @@ import io
 import json
 import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / 'scripts/ci'))
@@ -275,6 +281,172 @@ class AuthoredPanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             panel.gate(dict(self.policy, schema='other'), scores)
         self.assertFalse(panel.gate(self.policy, [dict(s, rows=[], summary=[]) for s in scores])['passed'])
+
+
+class StandInTensor:
+    """The few tensor operations the collector uses, over an FP32 NumPy array."""
+
+    def __init__(self, values, dtype='float32'):
+        self.values, self.dtype = np.asarray(values, dtype=np.float32), dtype
+        self.shape = self.values.shape
+
+    def __getitem__(self, index):
+        return StandInTensor(self.values[index], self.dtype)
+
+    def numel(self):
+        return self.values.size
+
+    def isfinite(self):
+        return np.isfinite(self.values)
+
+    def numpy(self):
+        return self.values
+
+
+class CollectorTests(unittest.TestCase):
+    """The collector publishes what ran, under its true label, or nothing."""
+
+    VOCABULARY = 8
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.source = self.root / 'authored-source.gguf'
+        self.source.write_bytes(b'not a model')
+        self.workload = self.root / 'workload.json'
+        self.authored = dict(schema='llaminar.deepseek4-frozen-history.v1', model=str(self.source),
+            vocabulary=self.VOCABULARY, cases=[
+                dict(id='a', context_group='short', prompt_ids=[1, 2, 3], continuation_ids=[4, 5, 6], decode_rows=2),
+                dict(id='b', context_group='short', prompt_ids=[2, 3], continuation_ids=[1, 7], decode_rows=1),
+                dict(id='c', context_group='long', prompt_ids=[4, 5, 6, 7], continuation_ids=[0, 1, 2], decode_rows=2)])
+        self.workload.write_text(json.dumps(self.authored))
+        self.calls = []
+        self.fault = None
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def row(self, prefix):
+        """One deterministic row per consumed token prefix, identical in both orders."""
+        seed = sum((i + 1) * (t + 1) for i, t in enumerate(prefix))
+        values = np.cos(np.arange(self.VOCABULARY, dtype=np.float64) * seed).astype(np.float32)
+        if self.fault == 'nonfinite' and len(prefix) == 4:
+            values[0] = np.inf
+        return values
+
+    def modules(self):
+        test, vocabulary = self, self.VOCABULARY
+
+        class Model:
+            def __init__(self, path, stream_weights):
+                assert stream_weights is True and path == str(test.source)
+                parser = SimpleNamespace(file_path=test.source, _split_parsers=[])
+                self.cfg = SimpleNamespace(vocab_size=vocabulary + (test.fault == 'vocabulary'))
+                self._stream = SimpleNamespace(parser=parser)
+                self.closed = False
+                test.model = self
+
+            def new_text_history(self):
+                return SimpleNamespace(position=0, tokens=[])
+
+            def forward(self, tokens, history):
+                test.calls.append(('forward', len(tokens)))
+                rows = []
+                for token in tokens:
+                    history.tokens.append(token)
+                    rows.append(test.row(history.tokens))
+                history.position += len(tokens) + (test.fault == 'position')
+                return StandInTensor(np.stack(rows), 'float64' if test.fault == 'dtype' else 'float32')
+
+            def frozen_text_logits(self, histories, on_layer):
+                test.calls.append(('frozen_text_logits', len(histories)))
+                on_layer(0)
+                return [StandInTensor(np.stack([test.row(list(prompt) + list(teachers[:i]))
+                                                for i in range(len(teachers) + 1)])[:None if test.fault != 'short' else -1])
+                        for prompt, teachers in histories]
+
+            def close(self):
+                self.closed = True
+
+        class Inference:
+            def __enter__(self): return self
+            def __exit__(self, *error): return False
+
+        settings = {}
+        torch = ModuleType('torch')
+        torch.float32, torch.__version__ = 'float32', 'stand-in'
+        torch.set_num_threads = lambda n: settings.__setitem__('threads', n)
+        torch.set_num_interop_threads = lambda n: settings.__setitem__('interop', n)
+        torch.set_float32_matmul_precision = lambda p: settings.__setitem__('precision', p)
+        torch.inference_mode = Inference
+        package, reference = ModuleType('reference'), ModuleType('reference.deepseek4')
+        reference.DeepSeekV4Reference = Model
+        self.settings = settings
+        return {'torch': torch, 'reference': package, 'reference.deepseek4': reference}
+
+    def collect(self, execution, name=None):
+        output = self.root / (name or execution)
+        with patch.dict(sys.modules, self.modules()), contextlib.redirect_stdout(io.StringIO()) as log:
+            status = panel.main(['collect', str(self.workload), str(output), '--execution', execution, '--threads', '3'])
+        self.assertEqual(status, 0)
+        return output, json.loads((output / 'reference.json').read_text()), log.getvalue()
+
+    def test_both_orders_publish_the_same_rows_under_their_own_label(self):
+        first, incremental, log = self.collect('incremental-cached')
+        self.assertEqual(self.calls, [('forward', 3), ('forward', 1), ('forward', 1), ('forward', 2), ('forward', 1),
+                                      ('forward', 4), ('forward', 1), ('forward', 1)])
+        self.assertIn('reference a prefill 3', log)
+        self.assertEqual(self.settings, dict(threads=3, interop=1, precision='highest'))
+        self.assertTrue(self.model.closed)
+        self.calls.clear()
+        second, layered, log = self.collect('layer-major')
+        self.assertEqual(self.calls, [('frozen_text_logits', 3)])
+        self.assertIn('reference layer 0 complete', log)
+        self.assertEqual((incremental['reference_execution'], layered['reference_execution']),
+                         ('incremental_cached', 'layer_major'))
+        for receipt in (incremental, layered):
+            self.assertEqual((receipt['schema'], receipt['complete'], receipt['native_retired'], receipt['threads'],
+                              receipt['reference_arithmetic'], receipt['torch_version']),
+                             ('llaminar.deepseek4-frozen-reference.v1', True, True, 3, 'cpu_fp32', 'stand-in'))
+            self.assertEqual(receipt['descriptor_sha256'], panel.fingerprint(self.workload))
+            self.assertEqual(receipt['original_source'], {str(self.source.resolve()): list(identity(self.source))})
+            self.assertEqual(receipt['reference_source_sha256'], panel.fingerprint(ROOT / 'python/reference/deepseek4.py'))
+            self.assertEqual(receipt['collector_sha256'], panel.fingerprint(ROOT / 'scripts/ci/deepseek4_frozen_panel.py'))
+        for case, a, b in zip(self.authored['cases'], incremental['cases'], layered['cases'], strict=True):
+            self.assertEqual(a['rows'], list(panel.coordinates(case, self.VOCABULARY)))
+            self.assertEqual((a['rows'], a['sha256'], a['history_id']), (b['rows'], b['sha256'], b['history_id']))
+            bank = np.fromfile(a['logits_file'], dtype='<f4').reshape(case['decode_rows'] + 1, self.VOCABULARY)
+            prefix = list(case['prompt_ids'])
+            for offset in range(case['decode_rows'] + 1):
+                np.testing.assert_array_equal(bank[offset], self.row(prefix + case['continuation_ids'][:offset]))
+            self.assertEqual(Path(a['logits_file']).read_bytes(), Path(b['logits_file']).read_bytes())
+        # The published bank is accepted by the scorer, whatever its label.
+        list(panel.banks(layered, self.authored, native=False))
+
+    def test_order_and_threads_are_explicit(self):
+        for arguments in (['--threads', '3'], ['--execution', 'layer-major'], ['--execution', 'other', '--threads', '3']):
+            with self.subTest(arguments=arguments), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                panel.main(['collect', str(self.workload), str(self.root / 'never')] + arguments)
+        self.assertFalse((self.root / 'never').exists())
+        with patch.dict(sys.modules, self.modules()), self.assertRaises(ValueError):
+            panel.collect(self.workload, self.root / 'never', 3, 'layer_major')
+
+    def test_bad_rows_and_changed_sources_publish_no_receipt(self):
+        faults = {'nonfinite': ('incremental-cached', 'layer-major'), 'vocabulary': ('incremental-cached', 'layer-major'),
+                  'dtype': ('incremental-cached',), 'position': ('incremental-cached',), 'short': ('layer-major',)}
+        for fault, executions in faults.items():
+            for execution in executions:
+                self.fault = fault
+                output = self.root / f'{fault}-{execution}'
+                with self.subTest(fault=fault, execution=execution), patch.dict(sys.modules, self.modules()), \
+                        contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    panel.collect(self.workload, output, 3, execution)
+                self.assertFalse((output / 'reference.json').exists())
+                self.assertTrue(self.model.closed)
+        self.fault = None
+        output, _, _ = self.collect('layer-major', 'fresh')
+        with patch.dict(sys.modules, self.modules()), self.assertRaises(FileExistsError):
+            panel.collect(self.workload, output, 3, 'layer-major')
 
 
 if __name__ == '__main__':

@@ -9,6 +9,11 @@
  * Legacy diagnostics accept one CUDA or ROCm device. The versioned QFN request
  * additionally authenticates supported CPU, CPU-tail and LocalTP runner owners.
  * Both use the production host-logit consumer without arithmetic interposition.
+ * A DeepSeek-V4 frozen-history descriptor (llaminar.deepseek4-frozen-history.v1)
+ * selects a diagnostic paired-panel observer: one local rank, MTP off, prefix
+ * cache disabled, a fresh output directory and a byte-equal reset replay of the
+ * first history. It shares the forced-trajectory row observer with QFN and
+ * leaves the QFN request, its phases and its failure publication unchanged.
  * Dynamic CPU joint request reset compares a distinct late baseline and replay under one
  * original checked placement scope; Static retains its early/late byte oracle.
  * The ordinary numerical histories and actual movement remain unchanged.
@@ -280,7 +285,7 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
  * @param vocabulary Actual admitted model vocabulary.
  * @return Metadata only; no row or numerical success is fabricated by this projection.
  */
-json qfnRow(const json &history, int offset, int vocabulary)
+json frozenLogitRow(const json &history, int offset, int vocabulary)
 {
     const auto id = history.at("id").get<std::string>();
     return {{"history_id", id}, {"context_group", history.at("context_group")},
@@ -300,7 +305,8 @@ json qfnRow(const json &history, int offset, int vocabulary)
  * @return Closed full-vocabulary file and exact source-owned row metadata.
  * @throws std::runtime_error For failed publication, changed commit semantics or incomplete output.
  */
-json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const std::filesystem::path &output)
+json observeFrozenHistory(IOrchestrationRunner &runner, const json &history, const std::filesystem::path &output,
+    bool observeQFN = false)
 {
     const auto prompt = history.at("prompt_ids").get<std::vector<int32_t>>();
     const auto continuation = history.at("continuation_ids").get<std::vector<int32_t>>();
@@ -311,11 +317,12 @@ json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const 
     json rows = json::array();
     const auto prefill_begin = std::chrono::steady_clock::now();
     {
-        accuracy::ScopedQFNObservationPhase phase(ExecutionPhase::PREFILL);
-        if (!runner.prefill(prompt)) throw std::runtime_error("QFN prefill failed: "+runner.lastError());
+        std::optional<accuracy::ScopedQFNObservationPhase> phase;
+        if (observeQFN) phase.emplace(ExecutionPhase::PREFILL);
+        if (!runner.prefill(prompt)) throw std::runtime_error("Frozen-history prefill failed: "+runner.lastError());
     }
     const auto prefill_observation=saveLogits(runner,logits,prompt.size(),prefill_begin);
-    rows.push_back(qfnRow(history,-1,runner.vocabSize()));
+    rows.push_back(frozenLogitRow(history,-1,runner.vocabSize()));
     json phase_timings=json::array({{{"row_id",rows.back().at("row_id")},{"phase","prefill"},
         {"original_input_tokens",prompt.size()},
         {"host_wall_ns",prefill_observation.at("diagnostic_host_phase_ns")}}});
@@ -323,16 +330,17 @@ json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const 
     {
         const auto decode_begin = std::chrono::steady_clock::now();
         const auto forced = [&] {
-            accuracy::ScopedQFNObservationPhase phase(ExecutionPhase::DECODE);
+            std::optional<accuracy::ScopedQFNObservationPhase> phase;
+            if (observeQFN) phase.emplace(ExecutionPhase::DECODE);
             return runner.forceDecodeToken(continuation[i]);
         }();
         if (!forced.success() || forced.tokens.size()!=1 || forced.tokens[0]!=continuation[i] ||
             forced.returned_token_commit!=ReturnedTokenCommitState::Pending)
-            throw std::runtime_error("QFN original Pending teacher transaction failed: "+forced.error);
+            throw std::runtime_error("Frozen-history Pending teacher transaction failed: "+forced.error);
         if (i>0)
         {
             const auto observation=saveLogits(runner,logits,prompt.size()+i,decode_begin);
-            rows.push_back(qfnRow(history,int(i-1),runner.vocabSize()));
+            rows.push_back(frozenLogitRow(history,int(i-1),runner.vocabSize()));
             phase_timings.push_back({{"row_id",rows.back().at("row_id")},{"phase","decode"},
                 {"original_input_tokens",1},{"host_wall_ns",observation.at("diagnostic_host_phase_ns")}});
         }
@@ -340,7 +348,7 @@ json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const 
     logits.close();
     if (!logits || rows.size()!=history.at("decode_rows").get<std::size_t>()+1 ||
         std::filesystem::file_size(path)!=rows.size()*std::size_t(runner.vocabSize())*sizeof(float))
-        throw std::runtime_error("QFN observation inventory/output is incomplete");
+        throw std::runtime_error("Frozen-history observation inventory/output is incomplete");
     // The first Pending teacher only stages a token; it is deliberately not
     // labeled as a completed decode. Every timed row uses the existing host
     // logits join, including its diagnostic D2H, without another native probe.
@@ -592,7 +600,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         std::uint64_t expected_prefill_rows=0;
         for(const auto &history:request.corpus().at("histories"))
         {
-            result["cases"].push_back(observeQFNHistory(runner,history,output));
+            result["cases"].push_back(observeFrozenHistory(runner,history,output,true));
             expected_publications+=history.at("decode_rows").get<std::uint64_t>();
             expected_prefill_rows+=history.at("prompt_ids").size();
         }
@@ -613,8 +621,8 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             requireQFN(std::filesystem::create_directory(baseline_output),
                        "QFN reset baseline requires a fresh independent artifact owner");
             const auto scope = runner.withMoEOverlayInferencePlacementScope([&] {
-                baseline = observeQFNHistory(runner, original_history, baseline_output);
-                result["reset_case"] = observeQFNHistory(runner, replay, output);
+                baseline = observeFrozenHistory(runner, original_history, baseline_output, true);
+                result["reset_case"] = observeFrozenHistory(runner, replay, output, true);
             });
             requireQFN(scope.placement_epoch > 0 && scope.next_sequence_id > scope.first_sequence_id &&
                        scope.next_sequence_id - scope.first_sequence_id >= 2,
@@ -633,7 +641,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             // Static retains the original early/late exact-byte contract.
             for(const auto &value:result["cases"])
                 if(value.at("history_id")==reset.at("history_id")) { baseline=value; break; }
-            result["reset_case"]=observeQFNHistory(runner,replay,output);
+            result["reset_case"]=observeFrozenHistory(runner,replay,output,true);
         }
         expected_publications+=replay.at("decode_rows").get<std::uint64_t>();
         expected_prefill_rows+=replay.at("prompt_ids").size();
@@ -707,6 +715,91 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
 }
 
 
+/** @brief Observe exact DeepSeek-V4 histories on one admitted local rank (including hosted CPU experts). */
+int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &output,
+                         int &engineArgc, char **&engineArgv, int argc, char **argv)
+{
+    auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
+    const auto model = std::filesystem::path(workload.at("model").get<std::string>());
+    if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 || config.mpi_procs > 1 ||
+        !config.hostfile.empty() || config.execution_rank_selection || retainsMTPGraphCapacity(config.mtp) ||
+        config.prefix_cache.enabled)
+        throw std::invalid_argument("DeepSeek-V4 panel requires its exact source, one local rank, MTP off and prefix disabled");
+    const auto &histories = workload.at("cases");
+    if (!histories.is_array() || histories.size() < 3 || histories.size() > 32)
+        throw std::invalid_argument("DeepSeek-V4 panel requires distinct frozen histories");
+    const int vocabulary = workload.at("vocabulary").get<int>();
+    std::set<std::string> names;
+    std::set<std::vector<int>> prompts;
+    for (const auto &history : histories)
+    {
+        const auto id = history.at("id").get<std::string>();
+        const auto prompt = history.at("prompt_ids").get<std::vector<int>>();
+        const auto teachers = history.at("continuation_ids").get<std::vector<int>>();
+        const auto depth = history.at("decode_rows").get<std::size_t>();
+        if (id.empty() || id.starts_with('.') || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
+            !names.insert(id).second || prompt.empty() || !prompts.insert(prompt).second || !depth || depth > 256 ||
+            teachers.size() != depth + 1 || history.at("context_group").get<std::string>().empty())
+            throw std::invalid_argument("Invalid DeepSeek-V4 frozen history coordinates or teacher extent");
+        for (const auto *sequence : {&prompt, &teachers})
+            for (const int token : *sequence)
+                if (token < 0 || token >= vocabulary) throw std::invalid_argument("DeepSeek-V4 teacher outside vocabulary");
+    }
+    const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
+    if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
+    if (!std::filesystem::create_directories(output)) throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+    auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv);
+    if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("DeepSeek-V4 runtime did not admit its model");
+    auto context = std::move(std::get<AppContext>(startup));
+    if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
+        context.runner->architecture() != "deepseek4" || context.runner->vocabSize() != vocabulary)
+        throw std::runtime_error("DeepSeek-V4 observer lost its one-rank full-vocabulary authority");
+    auto &runner = *context.runner;
+    runner.setSkipLogitsGatherDecode(false);
+    runner.setSkipLogitsGatherPrefill(false);
+    if (!runner.prepareForInference()) throw std::runtime_error("DeepSeek-V4 production preparation failed");
+    json result = {{"schema", "llaminar.deepseek4-frozen-observation.v1"},
+        {"cases", json::array()}, {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
+    accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
+        if (owner.context->architecture() != "deepseek4" || !std::filesystem::equivalent(model, owner.context->path()))
+            throw std::runtime_error("DeepSeek-V4 prepared source changed");
+        result["actual_rank_plan"] = runner.executionPlan().toString();
+        result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
+        result["prefix_restore_enabled"] = runner.config().prefix_cache.enabled;
+        if (const auto &placement = owner.prepared_routed_weight_plan; placement && placement->enabled)
+        {
+            auto &tiers = result["loaded_expert_tiers"] = json::array();
+            for (std::size_t i = 0; i < placement->routed_tiers.size(); ++i)
+            {
+                const auto &tier = placement->routed_tiers[i];
+                json participants = json::array(), layers = json::array();
+                for (const auto &domain : placement->domains)
+                    if (domain.name == tier.domain)
+                        for (const auto &device : domain.participants) participants.push_back(device.toString());
+                for (const auto &layer : placement->placements)
+                    layers.push_back({{"layer", layer.layer}, {"owned_experts",
+                        std::count(layer.routed_expert_tier.begin(), layer.routed_expert_tier.end(), static_cast<int>(i))}});
+                if (participants.empty() || layers.empty()) throw std::runtime_error("DeepSeek-V4 lost its loaded expert tier");
+                tiers.push_back({{"name", tier.name}, {"domain", tier.domain}, {"participants", std::move(participants)},
+                    {"resolved_live_experts", tier.resolved_live_experts_per_layer}, {"prepared_layers", std::move(layers)}});
+            }
+        }
+        for (const auto &history : histories) result["cases"].push_back(observeFrozenHistory(runner, history, output));
+        const auto replayDirectory = output / "reset";
+        if (!std::filesystem::create_directory(replayDirectory)) throw std::runtime_error("Cannot create reset artifact directory");
+        result["reset_case"] = observeFrozenHistory(runner, histories.front(), replayDirectory);
+        if (!qfnResetBytesEqual(result.at("cases").front().at("logits_file").get<std::string>(),
+                                result.at("reset_case").at("logits_file").get<std::string>()))
+            throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes");
+    });
+    if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish DeepSeek-V4 production path counters");
+    result["complete"] = true;
+    result["native_retired"] = true;
+    result["reset_byte_equal"] = true;
+    publish(output / "logits.json", result);
+    return 0;
+}
+
 /** @brief Execute the exact production runner with fixed token histories. */
 int main(int argc, char **argv)
 {
@@ -715,6 +808,11 @@ int main(int argc, char **argv)
     llaminar2::GPUDeviceProcessLifetime gpu_lifetime;
     json result={{"complete",false},{"passed",false},{"diagnostic_only",true},{"cases",json::array()}};
     std::filesystem::path output;
+    // The QFN observer keeps its original failure publication. The DeepSeek-V4
+    // observer owns a fresh directory: a rejected request must neither create
+    // that directory nor replace a receipt that another run already published.
+    enum class FailureReceipt { Publish, OnlyIntoExistingUnpublishedDirectory };
+    auto failure_receipt = FailureReceipt::Publish;
     try
     {
         if (argc >= 4 && std::string_view(argv[1]) == "--describe-config" && std::string_view(argv[2]) == "--")
@@ -752,6 +850,11 @@ int main(int argc, char **argv)
         catch (...) { std::filesystem::create_directories(output); throw; }
         if (workload.value("schema", std::string{}) == "llaminar.model-kld-workload.v2")
             return runQFNObserver(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+        if (workload.value("schema", std::string{}) == "llaminar.deepseek4-frozen-history.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            return runDeepSeekV4Observer(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+        }
         std::filesystem::create_directories(output);
         throw std::invalid_argument("Legacy v1 KLD canary is retired; require schema llaminar.model-kld-workload.v2");
     }
@@ -761,6 +864,8 @@ int main(int argc, char **argv)
         std::cerr << error.what() << '\n';
     }
     result["complete"]=true;
-    if (!output.empty()) publish(output/"logits.json",result);
+    if (!output.empty() && (failure_receipt == FailureReceipt::Publish ||
+            (std::filesystem::is_directory(output) && !std::filesystem::exists(output/"logits.json"))))
+        publish(output/"logits.json",result);
     return result["passed"].get<bool>() ? 0 : 1;
 }

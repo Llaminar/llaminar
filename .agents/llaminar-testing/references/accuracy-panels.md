@@ -143,6 +143,16 @@ diagnostic between a control build and a candidate build on the same frozen
 histories. It is not a release panel, grants no release eligibility and changes
 no release acceptance.
 
+- `scripts/ci/deepseek4_frozen_panel.py collect` writes the CPU/FP32 exact-GGUF
+  reference bank with `python/reference/deepseek4.py`. `--execution` and
+  `--threads` are required and recorded in the receipt. `incremental-cached`
+  is the reference order. `layer-major` reads the weights once and is a
+  diagnostic order: call its bank `layer_major`, and do not call it equivalent
+  beyond the extent a dated provenance record proves on a real checkpoint.
+- `llaminar_model_kld_canary --workload DESCRIPTOR --output FRESH_DIR -- ENGINE_ARGS`
+  observes the same descriptor natively: exact model file, one local rank, MTP
+  off, prefix cache disabled, byte-equal reset replay. A rejected request does
+  not create the directory or replace an existing receipt.
 - `scripts/ci/deepseek4_frozen_panel.py score` scores one topology. Inputs are
   the authored history descriptor, the CPU/FP32 exact-GGUF reference receipt
   and the control and candidate native observation receipts. It uses
@@ -160,6 +170,9 @@ no release acceptance.
   rejections on authored logits.
 
 ```bash
+python3 scripts/ci/deepseek4_frozen_panel.py collect WORKLOAD.json REFERENCE \
+    --execution incremental-cached --threads 4
+llaminar_model_kld_canary --workload WORKLOAD.json --output CANDIDATE -- ENGINE_ARGS
 python3 scripts/ci/deepseek4_frozen_panel.py score WORKLOAD.json REFERENCE/reference.json \
     CONTROL/logits.json CANDIDATE/logits.json cuda-tp2 cuda-tp2.score.json
 python3 scripts/ci/deepseek4_frozen_panel.py gate scripts/ci/deepseek4_fixed_k_paired_gate.json \
@@ -168,10 +181,11 @@ python3 scripts/ci/deepseek4_frozen_panel.py gate scripts/ci/deepseek4_fixed_k_p
 
 Score receipts are byte-reproducible only with the same NumPy build and BLAS
 thread count, because the shared KL reduction is a BLAS dot product. Verdicts
-do not depend on it. Reference collection and the native observer are not part
-of this module. Changing `python/` or `release_accuracy_panels.py` changes the
+do not depend on it. Nothing runs `collect` or the observer by default. Keep
+descriptors with private prompt tokens, logit banks and weights out of the
+source tree. Changing `python/` or `release_accuracy_panels.py` changes the
 key of every release reference pack; bring the invalidation scope and cost to
-the owner before such a change.
+the owner before such a change, and never reuse a pack across keys.
 
 The obsolete legacy single-prompt dense/MoE `kld-canary`
 (`scripts/ci/model_kld_canary.py`, `scripts/ci/approved_model_kld_corpus.json`)

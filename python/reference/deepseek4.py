@@ -63,7 +63,7 @@ import torch
 import torch.nn.functional as F
 
 from .loaders.dequantize import dequantize
-from .loaders.gguf_parser import GGUFParser
+from .loaders.gguf_parser import GGUFParser, GGUFTensorInfo
 
 
 @dataclass
@@ -261,27 +261,119 @@ def rms(x: torch.Tensor, eps: float, weight: Optional[torch.Tensor] = None) -> t
     return y * weight if weight is not None else y
 
 
+class StreamedDeepSeekV4Weights:
+    """Original split-GGUF tensors, decoded into a bounded one-layer working set."""
+
+    def __init__(self, path: str | Path, dtype: torch.dtype):
+        self.parser = GGUFParser(path)
+        self.parser.open()
+        try:
+            self.parser.parse()
+            self.tensors = {info.name: info for info in self.parser.tensors}
+            if len(self.tensors) != len(self.parser.tensors):
+                raise ValueError("duplicate DeepSeek-V4 tensor identities")
+        except BaseException:
+            self.parser.close()
+            raise
+        self.dtype = dtype
+        self.layer: str | None = None
+        self.cache: dict[tuple[str, int | None], torch.Tensor] = {}
+
+    def get(self, name: str, expert: int | None = None) -> torch.Tensor:
+        owner = name.split('.')[1] if name.startswith('blk.') else name
+        if owner != self.layer:
+            self.cache.clear()
+            self.layer = owner
+        key = (name, expert)
+        if key not in self.cache:
+            info = self.tensors[name]
+            shape = info.shape
+            if expert is not None:
+                if len(shape) != 3 or not 0 <= expert < shape[0]:
+                    raise ValueError(f"invalid expert stripe for {name}: {expert}")
+                shape = shape[1:]
+                # Ask the canonical loader for the native byte extent of exactly one expert.
+                stripe = GGUFTensorInfo(info.name, list(shape), info.type, info.offset, info._source_parser)
+                size = self.parser._calculate_tensor_size(stripe)
+                if size * info.shape[0] != self.parser._calculate_tensor_size(info):
+                    raise ValueError(f"noncontiguous GGUF expert stripe: {name}")
+                stripe.offset += expert * size
+                info = stripe
+            with self.parser.read_tensor_data(info) as raw:
+                values = np.array(dequantize(raw, info.type, shape), dtype=np.float32)
+            self.cache[key] = torch.from_numpy(values).to(self.dtype)
+        return self.cache[key]
+
+    def close(self) -> None:
+        self.cache.clear()
+        self.parser.close()
+
+
+@dataclass
+class DeepSeekV4CompressorHistory:
+    """Independent projected input and published complete-block history for one compressor."""
+
+    kv: Optional[torch.Tensor] = None
+    gate: Optional[torch.Tensor] = None
+    output: Optional[torch.Tensor] = None
+
+
+@dataclass
+class DeepSeekV4LayerHistory:
+    raw: Optional[torch.Tensor] = None
+    compressor: DeepSeekV4CompressorHistory = field(default_factory=DeepSeekV4CompressorHistory)
+    indexer: DeepSeekV4CompressorHistory = field(default_factory=DeepSeekV4CompressorHistory)
+
+
+@dataclass
+class DeepSeekV4TextHistory:
+    """One text request's independent KV, compressor and indexer state."""
+
+    layers: List[DeepSeekV4LayerHistory]
+    position: int = 0
+
+
 @dataclass
 class DeepSeekV4Reference:
-    """Full-recompute DeepSeek-V4 text reference over a GGUF checkpoint."""
+    """Independent DeepSeek-V4 text reference over a GGUF checkpoint."""
 
     gguf_path: str
     dtype: torch.dtype = torch.float32
     qat: bool = True  # official QAT rounding of stored kv / indexer q and k (see module docstring)
+    stream_weights: bool = False
     cfg: DeepSeekV4Config = field(init=False)
     w: Dict[str, torch.Tensor] = field(init=False)
+    _stream: StreamedDeepSeekV4Weights | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
-        md, tensors = load_gguf_tensors(self.gguf_path)
-        if md.get("general.architecture") != "deepseek4":
-            raise ValueError(f"not a deepseek4 GGUF: {md.get('general.architecture')}")
-        self.cfg = DeepSeekV4Config.from_metadata(md)
-        self.w = {k: v.to(self.dtype) for k, v in tensors.items()}
-        self.cfg.vocab_size = self.w["token_embd.weight"].shape[0]
+        if self.stream_weights:
+            self._stream = StreamedDeepSeekV4Weights(self.gguf_path, self.dtype)
+            md, tensors = self._stream.parser.metadata, {}
+        else:
+            md, tensors = load_gguf_tensors(self.gguf_path)
+        try:
+            if md.get("general.architecture") != "deepseek4":
+                raise ValueError(f"not a deepseek4 GGUF: {md.get('general.architecture')}")
+            self.cfg = DeepSeekV4Config.from_metadata(md)
+            self.w = {k: v.to(self.dtype) for k, v in tensors.items()}
+            self.cfg.vocab_size = (self._stream.tensors["token_embd.weight"].shape[0]
+                                   if self._stream else self.w["token_embd.weight"].shape[0])
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._stream:
+            self._stream.close()
+            self._stream = None
+        self.w = {}
 
     # ------------------------------------------------------------------ helpers
     def _t(self, name: str) -> torch.Tensor:
-        return self.w[name]
+        return self._stream.get(name) if self._stream else self.w[name]
+
+    def _expert(self, name: str, expert: int) -> torch.Tensor:
+        return self._stream.get(name, expert) if self._stream else self.w[name][expert]
 
     def _layer_rope(self, il: int) -> torch.Tensor:
         c = self.cfg
@@ -310,30 +402,45 @@ class DeepSeekV4Reference:
         # out[k] = post[k] * x + sum_j comb[j, k] * residual[j]
         return post[:, :, None] * x[:, None, :] + torch.einsum("sjk,sjd->skd", comb, residual)
 
-    def compress(self, x: torch.Tensor, il: int, prefix: str, head_dim: int, ratio: int, inv_freq: torch.Tensor) -> torch.Tensor:
-        """Gated-pooling compressed KV for every complete block: [S // ratio, head_dim]."""
+    def compress(self, x: torch.Tensor, il: int, prefix: str, head_dim: int, ratio: int, inv_freq: torch.Tensor,
+                 history: Optional[DeepSeekV4CompressorHistory] = None) -> torch.Tensor:
+        """Project only new rows and pool only newly complete blocks when replaying cached decode."""
         c = self.cfg
-        S = x.shape[0]
-        nb = S // ratio
-        if nb == 0:
+        offset = history.kv.shape[0] if history is not None and history.kv is not None else 0
+        if history is None and x.shape[0] < ratio:
             return x.new_zeros(0, head_dim)
         kv = x @ self._t(f"blk.{il}.{prefix}_kv.weight").T
         sc = x @ self._t(f"blk.{il}.{prefix}_gate.weight").T
         ape = self._t(f"blk.{il}.{prefix}_ape.weight")  # [ratio, coff*hd]
-        sc = sc + ape[torch.arange(S) % ratio]
-        kv, sc = kv[: nb * ratio].view(nb, ratio, -1), sc[: nb * ratio].view(nb, ratio, -1)
+        sc = sc + ape[(offset + torch.arange(x.shape[0])) % ratio]
+        first = offset // ratio
+        if history is not None:
+            if history.kv is not None:
+                kv, sc = torch.cat([history.kv, kv]), torch.cat([history.gate, sc])
+            history.kv, history.gate = kv, sc
+        nb = kv.shape[0] // ratio
+        if nb == first:
+            return history.output if history is not None and history.output is not None else x.new_zeros(0, head_dim)
+        values = kv[first * ratio:nb * ratio].view(nb - first, ratio, -1)
+        gates = sc[first * ratio:nb * ratio].view(nb - first, ratio, -1)
         if ratio == 4:  # overlapping: previous block's first half + this block's second half
             d = head_dim
-            prev_kv = torch.cat([kv.new_zeros(1, ratio, d), kv[:-1, :, :d]], 0)
-            prev_sc = torch.cat([sc.new_full((1, ratio, d), float("-inf")), sc[:-1, :, :d]], 0)
-            kv = torch.cat([prev_kv, kv[:, :, d:]], 1)
-            sc = torch.cat([prev_sc, sc[:, :, d:]], 1)
-        comp = (kv * sc.softmax(dim=1)).sum(1)
+            if first:
+                prev_kv = kv[(first - 1) * ratio:(nb - 1) * ratio, :d].reshape(nb - first, ratio, d)
+                prev_sc = sc[(first - 1) * ratio:(nb - 1) * ratio, :d].reshape(nb - first, ratio, d)
+            else:
+                prev_kv = torch.cat([kv.new_zeros(1, ratio, d), values[:-1, :, :d]], 0)
+                prev_sc = torch.cat([sc.new_full((1, ratio, d), float("-inf")), gates[:-1, :, :d]], 0)
+            values = torch.cat([prev_kv, values[:, :, d:]], 1)
+            gates = torch.cat([prev_sc, gates[:, :, d:]], 1)
+        comp = (values * gates.softmax(dim=1)).sum(1)
         comp = rms(comp, c.norm_eps, self._t(f"blk.{il}.{prefix}_norm.weight"))
-        pos = torch.arange(nb) * ratio
-        comp = apply_rope_tail(comp, pos, inv_freq, c.rope_dim)
+        comp = apply_rope_tail(comp, torch.arange(first, nb) * ratio, inv_freq, c.rope_dim)
         if self.qat:
             comp = indexer_qat(comp) if prefix == "indexer_compressor" else kv_qat(comp, c.rope_dim)
+        if history is not None:
+            comp = comp if history.output is None else torch.cat([history.output, comp])
+            history.output = comp
         return comp
 
     def attention_queries(self, x: torch.Tensor, il: int, pos: torch.Tensor,
@@ -352,35 +459,46 @@ class DeepSeekV4Reference:
         kv = apply_rope_tail(kv, pos, inv_freq, c.rope_dim)
         return kv_qat(kv, c.rope_dim) if self.qat else kv
 
-    def attention(self, x: torch.Tensor, tokens: torch.Tensor, il: int, cap: Callable[[str, torch.Tensor], None]) -> torch.Tensor:
+    def attention(self, x: torch.Tensor, tokens: torch.Tensor, il: int, cap: Callable[[str, torch.Tensor], None],
+                  history: Optional[DeepSeekV4LayerHistory] = None) -> torch.Tensor:
         c = self.cfg
         S, hd, rd = x.shape[0], c.head_dim, c.rope_dim
         p = f"blk.{il}."
         inv_freq = self._layer_rope(il)
-        pos = torch.arange(S)
+        offset = history.raw.shape[0] if history is not None and history.raw is not None else 0
+        pos = offset + torch.arange(S)
         q, qr = self.attention_queries(x, il, pos, inv_freq)
         kv = self.attention_latent(x, il, pos, inv_freq)
         cap("q", q.reshape(S, -1))
         cap("kv", kv)
 
         # key-visibility mask over [raw S | compressed nb]; image spans widen the raw window
-        from .deepseek4_vision import raw_window_visibility
-        raw_vis = raw_window_visibility(tokens, c.window)
+        if history is None:
+            from .deepseek4_vision import raw_window_visibility
+            raw_vis = raw_window_visibility(tokens, c.window)
+        else:
+            kv = kv if history.raw is None else torch.cat([history.raw, kv])
+            history.raw = kv
+            distance = pos[:, None] - torch.arange(kv.shape[0])[None, :]
+            raw_vis = (distance >= 0) & (distance < c.window)
         keys, vis = kv, raw_vis
         ratio = c.compress_ratios[il]
         if ratio:
-            comp = self.compress(x, il, "attn_compressor", hd, ratio, inv_freq)
+            comp = self.compress(x, il, "attn_compressor", hd, ratio, inv_freq,
+                                 history.compressor if history is not None else None)
             nb = comp.shape[0]
             cap("compressed_kv", comp)
             b = torch.arange(nb)
             comp_vis = b[None, :] < ((pos[:, None] + 1) // ratio)
+            if ratio == 4:
+                ik = self.compress(x, il, "indexer_compressor", c.index_head_dim, ratio, inv_freq,
+                                   history.indexer if history is not None else None)
             if ratio == 4 and nb > 0:
                 IH, ihd = c.index_n_heads, c.index_head_dim
                 iq = (qr @ self._t(p + "indexer.attn_q_b.weight").T).view(S, IH, ihd)
                 iq = apply_rope_tail(iq, pos[:, None], inv_freq, rd)
                 if self.qat:
                     iq = indexer_qat(iq)
-                ik = self.compress(x, il, "indexer_compressor", ihd, ratio, inv_freq)
                 cap("indexer_q", iq.reshape(S, -1))
                 cap("indexer_k", ik)
                 iw = (x @ self._t(p + "indexer.proj.weight").T) * (ihd ** -0.5 * IH ** -0.5)
@@ -440,14 +558,13 @@ class DeepSeekV4Reference:
         cap("router_ids", idx.to(x.dtype))
         cap("router_weights", wts)
         lim = c.swiglu_limit[il]
-        g_all, u_all, d_all = (self._t(p + n) for n in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"))
         y = torch.zeros_like(x)
         for s in range(x.shape[0]):
             for slot in range(c.n_expert_used):
                 e = int(idx[s, slot])
-                g = (g_all[e] @ x[s]).clamp(max=lim)
-                u = (u_all[e] @ x[s]).clamp(-lim, lim)
-                y[s] += wts[s, slot] * (d_all[e] @ (F.silu(g) * u))
+                g = (self._expert(p + "ffn_gate_exps.weight", e) @ x[s]).clamp(max=lim)
+                u = (self._expert(p + "ffn_up_exps.weight", e) @ x[s]).clamp(-lim, lim)
+                y[s] += wts[s, slot] * (self._expert(p + "ffn_down_exps.weight", e) @ (F.silu(g) * u))
         cap("moe_routed", y)
         lim_s = c.swiglu_limit_shexp[il]
         g = (x @ self._t(p + "ffn_gate_shexp.weight").T).clamp(max=lim_s)
@@ -489,7 +606,8 @@ class DeepSeekV4Reference:
         return torch.einsum("sj,sjd->sd", pre, h)
 
     def forward(self, tokens: Sequence[int], capture: Optional[Callable[[str, torch.Tensor], None]] = None,
-                image_rows: Optional[torch.Tensor] = None, sentinel_table: Optional[torch.Tensor] = None) -> torch.Tensor:
+                image_rows: Optional[torch.Tensor] = None, sentinel_table: Optional[torch.Tensor] = None, *,
+                history: Optional[DeepSeekV4TextHistory] = None) -> torch.Tensor:
         """Run the full causal sequence; returns logits for every position [S, vocab].
 
         With image sentinels in ``tokens`` (see ``deepseek4_vision``), ``image_rows``
@@ -498,6 +616,14 @@ class DeepSeekV4Reference:
         """
         c = self.cfg
         tokens = torch.as_tensor(list(tokens), dtype=torch.long)
+        if history is not None:
+            from .deepseek4_vision import is_sentinel
+            if image_rows is not None or sentinel_table is not None or bool(is_sentinel(tokens).any()):
+                raise ValueError("cached DeepSeek-V4 reference histories are text-only")
+            if len(history.layers) != c.n_layer or any(
+                (layer.raw.shape[0] if layer.raw is not None else 0) != history.position for layer in history.layers
+            ):
+                raise ValueError("cached DeepSeek-V4 reference history has inconsistent layer positions")
 
         def cap_fn(il: int):
             def f(name: str, t: torch.Tensor) -> None:
@@ -513,14 +639,73 @@ class DeepSeekV4Reference:
         cap_fn(-1)("embedding", x)
         for il in range(c.n_layer):
             cap = cap_fn(il)
-            h = self.block(h, tokens, il, cap, lambda a: self.attention(a, tokens, il, cap))
+            layer = history.layers[il] if history is not None else None
+            h = self.block(h, tokens, il, cap, lambda a: self.attention(a, tokens, il, cap, layer))
         y = self.head_hidden(h)
         cap_fn(-1)("hc_head", y)
         y = rms(y, c.norm_eps, self._t("output_norm.weight"))
         cap_fn(-1)("final_norm", y)
         logits = y @ self._t("output.weight").T
         cap_fn(-1)("logits", logits)
+        if history is not None:
+            history.position += len(tokens)
         return logits
+
+    def new_text_history(self) -> DeepSeekV4TextHistory:
+        """Allocate a clean, independent request for prefill plus frozen cached decode."""
+        return DeepSeekV4TextHistory([DeepSeekV4LayerHistory() for _ in range(self.cfg.n_layer)])
+
+    def frozen_text_logits(self, histories: Sequence[tuple[Sequence[int], Sequence[int]]],
+                           on_layer: Optional[Callable[[int], None]] = None) -> list[torch.Tensor]:
+        """Execute independent cached histories layer-major, sharing only original weight reads.
+
+        Teacher inputs are immutable, so the topological order may move the
+        next token of layer L before an earlier token of layer L+1. Histories
+        never share KV state; neither prefill nor each scalar decode changes its
+        FP32 geometry. This keeps the original GGUF working set at one layer
+        even when several independent histories visit the same experts.
+        """
+        from .deepseek4_vision import is_sentinel
+        c = self.cfg
+        batches = [[torch.as_tensor(list(prompt), dtype=torch.long)] +
+                   [torch.tensor([token], dtype=torch.long) for token in teachers]
+                   for prompt, teachers in histories]
+        if not batches or any(not tokens[0].numel() or any(is_sentinel(row).any() for row in tokens)
+                              for tokens in batches):
+            raise ValueError("frozen DeepSeek-V4 histories must be nonempty text requests")
+        embedding = self._t("token_embd.weight")
+        hidden = [[embedding[ids][:, None, :].repeat(1, c.hc_mult, 1) for ids in case] for case in batches]
+        del embedding
+
+        def no_capture(_name: str, _value: torch.Tensor) -> None:
+            pass
+
+        for il in range(c.n_layer):
+            for i, ids in enumerate(batches):
+                state = DeepSeekV4LayerHistory()
+                for j, tokens in enumerate(ids):
+                    def run_attention(a: torch.Tensor) -> torch.Tensor:
+                        return self.attention(a, tokens, il, no_capture, state)
+                    hidden[i][j] = self.block(hidden[i][j], tokens, il, no_capture, run_attention)
+            if on_layer:
+                on_layer(il)
+        # Keep each original head shape (all prompt rows and one row per
+        # scalar teacher), and share only the immutable matrices by operation.
+        mix_weight = self._t("output_hc_fn.weight")
+        scale = self._t("output_hc_scale.weight")
+        base = self._t("output_hc_base.weight")
+        gain = self._t("output_norm.weight")
+        output = self._t("output.weight")
+        result = []
+        for case in hidden:
+            rows = []
+            for h in case:
+                mixes = rms(h.flatten(1), c.norm_eps) @ mix_weight.T
+                pre = torch.sigmoid(mixes * scale + base) + c.hc_eps
+                y = rms(torch.einsum("sj,sjd->sd", pre, h), c.norm_eps, gain)
+                rows.append((y @ output.T)[-1].clone())
+            result.append(torch.stack(rows))
+        return result
 
     def greedy(self, prompt: Sequence[int], n_decode: int, capture_step: Optional[Callable[[int, str, torch.Tensor], None]] = None,
                image_rows: Optional[torch.Tensor] = None, sentinel_table: Optional[torch.Tensor] = None) -> List[int]:

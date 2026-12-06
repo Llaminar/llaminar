@@ -12,13 +12,16 @@ section "DeepSeek-V4 frozen-history paired panel".
 
 | Path | Content |
 |---|---|
-| `scripts/ci/deepseek4_frozen_panel.py` | `score` (one topology against the reference bank) and `gate` (paired policy over all required topologies) |
+| `scripts/ci/deepseek4_frozen_panel.py` | `collect` (reference bank, explicit execution order), `score` (one topology against the reference bank) and `gate` (paired policy over all required topologies) |
+| `python/reference/deepseek4.py` | the PyTorch reference with streamed weights, cached text histories and the layer-major `frozen_text_logits`; byte-identical to the file that produced the retained reference bank (SHA-256 `ab4945d2…e91053`) |
+| `src/v2/tools/ModelKLDCanary.cpp` | the native observer for a DeepSeek-V4 descriptor, inside the existing canary tool |
 | `scripts/ci/deepseek4_fixed_k_paired_gate.json` | the policy, byte-identical to the one used on the host (SHA-256 `d95a488d…5f344`) |
 | `tests/v2/fixtures/deepseek4_frozen_panel/` | scored metrics of the nine retained variants (175 KB; no logits, prompts, weights or paths) |
 | `tests/v2/unit/scripts/test_deepseek4_frozen_panel.py` | replay of the nine verdicts and rejection tests; registered as `V2_Unit_DeepSeek4FrozenPanelReplay` and `V2_Integration_DeepSeek4FrozenPanelReplay` (ProductionTestPreflight) |
 
-Not in the repository: reference collection, the native observer, the history descriptor (prompt token IDs), the
-logit banks and the model. Section 5 explains why.
+Not in the repository: the history descriptor (prompt token IDs), the host driver scripts, the logit banks and
+the model. The collection path is published as a diagnostic. Nothing runs it by default and it grants no release
+eligibility (section 5).
 
 ## 2. Pins of what actually ran
 
@@ -31,7 +34,7 @@ logit banks and the model. Section 5 explains why.
 | Model | `DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL`, 5 GGUF splits, Hugging Face revision `87ce15810931a270f165e5e50439cd446f6b4ba5`; split SHA-256 verified on download (first split `1f2eb50c…ec5546`) |
 | Reference bank | CPU, FP32, PyTorch `2.11.0+cu128`, 4 threads; receipt SHA-256 `10329460…3be311`; banks `350dc6c3…` (archive-a15), `d0e215a9…` (archive-b33), `00c45f0f…` (needle-127) |
 | Control arm | Release build of `f924bd9357cd4c709893e507e8e03faac1cf2272`, observed once per topology and shared by all nine variants |
-| Native observer | built per candidate from `src/v2/tools/ModelKLDCanary.cpp` at `5a32fa262` (SHA-256 `a9901272…c2b488`) against that candidate's Integration headers and Release core |
+| Native observer | built per candidate from `src/v2/tools/ModelKLDCanary.cpp` at `5a32fa262` (SHA-256 `a9901272…c2b488`) against that candidate's Integration headers and Release core. The published file differs in the failure publication only (section 5) |
 | Scoring environment | Python 3.12.16, NumPy 2.5.5 (scipy-openblas 0.3.34, SkylakeX kernel, default threads) |
 | Topologies | `cuda-tp2` (2× H100 NVL, dense TP2) and `cuda-hosted-cpu-experts` (1 CUDA continuation plus CPU expert tier, 136 GPU expert slots) |
 
@@ -72,14 +75,47 @@ part of this replay.
    SHA-256, runs the gate and compares the SHA-256 of the printed verdict with the original. This needs no host
    data.
 
-## 5. What is not reproducible yet, and why
+## 5. The collection path: published as a diagnostic
 
-**Reference collection is not published.** It needs:
-- `python/reference/deepseek4.py` changes: streamed weights and a cached text history (in `5a32fa262`,
-  203 changed lines) and the layer-major `frozen_text_logits` (the uncommitted edit, 52 added lines);
-- the `collect` command of the collector script;
-- native observer changes in `src/v2/tools/ModelKLDCanary.cpp` (119 changed lines in `5a32fa262`);
-- host driver scripts for the two topologies.
+Approved for this pull request as an explicitly labelled diagnostic, not release acceptance.
+
+**Reference collection.**
+- `python/reference/deepseek4.py` is the recovered layer-major file, unchanged. Its SHA-256 equals the
+  `reference_source_sha256` in the retained reference receipt, so that bank is tied to published source.
+- `collect` requires `--execution incremental-cached` or `--execution layer-major` and `--threads`. There is no
+  default. The receipt records the order that ran, the thread count and the collector's SHA-256. The original
+  collectors wrote `incremental_cached` in both cases.
+- Every statement of the committed incremental collector and of the recovered layer-major collector is present
+  in the published `collect`. Only the receipt fields changed.
+- With the published tree, both orders were run on the synthetic BF16+MXFP4 model on the host: all three banks
+  are byte-identical between the orders and to the banks of 2026-12-05 (10 rows × 129,280 words).
+- Existing callers are unaffected on that model: `forward` logits (37 rows), 112 captured stage tensors and a
+  greedy continuation are byte-identical between the previous and the published `deepseek4.py`, and the DSpark
+  and vision reference modules import against it.
+
+**Native observer.**
+- `ModelKLDCanary.cpp` dispatches a `llaminar.deepseek4-frozen-history.v1` workload to a DeepSeek-V4 observer. It
+  reuses the forced-trajectory row observer of the QFN request. It requires the exact model file, one local rank,
+  MTP off, prefix cache disabled and a fresh output directory, and it replays the first history after reset and
+  requires equal bytes.
+- The published file differs from the one that ran (SHA-256 `a9901272…c2b488`) in one respect. The original
+  changed the shared failure publication for every workload. The published file keeps the QFN failure
+  publication as it was and applies the new rule only to a DeepSeek-V4 workload: a rejected request neither
+  creates the output directory nor replaces an existing receipt. DeepSeek-V4 behaviour is the same as what ran.
+- QFN compatibility evidence, device-free, on the host: the original and the changed tool were built against the
+  same `be959e9d6` Integration core. `--help` and `--describe-config` (the two registered CLI tests) pass, and
+  the `--describe-config` output is byte-identical. Seven QFN-path failure cases (bad arguments, unparsable
+  workload, legacy schema, incomplete QFN request, each with absent, empty and already published output
+  directories) give identical exit codes, output and receipts with both tools.
+- **Not run:** a real QFN observation with the changed tool. The host has no QFN model and no GPU work was
+  allowed. The QFN-reachable changes are two renamed functions, three renamed error messages and a phase scope
+  that is now constructed conditionally and always for QFN.
+
+**Still not in the repository.**
+- The host driver scripts that start the observer on the two topologies.
+- A registered native test of the DeepSeek-V4 observer. Its rejection behaviour was checked by hand on the host.
+- A synthetic DeepSeek-V4 GGUF for tests. The unit test drives `collect` against a stand-in model and does not
+  exercise the reference arithmetic.
 
 No existing machinery takes DeepSeek unchanged:
 - The release panel (`release_accuracy_panels.py`) needs a model entry, a reference family and a native
@@ -90,18 +126,18 @@ No existing machinery takes DeepSeek unchanged:
 `scripts/docker`, `scripts/build`, `Dockerfile`, `requirements.txt`, `release_accuracy_panels.py` and both prompt
 files into the key of every release reference pack. So:
 - Publishing the collector's `python/reference/deepseek4.py` changes the key of every Qwen3.8 and QFN reference
-  pack. They would regenerate at the next release-candidate panel run. The regeneration cost is not measured on
-  this host.
+  pack. They regenerate at the next release-candidate panel run. Canonical hashing is unchanged: no file was
+  excluded from the hash and no pack may be reused or relabelled across keys.
 - The pull request that carries this branch already changes five hashed files relative to its base
   `qfn-megakernels` (`python/reference/deepseek4.py`, `deepseek4_dspark.py`, `deepseek4_vision.py`,
   `loaders/dequantize.py`, `loaders/gguf_parser.py`). The keys therefore change when it merges, whether or not
-  the collector is added. If the collector lands in the same pull request before any reference pack is built from
-  this branch, it adds no further regeneration.
+  the collector is added.
 - The published scorer avoids the hashed set. It calls the unchanged `summarize` with an infinite row limit and
   drops the constant `passed` field. The original scorer used a 7-line `apply_limits` parameter in
   `release_accuracy_panels.py` instead; that edit is not published.
 
-Nothing in the hashed set was changed for this record. The decision to publish the collector is open.
+One hashed file changed with the publication of the collection path: `python/reference/deepseek4.py`. The
+exposure below was recorded before that change. No pack was regenerated.
 
 **Reference-pack exposure, checked 2026-12-06.** The implementation part of the key is the map of hashed files
 to SHA-256. Computed with the branch's own `reference_implementation` on four source trees:
@@ -111,13 +147,13 @@ to SHA-256. Computed with the branch's own `reference_implementation` on four so
 | `develop` `cb36cc149` | 170 | `40d9957e…63cf8cf` | — |
 | base `qfn-megakernels` `31779e0c0` | 170 | `40d9957e…63cf8cf` | nothing |
 | this branch `fbce6d83f` | 173 | `07963ba2…e56805e` | the five files listed above (3 added, 2 changed) |
-| this branch plus the collector | 173 | `555e72da…2d5406a` | `python/reference/deepseek4.py` only |
+| this branch with the collection path published | 173 | `555e72da…2d5406a` | `python/reference/deepseek4.py` only |
 
 What follows:
 - Packs built from `develop` or the base stay valid between those two. This pull request invalidates them when
   it merges, with or without the collector.
-- Adding the collector additionally invalidates only packs that were built from this branch's current map
-  (`07963ba2…`).
+- Publishing the collection path additionally invalidates only packs that were built from this branch's earlier
+  map (`07963ba2…`). None is known; see "Unknown" below.
 
 Verified:
 - No release reference key has ever been published. The panel script entered `develop` on 2026-11-13. The latest
@@ -150,15 +186,20 @@ file stands beside it on the host (`reference.provenance-correction.json`):
 | collector script | not recorded in the receipt | `3ac7563f…9df75`, recorded in the pre-run input hashes |
 
 - Both collector files were reconstructed from the recorded edits and equal the pre-run hashes.
-- Equivalence of layer-major and `incremental_cached` on the real model is **not proven**. Before the bank is
-  called equivalent or used as a canonical reference, both paths must be compared on the real checkpoint over the
-  complete vocabulary, for prefill and decode rows, with identical settings. That run is not approved yet.
-- Proposed check, CPU only: run the committed incremental collector of `5a32fa262` unchanged on the same
-  descriptor with 4 threads and compare each finished bank bit for bit with the existing one. The incremental
-  path re-reads the weights on every forward call: 10 passes for the three histories against one layer-major
-  pass. The one measured layer-major pass took at most 52 minutes including two pauses. Estimate for the first
-  history alone (15-token prefill and 2 decode rows): about 0.5 hour, bound 2.6 hours. All three histories:
-  about 2.5 hours, bound 8.7 hours.
+- Equivalence of layer-major and `incremental_cached` on the real model is **proven for one history only**
+  (below). The bank must not be called equivalent or used as a canonical reference on that basis.
+- Stage 1 check, 2026-12-06, CPU only. The committed incremental collector of `5a32fa262` ran unchanged on the
+  same descriptor with the settings of the layer-major run (PyTorch `2.11.0+cu128`, 4 threads). It was stopped
+  when the first history was complete.
+
+  | Extent | Result |
+  |---|---|
+  | History `archive-a15`: 15-token prefill row and 2 decode rows | 387,840 of 387,840 FP32 words bit-identical to the layer-major bank; both files have SHA-256 `350dc6c3…708061` |
+  | Histories `archive-b33` (33 tokens) and `needle-127` (127 tokens, 3 decode rows) | not checked |
+
+  Elapsed 462.7 s. Other light CPU work ran on the host at the same time, which affects the elapsed time only.
+  The incremental path re-reads the weights on every forward call, so the two unchecked histories cost more; that
+  run is not approved.
 - The nine verdicts keep their recorded gate semantics, including the top-5 boundary cases in section 7. Nothing
   is reclassified in retrospect.
 
@@ -168,9 +209,8 @@ file stands beside it on the host (`reference.provenance-correction.json`):
   cleanup on 2026-12-06 at 15:46 UTC. Both files were reconstructed by replaying the recorded edits on the
   `5a32fa262` versions. The reconstruction matches the SHA-256 values that were written before the reference run,
   so it is exact.
-- **Layer-major equals the incremental path only on a tiny model.** The equality test (`torch.equal` on every row)
-  ran on the synthetic BF16+MXFP4 fixture model. On the real model the incremental collector was stopped before
-  it finished, so there is no direct comparison (section 6).
+- **Layer-major equals the incremental path on a tiny model and on one real history.** On the real model, two of
+  the three histories are unchecked (section 6).
 - **The prompt token IDs are not published.** They come from a serving tape on the host. Whether that text may be
   redistributed is not established.
 - **The panel is small.** Three prompts and 10 scored rows per topology. Of the 54 group-mean checks, 30 rest on

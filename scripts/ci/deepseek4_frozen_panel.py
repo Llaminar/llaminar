@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Score and gate the DeepSeek-V4 frozen-history paired KLD panel.
+"""Collect, score and gate the DeepSeek-V4 frozen-history paired KLD panel.
 
-This is a focused paired numerical panel, not a release-eligibility matrix.
+This is a focused paired diagnostic panel. It is not a release panel, grants no
+release eligibility and nothing here runs by default.
 An authored descriptor freezes prompt and teacher token IDs and their context
 groups. A CPU/FP32 exact-GGUF reference bank and two native observations of the
 same histories (a control build and a candidate build, one topology at a time)
 are scored row by row with the shared complete-vocabulary FP64 metrics.
+
+``collect`` writes the reference bank with the registered PyTorch reference
+(``python/reference/deepseek4.py``). The execution order is an explicit choice
+and is recorded in the receipt; see ``collect``. The native observations come
+from ``llaminar_model_kld_canary`` given the same descriptor as its workload.
 
 ``score`` writes one ``llaminar.deepseek4-frozen-score.v1`` receipt per
 topology. ``gate`` applies the authored paired policy
@@ -14,9 +20,9 @@ topology and prints the verdict; it exits nonzero when any check fails.
 
 Ownership: this module owns the row coordinates, receipt validation and the
 paired checks. It owns no numeric limit (the policy file does), no metric
-(``full_vocabulary_metrics`` does) and no prompt weighting
-(``release_accuracy_panels.summarize`` does). It does not collect the
-reference bank or run the native observer; see the accuracy-panel reference.
+(``full_vocabulary_metrics`` does), no prompt weighting
+(``release_accuracy_panels.summarize`` does) and no reference arithmetic
+(``python/reference/deepseek4.py`` does).
 """
 from __future__ import annotations
 
@@ -25,14 +31,18 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import sys
 
 from full_vocabulary_metrics import full_vocabulary_metrics
-from model_kld_corpus import unchanged
+from model_kld_corpus import identity, unchanged
 from production_artifacts import write_json
 from release_accuracy_panels import summarize
 
+ROOT = Path(__file__).resolve().parents[2]
 GATE_SCHEMA = 'llaminar.deepseek4.fixed-k-paired-gate.v1'
 SCORE_SCHEMA = 'llaminar.deepseek4-frozen-score.v1'
+## Command-line execution order -> label written to the reference receipt.
+EXECUTIONS = {'incremental-cached': 'incremental_cached', 'layer-major': 'layer_major'}
 
 
 def descriptor(path):
@@ -71,6 +81,96 @@ def coordinates(case, vocabulary):
                    consumed_tokens=len(case['prompt_ids']) + offset + 1,
                    input_token=case['continuation_ids'][offset] if decode else None,
                    vocabulary=vocabulary)
+
+
+def collect(workload, output, threads, execution):
+    """Collect the CPU/FP32 exact-GGUF reference bank of every frozen history.
+
+    Both orders read the original GGUF through streamed weights, keep one
+    independent cached history per case and use teacher-forced decode inputs.
+
+    ``incremental-cached`` runs each history to completion in turn: one prefill
+    forward, then one forward per teacher token. Every forward call reads the
+    weights again, so the cost grows with the number of rows.
+
+    ``layer-major`` advances all histories through one layer before the next
+    (``DeepSeekV4Reference.frozen_text_logits``), so the weights are read once.
+    It is a diagnostic order. Its bytes equal ``incremental-cached`` on the
+    synthetic BF16+MXFP4 model; on a real checkpoint that equality has only
+    been checked as far as the provenance record states. Do not describe a
+    ``layer_major`` bank as the canonical incremental reference.
+
+    Args:
+        workload: authored frozen-history descriptor naming the model GGUF.
+        output: fresh directory; one ``<history>.f32`` bank per case and
+            ``reference.json`` are written there.
+        threads: PyTorch intra-op threads. Recorded in the receipt.
+        execution: key of ``EXECUTIONS``. Recorded in the receipt as executed.
+    Raises:
+        ValueError: descriptor/model mismatch, incomplete or nonfinite logits,
+            a cache that advanced the wrong row, or model files that changed.
+    """
+    import torch
+    sys.path.insert(0, str(ROOT / 'python'))
+    from reference.deepseek4 import DeepSeekV4Reference
+
+    if execution not in EXECUTIONS:
+        raise ValueError('unknown reference execution order: ' + str(execution))
+    authored = descriptor(workload)
+    torch.set_num_threads(threads)
+    torch.set_num_interop_threads(1)
+    torch.set_float32_matmul_precision('highest')
+    output.mkdir()
+    model = DeepSeekV4Reference(authored['model'], stream_weights=True)
+    receipts = []
+    try:
+        source = model._stream.parser
+        models = [source.file_path, *(member.file_path for member in source._split_parsers)]
+        pins = {str(path.resolve(strict=True)): identity(path) for path in models}
+        if model.cfg.vocab_size != authored['vocabulary']:
+            raise ValueError('reference vocabulary does not match the authored model')
+        if execution == 'incremental-cached':
+            with torch.inference_mode():
+                for case in authored['cases']:
+                    print(f"reference {case['id']} prefill {len(case['prompt_ids'])}", flush=True)
+                    state = model.new_text_history()
+                    path = (output / (case['id'] + '.f32')).resolve()
+                    with path.open('wb') as bank:
+                        tensor = model.forward(case['prompt_ids'], history=state)[-1]
+                        for row in coordinates(case, model.cfg.vocab_size):
+                            if row['input_token'] is not None:
+                                tensor = model.forward([row['input_token']], history=state)[-1]
+                            if tensor.dtype != torch.float32 or tensor.numel() != model.cfg.vocab_size or not tensor.isfinite().all():
+                                raise ValueError('incomplete or nonfinite reference logits')
+                            if state.position != row['consumed_tokens']:
+                                raise ValueError('reference cache advanced the wrong frozen row')
+                            tensor.numpy().astype('<f4', copy=False).tofile(bank)
+                    receipts.append(dict(history_id=case['id'], logits_file=str(path), sha256=fingerprint(path),
+                                         rows=list(coordinates(case, model.cfg.vocab_size))))
+                    unchanged(pins)
+                    print(f"reference {case['id']} complete", flush=True)
+        else:
+            histories = [(case['prompt_ids'], case['continuation_ids'][:case['decode_rows']]) for case in authored['cases']]
+            with torch.inference_mode():
+                logits = model.frozen_text_logits(histories, lambda layer: print(f'reference layer {layer} complete', flush=True))
+            for case, values in zip(authored['cases'], logits, strict=True):
+                path = (output / (case['id'] + '.f32')).resolve()
+                rows = list(coordinates(case, model.cfg.vocab_size))
+                if values.dtype != torch.float32 or list(values.shape) != [len(rows), model.cfg.vocab_size] or not values.isfinite().all():
+                    raise ValueError('incomplete or nonfinite reference logits')
+                with path.open('wb') as bank:
+                    values.numpy().astype('<f4', copy=False).tofile(bank)
+                receipts.append(dict(history_id=case['id'], logits_file=str(path), sha256=fingerprint(path), rows=rows))
+                unchanged(pins)
+                print(f"reference {case['id']} complete", flush=True)
+    finally:
+        model.close()
+    unchanged(pins)
+    write_json(output / 'reference.json', dict(schema='llaminar.deepseek4-frozen-reference.v1', complete=True,
+        reference_arithmetic='cpu_fp32', reference_execution=EXECUTIONS[execution], native_retired=True,
+        descriptor_sha256=fingerprint(workload), original_source=pins, torch_version=str(torch.__version__),
+        threads=threads, reference_source_sha256=fingerprint(ROOT / 'python/reference/deepseek4.py'),
+        collector_sha256=fingerprint(Path(__file__).resolve()), cases=receipts))
 
 
 def banks(receipt, authored, *, native):
@@ -208,6 +308,11 @@ def verdict_text(verdict):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = cli.add_subparsers(dest='command', required=True)
+    ref = commands.add_parser('collect', help='collect the CPU/FP32 reference bank (diagnostic; never run by default)')
+    ref.add_argument('workload', type=Path)
+    ref.add_argument('output', type=Path)
+    ref.add_argument('--execution', choices=sorted(EXECUTIONS), required=True)
+    ref.add_argument('--threads', type=int, required=True)
     run = commands.add_parser('score', help='score one topology against the reference bank')
     for name in ('workload', 'reference', 'control', 'candidate'):
         run.add_argument(name, type=Path)
@@ -217,6 +322,9 @@ def main(argv=None):
     decide.add_argument('policy', type=Path)
     decide.add_argument('scores', type=Path, nargs='+')
     args = cli.parse_args(argv)
+    if args.command == 'collect':
+        collect(args.workload, args.output, args.threads, args.execution)
+        return 0
     if args.command == 'score':
         score(args.workload, args.reference, args.control, args.candidate, args.topology, args.output)
         return 0
