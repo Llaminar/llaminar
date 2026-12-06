@@ -263,6 +263,7 @@ namespace llaminar2
      */
     struct BufferDescriptor
     {
+        enum class StoragePolicy { Standard, DeviceOnly }; ///< Physical storage; independent of producer/consumer role.
         /// Human-readable buffer name (unique within stage)
         std::string name;
 
@@ -283,6 +284,8 @@ namespace llaminar2
 
         /// Target device
         DeviceId device = DeviceId::cpu();
+
+        StoragePolicy storage = StoragePolicy::Standard; ///< DeviceOnly requires canonical PMA and has no host backing.
 
         // =====================================================================
         // Producer/Consumer Contract Fields (Phase 2: Buffer Validation)

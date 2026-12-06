@@ -195,6 +195,8 @@ namespace llaminar2
         /// Allows models to register architecture-specific buffers without
         /// modifying the core buffer mapping table.
         std::unordered_map<std::string, BufferId> buffer_name_to_id;
+        /// Participant-local GPU backing requirements for model-declared roots.
+        std::unordered_map<BufferId, BufferDescriptor::StoragePolicy> gpu_root_storage;
     };
 
     /**

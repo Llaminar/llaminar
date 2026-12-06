@@ -482,6 +482,7 @@ namespace llaminar2
             size_t rows = 0;
             size_t cols = 0;
             const char *dtype = nullptr;
+            std::optional<TensorType> device_only_type; ///< Typed PMA-backed root, allocated at first device output.
             DeviceId home_device;
 
             // Coherence

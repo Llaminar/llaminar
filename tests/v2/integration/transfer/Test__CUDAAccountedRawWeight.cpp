@@ -11,6 +11,7 @@
 #include "backends/HardwareInventory.h"
 #include "backends/IWorkerGPUContext.h"
 #include "backends/NativeContextPreparation.h"
+#include "memory/BufferArena.h"
 #include "tensors/TensorClasses.h"
 #include "transfer/TransferEngine.h"
 #include <gtest/gtest.h>
@@ -62,7 +63,16 @@ void verifyActivationRoots(const PreparedGPUContextUsePermit &original, IBackend
             EXPECT_EQ(tensor->native_type(), kind);
             EXPECT_EQ(tensor->size_bytes(), bytes);
             EXPECT_EQ(memory->claimedBytes(device, owner, allocation), bytes);
-            auto lazy = TransferEngine::declareGPUActivationRoot({3,5}, kind, device, memory);
+            std::shared_ptr<TensorBase> lazy;
+            {
+                BufferArena arena(ArenaConfig{.physical_memory_authority = memory});
+                const BufferDescriptor descriptor{.name = "accounted_scratch", .shape = {3,5},
+                    .tensor_type = kind == TensorType::FP32 ? BufferTensorType::FP32 : BufferTensorType::INT32,
+                    .device = device, .storage = BufferDescriptor::StoragePolicy::DeviceOnly};
+                ASSERT_TRUE(arena.registerBuffer(BufferId::DSV4_Q, descriptor));
+                ASSERT_TRUE(arena.allocate());
+                lazy = arena.getSharedTensor(BufferId::DSV4_Q);
+            }
             ASSERT_TRUE(lazy);
             EXPECT_EQ(lazy->gpu_data_ptr(), nullptr);
             EXPECT_TRUE(lazy->isGpuOnly());

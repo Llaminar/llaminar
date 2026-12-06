@@ -155,6 +155,18 @@ namespace llaminar2
         BufferId id,
         const BufferDescriptor &descriptor)
     {
+        std::optional<TensorType> deviceOnly;
+        if (descriptor.storage == BufferDescriptor::StoragePolicy::DeviceOnly)
+        {
+            if (!descriptor.device.is_gpu() || !config_.physical_memory_authority)
+                throw std::invalid_argument("Device-only arena storage requires its admitted GPU physical authority");
+            switch (descriptor.tensor_type)
+            {
+            case BufferTensorType::FP32: deviceOnly = TensorType::FP32; break;
+            case BufferTensorType::INT32: deviceOnly = TensorType::INT32; break;
+            default: throw std::invalid_argument("Device-only arena storage has an unsupported native dtype");
+            }
+        }
         if(descriptor.device.is_cpu())
         {
             const auto declaration=CPUTensorStorageDeclaration::fromDescriptor(
@@ -208,12 +220,10 @@ namespace llaminar2
                 descriptor.name + "'");
         }
 
-        return registerBuffer(
-            id,
-            rows,
-            cols,
-            bufferTensorTypeToStr(descriptor.tensor_type),
-            descriptor.device);
+        if (!registerBuffer(id, rows, cols, bufferTensorTypeToStr(descriptor.tensor_type), descriptor.device))
+            return false;
+        buffers_[static_cast<size_t>(id)].device_only_type = deviceOnly;
+        return true;
     }
 
     bool BufferArena::registerExternalBuffer(BufferId id, ITensor *tensor)
@@ -634,31 +644,9 @@ namespace llaminar2
             std::shared_ptr<TensorBase> tensor;
             try
             {
-                // Persistent model KV roots have no host producer. Preserve the existing
-                // lazy allocation at cache attachment, without allocating a host mirror.
-                const auto kvType = [bid]() -> std::optional<TensorType> {
-                    switch (bid)
-                    {
-                    case BufferId::DSV4_RAW_RING:
-                    case BufferId::DSV4_COMP_POOL:
-                    case BufferId::DSV4_IDX_POOL:
-                        return TensorType::INT32;
-                    case BufferId::DSV4_COMP_RING_KV:
-                    case BufferId::DSV4_COMP_RING_SCORE:
-                    case BufferId::DSV4_IDX_RING_KV:
-                    case BufferId::DSV4_IDX_RING_SCORE:
-                        return TensorType::FP32;
-                    default:
-                        return std::nullopt;
-                    }
-                }();
-                if (b.home_device.is_gpu() && kvType)
-                {
-                    if (!b.dtype || std::string_view(b.dtype) != (*kvType == TensorType::FP32 ? "FP32" : "INT32"))
-                        throw std::logic_error("DeepSeek-V4 device KV root dtype differs from its arena declaration");
-                    tensor = TransferEngine::declareGPUActivationRoot({b.rows, b.cols}, *kvType,
+                if (b.device_only_type)
+                    tensor = TransferEngine::declareGPUActivationRoot({b.rows, b.cols}, *b.device_only_type,
                         b.home_device, config_.physical_memory_authority);
-                }
                 else
                     tensor.reset(createTensorForBuffer(b,bid).release());
             }
