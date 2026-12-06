@@ -397,6 +397,48 @@ namespace
             blk.scale = scale;
     }
 
+    template <int Ctrl>
+    __device__ __forceinline__ float qsaDppMove(float v) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+        return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), Ctrl, 0xf, 0xf, true));
+#else
+        return v;
+#endif
+    }
+
+    /** @brief Exact ascending 0..15 partition fold on lane (p==0) using 1-cycle GFX906 DPP row_shl:1..15 (0 ds_bpermute). */
+    __device__ __forceinline__ float qsaFold16Ascending(float part_acc) noexcept
+    {
+        namespace numeric = device_fp32_contract;
+        float total = numeric::add(0.0f, part_acc);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+        total = numeric::add(total, qsaDppMove<0x101>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x102>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x103>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x104>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x105>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x106>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x107>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x108>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x109>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10a>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10b>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10c>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10d>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10e>(part_acc));
+        total = numeric::add(total, qsaDppMove<0x10f>(part_acc));
+#else
+        total = numeric::add(total, full_hc_native::prefixQuadLane<1>(part_acc));
+        total = numeric::add(total, full_hc_native::prefixQuadLane<2>(part_acc));
+        total = numeric::add(total, full_hc_native::prefixQuadLane<3>(part_acc));
+#pragma unroll
+        for (int pi = 4; pi < 16; ++pi)
+            total = numeric::add(total, __shfl(part_acc, pi, 16));
+#endif
+        return total;
+    }
+
     /** @brief Exact ascending canonical k_partitions LDS fold (1-barrier Wave16 when kb <= 16) + Q/fa_gate split publish (0-ULP). */
     template <unsigned NT = kThreads, bool CompactPath = false>
     __device__ __forceinline__ void qsaFoldAndPublishChunk(
@@ -433,13 +475,14 @@ namespace
             }
         };
 
-        // Fast 1-barrier Wave16 exact ascending fold (zero parts_lds traffic, zero second barrier!).
+        // Fast 1-barrier Wave16 exact ascending fold (1-cycle DPP for kb==16, zero parts_lds traffic, zero 2nd barrier!).
         if (CompactPath || (kb > 1u && kb <= 16u))
         {
             constexpr unsigned kGroups = NT >> 4;
             const unsigned group_id = tid >> 4;
             const unsigned p = tid & 15u;
             const unsigned base_lane = (tid & 63u) & ~15u;
+            const bool is_kb16 = (kb == 16u);
 #pragma unroll 1
             for (unsigned c0 = 0u; c0 < cols; c0 += kGroups)
             {
@@ -447,7 +490,7 @@ namespace
                 if (lc < cols)
                 {
                     float part_acc = 0.0f;
-                    if (p < kb)
+                    if (is_kb16 || p < kb)
                     {
                         const unsigned bf = p * step;
                         const unsigned bl = (bf + step < blocks) ? (bf + step) : blocks;
@@ -471,12 +514,19 @@ namespace
                             part_acc = numeric::add(part_acc, terms_lds[b * cols + lc]);
                     }
                     float total = 0.0f;
-#pragma unroll 4
-                    for (unsigned k = 0u; k < kb; ++k)
+                    if (__builtin_expect(is_kb16, 1))
                     {
-                        const float pv = __shfl(part_acc, static_cast<int>(base_lane + k), 64);
-                        if (p == 0u)
-                            total = numeric::add(total, pv);
+                        total = qsaFold16Ascending(part_acc);
+                    }
+                    else
+                    {
+#pragma unroll 4
+                        for (unsigned k = 0u; k < kb; ++k)
+                        {
+                            const float pv = __shfl(part_acc, static_cast<int>(base_lane + k), 64);
+                            if (p == 0u)
+                                total = numeric::add(total, pv);
+                        }
                     }
                     if (p == 0u)
                         publish_col(lc, total);
@@ -708,7 +758,21 @@ namespace
         }
     }
 
-    /** @brief Decode and accumulate one Q6_K K32 block against AS3 LDS Q8 activations (0-ULP exact, scale-anchor safe). */
+    /** @brief Full-rate 1-cycle GFX9 v_mul_u32_u24 Q6_K high-2-bit unpack (avoids quarter-rate 32-bit mul). */
+    __device__ __forceinline__ std::uint32_t qsaUnpackQ6KHi2(std::uint32_t qh_byte) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        std::uint32_t m0, m1;
+        asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m0) : "s"(0x00010010u), "v"(qh_byte));
+        asm("v_mul_u32_u24 %0, %1, %2" : "=v"(m1) : "s"(0x00400400u), "v"(qh_byte));
+        return (m0 & 0x00300030u) | (m1 & 0x30003000u);
+#else
+        return ((qh_byte & 0x03u) << 4) | ((qh_byte & 0x0Cu) << 10) |
+               ((qh_byte & 0x30u) << 16) | ((qh_byte & 0xC0u) << 22);
+#endif
+    }
+
+    /** @brief Decode and accumulate one Q6_K K32 block against AS3 LDS Q8 activations (0-ULP exact, 1-cycle u24). */
     __device__ __forceinline__ float qsaConsumeQ6KBlock(
         const QSAQ8Block48 __attribute__((opencl_local)) *act_lds,
         unsigned blk,
@@ -727,12 +791,8 @@ namespace
         for (unsigned g = 0u; g < 4u; ++g)
         {
             const std::uint32_t raw = raws[g];
-            const std::uint32_t qhl = (qh_lo >> (g * 8u)) & 0xFFu;
-            const std::uint32_t qhh = (qh_hi >> (g * 8u)) & 0xFFu;
-            const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) |
-                ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) | ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
-            const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) |
-                ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) | ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+            const std::uint32_t lo_u = (raw & 0x0F0F0F0Fu) | qsaUnpackQ6KHi2((qh_lo >> (g * 8u)) & 0xFFu);
+            const std::uint32_t hi_u = ((raw >> 4) & 0x0F0F0F0Fu) | qsaUnpackQ6KHi2((qh_hi >> (g * 8u)) & 0xFFu);
             const std::int32_t w_lo = static_cast<std::int32_t>((lo_u + 0x60606060u) ^ 0x80808080u);
             const std::int32_t w_hi = static_cast<std::int32_t>((hi_u + 0x60606060u) ^ 0x80808080u);
             dot_lo = rocm_integer_contract::signedDot4(a0[g], w_lo, dot_lo);
@@ -1632,23 +1692,31 @@ namespace
                 qsa_detail::roundRepresentation(pooled * 0.25f, p.representation), p.representation);
             shared_128[tid] = value * value;
         }
-        __syncthreads();
-        for (unsigned width = 64u; width > 0u; width >>= 1)
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
+        if (tid < 64u)
         {
-            if (tid < width)
-                shared_128[tid] += shared_128[tid + width];
-            __syncthreads();
+            // Exact binary reduction tree matching width=64..1 with 0 extra __syncthreads() (0-ULP bit-identical).
+            float acc = shared_128[tid] + shared_128[tid + 64u];
+            acc += __shfl_down(acc, 32, 64);
+            acc += __shfl_down(acc, 16, 64);
+            acc += __shfl_down(acc, 8, 64);
+            acc += __shfl_down(acc, 4, 64);
+            acc += __shfl_down(acc, 2, 64);
+            acc += __shfl_down(acc, 1, 64);
+            if (tid == 0u)
+                shared_128[0] = acc;
         }
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         float normalized = 0.0f;
         if (tid < 128u)
         {
             const float inverse = 1.0f / sqrtf(shared_128[0] / 128.0f + p.norm_epsilon);
             normalized = qsa_detail::roundRepresentation((value * inverse) * p.key_norm[tid], p.representation);
         }
-        __syncthreads();
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         if (tid < 128u)
             shared_128[tid] = normalized;
-        __syncthreads();
+        llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
         if (tid < 128u)
         {
             float result = normalized;
@@ -1804,7 +1872,10 @@ namespace
         static_assert((kHidden % 4u) == 0u && (kHidden / 4u) <= kThreads, "1-pass float4 mixed quant requires H/4 <= NT");
         if (use_split_layout)
         {
-            constexpr unsigned kQBytesPer16 = (Mode == QSACodebookMode::AllQ6K) ? 14u : 17u;
+            // Match Q6_K effective throughput weight to Q8_0 (17) and snap f_ctas DOWN to the minimum
+            // CTA count preserving its pass count (e.g. 14 CTAs = 3 passes, 46 CTAs for Wq/Wk/Wv)
+            // instead of bumping f_ctas up to 20 (which idled 20 CUs for 14.3 us/L on AllQ6K).
+            constexpr unsigned kQBytesPer16 = 17u;
             const unsigned key_w = (!CompactPath && inv.qsa_key.format == ROCmRetainedQSAIndexerFormat::FP32) ? 64u : 32u;
             const unsigned qry_w = (!CompactPath && inv.qsa_query.format == ROCmRetainedQSAIndexerFormat::FP32) ? 64u : 32u;
             const unsigned q_weight = q_total * kQBytesPer16;
@@ -1813,15 +1884,12 @@ namespace
             unsigned f_ctas = (total_f_rows > 0u && num_ctas >= 4u)
                 ? min(num_ctas - 3u, max(1u, (num_ctas * f_weight + (total_weight >> 1)) / total_weight))
                 : 0u;
-            if (f_ctas > 0u && total_f_rows > 128u && total_f_rows > 16u * f_ctas)
+            if (f_ctas > 1u && total_f_rows > 0u)
             {
                 const unsigned cur_passes = (total_f_rows + 16u * f_ctas - 1u) / (16u * f_ctas);
-                if (cur_passes >= 2u)
-                {
-                    const unsigned target_f = (total_f_rows + 16u * (cur_passes - 1u) - 1u) / (16u * (cur_passes - 1u));
-                    if (target_f <= f_ctas + 5u && target_f + 3u <= num_ctas)
-                        f_ctas = target_f;
-                }
+                const unsigned min_f_for_passes = (total_f_rows + 16u * cur_passes - 1u) / (16u * cur_passes);
+                if (min_f_for_passes >= 1u && min_f_for_passes < f_ctas)
+                    f_ctas = min_f_for_passes;
             }
             const unsigned q_ctas = num_ctas - f_ctas;
             const bool is_floating_cta = (f_ctas > 0u && bid >= q_ctas);
@@ -2060,7 +2128,9 @@ namespace
         constexpr bool kIsQ8 = (Mode == QSAPostCodebookMode::Q8);
         constexpr bool kIsQ6K = (Mode == QSAPostCodebookMode::Q6K);
         constexpr bool kIsQ5K = (Mode == QSAPostCodebookMode::Q5K);
-        constexpr bool kHasDedicatedPrefetch = kIsQ8 || kIsQ6K || kIsQ5K;
+        // Dedicated pre-barrier Wo prefetch hides 4+ MB HBM2 latency on Q8_0/Q5_K, whereas Q6_K's
+        // wider register operand runs faster uncontested across all 60 CUs with 2-in-flight v_perm_b32.
+        constexpr bool kHasDedicatedPrefetch = kIsQ8 || kIsQ5K;
         constexpr unsigned kHalfPostThreads = kThreads >> 1; // 512 pairs
         constexpr unsigned kQ8Bursts = 4u; // 4 * 512 = 2,048 tasks prefetched in 16 waves (0B spills on gfx906!)
         constexpr unsigned kQ6Bursts = 2u; // 2 * 1024 = 2,048 tasks prefetched in 16 waves (reuses regs in tail -> 0B spills!)
@@ -2535,7 +2605,7 @@ namespace
             }
             else
             {
-                qsaCompleteFlatQ6K<kThreads, false, false>(
+                qsaCompleteFlatQ6K<kThreads, false, true>(
                     inv.wo, wo_c_begin, wo_c_end, shared.wo_act, wo_k, wo_lds,
                     kPostLdsFloats, false, nullptr, nullptr);
             }
