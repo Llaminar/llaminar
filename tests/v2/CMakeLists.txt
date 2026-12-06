@@ -1156,6 +1156,7 @@ if(HAVE_CUDA)
         integration/kernels/deepseek4/Test__DeepSeekV4CapturedStages.cpp
         integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierIndexer.cpp
         integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierCompressor.cpp
+        integration/kernels/deepseek4/Test__CUDADeepSeekV4VerifierSparse.cpp
         integration/kernels/deepseek4/DeepSeekV4PrefillTileReplay.cu
         integration/kernels/deepseek4/DeepSeekV4PrefillFloatingTileReplay.cu)
     target_link_libraries(v2_test_deepseek4_cuda_kernels PRIVATE llaminar2_core GTest::gtest_main CUDA::cudart)
@@ -1186,6 +1187,13 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierCompressorReplay)
+    add_v2_test(V2_Integration_CUDA_DeepSeekV4VerifierSparseReplay
+        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+            --gtest_filter=CUDADeepSeekV4VerifierSparseReplay.RawWrapAndCompressedCompletionMatchSerial
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;ByteExact"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierSparseReplay)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4AttentionScratchAdmission
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CapturedStages.ColdAttentionCaptureBindsOnlySplitDecodeScratch

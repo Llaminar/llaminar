@@ -85,4 +85,41 @@ void runCUDADeepSeekV4VerifierPackRaw(const DeepSeekV4CUDAVerifierPackRaw &args,
  * either bank. There is one grouped workshare, not a series of serial calls.
  */
 void runCPUDeepSeekV4VerifierSparseAttention(const DeepSeekV4CPUVerifierSparseAttention &args);
+/** @brief CUDA verifier operands borrowing original state and distinct tentative records. */
+struct DeepSeekV4CUDAVerifierSparseAttention
+{
+    int rows;                     ///< Exact anchor/proposal input rows, not launch capacity.
+    int contextLimit;             ///< Original admitted request context.
+    int window;                   ///< Original raw ring slots.
+    int heads;                    ///< Actual query heads of this participant.
+    PackedKVEntryFormat format;   ///< Original native ring and attention pool layout.
+    float scale;                  ///< Original softmax scale.
+    RopePolicy rope;              ///< Original inverse RoPE policy.
+    int ratio;                    ///< No pool (0), CSA (4), or HCA (128).
+    int topK;                     ///< Original CSA selector stride, zero elsewhere.
+    const std::int32_t *originalFrontier; ///< Borrowed controller word; not advanced by a verifier leaf.
+    const float *query;           ///< FP32 [rows, heads, D], normalized and rotated.
+    const float *chunkKV;         ///< FP32 [rows,D]; only a row's own key uses its staging.
+    const float *sinks;           ///< Original logits [heads].
+    const std::uint8_t *rawRing;  ///< Read-only committed packed ring [window].
+    const std::uint8_t *pendingRaw; ///< Read-only tentative packed rows [rows].
+    const std::uint8_t *pool;     ///< Read-only committed pool with original context capacity.
+    const std::uint8_t *pendingPool; ///< Newly completed pool rows ordered relative to frontier/ratio.
+    const std::int32_t *selected; ///< CSA top-k IDs [rows,topK]; only the contiguous live prefix is valid.
+    float *output;                ///< Distinct FP32 [rows, heads,D].
+    float *partial;               ///< Distinct original serial split layout; inactive slots remain untouched.
+    std::int32_t *splitOffsets;   ///< Distinct transient device schedule [rows + 1]; terminal entry is live split count.
+};
+
+/**
+ * @brief Record device-sized sparse verification into an owned native CUDA capture.
+ * @param args Original immutable operands, actual verifier width and distinct preallocated outputs.
+ * @param exactStream Non-null non-default stream of the owning capture edge.
+ * @details A device producer publishes the compact split schedule and sets the
+ * work node's actual CTA count before it can launch. The fixed-size original
+ * combine follows that node; no host count, eager launch or capacity grid is
+ * admitted. Each final graph import owns its own native update handle.
+ */
+void runCUDADeepSeekV4VerifierSparseAttention(const DeepSeekV4CUDAVerifierSparseAttention &args, void *exactStream);
+
 } // namespace llaminar2::deepseek4

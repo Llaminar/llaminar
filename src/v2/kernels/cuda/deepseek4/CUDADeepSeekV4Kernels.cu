@@ -9,6 +9,7 @@
 #include "../../deepseek4/GPUDeepSeekV4Kernels.cuh"
 #include "CUDADeepSeekV4VerifierIndexer.inc"
 #include "CUDADeepSeekV4VerifierCompressor.inc"
+#include "CUDADeepSeekV4VerifierSparse.inc"
 #include "CUDADeepSeekV4CountedHC.inc"
 #include "CUDADeepSeekV4DecodeOutput.inc"
 #include "CUDADeepSeekV4DecodeIngress.inc"
