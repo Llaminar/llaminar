@@ -173,6 +173,8 @@ namespace llaminar2
 
         // Native allocation retirement must precede release of the original physical claim.
         const bool accounted = accounted_raw_gpu_weight_ || accounted_gpu_activation_;
+        const bool attest_activation_retirement = accounted_gpu_activation_ && gpu_data_ptr_ && vramBomEnabled();
+        std::string activation_retirement;
         if (accounted && gpu_data_ptr_ && !gpu_device_.has_value()) std::terminate();
         if (gpu_data_ptr_ && gpu_device_.has_value())
         {
@@ -191,6 +193,9 @@ namespace llaminar2
                         CompletionEventProtection::None;
                 }
 
+                if (attest_activation_retirement)
+                    activation_retirement = "action=retire device=" + gpu_device_->toString() +
+                        " ptr=" + vramBomPointer(gpu_data_ptr_) + " pma_owner=activation_arena";
                 backend->free(gpu_data_ptr_, backend_device_id);
             }
             else if (accounted) std::terminate();
@@ -199,6 +204,8 @@ namespace llaminar2
         }
         accounted_raw_gpu_weight_.reset();
         accounted_gpu_activation_.reset();
+        if (attest_activation_retirement)
+            logVramBomLine("tensor_device_owner", activation_retirement);
 
         // Phase 10: TensorBase destructor NEVER touches global KernelFactory state.
         // Cleanup of KernelFactory registries is the exclusive responsibility of
