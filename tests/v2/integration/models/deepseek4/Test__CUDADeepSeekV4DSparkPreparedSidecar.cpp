@@ -1089,15 +1089,13 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto exact = worker.worker()->createGraphCapture(stream);
                 ASSERT_TRUE(exact);
                 auto sampler = exact->createOrderedTimelineFragment();
-                auto *v = static_cast<float *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_VALUES, device));
-                auto *i = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
-                ASSERT_TRUE(v && i);
+                const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
+                ASSERT_TRUE(i);
                 ASSERT_TRUE(sampler && sampler->beginCapture());
-                recordDSparkCUDAGreedyTargetDecision(*backend, device,
-                    {static_cast<const float *>(arena.getDevicePtr(BufferId::ALL_POSITION_LOGITS, device)), i, v, i + 3, v + 3, 3},
-                    {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 3, words, targetTokens, joinedFrontier,
+                recordDSparkCUDAArenaGreedyTargetDecision(*backend, device, arena,
+                    {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 3, words, nullptr, joinedFrontier,
                      c + kDeviceGenerationControlRemainingTokenCount, c + kDeviceGenerationControlNextLeadingCommittedOutputCount,
-                     nullptr, 0, receipt, nullptr, nullptr, receiptRows}, ExplicitGPUStream(stream));
+                     nullptr, 0, nullptr, nullptr, nullptr, nullptr}, ExplicitGPUStream(stream));
                 ASSERT_TRUE(sampler->endCapture());
                 sealDSparkCUDAExactTargetBody(*exact, *children[2], *sampler, std::min(1024, 32 + 8 * grouped.n_layers));
                 const std::array steps{

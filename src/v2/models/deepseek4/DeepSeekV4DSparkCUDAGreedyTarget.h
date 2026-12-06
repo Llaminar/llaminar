@@ -7,6 +7,7 @@
 #include "backends/ExplicitGPUStream.h"
 #include "backends/IBackend.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
+#include "memory/BufferArena.h"
 #include <stdexcept>
 
 namespace llaminar2::deepseek4
@@ -41,5 +42,39 @@ inline void recordDSparkCUDAGreedyTargetDecision(IBackend &backend, DeviceId dev
         throw std::runtime_error("DeepSeek-V4 greedy target argmax recording failed");
     runCUDADeepSeekV4DSparkDecide(decision, {view.ids, decision.targetInputTokens + 1},
         {view.ids, decision.width}, stream.get());
+}
+/**
+ * @brief Bind an exact retained greedy leaf to the original arena's accounted sampling roots.
+ * @param backend Original participant backend.
+ * @param device Exact CUDA participant.
+ * @param arena Materialized verifier arena, retained across all launches.
+ * @param decision Request controls for this width; target tokens and decision outputs are set here.
+ * @param stream Explicit original producer-consumer timeline.
+ */
+inline void recordDSparkCUDAArenaGreedyTargetDecision(IBackend &backend, DeviceId device, const BufferArena &arena,
+    DSparkCUDAGenerationDecisionArgs decision, ExplicitGPUStream stream)
+{
+    using B = BufferId;
+    if (!device.is_cuda() || decision.width <= 0 || decision.vocab <= 0 || decision.targetInputTokens ||
+        decision.receipt || decision.publicationCounts)
+        throw std::invalid_argument("DeepSeek-V4 greedy target requires unbound verifier arena outputs");
+    const auto rows = arena.getCols(B::DSPARK_VERIFY_GREEDY_IDS);
+    if (rows < static_cast<std::size_t>(decision.width) || arena.getCols(B::DSPARK_VERIFY_GREEDY_VALUES) != rows ||
+        arena.getRows(B::DSPARK_VERIFY_GREEDY_IDS) != 2 || arena.getRows(B::DSPARK_VERIFY_GREEDY_VALUES) != 2 ||
+        arena.getRows(B::ALL_POSITION_LOGITS) != rows || arena.getCols(B::MTP_VERIFIER_INPUT_TOKENS) != rows ||
+        arena.getCols(B::ALL_POSITION_LOGITS) != static_cast<std::size_t>(decision.vocab))
+        throw std::invalid_argument("DeepSeek-V4 greedy verifier arena does not cover the exact target shape");
+    const auto root = [&](B id) {
+        arena.requireAccountedGPUActivationRoot(id, device);
+        return arena.getDevicePtr(id, device);
+    };
+    auto *ids = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_GREEDY_IDS));
+    auto *scores = static_cast<float *>(root(B::DSPARK_VERIFY_GREEDY_VALUES));
+    decision.targetInputTokens = static_cast<const std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS));
+    decision.receipt = static_cast<DSparkGenerationDecision *>(root(B::DSPARK_VERIFY_DECISION_RECEIPT));
+    decision.publicationCounts = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    recordDSparkCUDAGreedyTargetDecision(backend, device,
+        {static_cast<const float *>(root(B::ALL_POSITION_LOGITS)), ids, scores, ids + rows, scores + rows, decision.width},
+        decision, stream);
 }
 } // namespace llaminar2::deepseek4
