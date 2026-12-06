@@ -47,10 +47,10 @@ class FP32StorageReshape final : public FP32Tensor
 public:
     /** @brief Construct metadata only after the factory authenticates root and exact written interval. */
     FP32StorageReshape(std::shared_ptr<FP32Tensor> root, const std::vector<size_t> &shape,
-                       BufferId buffer, size_t bytes, size_t offset)
+                       BufferId buffer, size_t bytes, size_t offset, std::shared_ptr<const PhysicalMemoryAuthority> memory)
         : FP32Tensor(shape, root->home_device(), MappedStorageConstructionTag{}),
           root_(std::move(root)), root_shape_(root_->shape()), root_bytes_(root_->size_bytes()),
-          bytes_(bytes), offset_(offset), buffer_(buffer), residency_(root_->memoryResidency()) {}
+          bytes_(bytes), offset_(offset), buffer_(buffer), residency_(root_->memoryResidency()), memory_(std::move(memory)) {}
     /** @return The sole allocation/event/coherence owner; a stale sealed binding fails closed. */
     TensorBase *transferStorageOwner() override { validateIfSealed(); return root_.get(); }
     /** @return The same canonical root from const consumers. */
@@ -138,6 +138,7 @@ public:
         if (isGraphCaptureActive()) throw std::logic_error("Arena reshape storage seal must precede native capture");
         if (seal_) { validate(); return; }
         validateRoot();
+        if (memory_) TransferEngine::instance().requireGPUActivationRoot(*root_, *memory_, home_device());
         Seal next{root_->home_device().is_gpu() ? root_->gpu_data_ptr() : root_->raw_data(), 0};
         if (!next.address) throw std::logic_error("Arena reshape seal requires normally prepared native storage");
         if (root_->home_device().is_gpu())
@@ -212,6 +213,7 @@ private:
     const size_t root_bytes_, bytes_, offset_;
     const BufferId buffer_;
     const MemoryResidency residency_; ///< Frozen storage policy of the original physical root.
+    const std::shared_ptr<const PhysicalMemoryAuthority> memory_;
     std::optional<Seal> seal_;
 };
 FP32ArenaReshape FP32ArenaReshape::fromArena(BufferArena &arena, BufferId id,
@@ -235,9 +237,14 @@ FP32ArenaReshape FP32ArenaReshape::fromArenaRange(BufferArena &arena, BufferId i
         !participant.is_valid() || root->home_device() != participant || offset % sizeof(float) ||
         offset > root->size_bytes() || bytes > root->size_bytes() - offset)
         throw std::invalid_argument("Arena matrix interval requires one ordinary FP32 root, exact device and aligned extent");
+    std::shared_ptr<const PhysicalMemoryAuthority> memory;
     if (root->memoryResidency() == MemoryResidency::GPU_ONLY)
-        arena.requireAccountedGPUActivationRoot(id, participant);
-    return FP32ArenaReshape(std::make_shared<FP32StorageReshape>(std::move(root), shape, id, bytes, offset), id);
+    {
+        memory = arena.physicalMemoryAuthority();
+        if (!participant.is_gpu() || !memory)
+            throw std::invalid_argument("Device-only arena reshape requires its original physical authority");
+    }
+    return FP32ArenaReshape(std::make_shared<FP32StorageReshape>(std::move(root), shape, id, bytes, offset, std::move(memory)), id);
 }
 
 size_t FP32ArenaReshape::byteOffset() const

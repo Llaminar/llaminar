@@ -443,6 +443,10 @@ namespace llaminar2
         /** @brief Require an original GPU activation root charged to this arena's authority. */
         void requireAccountedGPUActivationRoot(BufferId id, DeviceId device) const;
 
+        /** @return The original authority, retained by cold bindings until storage sealing. */
+        [[nodiscard]] std::shared_ptr<const PhysicalMemoryAuthority> physicalMemoryAuthority() const noexcept
+        { return config_.physical_memory_authority; }
+
         [[nodiscard]] bool usesPhysicalMemoryAuthority(const PhysicalMemoryAuthority &authority) const noexcept
         { return config_.physical_memory_authority.get() == &authority; }
 
