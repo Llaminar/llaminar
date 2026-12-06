@@ -932,9 +932,16 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
                 auto advance = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(advance && advance->beginCapture());
-                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 1, 3, stream);
-                const bool closed = advance->endCapture();
-                ASSERT_TRUE(recorded && closed);
+                try
+                {
+                    verifier->enqueueCUDAAcceptedFrontier(*cache, stream);
+                }
+                catch (...)
+                {
+                    (void)advance->endCapture();
+                    throw;
+                }
+                ASSERT_TRUE(advance->endCapture());
                 const std::array steps{
                     GPUOrderedTimelineStep{.name = "accepted target banks", .capture = publication.get()},
                     GPUOrderedTimelineStep{.name = "accepted target frontier", .capture = advance.get()}};

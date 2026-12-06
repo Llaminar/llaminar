@@ -73,6 +73,13 @@ public:
      */
     [[nodiscard]] ComputeGraph buildCUDAAcceptedBankLeaf(const IKVCache &cache) const;
 
+    /**
+     * @brief Enqueue the original cache frontier update in its retained native fragment.
+     * @param cache Original target cache.
+     * @param stream Explicit stream ordered after accepted target and draft state.
+     */
+    void enqueueCUDAAcceptedFrontier(IKVCache &cache, void *stream) const;
+
     std::string architectureName() const override { return "deepseek4"; }
     GraphSchema getSchema() const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;
@@ -187,6 +194,8 @@ private:
     /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
     std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
     friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
+    /** @return Resident executed/accepted words from the admitted CUDA count root. */
+    const std::int32_t *cudaAcceptedCounts() const;
     friend class DeviceGraphOrchestrator; ///< Retires all program and workspace borrowers before the arena.
     /** @brief Authenticate original request, chunk, and cache pointer lineage without reading device counts. */
     void requireOriginalCUDAPrefillTapeInput(const ForwardInput &input) const;

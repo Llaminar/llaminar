@@ -323,7 +323,7 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     return builder;
 }
 
-ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) const
+const std::int32_t *DeepSeekV4Graph::cudaAcceptedCounts() const
 {
     const auto device = config_.default_device;
     if (!device.is_cuda() || !arena_ || !config_.deepseek_v4_verifier)
@@ -333,7 +333,26 @@ ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) c
         root->current_device() != device || root->native_type() != TensorType::INT32 ||
         root->size_bytes() != 2 * sizeof(std::int32_t) || !root->gpu_data_ptr())
         throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf lost its admitted count root");
-    const auto *counts = static_cast<const std::int32_t *>(root->gpu_data_ptr());
+    return static_cast<const std::int32_t *>(root->gpu_data_ptr());
+}
+
+void DeepSeekV4Graph::enqueueCUDAAcceptedFrontier(IKVCache &cache, void *stream) const
+{
+    (void)ExplicitGPUStream(stream);
+    const auto *counts = cudaAcceptedCounts();
+    const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache.auxiliaryState());
+    if (!state || &state->cache() != &cache || state->device() != config_.default_device ||
+        !cache.deviceSequenceCachedTokenCountPtr())
+        throw std::invalid_argument("DeepSeek-V4 accepted frontier requires its original CUDA cache");
+    if (!cache.advanceRecurrentSequenceState(config_.n_layers - 1, 1, counts + 1,
+            config_.deepseek_v4_verifier->geometry().maxRows, stream))
+        throw std::runtime_error("DeepSeek-V4 cache rejected its accepted CUDA frontier");
+}
+
+ComputeGraph DeepSeekV4Graph::buildCUDAAcceptedBankLeaf(const IKVCache &cache) const
+{
+    const auto *counts = cudaAcceptedCounts();
+    const auto device = config_.default_device;
     auto stage = deepseek4::DeepSeekV4VerifierBankPublicationStage::fromOriginalCache(
         *arena_, *config_.deepseek_v4_verifier, cache,
         {device, cache.deviceSequenceCachedTokenCountPtr(), counts, counts + 1});
