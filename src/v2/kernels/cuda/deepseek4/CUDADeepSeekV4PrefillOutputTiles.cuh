@@ -137,8 +137,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         const auto grouped = tiles::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * a.groupTiles;
         const auto output = a.fullReader == PrefillOutputFullReader::CountedFixedKDouble
-            ? tiles::residentBK64Tiles(rows, fixed_double::rows) *
-                tiles::residentBK64Tiles(a.output.projections[0].columns, fixed_double::columns)
+            ? tiles::residentBK64Tiles(rows, fixed_double::wide::rows) *
+                tiles::residentBK64Tiles(a.output.projections[0].columns, fixed_double::wide::columns)
             : wave::residentProjectionWavePeak(a.output, rows);
         return grouped > output ? grouped : output;
     }
@@ -200,13 +200,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const fixed_double::Projection matrix{.activation = a.output.input, .weight = w.floating,
                 .output = w.output, .columns = w.columns, .reduction = a.output.reduction,
                 .activation_stride = a.output.reduction, .output_stride = w.columns};
-            const auto cols = tiles::residentBK64Tiles(matrix.columns, fixed_double::columns);
-            const auto work = cols * tiles::residentBK64Tiles(rows, fixed_double::rows);
+            // Register-blocked schedule of the same per-output FP64 arithmetic.
+            const auto cols = tiles::residentBK64Tiles(matrix.columns, fixed_double::wide::columns);
+            const auto work = cols * tiles::residentBK64Tiles(rows, fixed_double::wide::rows);
             for (auto task = blockIdx.x; task < work; task += gridDim.x)
             {
-                const auto first = (task / cols) * fixed_double::rows;
-                fixed_double::bf16Tile(matrix, first, min(rows - first, fixed_double::rows),
-                    (task % cols) * fixed_double::columns, scratch.doubleMatrix);
+                const auto first = (task / cols) * fixed_double::wide::rows;
+                fixed_double::wide::bf16Tile(matrix, first, min(rows - first, fixed_double::wide::rows),
+                    (task % cols) * fixed_double::wide::columns, scratch.projection.doubleWide);
             }
             grid.sync();
         }

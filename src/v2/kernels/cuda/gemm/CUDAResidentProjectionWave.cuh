@@ -12,6 +12,7 @@
 #include "CUDANativeQuantisedResidentBK64.cuh"
 #include "CUDAOriginalDecodeProjection.h"
 #include "CUDAOriginalFloatingProjectionTile.cuh"
+#include "CUDAResidentFixedKDoubleTile.cuh"
 
 #include <cooperative_groups.h>
 #include <limits>
@@ -20,6 +21,7 @@
 namespace llaminar2::cuda::resident_projection
 {
     namespace bk = ::llaminar2::cuda::prefill;
+    namespace fixed_double = ::llaminar2::cuda::resident_fixed_k_double;
     namespace fp = ::llaminar2::cuda::floating_projection;
     namespace dense = ::llaminar2::cuda::retained_projection;
     using ProjectionEncoding = ::llaminar2::cuda::FloatingDecodeProjection::Encoding;
@@ -42,8 +44,9 @@ namespace llaminar2::cuda::resident_projection
     {
         bk::ResidentBK64Scratch packed;
         float floating[kResidentFloatingRows][kResidentProjectionThreads];
+        fixed_double::wide::Scratch doubleWide;
     };
-    // The floating tile borrows the packed tile's bytes; no resident program grows its CTA scratch.
+    // The floating and wide FP64 tiles borrow the packed tile's bytes; no resident program grows its CTA scratch.
     static_assert(sizeof(ResidentProjectionScratch) == sizeof(bk::ResidentBK64Scratch));
 
     /** @brief Four legal representations of an original prepared output. */
