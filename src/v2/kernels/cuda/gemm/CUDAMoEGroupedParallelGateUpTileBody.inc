@@ -78,8 +78,15 @@
 #else
         constexpr bool directFragments = false;
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        // SM12x register budget: the partition-parallel Gate/Up schedule spills
+        // there, so those targets keep the original per-warp partition loop.
+        constexpr bool partitionParallel = false;
+#else
+        constexpr bool partitionParallel = directFragments;
+#endif
 #ifdef LLAMINAR_IMMA_DEFER_PARALLEL_EPILOGUE
-        if constexpr (directFragments)
+        if constexpr (partitionParallel)
         {
             // Partition-parallel schedule; same per-cell arithmetic (see helper).
             const int r = lane / 4;
@@ -99,7 +106,7 @@
                 projections[group * kRows * ColumnsPerBlock + groupThread * 4 + i] = cells[i];
         }
 #endif
-        for (int partition = 0; partition < (directFragments ? 0 : k_partitions); ++partition)
+        for (int partition = 0; partition < (partitionParallel ? 0 : k_partitions); ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int block_begin = partition * blocks_per_partition;
@@ -229,7 +236,7 @@
                 mmaFragmentColumn(lane, element);
             const int column =
                 LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock + local_column;
-            if (!directFragments && local_row < active_rows && column < N)
+            if (!partitionParallel && local_row < active_rows && column < N)
             {
                 shared_projections[
                     (projection * kRows + local_row) * ColumnsPerBlock +

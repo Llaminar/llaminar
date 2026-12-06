@@ -190,7 +190,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
                     .weight = static_cast<const std::uint16_t *>(g.weight) + static_cast<std::size_t>(group) * rank * width,
                     .output = g.output + group * rank, .columns = rank, .reduction = width,
                     .activation_stride = g.groups * width, .output_stride = g.groups * rank};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+                // Admitted only on counted sm_90 (preparePrefillProjectionTiles); never
+                // inline the Hopper FP64 tile into other targets' register budgets.
+                (void)slice; (void)first; (void)count; (void)column;
+                __trap();
+#else
                 fixed_double::wide::bf16Tile(slice, first, count, column, scratch.projection.doubleWide);
+#endif
             }
             else if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
                 executePipelinedQ8PrefillOutputTile(a.lowRank, groupTile, first, count,
@@ -215,8 +222,13 @@ namespace llaminar2::deepseek4::cuda::post_attention
             for (auto task = blockIdx.x; task < work; task += gridDim.x)
             {
                 const auto first = (task / cols) * fixed_double::wide::rows;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+                (void)first;
+                __trap(); // Admitted only on counted sm_90 (see the stripe reader above).
+#else
                 fixed_double::wide::bf16Tile(matrix, first, min(rows - first, fixed_double::wide::rows),
                     (task % cols) * fixed_double::wide::columns, scratch.projection.doubleWide);
+#endif
             }
             grid.sync();
         }
