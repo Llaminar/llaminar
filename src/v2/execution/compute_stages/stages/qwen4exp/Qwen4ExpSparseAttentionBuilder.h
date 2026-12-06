@@ -103,7 +103,8 @@ public:
      * @param phase Original forward phase; a one-row prefill remains Prefill.
      * @param device Exact participant/backend owning this graph, without a live probe.
      * @param rowCapacity Positive immutable captured query capacity, not a live-row count.
-     * @return Bounded1024_1024 for ROCm Decode with capacity 1 through 16;
+     * @return Bounded1024_1024 for ROCm/CUDA Decode with capacity 1 through 16;
+     * Bounded512_512 for ROCm Prefill at every positive capacity (2 CTAs/CU on gfx906);
      * Installed for every other valid phase/backend/positive capacity combination.
      * @throws std::invalid_argument For an unknown phase/backend, invalid participant
      * ordinal, or nonpositive capacity, before any graph nodes are constructed.

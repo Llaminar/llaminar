@@ -398,9 +398,10 @@ TEST(Qwen4ExpSparseAttentionBuilder, SelectorPolicyIsExplicitAndCaptureSealed)
 }
 
 /**
- * @test Production selector declaration uses typed phase and backend at every decode capacity.
+ * @test Production selector declaration uses typed phase and backend at every capacity.
  * @details Calling the pure helper does not create a native context or query hardware.
- * In particular M1 Prefill and CPU/CUDA grouped Decode must remain Installed.
+ * ROCm Prefill selects Bounded512_512 (2 CTAs/CU LDS fit); ROCm/CUDA Decode <=16 selects
+ * Bounded1024_1024; CPU/CUDA/Vulkan/Metal Prefill and non-ROCm/CUDA Decode remain Installed.
  */
 TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBackend)
 {
@@ -414,10 +415,11 @@ TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBac
             SCOPED_TRACE(int(type));
             SCOPED_TRACE(ordinal);
             const DeviceId device(type,ordinal);
+            const auto expectedPrefill = (type==DeviceType::ROCm) ? Selection::Bounded512_512 : Selection::Installed;
             for(int capacity=1;capacity<=16;++capacity)
             {
                 SCOPED_TRACE(capacity);
-                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),Selection::Installed);
+                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),expectedPrefill);
                 if(type==DeviceType::ROCm || type==DeviceType::CUDA)
                     EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Decode,device,capacity),Selection::Bounded1024_1024);
                 else
@@ -426,7 +428,7 @@ TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBac
             for(int capacity:{17,33,512,1024,2048,std::numeric_limits<int>::max()})
             {
                 SCOPED_TRACE(capacity);
-                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),Selection::Installed);
+                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),expectedPrefill);
                 EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Decode,device,capacity),Selection::Installed);
             }
         }

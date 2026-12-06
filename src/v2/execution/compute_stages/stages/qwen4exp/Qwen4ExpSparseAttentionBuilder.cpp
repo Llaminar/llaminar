@@ -187,6 +187,8 @@ qwen4exp::QwenSparsePoolSelection Qwen4ExpSparseAttentionBuilder::poolSelectionF
     if(phase==ForwardExecutionPhase::Decode && (device.is_rocm() || device.is_cuda()) &&
         rowCapacity<=attention::kMaxGroupedVerifierAttentionRows)
         return qwen4exp::QwenSparsePoolSelection::Bounded1024_1024;
+    if(phase==ForwardExecutionPhase::Prefill && device.is_rocm())
+        return qwen4exp::QwenSparsePoolSelection::Bounded512_512;
     return qwen4exp::QwenSparsePoolSelection::Installed;
 }
 
