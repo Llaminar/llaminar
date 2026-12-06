@@ -1049,8 +1049,31 @@ void verifyOriginalCUDAOwners(Proof proof)
                 // The preceding width-three launch left all its rows pending.
                 // Accept only the first row; the publisher must not advance the frontier.
                 const std::int32_t receipt[]{0, 3, 1};
+                const auto ringId = BufferId::DSV4_RAW_RING;
+                const auto ringBytes = arena.getTensor(ringId)->size_bytes();
+                std::vector<std::byte> before(ringBytes), after(ringBytes);
+                const auto readRing = [&](auto &snapshot) {
+                    ASSERT_TRUE(backend->deviceToHostOnStream(snapshot.data(), arena.getDevicePtr(ringId, device),
+                        snapshot.size(), device.ordinal, stream));
+                    ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
+                };
+                ASSERT_NO_FATAL_FAILURE(readRing(before));
                 ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, receipt));
                 ASSERT_TRUE(publication->launch());
+                ASSERT_NO_FATAL_FAILURE(readRing(after));
+                const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache->auxiliaryState());
+                ASSERT_TRUE(state);
+                for (int layer = 0; layer < grouped.n_layers; ++layer)
+                {
+                    const auto committed = state->readLayer(layer);
+                    ASSERT_TRUE(committed);
+                    const auto pending = verifierLayout->bankLayout().view(layer, DeepSeekV4PendingBank::Raw);
+                    const auto offset = committed->ring.byteOffset;
+                    ASSERT_LE(offset + pending.rowBytes, before.size());
+                    ASSERT_LE(pending.offsetBytes + pending.rowBytes, wideRaw.size());
+                    std::copy_n(wideRaw.data() + pending.offsetBytes, pending.rowBytes, before.data() + offset);
+                }
+                EXPECT_EQ(before, after) << "Publication must copy only the accepted raw rows, retaining every rejected byte";
                 std::int32_t frontier = -1;
                 ASSERT_TRUE(backend->deviceToHostOnStream(&frontier, cache->deviceSequenceCachedTokenCountPtr(),
                     sizeof(frontier), device.ordinal, stream));
