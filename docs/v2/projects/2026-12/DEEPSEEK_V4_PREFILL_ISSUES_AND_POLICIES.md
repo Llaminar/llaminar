@@ -1,6 +1,6 @@
 # DeepSeek-V4 prefill: status, engineering backlog and open decisions
 
-Status 2026-12-06, revision 2. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
+Status 2026-12-06, revision 3. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
 Measurements cite receipts under `~/ds-perf-findings/prefill-lane/receipts/` on the PCAI host; those receipts are
 host-local evidence, not repository files. Estimates and projections are labeled as such.
 
@@ -11,6 +11,11 @@ host-local evidence, not repository files. Estimates and projections are labeled
 - It takes in [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md), which was
   written against revision 1 and reaches the same correction from the kernel side. Issue numbers are unchanged,
   so its references still resolve.
+
+**What changed in revision 3.** Three corrections after checking the follow-up against the lane's own code:
+- the three-term BF16 failure has a different cause than the follow-up states (Issue 1);
+- the earlier exact `wgmma` probe was too weak to count as evidence against that approach (Issue 2);
+- the larger panel is on the critical path for the dense speedup, not a side task (Issue 5, sections 4 to 6).
 
 ## 1. Where we stand
 
@@ -101,7 +106,7 @@ ran dense math as one FP32 multiply-add per thread at about 1.3 TFLOP/s. No rule
 | Variant | Panel | Note |
 |---|---|---|
 | Single-term BF16 `e74ad5770` | 85/94 | 1.35× at 4K |
-| Three-term BF16 `897ea9bd0` | 88/94 | all six failures on hosted rows; never timed; never retried device-only |
+| Three-term BF16 `897ea9bd0` | 88/94 | all six failures on hosted rows; never timed; never retried device-only; see the note below |
 | Compensated K64 `d552eab5c` | 85/94 | |
 | FP64 output (`d747fdd6c`) | 94/94 | published |
 | FP64 shared expert, query | 94/94 device-only | published; fail when also enabled on hosted |
@@ -109,17 +114,35 @@ ran dense math as one FP32 multiply-add per thread at about 1.3 TFLOP/s. No rule
 
 So three arithmetic changes did pass the unchanged gate. Revision 1 said the gate blocks nearly all of them.
 
+**Why three-term BF16 differs from FP64 (correction to the follow-up).** The follow-up says the three terms
+shared one FP32 accumulator. They did not:
+- `897ea9bd0` already keeps three independent chains per partition and folds them once, as
+  high + (middle + tail), before the partition fold (`CUDAResidentFixedKBFloatProjection.cuh` in that commit).
+- Each chain accumulates in FP32 across a whole partition, which is one eighth of K. The high chain's
+  accumulated rounding error is of the same size as the lower terms' contributions, so they cannot repair it.
+- The FP64 tile carries 53 bits across the same span. That is the difference.
+
+So the missing piece is not chain separation. It is a wider carry between blocks, for example a flush of each
+chain to FP64 every 64 elements. Within one 64-element block the tensor core still adds in FP32, so the result
+is closer to FP64 but not equal to it. How close is not measured.
+
 **Options that keep the contract** (from the follow-up; none is measured yet):
 
 | Option | Bytes | Assessment |
 |---|---|---|
 | A. FP64 `m16n8k8` in a dedicated large tile outside the megakernel | identical to `be959e9d6` | Lowest risk. At most about 2× (31 → 59 TFLOP/s issue rate). |
-| B. 2- or 3-term TF32 `wgmma`, separate accumulators, FP64 flush per K64 | new | BF16 weights fit TF32 exactly and each split product is exact in FP32. The sum of 64 products inside the tensor core still rounds in FP32, so "FP64-grade" must be measured, and new bytes must pass the panel. |
+| B. 3-term TF32 `wgmma`, separate accumulators, FP64 flush per K64 | new | BF16 weights fit TF32 exactly and each split product is exact in FP32. The sum of 64 products inside the tensor core still rounds in FP32, so "FP64-grade" must be measured, and new bytes must pass the panel. The 2-term form covers only 22 of the 24 significand bits, so it is not an exact split. |
+| B′. The same flush with three BF16 terms | new | Three 8-bit terms also split an FP32 value exactly, and each product with an 8-bit weight is exact. BF16 tensor cores issue at about twice the TF32 rate by datasheet (measured here: about 410 TFLOP/s in cuBLAS). The `897ea9bd0` code is the starting point. BF16 exponent and subnormal limits apply. |
 | C. Integer-sliced (Ozaki) INT8 `wgmma` | new | Exact integer accumulation, order-independent by construction. Needs a slice and block-exponent design. Also suits GB10, where FP64 is weak. |
-| D. Retry three-term BF16 device-only | new | Code exists. Its failures were hosted-only, and device-only gating shipped twice. |
+| D. Retry three-term BF16 device-only, unchanged | new | Code exists. Its failures were hosted-only, and device-only gating shipped twice. A cheap first check before B′. |
 
 **Benefit (estimate).** Dense phases are about 1.7 s of the 3.69 s diagnostic. Option A alone would take roughly
 0.5 s off. The follow-up projects 0.25–0.35 s total dense for B or C.
+
+**Limit of all new-byte options.** "As accurate as FP64" does not mean "passes the panel". FP64 itself fails
+for normalized ingress and the router on TP2, and for the shared expert and query on the hosted lane. Under the
+current panel, B, B′, C and D can therefore only replace the phases where FP64 already passes. The follow-up's
+dense budget assumes every dense phase converts, so it depends on Issue 5.
 
 **Decision, only if A–D fall short:** admit BF16/FP8 dense arithmetic or an FP8-weight model format as a
 separately certified mode. All three BF16 variants tried so far failed the panel.
@@ -135,9 +158,16 @@ INT8 tensor-core issue rate.
   that order per cell.
 - `FixedKProjectionContract.h` states that tile geometry is an economy choice that never changes bytes.
 
-**What was tried.** An exact `wgmma` probe ran at 0.13–0.18× (`roofline-h100-exact-leaf-economy`). It waited on
-one accumulator after every K32 block. Streamed Gate/Up was also slower (15.6 → 24.4 ms). So one design failed;
-the approach is not ruled out.
+**What was tried.** An exact `wgmma` probe ran at 0.13–0.18× of the production kernel
+(`roofline-h100-exact-leaf-economy`; source `prefill-mxfp4-wgmma-k32-probe.cu` in the lane notes). Revision 1
+cited it as evidence that the per-block scale forbids `wgmma`. The probe does not support that. Per K32 block it:
+- decoded and staged both operands into shared memory one byte per thread iteration;
+- ran two block-wide barriers;
+- cleared the accumulator, issued one `wgmma` and waited for it before doing anything else;
+- used a 64×32 tile with a single accumulator bank.
+
+That measures an unpipelined design only. No pipelined exact `wgmma` design has been measured. Streamed Gate/Up
+with `mma.sync` was also slower in production (15.6 → 24.4 ms), which is a separate result.
 
 **Proposals from the follow-up** (assessment, not measured):
 - Two alternating int32 accumulator banks, so the scale epilogue of block *b* overlaps the `wgmma` of block
@@ -148,6 +178,10 @@ the approach is not ruled out.
 
 **A dependency.** 64-row expert tiles only fill with large chunks. With top-6 of 256 experts, a 512-row chunk
 gives 12 rows per expert on average and a 4,096-row chunk gives 96. Issue 4 therefore comes first.
+
+**Open cost in the follow-up's roofline.** Its bound of about 480 TOP/s counts only the scale epilogue.
+`wgmma` reads operands from shared memory, so the 4-bit weights must be decoded and staged there first. That cost
+is not in the bound, and the 35–45% utilization figure is an assumption.
 
 **Benefit.** The follow-up projects 0.12–0.18 s against 1.25 s. That needs a leaf benchmark with a
 zero-differing-bits check before it is planned on.
@@ -210,6 +244,21 @@ verification). Change the instrument:
 
 This is test engineering, but the project owner owns the gate, so it needs approval.
 
+**Why this is on the critical path.** Dense phases that cannot change arithmetic under the current panel:
+
+| Dense phase | FP64 on TP2 | FP64 on hosted | Failed checks (TP2 / hosted) |
+|---|---|---|---|
+| output projections | passes | passes | 0 / 0 |
+| shared expert | passes | fails | 0 / 1 |
+| ingress query | passes | fails | 0 / 3 |
+| ingress normalized | fails | fails | 2 / 9 |
+| router | fails | fails | 1 / 6 |
+
+Counts are out of 94 checks per variant, from the `b2-*` panel receipts.
+
+Every faster dense option changes bytes at least as much as FP64 does. Until the panel can tell a near-tie flip
+from a real accuracy loss, the failing cells stay on FP32 CUDA cores, whatever the kernel speed.
+
 ## 3. Further issues
 
 | # | Issue | Evidence / status | Suggested action |
@@ -233,12 +282,12 @@ Benefits are for a 4K prompt on TP2 and are estimates unless marked measured.
 | Step | Benefit | Cost | Odds | Rule change |
 |---|---|---|---|---|
 | Locate and fix the chunk seam; default 2K–4K chunks (4) | ~1.2 s (measured on a diagnostic build) | days | medium-high | none |
-| Leaf benchmark of ping-pong `wgmma` MoE with bit check (2) | decides up to ~1.1 s | 1–2 days | medium; one exact design already failed | none |
+| Leaf benchmark of ping-pong `wgmma` MoE with bit check (2) | decides up to ~1.1 s | 1–2 days | medium; no pipelined design measured yet, weight staging cost open | none |
 | Megakernel against per-op kernel, one phase (3) | decides Issues 1A and 2 | days | unknown | AGENTS.md, only if it wins |
 | FP64 large tile, option A (1) | ~0.5 s | days after Issue 3 | high | none |
 | Three-term BF16 device-only, option D (1) | unknown, never timed | days | medium | none |
-| TF32 or integer-sliced dense, options B and C (1) | ~1.3 s (projection) | 1–3 weeks | medium; new bytes must pass the panel | none |
-| Larger panel with intervals (5) | no speed; unblocks FP64 router and normalized, and B/C/D | days, plus slow CPU reference runs | high | owner approval |
+| Three-term BF16 or TF32 with FP64 flush, or integer-sliced dense: options B, B′ and C (1) | ~1.3 s (projection), only with the larger panel; less on the phases that pass today | 1–3 weeks | medium; new bytes must pass the panel | none |
+| Larger panel with intervals (5) | no speed by itself; required for normalized ingress, router and every hosted dense phase except output | days, plus slow CPU reference runs | high | owner approval |
 | Attention attribution (15) | up to ~0.3 s | days | unknown | none |
 | BF16/FP8 dense or FP8 model format (1) | ~1.6 s minus what A–D deliver | weeks | low on the current panel | yes |
 
@@ -261,11 +310,12 @@ projects 0.75–0.95 s if all its paths hold.
 ## 6. Suggested order of work
 
 1. Bisect the chunk seam, TP2 first.
-2. Two leaf benchmarks: ping-pong `wgmma` MoE with a bit check, and dense options A and B against the current
-   FP64 tile.
-3. Megakernel against per-op kernel on one phase.
-4. Larger panel.
-5. Build what steps 1–3 confirm; certify per topology.
+2. Start the larger panel in parallel. The CPU reference runs are slow, and step 5 needs the panel for most
+   dense phases.
+3. Two leaf benchmarks: ping-pong `wgmma` MoE with a bit check, and dense options A, B and B′ against the
+   current FP64 tile.
+4. Megakernel against per-op kernel on one phase.
+5. Build what steps 1, 3 and 4 confirm; certify per topology.
 6. Hosted lane plan; movement payback study.
 
 ## 7. References
