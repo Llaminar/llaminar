@@ -311,6 +311,7 @@ namespace llaminar2
         DSPARK_SUPPORT, ///< Exact proposed distribution token support.
         DSPARK_PROPOSALS, ///< Realized draft tokens in Markov order.
         DSPARK_PROBABILITY, ///< Actual compact q consumed by the verifier.
+        DSPARK_HEAD_MIX, ///< Fixed draft HC head coefficients, distinct from layer mixer scratch.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -717,6 +718,7 @@ namespace llaminar2
         case BufferId::DSPARK_SUPPORT: return "DSPARK_SUPPORT";
         case BufferId::DSPARK_PROPOSALS: return "DSPARK_PROPOSALS";
         case BufferId::DSPARK_PROBABILITY: return "DSPARK_PROBABILITY";
+        case BufferId::DSPARK_HEAD_MIX: return "DSPARK_HEAD_MIX";
         case BufferId::_COUNT:
             return "_COUNT";
         }

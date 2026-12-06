@@ -134,6 +134,8 @@ private:
     friend class DSparkCUDABlockAttention;
     friend class DSparkCUDAQKVWave;
     friend class DSparkCUDADraftPost;
+    friend class DSparkCUDADraftGraph;
+    friend class DSparkCUDAMarkovStage;
     friend class DSparkCPUDraftAttentionGraph;
     friend class DSparkCPUDraftFFNGraph;
     friend class DSparkCPUProposalGraph;

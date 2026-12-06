@@ -15,6 +15,9 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftPost.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAMarkovStage.h"
+#include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
@@ -509,9 +512,10 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
 
 #include "DeepSeekV4DSparkCUDABlockAttentionReplay.inc"
 #include "DeepSeekV4DSparkCUDAQKVReplay.inc"
+#include "DeepSeekV4DSparkCUDADraftGraphReplay.inc"
 
 /** @brief Each fixture lane tests one independently publishable owner contract. */
-enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost };
+enum class Proof { Weights, Tape, CommittedContext, DraftIngress, DraftAttention, DraftQKV, DraftPost, WholeDraft };
 
 void verifyOriginalCUDAOwners(Proof proof)
 {
@@ -519,6 +523,7 @@ void verifyOriginalCUDAOwners(Proof proof)
     const bool ingress = proof == Proof::DraftIngress, attention = proof == Proof::DraftAttention,
         qkv = proof == Proof::DraftQKV || proof == Proof::DraftPost;
     const bool post = proof == Proof::DraftPost;
+    const bool whole = proof == Proof::WholeDraft;
     using namespace deepseek4;
     const char *root = std::getenv("LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY");
     ASSERT_TRUE(root && *root);
@@ -612,6 +617,29 @@ void verifyOriginalCUDAOwners(Proof proof)
     std::vector<GraphArenaStorageEntry> attentionRoots;
     std::size_t attentionBytes = 0;
     SerialWorkspaceFamilyPlan qkvWorkspace;
+    if (whole)
+    {
+        const auto &m = quote.manifest();
+        attentionRoots = DSparkCUDADraftGraph::declareActivations(m, device, 3);
+        attentionRoots.push_back(ringStorage);
+        attentionRoots.push_back({BufferId::MTP_CONDITION_TOKEN, {.name = "draft_anchor", .role = BufferRole::INPUT,
+            .shape = {1u, 1u}, .tensor_type = BufferTensorType::INT32, .device = device}});
+        for (const auto &entry : attentionRoots) attentionBytes += entry.descriptor.sizeBytes();
+        std::vector<WorkspaceRequirements> participants;
+        for (std::size_t l = 0; l < m.stages(); ++l)
+        {
+            participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(m, l));
+            participants.push_back(DSparkCUDADraftPost::quoteWorkspace(m, l));
+        }
+        const auto sourceType = ggufToTensorType(m.global(DSparkGlobalWeight::TargetOutput).tensor.type);
+        ASSERT_TRUE(sourceType == TensorType::BF16 || sourceType == TensorType::FP32);
+        participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(m.blockSize(), m.block().vocab));
+        participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(m));
+        qkvWorkspace = DeviceWorkspaceManager::planSerialFamily(participants);
+        ASSERT_TRUE(qkvWorkspace.valid());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ExecutionWorkspace, qkvWorkspace.totalPhysicalBytes());
+        plan.add(source->originalResource(device), PhysicalMemoryOwner::ActivationArena, attentionBytes);
+    }
     if (attention || qkv)
     {
         const auto roots = DSparkCUDABlockAttention::declareActivations(quote.manifest(), device);
@@ -670,7 +698,7 @@ void verifyOriginalCUDAOwners(Proof proof)
         EXPECT_TRUE(sidecar.globalGemm(DSparkGlobalWeight::MainProjection).weights_converted());
         EXPECT_THROW((void)sidecar.global(DSparkGlobalWeight::TargetOutput), std::invalid_argument);
         ::testing::Test::RecordProperty("prepared_draft_bytes", std::to_string(quote.retainedBytes()));
-        if (attention || qkv)
+        if (attention || qkv || whole)
         {
             auto *runner = dynamic_cast<DeviceGraphOrchestrator *>(original.get());
             ASSERT_TRUE(runner);
@@ -689,7 +717,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                 }
                 ASSERT_TRUE(arena.allocate());
                 EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh) - before, attentionBytes);
-                if (attention) ASSERT_NO_FATAL_FAILURE(replayCUDADraftBlockAttention(arena, draftOwner, worker));
+                if (whole) ASSERT_NO_FATAL_FAILURE(replayWholeCUDADraft(*runner, arena, draftOwner, worker, memory, qkvWorkspace));
+                else if (attention) ASSERT_NO_FATAL_FAILURE(replayCUDADraftBlockAttention(arena, draftOwner, worker));
                 else ASSERT_NO_FATAL_FAILURE(replayCUDADraftQKVWave(arena, draftOwner, worker, memory, qkvWorkspace, post));
             });
             EXPECT_EQ(memory->claimedBytes(device, arenaOwner, fresh), before);
@@ -803,5 +832,11 @@ TEST(CUDADeepSeekV4DSparkDraftQKVReplay, OriginalPreparedFixedWave)
 TEST(CUDADeepSeekV4DSparkDraftPostReplay, OriginalStaticExpertDirectoryAndOrderedHC)
 {
     verifyOriginalCUDAOwners(Proof::DraftPost);
+}
+
+/** @test Replay the exact original greedy draft from committed ring input through compact proposals. */
+TEST(CUDADeepSeekV4DSparkWholeDraftReplay, OriginalPairGreedyPartialAndWrapped)
+{
+    verifyOriginalCUDAOwners(Proof::WholeDraft);
 }
 } // namespace llaminar2::test
