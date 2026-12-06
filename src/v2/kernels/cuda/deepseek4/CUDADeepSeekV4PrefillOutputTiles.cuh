@@ -10,6 +10,8 @@
 
 #include "CUDADeepSeekV4DecodeOutput.h"
 #include "CUDADeepSeekV4PrefillQ8OutputTile.cuh"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/gemm/CUDAResidentFixedKDoubleTile.cuh"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 #include "kernels/common/DeviceRowRange.h"
 #include <algorithm>
@@ -19,9 +21,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
 {
     namespace wave = ::llaminar2::cuda::resident_projection;
     namespace tiles = ::llaminar2::cuda::prefill;
+    namespace fixed_double = ::llaminar2::cuda::resident_fixed_k_double;
+    static_assert(fixed_double::rows == cuda_detail::kProjectionRowTile);
+    static_assert(fixed_double::columns == cuda_detail::kProjectionOutputsPerCTA);
 
     /** @brief Original layout selects its resident stripe reader during capture preparation. */
-    enum class PrefillOutputStripeReader : std::uint8_t { Original, PipelinedQ8 };
+    enum class PrefillOutputStripeReader : std::uint8_t { Original, PipelinedQ8, CountedFixedKDouble };
+    /** @brief Independently selected full-width projection arithmetic. */
+    enum class PrefillOutputFullReader : std::uint8_t { Original, CountedFixedKDouble };
 
     /** @brief Exact participant-local projection operands; no post-reduction destination is present. */
     struct PrefillProjectionTiles
@@ -31,6 +38,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         wave::ResidentDenseK32Bank bank;
         unsigned groupTiles;
         PrefillOutputStripeReader stripeReader;
+        PrefillOutputFullReader fullReader;
     };
 
     /** @brief Complete local publication, only where wo_b needs no collective. */
@@ -52,7 +60,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         PrefillGroupedOutputScratch grouped;
         wave::ResidentProjectionScratch projection;
+        fixed_double::Scratch doubleMatrix;
     };
+    static_assert(sizeof(PrefillOutputScratch) == sizeof(PrefillGroupedOutputScratch));
 
     /** @brief Authenticate the local stripe, exact FP32 row bank and admitted K32 scratch. */
     inline PrefillProjectionTiles preparePrefillProjectionTiles(DeviceId device, DeviceRowRange rows,
@@ -64,7 +74,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (!device.is_cuda() || capacity <= 0 || owner.first_physical_row != 0 ||
             owner.repeats_per_row != 1 || owner.count_capacity != capacity || a.extent.rows != capacity ||
             a.extent.liveRows != owner.count || a.groups <= 0 || a.rank <= 0 || a.groupWidth <= 0 ||
-            a.rank > std::numeric_limits<int>::max() / a.groups || !a.input || !a.output || !a.weight ||
+            a.rank > std::numeric_limits<int>::max() / a.groups || a.groupWidth > std::numeric_limits<int>::max() / a.groups ||
+            !a.input || !a.output || !a.weight ||
             a.input == a.output || !binding.partial.data() || a.output == binding.partial.data() ||
             a.input == binding.partial.data() || binding.columns <= 0 ||
             binding.partial.size() != static_cast<std::uint64_t>(capacity) * binding.columns ||
@@ -79,8 +90,18 @@ namespace llaminar2::deepseek4::cuda::post_attention
             .bank = {binding.codes.data(), binding.scales.data()},
             .groupTiles = static_cast<unsigned>(a.groups) * tiles::residentBK64Tiles(a.rank, cuda_detail::kProjectionOutputsPerCTA),
             .stripeReader = admitsPipelinedQ8PrefillOutput(a) ? PrefillOutputStripeReader::PipelinedQ8
-                                                             : PrefillOutputStripeReader::Original};
+                                                             : PrefillOutputStripeReader::Original,
+            .fullReader = PrefillOutputFullReader::Original};
         wave::bindResidentProjection(result.output, device, binding.outputWeights, binding.partial.data(), binding.columns, capacity);
+        // Experiment: this precision/economy record names the Hopper counted
+        // prefill role only. Never change the retained fixed draft or verifier
+        // schedule, or convert an original non-BF16 source to enter it.
+        const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+        const bool countedHopper = owner.count && hardware.sm_major == 9 && hardware.sm_minor == 0;
+        if (countedHopper && a.format == WeightFormat::BF16)
+            result.stripeReader = PrefillOutputStripeReader::CountedFixedKDouble;
+        result.fullReader = countedHopper && result.output.projections[0].kind == wave::ResidentProjectionEncoding::BF16
+            ? PrefillOutputFullReader::CountedFixedKDouble : PrefillOutputFullReader::Original;
         const auto elements = static_cast<std::size_t>(capacity) * k;
         if (result.output.packs && (!result.bank.codes || !result.bank.scales || k % 32u ||
             reinterpret_cast<std::uintptr_t>(result.bank.codes) % 16u || binding.codes.size() < elements ||
@@ -115,7 +136,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
     __device__ __host__ inline unsigned prefillProjectionWork(const PrefillProjectionTiles &a, unsigned rows)
     {
         const auto grouped = tiles::residentBK64Tiles(rows, cuda_detail::kProjectionRowTile) * a.groupTiles;
-        const auto output = wave::residentProjectionWavePeak(a.output, rows);
+        const auto output = a.fullReader == PrefillOutputFullReader::CountedFixedKDouble
+            ? tiles::residentBK64Tiles(rows, fixed_double::rows) *
+                tiles::residentBK64Tiles(a.output.projections[0].columns, fixed_double::columns)
+            : wave::residentProjectionWavePeak(a.output, rows);
         return grouped > output ? grouped : output;
     }
 
@@ -146,7 +170,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto left = rows - first;
             const auto groupTile = task % a.groupTiles;
             const auto count = min(left, static_cast<unsigned>(cuda_detail::kProjectionRowTile));
-            if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
+            if (a.stripeReader == PrefillOutputStripeReader::CountedFixedKDouble)
+            {
+                const auto &g = a.lowRank;
+                const auto perGroup = tiles::residentBK64Tiles(g.rank, fixed_double::columns);
+                const auto group = groupTile / perGroup;
+                const auto column = (groupTile % perGroup) * fixed_double::columns;
+                const auto width = static_cast<unsigned>(g.groupWidth), rank = static_cast<unsigned>(g.rank);
+                const fixed_double::Projection slice{.activation = g.input + group * width,
+                    .weight = static_cast<const std::uint16_t *>(g.weight) + static_cast<std::size_t>(group) * rank * width,
+                    .output = g.output + group * rank, .columns = rank, .reduction = width,
+                    .activation_stride = g.groups * width, .output_stride = g.groups * rank};
+                fixed_double::bf16Tile(slice, first, count, column, scratch.doubleMatrix);
+            }
+            else if (a.stripeReader == PrefillOutputStripeReader::PipelinedQ8)
                 executePipelinedQ8PrefillOutputTile(a.lowRank, groupTile, first, count,
                     scratch.grouped.activation, scratch.grouped.packed);
             else
@@ -157,7 +194,23 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // All low-rank rows are materialized (in FP32) before the resident wave
         // reuses the CTA scratch and touches the shared dense activation bank.
         grid.sync();
-        wave::publishResidentProjectionWave<Domain>(a.output, a.bank, rows, scratch.projection, grid);
+        if (a.fullReader == PrefillOutputFullReader::CountedFixedKDouble)
+        {
+            const auto &w = a.output.projections[0];
+            const fixed_double::Projection matrix{.activation = a.output.input, .weight = w.floating,
+                .output = w.output, .columns = w.columns, .reduction = a.output.reduction,
+                .activation_stride = a.output.reduction, .output_stride = w.columns};
+            const auto cols = tiles::residentBK64Tiles(matrix.columns, fixed_double::columns);
+            const auto work = cols * tiles::residentBK64Tiles(rows, fixed_double::rows);
+            for (auto task = blockIdx.x; task < work; task += gridDim.x)
+            {
+                const auto first = (task / cols) * fixed_double::rows;
+                fixed_double::bf16Tile(matrix, first, min(rows - first, fixed_double::rows),
+                    (task % cols) * fixed_double::columns, scratch.doubleMatrix);
+            }
+            grid.sync();
+        }
+        else wave::publishResidentProjectionWave<Domain>(a.output, a.bank, rows, scratch.projection, grid);
     }
 
     /** @brief Commit reduced/complete FP32 output to the original trunk and order any FFN reader. */

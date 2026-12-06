@@ -15,6 +15,7 @@
 #include "kernels/cuda/moe/CUDAMoEKernelInternal.h"
 #include "kernels/common/DeviceOrderedRouteFold.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
+#include <bit>
 
 /** @test Full retained positive and empty post replays match standalone projection, routing, and original IMMA. */
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
@@ -38,6 +39,9 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     int ordinal = -1;
     CUDA_OK(cudaGetDevice(&ordinal));
     const auto device = llaminar2::DeviceId::cuda(ordinal);
+    cudaDeviceProp hardware{};
+    CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
+    const bool hopper = hardware.major == 9 && hardware.minor == 0;
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
     const auto span = []<class T>(DeviceBuffer<T> &b) { return std::span<T>{b.data, b.count}; };
@@ -55,7 +59,7 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     const std::vector<float> guardedTape(hcTape.count, guard);
     DeviceBuffer<float> lowWeight(groups * rank * groupWidth), outWeight(width * groups * rank),
         mixWeight(mixWidth * hc * width);
-    DeviceBuffer<std::uint16_t> outWeightBF16(outWeight.count), mixWeightBF16(mixWeight.count);
+    DeviceBuffer<std::uint16_t> lowWeightBF16(lowWeight.count), outWeightBF16(outWeight.count), mixWeightBF16(mixWeight.count);
     constexpr unsigned q8BlockBytes = 34, q8ValuesPerBlock = 32;
     DeviceBuffer<std::uint8_t> lowWeightQ8(groups * rank * (groupWidth / q8ValuesPerBlock) * q8BlockBytes);
     DeviceBuffer<float> low(capacity * groups * rank), wo(capacity * width), mixes(capacity * mixWidth),
@@ -89,7 +93,6 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
     DeviceBuffer<const float *> aRefs(1), bRefs(1);
     DeviceBuffer<float *> cRefs(1);
 
-    upload(lowWeight, randomVector(lowWeight.count, 3218u, 0.07f));
     std::vector<std::uint8_t> recordedQ8(lowWeightQ8.count);
     constexpr std::array<std::uint16_t, 6> scales{0x1400, 0x1700, 0x1980, 0x0001, 0x8000, 0x9a00};
     for (std::size_t block = 0; block < recordedQ8.size() / q8BlockBytes; ++block)
@@ -111,7 +114,28 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         upload(fp32, values);
         upload(bf16, words);
     };
+    uploadBoth(lowWeight, lowWeightBF16, 3218u, 0.07f);
     uploadBoth(outWeight, outWeightBF16, 3252u, 0.07f);
+    const auto hostLowBF16 = download(lowWeightBF16), hostOutBF16 = download(outWeightBF16);
+    const auto fp64Oracle = [](const float *a, const std::uint16_t *w, int k) {
+        constexpr int blockWidth = 64, partitions = 8;
+        const int blocks = (k + blockWidth - 1) / blockWidth;
+        float accum = 0;
+        for (int p = 0; p < partitions; ++p)
+        {
+            // High-precision test reference; no reuse of the device MMA or
+            // its mapping. Round at the declared K partition boundary.
+            long double partial = 0;
+            const int begin = p * blocks / partitions * blockWidth;
+            const int end = std::min(k, (p + 1) * blocks / partitions * blockWidth);
+            for (int d = begin; d < end; ++d)
+                partial += static_cast<long double>(a[d]) *
+                    std::bit_cast<float>(static_cast<std::uint32_t>(w[d]) << 16);
+            const float term = static_cast<float>(partial);
+            accum = p == 0 ? term : accum + term;
+        }
+        return accum;
+    };
     uploadBoth(mixWeight, mixWeightBF16, 9417u, 0.04f);
     upload(gain, std::vector<float>(width, 0.9375f));
     upload(mixScale, std::vector<float>{0.25f, 0.5f, 0.375f});
@@ -267,15 +291,16 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
         }
         upload(runtime, originalRuntime);
         const auto sharedG = useQ8 ? qg : g, sharedU = useQ8 ? qu : u, sharedD = useQ8 ? qd : d;
+        const bool bf16Wave = routeFormat == Format::BF16;
+        const bool fp64Output = hopper && bf16Wave;
         const GroupedProjectionArgs grouped{extent, groups, rank, groupWidth,
-            useQ8 ? WeightFormat::Q8_0 : WeightFormat::FP32,
-            useQ8 ? static_cast<const void *>(lowWeightQ8.data) : static_cast<const void *>(lowWeight.data),
-            attention.data, low.data};
+            useQ8 ? WeightFormat::Q8_0 : bf16Wave ? WeightFormat::BF16 : WeightFormat::FP32,
+            useQ8 ? static_cast<const void *>(lowWeightQ8.data) : bf16Wave ? static_cast<const void *>(lowWeightBF16.data)
+                : static_cast<const void *>(lowWeight.data), attention.data, low.data};
         expectedDemand.assign(demandBanks.count, {});
         upload(demandBanks, expectedDemand);
         // The BF16 case also uses physical BF16 weights in the resident output
         // and FFN HC projection waves. Retain the standalone fixed-M oracle.
-        const bool bf16Wave = routeFormat == Format::BF16;
         const Weight outputProjection{bf16Wave ? Weight::Encoding::BF16 : Weight::Encoding::FP32,
             bf16Wave ? static_cast<const void *>(outWeightBF16.data) : outWeight.data, width, groups * rank};
         const Weight mixProjection{bf16Wave ? Weight::Encoding::BF16 : Weight::Encoding::FP32,
@@ -510,8 +535,38 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
                 // Replay original standalone operators at exact M. Only the test
                 // oracle may observe intermediate device values to build its plan.
                 const RowExtent fixed{active, nullptr};
-                auto ga = grouped; ga.extent = fixed; gpu_->groupedProjection(ga, stream_);
-                ASSERT_NO_FATAL_FAILURE(projectFloating(low.data, outputProjection, wo.data, active, width, groups * rank));
+                if (fp64Output)
+                {
+                    std::vector<float> localLow(low.count, guard), localOut(wo.count, guard);
+                    if (useQ8)
+                    {
+                        // The mixed encoding still executes the original
+                        // Q8 grouped stripe; only wo_b uses FP64 MMA here.
+                        auto ga = grouped; ga.extent = fixed; gpu_->groupedProjection(ga, stream_);
+                        localLow = download(low);
+                    }
+                    else
+                    {
+                        const auto input = download(attention);
+                        for (int r = 0; r < active; ++r)
+                            for (int group = 0; group < groups; ++group)
+                                for (int c = 0; c < rank; ++c)
+                                    localLow[(r * groups + group) * rank + c] = fp64Oracle(
+                                        input.data() + (r * groups + group) * groupWidth,
+                                        hostLowBF16.data() + (group * rank + c) * groupWidth, groupWidth);
+                        upload(low, localLow);
+                    }
+                    for (int r = 0; r < active; ++r)
+                        for (int c = 0; c < width; ++c)
+                            localOut[r * width + c] = fp64Oracle(localLow.data() + r * groups * rank,
+                                hostOutBF16.data() + c * groups * rank, groups * rank);
+                    upload(wo, localOut);
+                }
+                else
+                {
+                    auto ga = grouped; ga.extent = fixed; gpu_->groupedProjection(ga, stream_);
+                    ASSERT_NO_FATAL_FAILURE(projectFloating(low.data, outputProjection, wo.data, active, width, groups * rank));
+                }
                 auto ah = attentionHC; ah.extent = fixed; gpu_->hcWrite(ah, stream_);
                 ASSERT_NO_FATAL_FAILURE(projectFloating(layerTrunk.data, mixProjection, mixes.data, active, mixWidth, hc * width));
                 auto rh = read; rh.extent = fixed; gpu_->hcRead(rh, stream_);
