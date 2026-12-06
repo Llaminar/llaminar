@@ -902,8 +902,9 @@ void verifyOriginalCUDAOwners(Proof proof)
                 using Role = WorkspaceGraphParticipantRole;
                 auto *cache = runner->inferenceState().kv_cache.get();
                 ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());
-                auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_POSITION_IDS, device));
-                auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache, receiptRows + 1, receiptRows + 2);
+                auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
+                ASSERT_TRUE(receiptRows);
+                auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache, receiptRows, receiptRows + 1);
                 WorkspaceAllocator allocator(memory);
                 ASSERT_TRUE(allocator.allocateForGraphFamily(graphs.back(), Role::GroupedVerifier,
                     {{.graph = &graphs[0], .role = Role::GroupedVerifier}, {.graph = &graphs[1], .role = Role::GroupedVerifier},
@@ -931,7 +932,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(publication && executor.captureRetainedGraphFragment(publisher, ctx.get(), publication.get(), "original accepted verifier banks"));
                 auto advance = acceptedParent->createOrderedTimelineFragment();
                 ASSERT_TRUE(advance && advance->beginCapture());
-                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 2, 3, stream);
+                const bool recorded = cache->advanceRecurrentSequenceState(grouped.n_layers - 1, 1, receiptRows + 1, 3, stream);
                 const bool closed = advance->endCapture();
                 ASSERT_TRUE(recorded && closed);
                 const std::array steps{
@@ -1020,7 +1021,7 @@ void verifyOriginalCUDAOwners(Proof proof)
 
                 // The preceding width-three launch left all its rows pending.
                 // Accept only the first row; submit one ordered native transaction.
-                const std::int32_t receipt[]{0, 3, 1};
+                const std::int32_t receipt[]{3, 1};
                 const auto ringId = BufferId::DSV4_RAW_RING;
                 const auto ringBytes = arena.getTensor(ringId)->size_bytes();
                 std::vector<std::byte> before(ringBytes), after(ringBytes);
@@ -1030,7 +1031,8 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 };
                 ASSERT_NO_FATAL_FAILURE(readRing(before));
-                ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, receipt));
+                ASSERT_TRUE(backend->hostToDeviceOnStream(receiptRows, receipt, sizeof(receipt), device.ordinal, stream));
+                arena.markWritten(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device, stream);
                 ASSERT_TRUE(acceptedParent->launch());
                 ASSERT_NO_FATAL_FAILURE(readRing(after));
                 const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache->auxiliaryState());

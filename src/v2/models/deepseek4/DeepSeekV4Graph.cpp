@@ -285,6 +285,8 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
     for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
         roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
             .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
+    roots.push_back({BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, {.name = "dspark_accepted_counts", .role = BufferRole::INOUT,
+        .shape = {1u, 2u}, .tensor_type = BufferTensorType::INT32, .device = device}});
     return roots;
 }
 
