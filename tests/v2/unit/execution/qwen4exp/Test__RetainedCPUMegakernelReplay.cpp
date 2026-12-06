@@ -571,12 +571,17 @@ TEST(RetainedCPUMegakernelReplay, GroupedMoEFusedFFNAllFormatsReplay)
             runGemvOracle(k_down.packedWeights(), tmp_q8.data(), ref_down.data() + static_cast<size_t>(r * hidden), p_d.span(), 1);
         }
 
-        // Test shrinking replay (5 route rows -> 1 route row) across 1 and 4 threads
+        // MXFP4 covers two full resident tiles plus a tail, then shrinks
+        // across the eight-row cut. The independent single-row oracle below
+        // still checks the exact route permutation and all output columns.
+        const auto row_cases = fmt.tensor_type == TensorType::MXFP4
+            ? std::vector{17, 9, 8, 7, 5, 1} : std::vector{5, 1};
         for (const int threads : {1, 4})
         {
             llaminar::v2::ThreadCountGuard team(threads);
-            for (const int route_rows : {5, 1})
+            for (const int route_rows : row_cases)
             {
+                SCOPED_TRACE(route_rows);
                 std::vector<int> row_map(static_cast<size_t>(route_rows));
                 for (int i = 0; i < route_rows; ++i)
                     row_map[static_cast<size_t>(i)] = (i * 2) % unique_rows;

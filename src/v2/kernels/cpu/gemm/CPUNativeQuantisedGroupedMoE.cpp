@@ -11,6 +11,7 @@
  */
 #include "CPUNativeQuantisedGemmKernel.h"
 #include "CPUNativeQuantisedGemv.h"
+#include "CPUNativeMXFP4GroupedAVX512.h"
 #include "CPUNativeQuantisedScalarReference.h"
 #include "CPUNativeQuantisedTileConfig.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
@@ -431,7 +432,8 @@ namespace
         float (*out_buf)[kChunkCols],
         int chunk,
         int cols,
-        ISALevel isa) noexcept
+        ISALevel isa,
+        [[maybe_unused]] ProjectionRowsPurpose purpose) noexcept
     {
 #if defined(__aarch64__) && defined(__ARM_NEON)
         if (nativeNEONISA(isa))
@@ -523,6 +525,19 @@ namespace
             // share each 32-bit activation broadcast across 4 ZMM weight columns and handle both
             // single-partition and ordered multi-partition geometries without stack folds.
             int row_offset = 0;
+            if (purpose == ProjectionRowsPurpose::Prefill && !bounded && m.is_nibble && !packed.is_asymmetric &&
+                packed.codebook_id == kNativeQuantisedMXFP4Codebook &&
+                packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
+            {
+                // Keep verification/decode on their native schedules. The
+                // wide tile owns only complete groups of eight live rows.
+                const auto wide = packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert
+                    ? &groupedMXFP4RowsAVX512<CPUProjectionNumericalPolicy::GPUAlignedExpert>
+                    : &groupedMXFP4RowsAVX512<CPUProjectionNumericalPolicy::BackendNative>;
+                for (; row_offset + kMXFP4GroupedAVX512Rows <= strip_rows; row_offset += kMXFP4GroupedAVX512Rows)
+                    wide(packed, row_ptrs + row_offset, out_buf + row_offset, chunk, k_blocks, k_tiles, bpt, m.lut512);
+                if (row_offset == strip_rows) return;
+            }
             if (m.is_signed_int8)
             {
                 for (; row_offset + 3 <= strip_rows; row_offset += 3)
@@ -981,8 +996,9 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 for (int chunk = 0; chunk < gate_n_chunks; ++chunk)
                 {
                     const int cols = std::min(kChunkCols, intermediate - chunk * kChunkCols);
-                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa);
-                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa);
+                    const auto purpose = down_desc_ptr[static_cast<size_t>(e)].purpose;
+                    runStripChunkOrdered(g_info, in_rows, sr, gate_buf, chunk, cols, isa, purpose);
+                    runStripChunkOrdered(u_info, in_rows, sr, up_buf, chunk, cols, isa, purpose);
 
                     const int q8_chunk_offset = chunk * 2;
                     for (int r = 0; r < sr; ++r)
@@ -1007,7 +1023,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 for (int chunk = 0; chunk < down_n_chunks; ++chunk)
                 {
                     const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa);
+                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
                     const int col_offset = chunk * kChunkCols;
                     for (int r = 0; r < sr; ++r)
                     {
@@ -1087,7 +1103,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 }
                 alignas(64) float tmp_buf[16][kChunkCols];
                 const auto &info = is_up ? up_info_ptr[static_cast<size_t>(e)] : gate_info_ptr[static_cast<size_t>(e)];
-                runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa);
+                runStripChunkOrdered(info, in_rows, sr, tmp_buf, chunk, cols, isa, down_desc_ptr[static_cast<size_t>(e)].purpose);
                 float *dst_base = is_up ? up_scratch_ptr : gate_scratch_ptr;
                 const int col_offset = chunk * kChunkCols;
                 for (int r = 0; r < sr; ++r)
@@ -1137,7 +1153,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 for (int r = 0; r < sr; ++r)
                     swiglu_rows[r] = d_desc.input_q8 + static_cast<size_t>(r) * static_cast<size_t>(activation_blocks_per_row);
                 alignas(64) float out_buf[16][kChunkCols];
-                runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa);
+                runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
                 const int col_offset = chunk * kChunkCols;
                 for (int r = 0; r < sr; ++r)
                 {
@@ -1220,8 +1236,9 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
 
                 alignas(64) float gate_buf[kStripMaxRows][kChunkCols];
                 alignas(64) float up_buf[kStripMaxRows][kChunkCols];
-                runStripChunkOrdered(gate_info_ptr[static_cast<size_t>(e)], in_rows, sr, gate_buf, chunk, cols, isa);
-                runStripChunkOrdered(up_info_ptr[static_cast<size_t>(e)], in_rows, sr, up_buf, chunk, cols, isa);
+                const auto purpose = down_desc_ptr[static_cast<size_t>(e)].purpose;
+                runStripChunkOrdered(gate_info_ptr[static_cast<size_t>(e)], in_rows, sr, gate_buf, chunk, cols, isa, purpose);
+                runStripChunkOrdered(up_info_ptr[static_cast<size_t>(e)], in_rows, sr, up_buf, chunk, cols, isa, purpose);
 
                 const int q8_chunk_offset = chunk * 2;
                 for (int r = 0; r < sr; ++r)
@@ -1255,7 +1272,7 @@ bool CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
                 {
                     const int chunk = task.chunk_begin + c_off;
                     const int cols = std::min(kChunkCols, hidden_width - chunk * kChunkCols);
-                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa);
+                    runStripChunkOrdered(d_info, swiglu_rows, sr, out_buf, chunk, cols, isa, d_desc.purpose);
                     const int col_offset = chunk * kChunkCols;
                     for (int r = 0; r < sr; ++r)
                     {
