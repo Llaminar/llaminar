@@ -210,7 +210,10 @@ struct DeepSeekV4VerifierBankProducers
     if (policy.ratio != 0)
         out.attentionCompressor = appendCompressor(CompressedStream::Attention, weights.compressor, inputs.normalizedReady);
     if (policy.ratio == 4)
-        out.indexerCompressor = appendCompressor(CompressedStream::Indexer, weights.indexer_compressor, *out.attentionCompressor);
+        // CUDA contracts both projections into one owner; a pending-pool
+        // edge between them would create a cycle through that owner.
+        out.indexerCompressor = appendCompressor(CompressedStream::Indexer, weights.indexer_compressor,
+            device.is_cuda() ? out.attentionProjection->score : *out.attentionCompressor);
     std::vector<std::string> attentionDeps{out.raw, query.queryReady};
     if (out.attentionCompressor) attentionDeps.push_back(*out.attentionCompressor);
     std::optional<Qwen4ExpIntBinding> selected;

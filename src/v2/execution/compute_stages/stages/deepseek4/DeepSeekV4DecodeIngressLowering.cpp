@@ -8,6 +8,7 @@
  * work is recorded inside the local tile program.
  */
 #include "DeepSeekV4DecodeIngressLowering.h"
+#include "../GEMMArenaReshapeStage.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 
@@ -52,7 +53,13 @@ std::optional<ExactPrefillIngressRows> ExactPrefillIngressRows::from(const Forwa
 namespace
 {
     using Primitive = DeepSeekV4PrimitiveStage;
-    using Projection = GEMMStage::Params;
+    /** @brief Original projection policy lowered onto its authenticated physical arena interval. */
+    using LocalIngressRows = std::variant<ExactDecodeRow, ExactPrefillIngressRows, ExactVerifierIngressRows>;
+
+    struct Projection : GEMMStage::Params
+    {
+        std::size_t outputOffset = 0;
+    };
     using Head = Primitive::HeadNormRope;
 
     /** @brief Reject foreign original bindings before a contraction can mutate the graph. */
@@ -126,7 +133,7 @@ namespace
         };
     public:
         /** @brief Seal one exact phase and every externally observable original physical root. */
-        RetainedAttentionIngress(DeviceId device, AttentionIngressRows rows, Declaration decl)
+        RetainedAttentionIngress(DeviceId device, LocalIngressRows rows, Declaration decl)
             : IComputeStage(device), rows_(std::move(rows)), decl_(std::move(decl))
         {
             const auto &h = decl_.read;
@@ -188,7 +195,7 @@ namespace
         /** @brief Copy the original cold declaration before attaching a preceding reduction. */
         std::unique_ptr<RetainedAttentionIngress> withPriorFFN(Primitive::HCWrite write) const
         {
-            require(!program_ && !workspace_ && !decl_.priorFFN,
+            require(!verifier() && !program_ && !workspace_ && !decl_.priorFFN,
                 "DeepSeek-V4 may only attach preceding FFN during cold construction");
             auto decl = decl_;
             decl.priorFFN = std::move(write);
@@ -328,6 +335,10 @@ namespace
                 const auto &native = program_.emplace(cuda::PrefillIngressProgram::prepare(device(), binding, workspace_id_, sealCoResidentProcessors()));
                 if (p->denseGrid) p->denseGrid->bind(std::get<cuda::PrefillIngressProgram>(native), stream, workspace_id_);
             }
+            else if (verifier())
+            {
+                program_.emplace(cuda::PrefillIngressProgram::prepareExactProjections(device(), inv, workspace_id_));
+            }
             else
             {
                 if (decl_.compressor && decl_.compressor->state)
@@ -380,6 +391,7 @@ namespace
                 mix(p->rows.physicalRows());
                 if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }
+            else if (const auto *v = verifier()) mix(v->width);
             else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
             for (const auto &v : views_)
             {
@@ -431,16 +443,20 @@ namespace
     private:
         /** @return Original device-owned chunk admission, distinguished from ordinary decode. */
         const ExactPrefillIngressRows *prefill() const noexcept { return std::get_if<ExactPrefillIngressRows>(&rows_); }
+        /** @return Exact child width, never an ordinary decode or counted prefill claim. */
+        const ExactVerifierIngressRows *verifier() const noexcept { return std::get_if<ExactVerifierIngressRows>(&rows_); }
         /** @return Original declared row bank and its optional device count. */
         RowExtent extent() const noexcept
         {
             if (const auto *p = prefill()) return {p->rows.physicalRows(), p->rows.countOwner()};
+            if (const auto *v = verifier()) return {v->width, nullptr};
             return {1, nullptr};
         }
         /** @return Original device positions for the admitted phase. */
         const std::int32_t *positions() const noexcept
         {
             if (const auto *p = prefill()) return p->positions;
+            if (const auto *v = verifier()) return v->positions.data;
             return std::get<ExactDecodeRow>(rows_).snapshot().position;
         }
         /** @return Borrowed logical size for the fixed workspace admission, not issued live work. */
@@ -510,7 +526,7 @@ namespace
         {
             require(originalProjection(p, extent().rows) && p.A == source.tensor && p.C == output.tensor && p.k == k && p.n == n &&
                     p.a_buffer_id == source.buffer && p.c_buffer_id == output.buffer && p.device_id == device() &&
-                    !source.byteOffset && !output.byteOffset, "DeepSeek-V4 ingress cannot replace a non-original GEMM");
+                    !source.byteOffset && output.byteOffset == p.outputOffset, "DeepSeek-V4 ingress cannot replace a non-original GEMM");
             engines_.push_back({&p, nullptr});
             if (!floating(p))
             {
@@ -523,7 +539,7 @@ namespace
         {
             auto *out = dynamic_cast<TensorBase *>(p.C);
             require(out && p.c_buffer_id, "DeepSeek-V4 ingress projection output must own an original arena tensor");
-            Qwen4ExpFloatBinding b(*out, *p.c_buffer_id);
+            Qwen4ExpFloatBinding b(*out, *p.c_buffer_id, p.outputOffset);
             match(p, input, k, b, p.n);
             add(b, p.n, name, true);
         }
@@ -563,7 +579,7 @@ namespace
         {
             const auto it = std::find_if(engines_.begin(), engines_.end(), [&](const Engine &e) { return e.original == &p; });
             require(it != engines_.end() && it->engine, "DeepSeek-V4 ingress prepared projection was not sealed");
-            auto *out = static_cast<float *>(dynamic_cast<TensorBase &>(*p.C).gpu_data_ptr());
+            auto *out = ptr(Qwen4ExpFloatBinding(dynamic_cast<TensorBase &>(*p.C), *p.c_buffer_id, p.outputOffset));
             if (floating(p))
             {
                 ContiguousFloatingPointWeightDescriptor d;
@@ -604,7 +620,7 @@ namespace
                     "DeepSeek-V4 ingress K32 workspace changed after graph admission");
         }
 
-        const AttentionIngressRows rows_;
+        const LocalIngressRows rows_;
         const Declaration decl_;
         std::vector<View> views_;
         std::vector<PoolView> pools_;
@@ -619,11 +635,19 @@ namespace
     };
 }
 
-void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region)
+/** @brief Authenticate graph roles and contract the exact original projection region. */
+static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows, DecodeIngressRegion region)
 {
     const auto *p = std::get_if<ExactPrefillIngressRows>(&rows);
-    const auto device = p ? p->device : std::get<ExactDecodeRow>(rows).device();
-    const auto capacity = p ? p->rows.physicalRows() : 1;
+    const auto *v = std::get_if<ExactVerifierIngressRows>(&rows);
+    if (v)
+        require(v->positions.owner.is_cuda() && v->positions.data && v->width > 0 &&
+            v->positions.capacity == static_cast<std::size_t>(v->width) &&
+            (!region.compressor || !region.compressor->publication) &&
+            (!region.indexer || !region.indexer->compressor.publication),
+            "verifier ingress requires exact CUDA rows and independently owned tentative publication");
+    const auto device = p ? p->device : (v ? v->positions.owner : std::get<ExactDecodeRow>(rows).device());
+    const auto capacity = p ? p->rows.physicalRows() : (v ? v->width : 1);
     const auto *count = p ? p->rows.countOwner() : nullptr;
     GraphComposer compose(graph);
     std::vector<GraphNodeRef> members;
@@ -637,7 +661,25 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
     const auto gemm = [&](const GraphNodeRef &ref) -> Projection {
         const auto *stage = dynamic_cast<const GEMMStage *>(node(ref).stage.get());
         require(stage, "DeepSeek-V4 ingress projection role must reference an original GEMM");
-        return stage->getParams();
+        Projection projection{stage->getParams()};
+        if (const auto *interval = dynamic_cast<const GEMMArenaReshapeStage *>(stage))
+        {
+            require(v != nullptr, "only exact verifier ingress may replace arena interval projections");
+            const auto input = interval->inputDeclaration(), output = interval->outputDeclaration();
+            require(projection.force_decode_equivalent_verifier_prefill &&
+                input.device == device && output.device == device && !input.byte_offset &&
+                projection.a_buffer_id == input.buffer && projection.c_buffer_id == output.buffer &&
+                input.shape == std::array<std::size_t, 2>{static_cast<std::size_t>(capacity), static_cast<std::size_t>(projection.k)} &&
+                output.shape == std::array<std::size_t, 2>{static_cast<std::size_t>(capacity), static_cast<std::size_t>(projection.n)},
+                "verifier ingress has a foreign matrix interval");
+            projection.A = const_cast<TensorBase *>(input.root);
+            projection.C = const_cast<TensorBase *>(output.root);
+            projection.outputOffset = output.byte_offset;
+            // This policy is realized by the exact verifier native projection
+            // program, not by executing the retired prepared GEMM stage.
+            projection.force_decode_equivalent_verifier_prefill = false;
+        }
+        return projection;
     };
     const auto primitive = [&](const GraphNodeRef &ref) -> const Primitive::Operation & {
         const auto *stage = dynamic_cast<const Primitive *>(node(ref).stage.get());
@@ -696,6 +738,16 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
         .members = std::move(members), .terminal = region.queryFinish,
         .replacement = std::make_unique<RetainedAttentionIngress>(device, std::move(rows), std::move(decl))});
 }
+void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region)
+{
+    std::visit([&](auto exact) { contractAttentionIngress(graph, std::move(exact), std::move(region)); }, std::move(rows));
+}
+
+void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region)
+{
+    contractAttentionIngress(graph, rows, std::move(region));
+}
+
 void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress)
 {
     const GraphComposer composer(graph);

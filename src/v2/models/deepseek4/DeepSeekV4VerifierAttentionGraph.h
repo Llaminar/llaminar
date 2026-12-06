@@ -10,6 +10,9 @@
 #pragma once
 
 #include "DeepSeekV4VerifierBankGraph.h"
+#ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.h"
+#endif
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
 
 #include <limits>
@@ -59,7 +62,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
  * @param normalizedReady Original HC pre-normalization's completion edge.
  * @return Projected attention and all tentative bank producer receipts for the parent.
  */
-[[nodiscard]] inline DeepSeekV4VerifierAttentionLayerEdges appendDeepSeekV4CPUVerifierAttentionLayer(
+[[nodiscard]] inline DeepSeekV4VerifierAttentionLayerEdges appendDeepSeekV4VerifierAttentionLayer(
     ComputeGraph &graph, BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
     const DeepSeekV4Config &model, int localModelLayer, std::size_t participantLayer,
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
@@ -73,8 +76,14 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 verifier projections: ") + why);
     };
     const auto *norm = graph.getNode(normalizedReady);
-    require(device.is_cpu() && norm && norm->device == device && original.layer >= 0 && rows > 0 && rows <= workspace.geometry().maxRows &&
-            positions.owner == device && positions.data && positions.capacity >= static_cast<std::size_t>(rows),
+#ifdef HAVE_CUDA
+    const bool nativeIngress = device.is_cuda();
+#else
+    constexpr bool nativeIngress = false;
+#endif
+    require((device.is_cpu() || nativeIngress) && norm && norm->device == device && original.layer >= 0 && rows > 0 && rows <= workspace.geometry().maxRows &&
+            positions.owner == device && positions.data && positions.capacity >= static_cast<std::size_t>(rows) &&
+            (!nativeIngress || positions.capacity == static_cast<std::size_t>(rows)),
             "missing original normalized edge or exact native coordinate rows");
     const auto layerPrefix = "blk." + std::to_string(original.layer) + ".";
     const auto prefix = deepSeekV4VerifierProjectionPrefix(original.layer);
@@ -86,8 +95,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     };
     const auto view = [&](BufferId id) -> Qwen4ExpFloatBinding {
         auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id));
-        require(root && root->native_type() == TensorType::FP32 && root->transferStorageOwner() == root,
-                "required original FP32 activation role is absent");
+        require(root && root->native_type() == TensorType::FP32 && root->transferStorageOwner() == root &&
+                root->home_device() == device, "required original participant FP32 activation role is absent");
         return {*root, id};
     };
     const auto matrix = [&](BufferId id, std::size_t columns) {
@@ -140,6 +149,9 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         false, ActivationQuant::FP8NopeBF16Rope, coordinate, view(roots.key)}, kv);
     std::optional<DeepSeekV4VerifierQueryInputs::Indexer> indexer;
     auto projectionFence = keyReady;
+#ifdef HAVE_CUDA
+    std::optional<std::string> indexQueryGemm;
+#endif
     if (policy.ratio == 4)
     {
         const auto iq = project("idx_q", weight(weights.indexer_q_b, "indexer.attn_q_b.weight"), roots.lowRankQuery, roots.indexerQuery, keyReady);
@@ -148,10 +160,38 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         const auto iw = project("idx_w", weight(weights.indexer_proj, "indexer.proj.weight"), roots.normalized, roots.indexerWeights, iqReady);
         indexer.emplace(view(roots.indexerQuery), view(roots.indexerWeights), iqReady, iw);
         projectionFence = iw;
+#ifdef HAVE_CUDA
+        indexQueryGemm = iq;
+#endif
     }
     auto pending = appendDeepSeekV4CPUVerifierBankAttention(graph, arena, workspace, model, localModelLayer, participantLayer,
         original, weights, store, rows, frontier, {roots.normalized, projectionFence, view(roots.key), keyReady},
         {view(roots.query), view(roots.attended), queryReady, indexer});
+#ifdef HAVE_CUDA
+    if (nativeIngress)
+    {
+        const GraphComposer composer(graph);
+        DecodeIngressRegion region{composer.ref(normalizedReady), composer.ref(qa), composer.ref(qNorm),
+            composer.ref(qb), composer.ref(queryReady), composer.ref(kv), composer.ref(keyReady)};
+        const auto carryRegion = [&](const DeepSeekV4VerifierBankProducers::ProjectionEdges &edges) {
+            return DecodeCompressorRegion{composer.ref(edges.kv), composer.ref(edges.score), std::nullopt};
+        };
+        if (pending.attentionProjection) region.compressor = carryRegion(*pending.attentionProjection);
+        if (indexer)
+        {
+            require(pending.indexerProjection && indexQueryGemm, "missing original CSA projection region");
+            region.indexer = DecodeIndexerRegion{carryRegion(*pending.indexerProjection),
+                composer.ref(indexer->weightsReady), composer.ref(*indexQueryGemm), composer.ref(indexer->queryReady)};
+        }
+        // Keep pack, compression and sparse consumers outside the projection cut.
+        // Region retirement redirects those edges to the one native producer.
+        lowerAttentionIngress(graph, ExactVerifierIngressRows{rows, positions}, std::move(region));
+        if (pending.attentionProjection) *pending.attentionProjection = {queryReady, queryReady};
+        if (pending.indexerProjection) *pending.indexerProjection = {queryReady, queryReady};
+    }
+#endif
+    if (nativeIngress)
+        return {std::move(pending), {}}; // CUDA output has a separate native lowering boundary.
     const auto &outputA = weight(weights.output_a, "attn_output_a.weight");
     const auto &aShape = outputA.tensor->shape();
     const int rank = model.outputLoraRank();

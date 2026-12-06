@@ -1127,6 +1127,14 @@ namespace llaminar2
     // Buffer access
     // =========================================================================
 
+    void BufferArena::requireAccountedGPUActivationRoot(BufferId id, DeviceId device) const
+    {
+        const auto *root = dynamic_cast<const TensorBase *>(getTensor(id));
+        if (!root || !config_.physical_memory_authority || !device.is_gpu())
+            throw std::invalid_argument("Arena interval requires an admitted GPU root and its original authority");
+        TransferEngine::instance().requireGPUActivationRoot(*root, *config_.physical_memory_authority, device);
+    }
+
     ITensor *BufferArena::getTensor(BufferId id) const
     {
         if (!isRegistered(id))

@@ -440,6 +440,9 @@ namespace llaminar2
         bool isAllocated() const { return allocated_; }
 
         /** @return Whether an instance-owned companion allocation uses this arena's exact PMA. */
+        /** @brief Require an original GPU activation root charged to this arena's authority. */
+        void requireAccountedGPUActivationRoot(BufferId id, DeviceId device) const;
+
         [[nodiscard]] bool usesPhysicalMemoryAuthority(const PhysicalMemoryAuthority &authority) const noexcept
         { return config_.physical_memory_authority.get() == &authority; }
 

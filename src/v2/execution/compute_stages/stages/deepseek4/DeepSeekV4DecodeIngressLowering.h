@@ -29,6 +29,13 @@ namespace llaminar2::deepseek4
             DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
     };
 
+    /** @brief Original position bank and exact width owned by a retained verifier child. */
+    struct ExactVerifierIngressRows
+    {
+        int width; ///< Fixed live extent of this retained child.
+        Qwen4ExpNativeIntInput positions; ///< Exact original positional operand and owner.
+    };
+
     /** @brief Distinct live authorities for one common set of original graph roles. */
     using AttentionIngressRows = std::variant<ExactDecodeRow, ExactPrefillIngressRows>;
 
@@ -78,6 +85,9 @@ namespace llaminar2::deepseek4
      * @throws std::invalid_argument If the graph contains a wrong stage, operand or external edge.
      */
     void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region);
+
+    /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
+    void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);
 
     /** @brief Fold an adjacent completed FFN's original HC publication into the next native ingress. */
     void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);

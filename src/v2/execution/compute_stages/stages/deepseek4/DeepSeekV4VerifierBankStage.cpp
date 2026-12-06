@@ -72,7 +72,10 @@ void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, Qwen4ExpArenaBin
 
 void DeepSeekV4VerifierBankStage::add(Qwen4ExpImmutableWeightBinding weight, std::size_t elements)
 {
-    require(weight.tensor && weight.tensor->home_device() == device() && weight.tensor->native_type() == TensorType::FP32 && elements > 0 &&
+    // Immutable CUDA weights can retain a CPU source home. Their captured
+    // allocation is authenticated on the actual participant by the seal.
+    require(weight.tensor && (device().is_cuda() ? weight.tensor->current_device() == device() : weight.tensor->home_device() == device()) &&
+            weight.tensor->native_type() == TensorType::FP32 && elements > 0 &&
             weight.tensor->numel() == elements &&
             std::ranges::none_of(ports_, [&](const Port &p) { return p.root == weight.tensor; }),
             "immutable FP32 operator operand has foreign geometry or aliases an arena root");

@@ -50,7 +50,7 @@ public:
                        BufferId buffer, size_t bytes, size_t offset)
         : FP32Tensor(shape, root->home_device(), MappedStorageConstructionTag{}),
           root_(std::move(root)), root_shape_(root_->shape()), root_bytes_(root_->size_bytes()),
-          bytes_(bytes), offset_(offset), buffer_(buffer) {}
+          bytes_(bytes), offset_(offset), buffer_(buffer), residency_(root_->memoryResidency()) {}
     /** @return The sole allocation/event/coherence owner; a stale sealed binding fails closed. */
     TensorBase *transferStorageOwner() override { validateIfSealed(); return root_.get(); }
     /** @return The same canonical root from const consumers. */
@@ -197,8 +197,9 @@ private:
     void validateRoot() const
     {
         if (!root_ || root_->transferStorageOwner() != root_.get() || root_->is_view() ||
-            root_->shape() != root_shape_ || root_->size_bytes() != root_bytes_ || root_->is_raw_data_released() ||
-            root_->isMapped() || root_->memoryResidency() != MemoryResidency::STANDARD)
+            root_->shape() != root_shape_ || root_->size_bytes() != root_bytes_ ||
+            (residency_ == MemoryResidency::STANDARD && root_->is_raw_data_released()) ||
+            root_->isMapped() || root_->memoryResidency() != residency_)
             throw std::logic_error("Arena reshape lost its immutable ordinary FP32 root");
     }
     /** @brief Reject backend/ordinal changes rather than materialize another participant allocation. */
@@ -210,6 +211,7 @@ private:
     const std::vector<size_t> root_shape_;
     const size_t root_bytes_, bytes_, offset_;
     const BufferId buffer_;
+    const MemoryResidency residency_; ///< Frozen storage policy of the original physical root.
     std::optional<Seal> seal_;
 };
 FP32ArenaReshape FP32ArenaReshape::fromArena(BufferArena &arena, BufferId id,
@@ -227,11 +229,14 @@ FP32ArenaReshape FP32ArenaReshape::fromArenaRange(BufferArena &arena, BufferId i
     const size_t bytes = checkedBytes(shape);
     auto root = std::dynamic_pointer_cast<FP32Tensor>(arena.getSharedTensor(id));
     if (!root || arena.getTensor(id) != root.get() || root->transferStorageOwner() != root.get() ||
-        root->is_view() || root->is_raw_data_released() || root->isMapped() ||
-        root->memoryResidency() != MemoryResidency::STANDARD ||
+        root->is_view() || root->isMapped() ||
+        (root->memoryResidency() != MemoryResidency::GPU_ONLY &&
+            (root->memoryResidency() != MemoryResidency::STANDARD || root->is_raw_data_released())) ||
         !participant.is_valid() || root->home_device() != participant || offset % sizeof(float) ||
         offset > root->size_bytes() || bytes > root->size_bytes() - offset)
         throw std::invalid_argument("Arena matrix interval requires one ordinary FP32 root, exact device and aligned extent");
+    if (root->memoryResidency() == MemoryResidency::GPU_ONLY)
+        arena.requireAccountedGPUActivationRoot(id, participant);
     return FP32ArenaReshape(std::make_shared<FP32StorageReshape>(std::move(root), shape, id, bytes, offset), id);
 }
 

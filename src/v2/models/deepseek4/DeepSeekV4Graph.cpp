@@ -557,7 +557,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto id = [&](BufferId role) { return buffers.idFor(role); };
         // The parent publishes these same explicit positions from the
         // pre-transaction frontier before entering any layer.
-        const auto projected = deepseek4::appendDeepSeekV4CPUVerifierAttentionLayer(graph, *arena_, *verifier, m, layer_idx,
+        const auto projected = deepseek4::appendDeepSeekV4VerifierAttentionLayer(graph, *arena_, *verifier, m, layer_idx,
             original->participantLayer, *original, w, *prepared_weight_store_, rows, {device, positions_data, 1},
             {device, positions_data, static_cast<std::size_t>(rows)},
             {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),

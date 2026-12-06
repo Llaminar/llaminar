@@ -10728,6 +10728,15 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay"
             ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        target_sources(v2_test_cuda_deepseek4_dspark_prepared_sidecar PRIVATE
+            integration/models/deepseek4/Test__CUDADeepSeekV4VerifierIngressGraph.cpp)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4VerifierIngressGraphReplay
+            COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
+                --gtest_filter=CUDADeepSeekV4VerifierIngressGraphReplay.RecordedTrunkPreservesPendingProjection
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay"
+            ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4VerifierIngressGraphReplay)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkBankOwnerReplay
             COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_prepared_sidecar>
                 --gtest_filter=CUDADeepSeekV4DSparkBankOwnerReplay.RecordedRawKeysUseOriginalArena

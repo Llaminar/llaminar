@@ -111,6 +111,10 @@ public:
         mix(rows.physical_rows); mix(rows.repeats_per_row); mix(rows.schema_version);
         return signature ? signature : 1;
     }
+    /** @return Original input root and interval before storage preparation. */
+    FP32ArenaReshape::DeclarationIdentity inputDeclaration() const { return input_.declarationIdentity(); }
+    /** @return Original output root and interval before storage preparation. */
+    FP32ArenaReshape::DeclarationIdentity outputDeclaration() const { return output_.declarationIdentity(); }
     /** @return Complete input storage identity to include in the retained graph's capture key. */
     FP32ArenaReshape::CaptureIdentity inputCaptureIdentity() const { return input_.captureIdentity(); }
     /** @return Complete output storage identity to include in the retained graph's capture key. */
