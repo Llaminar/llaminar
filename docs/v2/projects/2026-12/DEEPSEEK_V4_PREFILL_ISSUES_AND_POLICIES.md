@@ -1,45 +1,47 @@
-# DeepSeek-V4 prefill: issues and policy decisions for the project owner
+# DeepSeek-V4 prefill: status, engineering backlog and open decisions
 
-Status 2026-12-06. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530). Measurements
-cite receipts under `~/ds-perf-findings/prefill-lane/receipts/` on the PCAI host; those receipts and the lane notes
-named in section 6 are host-local evidence, not repository files. Estimates are labeled as such.
+Status 2026-12-06, revision 2. Written by the ds-perf session (PCAI host, 2× H100 NVL, 2× Xeon Gold 6530).
+Measurements cite receipts under `~/ds-perf-findings/prefill-lane/receipts/` on the PCAI host; those receipts are
+host-local evidence, not repository files. Estimates and projections are labeled as such.
+
+**What changed in revision 2.**
+- Revision 1 (commit `0097f538c`) concluded that the prefill gap is mainly caused by project policy. That
+  conclusion was overstated. Section 2 reclassifies every issue.
+- It adds the sealed timing of the published build `be959e9d6` (section 1).
+- It takes in [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md), which was
+  written against revision 1 and reaches the same correction from the kernel side. Issue numbers are unchanged,
+  so its references still resolve.
 
 ## 1. Where we stand
 
-| Build (TP2, uncached 4K prompt, one request) | Prefill | tokens/s | Evidence type |
-|---|---:|---:|---|
-| `f924` control (before this weekend) | 27.06 s | 151 | sealed A/B timing |
-| `d747` FP64 output projections | 21.70 s | 189 | sealed A/B timing |
-| Published branch tip `be959e9d6` | not yet timed | — | — |
-| Full local stack, 512-row chunks | 5.20 s | ~790 | instrumented diagnostic |
-| Full local stack, 4096-row chunks | 3.69 s | ~1,110 | instrumented diagnostic |
+Matched Release A/B/B/A timing, one uncached request, default 512-row chunks, same prompts
+(`b2-queryDevice-be95/timing-tp2/verdict.json`):
 
-The full local stack is the published commits plus parts that failed the accuracy panel and stay unpublished.
+| TP2 (2× H100 NVL) | `f924bd935` | `be959e9d6` (published) | Speedup |
+|---|---:|---:|---:|
+| 4,096 tokens | 27.08 s (151 tok/s) | 6.14 s (667 tok/s) | 4.42× |
+| 32,768 tokens | 219.2 s (150 tok/s) | 52.5 s (624 tok/s) | 4.17× |
 
-- Target discussed with the operator: about 5,000 tokens/s at 4K, i.e. about 0.8 s.
-- External reference (section 2a): the PCAI vLLM deployment reaches first token on a cold 4,325-token prompt
-  in 0.414 s on the same two H100 NVL cards.
-- Goal stated for this lane: at least 90% of an end-to-end hardware roofline. Neither is reached.
-- The gap is structural, not a tuning gap. Below is why, and which policies decide whether it can close.
+- Every accuracy and exactness rule was unchanged for this result: 94/94 on the KLD panel, zero spills on six GPU
+  targets, 24/24 native replays.
+- Mixed CUDA+CPU ("hosted") lane on `f924bd935`: about 109 s at 4K and 865 s at 32K. The `be959e9d6` hosted
+  timing was still running when this revision was written.
+- Instrumented diagnostics of a local stack that also contains the unpublished FP64 parts: 5.20 s at 512-row
+  chunks and 3.69 s at 4,096-row chunks (4K prompt). These are attribution runs, not sealed timings.
+- Targets: about 5,000 tok/s at 4K (about 0.8 s), and at least 90% of an end-to-end hardware roofline. Neither
+  is reached.
 
-Remaining time per 4,096-row chunk per layer (instrumented, `diag-phase-stamps-7caa`):
+Time per 4,096-row chunk per layer in the 3.69 s diagnostic (`diag-phase-stamps-7caa`):
 
-| Phase | ms |
-|---|---:|
-| routed experts Gate/Up | 15.6 |
-| routed experts Down | 13.6 |
-| ingress query projection | 8.4 |
-| ingress normalized projections | 5.2 |
-| shared expert | 5.1 |
+| Phase | ms | × 43 layers |
+|---|---:|---:|
+| routed experts Gate/Up | 15.6 | 0.67 s |
+| routed experts Down | 13.6 | 0.58 s |
+| ingress query projection | 8.4 | 0.36 s |
+| ingress normalized projections | 5.2 | 0.22 s |
+| shared expert | 5.1 | 0.22 s |
 
-Totals across all 43 layers:
-
-| Bracket | ms |
-|---|---:|
-| post-attention | ~1,714 |
-| ingress | ~837 |
-| output | ~880 |
-| attention | ~495 |
+Bracket totals in the same run: post-attention about 1.71 s, ingress 0.84 s, output 0.88 s, attention 0.50 s.
 
 ## 2a. External reference: vLLM on the same hardware
 
@@ -52,11 +54,9 @@ Historical PCAI serving reference, supplied by the PCAI LLM serving session (rec
   activations.
 - 4,096-token batch budget with chunked prefill. FP8 MLA KV cache. CUDA graphs (FULL_AND_PIECEWISE). FP8
   indexer.
-- DSpark speculative decoding.
-- No routed-expert CPU offload.
+- DSpark speculative decoding. No routed-expert CPU offload.
 
-**Requests.** Sequential, one request at a time. Warmed process, cold unique prefixes, so 0 tokens came from the
-prefix cache.
+**Requests.** Sequential, one at a time, warmed process, cold unique prefixes (0 cached tokens).
 
 | Input tokens | vLLM TTFT | ≈ input tok/s (input / TTFT) |
 |---:|---:|---:|
@@ -64,228 +64,215 @@ prefix cache.
 | 17,177 | 1.228 s | ~14,000 |
 | 68,687 | 4.687 s | ~14,700 |
 
-Decode is 217 tok/s with DSpark, on a 27-token prompt with 1,024 output tokens.
+Decode is 217 tok/s with DSpark (27-token prompt, 1,024 output tokens).
 
-**Caveats.** These are not an engine-only speed ratio:
-- the model representation differs: FP8 weights versus our BF16 dense GGUF;
-- speculation differs;
-- the harness differs;
-- expert residency differs;
-- TTFT includes HTTP and first-token overhead;
-- there is no measured 32K point.
+**Caveats.** This is not an engine-only ratio: the model representation differs (FP8 weights versus our BF16
+dense GGUF), and so do speculation, harness and expert residency. TTFT includes HTTP overhead. There is no
+measured 32K point.
 
-Even so, the order of magnitude is clear:
-- At ~4K, vLLM delivers the first token in ~0.4 s.
-- Llaminar's newest diagnostic is ~3.7 s for 4K prefill (~9× slower).
-- The previously sealed build is 27 s (~65× slower).
+**Order of magnitude at 4K:** vLLM 0.41 s, Llaminar published 6.14 s (about 15×), newest diagnostic 3.69 s
+(about 9×).
 
-The contrasts that matter most map directly onto the issues below:
-- FP8 tensor-core weights → Issue 1;
-- an FP8/MXFP4 MoE path with block-FP8 activations → Issue 2;
-- per-op kernels with CUDA graphs → Issue 3;
-- a 4,096-token prefill budget → Issue 4;
-- no byte-identity requirement → Issue 5.
+## 2. The five issues, reclassified
 
-## 2. The root causes
+| # | Issue | Revision 1 said | Revision 2 |
+|---|---|---|---|
+| 1 | Dense projections off the fast tensor cores | policy (accuracy gate) | engineering first; a decision only if the exact options fall short |
+| 2 | Routed experts at 2–3% of INT8 rate | policy (byte-exact scale order) | engineering; the contract does not force it |
+| 3 | Megakernel fit for large-batch prefill | policy (AGENTS.md rule) | one measurement, then an AGENTS.md update if confirmed |
+| 4 | 512-row chunks | policy (cross-chunk byte identity) | defect against the stated contract |
+| 5 | Accuracy gate | policy (too strict) | measurement design; limits can stay |
 
-### Issue 1 — Dense projections do not use BF16/FP16 tensor cores
+Why revision 1 was wrong in general: the 4.4× above came with no rule changed. The old code was slow because it
+ran dense math as one FP32 multiply-add per thread at about 1.3 TFLOP/s. No rule required that.
 
-**What.** The dense BF16 projections were plain FP32 `fmaf` on CUDA cores, run in the serial decode reduction
-order. That ran at 1.3–1.4 TFLOP/s per H100 (`STRUCTURAL-GAP.md`).
+### Issue 1 — Dense projections
 
-On the same cards, cuBLAS BF16 runs all dense projections of one 512-row chunk in 8.6 ms, about 410 TFLOP/s
-(`receipts/torch-dense-reference`). That is a ~300× arithmetic-rate gap on the dense part.
+**Measured.**
+- Before: FP32 `fmaf` on CUDA cores, 1.3–1.4 TFLOP/s per card (`STRUCTURAL-GAP.md` in the lane notes).
+- cuBLAS BF16 on the same cards: all dense projections of one 512-row chunk in 8.6 ms, about 410 TFLOP/s
+  (`torch-dense-reference`).
+- FP64 tensor cores (`m16n8k8`, fixed-K, rounded once to FP32): 31 TFLOP/s in the leaf, against a 59 TFLOP/s
+  issue rate. Published for the output projections on all topologies, and for the shared expert and ingress
+  query on device-only topologies.
 
-**What was tried.** The earlier operator direction was to move dense prefill onto the repository's tensor-core
-fixed-K contract (`kernels/common/FixedKProjectionContract.h`). Results on the real KLD panel:
+**Panel results of arithmetic variants.**
 
-| Variant | Panel | Result |
+| Variant | Panel | Note |
 |---|---|---|
-| Single-term BF16 tensor-core `wo_a`/`wo_b` (`e74ad5770`) | 85/94 | 1.35× faster at 4K, failed |
-| Three-term BF16 split (`897ea9bd0`) | 88/94 | failed |
-| Compensated K64 (`d552eab5c`) | 85/94 | failed |
-| FP64 tensor cores (`m8n8k4`, later `m16n8k8`) | 94/94 for output and, device-only, shared expert and query | passed |
+| Single-term BF16 `e74ad5770` | 85/94 | 1.35× at 4K |
+| Three-term BF16 `897ea9bd0` | 88/94 | all six failures on hosted rows; never timed; never retried device-only |
+| Compensated K64 `d552eab5c` | 85/94 | |
+| FP64 output (`d747fdd6c`) | 94/94 | published |
+| FP64 shared expert, query | 94/94 device-only | published; fail when also enabled on hosted |
+| FP64 ingress normalized, router | 83/94, 87/94 | fail on TP2 too; near-tie route and token flips |
 
-The FP64 version is about 31 TFLOP/s in the leaf, against ~2 TFLOP/s before. That is still well under 10% of
-BF16 tensor-core rate.
+So three arithmetic changes did pass the unchanged gate. Revision 1 said the gate blocks nearly all of them.
 
-**Which policy causes it.** The accuracy gate (Issue 5) and the byte-exact contract, not the hardware. BF16
-operands and accumulation round differently from the FP32 chain, and the gate counts any increase against the
-current build.
+**Options that keep the contract** (from the follow-up; none is measured yet):
 
-**Options.**
-1. Keep the FP64 fixed-K path. It is safe but caps dense at about 30–60 TFLOP/s.
-2. Admit BF16 (or FP8) tensor-core dense arithmetic as a certified first-class policy. Certify it against an
-   absolute accuracy standard, not "change versus the current build" (see Issue 5).
-3. Make it per topology. Device-only lanes take the fast policy; the hosted CPU+GPU lane keeps FP32 until its own
-   certification. This is already the pattern of the published `adb825d29`/`be959e9d6`.
+| Option | Bytes | Assessment |
+|---|---|---|
+| A. FP64 `m16n8k8` in a dedicated large tile outside the megakernel | identical to `be959e9d6` | Lowest risk. At most about 2× (31 → 59 TFLOP/s issue rate). |
+| B. 2- or 3-term TF32 `wgmma`, separate accumulators, FP64 flush per K64 | new | BF16 weights fit TF32 exactly and each split product is exact in FP32. The sum of 64 products inside the tensor core still rounds in FP32, so "FP64-grade" must be measured, and new bytes must pass the panel. |
+| C. Integer-sliced (Ozaki) INT8 `wgmma` | new | Exact integer accumulation, order-independent by construction. Needs a slice and block-exponent design. Also suits GB10, where FP64 is weak. |
+| D. Retry three-term BF16 device-only | new | Code exists. Its failures were hosted-only, and device-only gating shipped twice. |
 
-**Estimate.** Dense projections take ~1.7 s of the 3.7 s diagnostic. At even half of cuBLAS rate they would take
-on the order of 0.1 s at 4K.
+**Benefit (estimate).** Dense phases are about 1.7 s of the 3.69 s diagnostic. Option A alone would take roughly
+0.5 s off. The follow-up projects 0.25–0.35 s total dense for B or C.
 
-### Issue 2 — Routed MoE experts use only a few percent of the tensor cores
+**Decision, only if A–D fall short:** admit BF16/FP8 dense arithmetic or an FP8-weight model format as a
+separately certified mode. All three BF16 variants tried so far failed the panel.
 
-**What.** Routed Gate/Up+Down take ~29 ms per 4,096-row layer-chunk, roughly 2–3% of the INT8 tensor-core issue
-rate. Three causes:
-- **Per-block scaling on CUDA cores.** MXFP4 weights and Q8 activations go through INT8 `mma.sync m16n8k32`.
-  Then, for every K32 block of every output cell, the FP32 scale multiply-add (`singleScaleBlock`) runs on CUDA
-  cores in a fixed order. This scalar epilogue, not the MMA, dominates.
-- **Small tiles.** Expert tiles are 16 rows, so each weight block is reused by only 16 tokens.
-- **No Hopper asynchronous MMA path.** There is no `wgmma`/TMA path. An exact `wgmma` attempt ran 0.13–0.18× of
-  the current kernel (`receipts/roofline-h100-exact-leaf-economy`), because the per-block scale forces a readout
-  every K32 step.
+### Issue 2 — Routed MoE experts
 
-**Policy link.** The fixed per-block FP32 order exists to stay byte-exact with the decode/serial arithmetic.
-Applying scales per group of blocks, or in hardware, would change bytes and need certification.
+**Measured.** Gate/Up plus Down take about 29 ms per 4,096-row layer-chunk, 1.25 s at 4K, which is 2–3% of the
+INT8 tensor-core issue rate.
 
-**On the DGX Sparks (GB10, sm_121).** Blackwell exposes block-scaled MMA for MX formats (`kind::mxf4` /
-`mxf8f6f4` with scale vectors). The hardware applies the MXFP4 block scale inside the tensor core, which removes
-this epilogue entirely. This must be verified on GB10.
+**Correction.** Revision 1 said the byte-exact per-block scale order causes this. It does not:
+- INT8 `mma` partial sums are integers, so they are exact for any tile shape or order.
+- Only the FP32 `singleScaleBlock` accumulation per output cell has a fixed order, and a larger tile can keep
+  that order per cell.
+- `FixedKProjectionContract.h` states that tile geometry is an economy choice that never changes bytes.
 
-What carries over from Spark work to H100:
-- tile shape, expert grouping and the restructured scale contract carry over;
-- the instruction-level code does not, because H100 has no block-scaled MMA and needs `wgmma` with a group-scale
-  epilogue.
+**What was tried.** An exact `wgmma` probe ran at 0.13–0.18× (`roofline-h100-exact-leaf-economy`). It waited on
+one accumulator after every K32 block. Streamed Gate/Up was also slower (15.6 → 24.4 ms). So one design failed;
+the approach is not ruled out.
 
-Kernel work does not need the full 151 GB model on the Spark: the native replay tests run single layers.
+**Proposals from the follow-up** (assessment, not measured):
+- Two alternating int32 accumulator banks, so the scale epilogue of block *b* overlaps the `wgmma` of block
+  *b+1*.
+- Integer-to-float by the `0x4B400000` bias trick. The range argument holds (|dot| ≤ 516,128 < 2^22), so it is
+  bit-identical. Whether the conversion instruction is a real bottleneck on H100 is not measured.
+- 64×64 or 64×128 tiles in a per-op kernel with full shared memory.
 
-**Estimate.** Routed useful work is 13.3 trillion MAC per GPU at 4K. At even 100 TOP/s effective that is about
-0.13 s, against ~1.25 s now.
+**A dependency.** 64-row expert tiles only fill with large chunks. With top-6 of 256 experts, a 512-row chunk
+gives 12 rows per expert on average and a 4,096-row chunk gives 96. Issue 4 therefore comes first.
 
-### Issue 3 — Persistent per-layer megakernels are a poor fit for large-batch prefill
+**Benefit.** The follow-up projects 0.12–0.18 s against 1.25 s. That needs a leaf benchmark with a
+zero-differing-bits check before it is planned on.
 
-**What.** Each layer is one cooperative kernel at 1 CTA/SM, with 34.8 KB shared memory, 190–244 registers and many
-grid-wide barriers between phases.
+### Issue 3 — Persistent megakernel for large-batch prefill
 
-That design removes launch overhead and intermediate round trips, which matters for decode and small models (the
-QFN result). For multi-thousand-row prefill it costs throughput:
-- Launch overhead was never the problem: 8 launches per chunk, measured negligible (`STRUCTURAL-GAP.md`).
-- 34.8 KB of shared memory and a register budget sized for *every* codebook (the "complete codebook coverage" rule)
-  prevent the large, deeply pipelined tiles that Hopper GEMMs need. Those need ~100–228 KB shared memory,
-  warp-specialized producers and 2+ CTAs or warpgroups per SM.
-- Every grid barrier idles all SMs until the slowest finishes. Load imbalance across experts makes this worse in
-  the MoE phase.
-- One kernel must compile zero-spill on six GPU targets (SM80…SM121). Today this forced H100-only schedules to be
-  compiled out on other targets.
+**Measured.**
+- The megakernel runs 1 CTA per SM with 34.8 KB shared memory and 190–244 registers.
+- Launch overhead is negligible for prefill: 8 launches per chunk.
+- The wide FP64 tile, the 3-stage copy ring and `m16n8k8` all fit inside it and are part of the 4.4×.
 
-**Policy link.** AGENTS.md makes persistent cooperative megakernels mandatory for prefill *and* decode, with
-complete codebook coverage and a 1 CTA/SM residency model.
+**Not measured.** A matched comparison of the megakernel against a per-operation, graph-captured kernel at equal
+arithmetic. Revision 1 called the megakernel a poor fit without this.
 
-**Options.**
-- Keep megakernels for decode and MTP verification, where they were proven.
-- Allow prefill above a row threshold to use per-operation tuned GEMM kernels, still captured in one CUDA graph,
-  device-resident and deterministic. Examples: CUTLASS or own `wgmma` grouped GEMM for MoE, BF16 GEMM for dense.
-- Or keep the megakernel but specialize it per codebook pair and phase, so the hot path gets large tiles and full
-  shared memory.
+**Proposal.**
+- Build one per-op kernel for one phase (routed Down or the dense output projection), with full shared memory,
+  and compare it at identical bytes.
+- If it wins clearly, prefill above a row threshold moves to per-op graph-captured kernels, and decode and MTP
+  verification keep the megakernel. That changes the AGENTS.md megakernel rule for prefill, so AGENTS.md and the
+  skills must be updated in the same change.
 
-**Not yet measured:** a matched megakernel versus per-op kernel comparison on DeepSeek prefill shapes. This should
-be the first experiment before any rewrite.
+The follow-up already recommends this split. The numerical contract is not affected either way.
 
-### Issue 4 — Prefill chunk size (512 rows) is effectively locked
+### Issue 4 — Prefill chunk size
 
-**What.** The parameter exists: `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows`
-(`src/v2/config/OrchestrationConfigParser.cpp`).
+**Measured.**
+- 4,096-row chunks are about 1.2 s faster at 4K on the same build: 5.20 s → 3.99 s (`diag-phase-stamps-6ba6`).
+- 512-row and 4,096-row chunks give different final rows: at most 1.70e-4 on TP2 and 9.5e-6 hosted
+  (`roofline-exact-service-3ab/bucket-native-b4096`).
+- The parameter exists: `--prefill-max-bucket-size`, `--moe-overlay-prefill-segment-rows`.
 
-4,096-row chunks are about 1.2 s faster at 4K: 5.20 s → 3.99 s on the same build (`diag-phase-stamps-6ba6`).
-vLLM-style schedulers typically budget 2K–8K tokens per prefill step.
+**Correction.** `FixedKProjectionContract.h` promises that prompt bytes are independent of chunking and bucket
+size. The difference is therefore a defect, not a rule to relax. Its cause is not located.
 
-**Why it is not used.**
-1. **Byte identity across chunk sizes.** b4096 and b512 produce slightly different final long-prefill rows: max
-   difference 1.70e-4 TP2 and 9.5e-6 hosted (`roofline-exact-service-3ab/bucket-native-b4096`). The current rule
-   treats any difference as a failure.
-2. **Memory admission.** At b4096 the hosted lane has only ~2.6 MB of modeled headroom, and the two hosted
-   policies admitted different routed weight footprints.
+**Where to look** (candidates from the follow-up; none confirmed):
+1. the TP2 all-reduce path changing with message size;
+2. the attention KV boundary between cached and in-chunk tokens;
+3. a schedule threshold that switches reduction order with row count.
 
-**Options.**
-- Make chunk size a first-class tuned parameter. Default 2K–4K on GPU-only topologies.
-- Certify each chunk size against the KLD panel instead of requiring byte identity between chunk sizes. Keep byte
-  identity only for replay of the *same* configuration.
-- Or fix the seam difference so different sizes become byte-identical. This needs investigation first; the cause
-  is not yet located.
+The 18× difference between TP2 and hosted points at a TP2-specific cause first.
 
-### Issue 5 — The accuracy gate blocks nearly every arithmetic change, including more precise ones
+**Second blocker.** At 4,096-row chunks the hosted lane has only about 2.6 MB of modeled memory headroom.
 
-**What.** The release gate (`fixed-k-panel-gate.json`) is a *paired change* test: each candidate's KL/TV/top-k
-distance to the FP32 PyTorch reference minus the *current build's* distance. Limits:
-- group mean KL increase ≤ 0.005 nats;
-- row KL increase ≤ 0.025;
-- TV increase ≤ 0.03;
-- top-5 overlap decrease ≤ 0.1.
+### Issue 5 — Accuracy gate
 
-It is measured on about 10 scored rows per topology. The "short" group is 2 prompts.
+**Measured.**
+- The gate compares each build's distance to the FP32 PyTorch reference with the current build's distance.
+  Limits: group mean KL +0.005, row KL +0.025, TV +0.03, top-5 overlap −0.1.
+- It scores 10 rows per topology, from prompts of 15, 33 and 127 tokens. It never scores a long prefill.
+- On one row the accepted control scores KL 0.155 on TP2 and 0.021 hosted. Two accepted configurations differ on
+  that row by more than the row limit.
+- FP64, which is more precise than FP32, fails for the router and normalized ingress through near-tie flips.
 
-**Observed behaviour today.**
-- The published build already sits at the top-5 limit on the hosted short-prompt rows. One near-tie token swap
-  fails a group.
-- FP64 arithmetic is *more* precise than FP32, yet it failed for the router (87/94), ingress normalized (83/94)
-  and several hosted-lane splits. Changing which near-tie tokens or experts win moves a few rows, and the gate
-  counts that against the build.
-- Candidate and control per-row KL vary a lot (for example TP2 decode row: control 0.155 vs candidate 0.041).
-  So a 0.005-nat mean limit on 2 prompts has very low statistical power. It mostly detects "is anything
-  different".
+**Correction.** The weakness is statistical power, not strictness. A few near-tie rows decide the verdict.
 
-**Consequence.** Only bit-identical schedules reliably pass. That forbids the tensor-core arithmetic that Issues 1
-and 2 need.
+**Proposal.** Keep the limits and the byte-identity rules (across chunk sizes, and serial decode against MTP
+verification). Change the instrument:
+- more prompts, including long ones at 4K and 32K;
+- absolute distance to the reference with confidence intervals, next to the paired comparison.
 
-**Options to weigh.**
-1. **Absolute accuracy targets** against the FP32 reference: maximum mean KL, minimum top-1/top-5 agreement. Do
-   not use increase versus the current build.
-2. **A larger panel** with statistically sound limits: many prompts, long and short, plus decode steps, with
-   confidence intervals.
-3. **Per-topology certification.** Already used for `adb825d29`/`be959e9d6`.
-4. **An explicit "throughput arithmetic" mode** as a first-class, separately certified implementation. This is
-   allowed by AGENTS.md: "every user-selectable mode is first-class". It sits next to the exact mode, and the
-   default is chosen per topology after measurement.
-
-Without a change here, Issues 1, 2 and 4 cannot be addressed beyond what has been done.
+This is test engineering, but the project owner owns the gate, so it needs approval.
 
 ## 3. Further issues
 
 | # | Issue | Evidence / status | Suggested action |
 |---|---|---|---|
-| 6 | Dynamic expert movement between tiers is not profitable yet | Discovery runs: −2.76 s and −4.98 s net after ready (24 moves) | Decide whether movement is required in the prefill lane at all, or only for long-running serving. If kept, prove payback with counterbalanced held-out tapes before tuning. |
-| 7 | The mixed CUDA+CPU (hosted) lane is the binding accuracy constraint | Almost every arithmetic change fails only or mainly on hosted rows | Certify the hosted lane separately. Its CPU expert arithmetic (AVX-512/AMX) differs from GPU, so a shared gate is too tight. |
-| 8 | Hosted CPU service width and throttling | cgroup v1 quota of 32 CPUs. Width A/B failed twice: a cgroup path issue, then a 420 s startup deadline at 2 threads under heavy throttling. 24 vs 2 cores gives 8–9× CPU service speed. | Fix the cgroup/CPU budget for the host lane and the startup deadline policy, then measure. |
-| 9 | GPU profiling counters blocked | `RmProfilingAdminOnly: 1`, no `CAP_SYS_ADMIN`; `ncu`/`nsys` installed but cannot read counters | An admin sets `NVreg_RestrictProfilingToAdminUsers=0` or grants the capability. In-kernel timers are the current workaround. |
-| 10 | Slow certification loop | Each variant needs ~20–30 min of builds plus ~15 min of GPU tests and panel | Parallel/persistent panel runners; incremental builds per variant; panel subsets for screening. |
-| 11 | No *matched* vLLM baseline yet | Historical PCAI vLLM reference exists (section 2a: ~0.41 s TTFT at 4.3K tokens, FP8 weights, 4K chunked prefill), but with a different model representation, speculation and harness | Run vLLM and Llaminar on the same prompts and comparable quantization in one harness (AGENTS.md maxim 23) to turn the ~9× order-of-magnitude gap into a per-phase target. |
-| 12 | Roofline target not fully defined | Denominator incomplete: GPU per-expert visits, causal overlap. 90% of roofline is unrealistic under the exact contract. | Agree the denominator, then decide whether the 90% target applies to exact mode, throughput mode, or both. |
-| 13 | Six-target zero-spill rule on shared megakernels | H100-only paths had to be compiled out on SM80/SM12x to pass | Fine as is, but it supports per-target specialization (Issue 3). |
-| 14 | GB10 (Spark) as development platform | Model is 151 GB vs 128 GB per Spark. GB10 FP64 is weak (FP64 path useless there). Grace is ARM (no AMX). Unified memory changes the "tier movement" question. | Use Sparks for MoE kernel restructuring (block-scaled FP4 MMA), the ARM CPU lane and single-layer replays. Keep H100 certification and roofline work on H100. |
+| 6 | Expert movement between tiers is not profitable yet | −2.76 s and −4.98 s net after ready (24 moves) | Decide whether movement is required in the prefill lane. If kept, prove payback on held-out tapes first. |
+| 7 | Hosted lane is the binding accuracy constraint | Most arithmetic changes fail only on hosted rows | Per-topology certification, as used for `adb825d29` and `be959e9d6`. |
+| 8 | Hosted CPU width, startup and admission | cgroup v1 quota of 32 CPUs. Width A/B failed twice (cgroup path, then a 420 s startup deadline). After the TP2 runs, hosted admission failed twice: NUMA0 offered 46 GB and then 69 GB against a need of about 75 GB, because clean model file cache counted as unavailable. It passed after that cache was released (`b2-queryDevice-be95/hosted-cache-hint`). | Fix the CPU budget and startup deadline. Decide how admission should treat reclaimable file cache. |
+| 9 | GPU profiling counters blocked | `RmProfilingAdminOnly: 1`, no `CAP_SYS_ADMIN` | Admin sets `NVreg_RestrictProfilingToAdminUsers=0`. |
+| 10 | Slow certification loop | 20–30 min builds plus about 15 min GPU tests per variant | Parallel panel runners, incremental builds, screening subsets. |
+| 11 | No matched vLLM run | Section 2a is historical, with a different model format | One same-prompt run of both engines. |
+| 12 | Roofline target not fully defined | Denominator incomplete (per-expert visits, causal overlap) | Agree the denominator. |
+| 13 | Six-target zero-spill rule on shared megakernels | H100-only paths compile as traps elsewhere | Fine as is; per-op kernels (Issue 3) would remove the shared register budget. |
+| 14 | GB10 (Spark) as development platform | Model is 151 GB against 128 GB per Spark; FP64 is weak; ARM CPU | Use for MoE kernels, integer-sliced dense (option C), the ARM lane and single-layer replays. Certify on H100. |
+| 15 | Attention and collectives not yet examined | About 0.5 s at 4K, more than vLLM's whole TTFT | Attribute and tune. The follow-up proposes last-layer row trimming. |
+| 16 | Hosted lane is the larger absolute gap | 109 s at 4K on `f924bd935` against 6.14 s TP2 | Needs its own plan; CPU expert service dominates. |
 
-## 4. Decisions requested from the project owner
+## 4. Odds, cost and benefit
 
-1. **Accuracy contract (Issue 5).** Absolute vs paired gate, panel size, and whether a certified "throughput
-   arithmetic" mode is acceptable. This unlocks everything else.
-2. **Dense arithmetic (Issue 1).** May dense prefill use BF16/FP8 tensor cores under that contract, per topology?
-3. **Prefill kernel architecture (Issue 3).** Approve a measured comparison of megakernel vs per-op graph-captured
-   GEMMs for prefill above a row threshold, and accept the outcome. This may mean relaxing the "megakernel for
-   prefill" rule.
-4. **Chunk size (Issue 4).** Replace byte identity across chunk sizes with per-size certification. Set the default
-   prefill chunk (proposal: 2K–4K on GPU-only topologies).
-5. **MoE scale contract (Issue 2).** Allow group-wise or hardware block-scaled accumulation for MXFP4 experts,
-   certified per backend.
-6. **Expert movement (Issue 6).** Keep it as a hard requirement for the prefill lane, or move it to serving?
-7. **Infrastructure (Issues 8, 9).** Profiling counter access; host CPU budget for the hosted lane.
-8. **Baseline (Issue 11).** Adopt the PCAI vLLM deployment as the external reference (section 2a). Approve a
-   matched same-prompt run.
+Benefits are for a 4K prompt on TP2 and are estimates unless marked measured.
 
-## 5. Suggested order of work once decided
+| Step | Benefit | Cost | Odds | Rule change |
+|---|---|---|---|---|
+| Locate and fix the chunk seam; default 2K–4K chunks (4) | ~1.2 s (measured on a diagnostic build) | days | medium-high | none |
+| Leaf benchmark of ping-pong `wgmma` MoE with bit check (2) | decides up to ~1.1 s | 1–2 days | medium; one exact design already failed | none |
+| Megakernel against per-op kernel, one phase (3) | decides Issues 1A and 2 | days | unknown | AGENTS.md, only if it wins |
+| FP64 large tile, option A (1) | ~0.5 s | days after Issue 3 | high | none |
+| Three-term BF16 device-only, option D (1) | unknown, never timed | days | medium | none |
+| TF32 or integer-sliced dense, options B and C (1) | ~1.3 s (projection) | 1–3 weeks | medium; new bytes must pass the panel | none |
+| Larger panel with intervals (5) | no speed; unblocks FP64 router and normalized, and B/C/D | days, plus slow CPU reference runs | high | owner approval |
+| Attention attribution (15) | up to ~0.3 s | days | unknown | none |
+| BF16/FP8 dense or FP8 model format (1) | ~1.6 s minus what A–D deliver | weeks | low on the current panel | yes |
 
-1. Matched same-prompt run against the PCAI vLLM deployment, plus a megakernel-vs-per-op measurement on DeepSeek
-   prefill shapes. This takes days, not weeks, and grounds every target.
-2. New accuracy contract and enlarged panel.
-3. Dense BF16 tensor-core projections (device-only first). Larger default chunk.
-4. MoE expert kernels:
-   - block-scaled FP4 MMA on GB10;
-   - `wgmma` with group-scale epilogue and ≥64-row tiles on H100.
-5. Hosted lane certification and CPU width. Expert movement payback study.
+Starting from the measured 6.14 s, the seam fix, a 2–3× routed speedup and option A would give about
+3.5–4.5 s at 4K with no rule change. Getting below that depends on the MoE and dense leaf results. The follow-up
+projects 0.75–0.95 s if all its paths hold.
 
-## 6. References
+## 5. Decisions requested from the project owner
 
-- Handoff and per-variant results: `PREFILL-HANDOFF-2026-12-06.md`
-- Arithmetic-budget analysis: `STRUCTURAL-GAP.md`
-- Fixed-K design and failed BF16 variants: `FIXED-K-OUTPUT-DESIGN.md`, `PREFILL-ROOFLINE-GOAL.md`
-- Hosted lane evidence: `HOSTED-PREFILL-EVIDENCE.md`
-- Gate definition: `fixed-k-panel-gate.json`
+1. **Panel design (Issue 5).** Approve a larger panel with absolute targets and confidence intervals, limits
+   unchanged.
+2. **Prefill kernel architecture (Issue 3).** Approve the one-phase comparison, and the AGENTS.md change if
+   per-op kernels win.
+3. **Expert movement (Issue 6).** Hard requirement for the prefill lane, or serving only?
+4. **Hosted admission and CPU budget (Issue 8).** Should reclaimable file cache count as usable memory?
+5. **Infrastructure (Issue 9).** Profiling counter access.
+6. **Targets (Issues 11, 12).** Adopt the PCAI vLLM deployment as reference and approve a same-prompt run.
+7. **Deferred: dense arithmetic (Issue 1).** Only if options A–D fall short.
+
+## 6. Suggested order of work
+
+1. Bisect the chunk seam, TP2 first.
+2. Two leaf benchmarks: ping-pong `wgmma` MoE with a bit check, and dense options A and B against the current
+   FP64 tile.
+3. Megakernel against per-op kernel on one phase.
+4. Larger panel.
+5. Build what steps 1–3 confirm; certify per topology.
+6. Hosted lane plan; movement payback study.
+
+## 7. References
+
+- Follow-up with kernel-level proposals: [`DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md`](DEEPSEEK_V4_PREFILL_EXACT_PATH_FOLLOWUP.md)
+- Fixed-K contract: `src/v2/kernels/common/FixedKProjectionContract.h`
+- Lane notes on the PCAI host (`~/ds-perf-findings/prefill-lane/`): `PREFILL-HANDOFF-2026-12-06.md`,
+  `STRUCTURAL-GAP.md`, `FIXED-K-OUTPUT-DESIGN.md`, `PREFILL-ROOFLINE-GOAL.md`, `HOSTED-PREFILL-EVIDENCE.md`,
+  `fixed-k-panel-gate.json`
 - Published commits on `feat/deepseek-v4-flash-vision`: `fa47965ee`, `adb825d29`, `be959e9d6`
