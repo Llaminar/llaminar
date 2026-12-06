@@ -667,30 +667,18 @@ namespace llaminar2
                 "[ROCmRingKVCache] Failed to allocate canonical pooled KV storage");
         }
 
-        // Zero-initialize the entire pool
-        hipStream_t init_stream = static_cast<hipStream_t>(
-            GPUDeviceContextPool::instance().getAMDContext(device_id_).defaultStream());
-        const hipError_t memset_status =
-            init_stream
-                ? hipMemsetAsync(pool_base_, 0, pool_size_, init_stream)
-                : hipErrorInvalidResourceHandle;
-        const hipError_t sync_status =
-            memset_status == hipSuccess
-                ? hipStreamSynchronize(init_stream)
-                : memset_status;
-        if (memset_status != hipSuccess || sync_status != hipSuccess)
-        {
-            backend->free(pool_base_, device_id_);
-            pool_base_ = nullptr;
-            pool_size_ = 0;
-            throw std::runtime_error(
-                "[ROCmRingKVCache] Failed to initialize canonical pooled KV storage");
-        }
+        // Track 6 K4b: Cursor-bounded fresh-ring zero-init elimination (-6 GiB dead writes at 262K).
+        // Canonical device head/count metadata (d_head_params_, d_count_params_) is zero-initialized
+        // and synchronized in allocateDeviceParams(), and every production reader (ROCmFlashAttention,
+        // ROCmQwenSparseAttention, linearize_to, get_kv_for_attention, gather_kv_batched, and
+        // exportLogicalBlock) bounds reads strictly to [0, cached_tokens). Unwritten physical ring
+        // tail slots are therefore never read, so zeroing the multi-GiB KV slab on allocation is dead
+        // work and an unnecessary blocking host sync.
 
         LOG_DEBUG("[ROCmRingKVCache] Pooled KV cache: one backend allocation for "
                   << total_entries << " entries × 2 buffers = "
                   << (pool_size_ / (1024 * 1024)) << " MB (replaced "
-                  << (total_entries * 2) << " individual hipMalloc calls)");
+                  << (total_entries * 2) << " individual hipMalloc calls; cursor-bounded, zero-init elided)");
     }
 
     template <ActivationPrecision Precision>
