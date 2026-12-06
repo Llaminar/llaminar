@@ -10,6 +10,7 @@
 #include "Qwen4ExpGraph.h"
 #include "Qwen4ExpSidecarManifest.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.h"
@@ -176,10 +177,41 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (collective != MTPTerminalLogitsCollective::None &&
         (!output.gathered_logits || output.gathered_logits != arena_->getTensor(BufferId::MTP_LOGITS_GATHERED)))
         throw std::invalid_argument("QFN predictor terminal gather requires its exact admitted target vocabulary role");
-    const auto terminal = addTerminalLogitsCollectiveToGraph(graph, logits_ready, {
+    std::string terminal_dep = logits_ready;
+    const bool use_compact_shard_argmax =
+        input.compact_shard_argmax &&
+        device.is_rocm() &&
+        collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+        input.argmax_partial_values_device &&
+        input.argmax_partial_indices_device &&
+        input.argmax_partial_capacity >= 1;
+    if (use_compact_shard_argmax)
+    {
+        const std::string shard_stage_name = context.prefix + "lm_head_shard_argmax";
+        ShardLocalArgmaxStage::Params shard_params;
+        shard_params.device_id = device;
+        shard_params.local_logits = output.logits;
+        shard_params.pairs_output = output.gathered_logits;
+        shard_params.rows = rows.tokens();
+        shard_params.local_vocabulary = config_.vocab_local;
+        shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+        shard_params.argmax_partial_values_device = input.argmax_partial_values_device;
+        shard_params.argmax_partial_indices_device = input.argmax_partial_indices_device;
+        shard_params.argmax_partial_capacity = input.argmax_partial_capacity;
+        shard_params.input_id = BufferId::MTP_LOGITS;
+        shard_params.output_id = BufferId::MTP_LOGITS_GATHERED;
+        shard_params.stage_name = shard_stage_name;
+        graph.addNode(shard_stage_name,
+                      std::make_unique<ShardLocalArgmaxStage>(std::move(shard_params)),
+                      device);
+        graph.addDependency(shard_stage_name, terminal_dep);
+        terminal_dep = shard_stage_name;
+    }
+    const auto terminal = addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
         .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
         .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
-        .device = device, .stage_name = context.prefix + "lm_head_allgather"});
+        .device = device, .stage_name = context.prefix + "lm_head_allgather",
+        .compact_shard_argmax = use_compact_shard_argmax});
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
     return graph;

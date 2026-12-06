@@ -844,6 +844,7 @@ namespace llaminar2
             BufferId output_id = BufferId::LOGITS;
             DeviceId device = DeviceId::cpu();
             std::string stage_name;
+            bool compact_shard_argmax = false;
         };
 
         /**

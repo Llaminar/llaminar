@@ -4715,6 +4715,8 @@ namespace llaminar2
          * result.
          */
         bool mtpSidecarRequiresLogitsGather(bool kv_cache_only) const;
+        /** @return True when ROCm QFN device-token sidecars use compact 8-byte shard-local argmax PeerPush. */
+        bool shouldUseCompactMTPDraftShardArgmax() const;
 
         bool allPositionVerifierGraphWritesLocalLogits(int graph_token_count = -1) const;
         bool activeAllPositionLogitsAreColumnParallel(int graph_token_count = -1) const;
@@ -7389,6 +7391,7 @@ namespace llaminar2
             int first_seq_idx = 0;
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
+            bool compact_shard_argmax = false;
             int condition_token_slot = -1;
             void *condition_token_device = nullptr;
             const void *position_ids_device = nullptr;
@@ -7462,6 +7465,7 @@ namespace llaminar2
                 batch_size = 1;
                 uses_device_token_ids = false;
                 uses_device_position_ids = false;
+                compact_shard_argmax = false;
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;

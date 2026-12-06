@@ -2990,6 +2990,17 @@ namespace llaminar2
         input.device = state_.device_id;
         input.terminal_hidden_buffer_id = terminal_hidden_buffer_id;
         input.kv_cache_only = kv_cache_only;
+        const bool use_compact_shard_argmax =
+            !kv_cache_only && use_device_condition_tokens &&
+            token_count == 1 && request_batch == 1 &&
+            shouldUseCompactMTPDraftShardArgmax();
+        input.compact_shard_argmax = use_compact_shard_argmax;
+        if (use_compact_shard_argmax)
+        {
+            input.argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_);
+            input.argmax_partial_indices_device = static_cast<int32_t *>(argmax_partial_idxs_dev_);
+            input.argmax_partial_capacity = argmax_partial_capacity_;
+        }
 
         const uint64_t current_moe_placement_epoch = moePlacementEpoch();
         const bool sidecar_moe_epoch_sensitive = mtp_moe_sidecar && !kv_cache_only;
@@ -3013,13 +3024,16 @@ namespace llaminar2
         const bool moe_binding_changed =
             sidecar_cache.moe_epoch_sensitive != sidecar_moe_epoch_sensitive ||
             sidecar_cache.moe_placement_epoch != sidecar_moe_epoch_key;
+        const bool compact_shard_argmax_changed =
+            sidecar_cache.compact_shard_argmax != use_compact_shard_argmax;
         const bool needs_graph_rebuild =
             missing_cached_graph ||
             terminal_hidden_binding_changed ||
             graph_shape_changed ||
             token_binding_changed ||
             position_binding_changed ||
-            moe_binding_changed;
+            moe_binding_changed ||
+            compact_shard_argmax_changed;
 
         const bool rebuilt_graph = needs_graph_rebuild;
         if (needs_graph_rebuild)
@@ -3065,6 +3079,7 @@ namespace llaminar2
             sidecar_cache.first_seq_idx = first_seq_idx;
             sidecar_cache.uses_device_token_ids = use_device_condition_tokens;
             sidecar_cache.uses_device_position_ids = use_device_position_ids;
+            sidecar_cache.compact_shard_argmax = use_compact_shard_argmax;
             sidecar_cache.condition_token_slot = condition_token_slot;
             sidecar_cache.condition_token_device = condition_token_device;
             sidecar_cache.position_ids_device = effective_position_ids_device;

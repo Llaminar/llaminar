@@ -1687,6 +1687,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/TPKVCacheStateAllGatherStage.cpp
     execution/compute_stages/stages/NativeAllGatherStage.cpp
     execution/compute_stages/stages/NativeVocabularyAllGatherStage.cpp
+    execution/compute_stages/stages/ShardLocalArgmaxStage.cpp
     execution/compute_stages/stages/TPColumnReduceScatterStage.cpp
     execution/compute_stages/stages/MoEProjectionPipeline.cpp
     execution/compute_stages/stages/MoERoutingPipeline.cpp

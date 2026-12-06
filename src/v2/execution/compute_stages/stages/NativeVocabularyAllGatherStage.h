@@ -26,6 +26,20 @@ namespace llaminar2
     class NativeVocabularyAllGatherStage final : public IComputeStage, public IWorkspaceConsumer
     {
     public:
+        /** @brief Wire payload specialization over the admitted vocabulary pair. */
+        enum class PayloadMode : std::uint8_t
+        {
+            FullVocabulary,   ///< Transport full `[live_rows, local_vocabulary]` FP32 logits and assemble row-major.
+            ShardArgmaxPairs, ///< Transport only `[live_rows, 2]` `(val, global_id)` pairs into disjoint rank-major slice.
+        };
+
+        /** @brief 64-byte-aligned FP32 element offset in `full_logits` where gathered rank-major pairs begin. */
+        static constexpr std::size_t shardArgmaxGatherOffsetFloats(int row_capacity) noexcept
+        {
+            const std::size_t send_floats = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1) * 2u;
+            return (send_floats + 15u) & ~std::size_t(15u);
+        }
+
         /** @brief Immutable participant geometry and already admitted tensor owners. */
         struct Params
         {
@@ -39,6 +53,7 @@ namespace llaminar2
             int participant = -1;
             BufferId input_id = BufferId::LOGITS_LOCAL;
             BufferId output_id = BufferId::LOGITS;
+            PayloadMode payload_mode = PayloadMode::FullVocabulary;
             std::string stage_name;
             unsigned long long *payload_bytes = nullptr; ///< Optional device-owned transport evidence.
         };

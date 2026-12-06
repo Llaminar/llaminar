@@ -5,6 +5,7 @@
 
 #include "MTPDraftTokenPublicationStage.h"
 
+#include "NativeVocabularyAllGatherStage.h"
 #include "../../../backends/IBackend.h"
 #include "../../../memory/BufferId.h"
 #include "../../../utils/Logger.h"
@@ -98,6 +99,13 @@ namespace llaminar2
                 }
             }
         }
+        if (params_.shard_argmax_participants != 0 &&
+            (params_.shard_argmax_participants < 2 || params_.logits_row != 0 ||
+             params_.apply_penalties || params_.first_transaction_diagnostic_device != nullptr))
+        {
+            LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax mode requires >=2 participants, row 0, no penalties, and no diagnostics");
+            return false;
+        }
         return true;
     }
 
@@ -166,6 +174,28 @@ namespace llaminar2
                     return false;
                 }
             }
+        }
+
+        if (params_.shard_argmax_participants >= 2)
+        {
+            const float *gathered_pairs =
+                params_.logits_row_device +
+                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1);
+            if (!params_.backend->enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+                    gathered_pairs,
+                    params_.shard_argmax_participants,
+                    params_.draft_values_device + params_.destination_slot,
+                    params_.draft_tokens_device + params_.destination_slot,
+                    params_.next_chain_condition_token_device,
+                    params_.next_chain_position_id_device,
+                    params_.chain_position_increment,
+                    params_.device_id.gpu_ordinal(),
+                    stream))
+            {
+                LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax MTP publication failed");
+                return false;
+            }
+            return true;
         }
 
         if (!params_.backend
@@ -242,6 +272,7 @@ namespace llaminar2
             params_.chain_position_increment);
         info.addScalarInt("prior_draft_count", params_.prior_draft_count);
         info.addScalarBool("apply_penalties", params_.apply_penalties);
+        info.addScalarInt("shard_argmax_participants", params_.shard_argmax_participants);
         return info;
     }
 
@@ -307,6 +338,8 @@ namespace llaminar2
                    other.argmax_partial_indices_device &&
                params_.argmax_partial_capacity ==
                    other.argmax_partial_capacity &&
+               params_.shard_argmax_participants ==
+                   other.shard_argmax_participants &&
                params_.diagnostic_condition_token_device ==
                    other.diagnostic_condition_token_device &&
                params_.diagnostic_position_id_device ==
