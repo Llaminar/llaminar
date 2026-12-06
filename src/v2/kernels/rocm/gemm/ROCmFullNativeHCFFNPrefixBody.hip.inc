@@ -1338,7 +1338,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
        const unsigned blk=p*down_per+k_off;
        const unsigned lin=blk*R+col;
        wv=ntWeightRead<int4>(wp+((lin<<5)|(hp<<4)));
-       if(hp==0u)sv=ntWeightRead<unsigned short>(ws_bytes+(lin<<1));
+       sv=ntWeightRead<unsigned short>(ws_bytes+(lin<<1));
       }
      };
      ld(pair,d_w0,d_s0,lb0);
@@ -1746,6 +1746,7 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     raw_val=device_fp32_contract::add(raw_val,dpa);raw_val=device_fp32_contract::add(raw_val,dpb);
     raw_val=device_fp32_contract::add(raw_val,dpc);raw_val=device_fp32_contract::add(raw_val,dpd);
     raw_val=device_fp32_contract::add(raw_val,dpe);raw_val=device_fp32_contract::add(raw_val,dpf);
+    if(bid==4u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
    }
 
    const unsigned nv_base=prefixWaveUniform((up_cols<=320u)?384u:0u);
@@ -1756,33 +1757,88 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     lds_nv[nv_i]=weightRead<float>(a.norm.output+(br_c*H+up_first+ch_c));
    }
 
-   int4 up_w0{},up_w1{},up_w2{},up_w3{};
-   unsigned short up_s0=0u,up_s1=0u,up_s2=0u,up_s3=0u;
-   unsigned up_b0123=0u;
+   int4 up_w0{},up_w1{};
+   unsigned short up_s0=0u,up_s1=0u;
+   unsigned up_b01=0u;
    const std::uint8_t* w_pay=prefixWaveUniform(a.up.weights.payload);
    const std::uint8_t* w_sc_bytes=reinterpret_cast<const std::uint8_t*>(prefixWaveUniform(a.up.weights.scales));
-   unsigned b0=0u,b1=0u,b2=0u,b3=0u;
-   const auto ld_pair=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
-    if(t<up_tasks) {
-     unsigned q=0u,ch=0u;
-     div_n.divmod(t,q,ch);
-     blk_out=q>>2;
-     const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
-     wv=ntWeightRead<int4>(w_pay+((lin<<5)|(hp<<4)));
-     if(hp==0u)sv=ntWeightRead<unsigned short>(w_sc_bytes+(lin<<1));
-    }
+   unsigned b0=0u,b1=0u;
+   const auto ld_pair_u=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
+    unsigned q=0u,ch=0u;
+    div_n.divmod(t,q,ch);
+    blk_out=q>>2;
+    const unsigned lin=blk_out*up_n_tot+(q&3u)*H+up_first+ch;
+    wv=ntWeightRead<int4>(w_pay+((lin<<5)|(hp<<4)));
+    // Unconditional scale read: adjacent even/odd lanes share the exact same uint16_t address,
+    // coalescing to 1 transaction in hardware while eliminating exec divergence that breaks vmcnt(N).
+    sv=ntWeightRead<unsigned short>(w_sc_bytes+(lin<<1));
    };
-   ld_pair(pair,up_w0,up_s0,b0);
-   ld_pair(pair+512u,up_w1,up_s1,b1);
-   ld_pair(pair+1024u,up_w2,up_s2,b2);
-   ld_pair(pair+1536u,up_w3,up_s3,b3);
-   up_b0123=(b0&0xFFu)|((b1&0xFFu)<<8)|((b2&0xFFu)<<16)|((b3&0xFFu)<<24);
+   const auto ld_pair_clamped=[&](unsigned t,int4& wv,unsigned short& sv,unsigned& blk_out) {
+    ld_pair_u((t<up_tasks)?t:0u,wv,sv,blk_out);
+   };
+   // Prefetch ONLY Passes 0 & 1 (4 VMEM/wave x 4 waves/SIMD = 16 exact VMEM FIFO fit, zero overflow!)
+   // branch-free before workgroupJoin, then software-pipeline Passes 2 & 3 after workgroupJoin.
+   const bool full_3pass=prefixWaveUniform(up_tasks>=1536u);
+   if(up_tasks>0u) {
+    ld_pair_clamped(pair,up_w0,up_s0,b0);
+    ld_pair_clamped(pair+512u,up_w1,up_s1,b1);
+   }
+   up_b01=(b0&0xFFu)|((b1&0xFFu)<<8);
 
    if(is_pub) {
-    if(bid==4u)prefixAsGlobal(a.raw_down)[pub_tid]=raw_val;
     prefixCompactHCDownPublish(raw_val,local,pub_tid);
    }
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+   auto p_codes4=prefixAsLds<const PrefixRawInt4>(local.primary);
+   auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
+   auto p_scales=prefixAsLds<const float>(local.primary_scales);
+   auto r_scales=prefixAsLds<const float>(local.residual_scales);
+   const auto cons_pair_u=[&](unsigned t,unsigned blk,int4 wv,unsigned short sb) {
+    const int4 pa=prefixLdsLoadInt4(p_codes4,blk*2u+hp);
+    const int4 ra=prefixLdsLoadInt4(r_codes4,blk*2u+hp);
+    int dp=0,dq=0;
+    dp=rocm_integer_contract::signedDot4(pa.x,wv.x,dp);
+    dq=rocm_integer_contract::signedDot4(ra.x,wv.x,dq);
+    dp=rocm_integer_contract::signedDot4(pa.y,wv.y,dp);
+    dq=rocm_integer_contract::signedDot4(ra.y,wv.y,dq);
+    dp=rocm_integer_contract::signedDot4(pa.z,wv.z,dp);
+    dq=rocm_integer_contract::signedDot4(ra.z,wv.z,dq);
+    dp=rocm_integer_contract::signedDot4(pa.w,wv.w,dp);
+    dq=rocm_integer_contract::signedDot4(ra.w,wv.w,dq);
+    const int dp_full=prefixPairSumXor1(dp);
+    const int dq_full=prefixPairSumXor1(dq);
+    if(hp==0u) {
+     unsigned sb_u=sb;
+#if defined(__HIP_DEVICE_COMPILE__)
+     // Anchor v_cvt_f32_f16 after workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
+     asm volatile("":"+v"(sb_u));
+#endif
+     const float ps=p_scales[blk];
+     const float rs=r_scales[blk];
+     const float ws=__half2float(__ushort_as_half(static_cast<unsigned short>(sb_u)));
+     lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp_full,ws,ps);
+     lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq_full,ws,rs);
+    }
+   };
+   if(__builtin_expect(full_3pass,1)) {
+    unsigned b2=0u,b3=0u;
+    int4 up_w2{};
+    unsigned short up_s2=0u;
+    ld_pair_u(pair+1024u,up_w2,up_s2,b2);
+    cons_pair_u(pair,up_b01&0xFFu,up_w0,up_s0);
+    const bool has_p3=(pair+1536u<up_tasks);
+    if(has_p3)ld_pair_u(pair+1536u,up_w0,up_s0,b3);
+    cons_pair_u(pair+512u,(up_b01>>8)&0xFFu,up_w1,up_s1);
+    cons_pair_u(pair+1024u,b2,up_w2,up_s2);
+    if(has_p3)cons_pair_u(pair+1536u,b3,up_w0,up_s0);
+   } else {
+#pragma unroll 1
+    for(unsigned t=pair;t<up_tasks;t+=512u) {
+     unsigned bt=0u;
+     ld_pair_u(t,up_w0,up_s0,bt);
+     cons_pair_u(t,bt,up_w0,up_s0);
+    }
+   }
    if(__builtin_expect(bid==4u,0)) {
     if(tid<R) {
      prefixAsGlobal(a.publication.primary)[tid]=local.primary[tid];
@@ -1793,43 +1849,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
      prefixAsGlobal(a.publication.residualScales)[tid]=local.residual_scales[tid];
     }
    }
-   auto p_codes4=prefixAsLds<const PrefixRawInt4>(local.primary);
-   auto r_codes4=prefixAsLds<const PrefixRawInt4>(local.residual);
-   auto p_scales=prefixAsLds<const float>(local.primary_scales);
-   auto r_scales=prefixAsLds<const float>(local.residual_scales);
-   const auto cons_pair=[&](unsigned t,unsigned blk,int4 wv,unsigned short sb) {
-    if(t<up_tasks) {
-     const int4 pa=prefixLdsLoadInt4(p_codes4,blk*2u+hp);
-     const int4 ra=prefixLdsLoadInt4(r_codes4,blk*2u+hp);
-     int dp=0,dq=0;
-     dp=rocm_integer_contract::signedDot4(pa.x,wv.x,dp);
-     dq=rocm_integer_contract::signedDot4(ra.x,wv.x,dq);
-     dp=rocm_integer_contract::signedDot4(pa.y,wv.y,dp);
-     dq=rocm_integer_contract::signedDot4(ra.y,wv.y,dq);
-     dp=rocm_integer_contract::signedDot4(pa.z,wv.z,dp);
-     dq=rocm_integer_contract::signedDot4(ra.z,wv.z,dq);
-     dp=rocm_integer_contract::signedDot4(pa.w,wv.w,dp);
-     dq=rocm_integer_contract::signedDot4(ra.w,wv.w,dq);
-     const int dp_full=prefixPairSumXor1(dp);
-     const int dq_full=prefixPairSumXor1(dq);
-     if(hp==0u) {
-      unsigned sb_u=sb;
-#if defined(__HIP_DEVICE_COMPILE__)
-      // Anchor v_cvt_f32_f16 after workgroupJoin so LLVM never inserts s_waitcnt vmcnt(0) pre-barrier!
-      asm volatile("":"+v"(sb_u));
-#endif
-      const float ps=p_scales[blk];
-      const float rs=r_scales[blk];
-      const float ws=__half2float(__ushort_as_half(static_cast<unsigned short>(sb_u)));
-      lds_p[t]=device_native_quantised_contract::singleScaleBlock(dp_full,ws,ps);
-      lds_q[t]=device_native_quantised_contract::singleScaleBlock(dq_full,ws,rs);
-     }
-    }
-   };
-   cons_pair(pair,up_b0123&0xFFu,up_w0,up_s0);
-   cons_pair(pair+512u,(up_b0123>>8)&0xFFu,up_w1,up_s1);
-   cons_pair(pair+1024u,(up_b0123>>16)&0xFFu,up_w2,up_s2);
-   cons_pair(pair+1536u,(up_b0123>>24)&0xFFu,up_w3,up_s3);
    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
    auto lds_p_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_p);
    auto lds_q_ro=reinterpret_cast<PrefixLdsPtr<const float>>(lds_q);
