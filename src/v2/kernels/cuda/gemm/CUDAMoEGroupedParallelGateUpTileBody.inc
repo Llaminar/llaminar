@@ -87,7 +87,7 @@
                                  r + 8 < active_rows ? original_rows[r + 8] : -1};
             const int group = is_up_projection ? 1 : 0;
             float cells[4];
-            directPartitionParallelGroup<CodebookId>(cells, LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats,
+            directPartitionParallelGroup<CodebookId, 4, true>(cells, LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats<4>,
                 A_int8, scales_A, K, k_partitions, rows, descriptor.payload, weight_meta, N,
                 LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock, lane, projection_warp);
             // The helper's final join retired every operand read; publish the

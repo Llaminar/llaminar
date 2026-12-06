@@ -76,7 +76,37 @@
 #else
         constexpr bool directFragments = false;
 #endif
-        for (int partition = 0; partition < k_partitions; ++partition)
+#ifdef LLAMINAR_IMMA_DIRECT_STAGE
+        if constexpr (directFragments && !kStreamContributions)
+        {
+            // Partition-parallel schedule over four 16-column groups (two
+            // warps each); same per-cell arithmetic (see helper).
+            constexpr int NG = 2, C = NG * 8;
+            const int r = lane / 4;
+            const int rows[2] = {r < active_rows ? grouped_row_base + r : -1,
+                                 r + 8 < active_rows ? grouped_row_base + r + 8 : -1};
+            const int group = warp / NG, sub = warp % NG;
+            const int groupBase = LLAMINAR_IMMA_COLUMN_TILE * ColumnsPerBlock + group * C;
+            float cells[4];
+            directPartitionParallelGroup<CodebookId, NG, true>(cells,
+                LLAMINAR_IMMA_DIRECT_STAGE + group * kDirectStageFloats<NG>,
+                A_int8, scales_A, K, k_partitions, rows, descriptor.payload, weight_meta, N, groupBase, lane, sub);
+            const int groupThread = sub * 32 + lane;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                const int cell = groupThread * 4 + i, local_row = cell / C, column = groupBase + cell % C;
+                if (local_row < active_rows && column < N)
+                {
+                    float value = cells[i];
+                    if (route_weights)
+                        value = __fmul_rn(route_weights[grouped_row_base + local_row], value);
+                    output[static_cast<size_t>(grouped_row_base + local_row) * N + column] = value;
+                }
+            }
+        }
+#endif
+        for (int partition = 0; partition < ((directFragments && !kStreamContributions) ? 0 : k_partitions); ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if constexpr (kStreamContributions)
@@ -297,7 +327,7 @@
             const int local_row = mmaFragmentRow(lane, element);
             const int column =
                 column_base + mmaFragmentColumn(lane, element);
-            if (local_row < active_rows && column < N)
+            if (!(directFragments && !kStreamContributions) && local_row < active_rows && column < N)
             {
                 float value = kStreamContributions
                     ? streamed_sums[element * kStreamThreads + stream_lane]

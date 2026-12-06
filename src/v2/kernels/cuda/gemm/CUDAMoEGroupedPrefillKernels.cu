@@ -315,23 +315,21 @@ namespace
      *         it with that compile-time form (see loadBlockMetadataAs()).
      */
 
-    /// Warps sharing one 32-column group of a direct partition-parallel tile.
-    inline constexpr int kDirectGroupWarps = 4;
-    /// Shared FP32 stage of one column group: kDirectGroupWarps partials of a 16x32 cell block.
-    inline constexpr int kDirectStageFloats = kDirectGroupWarps * kRows * 32;
+    /// A direct partition-parallel column group: NG n8 groups per lane, NG warps (concurrent partitions).
+    template<int NG> inline constexpr int kDirectStageFloats = NG * kRows * NG * 8;
 
     /** @brief One lane's operands of one K32 block for four n8 column groups. */
-    template<uint8_t CodebookId>
+    template<uint8_t CodebookId, int NG>
     struct DirectBlockOperands
     {
         uint32_t a[4];
-        uint32_t b[4][2];
+        uint32_t b[NG][2];
         float activationScale[2];
-        float weightScale[4][2];
+        float weightScale[NG][2];
     };
 
-    template<uint8_t CodebookId>
-    __device__ __forceinline__ void loadDirectBlockOperands(DirectBlockOperands<CodebookId> &o,
+    template<uint8_t CodebookId, int NG>
+    __device__ __forceinline__ void loadDirectBlockOperands(DirectBlockOperands<CodebookId, NG> &o,
         const int8_t *input, const float *scales, int k, int blocksPerRow, int block, const int (&rows)[2],
         const uint8_t *payload, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
         int n, int colBase, int lane)
@@ -348,7 +346,7 @@ namespace
         for (int h = 0; h < 2; ++h)
             o.activationScale[h] = rows[h] >= 0 ? scales[static_cast<size_t>(rows[h]) * blocksPerRow + block] : 0.0f;
 #pragma unroll
-        for (int g = 0; g < 4; ++g)
+        for (int g = 0; g < NG; ++g)
         {
             o.b[g][0] = o.b[g][1] = 0u;
             const int column = colBase + g * 8 + r;
@@ -395,7 +393,7 @@ namespace
      * @param rows Source activation rows of local rows lane/4 and lane/4+8 (-1 when inactive).
      * @param total Out: running fold of this thread's four cells (groupThread*4 + i of the 16x32 block).
      */
-    template<uint8_t CodebookId, bool Prefetch = true>
+    template<uint8_t CodebookId, int NG, bool Prefetch>
     __device__ __forceinline__ void directPartitionParallelGroup(float (&total)[4], float *stage,
         const int8_t *input, const float *scales, int k, int kPartitions, const int (&rows)[2],
         const uint8_t *payload, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
@@ -406,29 +404,31 @@ namespace
         const int groupThread = sub * 32 + lane;
 #pragma unroll
         for (int i = 0; i < 4; ++i) total[i] = 0.0f;
-        const int rounds = (kPartitions + kDirectGroupWarps - 1) / kDirectGroupWarps;
+        constexpr int W = NG, C = NG * 8; // warps per group, columns per group
+        static_assert(W * 32 * 4 == kRows * C);
+        const int rounds = (kPartitions + W - 1) / W;
         for (int round = 0; round < rounds; ++round)
         {
-            const int partition = round * kDirectGroupWarps + sub;
+            const int partition = round * W + sub;
             if (partition < kPartitions)
             {
-                float partial[4][4] = {};
+                float partial[NG][4] = {};
                 const int begin = partition * blocksPerPartition;
                 const int end = min(blocksPerRow, begin + blocksPerPartition);
-                DirectBlockOperands<CodebookId> current, next;
+                DirectBlockOperands<CodebookId, NG> current, next;
                 if (Prefetch && begin < end)
-                    loadDirectBlockOperands<CodebookId>(current, input, scales, k, blocksPerRow, begin, rows,
+                    loadDirectBlockOperands<CodebookId, NG>(current, input, scales, k, blocksPerRow, begin, rows,
                         payload, meta, n, colBase, lane);
                 for (int block = begin; block < end; ++block)
                 {
                     if (!Prefetch)
-                        loadDirectBlockOperands<CodebookId>(current, input, scales, k, blocksPerRow, block, rows,
+                        loadDirectBlockOperands<CodebookId, NG>(current, input, scales, k, blocksPerRow, block, rows,
                             payload, meta, n, colBase, lane);
                     else if (block + 1 < end)
-                        loadDirectBlockOperands<CodebookId>(next, input, scales, k, blocksPerRow, block + 1, rows,
+                        loadDirectBlockOperands<CodebookId, NG>(next, input, scales, k, blocksPerRow, block + 1, rows,
                             payload, meta, n, colBase, lane);
 #pragma unroll
-                    for (int g = 0; g < 4; ++g)
+                    for (int g = 0; g < NG; ++g)
                     {
                         int32_t dot[4] = {0, 0, 0, 0};
                         mmaM16N8K32(dot, current.a, current.b[g]);
@@ -444,19 +444,19 @@ namespace
                     }
                     if (Prefetch && block + 1 < end) current = next;
                 }
-                float *slab = stage + sub * kRows * 32;
+                float *slab = stage + sub * kRows * C;
 #pragma unroll
-                for (int g = 0; g < 4; ++g)
+                for (int g = 0; g < NG; ++g)
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
-                        slab[mmaFragmentRow(lane, e) * 32 + g * 8 + mmaFragmentColumn(lane, e)] = partial[g][e];
+                        slab[mmaFragmentRow(lane, e) * C + g * 8 + mmaFragmentColumn(lane, e)] = partial[g][e];
             }
             __syncthreads();
 #pragma unroll
-            for (int q = 0; q < kDirectGroupWarps; ++q)
+            for (int q = 0; q < W; ++q)
             {
-                if (round * kDirectGroupWarps + q >= kPartitions) break;
-                const float *slab = stage + q * kRows * 32;
+                if (round * W + q >= kPartitions) break;
+                const float *slab = stage + q * kRows * C;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) total[i] = __fadd_rn(total[i], slab[groupThread * 4 + i]);
             }
