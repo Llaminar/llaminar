@@ -7,6 +7,8 @@
  * never submits capacity rows, and its untouched output remains poisoned.
  */
 #include "DeepSeekV4DSparkVerificationReplay.generated.h"
+#include "backends/BackendManager.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkCompactVerifier.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkGenerationDecision.h"
 #include <cuda_runtime_api.h>
@@ -71,15 +73,32 @@ class VerifierLeaf
 {
 public:
     /** @brief Capture the actual native definition, then prove its submitted block geometry. */
-    VerifierLeaf(cudaStream_t stream, int rows, const std::function<void()> &record) : stream_(stream)
+    VerifierLeaf(cudaStream_t stream, int rows, const std::function<void()> &record, bool greedy = false) : stream_(stream)
     {
         check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
         record();
         check(cudaStreamEndCapture(stream_, &graph_));
         std::size_t count = 0;
         check(cudaGraphGetNodes(graph_, nullptr, &count));
-        if (count != (rows > 0 ? 1u : 0u)) throw std::logic_error("unexpected native compact-verifier node count");
-        if (rows > 0)
+        if (count != (greedy ? 3u : rows > 0 ? 1u : 0u)) throw std::logic_error("unexpected native verifier node count");
+        if (greedy)
+        {
+            std::array<cudaGraphNode_t, 3> nodes;
+            check(cudaGraphGetNodes(graph_, nodes.data(), &count));
+            std::array<std::pair<unsigned, unsigned>, 3> grids;
+            for (std::size_t i = 0; i < nodes.size(); ++i)
+            {
+                cudaKernelNodeParams params{};
+                check(cudaGraphKernelNodeGetParams(nodes[i], &params));
+                if (params.gridDim.z != 1) throw std::logic_error("unexpected greedy grid depth");
+                grids[i] = {params.gridDim.x, params.gridDim.y};
+            }
+            std::ranges::sort(grids);
+            if (grids != std::array{std::pair{1u, 1u}, std::pair{1u, static_cast<unsigned>(rows)},
+                                    std::pair{static_cast<unsigned>(rows), 1u}})
+                throw std::logic_error("unexpected greedy decision live grids");
+        }
+        else if (rows > 0)
         {
             cudaGraphNode_t kernel{};
             check(cudaGraphGetNodes(graph_, &kernel, &count));
@@ -213,7 +232,12 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, OriginalPairLawsAndRetainedLiveG
 TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
 {
     check(cudaSetDevice(0));
-    DeviceBuffer<std::int32_t, 3> tokens, winners;
+    const auto device = DeviceId::cuda(0);
+    auto *backend = getBackendFor(device);
+    ASSERT_NE(backend, nullptr);
+    DeviceBuffer<std::int32_t, 3> tokens, winners, partialIds;
+    DeviceBuffer<float, 48> logits;
+    DeviceBuffer<float, 3> scores, partialScores;
     DeviceBuffer<std::int32_t, 2> counts;
     DeviceBuffer<std::int32_t, 1> width, frontier, remaining, leading, stop, activeStops;
     DeviceBuffer<deepseek4::DSparkGenerationDecision, 1> output;
@@ -226,18 +250,27 @@ TEST(CUDADeepSeekV4DSparkCompactVerifierReplay, RetainedTargetDecisionReceipt)
     stop.upload(std::array<std::int32_t, 1>{2});
     const deepseek4::DSparkCUDAGenerationDecisionArgs args{32, 16, 3, width.data(), tokens.data(), frontier.data(),
         remaining.data(), leading.data(), stop.data(), 1, output.data(), nullptr, activeStops.data(), counts.data()};
-    VerifierLeaf leaf(stream.handle, 1, [&] {
-        deepseek4::runCUDADeepSeekV4DSparkDecide(args, {winners.data(), tokens.data() + 1},
-            {winners.data(), 3}, stream.handle);
-    });
+    VerifierLeaf leaf(stream.handle, 3, [&] {
+        deepseek4::recordDSparkCUDAGreedyTargetDecision(*backend, device,
+            {logits.data(), winners.data(), scores.data(), partialIds.data(), partialScores.data(), 3},
+            args, ExplicitGPUStream(stream.handle));
+    }, true);
     using Next = deepseek4::DSparkNextCondition;
     struct Case { std::array<std::int32_t, 3> argmax; int stops, committed, nextToken; Next next; };
     for (const auto &c : {Case{{2, 3, 4}, 0, 3, 4, Next::FreshBonus}, Case{{5, 3, 4}, 0, 1, 5, Next::CarriedCorrection},
                          Case{{2, 3, 4}, 1, 2, -1, Next::Terminal}, Case{{2, 3, 4}, 0, 3, 4, Next::FreshBonus}})
     {
-        winners.upload(c.argmax);
+        std::array<float, 48> input{};
+        for (std::size_t row = 0; row < c.argmax.size(); ++row)
+        {
+            // Tie with a higher ID to observe the ordinary argmax tie law.
+            input[row * 16 + c.argmax[row]] = 2.0f;
+            input[row * 16 + 15] = 2.0f;
+        }
+        logits.upload(input);
         activeStops.upload(std::array<std::int32_t, 1>{c.stops});
         leaf.run();
+        EXPECT_EQ(winners.read(), c.argmax);
         const auto result = output.read().front();
         EXPECT_TRUE(result.valid());
         EXPECT_EQ(result.originalFrontier(), 7);
