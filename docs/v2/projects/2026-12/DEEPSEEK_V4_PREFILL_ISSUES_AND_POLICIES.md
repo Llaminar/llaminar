@@ -17,6 +17,8 @@ named in section 6 are host-local evidence, not repository files. Estimates are 
 The full local stack is the published commits plus parts that failed the accuracy panel and stay unpublished.
 
 - Target discussed with the operator: about 5,000 tokens/s at 4K, i.e. about 0.8 s.
+- External reference (section 2a): the PCAI vLLM deployment reaches first token on a cold 4,325-token prompt
+  in 0.414 s on the same two H100 NVL cards.
 - Goal stated for this lane: at least 90% of an end-to-end hardware roofline. Neither is reached.
 - The gap is structural, not a tuning gap. Below is why, and which policies decide whether it can close.
 
@@ -38,6 +40,51 @@ Totals across all 43 layers:
 | ingress | ~837 |
 | output | ~880 |
 | attention | ~495 |
+
+## 2a. External reference: vLLM on the same hardware
+
+Historical PCAI serving reference, supplied by the PCAI LLM serving session (receipts in `pcai-llm-serving`
+`.state/vision-vram/results/prodcombo/bench.json`). This is no new run.
+
+**Setup**
+- vLLM 0.33 "prodcombo", Nov 4–5, on 2× H100 NVL with TP2.
+- Native DeepSeek-V4-Flash-Vision-Exp safetensors, **FP8 weights**, MXFP4 routed experts, block-FP8 MoE
+  activations.
+- 4,096-token batch budget with chunked prefill. FP8 MLA KV cache. CUDA graphs (FULL_AND_PIECEWISE). FP8
+  indexer.
+- DSpark speculative decoding.
+- No routed-expert CPU offload.
+
+**Requests.** Sequential, one request at a time. Warmed process, cold unique prefixes, so 0 tokens came from the
+prefix cache.
+
+| Input tokens | vLLM TTFT | ≈ input tok/s (input / TTFT) |
+|---:|---:|---:|
+| 4,325 | 0.414 s | ~10,400 |
+| 17,177 | 1.228 s | ~14,000 |
+| 68,687 | 4.687 s | ~14,700 |
+
+Decode is 217 tok/s with DSpark, on a 27-token prompt with 1,024 output tokens.
+
+**Caveats.** These are not an engine-only speed ratio:
+- the model representation differs: FP8 weights versus our BF16 dense GGUF;
+- speculation differs;
+- the harness differs;
+- expert residency differs;
+- TTFT includes HTTP and first-token overhead;
+- there is no measured 32K point.
+
+Even so, the order of magnitude is clear:
+- At ~4K, vLLM delivers the first token in ~0.4 s.
+- Llaminar's newest diagnostic is ~3.7 s for 4K prefill (~9× slower).
+- The previously sealed build is 27 s (~65× slower).
+
+The contrasts that matter most map directly onto the issues below:
+- FP8 tensor-core weights → Issue 1;
+- an FP8/MXFP4 MoE path with block-FP8 activations → Issue 2;
+- per-op kernels with CUDA graphs → Issue 3;
+- a 4,096-token prefill budget → Issue 4;
+- no byte-identity requirement → Issue 5.
 
 ## 2. The root causes
 
@@ -201,7 +248,7 @@ Without a change here, Issues 1, 2 and 4 cannot be addressed beyond what has bee
 | 8 | Hosted CPU service width and throttling | cgroup v1 quota of 32 CPUs. Width A/B failed twice: a cgroup path issue, then a 420 s startup deadline at 2 threads under heavy throttling. 24 vs 2 cores gives 8–9× CPU service speed. | Fix the cgroup/CPU budget for the host lane and the startup deadline policy, then measure. |
 | 9 | GPU profiling counters blocked | `RmProfilingAdminOnly: 1`, no `CAP_SYS_ADMIN`; `ncu`/`nsys` installed but cannot read counters | An admin sets `NVreg_RestrictProfilingToAdminUsers=0` or grants the capability. In-kernel timers are the current workaround. |
 | 10 | Slow certification loop | Each variant needs ~20–30 min of builds plus ~15 min of GPU tests and panel | Parallel/persistent panel runners; incremental builds per variant; panel subsets for screening. |
-| 11 | No matched vLLM baseline on this hardware | The "vLLM is much faster" figure is not measured here | Run vLLM (or SGLang) on the same model/quant and prompts as an external baseline (AGENTS.md maxim 23) before fixing targets. |
+| 11 | No *matched* vLLM baseline yet | Historical PCAI vLLM reference exists (section 2a: ~0.41 s TTFT at 4.3K tokens, FP8 weights, 4K chunked prefill), but with a different model representation, speculation and harness | Run vLLM and Llaminar on the same prompts and comparable quantization in one harness (AGENTS.md maxim 23) to turn the ~9× order-of-magnitude gap into a per-phase target. |
 | 12 | Roofline target not fully defined | Denominator incomplete: GPU per-expert visits, causal overlap. 90% of roofline is unrealistic under the exact contract. | Agree the denominator, then decide whether the 90% target applies to exact mode, throughput mode, or both. |
 | 13 | Six-target zero-spill rule on shared megakernels | H100-only paths had to be compiled out on SM80/SM12x to pass | Fine as is, but it supports per-target specialization (Issue 3). |
 | 14 | GB10 (Spark) as development platform | Model is 151 GB vs 128 GB per Spark. GB10 FP64 is weak (FP64 path useless there). Grace is ARM (no AMX). Unified memory changes the "tier movement" question. | Use Sparks for MoE kernel restructuring (block-scaled FP4 MMA), the ARM CPU lane and single-layer replays. Keep H100 certification and roofline work on H100. |
@@ -220,12 +267,13 @@ Without a change here, Issues 1, 2 and 4 cannot be addressed beyond what has bee
    certified per backend.
 6. **Expert movement (Issue 6).** Keep it as a hard requirement for the prefill lane, or move it to serving?
 7. **Infrastructure (Issues 8, 9).** Profiling counter access; host CPU budget for the hosted lane.
-8. **Baseline (Issue 11).** Agree on vLLM/SGLang as the external reference and run it.
+8. **Baseline (Issue 11).** Adopt the PCAI vLLM deployment as the external reference (section 2a). Approve a
+   matched same-prompt run.
 
 ## 5. Suggested order of work once decided
 
-1. Matched vLLM baseline plus megakernel-vs-per-op measurement on DeepSeek prefill shapes. This takes days, not
-   weeks, and grounds every target.
+1. Matched same-prompt run against the PCAI vLLM deployment, plus a megakernel-vs-per-op measurement on DeepSeek
+   prefill shapes. This takes days, not weeks, and grounds every target.
 2. New accuracy contract and enlarged panel.
 3. Dense BF16 tensor-core projections (device-only first). Larger default chunk.
 4. MoE expert kernels:
