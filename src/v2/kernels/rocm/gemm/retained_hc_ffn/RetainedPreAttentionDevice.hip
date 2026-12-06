@@ -276,7 +276,9 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
             const unsigned elem = blk * n_cols + (cb + lc);
             wv = llaminar2::rocm::full_hc_native::slcBufLoadInt4(
                 pay_view, (elem << 5) | (half_part << 4));
-            sv = llaminar2::rocm::full_hc_native::slcBufLoadU16(sc_view, elem << 1);
+            sv = (half_part == 0u)
+                ? llaminar2::rocm::full_hc_native::slcBufLoadU16(sc_view, elem << 1)
+                : static_cast<unsigned short>(0u);
         };
         const auto consume_q8 = [&](unsigned t, unsigned blk, int4 wv, unsigned short sv) {
             const RawLdsInt4 aq = reinterpret_cast<const RawLdsInt4 __attribute__((opencl_local))*>(
@@ -300,14 +302,23 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
         };
 
         if (pair_id < total_tasks) {
-            int4 w_a{}, w_b{};
-            unsigned short s_a = 0u, s_b = 0u;
-            unsigned blk_a = 0u, blk_b = 0u;
+            int4 w_a{}, w_b{}, w_t{};
+            unsigned short s_a = 0u, s_b = 0u, s_t = 0u;
+            unsigned blk_a = 0u, blk_b = 0u, blk_t = 0u;
+            // On SSMOut (48x43 = 2,064 = 4*512 + 16), prefetch the 16-task 5th-pass tail on Wave 0
+            // BEFORE Pass 0 so its HBM2 RTT hides 100% behind Passes 0..3 instead of stalling 59/60 waves!
+            const bool has_tail5 = CompactPath && !InlineConv &&
+                (total_tasks > 2048u && total_tasks <= 2560u) && (pair_id + 2048u < total_tasks);
+            const unsigned loop_lim = (CompactPath && !InlineConv && total_tasks > 2048u && total_tasks <= 2560u)
+                ? 2048u : total_tasks;
             load_q8(pair_id, w_a, s_a, blk_a);
+            if constexpr (CompactPath && !InlineConv) {
+                if (has_tail5) load_q8(pair_id + 2048u, w_t, s_t, blk_t);
+            }
             unsigned t = pair_id;
             // Branch-free steady-state 2-in-flight loop (vmcnt(2)) + 1-copy epilogue (compact L1I!).
 #pragma unroll 1
-            for (; t + 1024u < total_tasks; t += 1024u) {
+            for (; t + 1024u < loop_lim; t += 1024u) {
                 load_q8(t + 512u, w_b, s_b, blk_b);
                 consume_q8(t, blk_a, w_a, s_a);
                 load_q8(t + 1024u, w_a, s_a, blk_a);
@@ -315,12 +326,15 @@ __device__ __forceinline__ void completeProjectionFlatQ8(
             }
 #pragma unroll 1
             for (;;) {
-                const bool has_next = (t + 512u < total_tasks);
+                const bool has_next = (t + 512u < loop_lim);
                 if (has_next) load_q8(t + 512u, w_b, s_b, blk_b);
                 consume_q8(t, blk_a, w_a, s_a);
                 if (!has_next) break;
                 t += 512u;
                 w_a = w_b; s_a = s_b; blk_a = blk_b;
+            }
+            if constexpr (CompactPath && !InlineConv) {
+                if (has_tail5) consume_q8(pair_id + 2048u, blk_t, w_t, s_t);
             }
         }
 
@@ -877,6 +891,68 @@ __device__ __forceinline__ float gdnOrderedQuarterDot8Lds(
     return accumulator;
 }
 
+/** @brief Exact 0-ULP 64-lane butterfly sum (32,16 shfl_xor + 8,4,2,1 1-cycle GFX906 DPP + readlane(0)). */
+__device__ __forceinline__ float gdnWaveSumXor64Exact(float v) noexcept
+{
+#pragma clang fp contract(off)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    v = llaminar2::device_fp32_contract::add(v, __shfl_xor(v, 32));
+    v = llaminar2::device_fp32_contract::add(v, __shfl_xor(v, 16));
+    v = llaminar2::device_fp32_contract::add(v, gdnDppMove<0x108>(v));
+    v = llaminar2::device_fp32_contract::add(v, gdnDppMove<0x104>(v));
+    v = llaminar2::device_fp32_contract::add(v, gdnDppMove<0x4e>(v));
+    v = llaminar2::device_fp32_contract::add(v, gdnDppMove<0xb1>(v));
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+#else
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1)
+        v = llaminar2::device_fp32_contract::add(v, __shfl_xor(v, off));
+    return v;
+#endif
+}
+
+/** @brief Zero-ds_bpermute width-32 non-negative fmaxf via 4x 1-cycle GFX906 DPP row_shl + 4 readlanes. */
+__device__ __forceinline__ float gdnWidth32MaxExact(float v, unsigned lane) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    v = fmaxf(v, gdnDppMove<0x108>(v));
+    v = fmaxf(v, gdnDppMove<0x104>(v));
+    v = fmaxf(v, gdnDppMove<0x102>(v));
+    v = fmaxf(v, gdnDppMove<0x101>(v));
+    const float m0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+    const float m1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+    const float m2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 32));
+    const float m3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 48));
+    return ((lane & 32u) == 0u) ? fmaxf(m0, m1) : fmaxf(m2, m3);
+#else
+    (void)lane;
+#pragma unroll
+    for (int shift = 16; shift > 0; shift >>= 1)
+        v = fmaxf(v, __shfl_down(v, shift, 32));
+    return __shfl(v, 0, 32);
+#endif
+}
+
+/** @brief Zero-ds_bpermute 4-lane Q8 byte pack via 3x 1-cycle GFX906 DPP quad_perm. */
+__device__ __forceinline__ std::uint32_t gdnPackQuadQ8Exact(int q, unsigned sub) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    (void)sub;
+    const std::uint32_t b0 = static_cast<std::uint8_t>(q);
+    const std::uint32_t b1 = static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0x55, 0xf, 0xf, true));
+    const std::uint32_t b2 = static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xaa, 0xf, 0xf, true));
+    const std::uint32_t b3 = static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xff, 0xf, 0xf, true));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#else
+    const int base_sub = static_cast<int>(sub & ~3u);
+    std::uint32_t packed = static_cast<std::uint8_t>(q);
+    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 1, 32))) << 8;
+    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 2, 32))) << 16;
+    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 3, 32))) << 24;
+    return packed;
+#endif
+}
+
 /** @brief Exact ascending 0..3 quarter fold on lane 0 of each 16-lane group using 1-cycle GFX906 DPP row_shl (0 ds_bpermute!). */
 __device__ __forceinline__ float gdnOrderedQuarterFoldLane0(float quarter_value)
 {
@@ -1042,12 +1118,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                 float inv = is_k ? 1.0f : rsqrtf(128.0f);
                 if (full.use_qk_l2norm) {
 #pragma clang fp contract(off)
-                    float sq0 = v0 * v0;
-                    float sq1 = v1 * v1;
-                    for (int offset = 32; offset > 0; offset >>= 1) {
-                        sq0 += __shfl_xor(sq0, offset);
-                        sq1 += __shfl_xor(sq1, offset);
-                    }
+                    const float sq0 = gdnWaveSumXor64Exact(v0 * v0);
+                    const float sq1 = gdnWaveSumXor64Exact(v1 * v1);
                     float total = 0.0f;
                     total += sq0; total += sq1;
                     total += 0.0f; total += 0.0f;
@@ -1275,13 +1347,8 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                     const unsigned head_off = h * 128u;
                     const float val0 = native_global_weight_read<float>(full.attn_output + head_off + lane);
                     const float val1 = native_global_weight_read<float>(full.attn_output + head_off + 64u + lane);
-                    float sq0 = llaminar2::device_fp32_contract::multiply(val0, val0);
-                    float sq1 = llaminar2::device_fp32_contract::multiply(val1, val1);
-#pragma unroll
-                    for (int off = 32; off > 0; off >>= 1) {
-                        sq0 = llaminar2::device_fp32_contract::add(sq0, __shfl_xor(sq0, off));
-                        sq1 = llaminar2::device_fp32_contract::add(sq1, __shfl_xor(sq1, off));
-                    }
+                    const float sq0 = gdnWaveSumXor64Exact(llaminar2::device_fp32_contract::multiply(val0, val0));
+                    const float sq1 = gdnWaveSumXor64Exact(llaminar2::device_fp32_contract::multiply(val1, val1));
                     const float total = sq0 + sq1;
                     const float inv_rms = rsqrtf(
                         llaminar2::device_fp32_contract::add(total * (1.0f / 128.0f), full.ssm_norm_eps));
@@ -1292,21 +1359,13 @@ __device__ __forceinline__ bool executeFullGDNRecurrenceAndNorm(
                         const float norm_val = (val * inv_rms) * shared.rec.gamma_eff[elem_idx];
                         const float out_val = norm_val * shared.rec.gate_act[elem_idx];
                         full.attn_output[head_off + elem_idx] = out_val;
-                        float maximum = fabsf(out_val);
-#pragma unroll
-                        for (int shift = 16; shift > 0; shift >>= 1)
-                            maximum = fmaxf(maximum, __shfl_down(maximum, shift, 32));
-                        maximum = __shfl(maximum, 0, 32);
+                        const float maximum = gdnWidth32MaxExact(fabsf(out_val), lane);
                         const float scale = llaminar2::rocm::decode_equivalent::q8Scale(maximum);
                         const float inverse = 1.0f / scale;
                         const int q = llaminar2::rocm::decode_equivalent::quantizeQ8(out_val, inverse);
                         const unsigned sub = lane & 31u;
                         const unsigned blk = (hi << 1) + (lane >> 5);
-                        const int base_sub = static_cast<int>(sub & ~3u);
-                        std::uint32_t packed = static_cast<std::uint8_t>(q);
-                        packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 1, 32))) << 8;
-                        packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 2, 32))) << 16;
-                        packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 3, 32))) << 24;
+                        const std::uint32_t packed = gdnPackQuadQ8Exact(q, sub);
                         auto& dst = gdn_out_q8_global[h * 4u + blk];
                         if ((sub & 3u) == 0u) dst.qs[sub >> 2] = __builtin_bit_cast(std::int32_t, packed);
                         if (sub == 0u) dst.scale = scale;
@@ -1913,7 +1972,7 @@ __global__ __launch_bounds__(NT, 1) void preAttentionKernel(
         }
         llaminar2::rocm::workgroupJoin<llaminar2::rocm::WorkgroupJoinMemory::LDSOnly>();
 
-        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 5)) : n_qkv;
+        const unsigned qkv_weight = FullGDN ? (n_qkv + (n_qkv >> 4)) : n_qkv;
         const unsigned total_weight = qkv_weight + n_z;
         const unsigned qkv_ctas = (proj_ctas >= 2u)
             ? max(1u, min(proj_ctas - 1u, (proj_ctas * qkv_weight + (total_weight >> 1)) / total_weight))

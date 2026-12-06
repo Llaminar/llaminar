@@ -1528,9 +1528,21 @@ namespace
                     }
                 }
                 float maximum = my_max;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x108, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x104, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x102, 0xf, 0xf, false)));
+                maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x101, 0xf, 0xf, false)));
+                const float r0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 0));
+                const float r1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 16));
+                const float r2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 32));
+                const float r3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 48));
+                maximum = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+#else
 #pragma unroll
                 for (int offset = 32; offset > 0; offset >>= 1)
                     maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
+#endif
                 if (in_fp)
                     shared.fold.scales[tid] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
             }
@@ -2128,9 +2140,9 @@ namespace
         constexpr bool kIsQ8 = (Mode == QSAPostCodebookMode::Q8);
         constexpr bool kIsQ6K = (Mode == QSAPostCodebookMode::Q6K);
         constexpr bool kIsQ5K = (Mode == QSAPostCodebookMode::Q5K);
-        // Dedicated pre-barrier Wo prefetch hides 4+ MB HBM2 latency on Q8_0/Q5_K, whereas Q6_K's
-        // wider register operand runs faster uncontested across all 60 CUs with 2-in-flight v_perm_b32.
-        constexpr bool kHasDedicatedPrefetch = kIsQ8 || kIsQ5K;
+        // Run Phase 0 attention fold + commit uncontested (preventing 51-CTA Wo prefetch from flooding
+        // HBM2/L2 queues during tiny 64 KB / 1.5 KB Phase-0 reductions), then execute Wo across all 60 CUs!
+        constexpr bool kHasDedicatedPrefetch = false;
         constexpr unsigned kHalfPostThreads = kThreads >> 1; // 512 pairs
         constexpr unsigned kQ8Bursts = 4u; // 4 * 512 = 2,048 tasks prefetched in 16 waves (0B spills on gfx906!)
         constexpr unsigned kQ6Bursts = 2u; // 2 * 1024 = 2,048 tasks prefetched in 16 waves (reuses regs in tail -> 0B spills!)
@@ -2333,22 +2345,41 @@ namespace
                     result = sig * result;
                     inv.attention.output[elem] = result;
 
-                    // Exact width-32 Q8 quantization matching rocm_gdn_gated_norm_single_q8_kernel.
+                    // Exact width-32 Q8 quantization matching rocm_gdn_gated_norm_single_q8_kernel (0 ds_bpermute on gfx906!).
                     float maximum = fabsf(result);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                    maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x108, 0xf, 0xf, false)));
+                    maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x104, 0xf, 0xf, false)));
+                    maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x102, 0xf, 0xf, false)));
+                    maximum = fmaxf(maximum, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, maximum), 0x101, 0xf, 0xf, false)));
+                    const float m0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 0));
+                    const float m1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 16));
+                    const float m2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 32));
+                    const float m3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, maximum), 48));
+                    maximum = ((tid & 32u) == 0u) ? fmaxf(m0, m1) : fmaxf(m2, m3);
+#else
 #pragma unroll
                     for (int shift = 16; shift > 0; shift >>= 1)
                         maximum = fmaxf(maximum, __shfl_down(maximum, shift, 32));
                     maximum = __shfl(maximum, 0, 32);
+#endif
                     const float scale = rocm::decode_equivalent::q8Scale(maximum);
                     const float inverse = 1.0f / scale;
                     const int q = rocm::decode_equivalent::quantizeQ8(result, inverse);
                     const unsigned sub = tid & 31u;
                     const unsigned blk = tid >> 5;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                    std::uint32_t packed = static_cast<std::uint8_t>(q);
+                    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0x55, 0xf, 0xf, true))) << 8;
+                    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xaa, 0xf, 0xf, true))) << 16;
+                    packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__builtin_amdgcn_mov_dpp(q, 0xff, 0xf, 0xf, true))) << 24;
+#else
                     const int base_sub = static_cast<int>(sub & ~3u);
                     std::uint32_t packed = static_cast<std::uint8_t>(q);
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 1, 32))) << 8;
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 2, 32))) << 16;
                     packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(__shfl(q, base_sub + 3, 32))) << 24;
+#endif
                     auto &dst = wo_q8_global[head * 8u + blk];
                     if ((sub & 3u) == 0u)
                         dst.qs[sub >> 2] = __builtin_bit_cast(std::int32_t, packed);
