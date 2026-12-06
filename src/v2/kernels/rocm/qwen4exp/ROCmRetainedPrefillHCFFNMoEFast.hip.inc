@@ -3300,18 +3300,23 @@
                                     if (rows > r)
                                     {
                                         const int4 a0 = smem.moe.sA[wave][kb].a[r][0];
+                                        const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
+                                        float sc_a = 0.0f;
+                                        float2 m{};
+                                        if constexpr (kFastIsDualSym<GateUpCB> || !kFastIsAsym<GateUpCB>)
+                                            sc_a = smem.moe.sym.sScale[wave][kb][r];
+                                        else
+                                            m = smem.moe.sMeta[wave][kb][r];
                                         int32_t d = rocm_integer_contract::signedDot4(a0.x, w[0], 0);
                                         d = rocm_integer_contract::signedDot4(a0.y, w[1], d);
                                         d = rocm_integer_contract::signedDot4(a0.z, w[2], d);
                                         d = rocm_integer_contract::signedDot4(a0.w, w[3], d);
-                                        const int4 a1 = smem.moe.sA[wave][kb].a[r][1];
                                         if constexpr (kFastIsDualSym<GateUpCB>)
                                         {
                                             int32_t h = rocm_integer_contract::signedDot4(a1.x, w[4], 0);
                                             h = rocm_integer_contract::signedDot4(a1.y, w[5], h);
                                             h = rocm_integer_contract::signedDot4(a1.z, w[6], h);
                                             h = rocm_integer_contract::signedDot4(a1.w, w[7], h);
-                                            const float sc_a = smem.moe.sym.sScale[wave][kb][r];
                                             acc[r] = fmaf(sc_a * wf_sc, static_cast<float>(d), acc[r]);
                                             acc[r] = fmaf(sc_a * wf_mn, static_cast<float>(h), acc[r]);
                                         }
@@ -3323,12 +3328,10 @@
                                             d = rocm_integer_contract::signedDot4(a1.w, w[7], d);
                                             if constexpr (!kFastIsAsym<GateUpCB>)
                                             {
-                                                const float sc_a = smem.moe.sym.sScale[wave][kb][r];
                                                 acc[r] = fmaf(sc_a * wf_sc, static_cast<float>(d), acc[r]);
                                             }
                                             else
                                             {
-                                                const float2 m = smem.moe.sMeta[wave][kb][r];
                                                 acc[r] = fmaf(m.x, fmaf(wf_sc, static_cast<float>(d), wf_mn * m.y), acc[r]);
                                             }
                                         }
@@ -3350,13 +3353,13 @@
                                 {
                                     const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
                                     const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                    const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                    const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
                                     int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                     int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                     d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0); d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
                                     d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0); d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
                                     d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0); d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
-                                    const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                    const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
                                     d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0); d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
                                     d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0); d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
                                     d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0); d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
@@ -3384,13 +3387,13 @@
                                     {
                                         const int4 a00 = smem.moe.sA[wave][kb].a[r0][0];
                                         const int4 a10 = smem.moe.sA[wave][kb].a[r0 + 1][0];
+                                        const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
+                                        const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
                                         int32_t d0 = rocm_integer_contract::signedDot4(a00.x, w[0], 0);
                                         int32_t d1 = rocm_integer_contract::signedDot4(a10.x, w[0], 0);
                                         d0 = rocm_integer_contract::signedDot4(a00.y, w[1], d0); d1 = rocm_integer_contract::signedDot4(a10.y, w[1], d1);
                                         d0 = rocm_integer_contract::signedDot4(a00.z, w[2], d0); d1 = rocm_integer_contract::signedDot4(a10.z, w[2], d1);
                                         d0 = rocm_integer_contract::signedDot4(a00.w, w[3], d0); d1 = rocm_integer_contract::signedDot4(a10.w, w[3], d1);
-                                        const int4 a01 = smem.moe.sA[wave][kb].a[r0][1];
-                                        const int4 a11 = smem.moe.sA[wave][kb].a[r0 + 1][1];
                                         d0 = rocm_integer_contract::signedDot4(a01.x, w[4], d0); d1 = rocm_integer_contract::signedDot4(a11.x, w[4], d1);
                                         d0 = rocm_integer_contract::signedDot4(a01.y, w[5], d0); d1 = rocm_integer_contract::signedDot4(a11.y, w[5], d1);
                                         d0 = rocm_integer_contract::signedDot4(a01.z, w[6], d0); d1 = rocm_integer_contract::signedDot4(a11.z, w[6], d1);
@@ -4046,19 +4049,56 @@
             : (DownCB == 16) ? readfirstlanePtr(inv.iq_tables.iq1s)
             : nullptr;
 #if defined(__GFX9__)
-        if constexpr (!kFastIsDualSym<DownCB> && !kFastIsSBCodedCapable<DownCB> && DownCB != 19)
+        constexpr bool kDualOutCapable =
+            (!kFastIsDualSym<DownCB>) && (DownCB != 19) && (!kFastIsSBCodedCapable<DownCB> || DownCB == 7 || DownCB == 5);
+        if constexpr (kDualOutCapable)
         {
-            if (bpr == kMoEKB && (N & 511) == 0 && inv.route_partials_internal_fp16 &&
-                ((reinterpret_cast<std::uintptr_t>(inv.route_partials) & 15u) == 0u))
+            const bool dual_geom_ok = (bpr == kMoEKB && (N & 511) == 0 && inv.route_partials_internal_fp16 &&
+                                       ((reinterpret_cast<std::uintptr_t>(inv.route_partials) & 15u) == 0u));
+            bool dual_ok = dual_geom_ok;
+            if constexpr (kFastIsSBCodedCapable<DownCB>)
             {
-                // Single-pass 512-col 2Col x TM16 Down + XOR-swizzled 0-conflict DualOut LDS overlay:
-                //   2x weight VMEM MLP, 2x fewer sA LDS reads, zero outer col0 loop, 0B spills!
-                // Instantiated for PerBlock non-Q8_0 Down matrices (Q5_0, IQ4_NL, Q2_0 -> <= 84 VGPRs, 3 CTAs/CU!).
+                if (dual_ok && num_tiles_16 > 0)
+                {
+                    const int tid_chk = freshTid();
+                    const auto *sb_chk = static_cast<const std::uint8_t *>(inv.scratch);
+                    const auto *tiles_chk = reinterpret_cast<const std::uint32_t *>(sb_chk + inv.scratch_off[16]);
+                    bool local_pb = true;
+                    for (int ti = tid_chk; ti < num_tiles_16; ti += kThreads)
+                    {
+                        const int eid = static_cast<int>(tiles_chk[ti] & 0xFFFFu);
+                        const DeviceNativeQuantisedMatrixDesc dchk =
+                            bank_experts ? bank_experts[eid].down : inv.direct_down_descs[eid];
+                        if (dchk.codebook_id != DownCB ||
+                            ::llaminar2::nativeQuantisedLayoutRepresentation(dchk.metadata_layout) ==
+                                ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
+                        {
+                            local_pb = false;
+                            break;
+                        }
+                    }
+                    if (tid_chk == 0) smem.moe_dn2.ti = 1;
+                    __syncthreads();
+                    if (!local_pb) smem.moe_dn2.ti = 0;
+                    __syncthreads();
+                    dual_ok = (__builtin_amdgcn_readfirstlane(smem.moe_dn2.ti) != 0);
+                    __syncthreads();
+                }
+            }
+            if (dual_ok)
+            {
+                // Multi-pass disjoint-LDS 2Col x TM16 Down (sA & sOutDual non-overlapping -> 0 store barriers,
+                // 2.5x fewer atomicAdd/sA reloads, cross-512-col weight prefetch, Q5_1/Q5_0/IQ4_NL/Q2_0/Q8_0, 0B spills!).
                 if (num_tiles_16 <= 0) return;
                 {
                     constexpr int kChunkCols = 512;
-                    constexpr bool kDnMetaNT = !kFastIsAsym<DownCB>;
-                    const int n_col_chunks = __builtin_amdgcn_readfirstlane(N >> 9);
+                    constexpr bool kDnMetaNT = true; // Separate raw.sc_mn & raw.mn_raw -> zero fetch-time vmcnt(0) stall!
+                    const int n_512 = __builtin_amdgcn_readfirstlane(N >> 9);
+                    // Full-width symmetric 1-WI/tile (all 5x512=2560 cols) when !ShortChunk and >=2 grid waves of tiles
+                    // (5x fewer atomicAdd/sA reloads, 4/5 cold starts hidden, 0 tail asymmetry!); else symmetric 512 cols/WI!
+                    const int passes_per_wi = __builtin_amdgcn_readfirstlane(
+                        (!ShortChunk && num_tiles_16 >= 360) ? n_512 : 1);
+                    const int n_col_chunks = __builtin_amdgcn_readfirstlane((n_512 + passes_per_wi - 1) / passes_per_wi);
                     const int total_work = __builtin_amdgcn_readfirstlane(num_tiles_16 * n_col_chunks);
                     const std::uint32_t uN = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(N));
                     const auto *sb_const = static_cast<const std::uint8_t *>(inv.scratch);
@@ -4077,7 +4117,12 @@
                         if (wi >= total_work) break;
 
                         int cc = 0, ti = 0;
-                        if (__builtin_expect(n_col_chunks == 5, 1))
+                        if (n_col_chunks == 1)
+                        {
+                            ti = wi;
+                            cc = 0;
+                        }
+                        else if (__builtin_expect(n_col_chunks == 5, 1))
                         {
                             ti = __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<std::uint32_t>(wi) / 5u));
                             cc = __builtin_amdgcn_readfirstlane(wi - ti * 5);
@@ -4087,7 +4132,8 @@
                             ti = __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<std::uint32_t>(wi) / static_cast<std::uint32_t>(n_col_chunks)));
                             cc = __builtin_amdgcn_readfirstlane(wi - ti * n_col_chunks);
                         }
-                        const int col_start = __builtin_amdgcn_readfirstlane(cc * kChunkCols);
+                        const int p_beg = __builtin_amdgcn_readfirstlane(cc * passes_per_wi);
+                        const int p_end = __builtin_amdgcn_readfirstlane(min(n_512, p_beg + passes_per_wi));
 
                         const std::uint32_t pt = __builtin_amdgcn_readfirstlane(
                             reinterpret_cast<const std::uint32_t *>(sb_const + inv.scratch_off[16])[ti]);
@@ -4108,10 +4154,10 @@
                         const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(desc.scales));
                         const uint16_t *wm = readfirstlanePtr(static_cast<const uint16_t *>(desc.mins));
 
-                        const std::uint32_t colA = static_cast<std::uint32_t>(col_start + freshTid());
+                        const std::uint32_t col_init = static_cast<std::uint32_t>(p_beg * kChunkCols + freshTid());
                         FastWeightBlock<DownCB> wcur0{}, wcur1{};
-                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, colA, 0u, uN, wcur0);
-                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, colA + 256u, 0u, uN, wcur1);
+                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, col_init, 0u, uN, wcur0);
+                        fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, col_init + 256u, 0u, uN, wcur1);
 
                         const int total_m = rows * kMoEKB;
                         if (tid0 < total_m)
@@ -4128,119 +4174,130 @@
                             const int r = tid0 / kMoEKB;
                             const std::size_t alin = static_cast<std::size_t>(off + frow + r) * kMoEKB + kb;
                             const int4 *ap = reinterpret_cast<const int4 *>(act_q8 + alin * 32u);
-                            smem.moe_dn2.u.comp.sA[kb].a[r][0] = ap[0];
-                            smem.moe_dn2.u.comp.sA[kb].a[r][1] = ap[1];
-                            smem.moe_dn2.u.comp.sMeta[kb][r] = make_float2(
+                            smem.moe_dn2.comp.sA[kb].a[r][0] = ap[0];
+                            smem.moe_dn2.comp.sA[kb].a[r][1] = ap[1];
+                            smem.moe_dn2.comp.sMeta[kb][r] = make_float2(
                                 act_scales[alin], kFastIsAsym<DownCB> ? static_cast<float>(act_sums[alin]) : 0.0f);
                         }
                         __syncthreads();
 
-                        float acc0[kMoETM], acc1[kMoETM];
-                        staticFor<kMoETM>([&](auto R) { acc0[R.value] = 0.0f; acc1[R.value] = 0.0f; });
-
                         #pragma unroll 1
-                        for (int kb = 0; kb < kMoEKB; ++kb)
+                        for (int pass = p_beg; pass < p_end; ++pass)
                         {
-                            int32_t wa[8], wb[8];
-                            float sca = 0.0f, mna = 0.0f, scb = 0.0f, mnb = 0.0f;
-                            const std::uint32_t kb_base = static_cast<std::uint32_t>(kb) * uN;
-                            unpackFastWeightBlock<DownCB, true, true, false, kDnMetaNT, false, false>(
-                                wcur0, wa, sca, mna, wm, 0u, kb_base + colA, static_cast<std::uint32_t>(kb), uN,
-                                false, 0u, nullptr, nullptr, nullptr, 0.0f, 0.0f);
-                            unpackFastWeightBlock<DownCB, true, true, false, kDnMetaNT, false, false>(
-                                wcur1, wb, scb, mnb, wm, 0u, kb_base + colA + 256u, static_cast<std::uint32_t>(kb), uN,
-                                false, 0u, nullptr, nullptr, nullptr, 0.0f, 0.0f);
-                            if constexpr (kFastIsAsym<DownCB>)
-                                __asm__ volatile("" : "+v"(wa[0]), "+v"(wa[1]), "+v"(wa[2]), "+v"(wa[3]),
-                                                      "+v"(wa[4]), "+v"(wa[5]), "+v"(wa[6]), "+v"(wa[7]), "+v"(sca), "+v"(mna),
-                                                      "+v"(wb[0]), "+v"(wb[1]), "+v"(wb[2]), "+v"(wb[3]),
-                                                      "+v"(wb[4]), "+v"(wb[5]), "+v"(wb[6]), "+v"(wb[7]), "+v"(scb), "+v"(mnb));
-                            else if constexpr (DownCB != 19)
-                                __asm__ volatile("" : "+v"(wa[0]), "+v"(wa[1]), "+v"(wa[2]), "+v"(wa[3]),
-                                                      "+v"(wa[4]), "+v"(wa[5]), "+v"(wa[6]), "+v"(wa[7]), "+v"(sca),
-                                                      "+v"(wb[0]), "+v"(wb[1]), "+v"(wb[2]), "+v"(wb[3]),
-                                                      "+v"(wb[4]), "+v"(wb[5]), "+v"(wb[6]), "+v"(wb[7]), "+v"(scb));
+                            const int col_start = __builtin_amdgcn_readfirstlane(pass * kChunkCols);
+                            const std::uint32_t colA = static_cast<std::uint32_t>(col_start + freshTid());
+                            float acc0[kMoETM], acc1[kMoETM];
+                            staticFor<kMoETM>([&](auto R) { acc0[R.value] = 0.0f; acc1[R.value] = 0.0f; });
 
-                            FastWeightBlock<DownCB> wn0{}, wn1{};
-                            if (kb + 1 < kMoEKB)
+                            #pragma unroll 1
+                            for (int kb = 0; kb < kMoEKB; ++kb)
                             {
-                                const std::uint32_t pf_base = static_cast<std::uint32_t>(kb + 1) * uN;
-                                fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, pf_base + colA, static_cast<std::uint32_t>(kb + 1), uN, wn0);
-                                fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, pf_base + colA + 256u, static_cast<std::uint32_t>(kb + 1), uN, wn1);
+                                int32_t wa[8], wb[8];
+                                float sca = 0.0f, mna = 0.0f, scb = 0.0f, mnb = 0.0f;
+                                const std::uint32_t kb_base = static_cast<std::uint32_t>(kb) * uN;
+                                unpackFastWeightBlock<DownCB, true, true, false, kDnMetaNT, false, false>(
+                                    wcur0, wa, sca, mna, wm, 0u, kb_base + colA, static_cast<std::uint32_t>(kb), uN,
+                                    false, 0u, nullptr, nullptr, nullptr, 0.0f, 0.0f);
+                                unpackFastWeightBlock<DownCB, true, true, false, kDnMetaNT, false, false>(
+                                    wcur1, wb, scb, mnb, wm, 0u, kb_base + colA + 256u, static_cast<std::uint32_t>(kb), uN,
+                                    false, 0u, nullptr, nullptr, nullptr, 0.0f, 0.0f);
+                                if constexpr (kFastIsAsym<DownCB>)
+                                    __asm__ volatile("" : "+v"(wa[0]), "+v"(wa[1]), "+v"(wa[2]), "+v"(wa[3]),
+                                                          "+v"(wa[4]), "+v"(wa[5]), "+v"(wa[6]), "+v"(wa[7]), "+v"(sca), "+v"(mna),
+                                                          "+v"(wb[0]), "+v"(wb[1]), "+v"(wb[2]), "+v"(wb[3]),
+                                                          "+v"(wb[4]), "+v"(wb[5]), "+v"(wb[6]), "+v"(wb[7]), "+v"(scb), "+v"(mnb));
+                                else if constexpr (DownCB != 19)
+                                    __asm__ volatile("" : "+v"(wa[0]), "+v"(wa[1]), "+v"(wa[2]), "+v"(wa[3]),
+                                                          "+v"(wa[4]), "+v"(wa[5]), "+v"(wa[6]), "+v"(wa[7]), "+v"(sca),
+                                                          "+v"(wb[0]), "+v"(wb[1]), "+v"(wb[2]), "+v"(wb[3]),
+                                                          "+v"(wb[4]), "+v"(wb[5]), "+v"(wb[6]), "+v"(wb[7]), "+v"(scb));
+
+                                FastWeightBlock<DownCB> wn0{}, wn1{};
+                                const bool has_nk = (kb + 1 < kMoEKB);
+                                if (has_nk || (pass + 1 < p_end))
+                                {
+                                    const std::uint32_t pf_blk = has_nk ? static_cast<std::uint32_t>(kb + 1) : 0u;
+                                    const std::uint32_t pf_col = has_nk ? colA : (colA + static_cast<std::uint32_t>(kChunkCols));
+                                    const std::uint32_t pf_lin = pf_blk * uN + pf_col;
+                                    fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, pf_lin, pf_blk, uN, wn0);
+                                    fetchFastWeightBlockPtrsU32<DownCB, true, true, kDnMetaNT>(wp, ws, wm, 0u, pf_lin + 256u, pf_blk, uN, wn1);
+                                }
+
+                                staticFor<kMoETM>([&](auto R) {
+                                    constexpr int r = R.value;
+                                    if (rows > r)
+                                    {
+                                        const int4 a0 = smem.moe_dn2.comp.sA[kb].a[r][0];
+                                        const int4 a1 = smem.moe_dn2.comp.sA[kb].a[r][1];
+                                        const float2 mt = smem.moe_dn2.comp.sMeta[kb][r];
+                                        int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
+                                        int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
+                                        d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a0.z, wa[2], d0); d1 = rocm_integer_contract::signedDot4(a0.z, wb[2], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a0.w, wa[3], d0); d1 = rocm_integer_contract::signedDot4(a0.w, wb[3], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
+                                        d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
+                                        if constexpr (!kFastIsAsym<DownCB>)
+                                        {
+                                            acc0[r] = fmaf(mt.x * sca, static_cast<float>(d0), acc0[r]);
+                                            acc1[r] = fmaf(mt.x * scb, static_cast<float>(d1), acc1[r]);
+                                        }
+                                        else
+                                        {
+                                            acc0[r] = fmaf(mt.x, fmaf(sca, static_cast<float>(d0), mna * mt.y), acc0[r]);
+                                            acc1[r] = fmaf(mt.x, fmaf(scb, static_cast<float>(d1), mnb * mt.y), acc1[r]);
+                                        }
+                                    }
+                                });
+                                wcur0 = wn0;
+                                wcur1 = wn1;
                             }
 
+                            // Disjoint sOutDual is strictly per-wave -> ZERO __syncthreads() between 512-col passes!
+                            using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
+                            const int st_tid = freshTid();
+                            const int wv = st_tid >> 6;
+                            const int ln = st_tid & 63;
                             staticFor<kMoETM>([&](auto R) {
-                                constexpr int r = R.value;
-                                if (rows > r)
+                                if (R.value < rows)
                                 {
-                                    const int4 a0 = smem.moe_dn2.u.comp.sA[kb].a[r][0];
-                                    const int4 a1 = smem.moe_dn2.u.comp.sA[kb].a[r][1];
-                                    const float2 mt = smem.moe_dn2.u.comp.sMeta[kb][r];
-                                    int32_t d0 = rocm_integer_contract::signedDot4(a0.x, wa[0], 0);
-                                    int32_t d1 = rocm_integer_contract::signedDot4(a0.x, wb[0], 0);
-                                    d0 = rocm_integer_contract::signedDot4(a0.y, wa[1], d0); d1 = rocm_integer_contract::signedDot4(a0.y, wb[1], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a0.z, wa[2], d0); d1 = rocm_integer_contract::signedDot4(a0.z, wb[2], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a0.w, wa[3], d0); d1 = rocm_integer_contract::signedDot4(a0.w, wb[3], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a1.x, wa[4], d0); d1 = rocm_integer_contract::signedDot4(a1.x, wb[4], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a1.y, wa[5], d0); d1 = rocm_integer_contract::signedDot4(a1.y, wb[5], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a1.z, wa[6], d0); d1 = rocm_integer_contract::signedDot4(a1.z, wb[6], d1);
-                                    d0 = rocm_integer_contract::signedDot4(a1.w, wa[7], d0); d1 = rocm_integer_contract::signedDot4(a1.w, wb[7], d1);
-                                    if constexpr (!kFastIsAsym<DownCB>)
-                                    {
-                                        acc0[r] = fmaf(mt.x * sca, static_cast<float>(d0), acc0[r]);
-                                        acc1[r] = fmaf(mt.x * scb, static_cast<float>(d1), acc1[r]);
-                                    }
-                                    else
-                                    {
-                                        acc0[r] = fmaf(mt.x, fmaf(sca, static_cast<float>(d0), mna * mt.y), acc0[r]);
-                                        acc1[r] = fmaf(mt.x, fmaf(scb, static_cast<float>(d1), mnb * mt.y), acc1[r]);
-                                    }
+                                    const __half h0 = __float2half_rn(acc0[R.value]);
+                                    const __half h1 = __float2half_rn(acc1[R.value]);
+                                    std::uint16_t b0, b1;
+                                    std::memcpy(&b0, &h0, sizeof(b0));
+                                    std::memcpy(&b1, &h1, sizeof(b1));
+                                    const int dc = ln ^ ((R.value & 7) << 3);
+                                    smem.moe_dn2.sOutDual[0][wv][R.value][dc] = b0;
+                                    smem.moe_dn2.sOutDual[1][wv][R.value][dc] = b1;
                                 }
                             });
-                            wcur0 = wn0;
-                            wcur1 = wn1;
+                            __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                            auto *rp_h = reinterpret_cast<std::uint16_t *>(inv.route_partials);
+                            const int r_loc = ln >> 3;
+                            const int c8 = (ln & 7) << 3;
+                            staticFor<kMoETM / 8>([&](auto I) {
+                                const int r = r_loc + I.value * 8;
+                                if (r < rows)
+                                {
+                                    const int orig_slot = smem.moe_dn2.sSlot[r];
+                                    const int sc = c8 ^ ((r & 7) << 3);
+                                    const u32x4 v0 = *reinterpret_cast<const u32x4 *>(&smem.moe_dn2.sOutDual[0][wv][r][sc]);
+                                    const u32x4 v1 = *reinterpret_cast<const u32x4 *>(&smem.moe_dn2.sOutDual[1][wv][r][sc]);
+                                    __builtin_nontemporal_store(
+                                        v0,
+                                        reinterpret_cast<u32x4 *>(
+                                            &rp_h[static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(N) + col_start + wv * 64 + c8]));
+                                    __builtin_nontemporal_store(
+                                        v1,
+                                        reinterpret_cast<u32x4 *>(
+                                            &rp_h[static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(N) + col_start + kThreads + wv * 64 + c8]));
+                                }
+                            });
+                            if (pass + 1 < p_end)
+                                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                         }
-
-                        __syncthreads(); // Ensure all 4 waves finish reading sA before overlaying sOutDual!
-                        using u32x4 = std::uint32_t __attribute__((ext_vector_type(4)));
-                        const int st_tid = freshTid();
-                        const int wv = st_tid >> 6;
-                        const int ln = st_tid & 63;
-                        staticFor<kMoETM>([&](auto R) {
-                            if (R.value < rows)
-                            {
-                                const __half h0 = __float2half_rn(acc0[R.value]);
-                                const __half h1 = __float2half_rn(acc1[R.value]);
-                                std::uint16_t b0, b1;
-                                std::memcpy(&b0, &h0, sizeof(b0));
-                                std::memcpy(&b1, &h1, sizeof(b1));
-                                const int dc = ln ^ ((R.value & 7) << 3);
-                                smem.moe_dn2.u.sOutDual[0][wv][R.value][dc] = b0;
-                                smem.moe_dn2.u.sOutDual[1][wv][R.value][dc] = b1;
-                            }
-                        });
-                        __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                        auto *rp_h = reinterpret_cast<std::uint16_t *>(inv.route_partials);
-                        const int r_loc = ln >> 3;
-                        const int c8 = (ln & 7) << 3;
-                        staticFor<kMoETM / 8>([&](auto I) {
-                            const int r = r_loc + I.value * 8;
-                            if (r < rows)
-                            {
-                                const int orig_slot = smem.moe_dn2.sSlot[r];
-                                const int sc = c8 ^ ((r & 7) << 3);
-                                const u32x4 v0 = *reinterpret_cast<const u32x4 *>(&smem.moe_dn2.u.sOutDual[0][wv][r][sc]);
-                                const u32x4 v1 = *reinterpret_cast<const u32x4 *>(&smem.moe_dn2.u.sOutDual[1][wv][r][sc]);
-                                __builtin_nontemporal_store(
-                                    v0,
-                                    reinterpret_cast<u32x4 *>(
-                                        &rp_h[static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(N) + col_start + wv * 64 + c8]));
-                                __builtin_nontemporal_store(
-                                    v1,
-                                    reinterpret_cast<u32x4 *>(
-                                        &rp_h[static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(N) + col_start + kThreads + wv * 64 + c8]));
-                            }
-                        });
                         __syncthreads();
                     }
                     return;
@@ -4248,7 +4305,11 @@
             }
         }
 #endif
+#if defined(__GFX9__)
+        const bool use_tm24 = (!ShortChunk && bpr == kMoEKB && !kDualOutCapable);
+#else
         const bool use_tm24 = (!ShortChunk && bpr == kMoEKB);
+#endif
         const int num_tiles = use_tm24 ? num_tiles_24 : num_tiles_16;
         if (num_tiles <= 0) return;
         const std::size_t tile_stride = static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) +
@@ -4303,8 +4364,20 @@
 
             {
                 if (desc.codebook_id != DownCB) __builtin_trap();
-                if (bpr == kMoEKB)
+#if defined(__GFX9__)
+                constexpr bool kUseRunColStreamPath = (!kDualOutCapable || kFastIsSBCodedCapable<DownCB>);
+                const bool use_rcs = kUseRunColStreamPath && (bpr == kMoEKB) &&
+                    (!kDualOutCapable ||
+                     (::llaminar2::nativeQuantisedLayoutRepresentation(desc.metadata_layout) ==
+                      ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded));
+#else
+                constexpr bool kUseRunColStreamPath = true;
+                const bool use_rcs = (bpr == kMoEKB);
+#endif
+                if (use_rcs)
                 {
+                    if constexpr (kUseRunColStreamPath)
+                    {
                     // Hoist col_init kb=0 weight HBM fetch BEFORE sA staging so it overlaps with sA loads + __syncthreads()!
                     const uint8_t *wp = readfirstlanePtr(desc.payload);
                     const uint16_t *ws = readfirstlanePtr(static_cast<const uint16_t *>(desc.scales));
@@ -4570,6 +4643,24 @@
                             }
                         }
                     };
+#if defined(__GFX9__)
+                    if constexpr (kDualOutCapable)
+                    {
+                        if constexpr (kFastIsSBCodedCapable<DownCB>)
+                            runColStream.template operator()<true>();
+                    }
+                    else if constexpr (kFastIsSBCodedCapable<DownCB>)
+                    {
+                        if (dn_coded)
+                            runColStream.template operator()<true>();
+                        else
+                            runColStream.template operator()<false>();
+                    }
+                    else
+                    {
+                        runColStream.template operator()<false>();
+                    }
+#else
                     if constexpr (kFastIsSBCodedCapable<DownCB>)
                     {
                         if (dn_coded)
@@ -4581,7 +4672,9 @@
                     {
                         runColStream.template operator()<false>();
                     }
+#endif
                     __syncthreads();
+                    }
                 }
                 else
                 {

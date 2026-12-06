@@ -62,6 +62,16 @@ namespace
 #endif
     }
 
+    template <int XorMask>
+    __device__ __forceinline__ std::int32_t fastXorI32(std::int32_t v)
+    {
+#if defined(__GFX9__)
+        return static_cast<std::int32_t>(__hip_ds_swizzle_N<(XorMask << 10) | 0x1F>(static_cast<unsigned>(v)));
+#else
+        return __shfl_xor(v, XorMask, 32);
+#endif
+    }
+
     /** @brief Exhaustively 0-ULP (0 / 2^32 diffs) HC read branch update skipping v_div_scale on the hot path. */
     __device__ __forceinline__ float appendReadBranch0ULP(float sum, float logit, float normalized)
     {
@@ -1100,8 +1110,8 @@ namespace
                             const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]);
                             const float4 *__restrict__ blk0 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
                             f32x4 *__restrict__ out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
-                            // Burst-issue all 5 res[] loads into c[0..4] (zero extra VGPRs) before any out0 store
-                            // to eliminate 5x serialized vmcnt(0) HBM stalls; k=0..4 addresses are pairwise disjoint.
+                            // Burst-issue all 5 res[] loads into c[0..4] + preload blk0[0], then 2-deep ping-pong blk0[k+1]
+                            // with sched_barrier(0) so every blk0 load overlaps the prior residualValue + out0 store (0 extra spills!).
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
@@ -1116,17 +1126,25 @@ namespace
                                     c[k] = res0[idx];
                                 }
                             }
+                            float4 bv_cur = blk0[l128];
+#if defined(__HIP_DEVICE_COMPILE__)
+                            __builtin_amdgcn_sched_barrier(0);
+#endif
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
                                 const unsigned idx = k * 128u + l128;
-                                const float4 bv = blk0[idx];
+                                float4 bv_nxt{};
+                                if (k + 1u < 5u) bv_nxt = blk0[(k + 1u) * 128u + l128];
+#if defined(__HIP_DEVICE_COMPILE__)
+                                __builtin_amdgcn_sched_barrier(0);
+#endif
                                 float4 v0 = c[k];
                                 v0 = make_float4(
-                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
-                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
-                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
-                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv_cur.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv_cur.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv_cur.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv_cur.w));
                                 __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, out0 + idx);
                                 c[k] = v0;
                                 if ((k & 1u) == 0u)
@@ -1139,6 +1157,7 @@ namespace
                                     p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
                                     p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
                                 }
+                                bv_cur = bv_nxt;
                             }
                         }
                         else
@@ -1176,11 +1195,29 @@ namespace
                     if (l128 < 64u && valid)
                     {
                         float sum = __fadd_rn(smem.norm.sums2w[db][half][l128], smem.norm.sums2w[db][half][l128 + 64u]);
-                        #pragma unroll
-                        for (unsigned stride = 32u; stride > 0u; stride >>= 1)
                         {
-                            const float partner = __shfl_down(sum, static_cast<int>(stride), 64);
-                            if (l128 < stride) sum = __fadd_rn(sum, partner);
+                            const float p32 = __shfl_down(sum, 32, 64);
+                            if (l128 < 32u) sum = __fadd_rn(sum, p32);
+                        }
+                        {
+                            const float p16 = fastXorF32<16>(sum);
+                            if (l128 < 16u) sum = __fadd_rn(sum, p16);
+                        }
+                        {
+                            const float p8 = fastXorF32<8>(sum);
+                            if (l128 < 8u) sum = __fadd_rn(sum, p8);
+                        }
+                        {
+                            const float p4 = fastXorF32<4>(sum);
+                            if (l128 < 4u) sum = __fadd_rn(sum, p4);
+                        }
+                        {
+                            const float p2 = fastXorF32<2>(sum);
+                            if (l128 < 2u) sum = __fadd_rn(sum, p2);
+                        }
+                        {
+                            const float p1 = fastXorF32<1>(sum);
+                            if (l128 < 1u) sum = __fadd_rn(sum, p1);
                         }
                         if (l128 == 0u) smem.norm.sums2w[db][half][0] = sum;
                     }
@@ -1718,27 +1755,15 @@ namespace
         int8_t *__restrict__ r_out, float *__restrict__ rs_out)
     {
         const int tid = static_cast<int>(threadIdx.x);
-        const int R = inv.low_rank;
+        const int R = __builtin_amdgcn_readfirstlane(inv.low_rank);
         const int blocks_per_row = R >> 5; // 10 for R=320
         const int total_blocks = live_rows * blocks_per_row;
         const int sg = tid >> 5;   // 0..7 (8 blocks of 32 per CTA!)
         const int lane = tid & 31; // 0..31
         const int total_ctas = (total_blocks + 7) / 8;
+        const std::size_t plane_stride = static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(R);
 
-        struct DownOutView
-        {
-            float *activated;
-            signed char *primary;
-            float *primaryScales;
-            signed char *residual;
-            float *residualScales;
-        };
-        const DownOutView out_view{
-            inv.activated_down_out,
-            reinterpret_cast<signed char *>(p_out), ps_out,
-            reinterpret_cast<signed char *>(r_out), rs_out
-        };
-
+        #pragma unroll 1
         for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
         {
             const int blk_idx = c * 8 + sg;
@@ -1746,14 +1771,73 @@ namespace
             const int row = blk_idx / blocks_per_row;
             const int b = blk_idx - row * blocks_per_row;
             const int col = b * 32 + lane;
+            const std::uint64_t off = static_cast<std::uint64_t>(row) * static_cast<std::uint64_t>(R) + static_cast<std::uint64_t>(col);
             float sum = 0.0f;
-            for (int s = 0; s < sk; ++s)
-                sum += down_partials[(static_cast<std::size_t>(s) * live_rows + row) * R + col];
-            const std::uint64_t off = static_cast<std::uint64_t>(row) * R + col;
+            if (__builtin_expect(sk == 6, 1))
+            {
+                const float p0 = down_partials[off + 0u * plane_stride];
+                const float p1 = down_partials[off + 1u * plane_stride];
+                const float p2 = down_partials[off + 2u * plane_stride];
+                const float p3 = down_partials[off + 3u * plane_stride];
+                const float p4 = down_partials[off + 4u * plane_stride];
+                const float p5 = down_partials[off + 5u * plane_stride];
+                sum = ((((p0 + p1) + p2) + p3) + p4) + p5;
+            }
+            else
+            {
+                for (int s = 0; s < sk; ++s)
+                    sum += down_partials[off + static_cast<std::size_t>(s) * plane_stride];
+            }
             if (inv.raw_down_out && inv.raw_down_out != inv.activated_down_out)
                 inv.raw_down_out[off] = sum;
-            hc_down_publication::publish(sum, out_view, off,
-                hc_down_publication::NativePositiveHalfScalePublication{});
+
+            const float scaled = sum * 0.25f;
+            const float value = scaled * (1.0f / (1.0f + expf(-scaled)));
+            inv.activated_down_out[off] = value;
+            if (!isfinite(value)) __builtin_trap();
+
+            float maximum = fabsf(value);
+            maximum = fmaxf(maximum, fastXorF32<16>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<8>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<4>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<2>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<1>(maximum));
+            const float stored = hc_down_publication::NativePositiveHalfScalePublication{}(maximum);
+            const int primary = hc_down_publication::quantize(value, stored);
+            {
+                const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(static_cast<signed char>(primary)));
+                const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                const std::uint32_t b2 = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
+                if ((lane & 3) == 0)
+                    *reinterpret_cast<std::uint32_t *>(p_out + off) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+            const float residual = device_fp32_contract::add(
+                value, -device_fp32_contract::multiply(stored, static_cast<float>(primary)));
+            if (!isfinite(residual)) __builtin_trap();
+            float residualMaximum = fabsf(residual);
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<16>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<8>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<4>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<2>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<1>(residualMaximum));
+            const float residualScale = hc_down_publication::NativePositiveHalfScalePublication{}(residualMaximum);
+            const int res_q = hc_down_publication::quantize(residual, residualScale);
+            {
+                const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(static_cast<signed char>(res_q)));
+                const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                const std::uint32_t b2 = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
+                if ((lane & 3) == 0)
+                    *reinterpret_cast<std::uint32_t *>(r_out + off) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+            if (lane == 0)
+            {
+                ps_out[off >> 5] = stored;
+                rs_out[off >> 5] = residualScale;
+            }
         }
     }
 

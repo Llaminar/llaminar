@@ -184,23 +184,20 @@
 #if defined(__GFX9__)
         struct
         {
-            union
+            struct
             {
-                struct
+                struct MoEDn16SABlock
                 {
-                    struct MoEDn16SABlock
-                    {
-                        alignas(16) int4 a[kMoETM][2];
-                        alignas(16) int4 pad;
-                    };
-                    MoEDn16SABlock sA[kMoEKB];        // 2,640 B
-                    float2 sMeta[kMoEKB][kMoETM];     //   640 B
-                } comp;
-                alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (XOR-swizzled 0-conflict DualOut!)
-            } u;
+                    alignas(16) int4 a[kMoETM][2];
+                    alignas(16) int4 pad;
+                };
+                MoEDn16SABlock sA[kMoEKB];        // 2,640 B
+                float2 sMeta[kMoEKB][kMoETM];     //   640 B
+            } comp;
+            alignas(16) std::uint16_t sOutDual[2][4][kMoETM][64]; // 16,384 B (disjoint from sA -> multi-pass 0-barrier DualOut!)
             int sSlot[kMoETM];
             int ti;
-        } moe_dn2; // 16,464 B << 21,504 B (single-pass 512-col 2Col x TM16 Down!)
+        } moe_dn2; // 19,732 B <= 21,504 B (multi-pass 2Col x TM16 Down with cross-pass weight prefetch!)
 #endif
         struct
         {
@@ -1008,8 +1005,8 @@
                             const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[t0]);
                             const float4 *__restrict__ blk0 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * uH);
                             f32x4 *__restrict__ out0 = reinterpret_cast<f32x4 *>(inv.trunk_out + b0);
-                            // Burst-issue all 5 res[] loads into c[0..4] (zero extra VGPRs) before any out0 store
-                            // to eliminate 5x serialized vmcnt(0) HBM stalls; k=0..4 addresses are pairwise disjoint.
+                            // Burst-issue all 5 res[] loads into c[0..4] + preload blk0[0], then 2-deep ping-pong blk0[k+1]
+                            // with sched_barrier(0) so every blk0 load overlaps the prior residualValue + out0 store (0 extra spills!).
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
@@ -1024,17 +1021,25 @@
                                     c[k] = res0[idx];
                                 }
                             }
+                            float4 bv_cur = blk0[l128];
+#if defined(__HIP_DEVICE_COMPILE__)
+                            __builtin_amdgcn_sched_barrier(0);
+#endif
                             #pragma unroll
                             for (unsigned k = 0u; k < 5u; ++k)
                             {
                                 const unsigned idx = k * 128u + l128;
-                                const float4 bv = blk0[idx];
+                                float4 bv_nxt{};
+                                if (k + 1u < 5u) bv_nxt = blk0[(k + 1u) * 128u + l128];
+#if defined(__HIP_DEVICE_COMPILE__)
+                                __builtin_amdgcn_sched_barrier(0);
+#endif
                                 float4 v0 = c[k];
                                 v0 = make_float4(
-                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv.x),
-                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv.y),
-                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv.z),
-                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv.w));
+                                    qwen4exp::branch_norm_native::residualValue(v0.x, g0, bv_cur.x),
+                                    qwen4exp::branch_norm_native::residualValue(v0.y, g0, bv_cur.y),
+                                    qwen4exp::branch_norm_native::residualValue(v0.z, g0, bv_cur.z),
+                                    qwen4exp::branch_norm_native::residualValue(v0.w, g0, bv_cur.w));
                                 __builtin_nontemporal_store(f32x4{v0.x, v0.y, v0.z, v0.w}, out0 + idx);
                                 c[k] = v0;
                                 if ((k & 1u) == 0u)
@@ -1047,6 +1052,7 @@
                                     p_odd = fmaf(v0.x, v0.x, p_odd); p_odd = fmaf(v0.y, v0.y, p_odd);
                                     p_odd = fmaf(v0.z, v0.z, p_odd); p_odd = fmaf(v0.w, v0.w, p_odd);
                                 }
+                                bv_cur = bv_nxt;
                             }
                         }
                         else
@@ -1085,11 +1091,29 @@
                     if (l128 < 64u && valid)
                     {
                         float sum = __fadd_rn(smem.norm.sums2w[db][half][l128], smem.norm.sums2w[db][half][l128 + 64u]);
-                        #pragma unroll
-                        for (unsigned stride = 32u; stride > 0u; stride >>= 1)
                         {
-                            const float partner = __shfl_down(sum, static_cast<int>(stride), 64);
-                            if (l128 < stride) sum = __fadd_rn(sum, partner);
+                            const float p32 = __shfl_down(sum, 32, 64);
+                            if (l128 < 32u) sum = __fadd_rn(sum, p32);
+                        }
+                        {
+                            const float p16 = fastXorF32<16>(sum);
+                            if (l128 < 16u) sum = __fadd_rn(sum, p16);
+                        }
+                        {
+                            const float p8 = fastXorF32<8>(sum);
+                            if (l128 < 8u) sum = __fadd_rn(sum, p8);
+                        }
+                        {
+                            const float p4 = fastXorF32<4>(sum);
+                            if (l128 < 4u) sum = __fadd_rn(sum, p4);
+                        }
+                        {
+                            const float p2 = fastXorF32<2>(sum);
+                            if (l128 < 2u) sum = __fadd_rn(sum, p2);
+                        }
+                        {
+                            const float p1 = fastXorF32<1>(sum);
+                            if (l128 < 1u) sum = __fadd_rn(sum, p1);
                         }
                         if (l128 == 0u) smem.norm.sums2w[db][half][0] = sum;
                     }
@@ -1111,13 +1135,13 @@
                         for (unsigned k = 0u; k < 5u; ++k)
                         {
                             const unsigned idx = k * 128u + l128;
-                            const float4 g = gain4[idx];
+                            const float4 g0 = gain4[idx];
                             const float4 q0 = c[k];
                             const float4 n0 = make_float4(
-                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g.x),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g.y),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g.z),
-                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g.w));
+                                qwen4exp::branch_norm_native::normalizedElement(q0.x, ir, g0.x),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.y, ir, g0.y),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.z, ir, g0.z),
+                                qwen4exp::branch_norm_native::normalizedElement(q0.w, ir, g0.w));
                             quantizeFloat4Group8(n0, code0 + k * 128u, sc0 + k * 16u, l128, l128 >> 3);
                             if (do_inj_fp32)
                             {
@@ -1705,27 +1729,15 @@
         int8_t *__restrict__ r_out, float *__restrict__ rs_out)
     {
         const int tid = freshTid();
-        const int R = inv.low_rank;
+        const int R = __builtin_amdgcn_readfirstlane(inv.low_rank);
         const int blocks_per_row = R >> 5;
         const int total_blocks = live_rows * blocks_per_row;
         const int sg = tid >> 5;
         const int lane = tid & 31;
         const int total_ctas = (total_blocks + 7) / 8;
+        const std::size_t plane_stride = static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(R);
 
-        struct DownOutView
-        {
-            float *activated;
-            signed char *primary;
-            float *primaryScales;
-            signed char *residual;
-            float *residualScales;
-        };
-        const DownOutView out_view{
-            inv.hc_activated_down_out,
-            reinterpret_cast<signed char *>(p_out), ps_out,
-            reinterpret_cast<signed char *>(r_out), rs_out
-        };
-
+        #pragma unroll 1
         for (int c = static_cast<int>(blockIdx.x); c < total_ctas; c += static_cast<int>(gridDim.x))
         {
             const int blk_idx = c * 8 + sg;
@@ -1733,14 +1745,73 @@
             const int row = blk_idx / blocks_per_row;
             const int b = blk_idx - row * blocks_per_row;
             const int col = b * 32 + lane;
+            const std::uint64_t off = static_cast<std::uint64_t>(row) * static_cast<std::uint64_t>(R) + static_cast<std::uint64_t>(col);
             float sum = 0.0f;
-            for (int s = 0; s < sk; ++s)
-                sum += down_partials[(static_cast<std::size_t>(s) * live_rows + row) * R + col];
-            const std::uint64_t off = static_cast<std::uint64_t>(row) * R + col;
+            if (__builtin_expect(sk == 6, 1))
+            {
+                const float p0 = down_partials[off + 0u * plane_stride];
+                const float p1 = down_partials[off + 1u * plane_stride];
+                const float p2 = down_partials[off + 2u * plane_stride];
+                const float p3 = down_partials[off + 3u * plane_stride];
+                const float p4 = down_partials[off + 4u * plane_stride];
+                const float p5 = down_partials[off + 5u * plane_stride];
+                sum = ((((p0 + p1) + p2) + p3) + p4) + p5;
+            }
+            else
+            {
+                for (int s = 0; s < sk; ++s)
+                    sum += down_partials[off + static_cast<std::size_t>(s) * plane_stride];
+            }
             if (inv.hc_raw_down_out && inv.hc_raw_down_out != inv.hc_activated_down_out)
                 inv.hc_raw_down_out[off] = sum;
-            hc_down_publication::publish(sum, out_view, off,
-                hc_down_publication::NativePositiveHalfScalePublication{});
+
+            const float scaled = sum * 0.25f;
+            const float value = scaled * (1.0f / (1.0f + expf(-scaled)));
+            inv.hc_activated_down_out[off] = value;
+            if (!isfinite(value)) __builtin_trap();
+
+            float maximum = fabsf(value);
+            maximum = fmaxf(maximum, fastXorF32<16>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<8>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<4>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<2>(maximum));
+            maximum = fmaxf(maximum, fastXorF32<1>(maximum));
+            const float stored = hc_down_publication::NativePositiveHalfScalePublication{}(maximum);
+            const int primary = hc_down_publication::quantize(value, stored);
+            {
+                const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(static_cast<signed char>(primary)));
+                const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                const std::uint32_t b2 = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
+                if ((lane & 3) == 0)
+                    *reinterpret_cast<std::uint32_t *>(p_out + off) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+            const float residual = device_fp32_contract::add(
+                value, -device_fp32_contract::multiply(stored, static_cast<float>(primary)));
+            if (!isfinite(residual)) __builtin_trap();
+            float residualMaximum = fabsf(residual);
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<16>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<8>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<4>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<2>(residualMaximum));
+            residualMaximum = fmaxf(residualMaximum, fastXorF32<1>(residualMaximum));
+            const float residualScale = hc_down_publication::NativePositiveHalfScalePublication{}(residualMaximum);
+            const int res_q = hc_down_publication::quantize(residual, residualScale);
+            {
+                const std::int32_t qi = static_cast<std::int32_t>(static_cast<std::uint8_t>(static_cast<signed char>(res_q)));
+                const std::uint32_t b0 = static_cast<std::uint32_t>(qi);
+                const std::uint32_t b1 = static_cast<std::uint32_t>(fastXorI32<1>(qi));
+                const std::uint32_t b2 = static_cast<std::uint32_t>(fastXorI32<2>(qi));
+                const std::uint32_t b3 = static_cast<std::uint32_t>(fastXorI32<3>(qi));
+                if ((lane & 3) == 0)
+                    *reinterpret_cast<std::uint32_t *>(r_out + off) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+            if (lane == 0)
+            {
+                ps_out[off >> 5] = stored;
+                rs_out[off >> 5] = residualScale;
+            }
         }
     }
 
@@ -2900,30 +2971,52 @@
                 }
 
                 float s[8];
+                const std::size_t row_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(E);
+                // Burst-issue all 8 expert chunks per plane (8x HBM MLP, exact 0-ULP left-to-right sum, compact .text!).
+                #pragma unroll
+                for (int c = 0; c < 8; ++c)
+                {
+                    const int e = c * 64 + l;
+                    s[c] = (c < n_chunks && e < E)
+                        ? router_partials[row_base + static_cast<std::size_t>(e)]
+                        : -FLT_MAX;
+                }
+                #pragma unroll 1
+                for (int p = 1; p < router_sk; ++p)
+                {
+                    const std::size_t p_base = static_cast<std::size_t>(p) * sk_stride + row_base;
+                    float t[8];
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const int e = c * 64 + l;
+                        t[c] = (c < n_chunks && e < E)
+                            ? router_partials[p_base + static_cast<std::size_t>(e)]
+                            : 0.0f;
+                    }
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const int e = c * 64 + l;
+                        if (c < n_chunks && e < E) s[c] = __fadd_rn(s[c], t[c]);
+                    }
+                }
                 float my_bv = -FLT_MAX;
                 int my_be = 0x7fffffff;
                 #pragma unroll
                 for (int c = 0; c < 8; ++c)
                 {
                     const int e = c * 64 + l;
-                    if (c < n_chunks && e < E)
-                    {
-                        const std::size_t idx = static_cast<std::size_t>(row) * E + e;
-                        float acc = router_partials[idx];
-                        for (int p = 1; p < router_sk; ++p)
-                            acc = __fadd_rn(acc, router_partials[static_cast<std::size_t>(p) * sk_stride + idx]);
-                        s[c] = acc;
-                        if (acc > my_bv) { my_bv = acc; my_be = e; }
-                    }
-                    else
-                    {
-                        s[c] = -FLT_MAX;
-                    }
+                    if (c < n_chunks && e < E && s[c] > my_bv) { my_bv = s[c]; my_be = e; }
                 }
 
                 float lm = my_bv;
-                #pragma unroll
-                for (int o = 32; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor(lm, o, 64));
+                lm = fmaxf(lm, __shfl_xor(lm, 32, 64));
+                lm = fmaxf(lm, fastXorF32<16>(lm));
+                lm = fmaxf(lm, fastXorF32<8>(lm));
+                lm = fmaxf(lm, fastXorF32<4>(lm));
+                lm = fmaxf(lm, fastXorF32<2>(lm));
+                lm = fmaxf(lm, fastXorF32<1>(lm));
 
                 float ls = 0.0f;
                 #pragma unroll
@@ -2941,8 +3034,12 @@
                         s[c] = -1.0f;
                     }
                 }
-                #pragma unroll
-                for (int o = 32; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 64);
+                ls += __shfl_xor(ls, 32, 64);
+                ls += fastXorF32<16>(ls);
+                ls += fastXorF32<8>(ls);
+                ls += fastXorF32<4>(ls);
+                ls += fastXorF32<2>(ls);
+                ls += fastXorF32<1>(ls);
                 const float inv_s = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
                 my_bv = -1.0f;
                 my_be = 0x7fffffff;
@@ -2964,13 +3061,15 @@
                 {
                     float bv = my_bv;
                     int be = my_be;
-                    #pragma unroll
-                    for (int o = 32; o > 0; o >>= 1)
-                    {
-                        const float ov = __shfl_xor(bv, o, 64);
-                        const int oe = __shfl_xor(be, o, 64);
+                    auto mergeStep = [&](float ov, int oe) __attribute__((always_inline)) {
                         if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
-                    }
+                    };
+                    mergeStep(__shfl_xor(bv, 32, 64), __shfl_xor(be, 32, 64));
+                    mergeStep(fastXorF32<16>(bv), fastXorI32<16>(be));
+                    mergeStep(fastXorF32<8>(bv),  fastXorI32<8>(be));
+                    mergeStep(fastXorF32<4>(bv),  fastXorI32<4>(be));
+                    mergeStep(fastXorF32<2>(bv),  fastXorI32<2>(be));
+                    mergeStep(fastXorF32<1>(bv),  fastXorI32<1>(be));
                     if (l == k) { my_w = bv; my_e = be; }
                     if ((be & 63) == l)
                     {
@@ -2986,8 +3085,11 @@
                     }
                 }
                 float ts = (l < top_k) ? my_w : 0.0f;
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) ts += __shfl_xor(ts, o, 64);
+                ts += fastXorF32<16>(ts);
+                ts += fastXorF32<8>(ts);
+                ts += fastXorF32<4>(ts);
+                ts += fastXorF32<2>(ts);
+                ts += fastXorF32<1>(ts);
                 const float ti = (inv.norm_topk_prob && ts > 0.0f) ? (1.0f / ts) : 1.0f;
                 if (l < top_k)
                 {
@@ -3423,12 +3525,28 @@
             const int b = blk - row * bpr;
             const int col = b * 32 + lane;
             float g = 0.0f, u = 0.0f;
-            const std::size_t sh_plane_stride = static_cast<std::size_t>(splitKCompactPlaneStrideRows(live_rows));
-            for (int s = 0; s < sh_sk; ++s)
+            const std::size_t sh_plane_stride = static_cast<std::size_t>(splitKCompactPlaneStrideRows(live_rows)) * static_cast<std::size_t>(Fs);
+            const std::size_t base_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(Fs) + static_cast<std::size_t>(col);
+            if (__builtin_expect(sh_sk == 3, 1))
             {
-                const std::size_t off = (static_cast<std::size_t>(s) * sh_plane_stride + row) * Fs + col;
-                g += gate_partials[off];
-                u += up_partials[off];
+                const float g0 = gate_partials[base_off + 0u * sh_plane_stride];
+                const float u0 = up_partials[base_off + 0u * sh_plane_stride];
+                const float g1 = gate_partials[base_off + 1u * sh_plane_stride];
+                const float u1 = up_partials[base_off + 1u * sh_plane_stride];
+                const float g2 = gate_partials[base_off + 2u * sh_plane_stride];
+                const float u2 = up_partials[base_off + 2u * sh_plane_stride];
+                g = (g0 + g1) + g2;
+                u = (u0 + u1) + u2;
+            }
+            else
+            {
+                #pragma unroll 1
+                for (int s = 0; s < sh_sk; ++s)
+                {
+                    const std::size_t off = base_off + static_cast<std::size_t>(s) * sh_plane_stride;
+                    g += gate_partials[off];
+                    u += up_partials[off];
+                }
             }
             const float silu_g = g / (1.0f + __expf(-g));
             const float val = silu_g * u;
