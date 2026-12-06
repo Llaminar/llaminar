@@ -288,6 +288,29 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentPrefillIngressReplay)
                     ASSERT_NO_FATAL_FAILURE(project(i->query, ptr(QueryA), rank, rows));
                     gpu_->headNormRope(i->queryFinish, stream_);
                 }
+                // Fixed verifier ingress starts at the same recorded trunk
+                // produced by the prior block, but cannot write durable carry.
+                std::array<std::vector<float>, RegionCount> projections;
+                for (unsigned i = 0; i < RegionCount; ++i) projections[i] = download(*banks[i]);
+                const auto projectedTrunk = download(trunk);
+                reset();
+                upload(trunk, projectedTrunk);
+                const auto untouched = snapshot();
+                const auto verifier = backend::PrefillIngressProgram::prepareExactProjections(device, oracle, 9u);
+                llaminar2::CUDAGraphCapture exact(stream_, ordinal);
+                ASSERT_TRUE(exact.beginCapture());
+                verifier.record(stream_, 9u);
+                ASSERT_TRUE(exact.endCapture());
+                EXPECT_EQ(exact.computeNodeCount(), 1u);
+                ASSERT_TRUE(exact.instantiate());
+                ASSERT_TRUE(exact.launch());
+                EXPECT_EQ(snapshot(), untouched);
+                EXPECT_EQ(download(trunk), projectedTrunk);
+                for (unsigned i = 0; i < RegionCount; ++i)
+                {
+                    const auto actual = download(*banks[i]);
+                    EXPECT_EQ(std::memcmp(projections[i].data(), actual.data(), actual.size() * sizeof(float)), 0) << i;
+                }
                 for (const auto *state : {&binding.compressedAttention, &binding.compressedIndexer})
                     if (*state)
                     {

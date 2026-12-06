@@ -215,7 +215,19 @@ struct PrefillIngressProgram::Impl
 PrefillIngressProgram PrefillIngressProgram::prepare(DeviceId device, const PrefillIngressBinding &inv,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
+    if (!inv.rows.countOwner())
+        throw std::invalid_argument("DeepSeek-V4 ordinary prefill ingress requires its original chunk count");
     return seal(device, inv, workspaceGeneration, reserve, nullptr);
+}
+
+PrefillIngressProgram PrefillIngressProgram::prepareExactProjections(DeviceId device, const DecodeIngressBinding &inv,
+    std::uint64_t workspaceGeneration)
+{
+    if (inv.read.extent.rows <= 0 || inv.read.extent.liveRows)
+        throw std::invalid_argument("DeepSeek-V4 verifier projections require a positive exact child extent");
+    // Do not bind durable publication operands to a verifier executable.
+    return seal(device, {.rows = DeviceRowRange::fullyActive(inv.read.extent.rows), .operators = inv},
+        workspaceGeneration, NativeCoResidencyReservation::none(), nullptr);
 }
 
 PrefillIngressProgram PrefillIngressProgram::prepareDraft(DeviceId device, const DecodeIngressBinding &inv,
@@ -240,7 +252,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
             a.rope.ropeDim <= a.headDim && a.rope.ropeDim % 2 == 0 && (!a.rope.ropeDim || a.positions) &&
             (a.headDim <= kMaxHeadDim || (!a.rope.ropeDim && a.quant == ActivationQuant::None));
     };
-    if (!device.is_cuda() || !rows || (draftMixer ? extent.count != nullptr : extent.count == nullptr) ||
+    if (!device.is_cuda() || !rows || (draftMixer && extent.count) ||
+        (!extent.count && (inv.compressedAttention || inv.compressedIndexer || inv.priorFFN)) ||
         extent.first_physical_row != 0 || extent.repeats_per_row != 1 ||
         extent.count_capacity != static_cast<int>(rows) || !same(b.read.extent) || b.read.head || !b.read.trunk ||
         !b.read.output || !b.read.post || !b.read.comb || !b.read.gain || !b.read.scale || !b.read.base ||
@@ -348,6 +361,15 @@ void PrefillIngressProgram::record(void *stream, std::uint64_t workspaceGenerati
         auto mixer = *impl_->draftMixer;
         void *args[]{&arguments, &mixer, &resident};
         Native::launch(impl_->native, args, draftIngressGrid(arguments, mixer, resident), stream, workspaceGeneration);
+        return;
+    }
+    if (!arguments.rows.countOwner())
+    {
+        // The enclosing verifier switch owns the width. There is no mutable
+        // count to read or grid-selection node to record inside this child.
+        void *args[]{&arguments, &resident};
+        Native::launch(impl_->native, args, prefillIngressGrid(arguments, arguments.rows.physicalRows(), resident),
+            stream, workspaceGeneration);
         return;
     }
     cudaGraphDeviceNode_t handle{};

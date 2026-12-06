@@ -31,6 +31,16 @@ namespace llaminar2::deepseek4::cuda
     {
     public:
         /** @brief Validate original views, full prefill arena pack banks and exact compiled cooperative occupancy. */
+        /**
+         * @brief Prepare original grouped target projections for one exact-width verifier child.
+         * @param device Original participant.
+         * @param invocation Prepared original projections, fixed row extent and disjoint workspace.
+         * @param workspaceGeneration Identity of the retained workspace.
+         * @return Cooperative program that produces projections only; bank stages own all cache writes.
+         */
+        [[nodiscard]] static PrefillIngressProgram prepareExactProjections(DeviceId device,
+            const DecodeIngressBinding &invocation, std::uint64_t workspaceGeneration);
+
         [[nodiscard]] static PrefillIngressProgram prepare(DeviceId device, const PrefillIngressBinding &invocation,
             std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
