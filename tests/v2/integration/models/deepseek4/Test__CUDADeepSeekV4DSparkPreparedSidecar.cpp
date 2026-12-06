@@ -10,6 +10,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAExactTargetRecording.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGreedyTarget.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"

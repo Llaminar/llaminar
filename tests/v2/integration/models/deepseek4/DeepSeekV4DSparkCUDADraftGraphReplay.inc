@@ -29,7 +29,29 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
     executor.setArena(&arena);
     auto native = worker->createGraphCapture(stream);
     ASSERT_TRUE(native && executor.captureRetainedGraphFragment(graph, ctx.get(), native.get(), "composed CUDA draft graph"));
-    ASSERT_TRUE(native->instantiate());
+    auto roots = TransferEngine::instance().admitGPUActivationRoot({16u}, TensorType::INT32, permit, stream);
+    auto *w = static_cast<std::int32_t *>(roots->gpu_data_ptr());
+    const DSparkDepthBand cap{1, 1, 2};
+    const std::int32_t controls[]{1, 4, 0}; // One live request, four outputs, pending anchor.
+    ASSERT_TRUE(backend->hostToDeviceOnStream(w, &cap, sizeof(cap), d.ordinal, stream));
+    ASSERT_TRUE(backend->hostToDeviceOnStream(w + 3, controls, sizeof(controls), d.ordinal, stream));
+    auto parent = worker->createGraphCapture(stream);
+    ASSERT_TRUE(parent);
+    auto select = parent->createOrderedTimelineFragment();
+    ASSERT_TRUE(select && select->beginCapture());
+    runCUDADeepSeekV4DSparkSelectDepth({.mode = DSparkVerificationDepthMode::Fixed,
+        .blockRows = m.blockSize(), .contextLimit = m.contextLimit(), .draftContextLimit = m.contextLimit(),
+        .vocab = m.block().vocab, .bands = reinterpret_cast<const DSparkDepthBand *>(w), .bandCount = 1,
+        .activeRequests = w + 3, .frontier = cache->deviceSequenceCachedTokenCountPtr(), .remainingOutputs = w + 4,
+        .anchor = static_cast<const std::int32_t *>(arena.getDevicePtr(B::MTP_CONDITION_TOKEN, d)),
+        .leadingOutputAlreadyEmitted = w + 5, .stopIds = nullptr, .stopCount = 0, .confidence = nullptr, .price = {},
+        .targetInputRows = w + 6, .input = {static_cast<const std::int32_t *>(arena.getDevicePtr(B::DSPARK_PROPOSALS, d)),
+            w + 7, w + 10, 3}, .exactWidthPredicates = reinterpret_cast<std::uint32_t *>(w + 13)}, stream);
+    ASSERT_TRUE(select->endCapture());
+    const std::array steps{GPUOrderedTimelineStep{.name = "native Markov proposals", .capture = native.get()},
+        GPUOrderedTimelineStep{.name = "native exact-width target operands", .capture = select.get()}};
+    ASSERT_TRUE(parent->buildOrderedTimelineTransaction(steps));
+    ASSERT_TRUE(parent->instantiate());
     EXPECT_LE(native->nodeCount(), 32u+8u*m.stages());
     ::testing::Test::RecordProperty("whole_draft_native_nodes", std::to_string(native->nodeCount()));
 
@@ -77,7 +99,9 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
         ASSERT_TRUE(upload(B::DSPARK_RING, ring.data(), ring.size()));
         ASSERT_TRUE(upload(B::DSPARK_SUPPORT, initSupport.data(), initSupport.size()*sizeof(initSupport[0])));
         ASSERT_TRUE(upload(B::DSPARK_PROBABILITY, initQ.data(), initQ.size()*sizeof(initQ[0])));
-        ASSERT_TRUE(native->launch());
+        ASSERT_TRUE(parent->launch());
+        std::array<std::int32_t, 10> selected{};
+        ASSERT_TRUE(backend->deviceToHostOnStream(selected.data(), w + 6, sizeof(selected), d.ordinal, stream));
         ASSERT_TRUE(observe(B::DSPARK_PROPOSALS, tokens) && observe(B::DSPARK_SUPPORT, support) &&
             observe(B::DSPARK_PROBABILITY, q) && observe(B::DSPARK_CONFIDENCE, confidence) && observe(B::DSPARK_RING, after));
         std::int32_t observedFrontier = -1;
@@ -85,6 +109,8 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
             sizeof(observedFrontier), d.ordinal, stream));
         ASSERT_TRUE(backend->synchronizeStream(stream, d.ordinal));
         EXPECT_EQ(observedFrontier, frontier);
+        EXPECT_EQ(selected, (std::array<std::int32_t, 10>{3, anchor, tokens[0], tokens[1], frontier,
+            frontier + 1, frontier + 2, 0, 0, 1}));
         EXPECT_EQ(after, ring);
         for (std::size_t r = 0; r < rows; ++r)
         {
