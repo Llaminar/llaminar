@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 
@@ -24,6 +25,62 @@ namespace llaminar2::deepseek4::cuda::post_attention
         wave::ResidentDenseK32Bank bank;         ///< Reused after all consumers of each previous phase have joined.
         float operandLimit;                     ///< Model-authored FP32 gate ceiling and symmetric up limit.
     };
+
+    /** @brief Original shared-expert preparation and its physically disjoint FP32 publication. */
+    struct NativeSharedVerifier
+    {
+        DeviceNativeQuantisedMatrixDesc gate, up, down;
+        int gateParts, downParts;
+        float operandLimit;
+        std::int8_t *codes;
+        float *scales;
+        float *output;
+        MoEGroupedSourceRows sourceRows = MoEGroupedSourceRows::contiguous(1);
+    };
+
+    /** @brief One CTA reuses its native argument storage after the Gate/Up grid join. */
+    struct VerifierSharedTileScratch
+    {
+        alignas(expert::ResidentExpertGroups) std::byte group[sizeof(expert::ResidentExpertGroups)];
+        union
+        {
+            alignas(expert::ResidentExpertGateUp) std::byte gate[sizeof(expert::ResidentExpertGateUp)];
+            alignas(expert::ResidentExpertDown) std::byte down[sizeof(expert::ResidentExpertDown)];
+        } args;
+        expert::ResidentExpertIMMAScratch tile;
+    };
+
+    /** @brief Run the original one-expert grouped K32/SwiGLU and ordered Down arithmetic on all exact rows. */
+    __device__ __forceinline__ void publishVerifierShared(const NativeSharedVerifier &a,
+        const std::int8_t *hiddenCodes, const float *hiddenScales, int width, unsigned rows,
+        VerifierSharedTileScratch &scratch, cooperative_groups::grid_group grid)
+    {
+        const auto rowTiles = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, expert::kGroupedImmaTileRows);
+        const auto gateCols = ::llaminar2::cuda::prefill::residentBK64Tiles(a.up.n, expert::kResidentGroupedGateUpColumns);
+        const auto downCols = ::llaminar2::cuda::prefill::residentBK64Tiles(width, expert::kResidentGroupedDownColumns);
+        if (threadIdx.x == 0u)
+        {
+            ::new (static_cast<void *>(scratch.group)) expert::ResidentExpertGroups{
+                nullptr, nullptr, nullptr, 1, static_cast<int>(rows), expert::ResidentExpertRows::ContiguousShared};
+            ::new (static_cast<void *>(scratch.args.gate)) expert::ResidentExpertGateUp{
+                hiddenCodes, hiddenScales, a.sourceRows, &a.gate, &a.up, a.codes, a.scales,
+                a.up.n, width, a.gateParts, a.operandLimit};
+        }
+        __syncthreads();
+        const auto &group = *reinterpret_cast<const expert::ResidentExpertGroups *>(scratch.group);
+        const auto &gate = *reinterpret_cast<const expert::ResidentExpertGateUp *>(scratch.args.gate);
+        for (auto work = blockIdx.x; work < rowTiles * gateCols; work += gridDim.x)
+            expert::publishResidentExpertGateUp(gate, group, work / gateCols, work % gateCols, scratch.tile);
+        grid.sync(); // Every tile consumed its arguments and published its shared-expert K32 prefix.
+        if (threadIdx.x == 0u)
+            ::new (static_cast<void *>(scratch.args.down)) expert::ResidentExpertDown{
+                a.codes, a.scales, &a.down, nullptr, a.output, width, a.up.n, a.downParts};
+        __syncthreads();
+        const auto &down = *reinterpret_cast<const expert::ResidentExpertDown *>(scratch.args.down);
+        for (auto work = blockIdx.x; work < rowTiles * downCols; work += gridDim.x)
+            expert::publishResidentExpertDown(down, group, work / downCols, work % downCols, scratch.tile);
+        grid.sync();
+    }
 
     /** @brief Produce the original dense shared expert, without synthetic local routing. */
     template<::llaminar2::cuda::prefill::ResidentBK64TileDomain Domain>

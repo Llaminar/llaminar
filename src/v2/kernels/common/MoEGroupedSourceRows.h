@@ -49,6 +49,13 @@ namespace llaminar2
             return bind(indices, rows, top_k);
         }
 
+        /** @brief Bind original shared rows directly, without a synthetic routing map. */
+        [[nodiscard]] static MoEGroupedSourceRows contiguous(int rows)
+        {
+            if (rows <= 0) throw std::invalid_argument("Shared experts require positive contiguous rows");
+            return MoEGroupedSourceRows(nullptr, rows, 1);
+        }
+
         /**
          * @brief Decode one published map entry without dereferencing its owner.
          * @return The source token or -1 for an invalid publication; never clamps.
@@ -75,7 +82,7 @@ namespace llaminar2
          */
         [[nodiscard]] __device__ __forceinline__ int sourceRow(int grouped_slot) const
         {
-            const int row = decode(indices_[grouped_slot]);
+            const int row = decode(indices_ ? indices_[grouped_slot] : grouped_slot);
             if (row < 0)
             {
 #if defined(__CUDA_ARCH__)

@@ -21,6 +21,11 @@ namespace
     /** @brief Decode and validate the device-owned positive tile, not a bucket coordinate. */
     __device__ __forceinline__ LiveGroupedImmaTile resolveLiveImmaTile(const ResidentExpertGroups &g, unsigned tile)
     {
+        if (g.layout == ResidentExpertRows::ContiguousShared)
+        {
+            if (g.experts != 1 || g.slots <= 0 || tile > static_cast<unsigned>((g.slots - 1) / kGroupedImmaTileRows)) __trap();
+            return {0, g.slots, 0, static_cast<int>(tile * kGroupedImmaTileRows)};
+        }
         const auto word = g.directory[tile];
         const int expert = static_cast<int>(word & kExpertMask);
         const int first = static_cast<int>(word >> kExpertBits);

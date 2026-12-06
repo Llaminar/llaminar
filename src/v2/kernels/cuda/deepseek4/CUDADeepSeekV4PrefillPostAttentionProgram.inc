@@ -16,7 +16,7 @@
 namespace llaminar2::deepseek4::cuda::post_attention
 {
     SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
-        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve)
+        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve, bool exact)
     {
 #if CUDART_VERSION >= 13000
         if (role != NativePrefillPostRole::DeviceOnly && role != NativePrefillPostRole::ColocatedCPU)
@@ -30,7 +30,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto width = prefix.ffnRead.hidden;
         const bool sharded = a.ownership.ownership == expert::ResidentWholeExpertOwnership::LocalIntermediateShard;
         const auto matchesExtent = [&](const RowExtent &e) { return e.rows == capacity && e.liveRows == owner.count; };
-        if (!device.is_cuda() || capacity <= 0 || !owner.count || owner.first_physical_row != 0 ||
+        if (!device.is_cuda() || capacity <= 0 || (exact ? owner.count != nullptr : owner.count == nullptr) || owner.first_physical_row != 0 ||
             owner.repeats_per_row != 1 || owner.count_capacity != capacity || !matchesExtent(prefix.attention.trunk.extent) ||
             !matchesExtent(prefix.ffnRead.extent) || prefix.ffnRead.trunk != prefix.attention.trunk.output ||
             prefix.ffnRead.trunk != prefix.ffnMix.input || prefix.ffnMix.count != 1u ||
@@ -88,7 +88,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 g.gateUp.up != a.ownership.up || g.down.down != a.ownership.down)
                 throw std::invalid_argument("DeepSeek-V4 prefill lost the original packed expert and slot geometry");
         }
-        if (a.commit.shared && (a.shared.gateUp.count != 2u || a.shared.down.count != 1u ||
+        if (a.commit.shared && !exact && (a.shared.gateUp.count != 2u || a.shared.down.count != 1u ||
             a.shared.gateUp.input != prefix.ffnRead.output || a.commit.shared != a.shared.down.projections[0].output))
             throw std::invalid_argument("DeepSeek-V4 prefill lost the original dense shared expert");
         const auto &out = args.ticket.outbound;
@@ -129,13 +129,20 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 : (hosted ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<true, Domain::AllCodebooks, FloatingRoutes>)
                           : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, FloatingRoutes>));
         };
-        const auto *const kernel = floating ? entry.template operator()<true>() : entry.template operator()<false>();
+        if (exact && (hosted || floating || sharded || a.dsparkTape.bank ||
+            a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated ||
+            a.ownership.demand != MoEGroupedPlanDemand::None || a.commit.shared != a.verifierShared.output))
+            throw std::invalid_argument("DeepSeek-V4 exact post requires its complete local native expert owner");
+        const auto *const kernel = exact ? (reduced
+            ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, false, true>)
+            : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, false, true>))
+            : floating ? entry.template operator()<true>() : entry.template operator()<false>();
         const auto *const selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
                                             : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
         return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
-            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve), args, selector, hosted ? 32u : 1u};
+            cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve), args, exact ? nullptr : selector, hosted ? 32u : 1u};
 #else
-        (void)device; (void)args; (void)role; (void)generation; (void)reserve;
+        (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
 #endif
     }
@@ -173,7 +180,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
 
     void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
     {
-        recordCountedPrefill(program, stream, generation);
+        if (program.selector) return recordCountedPrefill(program, stream, generation);
+        auto args = program.args;
+        auto resident = program.admission.maximumGrid();
+        void *parameters[]{&args, &resident};
+        NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(program.admission, parameters,
+            nativePrefillPostBlocks(args, args.rows.physicalRows(), resident), stream, generation);
     }
 
     /** @brief This work definition borrows only the row owner, local projections and scratch. */
@@ -402,6 +414,22 @@ namespace llaminar2::deepseek4::cuda
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepare(DeviceId device,
         const PackedPrefillPostAttentionBinding &b, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
     {
+        return seal(device, b, workspaceGeneration, reserve, RowAuthority::Counted);
+    }
+
+    PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepareExactVerifier(DeviceId device,
+        const PackedPrefillPostAttentionBinding &b, std::uint64_t generation)
+    {
+        return seal(device, b, generation, NativeCoResidencyReservation::none(), RowAuthority::ExactVerifier);
+    }
+
+    PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::seal(DeviceId device,
+        const PackedPrefillPostAttentionBinding &b, std::uint64_t workspaceGeneration,
+        NativeCoResidencyReservation reserve, RowAuthority authority)
+    {
+        const bool exact = authority == RowAuthority::ExactVerifier;
+        if (exact ? b.shared.has_value() : b.verifierShared.has_value())
+            throw std::invalid_argument("DeepSeek-V4 shared expert arithmetic does not match the row authority");
         const int rows = b.rows.physicalRows(), width = b.ffnRead.hidden;
         const int experts = b.router.experts, topK = b.router.topK;
         if (rows <= 0 || width <= 0 || width % 32 || b.ffnRead.hc <= 0 || b.ffnRead.hc > 4 ||
@@ -509,6 +537,23 @@ namespace llaminar2::deepseek4::cuda
         if (b.shared)
             shared = bindDenseSharedPrefill(device, *b.shared, rows, width, b.ffnRead.output,
                 b.combined.data(), b.routed.routed.data());
+        post::NativeSharedVerifier verifierShared{};
+        if (b.verifierShared)
+        {
+            const auto &v = *b.verifierShared;
+            const int intermediate = v.gate.n;
+            if (!v.gate.valid() || !v.up.valid() || !v.down.valid() || intermediate <= 0 || intermediate % 32 ||
+                v.up.n != intermediate || v.gate.k != width || v.up.k != width || v.down.k != intermediate ||
+                v.down.n != width || v.gateUpParts <= 0 || v.downParts <= 0 ||
+                v.output.data() == b.combined.data() || v.output.data() == b.routed.routed.data())
+                throw std::invalid_argument("DeepSeek-V4 verifier shared requires its original disjoint native triplet");
+            const auto cells = static_cast<std::size_t>(rows) * intermediate;
+            requirePostSpan(v.swigluCodes, cells, "verifier shared K32 codes");
+            requirePostSpan(v.swigluScales, cells / 32u, "verifier shared K32 scales");
+            requirePostSpan(v.output, hiddenElements, "verifier shared FP32 output");
+            verifierShared = {v.gate, v.up, v.down, v.gateUpParts, v.downParts, v.activation.operandLimit(),
+                v.swigluCodes.data(), v.swigluScales.data(), v.output.data(), MoEGroupedSourceRows::contiguous(rows)};
+        }
         post::HostedTicketEndpoints ticket{};
         auto role = post::NativePrefillPostRole::DeviceOnly;
         moe::ResidentWholeExpertOwnership ownership;
@@ -566,9 +611,9 @@ namespace llaminar2::deepseek4::cuda
             .hiddenCodes = hiddenCodes, .hiddenScales = hiddenScales,
             .scatter = {b.routed.originalToGrouped.data(), compact, b.routed.canonical.data(), topK, width},
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
-                b.shared ? b.shared->down.output : nullptr, b.combined.data(), b.terminal},
-            .dsparkTape = dsparkTape,
-        }, ticket}, role, workspaceGeneration, reserve);
+                exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
+            .verifierShared = verifierShared, .dsparkTape = dsparkTape,
+        }, ticket}, role, workspaceGeneration, reserve, exact);
         return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program)}));
     }
 

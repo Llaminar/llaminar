@@ -22,6 +22,8 @@ namespace llaminar2::cuda::moe
     inline constexpr unsigned kResidentGroupedImmaThreads = 256u;
 
     /** @brief Existing device grouping authorities. Allocation capacity is not work. */
+    enum class ResidentExpertRows : std::uint8_t { PublishedRoutes, ContiguousShared };
+
     struct ResidentExpertGroups
     {
         const int *counts;                   ///< Count per original descriptor slot.
@@ -29,6 +31,7 @@ namespace llaminar2::cuda::moe
         const std::uint32_t *directory;      ///< Live original expert/row tile ordinals.
         int experts;                         ///< Complete descriptor-table width.
         int slots;                           ///< Checked route extent for address validation.
+        ResidentExpertRows layout = ResidentExpertRows::PublishedRoutes;
     };
 
     /** @brief Borrowed gate/up and nonlinear epilogue for the original grouped expert paths. */
@@ -81,6 +84,7 @@ namespace llaminar2::cuda::moe
     /** @brief Read the physical expert identity from a validated positive directory prefix. */
     __device__ __forceinline__ int liveResidentExpert(const ResidentExpertGroups &g, unsigned tile)
     {
+        if (g.layout == ResidentExpertRows::ContiguousShared) return 0;
         const auto word = g.directory[tile];
         const int expert = static_cast<int>(word & moe_grouped_directory::kExpertMask);
         if (word == UINT32_MAX || expert >= g.experts) __trap();

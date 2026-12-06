@@ -153,6 +153,16 @@ namespace llaminar2::deepseek4::cuda
     using AttentionHCSource = std::variant<DecodeOutputBinding, ReducedAttentionHCBinding>;
 
     /** @brief Complete host-side prefill program declaration using only original graph operands. */
+    /** @brief Exact grouped shared expert, using original prepared native descriptors. */
+    struct GroupedVerifierSharedBinding
+    {
+        DeviceNativeQuantisedMatrixDesc gate, up, down;
+        int gateUpParts, downParts;
+        ExpertSwiGLUActivationPolicy activation;
+        std::span<std::int8_t> swigluCodes;
+        std::span<float> swigluScales, output;
+    };
+
     struct PackedPrefillPostAttentionBinding
     {
         DeviceRowRange rows;
@@ -166,6 +176,7 @@ namespace llaminar2::deepseek4::cuda
         HCWriteArgs terminal; ///< Complete HC write; for a local F shard only hidden width is present (sum owns the frontier).
         PrefillPostAttentionBoundary boundary;
         std::optional<DSparkHCTape> dsparkTape; ///< Optional original local residual observation, never hosted or sharded.
+        std::optional<GroupedVerifierSharedBinding> verifierShared; ///< Mutually exclusive with ordinary dense shared.
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */
@@ -173,6 +184,10 @@ namespace llaminar2::deepseek4::cuda
     {
     public:
         /** @brief Bind original address, row, workspace, and loaded-program geometry before capture. */
+        /** @brief Prepare fixed local verifier rows, without a counted selector or hosted service. */
+        [[nodiscard]] static PackedPrefillPostAttentionProgram prepareExactVerifier(DeviceId device,
+            const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration);
+
         [[nodiscard]] static PackedPrefillPostAttentionProgram prepare(DeviceId device,
             const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
@@ -182,6 +197,10 @@ namespace llaminar2::deepseek4::cuda
         friend class DenseTPPrefillGridControl;
         struct Impl;
         /** @brief Only verified cold preparation can construct a program. */
+        enum class RowAuthority { Counted, ExactVerifier };
+        /** @brief Bind original operands and the authored row authority once. */
+        static PackedPrefillPostAttentionProgram seal(DeviceId, const PackedPrefillPostAttentionBinding &,
+            std::uint64_t, NativeCoResidencyReservation, RowAuthority);
         explicit PackedPrefillPostAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;
     };

@@ -13,6 +13,7 @@
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
 #include "CUDADeepSeekV4FloatingPrefillExperts.cuh"
 #include "CUDADeepSeekV4PrefillSharedExpert.cuh"
+#include "CUDADeepSeekV4OrderedLocalRouted.cuh"
 #include "CUDADeepSeekV4HostedPostAttention.cuh"
 #include "CUDADeepSeekV4PostAttentionCommit.cuh"
 #include "kernels/cuda/moe/CUDAResidentOwnerGrouping.cuh"
@@ -41,6 +42,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         float *hiddenScales;
         PreweightedExpertScatter scatter;
         PreweightedFFNCommit commit;
+        NativeSharedVerifier verifierShared{}; ///< Exact verifier shared arithmetic, never ordinary prefill.
         DSparkHCTapeView dsparkTape; ///< Nonempty only for the local original FFN publication.
     };
 
@@ -49,6 +51,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
     {
         PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> prefix;
         GroupedPostExpertsScratch experts;
+        expert::ResidentExpertDecodeScratch verifierRouted;
+        VerifierSharedTileScratch verifierShared;
         device_integer_scan::Scratch<cuda_detail::kThreads> grouping;
         wave::ResidentProjectionScratch shared;
         HostedTicketScratch<expert::kResidentGroupedImmaThreads> exchange;
@@ -67,7 +71,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param grid Same cooperative group through every phase; joins never submit child kernels.
      */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes, AttentionHCProducer Producer,
-        bool CaptureTape, int ExpertCapacity, int TopKCapacity>
+        bool CaptureTape, bool ExactVerifier, int ExpertCapacity, int TopKCapacity>
     __device__ __forceinline__ void executeNativePrefillPostAttention(const NativePrefillPostAttention &a,
         const HostedTicketEndpoints &endpoints, unsigned rows,
         NativePostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch, cooperative_groups::grid_group grid)
@@ -100,14 +104,22 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             packResidentExpertHidden(a.prefix.ffnRead.output, a.hiddenCodes, a.hiddenScales, rows,
                 static_cast<unsigned>(a.prefix.ffnRead.hidden), a.scatter.originalToGrouped,
-                static_cast<unsigned>(a.scatter.topK), false);
+                static_cast<unsigned>(a.scatter.topK), ExactVerifier && a.verifierShared.output);
             grid.sync();
-            publishNativeGroupedPostExperts(a.routed.packed, scratch.experts, grid);
+            if constexpr (ExactVerifier)
+                publishOrderedLocalRouted(a.routed.packed, {owner.ids, owner.slots, owner.originalToGrouped,
+                    owner.experts, owner.topK}, rows, scratch.verifierRouted, grid);
+            else publishNativeGroupedPostExperts(a.routed.packed, scratch.experts, grid);
         }
         if constexpr (Hosted)
             scatterNativeLocalRoutes(a.scatter, rows, grid);
         if (a.commit.shared)
-            publishDenseSharedPrefill<Domain>(a.shared, rows, scratch.shared, grid);
+        {
+            if constexpr (ExactVerifier)
+                publishVerifierShared(a.verifierShared, a.hiddenCodes, a.hiddenScales, a.prefix.ffnRead.hidden,
+                    rows, scratch.verifierShared, grid);
+            else publishDenseSharedPrefill<Domain>(a.shared, rows, scratch.shared, grid);
+        }
         if constexpr (Hosted)
         {
             materializeHostedTicket(endpoints.inbound, scratch.exchange, grid);
@@ -135,7 +147,15 @@ namespace llaminar2::deepseek4::cuda::post_attention
             (a.compute.scatter.canonical ? a.compute.scatter.topK : 1);
         const auto scatter = columns / cuda_detail::kThreads + (columns % cuda_detail::kThreads != 0u);
         auto useful = prefix > scatter ? prefix : scatter;
-        if (a.compute.commit.shared)
+        if (a.compute.verifierShared.output)
+        {
+            const auto &shared = a.compute.verifierShared;
+            const auto gate = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.up.n, expert::kResidentGroupedGateUpColumns);
+            const auto down = ::llaminar2::cuda::prefill::residentBK64Tiles(shared.down.n, expert::kResidentGroupedDownColumns);
+            const auto work = ::llaminar2::cuda::prefill::residentBK64Tiles(rows, expert::kGroupedImmaTileRows) * (gate > down ? gate : down);
+            if (work > useful) useful = work;
+        }
+        else if (a.compute.commit.shared)
         {
             const auto first = wave::residentProjectionWavePeak(a.compute.shared.gateUp, rows);
             const auto second = wave::residentProjectionWavePeak(a.compute.shared.down, rows);
@@ -147,14 +167,14 @@ namespace llaminar2::deepseek4::cuda::post_attention
 
     /** @brief One participant-local packed post-attention compute launch, without child submissions. */
     template<bool Hosted, tiles::ResidentBK64TileDomain Domain, bool FloatingRoutes,
-        AttentionHCProducer Producer = AttentionHCProducer::LocalProjection, bool CaptureTape = false>
+        AttentionHCProducer Producer = AttentionHCProducer::LocalProjection, bool CaptureTape = false, bool ExactVerifier = false>
     static __global__ __launch_bounds__(cuda_detail::kThreads) void nativePrefillPostAttentionKernel(
         const __grid_constant__ NativePrefillPostArguments a, unsigned resident)
     {
         const auto rows = static_cast<unsigned>(a.rows.activeRows());
         if (!rows || gridDim.x != nativePrefillPostBlocks(a, rows, resident)) __trap();
         __shared__ NativePostAttentionScratch<1024, 16> scratch;
-        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape>(a.compute, a.ticket, rows, scratch,
+        executeNativePrefillPostAttention<Hosted, Domain, FloatingRoutes, Producer, CaptureTape, ExactVerifier>(a.compute, a.ticket, rows, scratch,
             cooperative_groups::this_grid());
     }
 
@@ -196,7 +216,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param generation Original immutable arena workspace generation.
      */
     [[nodiscard]] SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
-        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve);
+        NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve, bool exact);
 
     /** @brief Import the selector and one native cooperative compute definition into the exact parent stream. */
     void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation);

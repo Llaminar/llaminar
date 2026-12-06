@@ -425,6 +425,52 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillPostAttentionReplay)
             upload(directory, std::vector<std::uint32_t>(directory.count, 0xcac31462u));
         };
 
+        if (!floating)
+        {
+            // Reuse the recorded first trunk/input row without changing its
+            // route law or borrowing the ordinary prefill count.
+            const auto captureExact = [&](int widthRows, llaminar2::CUDAGraphCapture &capture) {
+                auto exact = binding;
+                const RowExtent fixed{widthRows, nullptr};
+                exact.rows = llaminar2::DeviceRowRange::fullyActive(widthRows);
+                auto &woPair = std::get<backend::DecodeOutputBinding>(exact.attention);
+                woPair.lowRank.extent = fixed;
+                woPair.trunk.extent = fixed;
+                exact.ffnRead.extent = fixed;
+                exact.terminal.extent = fixed;
+                exact.routed.demand = llaminar2::MoEGroupedPlanDemand::None;
+                exact.verifierShared = backend::GroupedVerifierSharedBinding{
+                    sharedG, sharedU, sharedD, gateParts, downParts,
+                    llaminar2::ExpertSwiGLUActivationPolicy::fromOperandLimit(clamp),
+                    span(sharedCodes), span(sharedScales), span(shared)};
+                exact.shared.reset();
+                const auto program = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device, exact, generation);
+                ASSERT_TRUE(capture.beginCapture());
+                program.record(stream_, generation);
+                ASSERT_TRUE(capture.endCapture());
+                EXPECT_EQ(capture.computeNodeCount(), 1u);
+                ASSERT_TRUE(capture.instantiate());
+            };
+            llaminar2::CUDAGraphCapture groupedExact(stream_, ordinal), singletonExact(stream_, ordinal);
+            ASSERT_NO_FATAL_FAILURE(captureExact(3, groupedExact));
+            ASSERT_NO_FATAL_FAILURE(captureExact(1, singletonExact));
+            std::vector<float> first;
+            for (auto *capture : {&groupedExact, &singletonExact, &groupedExact})
+            {
+                reset();
+                upload(attention, randomVector(attention.count, 541u, 0.71875f));
+                upload(residual, randomVector(residual.count, 542u, 0.21875f));
+                ASSERT_TRUE(capture->launch());
+                const auto actual = download(layerTrunk);
+                const auto cells = static_cast<std::size_t>(capture == &singletonExact ? hc * width : 3 * hc * width);
+                ASSERT_TRUE(std::isfinite(actual.front()));
+                EXPECT_NE(actual.front(), guard);
+                EXPECT_TRUE(std::all_of(actual.begin() + cells, actual.end(), [&](float v) { return v == guard; }));
+                if (first.empty()) first = actual;
+                else EXPECT_EQ(std::memcmp(first.data(), actual.data(), cells * sizeof(float)), 0);
+            }
+        }
+
         struct RecordedRowPrefix { int active; unsigned seed; std::uint32_t writer; };
         for (const auto [active, seed, writer] : {RecordedRowPrefix{19, 541u, history::makeHistogramWriterState(0, true)},
                 {7, 547u, history::makeHistogramWriterState(0, false)}, {0, 0u, history::makeHistogramWriterState(1, true)},
